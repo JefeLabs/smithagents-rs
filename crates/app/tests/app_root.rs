@@ -26,9 +26,10 @@ use chrono::{DateTime, Utc};
 use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
+use common::remote::{FakeRemote, READY_PATIENCE};
 use common::root::{
-    engine_on, offline_shells, offline_shells_with_tools, open_root, recording_engine, BuiltTools,
-    NoWindowHost,
+    engine_on, offline_shells, offline_shells_asked, offline_shells_with_tools, open_root,
+    open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
 };
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
@@ -39,15 +40,17 @@ use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseButton, Pixels, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
+    point, px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent,
+    Keystroke, MouseButton, Pixels, PlatformInput, RenderImage, Role, ScrollDelta, TestAppContext,
+    VisualTestContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
-use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
-use smithagents_app::link::{LinkConfig, LinkFailure};
+use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZE};
+use smithagents_app::limits_vm::NO_READINGS_TEXT;
+use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::{RightView, ShellState};
@@ -64,7 +67,7 @@ use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SU
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
-use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
+use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
@@ -76,14 +79,31 @@ use smithagents_app::views::workspaces::{
     REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID, WHERE_ID,
     WORKSPACES_ITEM_ID,
 };
-use smithagents_app::workspace_vm::{EDIT_LABEL, OPEN_ANOTHER_FIRST, PAGE_INTRO, REMOVE_LABEL};
+use smithagents_app::views::workspaces::{
+    ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CONNECTION_FORWARD_ID, CONNECTION_HTTPS_ID, CONNECTION_ID,
+    DESTINATION_ERROR_ID, DESTINATION_HELP_ID, DESTINATION_INPUT_ID, FORWARD_HELP_ID,
+    HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID,
+    WHERE_LOCAL_ID, WHERE_SSH_ID,
+};
+use smithagents_app::views::workspaces::{
+    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
+};
+use smithagents_app::workspace_vm::{
+    ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
+    HTTPS_HELP, LISTEN_INVALID, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL,
+    UNREADABLE_TEXT,
+};
 use smithagents_app::workspaces::{
-    workspace_folder, WorkspaceId, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
-    WORKSPACES_FILE,
+    workspace_folder, Runtime, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
+    LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote};
 use smithagents_core::agent::{Agent, Repo, SourceControl};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
@@ -198,9 +218,10 @@ fn missing_daemon_shells(home: &Path) -> ShellFactory {
         app_home: home.to_owned(),
         daemon_bin: home.join("bin").join("smithagentsd"),
         version: smithagents_core::VERSION.to_owned(),
+        ssh_program: home.join("bin").join("no-ssh"),
     };
-    Box::new(move |folder: &Path| {
-        let mut options = shell_options(&app, folder);
+    Box::new(move |workspace: &Workspace, folder: &Path| {
+        let mut options = shell_options(&app, workspace, folder);
         let link = options.link.as_mut().expect("a Workspace has a link");
         // One failed start, then a long wait: the test never sees a retry.
         link.backoff_min = Duration::from_secs(3600);
@@ -607,9 +628,9 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
     fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -786,19 +807,6 @@ fn each_workspace_keeps_its_own_app_state(cx: &mut TestAppContext) {
     assert_eq!(AppStateStore::new(&studio_folder).load().right_pane, None);
 }
 
-/// The status bar's limits zone as a new frame draws it, if one is drawn.
-fn limits_zone_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
-    let mut text = None;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        text = window
-            .try_find(STATUS_LIMITS_ID)
-            .and_then(|zone| zone.label().map(str::to_owned));
-    })
-    .unwrap();
-    text
-}
-
 #[gpui_kit::test]
 fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -830,8 +838,13 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
         state.dispatch(Action::LimitsLoaded(status), cx)
     });
     assert_eq!(
-        limits_zone_text(cx, window).as_deref(),
-        Some("CPU 12% · Memory 6.1 GB free · Disk 120 GB free"),
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "This computer",
+            "CPU 12%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ],
         "local's limits are shown"
     );
 
@@ -839,11 +852,11 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
 
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(
-        limits_zone_text(cx, window),
-        None,
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["This computer", NO_READINGS_TEXT],
         "Studio's daemon has said nothing yet"
     );
-    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.runtime_info().is_none()));
 }
 
 #[gpui_kit::test]
@@ -1162,7 +1175,7 @@ fn feedback_shells(
 ) -> ShellFactory {
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
-    Box::new(move |folder: &Path| {
+    Box::new(move |workspace: &Workspace, folder: &Path| {
         let mut model = model_with(vec![], vec![], vec![repo.clone()]);
         model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
             meta_repo_id: Some(repo.id),
@@ -1174,9 +1187,63 @@ fn feedback_shells(
             feedback: Some(feedback),
             feedback_commands: Some(commands.clone()),
             intent_commands: Some(Rc::new(FakeIntents::default())),
-            ..offline(folder)
+            ..offline(workspace, folder)
         }
     })
+}
+
+/// The runtime's popover never shows over the feedback annotator, which
+/// covers the window: one the pointer opened is hidden while a screenshot
+/// is annotated (and Escape, the card's while its popover shows, is the
+/// annotator's).
+#[gpui_kit::test]
+fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let shells = feedback_shells(
+        &home,
+        &setup,
+        &Rc::new(FakeFeedback::default()),
+        &git_repo("/work/alpha"),
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert!(popover(cx, window).is_some(), "the popover shows");
+
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    frame(cx, window);
+    let annotating = |cx: &mut TestAppContext| {
+        root.read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some())
+    };
+    assert!(annotating(cx), "the annotator is open");
+    assert_eq!(
+        popover(cx, window),
+        None,
+        "the popover shows over the annotator"
+    );
+    // Once it is done, the popover is the pointer's again.
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    frame(cx, window);
+    assert!(!annotating(cx));
+    assert!(
+        popover(cx, window).is_some(),
+        "the popover did not come back"
+    );
 }
 
 /// Whether `image` is in the window's atlas.
@@ -1332,7 +1399,7 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     list["workspaces"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}));
+        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "orbital"}}));
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened {
         window,
@@ -1370,7 +1437,7 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     assert_eq!(json["last_opened"], STUDIO);
     assert_eq!(
         json["workspaces"][2],
-        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}),
+        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "orbital"}}),
         "the newer kind is kept as read"
     );
 }
@@ -1382,9 +1449,9 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     write_list(&home, Value::Null);
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1450,6 +1517,27 @@ fn label(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         text = reads(window.find(id));
+    })
+    .unwrap();
+    text
+}
+
+/// What the choice made in the radio group `id` reads, on a fresh frame:
+/// exactly one of its radios is checked.
+fn chosen(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(id).role(), Some(Role::RadioGroup), "{id}");
+        let checked: Vec<String> = window
+            .within(id)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .filter(|radio| radio.checked() == Some(true))
+            .map(|radio| radio.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(checked.len(), 1, "one choice in {id}: {checked:?}");
+        text = checked[0].clone();
     })
     .unwrap();
     text
@@ -1843,10 +1931,10 @@ fn open_on_an_intent_draft(
     let fake = Rc::new(FakeIntents::default());
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: model_with(vec![], vec![], vec![repo.clone()]),
         intent_commands: Some(commands.clone()),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2209,7 +2297,7 @@ fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut Tes
         ..
     } = open_form(cx, &home);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
-    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
     assert_eq!(label(cx, window, CREATE_ID), "Create Workspace");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
     assert!(
@@ -2566,9 +2654,9 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2999,9 +3087,10 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
             .remove_workspace(&WorkspaceId::local(), cx))
         .is_err());
     assert!(root
-        .update(cx, |root, cx| root.rename_workspace(
+        .update(cx, |root, cx| root.edit_workspace(
             &studio(),
             "Lab".into(),
+            Runtime::Local,
             cx
         ))
         .is_err());
@@ -3025,7 +3114,12 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
     assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
     assert_eq!(label(cx, window, SAVE_ID), "Save");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
-    assert!(!drawn(cx, window, WHERE_ID), "where it runs is not edited");
+    assert_eq!(
+        label(cx, window, WHERE_ID),
+        "This computer",
+        "where it runs is a line, not a choice"
+    );
+    assert!(!drawn(cx, window, WHERE_SSH_ID));
     assert!(
         !drawn(cx, window, NEW_WORKSPACE_ID),
         "the form takes its place"
@@ -3065,11 +3159,11 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
 
     // The root checks the name again, with Create's check.
     let renamed = root.update(cx, |root, cx| {
-        root.rename_workspace(&studio(), " \n ".into(), cx)
+        root.edit_workspace(&studio(), " \n ".into(), Runtime::Local, cx)
     });
     assert_eq!(renamed, Err("Enter a name".to_owned()));
     let renamed = root.update(cx, |root, cx| {
-        root.rename_workspace(&studio(), " Annex\n wing ".into(), cx)
+        root.edit_workspace(&studio(), " Annex\n wing ".into(), Runtime::Local, cx)
     });
     assert_eq!(renamed, Ok(()));
     assert_eq!(
@@ -3162,7 +3256,7 @@ fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
     assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
-    assert!(!drawn(cx, window, WHERE_ID), "not the New form");
+    assert!(!drawn(cx, window, WHERE_SSH_ID), "not the New form");
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
     // What was typed in the New form is gone with it.
     click(cx, window, CANCEL_FORM_ID);
@@ -3190,7 +3284,7 @@ fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
     frame(cx, window);
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
-    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
     assert_eq!(name_field(cx, window), (String::new(), true));
     assert_eq!(
         listed_names(cx, &root),
@@ -3281,9 +3375,10 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert!(!dialog_open(cx, window));
     assert!(root
-        .update(cx, |root, cx| root.rename_workspace(
+        .update(cx, |root, cx| root.edit_workspace(
             &blank,
             "Annex".into(),
+            Runtime::Local,
             cx
         ))
         .is_err());
@@ -3675,24 +3770,13 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(card.left() >= left.left() && card.right() <= left.right());
 
-    let tooltip = "Local\nThis computer";
-    let shown = |cx: &mut TestAppContext| {
-        let mut shown = false;
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            shown = test_support::texts(window)
-                .iter()
-                .any(|text| text.text() == tooltip);
-        })
-        .unwrap();
-        shown
-    };
-    assert!(!shown(cx), "no tooltip before hovering");
-    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
-        .unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(shown(cx), "the tooltip says {tooltip:?}");
+    // The runtime's popover is on the card itself, and names the Workspace
+    // first: the compact card shows only its initial.
+    assert_eq!(popover(cx, window), None, "nothing before hovering");
+    assert_eq!(
+        rested_popover(cx, window, CARD_ID),
+        ["Local", "This computer", NO_READINGS_TEXT]
+    );
 
     // Its menu is the same.
     open_card_menu(cx, window);
@@ -3721,7 +3805,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     let mismatch = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = mismatch.clone();
-    let shells: ShellFactory = Box::new(move |folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -3730,7 +3814,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
                     expected: "0.1.0".into(),
                 })
             })),
-            ..offline(folder)
+            ..offline(workspace, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -3823,9 +3907,9 @@ fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
         }
     });
     // No daemon to open a chat on.
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         connection_info: Some(Rc::new(|| None)),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -4204,7 +4288,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), window, cx)
+                root.create_workspace("Studio".into(), Runtime::Local, window, cx)
             })
         })
         .unwrap()
@@ -4220,7 +4304,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
 
     // A rename and a remove.
     root.update(cx, |root, cx| {
-        root.rename_workspace(&created, "Lab".into(), cx)
+        root.edit_workspace(&created, "Lab".into(), Runtime::Local, cx)
     })
     .unwrap();
     assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
@@ -4237,4 +4321,2284 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     );
     assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
     assert!(!home.join("workspaces.json.unreadable").exists());
+}
+
+// ---- A Workspace on another machine -------------------------------------------
+
+/// The id of an SSH Workspace in the lists these tests write.
+const FAR: &str = "5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+fn far() -> WorkspaceId {
+    WorkspaceId::parse(FAR).unwrap()
+}
+
+fn build_example() -> Destination {
+    Destination::parse("dev@build.example").unwrap()
+}
+
+/// The list local, Studio, then `build box` on another machine, with
+/// `runtime` as its runtime in the file; `last_opened` as given.
+fn write_list_with_far(home: &Path, runtime: Value, last_opened: Value) {
+    write_list(home, last_opened);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": FAR, "name": "build box", "runtime": runtime}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+}
+
+/// The runtime `build box` has in the lists these tests write.
+fn far_runtime() -> Value {
+    json!({"kind": "ssh", "destination": "dev@build.example", "port": 2222,
+           "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+           "https_listen": "0.0.0.0", "https_address": "build.example"})
+}
+
+/// The list already in `home` (local alone when there is none), local
+/// open, in a 1200x1600 test window: the New form with its SSH fields is
+/// taller than the page in an 800-high one, and a click needs its target
+/// drawn. Offline shells, which record the Workspaces they were asked for.
+/// The page is shown.
+fn open_tall(
+    cx: &mut TestAppContext,
+    home: &Path,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Asked<Workspace>) {
+    let (shells, _, asked) = offline_shells_asked(home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 1600.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    (window, root, asked)
+}
+
+/// Clicks the field `id` and replaces what it holds with `text`.
+fn fill(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
+    click(cx, window, id);
+    press(cx, window, "cmd-a");
+    type_text(cx, window, text);
+}
+
+/// The field `id` on a fresh frame: its text, and its placeholder.
+fn field(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (String, Option<String>) {
+    let mut field = (String::new(), None);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let input = window.find(id);
+        field = (
+            input.value().unwrap_or_default().to_owned(),
+            input.placeholder().map(str::to_owned),
+        );
+    })
+    .unwrap();
+    field
+}
+
+/// How far down the element `id` is drawn, on a fresh frame.
+fn top(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> Pixels {
+    let mut top = px(0.);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        top = window.find(id).bounds().origin.y;
+    })
+    .unwrap();
+    top
+}
+
+#[gpui_kit::test]
+fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    assert!(
+        !drawn(cx, window, DESTINATION_INPUT_ID),
+        "SSH fields only for SSH"
+    );
+
+    click(cx, window, WHERE_SSH_ID);
+
+    // The SSH fields, with the design's defaults, placeholders and texts.
+    assert_eq!(chosen(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_eq!(
+        field(cx, window, DESTINATION_INPUT_ID),
+        (String::new(), Some("user@host".to_owned()))
+    );
+    assert_eq!(label(cx, window, DESTINATION_HELP_ID), DESTINATION_HELP);
+    assert_eq!(field(cx, window, SSH_PORT_INPUT_ID).0, "");
+    assert_eq!(field(cx, window, HOME_INPUT_ID).0, "~/.smithagents");
+    assert_eq!(label(cx, window, HOME_HELP_ID), HOME_HELP);
+    assert_eq!(chosen(cx, window, CONNECTION_ID), HTTPS_CHOICE);
+    assert_eq!(label(cx, window, HTTPS_HELP_ID), HTTPS_HELP);
+    assert_eq!(field(cx, window, HTTPS_PORT_INPUT_ID).0, "7443");
+    assert_eq!(label(cx, window, FORWARD_HELP_ID), FORWARD_HELP);
+    assert_eq!(field(cx, window, LISTEN_INPUT_ID).0, "0.0.0.0");
+    assert_eq!(
+        field(cx, window, ADDRESS_INPUT_ID),
+        (String::new(), Some("the SSH host".to_owned()))
+    );
+    // In the design's order, top to bottom.
+    let order = [
+        NAME_INPUT_ID,
+        WHERE_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+        CREATE_ID,
+    ];
+    let tops: Vec<Pixels> = order.iter().map(|id| top(cx, window, id)).collect();
+    assert!(
+        tops.windows(2).all(|pair| pair[0] < pair[1]),
+        "{order:?} at {tops:?}"
+    );
+
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][1],
+        json!({"id": id.as_str(), "name": "build box",
+            "runtime": {"kind": "ssh", "destination": "dev@build.example", "port": null,
+                        "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                        "https_listen": "0.0.0.0", "https_address": null}})
+    );
+    assert_eq!(json["last_opened"], id.as_str());
+    // Its folder on this computer holds its app files.
+    assert_eq!(mode(&home.join("app-workspaces").join(id.as_str())), 0o700);
+    let opened = asked.borrow().last().cloned().expect("a shell was built");
+    assert_eq!(opened.id, id);
+    assert_eq!(
+        opened.runtime,
+        Runtime::Ssh(SshRuntime::new(build_example()))
+    );
+    assert_eq!(workspace_name(cx, &root), "build box");
+    assert!(!page_shown(cx, &root));
+
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &id),
+        ["build box", "dev@build.example", "Back to it"]
+    );
+}
+
+#[gpui_kit::test]
+fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, DESTINATION_INPUT_ID, "-x");
+    fill(cx, window, SSH_PORT_INPUT_ID, "0");
+    fill(cx, window, HOME_INPUT_ID, "src");
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "70000");
+    fill(cx, window, LISTEN_INPUT_ID, "nowhere");
+    fill(cx, window, ADDRESS_INPUT_ID, "-x");
+
+    click(cx, window, CREATE_ID);
+
+    let refusals = [
+        (DESTINATION_ERROR_ID, DESTINATION_INVALID),
+        (SSH_PORT_ERROR_ID, PORT_INVALID),
+        (HOME_ERROR_ID, HOME_INVALID),
+        (HTTPS_PORT_ERROR_ID, PORT_INVALID),
+        (LISTEN_ERROR_ID, LISTEN_INVALID),
+        (ADDRESS_ERROR_ID, ADDRESS_INVALID),
+    ];
+    for (id, text) in refusals {
+        assert_eq!(label(cx, window, id), text, "{id}");
+    }
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        "An SSH destination is user@host or a host name, without spaces."
+    );
+    assert_eq!(
+        label(cx, window, HTTPS_PORT_ERROR_ID),
+        "Enter a port from 1 to 65535"
+    );
+    assert_eq!(
+        label(cx, window, HOME_ERROR_ID),
+        "Enter an absolute path, or one that starts with ~/"
+    );
+    // Each refusal sits under its own field.
+    for (error, input) in [
+        (DESTINATION_ERROR_ID, DESTINATION_INPUT_ID),
+        (HOME_ERROR_ID, HOME_INPUT_ID),
+        (HTTPS_PORT_ERROR_ID, HTTPS_PORT_INPUT_ID),
+    ] {
+        assert!(top(cx, window, input) < top(cx, window, error), "{error}");
+    }
+    let nothing_sent = |cx: &mut TestAppContext| {
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert!(!home.join("app-workspaces").exists());
+        assert!(page_shown(cx, &root));
+        assert_eq!(asked.borrow().len(), 1, "nothing opened");
+    };
+    nothing_sent(cx);
+
+    // A refusal goes once its field changes; the others stay.
+    fill(cx, window, DESTINATION_INPUT_ID, " ");
+    assert!(!drawn(cx, window, DESTINATION_ERROR_ID));
+    assert!(drawn(cx, window, HOME_ERROR_ID));
+    fill(cx, window, HOME_INPUT_ID, "~/it's");
+    press(cx, window, "enter");
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        DESTINATION_REQUIRED
+    );
+    assert_eq!(label(cx, window, HOME_ERROR_ID), HOME_CHARACTERS_INVALID);
+    nothing_sent(cx);
+
+    // Always an SSH port-forward: no HTTPS port and no Advanced fields, and
+    // what they hold is not refused.
+    click(cx, window, CONNECTION_FORWARD_ID);
+    assert_eq!(chosen(cx, window, CONNECTION_ID), FORWARD_CHOICE);
+    for id in [
+        HTTPS_PORT_INPUT_ID,
+        HTTPS_PORT_ERROR_ID,
+        LISTEN_INPUT_ID,
+        LISTEN_ERROR_ID,
+        ADDRESS_INPUT_ID,
+        ADDRESS_ERROR_ID,
+    ] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    fill(cx, window, SSH_PORT_INPUT_ID, "2222");
+    fill(cx, window, HOME_INPUT_ID, "/path/to/smithagents");
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local(), "created");
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["runtime"],
+        json!({"kind": "ssh", "destination": "dev@build.example", "port": 2222,
+               "home": "/path/to/smithagents", "data_path": "port_forward",
+               "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null}),
+        "the hidden fields keep what the form started with"
+    );
+}
+
+#[gpui_kit::test]
+fn this_computer_hides_the_ssh_fields_and_their_refusals(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, _) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, NAME_INPUT_ID, "Studio");
+    click(cx, window, CREATE_ID);
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        DESTINATION_REQUIRED
+    );
+
+    click(cx, window, WHERE_LOCAL_ID);
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    for id in [DESTINATION_INPUT_ID, DESTINATION_ERROR_ID, CONNECTION_ID] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
+    click(cx, window, CREATE_ID);
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1]["runtime"],
+        json!({"kind": "local"})
+    );
+}
+
+#[gpui_kit::test]
+fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let (window, root, _) = open_tall(cx, &home);
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "dev@build.example", "Open"]
+    );
+
+    edit(cx, window, &far());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
+    assert_eq!(label(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_ne!(
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(WHERE_ID).role()
+        })
+        .unwrap(),
+        Some(Role::RadioGroup),
+        "not a choice"
+    );
+    assert!(!drawn(cx, window, WHERE_LOCAL_ID) && !drawn(cx, window, WHERE_SSH_ID));
+    assert_eq!(
+        field(cx, window, DESTINATION_INPUT_ID).0,
+        "dev@build.example"
+    );
+    assert_eq!(field(cx, window, SSH_PORT_INPUT_ID).0, "2222");
+    assert_eq!(field(cx, window, HOME_INPUT_ID).0, "~/.smithagents");
+    assert_eq!(chosen(cx, window, CONNECTION_ID), HTTPS_CHOICE);
+    assert_eq!(field(cx, window, HTTPS_PORT_INPUT_ID).0, "7443");
+    assert_eq!(field(cx, window, LISTEN_INPUT_ID).0, "0.0.0.0");
+    assert_eq!(field(cx, window, ADDRESS_INPUT_ID).0, "build.example");
+
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+
+    let mut expected = far_runtime();
+    expected["https_port"] = json!(8443);
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][2],
+        json!({"id": FAR, "name": "build box", "runtime": expected})
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local(), "nothing opened");
+
+    // The root takes no other kind of runtime for it, and checks the ports
+    // again.
+    let moved = root.update(cx, |root, cx| {
+        root.edit_workspace(&far(), "build box".into(), Runtime::Local, cx)
+    });
+    assert!(moved.is_err(), "{moved:?}");
+    let port_zero = Runtime::Ssh(SshRuntime {
+        https_port: 0,
+        ..SshRuntime::new(build_example())
+    });
+    let refused = root.update(cx, |root, cx| {
+        root.edit_workspace(&far(), "build box".into(), port_zero.clone(), cx)
+    });
+    assert_eq!(refused, Err(PORT_INVALID.to_owned()));
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("again".into(), port_zero, window, cx)
+            })
+        })
+        .unwrap();
+    assert_eq!(created, Err(PORT_INVALID.to_owned()));
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE)), json, "unchanged");
+
+    // Its Remove question says what stays on that machine.
+    ask_to_remove(cx, window, &far());
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it."
+    );
+}
+
+/// A second Workspace on the same machine as `build box`, for the reopen
+/// test: a switch from one SSH Workspace to another.
+const NEAR: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
+
+#[gpui_kit::test]
+fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContext) {
+    // Two Workspaces on the fake remote, over fake-ssh and the SSH
+    // port-forward (the daemon opens no network port), with the links the
+    // app builds for them; `build box` is opened at launch.
+    allow_link_threads(cx);
+    let fake = FakeRemote::new();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut runtime = far_runtime();
+    runtime["port"] = Value::Null;
+    runtime["data_path"] = json!("port_forward");
+    runtime["https_address"] = Value::Null;
+    write_list_with_far(&home, runtime.clone(), json!(FAR));
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEAR, "name": "near box", "runtime": runtime}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let near = WorkspaceId::parse(NEAR).unwrap();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+        ssh_program: fake.ssh().program().to_owned(),
+    };
+    type Remotes = Asked<std::sync::Weak<dyn Remote>>;
+    fn alive(remotes: &Remotes) -> usize {
+        remotes
+            .borrow()
+            .iter()
+            .filter(|remote| remote.upgrade().is_some())
+            .count()
+    }
+    // Every remote a link was built with: one alive is one link. As each
+    // SSH shell is asked for: how many links were still alive, and whether
+    // the first link's relay port (once known) was free.
+    let remotes: Remotes = Rc::default();
+    let at_each_build: Asked<(usize, Option<bool>)> = Rc::default();
+    let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
+    let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(
+        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
+            Runtime::Local => offline(workspace, folder),
+            Runtime::Ssh(_) => {
+                let free = relay_port
+                    .get()
+                    .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                seen.borrow_mut().push((alive(&built), free));
+                let mut options = shell_options(&app, workspace, folder);
+                let link = options.link.as_ref().expect("a link");
+                let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                    panic!("not a remote link: {:?}", link.daemon);
+                };
+                built.borrow_mut().push(Arc::downgrade(remote));
+                options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+                options
+            }
+        },
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    let until =
+        |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + READY_PATIENCE;
+            while !done(cx) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+    // Connected through the relay, then the daemon and its program go: the
+    // link stops, and its relay keeps its port while the Workspace is open.
+    let first = shell_state(cx, &root);
+    until(cx, "connected", &|cx| {
+        first.read_with(cx, |state, _| {
+            state.link().expect("a link").connection_info().is_some()
+        })
+    });
+    let (relay, token) = first.read_with(cx, |state, _| {
+        state.link().unwrap().connection_info().unwrap()
+    });
+    first_relay.set(Some(relay));
+    fake.remove_daemon();
+    common::stop_daemon(&fake.daemon_home());
+    until(cx, "the link to stop", &|cx| {
+        first.read_with(cx, |state, _| {
+            matches!(
+                state.link().unwrap().last_failure(),
+                Some(LinkFailure::Stopped { .. })
+            )
+        })
+    });
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", relay)).is_err(),
+        "the relay keeps its port while the Workspace is open"
+    );
+    assert_eq!(alive(&remotes), 1);
+
+    // Away to the other Workspace on that machine: the old shell's link, its
+    // relay and its thread went before the next shell was asked for.
+    open_workspace(cx, window, &root, &near);
+    assert_eq!(open_id(cx, &root), near);
+    assert_eq!(
+        at_each_build.borrow()[1],
+        (0, Some(true)),
+        "the first link and its relay's port were gone before the next shell"
+    );
+    assert_eq!(alive(&remotes), 1, "one link exists");
+
+    // Opened again: the same, and only its new link is alive.
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(
+        *at_each_build.borrow(),
+        [(0, None), (0, Some(true)), (0, Some(true))]
+    );
+    assert_eq!(remotes.borrow().len(), 3, "a new link was built");
+    assert_eq!(alive(&remotes), 1, "one link exists");
+    assert!(remotes.borrow()[2].upgrade().is_some(), "it is the new one");
+    assert!(!shell_state(cx, &root).read_with(cx, |state, _| state.link().unwrap().is_finished()));
+
+    // Nothing the app wrote holds the daemon's token.
+    for (path, bytes) in every_file_with_its_bytes(&home) {
+        if let Some(bytes) = bytes {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(token.expose()),
+                "the token in {}",
+                path.display()
+            );
+        }
+    }
+    let list = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    assert!(!list.contains(token.expose()));
+}
+
+#[gpui_kit::test]
+fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut TestAppContext) {
+    // Local, a good Workspace on the fake remote (no daemon there: its link
+    // checks, then stops), and eight SSH entries this version cannot read,
+    // each marked with "bad" where a leak to ssh would show it.
+    allow_link_threads(cx);
+    let fake = FakeRemote::without_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut runtime = far_runtime();
+    runtime["port"] = Value::Null;
+    runtime["data_path"] = json!("port_forward");
+    runtime["https_address"] = Value::Null;
+    write_list_with_far(&home, runtime.clone(), Value::Null);
+    let variant = |destination: Value, key: &str, value: Value| {
+        let mut bad = runtime.clone();
+        bad["destination"] = destination;
+        if !key.is_empty() {
+            bad[key] = value;
+        }
+        bad
+    };
+    let mut missing = variant(Value::Null, "home", json!("~/bad-missing"));
+    missing.as_object_mut().unwrap().remove("destination");
+    let bad_runtimes = [
+        variant(json!("dev@bad-port-zero.example"), "port", json!(0)),
+        variant(json!("dev@bad-port-big.example"), "port", json!(70000)),
+        variant(json!("dev@bad-port-text.example"), "port", json!("22")),
+        variant(json!("-oProxyCommand=bad"), "", Value::Null),
+        variant(json!("dev@bad example"), "", Value::Null),
+        variant(json!("dev@bad-home.example"), "home", json!("~/bad's")),
+        variant(
+            json!("dev@bad-path.example"),
+            "data_path",
+            json!("sometimes"),
+        ),
+        missing,
+    ];
+    let bad: Vec<(WorkspaceId, Value)> = bad_runtimes
+        .into_iter()
+        .enumerate()
+        .map(|(n, runtime)| {
+            let id = WorkspaceId::random();
+            let entry = json!({"id": id.as_str(), "name": format!("bad {n}"), "runtime": runtime});
+            (id, entry)
+        })
+        .collect();
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(bad.iter().map(|(_, entry)| entry.clone()));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+        ssh_program: fake.ssh().program().to_owned(),
+    };
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(
+        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
+            Runtime::Local => offline(workspace, folder),
+            Runtime::Ssh(_) => ShellOptions {
+                system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+                ..shell_options(&app, workspace, folder)
+            },
+        },
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().entries().len()),
+        11
+    );
+
+    // Each is listed with its line, and has no way to open it.
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    for (n, (id, _)) in bad.iter().enumerate() {
+        assert_eq!(
+            row_texts(cx, window, id),
+            [format!("bad {n}"), UNREADABLE_TEXT.to_owned()]
+        );
+    }
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "dev@build.example", "Open"]
+    );
+    press(cx, window, "escape");
+
+    // The good ones open; a bad one never does, nor is it edited.
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(open_id(cx, &root), far());
+    let state = shell_state(cx, &root);
+    let deadline = Instant::now() + READY_PATIENCE;
+    while !state.read_with(cx, |state, _| {
+        matches!(
+            state.link().expect("a link").last_failure(),
+            Some(LinkFailure::Stopped { .. })
+        )
+    }) {
+        assert!(Instant::now() < deadline, "the good link never checked");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (id, _) in &bad {
+        open_workspace(cx, window, &root, id);
+        assert_eq!(open_id(cx, &root), far(), "a bad entry is never opened");
+        let edited = root.update(cx, |root, cx| {
+            root.edit_workspace(
+                id,
+                "x".into(),
+                Runtime::Ssh(SshRuntime::new(build_example())),
+                cx,
+            )
+        });
+        assert!(edited.is_err(), "{edited:?}");
+    }
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("New".into(), Runtime::Local, window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+
+    // Every bad entry is still in the file, as it was, after the switches
+    // and the create.
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    let written = json["workspaces"].as_array().unwrap();
+    assert_eq!(written.len(), 12);
+    for (id, entry) in &bad {
+        let kept = written
+            .iter()
+            .find(|written| written["id"] == id.as_str())
+            .expect("the bad entry is kept");
+        assert_eq!(kept, entry);
+        let keys =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(kept), keys(entry));
+        assert_eq!(keys(&kept["runtime"]), keys(&entry["runtime"]));
+    }
+    assert_eq!(json["last_opened"], created.as_str());
+
+    // ssh was run for the good one, and never with anything of a bad one.
+    let calls = fake.ssh().calls();
+    assert!(!calls.is_empty(), "the good Workspace was checked");
+    for call in &calls {
+        assert!(
+            call.iter().any(|argument| argument == "dev@build.example"),
+            "{call:?}"
+        );
+        assert!(
+            !call.iter().any(|argument| argument.contains("bad")),
+            "{call:?}"
+        );
+    }
+}
+
+/// The element `id` on a fresh frame: whether it has the focus, and whether
+/// it is drawn wholly inside the page's visible part.
+fn focused_and_shown(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (bool, bool) {
+    let mut seen = (false, false);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let Some(element) = window.try_find(id) else {
+            return;
+        };
+        let page = window.find(PAGE_ID).bounds();
+        let bounds = element.bounds();
+        let inside = bounds.top() >= page.top() && bounds.bottom() <= page.bottom();
+        seen = (element.focused() == Some(true), inside);
+    })
+    .unwrap();
+    seen
+}
+
+/// The Edit form opened with the pointer from a row the page was scrolled
+/// down to: the form is drawn above the rows, out of view, so it is
+/// scrolled into view once, its name field shown with the focus.
+#[gpui_kit::test]
+fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    let ids: Vec<String> = (0..30)
+        .map(|n| format!("7c0e6c1e-6f0b-4c53-9d0b-{n:012x}"))
+        .collect();
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(ids.iter().map(
+            |id| json!({"id": id, "name": format!("box {id}"), "runtime": {"kind": "local"}}),
+        ));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 560.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    wheel(cx, window, -100_000.);
+    let last = WorkspaceId::parse(ids.last().unwrap()).unwrap();
+    let page = bounds_of(cx, window, PAGE_ID);
+    let row = bounds(cx, window, workspace_menu_id(&last));
+    assert!(
+        row.bottom() <= page.bottom() && row.top() >= page.top(),
+        "set-up: the last row's menu in view"
+    );
+
+    edit(cx, window, &last);
+
+    assert_eq!(
+        focused_and_shown(cx, window, NAME_INPUT_ID),
+        (true, true),
+        "the form's name field, focused and in view"
+    );
+}
+
+/// The form's two choices take the arrow keys, as the Settings pane's radio
+/// groups do: up or left, down or right move the focus to the other choice
+/// and choose it. Each choice is still a Tab stop.
+#[gpui_kit::test]
+fn the_forms_choices_take_the_arrow_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, WHERE_LOCAL_ID));
+    assert!(!drawn(cx, window, DESTINATION_INPUT_ID));
+
+    // Where it runs: each key moves to the other choice and chooses it.
+    for (key, on, ssh) in [
+        ("down", WHERE_SSH_ID, true),
+        ("up", WHERE_LOCAL_ID, false),
+        ("right", WHERE_SSH_ID, true),
+        ("left", WHERE_LOCAL_ID, false),
+        ("left", WHERE_SSH_ID, true),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, on), "{key}: the focus on {on}");
+        assert_eq!(
+            drawn(cx, window, DESTINATION_INPUT_ID),
+            ssh,
+            "{key}: chosen"
+        );
+    }
+
+    // The connection, the same.
+    tab_to(cx, window, CONNECTION_HTTPS_ID);
+    assert!(drawn(cx, window, HTTPS_PORT_INPUT_ID));
+    for (key, on, https) in [
+        ("down", CONNECTION_FORWARD_ID, false),
+        ("up", CONNECTION_HTTPS_ID, true),
+        ("right", CONNECTION_FORWARD_ID, false),
+        ("left", CONNECTION_HTTPS_ID, true),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, on), "{key}: the focus on {on}");
+        assert_eq!(
+            drawn(cx, window, HTTPS_PORT_INPUT_ID),
+            https,
+            "{key}: chosen"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusal(
+    cx: &mut TestAppContext,
+) {
+    // 1200x760, the app's own size: the New form with its SSH fields is
+    // taller than the page.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    assert!(
+        !focused_and_shown(cx, window, CREATE_ID).1,
+        "Create Workspace starts below the page's visible part"
+    );
+
+    // From the name to Create Workspace by Tab: each stop is drawn in view.
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    let stops = [
+        WHERE_LOCAL_ID,
+        WHERE_SSH_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+        CANCEL_FORM_ID,
+        CREATE_ID,
+    ];
+    for id in stops {
+        press(cx, window, "tab");
+        assert_eq!(
+            focused_and_shown(cx, window, id),
+            (true, true),
+            "{id}: focused, and in view"
+        );
+        match id {
+            DESTINATION_INPUT_ID => type_text(cx, window, "dev@build.example"),
+            ADDRESS_INPUT_ID => type_text(cx, window, "-x"),
+            _ => {}
+        }
+    }
+
+    // Back up to the name by Shift-Tab, each stop in view again.
+    for id in stops.iter().rev().skip(1).copied().chain([NAME_INPUT_ID]) {
+        press(cx, window, "shift-tab");
+        assert_eq!(
+            focused_and_shown(cx, window, id),
+            (true, true),
+            "{id}: focused, and in view"
+        );
+    }
+    assert!(!focused_and_shown(cx, window, ADDRESS_INPUT_ID).1);
+
+    // Enter in the name: the only refusal is under the address, below the
+    // page's visible part. The page shows it, and the address has the focus.
+    press(cx, window, "enter");
+    assert_eq!(label(cx, window, ADDRESS_ERROR_ID), ADDRESS_INVALID);
+    assert!(
+        focused_and_shown(cx, window, ADDRESS_ERROR_ID).1,
+        "the refusal is in view"
+    );
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
+}
+
+/// At 1200x760: the page with the New form open and its SSH fields shown.
+fn open_ssh_form_at_the_apps_size(cx: &mut TestAppContext, home: &Path) -> WindowHandle<Root> {
+    let (shells, _, _) = offline_shells_asked(home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    window
+}
+
+/// The bounds of the element `id`, on a fresh frame.
+fn bounds_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> Bounds<Pixels> {
+    let mut bounds = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        bounds = window.find(id).bounds();
+    })
+    .unwrap();
+    bounds
+}
+
+/// The wheel over the page, `dy` as GPUI counts it (negative: toward the
+/// bottom of the page).
+fn wheel(cx: &mut TestAppContext, window: WindowHandle<Root>, dy: f32) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.scroll(
+            PAGE_ID,
+            ScrollDelta::Pixels(gpui_kit::point(px(0.), px(dy))),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_choice_half_out_of_view_chooses_it_and_scrolls_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    // The port-forward choice: its middle in view, its text past the
+    // page's edge, so its part is partly out of view.
+    let page = bounds_of(cx, window, PAGE_ID);
+    let radio = bounds_of(cx, window, CONNECTION_FORWARD_ID);
+    if radio.center().y > page.bottom() - px(4.) {
+        let past = radio.center().y - (page.bottom() - px(4.));
+        wheel(cx, window, -f32::from(past));
+    }
+    let radio = bounds_of(cx, window, CONNECTION_FORWARD_ID);
+    let help = bounds_of(cx, window, FORWARD_HELP_ID);
+    assert!(
+        radio.center().y < page.bottom() && help.bottom() > page.bottom(),
+        "set-up: the choice at the page's edge: {radio:?} {help:?} {page:?}"
+    );
+    let home_top = top(cx, window, HOME_INPUT_ID);
+
+    click(cx, window, CONNECTION_FORWARD_ID);
+
+    assert_eq!(
+        chosen(cx, window, CONNECTION_ID),
+        FORWARD_CHOICE,
+        "the first click"
+    );
+    assert_eq!(
+        top(cx, window, HOME_INPUT_ID),
+        home_top,
+        "the mouse moved the focus: the page did not scroll"
+    );
+}
+
+#[gpui_kit::test]
+fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, true));
+    // Scrolled away with the wheel, then a key that moves no focus: the
+    // last input is the keyboard again.
+    wheel(cx, window, -400.);
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
+    press(cx, window, "right");
+    let where_the_person_put_it = top(cx, window, NAME_INPUT_ID);
+
+    VisualTestContext::from_window(window.into(), cx).deactivate_window();
+    frame(cx, window);
+    activate(cx, window);
+    // The test platform makes the window active when its tasks run.
+    cx.run_until_parked();
+    frame(cx, window);
+
+    assert_eq!(
+        top(cx, window, NAME_INPUT_ID),
+        where_the_person_put_it,
+        "the window coming back did not scroll the page"
+    );
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
+    // The keyboard still does.
+    press(cx, window, "tab");
+    assert_eq!(focused_and_shown(cx, window, WHERE_LOCAL_ID), (true, true));
+}
+
+#[gpui_kit::test]
+fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
+    // The focus does not move: only the submit itself can show the refusal.
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    let to_the_address = [
+        WHERE_LOCAL_ID,
+        WHERE_SSH_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+    ];
+    for id in to_the_address {
+        press(cx, window, "tab");
+        if id == DESTINATION_INPUT_ID {
+            type_text(cx, window, "dev@build.example");
+        }
+    }
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
+    type_text(cx, window, "-x");
+
+    press(cx, window, "enter");
+
+    assert_eq!(label(cx, window, ADDRESS_ERROR_ID), ADDRESS_INVALID);
+    assert!(
+        focused_and_shown(cx, window, ADDRESS_ERROR_ID).1,
+        "the refusal is in view"
+    );
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
+}
+
+// ---- The card's runtime line --------------------------------------------------
+
+/// Every text the window draws, on a fresh frame.
+fn drawn_texts(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut texts = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = test_support::texts(window)
+            .iter()
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap();
+    texts
+}
+
+/// The card's tooltip once the pointer has rested on the Workspace's name:
+/// the drawn texts whose first line is the Workspace's `name` and that have
+/// more lines (the card's own are one line each). The runtime's popover is
+/// not shown with it. The pointer then leaves the card, and the tooltip
+/// goes.
+fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str) -> Vec<String> {
+    let first_line = format!("{name}\n");
+    let several_lines = |cx: &mut TestAppContext| -> Vec<String> {
+        drawn_texts(cx, window)
+            .into_iter()
+            .filter(|text| text.starts_with(&first_line))
+            .collect()
+    };
+    assert_eq!(several_lines(cx), Vec::<String>::new(), "no tooltip before");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.hover(CARD_NAME_ID, cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let shown = several_lines(cx);
+    assert_eq!(popover(cx, window), None, "one of the two at a time");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.hover(EXPANDED_TITLE_ID, cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(several_lines(cx), Vec::<String>::new(), "the tooltip went");
+    shown
+}
+
+#[gpui_kit::test]
+fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), json!(FAR));
+    // The link's last failure, as the shell reads it.
+    let stopped = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = stopped.clone();
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::Stopped {
+                    message: "SmithAgents is not installed on build box.".into(),
+                    kind: LinkErrorKind::NotInstalled,
+                })
+            })),
+            ..offline(workspace, folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.workspace_is_remote()));
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    let runtime = |cx: &mut TestAppContext| label(cx, window, CARD_RUNTIME_ID);
+
+    // Connected (the offline shell) before the link said its path: the
+    // destination alone.
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+
+    // A connect's last actions, in the link's order.
+    dispatch(
+        cx,
+        Action::DaemonHostLoaded(Some(HostInfo {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            user_home: Some("/path/to/home".into()),
+        })),
+    );
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None,
+        }))),
+    );
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example · SSH port-forward, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    // Its own element, under the name, in the card.
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        ["build box", "dev@build.example · SSH port-forward"]
+    );
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example · SSH port-forward"]
+    );
+    let (card, line) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(card.contains(&line.center()), "{line:?} in {card:?}");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · SSH port-forward"]
+    );
+    // Why the port-forward: said once, by the runtime's popover.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "dev@build.example · SSH port-forward",
+            "This Workspace always uses an SSH port-forward.",
+            NO_READINGS_TEXT
+        ]
+    );
+    // Its daemon was started with HTTPS and still listens there: the
+    // popover says so under the reason, and so does the line's description.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: Some(7443),
+        }))),
+    );
+    let listens = "Its daemon still listens for HTTPS on port 7443, as it was started. Stop it on \
+                   that machine to close the port.";
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "dev@build.example · SSH port-forward",
+            "This Workspace always uses an SSH port-forward.",
+            listens,
+            NO_READINGS_TEXT
+        ]
+    );
+    assert_eq!(
+        node(cx, window, CARD_RUNTIME_ID).description(),
+        Some(
+            format!("This Workspace always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
+                .as_str()
+        )
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+
+    // HTTPS comes back: the line follows at once, and says no reason.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::Https {
+            host: "build.example".into(),
+            port: 7443,
+        })),
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · HTTPS");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example · HTTPS, connected"
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · HTTPS"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example · HTTPS", NO_READINGS_TEXT]
+    );
+
+    // The link drops: the path it had may be gone, so only the destination.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connecting"
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example", "connecting"]
+    );
+    // It connects again over the port-forward: said from the connect on.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Unreachable {
+            host: "build.example".into(),
+            port: 7443,
+        }))),
+    );
+    assert_eq!(
+        runtime(cx),
+        "Runtime: dev@build.example",
+        "not connected yet"
+    );
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · SSH port-forward"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "dev@build.example · SSH port-forward",
+            "Port 7443 on build.example cannot be reached from this computer.",
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // The link stops: nothing of the path is said.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, not connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        ["build box", "dev@build.example"]
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example", "not connected"]
+    );
+
+    // A switch: nothing of build box's path or machine is drawn, or kept,
+    // for the Workspace opened.
+    let left = shell_state(cx, &root).downgrade();
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: This computer");
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("build.example")
+            && !text.contains("port-forward")
+            && !text.contains("HTTPS")),
+        "{drawn:?}"
+    );
+    assert!(left.upgrade().is_none(), "build box's state is gone");
+    let local_state = shell_state(cx, &root);
+    local_state.read_with(cx, |state, _| {
+        assert!(!state.workspace_is_remote());
+        assert_eq!(state.model().data_path(), None);
+        assert_eq!(state.model().daemon_host(), None);
+        assert_eq!(state.repo_path_home(), std::env::home_dir());
+    });
+
+    // Back to build box: a new shell, whose link has said nothing yet.
+    stopped.set(false);
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connected"
+    );
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        assert!(state.workspace_is_remote());
+        assert_eq!(state.model().data_path(), None);
+        assert_eq!(
+            state.repo_path_home(),
+            None,
+            "its machine's home is not known yet"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The longest destination the file reads: 255 characters.
+    let destination = format!("dev@{}.example", "b".repeat(243));
+    write_list_with_far(
+        &home,
+        json!({"kind": "ssh", "destination": destination, "port": null,
+               "home": "~/.smithagents", "data_path": "port_forward", "https_port": 7443,
+               "https_listen": "0.0.0.0", "https_address": null}),
+        json!(FAR),
+    );
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), far());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+                still_listens: None,
+            }))),
+            cx,
+        )
+    });
+    let line = format!("{destination} · SSH port-forward");
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        format!("Runtime: {line}")
+    );
+    let long = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
+    // The line is cut to the card's width, not drawn past it.
+    let mut drawn = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        drawn = test_support::texts(window)
+            .iter()
+            .find(|text| text.text() == line)
+            .expect("the line is drawn")
+            .bounds();
+    })
+    .unwrap();
+    assert!(drawn.right() <= long.right(), "{drawn:?} in {long:?}");
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let short = bounds(cx, window, CARD_ID);
+    assert_eq!(long.size.height, short.size.height, "two lines either way");
+}
+
+// ---- The runtime's popover ----------------------------------------------------
+
+/// The kit's hover card: the popover opens once the pointer has rested this
+/// long on the runtime's line...
+const OPEN_DELAY: Duration = Duration::from_millis(600);
+/// ...and closes this long after the pointer has left the line and the
+/// popover.
+const CLOSE_DELAY: Duration = Duration::from_millis(300);
+/// A step of the test's clock well under either delay.
+const A_MOMENT: Duration = Duration::from_millis(50);
+
+/// What a daemon says of its machine: CPU use at `cpu` percent, 6.1 GB of
+/// memory and 120 GB of disk free, and `holds` (as the daemon writes them).
+fn machine_status(cpu: f64, holds: Value) -> LimitsStatus {
+    let period = |from: &str, to: &str| {
+        json!({"from": from, "to": to, "counted_tokens": 0, "input_tokens": 0,
+               "output_tokens": 0, "cache_creation_tokens": 0, "cache_read_tokens": 0,
+               "cost_usd": 0.0, "runs": 0})
+    };
+    serde_json::from_value(json!({
+        "at": "2026-11-28T15:04:05Z",
+        "machine": {
+            "cpu_percent": cpu,
+            "memory": {"available_bytes": 6549825126u64, "total_bytes": 17179869184u64},
+            "disks": [{"repo_id": null, "available_bytes": 128849018880u64,
+                       "total_bytes": 494384795648u64}]
+        },
+        "usage": {
+            "day": period("2026-11-28T05:00:00Z", "2026-11-29T05:00:00Z"),
+            "week": period("2026-11-23T05:00:00Z", "2026-11-30T05:00:00Z")
+        },
+        "plan": [],
+        "holds": holds
+    }))
+    .unwrap()
+}
+
+/// The daemon's hold of a queue while CPU use is at 91.3 % over 85 %.
+fn cpu_hold() -> Value {
+    json!([{"kind": "cpu", "percent": 91.3, "max_percent": 85}])
+}
+
+/// The texts of the runtime's popover, top to bottom, on a fresh frame;
+/// `None` while it is not drawn.
+fn popover(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<String>> {
+    let mut found = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.try_find(RUNTIME_INFO_ID).map(|popover| {
+            let within = popover.path().to_vec();
+            test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().starts_with(&within))
+                .map(|text| text.text().to_owned())
+                .collect()
+        });
+    })
+    .unwrap();
+    found
+}
+
+/// Lets `time` pass on the test's clock, then draws a frame.
+fn wait(cx: &mut TestAppContext, window: WindowHandle<Root>, time: Duration) {
+    cx.executor().advance_clock(time);
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Moves the pointer to the middle of the element `id`.
+fn point_at(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Moves the pointer to `at`, in the window.
+fn pointer_to(cx: &mut TestAppContext, window: WindowHandle<Root>, at: gpui_kit::Point<Pixels>) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.pointer_move(at, None, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The runtime's popover once the pointer has rested on the element `id`
+/// for the kit's delay. The pointer then leaves for the status bar, and the
+/// popover goes.
+fn rested_popover(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Vec<String> {
+    assert_eq!(popover(cx, window), None, "no popover before");
+    point_at(cx, window, id);
+    wait(cx, window, OPEN_DELAY);
+    let shown = popover(cx, window).expect("the popover shows");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None, "the popover went");
+    shown
+}
+
+/// The element `id` as the last frame drew it, on a fresh frame.
+fn node(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> gpui_kit::test::ElementSnapshot {
+    let id = id.into();
+    let mut found = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = Some(window.find(id));
+    })
+    .unwrap();
+    found.unwrap()
+}
+
+/// Presses Tab until the element `id` holds the focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    for _ in 0..40 {
+        if has_focus(cx, window, id) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id}");
+}
+
+/// Whether the runtime's line holds the focus itself; the card holds it
+/// while its line does, the line being inside it.
+fn line_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    has_focus(cx, window, CARD_RUNTIME_ID)
+}
+
+/// Whether the card holds the focus and not its line.
+fn card_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window)
+}
+
+#[gpui_kit::test]
+fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
+    let readings = [
+        "This computer",
+        "CPU 42%",
+        "Memory 6.1 GB free",
+        "Disk 120 GB free",
+    ];
+    let focus_before = shell_has_focus(cx, window);
+
+    // Nothing until the pointer has rested on the line for the kit's delay.
+    assert_eq!(popover(cx, window), None);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY - A_MOMENT);
+    assert_eq!(popover(cx, window), None, "not before the delay");
+    wait(cx, window, A_MOMENT);
+    assert_eq!(popover(cx, window).unwrap(), readings);
+    assert_eq!(
+        shell_has_focus(cx, window),
+        focus_before,
+        "it takes no focus"
+    );
+    assert!(!line_has_focus(cx, window));
+
+    // Under the card: it covers neither the name nor the card's menu button.
+    let (card, info) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, RUNTIME_INFO_ID),
+    );
+    assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+
+    // What assistive technology is given: the line's name, and what the
+    // popover adds as its description; the popover is a tooltip that says
+    // the same.
+    let line = node(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(line.role(), Some(Role::Group));
+    assert_eq!(line.label(), Some("Runtime: This computer"));
+    assert_eq!(
+        line.description(),
+        Some("CPU 42%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+    let tip = node(cx, window, RUNTIME_INFO_ID);
+    assert_eq!(tip.role(), Some(Role::Tooltip));
+    assert_eq!(tip.label(), line.description());
+
+    // While it is open it says what the daemon says now.
+    dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            "This computer",
+            "CPU 57%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The pointer crosses the gap into the popover: it stays.
+    let line = bounds(cx, window, CARD_RUNTIME_ID);
+    let info = bounds(cx, window, RUNTIME_INFO_ID);
+    pointer_to(
+        cx,
+        window,
+        point(line.center().x, (line.bottom() + info.top()) / 2.),
+    );
+    wait(cx, window, CLOSE_DELAY - A_MOMENT);
+    assert!(popover(cx, window).is_some(), "no flicker in the gap");
+    point_at(cx, window, RUNTIME_INFO_ID);
+    wait(cx, window, Duration::from_secs(2));
+    assert!(popover(cx, window).is_some(), "the pointer is on it");
+    // Leaving both closes it, after the kit's delay.
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY - A_MOMENT);
+    assert!(popover(cx, window).is_some());
+    wait(cx, window, A_MOMENT);
+    assert_eq!(popover(cx, window), None, "the pointer left");
+
+    // Escape closes one the pointer opened, wherever the focus is, and
+    // moves no focus.
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert!(popover(cx, window).is_some());
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None, "Escape closed it");
+    assert_eq!(shell_has_focus(cx, window), focus_before);
+    wait(cx, window, Duration::from_secs(2));
+    assert_eq!(popover(cx, window), None, "it stays closed");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // Tab reaches the card, then its runtime's line: the popover shows at
+    // once and the focus stays on the line; Escape closes it.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window), "the card first");
+    assert_eq!(popover(cx, window), None, "the card's own stop shows none");
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window), "then its line");
+    assert_eq!(popover(cx, window).unwrap(), readings_now(57));
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(line_has_focus(cx, window), "the focus stays on the line");
+
+    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+}
+
+/// The local popover of [`machine_status`] at `cpu` percent.
+fn readings_now(cpu: u32) -> Vec<String> {
+    vec![
+        "This computer".to_owned(),
+        format!("CPU {cpu}%"),
+        "Memory 6.1 GB free".to_owned(),
+        "Disk 120 GB free".to_owned(),
+    ]
+}
+
+#[gpui_kit::test]
+fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+
+    // A click on the line opens the card's menu, as a click anywhere on the
+    // card does, and takes no focus.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(menu_open(cx, window), "the card's menu is open");
+    assert!(!line_has_focus(cx, window));
+    // The pointer rests on the line while the menu is open: nothing shows
+    // over the menu.
+    point_at(cx, window, CARD_NAME_ID);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, Duration::from_secs(1));
+    assert!(menu_open(cx, window));
+    assert_eq!(popover(cx, window), None, "nothing over the menu");
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(
+        !line_has_focus(cx, window),
+        "the press gave the line no focus"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // The card, then its line.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // Enter and Space on the line open the card's menu; nothing shows over
+    // it, and when it closes the focus is back on the line, with the
+    // popover.
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the card's menu");
+        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: back on the line");
+        assert_eq!(popover(cx, window).unwrap(), readings_now(42), "{key}");
+    }
+
+    // Escape closes the popover only, and a second one changes nothing.
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(line_has_focus(cx, window), "the focus stays on the line");
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+
+    // Shift-Tab goes back to the card, which shows no popover; Tab comes
+    // back to the line, and the popover with it.
+    press(cx, window, "shift-tab");
+    assert!(card_has_focus(cx, window));
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // The next Tab leaves the card: the popover goes.
+    press(cx, window, "tab");
+    assert!(
+        !has_focus(cx, window, CARD_ID),
+        "the next stop is out of the card"
+    );
+    assert_eq!(popover(cx, window), None);
+}
+
+#[gpui_kit::test]
+fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let native = dark_native();
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    dispatch(
+        cx,
+        Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+    );
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+
+    // Seen without any hover: a dot in status-warn at the line's end, and
+    // the word in the line's name and the card's.
+    assert_eq!(popover(cx, window), None);
+    let (mark, line) = (
+        bounds(cx, window, CARD_RUNTIME_MARK_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(line.contains(&mark.center()), "{mark:?} in {line:?}");
+    assert_eq!((mark.size.width, mark.size.height), (px(6.), px(6.)));
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paint = Some(painted_at(window, mark.center()));
+    })
+    .unwrap();
+    assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, queue held"
+    );
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected, queue held"
+    );
+    assert_eq!(
+        node(cx, window, CARD_RUNTIME_ID).description(),
+        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+
+    // The popover's second line is the hold's sentence.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "This computer",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The hold ends: no mark.
+    dispatch(cx, Action::LimitsLoaded(machine_status(40.0, json!([]))));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    // A hold with nothing queued holds nothing yet: no mark either.
+    dispatch(cx, Action::IntentsLoaded(vec![]));
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+}
+
+#[gpui_kit::test]
+fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let native = dark_native();
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx);
+        state.dispatch(
+            Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+            cx,
+        );
+        state.dispatch(Action::LimitsLoaded(machine_status(91.3, cpu_hold())), cx);
+    });
+    frame(cx, window);
+    assert!(
+        !drawn(cx, window, CARD_RUNTIME_ID),
+        "no line in the compact card"
+    );
+
+    // The mark is on the card, and the word in its name.
+    let (mark, card) = (
+        bounds(cx, window, CARD_RUNTIME_MARK_ID),
+        bounds(cx, window, CARD_ID),
+    );
+    assert!(card.contains(&mark.center()), "{mark:?} in {card:?}");
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paint = Some(painted_at(window, mark.center()));
+    })
+    .unwrap();
+    assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected, queue held"
+    );
+    // The square is the card's node for assistive technology: a button,
+    // named as the card and described by what the popover says; the kit's
+    // button around it is not in the tree.
+    let marker = node(cx, window, CARD_MARKER_ID);
+    assert_eq!(marker.role(), Some(Role::Button));
+    assert_eq!(
+        marker.label(),
+        Some("Workspace Local, This computer, connected, queue held")
+    );
+    assert_eq!(
+        marker.description(),
+        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+    assert_eq!(node(cx, window, CARD_ID).role(), None);
+
+    // The popover is on the card itself, under it, and names the Workspace
+    // first.
+    let lines = [
+        "Local",
+        "This computer",
+        "Queue held: CPU use is at 91%",
+        "CPU 91%",
+        "Memory 6.1 GB free",
+        "Disk 120 GB free",
+    ];
+    point_at(cx, window, CARD_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), lines);
+    let info = bounds(cx, window, RUNTIME_INFO_ID);
+    assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None);
+
+    // With the keyboard: one stop, the square; the popover shows while it
+    // has the focus, and Escape closes it and leaves the focus there.
+    tab_to(cx, window, CARD_ID);
+    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    assert_eq!(popover(cx, window).unwrap(), lines);
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    // Enter and Space open the card's menu; nothing shows over it; Escape
+    // closes it and the focus is back.
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the card's menu");
+        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(has_focus(cx, window, CARD_MARKER_ID), "{key}: back on it");
+    }
+    // The next Tab leaves the card.
+    press(cx, window, "tab");
+    assert!(!has_focus(cx, window, CARD_ID));
+    assert_eq!(popover(cx, window), None);
+}
+
+#[gpui_kit::test]
+fn a_switch_shows_the_other_workspaces_readings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+
+    open_workspace(cx, window, &root, &studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(7.0, json!([]))), cx)
+    });
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), readings_now(7));
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("CPU 42%")),
+        "{drawn:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), json!(FAR));
+    // The link's last failure, as the shell reads it.
+    let stopped = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = stopped.clone();
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::Stopped {
+                    message: "SmithAgents is not installed on build box.".into(),
+                    kind: LinkErrorKind::NotInstalled,
+                })
+            })),
+            ..offline(workspace, folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    let unreachable = || {
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Unreachable {
+            host: "build.example".into(),
+            port: 7443,
+        })))
+    };
+    const FORWARD: &str = "dev@build.example · SSH port-forward";
+    const WHY: &str = "Port 7443 on build.example cannot be reached from this computer.";
+    dispatch(cx, unreachable());
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
+    let description = |cx: &mut TestAppContext| {
+        node(cx, window, CARD_RUNTIME_ID)
+            .description()
+            .map(str::to_owned)
+    };
+
+    // Held open by the keyboard's focus on the line.
+    tab_to(cx, window, CARD_ID);
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            FORWARD,
+            WHY,
+            "CPU 42%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some(
+            "Port 7443 on build.example cannot be reached from this computer. CPU 42%, Memory \
+             6.1 GB free, Disk 120 GB free"
+        )
+    );
+
+    // New readings, then a hold: shown at once.
+    dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
+    assert_eq!(popover(cx, window).unwrap()[2], "CPU 57%");
+    dispatch(
+        cx,
+        Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+    );
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            FORWARD,
+            WHY,
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+
+    // HTTPS again: no reason.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::Https {
+            host: "build.example".into(),
+            port: 7443,
+        })),
+    );
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            "dev@build.example · HTTPS",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The link drops: nothing of the machine, the hold or the path.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        ["dev@build.example", "connecting"]
+    );
+    assert_eq!(description(cx).as_deref(), Some("connecting"));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    // It connects again over the forward, before any reading.
+    dispatch(cx, unreachable());
+    dispatch(cx, Action::LimitsUnknown);
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [FORWARD, WHY, NO_READINGS_TEXT]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some("Port 7443 on build.example cannot be reached from this computer. No readings yet.")
+    );
+
+    // The link stops.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        ["dev@build.example", "not connected"]
+    );
+    assert!(line_has_focus(cx, window), "held open all along");
+
+    // A switch: nothing of build box is drawn.
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(popover(cx, window), None);
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("build.example")
+            && !text.contains("port-forward")
+            && !text.contains("CPU")
+            && !text.contains("Queue held")),
+        "{drawn:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The longest destination the file reads: 255 characters.
+    let destination = format!("dev@{}.example", "b".repeat(243));
+    write_list_with_far(
+        &home,
+        json!({"kind": "ssh", "destination": destination, "port": null,
+               "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+               "https_listen": "0.0.0.0", "https_address": null}),
+        json!(FAR),
+    );
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (
+            f32::from(MIN_WINDOW_SIZE.width),
+            f32::from(MIN_WINDOW_SIZE.height),
+        ),
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Impostor {
+                host: "build.example".into(),
+                port: 7443,
+            }))),
+            cx,
+        );
+        state.dispatch(
+            Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+            cx,
+        );
+        state.dispatch(Action::LimitsLoaded(machine_status(91.3, cpu_hold())), cx);
+    });
+    frame(cx, window);
+
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    let line = format!("{destination} · SSH port-forward");
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            line.as_str(),
+            "Port 7443 on build.example is answered by something other than this Workspace's \
+             daemon.",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    let in_the_window = |cx: &mut TestAppContext| {
+        let card = bounds(cx, window, CARD_ID);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let view = window.viewport_size();
+            assert_eq!(
+                (view.width, view.height),
+                (MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height)
+            );
+            let info = window.find(RUNTIME_INFO_ID);
+            let within = info.path().to_vec();
+            let info = info.bounds();
+            assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+            assert!(
+                info.left() >= px(0.) && info.right() <= view.width && info.bottom() <= view.height,
+                "{info:?} in {view:?}"
+            );
+            // Every line is drawn to its whole width, inside it.
+            for text in test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().starts_with(&within))
+            {
+                let drawn = text.bounds();
+                assert!(
+                    drawn.left() >= info.left() && drawn.right() <= info.right(),
+                    "{:?}: {drawn:?} in {info:?}",
+                    text.text()
+                );
+            }
+        })
+        .unwrap();
+    };
+    in_the_window(cx);
+
+    // Taller than the room under the card: still under it and in the
+    // window (it scrolls).
+    let far_host = format!("{}.example", "h".repeat(248));
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Proxied {
+                host: far_host.clone(),
+            }))),
+            cx,
+        )
+    });
+    frame(cx, window);
+    assert_eq!(
+        popover(cx, window).unwrap()[1],
+        format!(
+            "{far_host} is reached through another machine, so this Workspace uses an SSH \
+             port-forward."
+        )
+    );
+    in_the_window(cx);
+}
+
+#[gpui_kit::test]
+fn the_popover_never_shows_over_the_start_page(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // The page comes over the window while the pointer still rests where
+    // the line was: the popover goes, and stays gone.
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    assert_eq!(popover(cx, window), None);
+    wait(cx, window, Duration::from_secs(2));
+    assert_eq!(popover(cx, window), None);
+    // The page's Escape closes the page: the popover had none to take.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
 }

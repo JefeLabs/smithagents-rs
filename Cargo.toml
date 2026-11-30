@@ -31,10 +31,24 @@ rand = "0.10.4"
 # Already in the lock through other crates; the store's page tokens carry a
 # digest of the query they belong to.
 sha2 = "0.10.9"
+# The daemon's HTTPS listener (`--listen`). The provider is aws-lc-rs, named
+# where a configuration is built: the plugin host's reqwest already builds it
+# into the daemon, and `ring` (in the lock, not built) would be a second one.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+# The daemon's certificate, made in memory at each start.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# Already in the lock through axum: the HTTPS listener serves HTTP/1.1 with
+# hyper's own builder, for its request-head deadline.
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
 # The client speaks plain HTTP to 127.0.0.1 only: no TLS backend, no OS proxy settings.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream"] }
 tokio-tungstenite = "0.30.0"
 rustix = "1.1.6"
+# Already in the lock through tokio; the relay's TCP keepalive (`all` for
+# the probe count).
+socket2 = { version = "0.6.5", features = ["all"] }
 tempfile = "3.27.0"
 async-trait = "0.1.92"
 futures = "0.3.34"

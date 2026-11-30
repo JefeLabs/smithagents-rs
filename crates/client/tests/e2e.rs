@@ -35,14 +35,22 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const TEST_DEADLINE: Duration = Duration::from_secs(60);
 /// Interval of the polls on state no event reports (the lockfile, processes).
 const POLL: Duration = Duration::from_millis(25);
-/// `--idle-timeout-secs` for the tests about idle exit.
-const IDLE_TIMEOUT_SECS: &str = "1";
+/// `--idle-timeout-secs` for the tests about idle exit. The idle clock runs
+/// from the daemon's start, and a test reaches it first only after `ensure`
+/// and a health check (and opens its events stream after that): 3 s leave
+/// room for a stall before that first connection.
+const IDLE_TIMEOUT_SECS: &str = "3";
+/// The idle timeout, for the waits below.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How soon after it answered an idle daemon must be gone, lockfile and process.
-const IDLE_EXIT_WITHIN: Duration = Duration::from_secs(4);
+const IDLE_EXIT_WITHIN: Duration = Duration::from_secs(6);
 /// How long the daemon must stay up after its last client left while a turn
-/// runs: past the 1 s idle timeout and its 100 ms sampling, by when a daemon
+/// runs: past the idle timeout and its 300 ms sampling, by when a daemon
 /// that did not count the running turn would have removed its lockfile.
-const OUTLIVE_CLIENT_FOR: Duration = Duration::from_millis(1500);
+const OUTLIVE_CLIENT_FOR: Duration = Duration::from_millis(3500);
+/// How long fake-claude's turn sleeps: longer than [`OUTLIVE_CLIENT_FOR`],
+/// so the turn is still running all through it.
+const TURN_SLEEP_SECS: &str = "5";
 
 /// Bounds a whole test body, on top of the finer `within` bounds inside it.
 /// Tests resolve `daemon_bin()` before this, so a cold build of the daemon
@@ -412,7 +420,7 @@ async fn daemon_outlives_client_while_agent_working() {
         // turn would exit while no client is connected below.
         let options = fake.daemon_options(
             &["--idle-timeout-secs", IDLE_TIMEOUT_SECS],
-            &[("FAKE_CLAUDE_SLEEP", "3")],
+            &[("FAKE_CLAUDE_SLEEP", TURN_SLEEP_SECS)],
         );
         let client = ensure(&home, bin, &options).await;
         // Until the turn runs, this connection is what keeps the daemon up.
@@ -429,8 +437,8 @@ async fn daemon_outlives_client_while_agent_working() {
         .await;
         assert_eq!(client.health().await.unwrap().running_agents, 1);
 
-        // fake-claude now sleeps for 3 s before it exits; meanwhile no client
-        // is connected at all.
+        // fake-claude now sleeps before it exits; meanwhile no client is
+        // connected at all.
         drop(events);
         drop(client);
         let left = Instant::now();
@@ -514,9 +522,10 @@ async fn idle_daemon_exits_after_timeout() {
             );
             tokio::time::sleep(POLL).await;
         }
-        // It could not have been idle for 1 s before it was asked to start.
+        // It could not have been idle for the whole timeout before it was
+        // asked to start.
         assert!(
-            asked.elapsed() >= Duration::from_secs(1),
+            asked.elapsed() >= IDLE_TIMEOUT,
             "exited {:?} after the start, before its idle timeout",
             asked.elapsed()
         );

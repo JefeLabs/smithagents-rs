@@ -181,9 +181,11 @@ certificate. [decided]
   (always the port-forward; the daemon opens no network port).
 - Limits: a name is 1 to 60 characters after trimming. A destination is 1 to
   255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -` and does not start with
-  `-`, so it can never be read as an option of `ssh`. A remote home is
-  absolute or starts with `~/`, at most 1024 characters, with no single
-  quote and no line break. Ports are 1 to 65535.
+  `-`, so it can never be read as an option of `ssh`; with an `@`, neither
+  the user nor the host is empty, and the host does not start with `-`. A
+  remote home is absolute or starts with `~/`, at most 1024 characters,
+  with no single quote, no backslash, no `!` and no line break. Ports are 1 to
+  65535.
 - An entry of a `kind` this version does not know is kept in the file as it
   is and listed as "Needs a newer SmithAgents". A key this version does not
   know, at the top, on an entry or inside its `runtime`, is kept and written
@@ -331,7 +333,60 @@ and "Cancel"; Cancel is the default.
   router, the same token check. A handshake gets 10 seconds; at most 128
   TLS connections are open at once and further ones are closed. When the
   address cannot be bound the daemon exits with the new code 4 and
-  `smithagentsd: could not listen on <ip>:<port>: <reason>`.
+  `smithagentsd: could not listen on <ip>:<port>: <reason>`; when the address
+  is in use, the reason starts with `address in use: ` before the system's
+  sentence, a word of the daemon's own that the app reads to say "port in
+  use" (any other exit 4 is "did not start") [ruled at Task 2's review, done
+  in Task 5].
+- Anyone who can reach that port can open a connection, so one without the
+  token is kept short [ruled at Task 2's review]:
+  - each request head (its request line and headers) must arrive within
+    10 seconds: the first after the handshake, and each later one on a
+    connection kept alive. The events WebSocket, once open, is not cut by
+    it;
+  - every request that does not carry the valid token is answered with
+    `Connection: close`, whatever the answer, and its connection is closed:
+    it is decided from the request, by the same check the routes use. A
+    request with the token keeps its connection;
+  - the same CORS as the loopback port [ruled at Task 3's review,
+    reversing Task 2's]: the app's pages are browsers behind the relay, and
+    a browser's preflight carries no token, so it is answered as on
+    loopback and then its connection is closed, as every request without
+    the token is; the page's real request comes on a new connection. The
+    loopback port keeps its CORS and its answers exactly;
+  - one peer holds at most 32 of the 128 connections, counted by its IPv4
+    address or by its IPv6 /64 (an IPv4 address written as IPv6 counts as
+    the IPv4 address), so it takes four of them to fill the listener; when
+    either limit refuses a connection the daemon logs one warning, naming
+    no peer, at most once a minute;
+  - HTTP/1.1 only: no HTTP/2 is spoken on that port;
+  - a connection's read buffer holds at most 64 KiB (hyper's default is
+    about 400 KB): a request head longer than that is refused with 431 and
+    its connection closed; a body streams through it;
+  - no session tickets and no resumption: every connection is a full
+    handshake, so a client checks the certificate's fingerprint each time,
+    and no stranger's session is kept.
+  Without these a peer without the token could finish 128 handshakes and
+  then hold every connection for as long as it liked. With them a
+  connection without the token lives at most its handshake and one request
+  head, 20 seconds. Four IPv4 addresses, or four IPv6 /64 networks, can
+  still fill the 128 connections by reconnecting all the time, and one
+  IPv6 customer's /56 holds 256 /64s. What survives that is what is
+  already open: requests in flight and the events socket (a pooled
+  connection left idle is closed at 10 seconds anyway). The later tasks
+  must make two things true: a TLS connection closed at accept counts as
+  "HTTPS cannot be reached" when the path is chosen at connect, so the
+  link takes the SSH port-forward; and a link already on HTTPS whose new
+  connections are refused falls back to the SSH port-forward at its next
+  reconnect. The cost: an honest but very slow client is cut when a
+  request head takes more than 10 seconds.
+- On both listeners, the daemon pings each events socket every 20 seconds
+  and closes one from which no frame of any kind (a pong, a ping, a
+  message) has come for 45 seconds [ruled at Task 2's review]: a client
+  that vanished without closing (a laptop asleep, a changed network) then
+  stops holding the idle exit, its address's share and, on the HTTPS
+  port, a slot. The app's client reads its events stream all the time, and
+  so answers the pings.
 - **The certificate** is made at every start and kept in memory only: an
   ECDSA P-256 key and a self-signed certificate. Nothing is written to disk,
   so "the daemon persists no credential" holds without an exception. Its
@@ -379,8 +434,15 @@ carried to the daemon one of two ways:
   certificate. Names, dates and the system's root certificates play no part.
   Bytes are copied only after that. A certificate that does not match closes
   the connection before one byte of the request is sent.
-- **Port-forward**: a plain TCP connection to the local end of `ssh -N -L
-  127.0.0.1:<F>:127.0.0.1:<P>`, which the link runs and owns.
+- **Port-forward**: a plain connection to the local end of `ssh -N -L
+  <socket>:127.0.0.1:<P>`, which the link runs and owns. The local end is a
+  Unix-domain socket in a fresh folder that only this user can enter, so no
+  other program on this computer can stand in for it and receive the token
+  (a loopback port could be taken while `ssh` signs in). The forward never
+  uses the owner's shared SSH connection (`ControlMaster=no`,
+  `ControlPath=none`): a shared master would keep the forward after the
+  link let it go. It therefore signs in on a connection of its own. The SSH
+  paths are Unix only.
 
 The native client and the chat pages therefore reach a remote daemon exactly
 as they reach a local one: `http://127.0.0.1:<R>` and the token in the
@@ -402,11 +464,18 @@ default), with the owner's own configuration, keys, agent and known hosts.
   -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] --
   <destination> <command>`. `BatchMode` means `ssh` never asks anything: a
   key that needs a passphrase must be in the agent. Host-key checking is
-  left as the owner configured it; the app never weakens it.
+  left as the owner configured it; the app never weakens it. A command (the
+  check, the start) adds `-o ClearAllForwardings=yes`, so the owner's
+  `LocalForward`, `RemoteForward` and `DynamicForward` are not set up for
+  it; the port-forward does not (it would clear its own `-L`), so those
+  apply to its connection. [as built, B1 plan 2's wave]
 - A remote command is `sh -c '<script>' <arguments>`. The scripts are
-  constants in the client crate, written for POSIX `sh`. One function
-  quotes every argument and refuses a value with a single quote or a line
-  break. No secret is ever an argument: the token only travels from the
+  constants in the client crate, written for POSIX `sh`, one line each. One
+  function quotes every argument and refuses a value with a single quote, a
+  backslash, a `!` or a line break: without them, POSIX shells, `csh`,
+  `tcsh` and `fish` (the owner's login shell reads the command line first;
+  `csh` and `tcsh` read `!` as a history event even inside single quotes)
+  read the same words. The scripts hold none of these either. No secret is ever an argument: the token only travels from the
   remote to the app, on standard output, and that output is never logged.
 - The operations, each one `ssh` call:
 
@@ -418,7 +487,7 @@ default), with the owner's own configuration, keys, agent and known hosts.
 | copy | unpacks a tar stream from standard input into `<home>/bin.new` and runs its `--version` | none; fails after 60 s without progress |
 | activate | stops a running daemon, moves `bin.new` to `bin`, starts the daemon | 45 s |
 | log | the last 200 lines of `run/daemon.log` | 20 s |
-| forward | `-N -o ExitOnForwardFailure=yes -L …`, held open | lives with the link |
+| forward | `-N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none -L <socket>:127.0.0.1:<port>`, held open | lives with the link |
 
 - **check** prints one `key=value` per line; lines before
   `smithagents_check=1` are ignored, so a login script that prints
@@ -447,11 +516,15 @@ lock=<the lockfile's one line of JSON>
   with `--listen <https_listen>:<https_port>` unless the Workspace always
   uses the port-forward. Output goes to `run/daemon.log` (moved to
   `daemon.log.1` first when over 10 MB), input comes from `/dev/null`, and
-  the process is put in the background so it outlives the SSH session. It
+  the process is put in the background so it outlives the SSH session (it
+  gets no SIGHUP because `ssh -T` gives the session no terminal; `nohup`
+  does not protect it, the daemon handling SIGHUP itself). A daemon of the
+  home that already runs is answered at once, and nothing is started. It
   gets the `PATH` of the owner's login shell (`$SHELL -lc`), which is the
   `PATH` the check used to look for `claude`. It prints `started=1` and
-  `lock=…`, or `started=0`, the exit code if the daemon ended, and the log's
-  last 20 lines. Starting is always safe: a second daemon for a home exits
+  `lock=…`, or `started=0`, the exit code of what ended (the daemon, or the
+  command that could not make `run/`) and the log's last 20 lines; no exit
+  code means a daemon still starting after 10 s. Starting is always safe: a second daemon for a home exits
   with code 3, and the script then reads the first one's lockfile.
 
 ### Connecting, every time
@@ -466,9 +539,15 @@ What is kept, and what is read:
 
 The sequence the link runs for an SSH runtime:
 
-1. **Again, if possible.** If this link was connected before, ask
-   `/v1/health` through the relay as it stands (5 s). The same pid answering
-   means the daemon is still there: go to step 6 with no SSH.
+1. **Again, if possible.** If this link was connected before over HTTPS,
+   ask `/v1/health` through the relay as it stands (5 s). The same pid
+   answering means the daemon is still there (the certificate proves it):
+   go to step 6 with no SSH. Over a port-forward nothing proves who answers
+   the remote's port: when the daemon is gone, any process on that machine
+   can take its port and answer as it did. So the link checks first (one
+   SSH call), carrying nothing meanwhile, and keeps the forward only when
+   the lockfile names the same pid at the same port; else it goes on from
+   step 4 with that lockfile.
 2. **Check** over SSH.
 3. **Decide** from the check:
    - no daemon, or `unusable`: stop with "not installed" (the link does not
@@ -490,8 +569,11 @@ The sequence the link runs for an SSH runtime:
    port-forward. The port is the one the running daemon reports, so a
    changed setting takes effect when the daemon next starts.
 6. **Health** through the relay: the pid must be the lockfile's, and the
-   version and protocol this app's. Then the snapshot and the event
-   subscription, as today.
+   version and protocol this app's. On HTTPS, a failure tries the
+   port-forward. When that fails too with an answer or a closed connection
+   (a daemon that restarted after the check has a new token and new ports),
+   the lockfile is read again once, from step 2. Then the snapshot and the
+   event subscription, as today.
 
 **When the fingerprint changes.** It changes with every start of the
 daemon, like the token, and that is the normal case: step 1 fails, and step
@@ -504,7 +586,8 @@ the card says so.
 
 Each SSH operation is its own SSH connection, about a second each: a
 connect costs one (check) or two (check and start), plus the forward when
-it is used.
+it is used. A reconnect costs none over HTTPS, and one (the check) on a
+forward that is kept.
 
 ### Where the daemon comes from
 
@@ -550,7 +633,14 @@ machine, or from other code, is removed there and reported, so a stale
 folder cannot be installed.
 
 Needed on the remote: an SSH server, `sh` with the usual POSIX commands, and
-`tar`. The check reports a missing `tar`.
+`tar`. The check reports a missing `tar`. `/bin/sh` may be bash, dash,
+ksh93, zsh or busybox's (Alpine), and the login shell any of those, `fish`,
+`csh` or `tcsh`. A running daemon is known by its name: the line of
+`/proc/<pid>/comm` where that can be read (Linux, busybox's whose `ps` has
+no `-p`), else `ps -p <pid> -o comm=` (macOS). Where `/bin/sh` is zsh, the
+start cannot watch the daemon it launched (its `jobs -p` prints a job line,
+not a pid): a daemon that ends at once is then "still starting" for its
+10 s, not "did not start" with its exit code.
 
 ### Install, upgrade, restart
 
@@ -630,7 +720,7 @@ repository. [decided] Nothing about META changes here.
 | | What happens |
 |---|---|
 | The daemon | keeps working: turns run, the queue advances, messages are stored. It never learns the app is gone except by its client count. |
-| The link | the event stream ends; it reports "Reconnecting" and runs "Connecting, every time" with a delay that doubles from 0.5 s to 30 s |
+| The link | the event stream ends; it reports "Reconnecting" and runs "Connecting, every time" with a delay that doubles from 0.5 s to 30 s (after a refused key or an unknown host key, from 30 s to 10 minutes) |
 | The banner and the status bar | "Reconnecting to build box…", with the last failure on a second line, such as "SSH to dev@build.example failed: Connection timed out" |
 | The panes | keep the last lists; the card's dot shows reconnecting; a command answers "Not connected to the daemon" |
 | A chat page | shows its own lost-connection state and asks again at the same address |
@@ -662,10 +752,11 @@ An upgrade is never automatic. [my call]
 
 | When | Sentence | Then |
 |---|---|---|
-| `ssh` cannot be started | The ssh program was not found on this computer. | no retry |
+| `ssh` is not found | The ssh program was not found on this computer. | no retry |
+| `ssh` is there but cannot be started (not executable, too many open files) | SSH to dev@build.example failed: ssh could not be started: `<the system's reason>` | retried by the link |
 | `ssh` exits 255 | SSH to dev@build.example failed: `<the last line ssh printed>` | retried by the link |
-| …and that line is a host-key failure | adds: Run "ssh dev@build.example" once in a terminal to accept that machine's host key. | |
-| …or a permission failure | adds: SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh dev@build.example" works in a terminal without asking anything. | |
+| …and that line is a host-key failure | adds: Run "ssh dev@build.example" once in a terminal to accept that machine's host key. | retried, the wait doubling from 30 s to 10 minutes (as built, B1 plan 2's wave: a machine may ban a computer that keeps trying) |
+| …or a permission failure | adds: SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh dev@build.example" works in a terminal without asking anything. | retried, the wait doubling from 30 s to 10 minutes (as built, the same) |
 | no answer within the limit | SSH to dev@build.example did not answer in time. | retried |
 | no `smithagents_check=1` in the answer | dev@build.example answered, but SmithAgents could not run its check there. It needs a POSIX sh on that machine. | no retry |
 | no daemon there | SmithAgents is not installed on build box. | "Install…" |
@@ -767,8 +858,9 @@ Worth a test, because easy to miss:
 - The HTTPS port closed: the link uses the port-forward and says why. The
   port answered by another TLS server: the same, and the token never
   reaches that server.
-- A destination that starts with `-`, and a home with a single quote, are
-  refused in the form and again in the client crate.
+- A destination that starts with `-` (or whose host does), and a home with
+  a single quote, a backslash or a `!`, are refused in the form and again in
+  the client crate.
 - A check answer with lines of noise before the marker parses; one without
   the marker is "could not run its check".
 - A lockfile whose pid is alive but belongs to another program reads as not
@@ -787,7 +879,8 @@ Worth a test, because easy to miss:
 
 ## Compatibility
 
-- **`PROTOCOL` does not change** (4 on `main`). The lockfile's `tls` and
+- **`PROTOCOL` does not change** (it is `main`'s: 4 when this was written,
+  5 when the remote daemon merged). The lockfile's `tls` and
   health's `host` are fields an older peer ignores or defaults. No route
   changes.
 - **No database migration.** A Workspace's name and how to reach it are the
@@ -874,8 +967,8 @@ Three plans, in this order. Each leaves working software.
 9. The install copies a bundle and never builds or downloads. Until
    releases exist the owner supplies the daemon for Linux; a remote of the
    app's own kind needs nothing.
-10. The remote needs `sh` and `tar`. `csh` as a login shell and Windows are
-    not supported.
+10. The remote needs `sh` and `tar` (see "Where the daemon comes from" for
+    the shells). Windows is not supported.
 11. A remote daemon never exits when idle. It is not a service: after the
     machine restarts, the next connect starts it.
 12. The link starts a stopped daemon by itself, and never installs,

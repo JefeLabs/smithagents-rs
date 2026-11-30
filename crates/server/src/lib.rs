@@ -19,4 +19,5 @@ pub mod service;
 pub mod store;
 #[cfg(test)]
 mod test_log;
+pub mod tls;
 pub mod ui_stream;

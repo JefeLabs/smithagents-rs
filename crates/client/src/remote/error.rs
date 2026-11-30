@@ -1,0 +1,233 @@
+//! What can go wrong on the way to a remote daemon.
+//!
+//! The app's sentences (with the Workspace's name and the destination) are
+//! made from these by the app; the `Display` texts here are for logs. No
+//! variant carries the daemon's token, a fingerprint, or what `ssh` printed
+//! on its standard output.
+
+use smithagents_core::daemon::DaemonVersion;
+
+/// Why reaching a remote daemon failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteError {
+    /// The `ssh` program could not be started.
+    #[error("the ssh program could not be started")]
+    SshMissing,
+    /// `ssh` exited 255 (it could not connect, or the remote's shell could
+    /// not run the command), or was ended by a signal: the last line it
+    /// printed on stderr, cleaned and bounded (see [`super::Ssh::run`]).
+    #[error("ssh failed: {last_line}")]
+    SshFailed { last_line: String },
+    /// No answer within the call's limit; the call was killed.
+    #[error("ssh did not answer in time")]
+    SshTimedOut,
+    /// The machine answered, but not with the check's marker: it has no
+    /// POSIX sh to run it.
+    #[error("the check could not run on that machine")]
+    NoCheck,
+    /// No daemon in the home there.
+    #[error("the daemon is not installed there")]
+    NotInstalled,
+    /// A daemon is there, but it cannot run or say its version.
+    #[error("the daemon there cannot be used")]
+    Unusable,
+    #[error("the daemon there is older ({} protocol {})", .running.version, .running.protocol)]
+    Older {
+        running: DaemonVersion,
+        needed: DaemonVersion,
+    },
+    #[error("the daemon there is newer ({} protocol {})", .running.version, .running.protocol)]
+    Newer {
+        running: DaemonVersion,
+        needed: DaemonVersion,
+    },
+    /// No daemon started: the exit code of what ended, and the log's last
+    /// lines (cleaned and bounded). What ended is the daemon, before it
+    /// wrote its lockfile, or the command that could not prepare its folder
+    /// (its own message is then the last line). `exit` is None only when no
+    /// lockfile came within the start's 10 s and the daemon had not ended:
+    /// one still starting, which a later start finds.
+    #[error("the daemon did not start")]
+    DidNotStart { exit: Option<i32>, log: Vec<String> },
+    /// The daemon exited 4: its HTTPS port is taken there.
+    #[error("port {port} is already in use there")]
+    PortInUse { port: u16 },
+    /// Health failed on both paths, this many times in a row.
+    #[error("the daemon is not answering ({in_a_row} in a row)")]
+    NotAnswering { in_a_row: u32 },
+    /// The port-forward's `ssh` ended, or was not ready in time: the last
+    /// line it printed, as for [`RemoteError::SshFailed`].
+    #[error("the SSH port-forward failed: {last_line}")]
+    ForwardFailed { last_line: String },
+    /// An answer that does not read as the contract says (a lock line that
+    /// is not JSON). The text says what was wrong, never what was answered:
+    /// an answer can hold the token.
+    #[error("the answer could not be read: {0}")]
+    BadAnswer(String),
+}
+
+/// How the last line of `ssh` begins when the remote's host key is not the
+/// one in the owner's known hosts, or is not known at all. OpenSSH prints
+/// `Host key verification failed.` as its last line in both cases; the
+/// banner `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @`
+/// comes before it, and is the last line only of an output cut short.
+const HOST_KEY_FAILURES: [&str; 2] = [
+    "Host key verification failed",
+    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+];
+
+/// How the last line of `ssh` begins when no key or method was accepted:
+/// `<user>@<host>: Permission denied (publickey).` (an older OpenSSH leaves
+/// out `<user>@<host>: `). The methods in parentheses tell it from a remote
+/// command's own `<path>: Permission denied`.
+const PERMISSION_FAILURE: &str = "Permission denied (";
+
+impl RemoteError {
+    /// Whether the link tries again with backoff: a failure of SSH, of the
+    /// forward or of the answer may pass; the others need the owner.
+    pub fn retried(&self) -> bool {
+        matches!(
+            self,
+            Self::SshFailed { .. }
+                | Self::SshTimedOut
+                | Self::NotAnswering { .. }
+                | Self::ForwardFailed { .. }
+                | Self::BadAnswer(_)
+        )
+    }
+
+    /// An [`RemoteError::SshFailed`] whose line begins, after any
+    /// `<word>: ` lead, with one of [`HOST_KEY_FAILURES`].
+    pub fn host_key_failure(&self) -> bool {
+        self.ssh_message()
+            .is_some_and(|m| HOST_KEY_FAILURES.iter().any(|text| m.starts_with(text)))
+    }
+
+    /// An [`RemoteError::SshFailed`] whose line begins, after any
+    /// `<word>: ` lead, with [`PERMISSION_FAILURE`].
+    pub fn permission_failure(&self) -> bool {
+        self.ssh_message()
+            .is_some_and(|m| m.starts_with(PERMISSION_FAILURE))
+    }
+
+    fn ssh_message(&self) -> Option<&str> {
+        match self {
+            Self::SshFailed { last_line } => Some(message(last_line)),
+            _ => None,
+        }
+    }
+}
+
+/// The message of one of `ssh`'s lines: without the `@` and spaces of a
+/// banner around it, and without one lead such as `ssh: `,
+/// `dev@build.example: ` or `WARNING: ` (a word, then a colon and a space).
+fn message(line: &str) -> &str {
+    let line = line.trim_matches(|c: char| c == '@' || c.is_whitespace());
+    match line.split_once(": ") {
+        Some((lead, rest)) if !lead.is_empty() && !lead.contains(char::is_whitespace) => {
+            rest.trim_start()
+        }
+        _ => line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(line: &str) -> RemoteError {
+        RemoteError::SshFailed {
+            last_line: line.into(),
+        }
+    }
+
+    // The lines below are the texts OpenSSH prints, quoted from its sources
+    // and documentation, not from a run of ssh.
+
+    #[test]
+    fn a_host_key_failure_is_known_by_its_line() {
+        for line in [
+            "Host key verification failed.",
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+        ] {
+            let e = failed(line);
+            assert!(e.host_key_failure() && !e.permission_failure(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_permission_failure_is_known_by_its_line() {
+        for line in [
+            "dev@build.example: Permission denied (publickey).",
+            "dev@build.example: Permission denied (publickey,password,keyboard-interactive).",
+            "dev@[2001:db8::1]: Permission denied (publickey).",
+            "Permission denied (publickey).",
+        ] {
+            let e = failed(line);
+            assert!(e.permission_failure() && !e.host_key_failure(), "{line}");
+        }
+    }
+
+    #[test]
+    fn other_lines_are_neither() {
+        for line in [
+            "ssh: connect to host build.example port 22: Connection refused",
+            "ssh: connect to host build.example port 22: Operation timed out",
+            "ssh: Could not resolve hostname build.example: nodename nor servname provided, or not known",
+            "Connection closed by 192.0.2.1 port 22",
+            "kex_exchange_identification: read: Connection reset by peer",
+            "/path/to/home/.smithagents/run: Permission denied",
+            "sh: line 1: Permission denied (publickey): command not found",
+            "the words Host key verification failed later in a line",
+            "",
+        ] {
+            let e = failed(line);
+            assert!(!e.host_key_failure() && !e.permission_failure(), "{line}");
+        }
+        // Only an SSH failure is either.
+        let forward = RemoteError::ForwardFailed {
+            last_line: "Host key verification failed.".into(),
+        };
+        assert!(!forward.host_key_failure() && !forward.permission_failure());
+    }
+
+    #[test]
+    fn transient_failures_are_retried_and_the_owners_are_not() {
+        let v = DaemonVersion {
+            version: "0.1.0".into(),
+            protocol: 4,
+        };
+        for e in [
+            failed("x"),
+            RemoteError::SshTimedOut,
+            RemoteError::NotAnswering { in_a_row: 3 },
+            RemoteError::ForwardFailed {
+                last_line: "x".into(),
+            },
+            RemoteError::BadAnswer("x".into()),
+        ] {
+            assert!(e.retried(), "{e:?}");
+        }
+        for e in [
+            RemoteError::SshMissing,
+            RemoteError::NoCheck,
+            RemoteError::NotInstalled,
+            RemoteError::Unusable,
+            RemoteError::Older {
+                running: v.clone(),
+                needed: v.clone(),
+            },
+            RemoteError::Newer {
+                running: v.clone(),
+                needed: v,
+            },
+            RemoteError::DidNotStart {
+                exit: Some(1),
+                log: vec![],
+            },
+            RemoteError::PortInUse { port: 7443 },
+        ] {
+            assert!(!e.retried(), "{e:?}");
+        }
+    }
+}

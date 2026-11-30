@@ -11,7 +11,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// route or event type the other side relies on, a new variant of an enum on
 /// the wire, a field that is no longer optional, a changed meaning. A field
 /// the older side can ignore or default does not need it.
-pub const PROTOCOL: u32 = 6;
+///
+/// 6: the agent's environment (`[agent_env]` of `secrets.toml` in the
+/// secrets overview and the check request). 7: an intent's origin in two
+/// kinds (a feedback submission or a plugin record), and an agent started
+/// from a local branch (`base` on `POST /v1/agents`). Two branches each
+/// raised 5 to 6, so git merged the line as one edit and left 6: when two
+/// branches meet, the number is one more than the higher of theirs.
+pub const PROTOCOL: u32 = 7;
 
 pub mod agent;
 pub mod daemon;

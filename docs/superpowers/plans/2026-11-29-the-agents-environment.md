@@ -43,7 +43,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   | the file cannot be used | `the agent's environment could not be put together: secrets.toml cannot be used: REASON. See Settings, Secrets.` |
   | an intent's start | `last_start_error`: `could not start the agent: ` and the sentence above |
   | a polish pass | `polish pass N could not start: ` and the sentence above |
-  | the file, a name breaks the rule | REASON `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _`; the log's class `an agent variable's name is not valid` |
+  | the file, a name breaks the rule | REASON `agent_env.NAME: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)` (not plan 1's `agent_env.NAME: a variable's name is …`, which an entry whose `env` names no variable keeps: the coordinator's ruling of 2026-11-29); the log's class `an agent variable's name is not valid` |
   | the file, a reserved name | REASON `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`; the log's class `an agent variable's name is reserved` |
   | the file, a 65th variable | REASON `agent_env has more than 64 variables`; the log's class the same (it names nothing the owner wrote) |
   | masking | `[NAME]` |
@@ -187,7 +187,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
           ("[agent_env]\nLD_PRELOAD = { env = \"X\" }\n", "agent_env.LD_PRELOAD: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)"),
           ("[agent_env]\nDYLD_INSERT_LIBRARIES = { env = \"X\" }\n", "agent_env.DYLD_INSERT_LIBRARIES: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)"),
           ("[agent_env]\nSMITHAGENTS_HOME = { env = \"X\" }\n", "agent_env.SMITHAGENTS_HOME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)"),
-          ("[agent_env]\n\"1X\" = { env = \"X\" }\n", "agent_env.1X: a variable's name is a letter or _, then up to 127 letters, digits or _"),
+          ("[agent_env]\n\"1X\" = { env = \"X\" }\n", "agent_env.1X: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)"),
           ("[agent_env]\nGH_TOKEN = \"literal-5ecret\"\n", "agent_env.GH_TOKEN must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }"),
       ] {
           let err = parse(text).unwrap_err();

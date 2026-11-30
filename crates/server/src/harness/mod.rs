@@ -13,14 +13,20 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
-/// Everything needed to run a single turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::secrets::AgentEnv;
+
+/// Everything needed to run a single turn. Its `Debug` shows the names of
+/// `env`, never a value.
+#[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub prompt: String,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
     pub system_prompt_append: Option<String>,
+    /// The variables the agent's process is given, over what it inherits
+    /// from the daemon (`child_env::agent_process_env` says what that is).
+    pub env: AgentEnv,
 }
 
 /// Normalized event emitted while a turn runs.
@@ -82,7 +88,8 @@ pub enum HarnessError {
     },
 }
 
-/// A single non-streaming run whose answer must match a JSON schema.
+/// A single non-streaming run whose answer must match a JSON schema. Its
+/// `Debug` shows the names of `env`, never a value.
 ///
 /// A structured run reads only inside `cwd`: the program's tools refuse a
 /// path outside that folder at once, without asking, whatever the prompt or
@@ -98,6 +105,8 @@ pub struct StructuredRequest {
     pub system_prompt_append: Option<String>,
     pub allowed_tools: Vec<String>,
     pub timeout: Duration,
+    /// As [`TurnRequest::env`].
+    pub env: AgentEnv,
 }
 
 #[derive(Debug, Clone, PartialEq)]

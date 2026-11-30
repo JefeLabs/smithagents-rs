@@ -670,6 +670,27 @@ async fn resolving_the_dependency_starts_the_dependent() {
     );
 }
 
+// A queued intent whose start failed for the agent's environment starts
+// once a check, a write or a changed file finds it resolving, with no other
+// call: a change of the secrets wakes the scheduler.
+#[tokio::test]
+async fn a_change_of_the_secrets_alone_wakes_the_scheduler() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let x = f.intent("dependent", &[base.id]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    // It could start now, but nothing that wakes the scheduler happened.
+    f.mark_resolved(base.id).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+
+    f.bus.publish(EventKind::SecretsUpdated {});
+
+    let sent = f.wait_sent(x.id).await;
+    assert_eq!(f.agent(sent.agent_id.unwrap()).await.intent_id, Some(x.id));
+}
+
 // -------------------------------------------------------------------- limit
 
 #[tokio::test]
@@ -1039,16 +1060,21 @@ async fn a_panicking_start_does_not_stop_the_scheduler() {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            panic!("test start panic");
+            panic!("test start panic holding ghx-queue-5ecret");
         }
     })));
     f.mark_resolved(base.id).await;
+    let log = Logged::capture();
 
     // This pass's start panics.
     f.sched().run_pass().await;
     assert_eq!(panics.load(Ordering::SeqCst), 0);
     assert_eq!(f.state(q.id).await, IntentState::Queued);
     assert!(f.all_agents().await.is_empty());
+    // A panic's message can hold anything the start held: the log says only
+    // that the pass panicked.
+    assert_eq!(log.lines("queue pass panicked"), 1);
+    assert_eq!(log.lines("5ecret"), 0);
 
     // The scheduler still runs (and the locks the pass held are free): a
     // later kick starts the intent.

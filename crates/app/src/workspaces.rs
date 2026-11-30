@@ -5,7 +5,11 @@
 //!   "last_opened": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
 //!   "workspaces": [
 //!     { "id": "local", "name": "Local", "runtime": { "kind": "local" } },
-//!     { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } } ] }
+//!     { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } },
+//!     { "id": "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d", "name": "build box",
+//!       "runtime": { "kind": "ssh", "destination": "dev@build.example", "port": null,
+//!                    "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+//!                    "https_listen": "0.0.0.0", "https_address": null } } ] }
 //! ```
 //!
 //! - The entry `local` always exists and cannot be removed. It is the
@@ -19,9 +23,20 @@
 //! - A name is 1 to [`MAX_NAME_CHARS`] characters after trimming and is
 //!   stored trimmed (the form that takes it checks it). Names need not be
 //!   unique.
+//! - A runtime is `local` (this computer) or `ssh` (another machine,
+//!   [`SshRuntime`]). An `ssh` entry holds what its keys say and nothing
+//!   else: each value is checked as it is read, as the form checks it (a
+//!   destination and a home by the client's own parsers, ports 1 to 65535).
+//!   `port` and `https_address` may be `null` or left out. One with a value
+//!   that does not pass, or a blank name, is kept exactly as read
+//!   ([`Entry::Unreadable`]), as an entry of a newer kind is: a later
+//!   version may write a value this one refuses, and the owner's other
+//!   Workspaces must not be lost for it. It is never opened or edited, and
+//!   nothing of it reaches `ssh`; it may be removed.
 //! - An entry whose `runtime.kind` this version does not know is kept exactly
 //!   as read ([`Entry::Newer`]) and written back unchanged. It is never opened
-//!   and never edited; it may be removed.
+//!   and never edited; it may be removed. An older SmithAgents that knows
+//!   only `local` keeps an `ssh` entry the same way.
 //! - A key this version does not know, at the top of the file, on an entry
 //!   of a known kind or inside its `runtime`, is kept and written back in its
 //!   place: a newer app, or the owner by hand, may have put it there. An
@@ -40,6 +55,8 @@
 //!   the app home's lock, [`crate::app_lock`]). Another reads it as always
 //!   but never writes it ([`WorkspacesStore::read_only`]).
 //! - Nothing in the file is a secret: no token, fingerprint, password or key.
+//!   A daemon on another machine has its token and its certificate's
+//!   fingerprint read over SSH at each connect, never written here.
 //! - Like every other file of this app in the app home, the list and the
 //!   folder are named `app-…`. The app home may be shared with another tool
 //!   that keeps a `workspaces.json` or a `workspaces/` there: the app never
@@ -52,11 +69,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use smithagents_client::remote::{
+    parse_address, Destination, HttpsListen, RemoteConfig, RemoteHome,
+};
 use uuid::Uuid;
 
 /// The name `local` gets when the list starts over or the file lacks it.
@@ -74,15 +95,33 @@ pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this compu
      Changes to the list of Workspaces are not saved in this window.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
+/// Where the daemon of a new Workspace on another machine keeps its home there.
+pub const DEFAULT_REMOTE_HOME: &str = "~/.smithagents";
+/// The port of a new Workspace's HTTPS listener on the other machine.
+pub const DEFAULT_HTTPS_PORT: u16 = 7443;
+/// The address a new Workspace's HTTPS listener binds on the other machine.
+pub const DEFAULT_HTTPS_LISTEN: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 const VERSION: u64 = 1;
 const LOCAL_ID: &str = "local";
 const LOCAL_KIND: &str = "local";
+const SSH_KIND: &str = "ssh";
 /// The keys this version reads and writes: of the file, of an entry of a
-/// known kind and of its `runtime`. Any other is kept ([`Unknown`]).
+/// known kind and of its `runtime` (of each kind). Any other is kept
+/// ([`Unknown`]).
 const FILE_KEYS: [&str; 3] = ["version", "last_opened", "workspaces"];
 const ENTRY_KEYS: [&str; 3] = ["id", "name", "runtime"];
 const RUNTIME_KEYS: [&str; 1] = ["kind"];
+const SSH_RUNTIME_KEYS: [&str; 8] = [
+    "kind",
+    "destination",
+    "port",
+    "home",
+    "data_path",
+    "https_port",
+    "https_listen",
+    "https_address",
+];
 /// The folder, in the app home, that holds every Workspace's folder but `local`'s.
 const WORKSPACES_FOLDER: &str = "app-workspaces";
 
@@ -150,6 +189,123 @@ impl From<WorkspaceId> for String {
 pub enum Runtime {
     /// On this computer, with the Workspace's folder as its home.
     Local,
+    /// On another machine, reached with `ssh`.
+    Ssh(SshRuntime),
+}
+
+impl Runtime {
+    /// Whether `other` runs in the same kind of place: a Workspace never
+    /// moves from one to the other.
+    fn same_kind(&self, other: &Runtime) -> bool {
+        matches!(
+            (self, other),
+            (Runtime::Local, Runtime::Local) | (Runtime::Ssh(_), Runtime::Ssh(_))
+        )
+    }
+}
+
+/// How the app reaches the daemon of an SSH Workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataPathChoice {
+    /// HTTPS to the daemon's own port, pinned to the certificate read over
+    /// SSH, and an SSH port-forward when that port cannot be used
+    /// (`"auto"`).
+    Auto,
+    /// Always an SSH port-forward: the daemon opens no network port
+    /// (`"port_forward"`).
+    PortForward,
+}
+
+impl DataPathChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            DataPathChoice::Auto => "auto",
+            DataPathChoice::PortForward => "port_forward",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(DataPathChoice::Auto),
+            "port_forward" => Some(DataPathChoice::PortForward),
+            _ => None,
+        }
+    }
+}
+
+/// A Workspace on another machine: what the owner typed in the form, and
+/// all that is kept of it. No token and no fingerprint: both are read over
+/// SSH at each connect.
+///
+/// The destination and the home are checked when they are made
+/// ([`Destination::parse`], [`RemoteHome::parse`]); the file and the form
+/// keep the ports from 1 to 65535 and check the address
+/// ([`parse_address`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SshRuntime {
+    /// What `ssh` is given: `user@host`, or a Host of the SSH configuration.
+    pub destination: Destination,
+    /// `ssh -p`; `None`: SSH decides.
+    pub port: Option<u16>,
+    /// The daemon's home on that machine.
+    pub home: RemoteHome,
+    pub data_path: DataPathChoice,
+    /// The port of the daemon's HTTPS listener there (with [`DataPathChoice::Auto`]).
+    pub https_port: u16,
+    /// The address that listener binds there.
+    pub https_listen: IpAddr,
+    /// Where this computer connects for HTTPS; `None`: the host `ssh`
+    /// reaches.
+    pub https_address: Option<String>,
+}
+
+/// The destination and the SSH port, which are no secret: they are what
+/// `ssh` is given, and the page and the card show the destination. Nothing
+/// else, as the link's own `Debug` does: no log needs the home or the
+/// addresses on that machine.
+impl fmt::Debug for SshRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshRuntime")
+            .field("destination", &self.destination.as_str())
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SshRuntime {
+    /// Defaults of the form: home ~/.smithagents, Auto, 7443, 0.0.0.0, no address.
+    pub fn new(destination: Destination) -> Self {
+        Self {
+            destination,
+            port: None,
+            home: RemoteHome::parse(DEFAULT_REMOTE_HOME).expect("the default home is valid"),
+            data_path: DataPathChoice::Auto,
+            https_port: DEFAULT_HTTPS_PORT,
+            https_listen: DEFAULT_HTTPS_LISTEN,
+            https_address: None,
+        }
+    }
+
+    /// How the client reaches this machine with `ssh_program`: HTTPS on
+    /// [`SshRuntime::https_listen`] and [`SshRuntime::https_port`] with
+    /// [`DataPathChoice::Auto`], none with [`DataPathChoice::PortForward`].
+    pub fn remote_config(&self, ssh_program: &Path) -> RemoteConfig {
+        let https = match self.data_path {
+            DataPathChoice::Auto => Some(HttpsListen {
+                ip: self.https_listen,
+                port: self.https_port,
+            }),
+            DataPathChoice::PortForward => None,
+        };
+        RemoteConfig {
+            ssh_program: ssh_program.to_owned(),
+            destination: self.destination.clone(),
+            ssh_port: self.port,
+            home: self.home.clone(),
+            https,
+            https_address: self.https_address.clone(),
+        }
+    }
 }
 
 /// A Workspace this version opens.
@@ -181,20 +337,27 @@ pub enum Entry {
         name: String,
         raw: Value,
     },
+    /// A Workspace on another machine whose values this version cannot read
+    /// (or whose name is blank), kept exactly as read, as a newer kind is.
+    Unreadable {
+        id: WorkspaceId,
+        name: String,
+        raw: Value,
+    },
 }
 
 impl Entry {
     pub fn id(&self) -> &WorkspaceId {
         match self {
             Entry::Known(workspace) => &workspace.id,
-            Entry::Newer { id, .. } => id,
+            Entry::Newer { id, .. } | Entry::Unreadable { id, .. } => id,
         }
     }
 
     pub fn name(&self) -> &str {
         match self {
             Entry::Known(workspace) => &workspace.name,
-            Entry::Newer { name, .. } => name,
+            Entry::Newer { name, .. } | Entry::Unreadable { name, .. } => name,
         }
     }
 }
@@ -214,7 +377,8 @@ pub struct WorkspaceList {
 /// known kind and of its `runtime`. An object is kept only when it holds
 /// such a key, whole, with the keys this version writes set to `null` to
 /// mark their places; an entry's `runtime` is kept inside it the same way.
-/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead.
+/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead, and
+/// one this version cannot read in [`Entry::Unreadable`].
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Unknown {
     /// The file's object.
@@ -262,15 +426,38 @@ impl WorkspaceList {
         }
     }
 
-    /// Appends a local Workspace with a new id; `name` as given (the form trims it).
-    pub fn add_local(&mut self, name: String) -> WorkspaceId {
+    /// Appends a Workspace with a new id; `name` as given (the form trims it).
+    pub fn add(&mut self, name: String, runtime: Runtime) -> WorkspaceId {
         let id = WorkspaceId::random();
         self.entries.push(Entry::Known(Workspace {
             id: id.clone(),
             name,
-            runtime: Runtime::Local,
+            runtime,
         }));
         id
+    }
+
+    /// [`WorkspaceList::add`] of a Workspace on this computer.
+    pub fn add_local(&mut self, name: String) -> WorkspaceId {
+        self.add(name, Runtime::Local)
+    }
+
+    /// Gives Workspace `id` `name` and `runtime`. Known entries only, and
+    /// never from one kind of runtime to the other: false, and nothing
+    /// changes, otherwise.
+    pub fn update(&mut self, id: &WorkspaceId, name: String, runtime: Runtime) -> bool {
+        let workspace = self.entries.iter_mut().find_map(|entry| match entry {
+            Entry::Known(workspace) if &workspace.id == id => Some(workspace),
+            _ => None,
+        });
+        match workspace {
+            Some(workspace) if workspace.runtime.same_kind(&runtime) => {
+                workspace.name = name;
+                workspace.runtime = runtime;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Known entries only; false otherwise.
@@ -654,13 +841,16 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
         return Err("it has no list of workspaces".to_owned());
     };
     let mut entries: Vec<Entry> = Vec::with_capacity(items.len() + 1);
+    // Why each entry this version cannot read is kept, said once the list
+    // is known to be kept.
+    let mut kept = Vec::new();
     let mut unknown = Unknown {
         file: kept_layout(&file, &FILE_KEYS),
         entries: HashMap::new(),
     };
     for (index, item) in items.iter().enumerate() {
         let place = format!("workspaces[{index}]");
-        let entry = parse_entry(&place, item)?;
+        let entry = parse_entry(&place, item, &mut kept)?;
         if entries.iter().any(|seen| seen.id() == entry.id()) {
             return Err(format!(
                 "{place} has the id {} of an earlier entry",
@@ -668,7 +858,7 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
             ));
         }
         if let (Entry::Known(workspace), Value::Object(fields)) = (&entry, item) {
-            if let Some(layout) = entry_layout(fields) {
+            if let Some(layout) = entry_layout(fields, runtime_keys(&workspace.runtime)) {
                 unknown.entries.insert(workspace.id.clone(), layout);
             }
         }
@@ -685,6 +875,9 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
             .find(|id| id.as_str() == text)
             .cloned()
     });
+    for why in kept {
+        tracing::warn!("{why}: it is kept as it is in the list of Workspaces and not opened");
+    }
     Ok(WorkspaceList {
         last_opened,
         entries,
@@ -692,10 +885,14 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     })
 }
 
-/// One entry, at `place` in the file: of kind `local` with a non-blank name,
-/// or of a kind this version does not know with any string name (kept whole,
-/// as read). Like [`parse_list`]'s, the error holds only `place` and the id.
-fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
+/// One entry, at `place` in the file: of kind `local` with a non-blank name;
+/// of kind `ssh` with a non-blank name and every value valid
+/// ([`parse_ssh`]), else with any string name kept whole as read
+/// ([`Entry::Unreadable`], why pushed to `kept` by its place, its id and the
+/// key, for [`parse_list`] to log once the list is kept); or of a
+/// kind this version does not know with any string name (kept whole, as
+/// read). Like [`parse_list`]'s, the error holds only `place` and the id.
+fn parse_entry(place: &str, item: &Value, kept: &mut Vec<String>) -> Result<Entry, String> {
     let Value::Object(fields) = item else {
         return Err(format!("{place} is not a JSON object"));
     };
@@ -710,17 +907,46 @@ fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{place} ({id}) has no runtime kind"))?;
     let name = fields.get("name").and_then(Value::as_str);
+    let known_name = || {
+        name.filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{place} ({id}) has no name"))
+    };
     if kind == LOCAL_KIND {
-        let name = name
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| format!("{place} ({id}) has no name"))?;
         Ok(Entry::Known(Workspace {
+            name: known_name()?,
             id,
-            name: name.to_owned(),
             runtime: Runtime::Local,
         }))
     } else if id.is_local() {
         Err(format!("{place} ({id}) does not run on this computer"))
+    } else if kind == SSH_KIND {
+        let any_name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
+        let ssh = fields
+            .get("runtime")
+            .and_then(Value::as_object)
+            // Never: its kind was read from it.
+            .ok_or("kind")
+            .and_then(parse_ssh);
+        match (ssh, known_name()) {
+            (Ok(ssh), Ok(name)) => Ok(Entry::Known(Workspace {
+                name,
+                id,
+                runtime: Runtime::Ssh(ssh),
+            })),
+            (ssh, _) => {
+                let why = match ssh {
+                    Err(key) => format!("no valid runtime.{key}"),
+                    Ok(_) => "a blank name".to_owned(),
+                };
+                kept.push(format!("{place} ({id}) has {why}"));
+                Ok(Entry::Unreadable {
+                    id,
+                    name: any_name.to_owned(),
+                    raw: item.clone(),
+                })
+            }
+        }
     } else {
         let name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
         Ok(Entry::Newer {
@@ -728,6 +954,83 @@ fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
             name: name.to_owned(),
             raw: item.clone(),
         })
+    }
+}
+
+/// An `ssh` runtime, each value checked as the form checks it: the
+/// destination and the home by the client's own parsers, the ports 1 to
+/// 65535, the listen address an IP address, the address a host name or an
+/// IP address ([`parse_address`]). `port` and `https_address` may be `null`
+/// or left out. The error is the key of the first value that is missing or
+/// not valid, never the value: it is logged, and an entry says how to reach
+/// another machine.
+fn parse_ssh(runtime: &Map<String, Value>) -> Result<SshRuntime, &'static str> {
+    let text = |key: &'static str| runtime.get(key).and_then(Value::as_str).ok_or(key);
+    let port = |key: &'static str| {
+        runtime
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .ok_or(key)
+    };
+    let given = |key: &str| !matches!(runtime.get(key), None | Some(Value::Null));
+    let destination = Destination::parse(text("destination")?).map_err(|_| "destination")?;
+    let ssh_port = if given("port") {
+        Some(port("port")?)
+    } else {
+        None
+    };
+    let home = RemoteHome::parse(text("home")?).map_err(|_| "home")?;
+    let data_path = DataPathChoice::parse(text("data_path")?).ok_or("data_path")?;
+    let https_port = port("https_port")?;
+    let https_listen = text("https_listen")?
+        .parse::<IpAddr>()
+        .map_err(|_| "https_listen")?;
+    let https_address = if given("https_address") {
+        let address = text("https_address")?;
+        Some(parse_address(address).map_err(|_| "https_address")?)
+    } else {
+        None
+    };
+    Ok(SshRuntime {
+        destination,
+        port: ssh_port,
+        home,
+        data_path,
+        https_port,
+        https_listen,
+        https_address,
+    })
+}
+
+/// The keys of `runtime`'s object that this version reads and writes.
+fn runtime_keys(runtime: &Runtime) -> &'static [&'static str] {
+    match runtime {
+        Runtime::Local => &RUNTIME_KEYS,
+        Runtime::Ssh(_) => &SSH_RUNTIME_KEYS,
+    }
+}
+
+/// `runtime` as the file has it, in the order of the module's example.
+fn runtime_values(runtime: &Runtime) -> Vec<(&'static str, Value)> {
+    match runtime {
+        Runtime::Local => vec![("kind", LOCAL_KIND.into())],
+        Runtime::Ssh(ssh) => vec![
+            ("kind", SSH_KIND.into()),
+            ("destination", ssh.destination.as_str().into()),
+            ("port", ssh.port.map_or(Value::Null, Value::from)),
+            ("home", ssh.home.as_str().into()),
+            ("data_path", ssh.data_path.as_str().into()),
+            ("https_port", ssh.https_port.into()),
+            ("https_listen", ssh.https_listen.to_string().into()),
+            (
+                "https_address",
+                ssh.https_address
+                    .as_deref()
+                    .map_or(Value::Null, Value::from),
+            ),
+        ],
     }
 }
 
@@ -754,12 +1057,13 @@ fn layout(object: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
-/// What to keep of an entry of a known kind, read as `fields`: its layout,
-/// with its `runtime`'s inside it, when either holds a key this version does
-/// not know; else `None`.
-fn entry_layout(fields: &Map<String, Value>) -> Option<Map<String, Value>> {
+/// What to keep of an entry of a known kind, read as `fields`, whose
+/// runtime's keys this version knows are `runtime_keys`: its layout, with
+/// its `runtime`'s inside it, when either holds a key this version does not
+/// know; else `None`.
+fn entry_layout(fields: &Map<String, Value>, runtime_keys: &[&str]) -> Option<Map<String, Value>> {
     let runtime = match fields.get("runtime") {
-        Some(Value::Object(runtime)) => kept_layout(runtime, &RUNTIME_KEYS),
+        Some(Value::Object(runtime)) => kept_layout(runtime, runtime_keys),
         _ => None,
     };
     let entry = kept_layout(fields, &ENTRY_KEYS);
@@ -796,20 +1100,18 @@ fn list_file(list: &WorkspaceList) -> Value {
                 let kept_runtime = kept
                     .and_then(|kept| kept.get("runtime"))
                     .and_then(Value::as_object);
-                let kind = match workspace.runtime {
-                    Runtime::Local => LOCAL_KIND,
-                };
+                let runtime = filled(kept_runtime, runtime_values(&workspace.runtime));
                 filled(
                     kept,
                     vec![
                         ("id", Value::from(workspace.id.as_str())),
                         ("name", Value::from(workspace.name.as_str())),
-                        ("runtime", filled(kept_runtime, vec![("kind", kind.into())])),
+                        ("runtime", runtime),
                     ],
                 )
             }
             // Written back exactly as read.
-            Entry::Newer { raw, .. } => raw.clone(),
+            Entry::Newer { raw, .. } | Entry::Unreadable { raw, .. } => raw.clone(),
         })
         .collect();
     let last_opened = list

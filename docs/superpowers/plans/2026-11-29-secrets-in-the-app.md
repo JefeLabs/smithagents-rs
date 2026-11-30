@@ -38,6 +38,7 @@ Not in this plan: a sign-in screen, a list of sign-ins, checking on a timer (the
   | its help line | `Variables every agent's process is given, on top of the daemon's own environment.` |
   | no variable | `No variables.` |
   | a sign-in is assigned | `Agents sign in with the variables above: the daemon's own sign-in variables are not passed on to them.` |
+  | a variable's warning | its `warning` as the daemon gives it (a fixed sentence, for an `env` pointer whose variable every agent inherits), under the row's sentence; none when `null` |
   | button | `Add variable` |
   | no plugin declares a secret | `No plugin declares a secret.` |
   | providers caption | `Providers` |

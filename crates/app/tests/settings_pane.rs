@@ -22,7 +22,7 @@ use common::ui::{
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
-use gpui_kit::base::Root;
+use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -43,6 +43,7 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::agents::NEW_AGENT_ID;
 use smithagents_app::views::rail::{RailEntry, RAIL_ID};
+use smithagents_app::views::settings::REPO_PATH_LABEL_ID;
 use smithagents_app::views::settings::{
     repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id, section_header_id,
     section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, FONT_LABEL,
@@ -53,6 +54,7 @@ use smithagents_app::views::settings::{
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{AddSourceControl, Agent, Repo, SourceControl};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
@@ -156,6 +158,8 @@ struct Setup {
     /// The window's size; by default tall enough for every section, Limits,
     /// the last and tallest, included.
     size: (f32, f32),
+    /// The open Workspace runs on another machine, and is named `build box`.
+    remote: bool,
 }
 
 impl Setup {
@@ -167,6 +171,7 @@ impl Setup {
             commands: Rc::new(FakeRepos::default()),
             command_timeout: None,
             size: (1200., 1600.),
+            remote: false,
         }
     }
 
@@ -189,6 +194,8 @@ impl Setup {
                 system_appearance: Some(self.system.clone()),
                 commands: Some(self.commands.clone()),
                 command_timeout: self.command_timeout,
+                workspace_name: self.remote.then(|| "build box".to_owned()),
+                workspace_is_remote: self.remote,
                 ..Default::default()
             },
             self.size,
@@ -1581,4 +1588,269 @@ fn a_late_add_leaves_a_path_typed_since_alone(cx: &mut TestAppContext) {
     frame(cx, window);
     assert_eq!(path_value(cx, window), "/src/next one");
     assert_eq!(path_error(cx, window), None);
+}
+
+// ---- Repositories of a Workspace on another machine --------------------------------
+
+/// The machine of a daemon whose user's home is `user_home`, as its health
+/// says it.
+fn host(user_home: Option<&str>) -> HostInfo {
+    HostInfo {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        user_home: user_home.map(str::to_owned),
+    }
+}
+
+/// The link says the machine its daemon runs on.
+fn load_host(cx: &mut TestAppContext, state: &Entity<ShellState>, host: Option<HostInfo>) {
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::DaemonHostLoaded(host), cx)
+    });
+}
+
+fn repo_path_home(cx: &mut TestAppContext, state: &Entity<ShellState>) -> Option<PathBuf> {
+    state.read_with(cx, |state, _| state.repo_path_home())
+}
+
+/// Every text the window draws, and every element's name and value, on a
+/// fresh frame.
+fn everything_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    with_window(cx, window, |window, _| {
+        let mut all: Vec<String> = test_support::texts(window)
+            .iter()
+            .map(|text| text.text().to_owned())
+            .collect();
+        for element in window.find_all_by_role(Role::TextInput) {
+            all.extend(element.value().map(str::to_owned));
+        }
+        all
+    })
+}
+
+/// Adds what the field holds with Enter, then answers it with `answer`.
+fn add_and_answer(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    commands: &FakeRepos,
+    answer: Result<Repo, LinkError>,
+) {
+    press(cx, window, "enter");
+    commands.answer(answer);
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_remote_workspace_expands_tilde_on_its_machine_and_offers_no_browse(cx: &mut TestAppContext) {
+    let setup = Setup {
+        remote: true,
+        ..Setup::new()
+    };
+    let (window, _, state) = setup.open(cx);
+    assert!(state.read_with(cx, |state, _| state.workspace_is_remote()));
+    with_window(cx, window, |window, _| {
+        assert!(
+            window.try_find(BROWSE_REPO_ID).is_none(),
+            "no picker of this computer's folders"
+        );
+        assert_eq!(
+            window.find(REPO_PATH_INPUT_ID).label(),
+            Some("Repository path on build box")
+        );
+        assert_eq!(
+            window.find(REPO_PATH_LABEL_ID).value(),
+            Some("Repository path on build box"),
+            "the label drawn over the field"
+        );
+        assert!(window.find(ADD_REPO_ID).visible());
+    });
+
+    // No host loaded yet: `~` is that machine's home, which is not known.
+    assert_eq!(repo_path_home(cx, &state), None);
+    for text in ["~/src/app", "~"] {
+        type_path(cx, window, text);
+        click(cx, window, ADD_REPO_ID);
+        assert_eq!(
+            path_error(cx, window).as_deref(),
+            Some(ABSOLUTE_PATH_TEXT),
+            "{text}"
+        );
+        assert_eq!(path_value(cx, window), text, "the text stays");
+    }
+    assert!(setup.commands.adds.borrow().is_empty(), "nothing is sent");
+
+    load_host(cx, &state, Some(host(Some("/path/to/home"))));
+    assert_eq!(
+        repo_path_home(cx, &state),
+        Some(PathBuf::from("/path/to/home"))
+    );
+    type_path(cx, window, "~/src/app");
+    click(cx, window, ADD_REPO_ID);
+    assert_eq!(
+        *setup.commands.adds.borrow(),
+        [PathBuf::from("/path/to/home/src/app")]
+    );
+    setup.commands.answer(Ok(repo("/path/to/home/src/app")));
+    frame(cx, window);
+    assert_eq!(path_value(cx, window), "", "the field clears");
+    type_path(cx, window, "~");
+    add_and_answer(cx, window, &setup.commands, Err(LinkError::NotConnected));
+    // A URL is still refused; an absolute path goes as it is typed.
+    type_path(cx, window, "https://github.com/octo/alpha.git");
+    click(cx, window, ADD_REPO_ID);
+    assert_eq!(
+        path_error(cx, window).as_deref(),
+        Some(CLONE_UNSUPPORTED_TEXT)
+    );
+    type_path(cx, window, "/srv/octo/alpha");
+    add_and_answer(cx, window, &setup.commands, Err(LinkError::NotConnected));
+    assert_eq!(
+        *setup.commands.adds.borrow(),
+        [
+            PathBuf::from("/path/to/home/src/app"),
+            PathBuf::from("/path/to/home"),
+            PathBuf::from("/srv/octo/alpha"),
+        ]
+    );
+
+    // A daemon that says no home, or nothing of its machine: `~` is not
+    // known again, and never this computer's home.
+    for said in [Some(host(None)), None] {
+        load_host(cx, &state, said.clone());
+        assert_eq!(repo_path_home(cx, &state), None, "{said:?}");
+        type_path(cx, window, "~/src/app");
+        press(cx, window, "enter");
+        assert_eq!(
+            path_error(cx, window).as_deref(),
+            Some(ABSOLUTE_PATH_TEXT),
+            "{said:?}"
+        );
+    }
+    assert_eq!(
+        setup.commands.adds.borrow().len(),
+        3,
+        "nothing more is sent"
+    );
+    let local = std::env::home_dir().expect("the test runs with a home directory");
+    let local = local.display().to_string();
+    let drawn = everything_drawn(cx, window);
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn.iter().all(|text| !text.contains(&local)),
+        "this computer's home is never shown: {drawn:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_local_workspace_uses_the_daemons_home_or_this_computers(cx: &mut TestAppContext) {
+    let setup = Setup::new();
+    let (window, _, state) = setup.open(cx);
+    let local = std::env::home_dir().expect("the test runs with a home directory");
+    assert!(!state.read_with(cx, |state, _| state.workspace_is_remote()));
+    with_window(cx, window, |window, _| {
+        assert!(window.find(BROWSE_REPO_ID).visible());
+        assert_eq!(
+            window.find(REPO_PATH_INPUT_ID).label(),
+            Some(REPO_PATH_LABEL)
+        );
+        assert_eq!(
+            window.find(REPO_PATH_LABEL_ID).value(),
+            Some("Repository path")
+        );
+    });
+
+    // A daemon from before it said its machine: this computer's home.
+    assert_eq!(repo_path_home(cx, &state), Some(local.clone()));
+    type_path(cx, window, "~/src/app");
+    add_and_answer(cx, window, &setup.commands, Err(LinkError::NotConnected));
+
+    // The daemon's own home, when it says one.
+    load_host(cx, &state, Some(host(Some("/path/to/home"))));
+    assert_eq!(
+        repo_path_home(cx, &state),
+        Some(PathBuf::from("/path/to/home"))
+    );
+    type_path(cx, window, "~/src/app");
+    add_and_answer(cx, window, &setup.commands, Err(LinkError::NotConnected));
+
+    // It says none, or nothing: this computer's home again.
+    for said in [Some(host(None)), None] {
+        load_host(cx, &state, said.clone());
+        assert_eq!(repo_path_home(cx, &state), Some(local.clone()), "{said:?}");
+    }
+    type_path(cx, window, "~/src/app");
+    add_and_answer(cx, window, &setup.commands, Err(LinkError::NotConnected));
+    assert_eq!(
+        *setup.commands.adds.borrow(),
+        [
+            local.join("src/app"),
+            PathBuf::from("/path/to/home/src/app"),
+            local.join("src/app"),
+        ]
+    );
+}
+
+/// Types `typed`, adds it, and lets the add go unanswered past the
+/// timeout: the field says the daemon did not answer.
+fn give_up_an_add(cx: &mut TestAppContext, window: WindowHandle<Root>, typed: &str) {
+    type_path(cx, window, typed);
+    press(cx, window, "enter");
+    cx.executor().advance_clock(Duration::from_secs(6));
+    frame(cx, window);
+    assert_eq!(path_error(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+}
+
+#[gpui_kit::test]
+fn a_late_add_on_a_remote_workspace_is_matched_on_that_machine(cx: &mut TestAppContext) {
+    let remote = Setup {
+        remote: true,
+        command_timeout: Some(Duration::from_secs(5)),
+        ..Setup::new()
+    };
+    let (window, _, state) = remote.open(cx);
+    load_host(cx, &state, Some(host(Some("/path/to/home"))));
+    give_up_an_add(cx, window, "~/src/late");
+    // The daemon finished it after all: `~` is read as that machine's home
+    // to see that the field still holds what was sent.
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::RepoAdded(repo("/path/to/home/src/late")), cx)
+    });
+    frame(cx, window);
+    assert_eq!(path_error(cx, window), None, "the stale line is gone");
+    assert_eq!(path_value(cx, window), "", "the field clears");
+
+    // A path that is a link on this computer: the daemon's machine has its
+    // own folders, so the path is not resolved here.
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+    let typed = dir.path().join("link").join("sub").display().to_string();
+    let resolved_here = repo(&std::fs::canonicalize(&real).unwrap().display().to_string());
+    give_up_an_add(cx, window, &typed);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::RepoAdded(resolved_here.clone()), cx)
+    });
+    frame(cx, window);
+    assert_eq!(
+        path_error(cx, window).as_deref(),
+        Some(DAEMON_SILENT_TEXT),
+        "not taken for the add"
+    );
+    assert_eq!(path_value(cx, window), typed);
+
+    // On this computer, the same link is resolved: the daemon there records
+    // the folder the link leads to.
+    let here = Setup {
+        command_timeout: Some(Duration::from_secs(5)),
+        ..Setup::new()
+    };
+    let (window, _, state) = here.open(cx);
+    give_up_an_add(cx, window, &typed);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::RepoAdded(resolved_here), cx)
+    });
+    frame(cx, window);
+    assert_eq!(path_error(cx, window), None);
+    assert_eq!(path_value(cx, window), "");
 }

@@ -17,6 +17,7 @@
 //! listener or subscription is needed for them.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ use tokio::sync::mpsc;
 use crate::app_state::{AppState, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
-use crate::limits_vm::{limits_zone, LimitsZoneVm, LocalZone};
+use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, ToolCommands,
 };
@@ -161,6 +162,8 @@ pub struct ShellState {
     model: ShellModel,
     /// The open Workspace's name, which the banner and the status bar say.
     workspace_name: String,
+    /// The open Workspace runs on another machine.
+    workspace_is_remote: bool,
     /// The left pane is never hidden: expanded or compact.
     left_pane: LeftPaneLayout,
     /// Effects not yet carried out, oldest first; drained through `tabs`
@@ -260,6 +263,7 @@ impl ShellState {
         let mut state = Self {
             model,
             workspace_name: LOCAL_NAME.to_owned(),
+            workspace_is_remote: false,
             left_pane,
             effects: VecDeque::new(),
             tabs,
@@ -312,6 +316,33 @@ impl ShellState {
     /// Names the open Workspace (while the shell is built).
     pub(crate) fn set_workspace_name(&mut self, name: String) {
         self.workspace_name = name;
+    }
+
+    /// Whether the open Workspace runs on another machine (false unless
+    /// set): a repository's path is then a path on that machine.
+    pub fn workspace_is_remote(&self) -> bool {
+        self.workspace_is_remote
+    }
+
+    /// Says where the open Workspace runs (while the shell is built).
+    pub(crate) fn set_workspace_is_remote(&mut self, remote: bool) {
+        self.workspace_is_remote = remote;
+    }
+
+    /// What `~` means in the repository path: the daemon's `host.user_home`
+    /// when the health answer had one; else this computer's home for a local
+    /// Workspace, and None for a remote one (`~` is then refused: this
+    /// computer's home is no path on that machine).
+    pub fn repo_path_home(&self) -> Option<PathBuf> {
+        let said = self
+            .model
+            .daemon_host()
+            .and_then(|host| host.user_home.as_ref());
+        match said {
+            Some(home) => Some(PathBuf::from(home)),
+            None if self.workspace_is_remote => None,
+            None => std::env::home_dir(),
+        }
     }
 
     /// The left pane's mode and remembered expanded width.
@@ -441,10 +472,10 @@ impl ShellState {
         }
     }
 
-    /// The status bar's left zone: the limits as [`limits_zone`] reads them
-    /// at [`Self::now`] in [`Self::zone`].
-    pub fn limits_zone(&self) -> Option<LimitsZoneVm> {
-        limits_zone(&self.model, self.now().with_timezone(&Utc), &*self.zone())
+    /// What the runtime's popover on the Workspace card says: the limits as
+    /// [`runtime_info`] reads them at [`Self::now`] in [`Self::zone`].
+    pub fn runtime_info(&self) -> Option<RuntimeInfoVm> {
+        runtime_info(&self.model, self.now().with_timezone(&Utc), &*self.zone())
     }
 
     /// Replaces the local clock.

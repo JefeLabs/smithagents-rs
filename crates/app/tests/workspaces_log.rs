@@ -83,6 +83,15 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
                 "workspaces": [local]}),
             "last_opened",
         ),
+        // An ssh entry this version cannot read, then one that sets the
+        // whole file aside: nothing is said to be kept.
+        (
+            file(
+                json!([local, {"id": A, "name": "build box", "runtime": ssh},
+                "dev@build.example"]),
+            ),
+            "workspaces[2]",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_file(dir.path(), &text);
@@ -104,5 +113,37 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
         assert!(log.contains(place), "{place} in {log}");
         assert!(!log.contains("dev@build.example"), "{log}");
         assert!(!log.contains("build box"), "{log}");
+        // The file was set aside, its entries with it.
+        assert!(!log.contains("kept"), "{log}");
     }
+
+    // An entry of kind ssh this version cannot read, whose destination could
+    // be read as an option of ssh, is kept: the file is not set aside, and
+    // the line that says so names the entry's place, its id and the key,
+    // never its values.
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        &file(json!([local, {"id": A, "name": "build box", "runtime": {
+            "kind": "ssh", "destination": "-dev@build.example", "port": null,
+            "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+            "https_listen": "0.0.0.0", "https_address": "dev.build.example"}}])),
+    );
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let loaded =
+        tracing::subscriber::with_default(subscriber, || WorkspacesStore::new(dir.path()).load());
+    assert_eq!(loaded.notice, None);
+    let log = captured.text();
+    assert!(log.contains("workspaces[1]"), "{log}");
+    assert!(log.contains(A), "{log}");
+    assert!(log.contains("runtime.destination"), "{log}");
+    assert!(log.contains("kept"), "{log}");
+    assert!(!log.contains("dev@build.example"), "{log}");
+    assert!(!log.contains("dev.build.example"), "{log}");
+    assert!(!log.contains("build box"), "{log}");
 }

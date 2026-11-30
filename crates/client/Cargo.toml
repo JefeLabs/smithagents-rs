@@ -18,7 +18,15 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Comparing a remote daemon's version with this app's.
+semver.workspace = true
 tracing.workspace = true
+# The pinned connection to a remote daemon's HTTPS listener (`remote`): the
+# provider, aws-lc-rs, is named where the configuration is built.
+rustls.workspace = true
+tokio-rustls.workspace = true
+# TCP keepalive on a pinned connection, so a remote that vanished is noticed.
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
@@ -27,3 +35,11 @@ rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 chrono.workspace = true
 smithagents-plugins-tool = { path = "../../tools/plugins" }
+# Test certificates, made in memory.
+rcgen.workspace = true
+# A test server that speaks TLS 1.2 only, to see the pinned connection refuse it.
+rustls = { workspace = true, features = ["tls12"] }
+# Capturing the client's logs in a test.
+tracing-subscriber.workspace = true
+# The events stream's silence limit, on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }

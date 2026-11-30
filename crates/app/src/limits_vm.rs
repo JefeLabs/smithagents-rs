@@ -1,6 +1,6 @@
-//! The texts of the limits: every number and sentence Settings, the status
-//! bar and a queued intent show about them, derived without GPUI so it can
-//! be unit-tested.
+//! The texts of the limits: every number and sentence Settings, a
+//! runtime's popover and a queued intent show about them, derived without
+//! GPUI so it can be unit-tested.
 //!
 //! A reading that is not known is said to be so, or left out of its line; it
 //! never reads as zero, and a reading beside its limit never reads on the
@@ -287,8 +287,8 @@ pub fn percent_text(percent: f64) -> String {
 /// never reads as the limit itself, nor one that does not as over it. Away
 /// from the limit the figure stays the nearest ("91%" for 91.3 over 85, as
 /// the design shows it), where rounding up would say more than was read.
-/// The hold sentence, the status bar and the `Now` block all read CPU use
-/// through this, so they never disagree.
+/// The hold sentence, a runtime's popover and the `Now` block all read CPU
+/// use through this, so they never disagree.
 pub fn cpu_text(percent: f64, max_percent: Option<u8>) -> String {
     let shown = percent.round();
     let shown = match max_percent.map(f64::from) {
@@ -532,29 +532,49 @@ fn window_text(window: &PlanWindow, now: DateTime<Utc>, zone: &dyn LocalZone) ->
     format!("{}: {}", window_name(&window.window), parts.join(", "))
 }
 
-// ---- The status bar ----------------------------------------------------------
+// ---- A runtime's popover ------------------------------------------------------
 
-/// The status bar's left zone.
+/// What a runtime's popover says, while connected with a status
+/// ([`runtime_info`]). The Workspace card shows it on the runtime's line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LimitsZoneVm {
-    pub text: String,
-    /// A hold, drawn in `status-warn`.
-    pub held: bool,
+pub struct RuntimeInfoVm {
+    /// While an intent is Queued and a hold on every intent other than
+    /// `spacing` exists: the first such hold ("Queue held: CPU use is at
+    /// 91%"), drawn in `status-warn`.
+    pub held: Option<String>,
+    /// The machine's numbers that are known, in this order: "CPU 91%",
+    /// "Memory 6.1 GB free", "Disk 80 GB free". A number that is not
+    /// available is left out.
+    pub readings: Vec<String>,
 }
 
-/// The status bar's left zone: `None` unless connected with a status, or
-/// when it has nothing to say.
+impl RuntimeInfoVm {
+    /// One line for a screen reader: the hold, then the readings, joined
+    /// with ", ".
+    pub fn text(&self) -> String {
+        self.held
+            .iter()
+            .chain(&self.readings)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What the popover says while connected before the daemon's status is
+/// known, or when it holds nothing to say.
+pub const NO_READINGS_TEXT: &str = "No readings yet.";
+
+/// What a runtime's popover says: `None` unless connected with a status.
 ///
-/// While an intent is Queued and a hold on every intent other than `spacing`
-/// exists, the first such hold ("Queue held: CPU use is at 91%"); else the
-/// machine's numbers that are known ("CPU 91% · Memory 6.1 GB free · Disk
-/// 80 GB free"), read against the model's limits as the `Now` block reads
-/// them.
-pub fn limits_zone(
+/// The hold is the first hold on every intent other than `spacing`, while
+/// an intent is Queued; the readings are the machine's numbers that are
+/// known, read against the model's limits as the `Now` block reads them.
+pub fn runtime_info(
     model: &ShellModel,
     now: DateTime<Utc>,
     zone: &dyn LocalZone,
-) -> Option<LimitsZoneVm> {
+) -> Option<RuntimeInfoVm> {
     if model.connection() != Connection::Connected {
         return None;
     }
@@ -563,21 +583,17 @@ pub fn limits_zone(
         .intents()
         .iter()
         .any(|intent| intent.state == IntentState::Queued);
-    if queued {
-        if let Some(text) = status
-            .holds
-            .iter()
-            .filter(|hold| hold.on_every_intent())
-            .find_map(|hold| queue_held_text(hold, now, zone))
-        {
-            return Some(LimitsZoneVm { text, held: true });
-        }
-    }
+    let held = status
+        .holds
+        .iter()
+        .filter(|_| queued)
+        .filter(|hold| hold.on_every_intent())
+        .find_map(|hold| queue_held_text(hold, now, zone));
     let machine = &status.machine;
     let max_percent = model
         .agent_defaults()
         .and_then(|defaults| defaults.limits.cpu_max_percent);
-    let numbers: Vec<String> = [
+    let readings = [
         machine
             .cpu_percent
             .map(|percent| format!("CPU {}", cpu_text(percent, max_percent))),
@@ -589,14 +605,11 @@ pub fn limits_zone(
     .into_iter()
     .flatten()
     .collect();
-    (!numbers.is_empty()).then(|| LimitsZoneVm {
-        text: numbers.join(" · "),
-        held: false,
-    })
+    Some(RuntimeInfoVm { held, readings })
 }
 
-/// The left zone's text for a hold on every intent; `None` for `spacing`,
-/// which it never shows.
+/// The popover's sentence for a hold on every intent; `None` for
+/// `spacing`, which it never shows.
 fn queue_held_text(hold: &Hold, now: DateTime<Utc>, zone: &dyn LocalZone) -> Option<String> {
     let what = match hold {
         Hold::Plan { until, .. } => format!(

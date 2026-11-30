@@ -10,7 +10,8 @@
 //! The root reads the list of Workspaces from the app home
 //! ([`WorkspacesStore`]), builds the one [`Shell`] for the Workspace opened
 //! at launch ([`WorkspaceList::at_launch`]) from its [`ShellFactory`], with
-//! that Workspace's folder and name, and draws it at full size. Launching
+//! that Workspace (its runtime decides its link) and its folder, names it,
+//! and draws it at full size. Launching
 //! writes nothing to the list but the set-aside of one that could not be
 //! understood. What loading the list found (it was set aside, it could not
 //! be read or set aside, or another app process holds it) is said in the
@@ -19,7 +20,10 @@
 //!
 //! Opening another Workspace ([`AppRoot::open_workspace`]) records it in the
 //! list, shuts the shell down and builds the next one, from the same factory
-//! and on the same engine. Only the store that loaded the list saves it; a
+//! and on the same engine. The old shell's link goes before the next shell
+//! is built: its thread is stopped and joined, and with it go a link's relay
+//! (whose port a stopped link keeps while its Workspace is open) and any
+//! `ssh` it started. Only the store that loaded the list saves it; a
 //! list that could not be read or set aside is never saved, and every shell
 //! says so.
 //!
@@ -33,11 +37,12 @@
 //! root as a [`PageEvent`], after the page's own update and outside any
 //! update of the shell, so a switch from it can drop the shell.
 //!
-//! The page's New form creates a Workspace on this computer
-//! ([`AppRoot::create_workspace`]): its folder is made, then the list is
-//! saved with it, then it opens.
+//! The page's New form creates a Workspace on this computer or on another
+//! machine ([`AppRoot::create_workspace`]): its folder on this computer is
+//! made, then the list is saved with it, then it opens.
 //!
-//! A row's menu renames a Workspace ([`AppRoot::rename_workspace`]) or
+//! A row's menu edits a Workspace ([`AppRoot::edit_workspace`]: its name,
+//! and for one on another machine how it is reached, never where it runs) or
 //! removes it ([`AppRoot::remove_workspace`]) from the list. Removing deletes
 //! nothing on disk: its folder, daemon home, database and app files stay.
 //! Neither acts on the open Workspace, `local` is never removed, and a save
@@ -47,7 +52,7 @@
 //! In an app process that does not hold the app home's lock
 //! ([`AppRootOptions::list_read_only`]) the list is read and shown as
 //! always and Workspaces open, but nothing is saved to the list, a create,
-//! a rename and a remove are refused, and the shells and the page say so.
+//! an edit and a remove are refused, and the shells and the page say so.
 //!
 //! Every shell the root builds gets a Workspace card ([`WorkspaceCard`]) at
 //! the top of its left pane. Its menu's choices reach the root after the
@@ -69,6 +74,7 @@ use gpui_kit::{
     Subscription, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
+use smithagents_client::remote::parse_address;
 
 use crate::engine::Engine;
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
@@ -78,11 +84,11 @@ use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
     folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
-    NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
+    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId,
-    WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
+    make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Runtime,
+    Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
 };
 
 gpui_kit::actions!(
@@ -101,8 +107,11 @@ pub const KEY_CONTEXT: &str = "SmithAgentsApp";
 
 /// Why `local` is never removed: the row menu has no `Remove…` for it.
 const LOCAL_STAYS_TEXT: &str = "This Workspace is built in and cannot be removed.";
-/// Why a Workspace that is not in the list is neither renamed nor removed.
+/// Why a Workspace that is not in the list is neither edited nor removed.
 const NOT_LISTED_TEXT: &str = "That Workspace is no longer in the list.";
+/// Why an edit that would move a Workspace to another kind of runtime is
+/// refused: the Edit form never offers it.
+const SAME_RUNTIME_TEXT: &str = "Where a Workspace runs cannot be changed.";
 
 /// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
 /// Escape in the page's New form is CloseForm, in the form's context: it is
@@ -127,9 +136,10 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Builds the options of the shell for the Workspace whose folder on this
-/// computer is given (its daemon home and the folder of its app files).
-pub type ShellFactory = Box<dyn FnMut(&Path) -> ShellOptions>;
+/// Builds the options of the shell for a Workspace, given with its folder on
+/// this computer (the folder of its app files, and the daemon home of one
+/// that runs here).
+pub type ShellFactory = Box<dyn FnMut(&Workspace, &Path) -> ShellOptions>;
 
 /// How to build an [`AppRoot`].
 pub struct AppRootOptions {
@@ -140,8 +150,9 @@ pub struct AppRootOptions {
     /// [`PlaceholderHost`].
     pub tab_host: Option<TabHostFactory>,
     /// Builds the shell's options; the root puts the shell on its engine
-    /// (it replaces their `tab_host`) and names the Workspace (their
-    /// `workspace_name`).
+    /// (it replaces their `tab_host`), names the Workspace (their
+    /// `workspace_name`) and says whether it runs on another machine (their
+    /// `workspace_is_remote`, from its runtime).
     pub shells: ShellFactory,
     /// Another app process holds the app home's lock (`run` takes it, see
     /// [`crate::app_lock`]): the list is read and shown as always but never
@@ -414,7 +425,7 @@ impl AppRoot {
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
-    /// form says, the page and the form staying. `Rename` closes the Edit
+    /// form says, the page and the form staying. `Edit` closes the Edit
     /// form once saved, else the form says why; `Remove` leaves the page
     /// shown, which says why when it failed. This runs after the page's
     /// update, never inside the shell's, so the switch may drop the shell.
@@ -431,14 +442,15 @@ impl AppRoot {
                 self.hide_page(window, cx);
             }
             PageEvent::Back => self.hide_page(window, cx),
-            PageEvent::Create { name } => {
-                if let Err(text) = self.create_workspace(name.clone(), window, cx) {
+            PageEvent::Create { name, runtime } => {
+                let created = self.create_workspace(name.clone(), runtime.clone(), window, cx);
+                if let Err(text) = created {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
                 }
             }
-            PageEvent::Rename { id, name } => {
-                let renamed = self.rename_workspace(id, name.clone(), cx);
-                self.page.update(cx, |page, cx| match renamed {
+            PageEvent::Edit { id, name, runtime } => {
+                let edited = self.edit_workspace(id, name.clone(), runtime.clone(), cx);
+                self.page.update(cx, |page, cx| match edited {
                     Ok(()) => page.close_form(cx),
                     Err(text) => page.form_failed(text, cx),
                 });
@@ -452,8 +464,9 @@ impl AppRoot {
         }
     }
 
-    /// Adds a local Workspace, makes its folder (0700, and `app-workspaces/`
-    /// 0700 when missing), saves the list, then opens it and hides the page.
+    /// Adds a Workspace that runs where `runtime` says, makes its folder on
+    /// this computer (0700, and `app-workspaces/` 0700 when missing), saves
+    /// the list, then opens it and hides the page.
     /// No failure leaves an entry without a folder, nor a folder this call
     /// made without an entry:
     ///
@@ -469,12 +482,15 @@ impl AppRoot {
     ///   written, a create is refused before anything is done, with
     ///   [`save_failed_text`] of the store's refusal: no folder is made.
     ///
-    /// The name is checked again ([`validate_name`]): a refused one answers
-    /// its sentence and adds nothing. Nothing opens after a failure. A
-    /// `app-workspaces/` the owner made with another mode keeps it.
+    /// The name is checked again ([`validate_name`]), and so are the ports
+    /// and the address of a Workspace on another machine, which the file
+    /// would not read back otherwise: a refused one answers its sentence and
+    /// adds nothing. Nothing opens after a failure. A `app-workspaces/` the
+    /// owner made with another mode keeps it.
     pub fn create_workspace(
         &mut self,
         name: String,
+        runtime: Runtime,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<WorkspaceId, String> {
@@ -487,8 +503,16 @@ impl AppRoot {
             return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
-        let id = self.list.add_local(name);
-        tracing::info!(workspace = %id, "creating a Workspace on this computer");
+        if let Some(text) = runtime_refused(&runtime) {
+            return Err(text.to_owned());
+        }
+        let here = matches!(runtime, Runtime::Local);
+        let id = self.list.add(name, runtime);
+        if here {
+            tracing::info!(workspace = %id, "creating a Workspace on this computer");
+        } else {
+            tracing::info!(workspace = %id, "creating a Workspace on another machine");
+        }
         let made = match make_workspace_folder(&self.app_home, &id) {
             Ok(made) => made,
             Err((folder, e)) => {
@@ -519,45 +543,53 @@ impl AppRoot {
         Ok(id)
     }
 
-    /// Renames Workspace `id` to `name`, checked and trimmed again
-    /// ([`validate_name`]), and saves the list through the store that loaded
-    /// it; the page lists the Workspaces again. Nothing on disk but
-    /// `app-workspaces.json` is touched. Refused, changing nothing:
+    /// Gives Workspace `id` the name `name`, checked and trimmed again
+    /// ([`validate_name`]), and `runtime`, of the kind it has (for one on
+    /// another machine its ports and address checked again, as a create's
+    /// are), and saves the list through the store that loaded it; the page
+    /// lists the Workspaces again. Nothing on disk but `app-workspaces.json`
+    /// is touched. Refused, changing nothing:
     ///
     /// - in an app process that does not hold the app home's lock, with
     ///   [`LIST_READ_ONLY_TEXT`];
     /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
-    /// - a name the check refuses, with its sentence;
-    /// - an entry of a newer kind, which is never edited.
+    /// - a name or a value the checks refuse, with its sentence;
+    /// - an entry of a newer kind, which is never edited;
+    /// - a runtime of the other kind: a Workspace never moves between this
+    ///   computer and another machine.
     ///
     /// A save that fails (it always does on a list that could not be read
-    /// or set aside) takes the new name back and answers
-    /// [`save_failed_text`].
-    pub fn rename_workspace(
+    /// or set aside) takes the change back and answers [`save_failed_text`].
+    pub fn edit_workspace(
         &mut self,
         id: &WorkspaceId,
         name: String,
+        runtime: Runtime,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.store.is_read_only() {
-            tracing::info!(workspace = %id, "not renaming: another app process holds the list");
+            tracing::info!(workspace = %id, "not editing: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
         if *id == self.open_id {
             return Err(OPEN_ANOTHER_FIRST.to_owned());
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
+        if let Some(text) = runtime_refused(&runtime) {
+            return Err(text.to_owned());
+        }
         let before = self.list.clone();
-        if !self.list.rename(id, name) {
-            let listed = self.list.entries().iter().any(|entry| entry.id() == id);
-            return Err(if listed {
-                NEWER_KIND_TEXT
-            } else {
-                NOT_LISTED_TEXT
+        if !self.list.update(id, name, runtime) {
+            let entry = self.list.entries().iter().find(|entry| entry.id() == id);
+            return Err(match entry {
+                Some(Entry::Known(_)) => SAME_RUNTIME_TEXT,
+                Some(Entry::Newer { .. }) => NEWER_KIND_TEXT,
+                Some(Entry::Unreadable { .. }) => UNREADABLE_TEXT,
+                None => NOT_LISTED_TEXT,
             }
             .to_owned());
         }
-        tracing::info!(workspace = %id, "renaming a Workspace");
+        tracing::info!(workspace = %id, "editing a Workspace");
         self.save_change(before, cx)
     }
 
@@ -707,9 +739,10 @@ impl AppRoot {
     }
 }
 
-/// The shell of `workspace`: its options from `shells` for its folder, on
-/// its own host on `engine`, with its name as shown, and its Workspace card,
-/// which only the shell holds. It takes the focus.
+/// The shell of `workspace`: its options from `shells` for it and its
+/// folder, on its own host on `engine`, with its name as shown and whether
+/// it runs on another machine, and its Workspace card, which only the shell
+/// holds. It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -718,8 +751,9 @@ fn build_shell(
     window: &mut Window,
     cx: &mut Context<AppRoot>,
 ) -> Entity<Shell> {
-    let mut options = shells(&workspace_folder(app_home, &workspace.id));
+    let mut options = shells(workspace, &workspace_folder(app_home, &workspace.id));
     options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
+    options.workspace_is_remote = matches!(workspace.runtime, Runtime::Ssh(_));
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
@@ -730,6 +764,23 @@ fn build_shell(
     let card = cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), cx));
     shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
     shell
+}
+
+/// The sentence for a value of `runtime` the file would not read back (a
+/// port 0, an address [`parse_address`] refuses), which the form never
+/// sends; `None` when there is none. The destination and the home were
+/// checked when they were made.
+fn runtime_refused(runtime: &Runtime) -> Option<&'static str> {
+    let Runtime::Ssh(ssh) = runtime else {
+        return None;
+    };
+    if ssh.port == Some(0) || ssh.https_port == 0 {
+        return Some(PORT_INVALID);
+    }
+    match &ssh.https_address {
+        Some(address) if parse_address(address).is_err() => Some(ADDRESS_INVALID),
+        _ => None,
+    }
 }
 
 /// Says `text` in `shell`'s status bar as an error the connection coming up

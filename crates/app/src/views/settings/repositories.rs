@@ -1,23 +1,33 @@
 //! The Source repositories section: the daemon's repositories, and an "Add
 //! repository" form: which of the three the folder is ([`ADD_CHOICES`]: a
 //! folder with no source control, selected first, an existing git
-//! repository, or a new one), above a field for its local path (typed, or
-//! chosen with the native folder picker; a new repository's folder is missing
-//! or empty).
+//! repository, or a new one), above a field for its path (typed, or chosen
+//! with the native folder picker; a new repository's folder is missing or
+//! empty).
 //!
-//! The add flow: [`validate_repo_path_input`] first (a refusal shows under
-//! the field and sends nothing; a URL says cloning is not supported yet),
-//! then `add_repo` with the choice through the commands seam. While it runs,
-//! the choice, the field and its buttons are disabled, so a second Enter or
-//! click sends nothing; it is given up after the shell's command timeout, or
-//! when the connection drops, with "The daemon did not answer". The daemon
-//! may still finish it: when a repository matching the path appears in the
-//! model afterwards, that line and the field clear as on success. On success
-//! the field clears; the repository itself arrives through the model
-//! (`Action::RepoAdded`, which also sets the "Repository added" status). On
-//! failure our sentence for the daemon's answer shows under the field and the
-//! typed text stays. The git choices are always offered: where git cannot
-//! run, the daemon's `git_not_installed` says so there.
+//! The path is one on the daemon's machine. For a Workspace on another
+//! machine
+//! ([`ShellState::workspace_is_remote`](crate::shell_state::ShellState::workspace_is_remote))
+//! the field's label says so ([`repo_path_label`]: "Repository path on
+//! <name>"), and nothing here looks at this computer's folders for it: there
+//! is no "Browse…" (the native picker shows this computer's folders), and a
+//! path is never resolved on this computer's disk. `~` is the daemon's
+//! machine's home
+//! ([`ShellState::repo_path_home`](crate::shell_state::ShellState::repo_path_home)).
+//!
+//! The add flow: [`validate_repo_path_input_in`] with that home first (a
+//! refusal shows under the field and sends nothing; a URL says cloning is not
+//! supported yet), then `add_repo` with the choice through the commands seam.
+//! While it runs, the choice, the field and its buttons are disabled, so a
+//! second Enter or click sends nothing; it is given up after the shell's
+//! command timeout, or when the connection drops, with "The daemon did not
+//! answer". The daemon may still finish it: when a repository matching the path
+//! appears in the model afterwards, that line and the field clear as on
+//! success. On success the field clears; the repository itself arrives through
+//! the model (`Action::RepoAdded`, which also sets the "Repository added"
+//! status). On failure our sentence for the daemon's answer shows under the
+//! field and the typed text stays. The git choices are always offered: where
+//! git cannot run, the daemon's `git_not_installed` says so there.
 //!
 //! Each row says its source control ("Source control: None", or "Source
 //! control: Git, default branch main") and has the button that turns it on
@@ -54,10 +64,11 @@ use super::appearance::{Choice, OptionVm};
 use super::{caption, Paint, SentAdd, SettingsPane};
 use crate::link::LinkError;
 use crate::view_models::{
-    repo_error_text, repo_matches_sent_path, repo_rows, validate_repo_path_input, RepoRowVm,
+    repo_error_text, repo_matches_sent_path, repo_rows, validate_repo_path_input_in, RepoRowVm,
     ADD_CHOICES, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, NO_REPOS_TEXT,
 };
 use crate::views::answered;
+use crate::workspace_vm::repo_path_label;
 
 /// Element id of the list of repositories.
 pub const REPO_LIST_ID: &str = "repo-list";
@@ -67,12 +78,16 @@ pub const REPOS_EMPTY_ID: &str = "repos-empty";
 pub const REPO_PATH_INPUT_ID: &str = "repo-path";
 /// Element id of the line under the path field (a status).
 pub const REPO_PATH_ERROR_ID: &str = "repo-path-error";
-/// Element id of the "Browse…" button (the native folder picker).
+/// Element id of the "Browse…" button (the native folder picker), drawn for
+/// a Workspace on this computer only.
 pub const BROWSE_REPO_ID: &str = "browse-repo";
 /// Element id of the "Add" button.
 pub const ADD_REPO_ID: &str = "add-repo";
-/// The path field's accessible name.
+/// The path field's label and accessible name for a Workspace on this
+/// computer ([`repo_path_label`]).
 pub const REPO_PATH_LABEL: &str = "Repository path";
+/// Element id of the label over the path field.
+pub const REPO_PATH_LABEL_ID: &str = "repo-path-label";
 /// Element id of the add form's choice of source control (a radio group
 /// named [`ADD_CHOICES_LABEL`]; its radios are `0..`).
 pub const ADD_CHOICES_ID: &str = "repo-add-choices";
@@ -315,7 +330,8 @@ impl SettingsPane {
             return;
         }
         let raw = self.path_input.read(cx).value();
-        let path = match validate_repo_path_input(&raw) {
+        let home = self.state.read(cx).repo_path_home();
+        let path = match validate_repo_path_input_in(&raw, home.as_deref()) {
             Ok(path) => path,
             Err(text) => {
                 tracing::debug!(%text, "repository path refused");
@@ -339,7 +355,8 @@ impl SettingsPane {
             cx.notify();
             return;
         };
-        tracing::debug!(path = %path.display(), ?choice, "adding a repository");
+        // No path: one can hold a user's home, here or on another machine.
+        tracing::debug!(?choice, "adding a repository");
         self.path_error = None;
         self.given_up = None;
         self.sent = Some(SentAdd {
@@ -372,12 +389,12 @@ impl SettingsPane {
         match answer {
             None => {
                 tracing::warn!("the daemon did not answer an add in time");
-                self.give_up_add();
+                self.give_up_add(cx);
             }
             Some(Ok(repo)) => {
                 self.adding = None;
                 self.sent = None;
-                tracing::debug!(repo = %repo.id, path = %repo.path.display(), "repository added");
+                tracing::debug!(repo = %repo.id, "repository added");
                 self.path_error = None;
                 self.path_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -394,11 +411,16 @@ impl SettingsPane {
 
     /// Stops waiting for the add in flight (timeout, connection drop) and
     /// says so; its repository may still appear later
-    /// ([`SettingsPane::notice_late_add`]).
-    pub(super) fn give_up_add(&mut self) {
+    /// ([`SettingsPane::notice_late_add`]). The path is resolved on disk
+    /// for a Workspace on this computer only: another machine's path says
+    /// nothing of this computer's folders.
+    pub(super) fn give_up_add(&mut self, cx: &App) {
+        let remote = self.state.read(cx).workspace_is_remote();
         self.adding = None;
         self.given_up = self.sent.take().map(|mut sent| {
-            sent.canonical = std::fs::canonicalize(&sent.path).ok();
+            if !remote {
+                sent.canonical = std::fs::canonicalize(&sent.path).ok();
+            }
             sent
         });
         self.path_error = Some(DAEMON_SILENT_TEXT.to_owned());
@@ -418,12 +440,17 @@ impl SettingsPane {
         if !arrived {
             return;
         }
-        tracing::debug!(path = %given_up.path.display(), "a given-up add arrived after all");
+        tracing::debug!("a given-up add arrived after all");
         if self.path_error.as_deref() == Some(DAEMON_SILENT_TEXT) {
             self.path_error = None;
         }
         let typed = self.path_input.read(cx).value();
-        if validate_repo_path_input(&typed).ok().as_ref() == Some(&given_up.path) {
+        let home = self.state.read(cx).repo_path_home();
+        if validate_repo_path_input_in(&typed, home.as_deref())
+            .ok()
+            .as_ref()
+            == Some(&given_up.path)
+        {
             self.path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -432,9 +459,13 @@ impl SettingsPane {
     }
 
     /// Opens the native folder picker; the folder chosen fills the field
-    /// (it is not added until Add or Enter).
+    /// (it is not added until Add or Enter). Never for a Workspace on
+    /// another machine: the picker shows this computer's folders.
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.adding.is_some() || self.browsing.is_some() {
+        if self.adding.is_some()
+            || self.browsing.is_some()
+            || self.state.read(cx).workspace_is_remote()
+        {
             return;
         }
         tracing::debug!("opening the folder picker");
@@ -467,7 +498,7 @@ impl SettingsPane {
     }
 
     fn fill_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        tracing::debug!(path = %path.display(), "folder chosen");
+        tracing::debug!("folder chosen");
         let text = path.display().to_string();
         self.path_error = None;
         self.path_input.update(cx, |input, cx| {
@@ -486,6 +517,13 @@ impl SettingsPane {
             repo_rows(model.repos(), model.feedback_settings())
         };
         let adding = self.adding.is_some();
+        let (path_label, remote) = {
+            let state = self.state.read(cx);
+            (
+                repo_path_label(state.workspace_name(), state.workspace_is_remote()),
+                state.workspace_is_remote(),
+            )
+        };
         let choosing = self.meta_command.as_ref().map(|(id, _)| *id);
         let switches = Switches {
             busy: self.switching.as_ref().map(|(id, _)| *id),
@@ -541,9 +579,15 @@ impl SettingsPane {
                     .child(caption("Add repository", paint))
                     .child(self.radio_group(Choice::AddSourceControl, choices, paint, cx))
                     .child(
+                        Label::new(path_label.clone())
+                            .id(REPO_PATH_LABEL_ID)
+                            .text_xs()
+                            .text_color(paint.muted_foreground),
+                    )
+                    .child(
                         Input::new(&self.path_input)
                             .id(REPO_PATH_INPUT_ID)
-                            .aria_label(REPO_PATH_LABEL)
+                            .aria_label(path_label)
                             .small()
                             .disabled(adding),
                     )
@@ -566,17 +610,19 @@ impl SettingsPane {
                             .w_full()
                             .gap_2()
                             .justify_end()
-                            .child(
-                                Button::new(BROWSE_REPO_ID)
-                                    .label("Browse…")
-                                    .outline()
-                                    .small()
-                                    .accessibility_label("Choose a folder")
-                                    .disabled(adding || self.browsing.is_some())
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.browse(window, cx)),
-                                    ),
-                            )
+                            .when(!remote, |this| {
+                                this.child(
+                                    Button::new(BROWSE_REPO_ID)
+                                        .label("Browse…")
+                                        .outline()
+                                        .small()
+                                        .accessibility_label("Choose a folder")
+                                        .disabled(adding || self.browsing.is_some())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.browse(window, cx)
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(ADD_REPO_ID)
                                     .label("Add")

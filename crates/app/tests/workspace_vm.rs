@@ -12,18 +12,29 @@ use std::path::Path;
 use serde_json::{json, Value};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
+use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
-    back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
-    remove_local_text, remove_title, row_menu, runtime_line, save_failed_text, shown_name,
-    shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus, RowMenuVm,
-    WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL, NAME_LABEL,
-    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT, NEW_WORKSPACE_ITEM,
-    NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_BUTTON,
-    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
+    back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
+    folder_failed_text, remote_failure_text, remove_local_text, remove_ssh_text, remove_title,
+    row_menu, runtime_line, save_failed_text, shown_name, shown_name_or_id, validate_address,
+    validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
+    workspace_rows, CardChoiceVm, CardStatus, RowMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
+    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
+    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
+    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
+    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
+    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
+    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
+    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
+    THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
 };
+use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
 use smithagents_app::workspaces::{
-    Runtime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
+use smithagents_core::daemon::DaemonVersion;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
@@ -313,7 +324,13 @@ fn failed(message: &str) -> LinkFailure {
 
 #[test]
 fn the_card_says_where_the_workspace_runs_and_how_it_is() {
-    let vm = card_vm(&Workspace::local(), &Connection::Connected, None);
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
     assert_eq!(
         (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
         ("Local", "This computer", "L")
@@ -346,13 +363,53 @@ fn the_card_says_where_the_workspace_runs_and_how_it_is() {
 }
 
 #[test]
+fn a_held_queue_is_said_in_the_cards_names() {
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        true,
+    );
+    assert!(vm.held);
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace Local, This computer, connected, queue held"
+    );
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, queue held");
+    // The line and the tooltip are as they were.
+    assert_eq!(
+        (vm.line.as_str(), vm.tooltip.as_str()),
+        ("This computer", "Local\nThis computer")
+    );
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
+    assert!(!vm.held);
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+    // Each state's own word, as the card's name says it.
+    assert_eq!(
+        [
+            card_status_text(CardStatus::Connected),
+            card_status_text(CardStatus::Connecting),
+            card_status_text(CardStatus::Failed),
+        ],
+        ["connected", "connecting", "not connected"]
+    );
+}
+
+#[test]
 fn the_card_says_each_state_of_the_connection() {
     let mismatch = LinkFailure::VersionMismatch {
         running: "0.0.9".into(),
         expected: "0.1.0".into(),
     };
     let label = |connection: Connection, failure: Option<&LinkFailure>| {
-        card_vm(&Workspace::local(), &connection, failure).a11y_label
+        card_vm(&Workspace::local(), &connection, failure, None, false).a11y_label
     };
     assert_eq!(
         label(Connection::Connecting, None),
@@ -388,7 +445,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
         runtime: Runtime::Local,
     };
-    let vm = card_vm(&studio, &Connection::Connected, None);
+    let vm = card_vm(&studio, &Connection::Connected, None, None, false);
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
@@ -402,7 +459,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: "\u{7}".into(),
         ..studio
     };
-    let vm = card_vm(&blank, &Connection::Connected, None);
+    let vm = card_vm(&blank, &Connection::Connected, None, None, false);
     assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
 }
 
@@ -437,4 +494,583 @@ fn the_card_menu_lists_the_workspaces_this_version_opens() {
         (NEW_WORKSPACE_ITEM, WORKSPACES_ITEM),
         ("New Workspace…", "Workspaces…")
     );
+}
+
+// ---- A Workspace on another machine -----------------------------------------
+
+#[test]
+fn every_remote_failure_has_its_sentence() {
+    let t = |e| remote_failure_text("build box", "dev@build.example", &e);
+    let ssh_failed = |line: &str| RemoteError::SshFailed {
+        last_line: line.into(),
+    };
+    assert_eq!(
+        t(RemoteError::SshMissing),
+        "The ssh program was not found on this computer."
+    );
+    assert_eq!(
+        t(ssh_failed("Connection timed out")),
+        "SSH to dev@build.example failed: Connection timed out"
+    );
+    assert_eq!(
+        t(ssh_failed("Host key verification failed.")),
+        "SSH to dev@build.example failed: Host key verification failed. Run \"ssh dev@build.example\" once in a terminal to accept that machine's host key."
+    );
+    assert_eq!(
+        t(ssh_failed(
+            "dev@build.example: Permission denied (publickey)."
+        )),
+        "SSH to dev@build.example failed: dev@build.example: Permission denied (publickey). \
+         SmithAgents uses your SSH keys and agent and never asks for a password. Check that \
+         \"ssh dev@build.example\" works in a terminal without asking anything."
+    );
+    // A program that cannot be started is not a refused key: no hint.
+    assert_eq!(
+        t(ssh_failed(
+            "ssh could not be started: Permission denied (os error 13)"
+        )),
+        "SSH to dev@build.example failed: ssh could not be started: Permission denied (os error 13)"
+    );
+    assert_eq!(
+        t(RemoteError::SshTimedOut),
+        "SSH to dev@build.example did not answer in time."
+    );
+    assert_eq!(
+        t(RemoteError::NoCheck),
+        "dev@build.example answered, but SmithAgents could not run its check there. It needs a \
+         POSIX sh on that machine."
+    );
+    assert_eq!(
+        t(RemoteError::NotInstalled),
+        "SmithAgents is not installed on build box."
+    );
+    assert_eq!(
+        t(RemoteError::Unusable),
+        "The SmithAgents daemon on build box cannot be used by this app."
+    );
+    let v = |version: &str, protocol| DaemonVersion {
+        version: version.into(),
+        protocol,
+    };
+    assert_eq!(
+        t(RemoteError::Older {
+            running: v("0.1.0", 2),
+            needed: v("0.1.0", 3)
+        }),
+        "build box runs an older SmithAgents daemon (0.1.0, protocol 2; this app needs 0.1.0, protocol 3)."
+    );
+    assert_eq!(
+        t(RemoteError::Newer {
+            running: v("0.1.0", 4),
+            needed: v("0.1.0", 3)
+        }),
+        "build box runs a newer SmithAgents daemon (0.1.0, protocol 4; this app has 0.1.0, protocol 3). Update this app to open it."
+    );
+    // The daemon's log's last line on a second line; none, no second line.
+    let did_not_start = |exit, log: &[&str]| RemoteError::DidNotStart {
+        exit,
+        log: log.iter().map(|line| line.to_string()).collect(),
+    };
+    assert_eq!(
+        t(did_not_start(Some(1), &["starting", "boom: no database"])),
+        "The daemon did not start on build box.\nboom: no database"
+    );
+    assert_eq!(
+        t(did_not_start(None, &["still migrating"])),
+        "The daemon did not start on build box.\nstill migrating"
+    );
+    assert_eq!(
+        t(did_not_start(Some(127), &[])),
+        "The daemon did not start on build box."
+    );
+    assert_eq!(
+        t(RemoteError::PortInUse { port: 7443 }),
+        "Port 7443 is already in use on build box. Choose another HTTPS port for this Workspace."
+    );
+    // Exit 4 for another reason: the port from the daemon's own line, which
+    // follows on a second line.
+    let cannot = "smithagentsd: could not listen on 192.0.2.1:7443: Cannot assign requested address (os error 49)";
+    assert_eq!(
+        t(did_not_start(Some(4), &["earlier", cannot])),
+        format!(
+            "The daemon on build box could not listen on port 7443. Choose another HTTPS port \
+             for this Workspace.\n{cannot}"
+        )
+    );
+    let cannot_v6 = "smithagentsd: could not listen on [::]:8443: Permission denied (os error 13)";
+    assert_eq!(
+        t(did_not_start(Some(4), &[cannot_v6])),
+        format!(
+            "The daemon on build box could not listen on port 8443. Choose another HTTPS port \
+             for this Workspace.\n{cannot_v6}"
+        )
+    );
+    // Exit 4 without the daemon's line: it did not start.
+    assert_eq!(
+        t(did_not_start(Some(4), &["boom"])),
+        "The daemon did not start on build box.\nboom"
+    );
+    assert_eq!(t(RemoteError::NotAnswering { in_a_row: 1 }), "");
+    assert_eq!(t(RemoteError::NotAnswering { in_a_row: 2 }), "");
+    for in_a_row in [3, 4, 40] {
+        assert_eq!(
+            t(RemoteError::NotAnswering { in_a_row }),
+            "The daemon on build box is not answering."
+        );
+    }
+    assert_eq!(
+        t(RemoteError::ForwardFailed {
+            last_line: "channel 0: open failed".into()
+        }),
+        "The SSH port-forward to dev@build.example failed: channel 0: open failed"
+    );
+    assert_eq!(
+        t(RemoteError::BadAnswer(
+            "the start printed no exit code or no log".into()
+        )),
+        "dev@build.example answered, but SmithAgents could not read the answer: the start \
+         printed no exit code or no log"
+    );
+}
+
+// ---- A Workspace on another machine: the form and the page ---------------------
+
+fn build_example() -> SshRuntime {
+    SshRuntime::new(Destination::parse("dev@build.example").unwrap())
+}
+
+#[test]
+fn the_ssh_fields_refuse_with_the_designs_sentences() {
+    assert_eq!(validate_destination(" "), Err(DESTINATION_REQUIRED));
+    assert_eq!(validate_destination(""), Err(DESTINATION_REQUIRED));
+    assert_eq!(
+        validate_destination("-oProxyCommand=x"),
+        Err(DESTINATION_INVALID)
+    );
+    assert_eq!(
+        validate_destination("dev@build example"),
+        Err(DESTINATION_INVALID)
+    );
+    assert_eq!(validate_destination("dev@-x"), Err(DESTINATION_INVALID));
+    assert_eq!(validate_destination("dev@"), Err(DESTINATION_INVALID));
+    assert_eq!(
+        validate_destination(&"b".repeat(256)),
+        Err(DESTINATION_TOO_LONG)
+    );
+    assert_eq!(
+        validate_destination(" dev@build.example "),
+        Ok(Destination::parse("dev@build.example").unwrap()),
+        "trimmed"
+    );
+    assert_eq!(
+        validate_destination("build-box"),
+        Ok(Destination::parse("build-box").unwrap()),
+        "a Host of the SSH configuration"
+    );
+
+    assert_eq!(validate_port("", true), Ok(None));
+    assert_eq!(validate_port("  ", true), Ok(None));
+    for p in ["0", "65536", "x", "-1", "22.5"] {
+        assert_eq!(validate_port(p, true), Err(PORT_INVALID), "{p}");
+        assert_eq!(validate_port(p, false), Err(PORT_INVALID), "{p}");
+    }
+    assert_eq!(validate_port("", false), Err(PORT_INVALID));
+    assert_eq!(validate_port(" 2222 ", true), Ok(Some(2222)));
+    assert_eq!(validate_port("65535", false), Ok(Some(65535)));
+    assert_eq!(validate_port("1", false), Ok(Some(1)));
+
+    // RemoteHome's own refusals, each with its sentence.
+    for h in ["relative", "~user", "", "  ", ".smithagents"] {
+        assert_eq!(validate_remote_home(h), Err(HOME_INVALID), "{h:?}");
+    }
+    for h in ["~/it's", "~/wow!", "/path/to/a\\b", "~/two\nlines", "it's"] {
+        assert_eq!(
+            validate_remote_home(h),
+            Err(HOME_CHARACTERS_INVALID),
+            "{h:?}"
+        );
+    }
+    assert_eq!(
+        validate_remote_home(&format!("/{}", "d".repeat(1024))),
+        Err(HOME_TOO_LONG)
+    );
+    assert_eq!(
+        validate_remote_home(" ~/.smithagents "),
+        Ok(RemoteHome::parse("~/.smithagents").unwrap())
+    );
+    assert_eq!(
+        validate_remote_home("/path/to/a folder"),
+        Ok(RemoteHome::parse("/path/to/a folder").unwrap())
+    );
+
+    assert_eq!(validate_listen("0.0.0.0"), Ok("0.0.0.0".parse().unwrap()));
+    assert_eq!(validate_listen(" :: "), Ok("::".parse().unwrap()));
+    for l in ["", "nowhere", "0.0.0.0:7443", "256.0.0.1"] {
+        assert_eq!(validate_listen(l), Err(LISTEN_INVALID), "{l:?}");
+    }
+
+    assert_eq!(validate_address(" "), Ok(None));
+    assert_eq!(
+        validate_address(" build.example "),
+        Ok(Some("build.example".to_owned()))
+    );
+    assert_eq!(
+        validate_address("10.0.0.7"),
+        Ok(Some("10.0.0.7".to_owned()))
+    );
+    for a in ["-x", "dev@build.example", "build example"] {
+        assert_eq!(validate_address(a), Err(ADDRESS_INVALID), "{a:?}");
+    }
+
+    // The sentences, as the design and the plan word them.
+    assert_eq!(DESTINATION_REQUIRED, "Enter an SSH destination");
+    assert_eq!(
+        DESTINATION_INVALID,
+        "An SSH destination is user@host or a host name, without spaces."
+    );
+    assert_eq!(PORT_INVALID, "Enter a port from 1 to 65535");
+    assert_eq!(
+        HOME_INVALID,
+        "Enter an absolute path, or one that starts with ~/"
+    );
+    assert_eq!(
+        HOME_CHARACTERS_INVALID,
+        "Enter a path without a single quote, a backslash, an exclamation mark or a line break."
+    );
+    assert_eq!(LISTEN_INVALID, "Enter an IP address, such as 0.0.0.0.");
+    assert_eq!(ADDRESS_INVALID, "Enter a host name or an IP address.");
+
+    let ssh = build_example();
+    assert_eq!(
+        remove_ssh_text(&ssh),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it."
+    );
+}
+
+#[test]
+fn the_form_has_the_designs_labels_and_texts() {
+    assert_eq!(WHERE_LABEL, "Where it runs");
+    assert_eq!(
+        (THIS_COMPUTER, ANOTHER_MACHINE),
+        ("This computer", "Another machine, over SSH")
+    );
+    assert_eq!(
+        (DESTINATION_LABEL, DESTINATION_PLACEHOLDER),
+        ("SSH destination", "user@host")
+    );
+    assert_eq!(
+        DESTINATION_HELP,
+        "What you would type after \"ssh\": user@host, or a Host from your SSH config. \
+         SmithAgents uses your SSH keys and agent. It never asks for a password and stores none."
+    );
+    assert_eq!(SSH_PORT_LABEL, "SSH port");
+    assert_eq!(HOME_LABEL, "Folder on that machine");
+    assert_eq!(
+        HOME_HELP,
+        "SmithAgents keeps the daemon, its database and agent worktrees here."
+    );
+    assert_eq!(CONNECTION_LABEL, "Connection");
+    assert_eq!(
+        HTTPS_CHOICE,
+        "HTTPS, with an SSH port-forward when the port cannot be reached"
+    );
+    assert_eq!(
+        HTTPS_HELP,
+        "The daemon listens on this port on every network address of that machine (0.0.0.0) \
+         unless you change Listen address. It answers nothing without this Workspace's token."
+    );
+    assert_eq!(HTTPS_PORT_LABEL, "HTTPS port");
+    assert_eq!(FORWARD_CHOICE, "Always an SSH port-forward");
+    assert_eq!(
+        FORWARD_HELP,
+        "From its next start, the daemon opens no network port. It depends on the SSH \
+         connection staying up."
+    );
+    assert_eq!(ADVANCED_LABEL, "Advanced");
+    assert_eq!(LISTEN_LABEL, "Listen address");
+    assert_eq!(ADDRESS_LABEL, "Address this computer connects to");
+    assert_eq!(ADDRESS_PLACEHOLDER, "the SSH host");
+}
+
+#[test]
+fn an_ssh_workspace_is_listed_by_its_destination() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
+            "destination": "dev@build.example", "port": null, "home": "~/.smithagents",
+            "data_path": "auto", "https_port": 7443, "https_listen": "0.0.0.0",
+            "https_address": null}},
+    ]));
+    let ssh = build_example();
+    assert_eq!(
+        runtime_line(&Runtime::Ssh(ssh.clone())),
+        "dev@build.example"
+    );
+    assert_eq!(runtime_line(&Runtime::Local), "This computer");
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    assert_eq!(
+        rows[1],
+        row(
+            &id(STUDIO),
+            "build box",
+            ("dev@build.example", Some(Runtime::Ssh(ssh.clone()))),
+            (false, Some("Open")),
+            menu(Some(true), Some(true), None)
+        )
+    );
+    let workspace = Workspace {
+        id: id(STUDIO),
+        name: "build box".into(),
+        runtime: Runtime::Ssh(ssh),
+    };
+    let vm = card_vm(&workspace, &Connection::Connected, None, None, false);
+    assert_eq!(vm.line, "dev@build.example");
+    assert_eq!(vm.tooltip, "build box\ndev@build.example");
+}
+
+#[test]
+fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
+            "destination": "dev@build.example", "port": 0, "home": "~/.smithagents",
+            "data_path": "auto", "https_port": 7443, "https_listen": "0.0.0.0",
+            "https_address": null}},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
+    ]));
+    assert_eq!(
+        UNREADABLE_TEXT,
+        "This version of SmithAgents cannot read this Workspace."
+    );
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    assert_eq!(
+        rows[1],
+        row(
+            &id(STUDIO),
+            "build box",
+            (UNREADABLE_TEXT, None),
+            (false, None),
+            menu(None, Some(true), None)
+        )
+    );
+    // An unknown kind keeps its own sentence.
+    assert_eq!(rows[2].line, NEWER_KIND_TEXT);
+    let choices: Vec<WorkspaceId> = card_choices(&list, &WorkspaceId::local())
+        .into_iter()
+        .map(|choice| choice.id)
+        .collect();
+    assert_eq!(choices, [WorkspaceId::local()], "neither is offered");
+}
+
+/// `build box`, a Workspace on `dev@build.example`.
+fn build_box() -> Workspace {
+    Workspace {
+        id: id(STUDIO),
+        name: "build box".into(),
+        runtime: Runtime::Ssh(build_example()),
+    }
+}
+
+#[test]
+fn the_card_says_how_a_remote_workspace_is_reached() {
+    let ssh_ws = build_box();
+    let https = PathInUse::Https {
+        host: "build.example".into(),
+        port: 7443,
+    };
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https), false);
+    assert_eq!(vm.line, "dev@build.example · HTTPS");
+    assert_eq!(vm.tooltip, "build box\ndev@build.example · HTTPS");
+    assert_eq!(vm.reason, None, "HTTPS needs no reason");
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace build box, dev@build.example · HTTPS, connected"
+    );
+    assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example · HTTPS");
+
+    let fwd = PathInUse::PortForward(ForwardReason::Unreachable {
+        host: "build.example".into(),
+        port: 7443,
+    });
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&fwd), false);
+    assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+    // The reason is said once, by the runtime's popover and its line's
+    // description: not by the tooltip on the name.
+    assert_eq!(
+        vm.tooltip,
+        "build box\ndev@build.example · SSH port-forward"
+    );
+    assert_eq!(
+        vm.reason.as_deref(),
+        Some("Port 7443 on build.example cannot be reached from this computer.")
+    );
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace build box, dev@build.example · SSH port-forward, connected"
+    );
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: dev@build.example · SSH port-forward"
+    );
+
+    // Not connected: only the destination, and no reason of a path that
+    // may be gone.
+    for (connection, failure) in [
+        (Connection::Reconnecting, None),
+        (Connection::Connecting, None),
+        (
+            Connection::Reconnecting,
+            Some(LinkFailure::Stopped {
+                message: "SmithAgents is not installed on build box.".into(),
+                kind: LinkErrorKind::NotInstalled,
+            }),
+        ),
+    ] {
+        for path in [Some(&https), Some(&fwd), None] {
+            let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path, false);
+            assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
+            assert_eq!(vm.tooltip, "build box\ndev@build.example");
+            assert_eq!(vm.reason, None, "{connection:?} {path:?}");
+            assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example");
+        }
+    }
+    assert_eq!(
+        card_vm(
+            &ssh_ws,
+            &Connection::Reconnecting,
+            None,
+            Some(&https),
+            false
+        )
+        .line,
+        "dev@build.example"
+    );
+    // Connected before the link has said its path: the destination.
+    assert_eq!(
+        card_vm(&ssh_ws, &Connection::Connected, None, None, false).line,
+        "dev@build.example"
+    );
+    // A Workspace on this computer has no path to say.
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        Some(&fwd),
+        false,
+    );
+    assert_eq!(
+        (vm.line.as_str(), vm.tooltip.as_str()),
+        ("This computer", "Local\nThis computer")
+    );
+    assert_eq!(vm.reason, None);
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Impostor {
+                host: "build.example".into(),
+                port: 7443
+            }
+        ),
+        "Port 7443 on build.example is answered by something other than this Workspace's daemon."
+    );
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Always {
+                still_listens: None
+            }
+        ),
+        "This Workspace always uses an SSH port-forward."
+    );
+    // The Workspace always uses the forward while its daemon, started with
+    // HTTPS, still listens there: said under the reason, with the port read
+    // over SSH and nothing else of that machine.
+    for (still_listens, said) in [
+        (
+            Some(7443),
+            Some(
+                "Its daemon still listens for HTTPS on port 7443, as it was started. Stop it on \
+                 that machine to close the port.",
+            ),
+        ),
+        (None, None),
+    ] {
+        let always = PathInUse::PortForward(ForwardReason::Always { still_listens });
+        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&always), false);
+        assert_eq!(
+            vm.reason.as_deref(),
+            Some("This Workspace always uses an SSH port-forward.")
+        );
+        assert_eq!(vm.still_listens.as_deref(), said);
+        assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+        // Not connected: neither.
+        let vm = card_vm(
+            &ssh_ws,
+            &Connection::Reconnecting,
+            None,
+            Some(&always),
+            false,
+        );
+        assert_eq!((vm.reason, vm.still_listens), (None, None));
+    }
+    // No other path says it.
+    for path in [&https, &fwd] {
+        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(path), false);
+        assert_eq!(vm.still_listens, None, "{path:?}");
+    }
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Unreachable {
+                host: "build.example".into(),
+                port: 7443
+            }
+        ),
+        "Port 7443 on build.example cannot be reached from this computer."
+    );
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Proxied {
+                host: "build.example".into()
+            }
+        ),
+        "build.example is reached through another machine, so this Workspace uses an SSH \
+         port-forward."
+    );
+    assert_eq!(
+        forward_reason_text("build box", &ForwardReason::NoHttps),
+        "The daemon on build box was started without HTTPS. It uses HTTPS after its next start."
+    );
+    // The reason names the Workspace as shown.
+    let renamed = Workspace {
+        name: " north\nbox ".into(),
+        ..build_box()
+    };
+    let no_https = PathInUse::PortForward(ForwardReason::NoHttps);
+    assert_eq!(
+        card_vm(
+            &renamed,
+            &Connection::Connected,
+            None,
+            Some(&no_https),
+            false
+        )
+        .reason
+        .as_deref(),
+        Some(
+            "The daemon on north box was started without HTTPS. It uses HTTPS after its next \
+             start."
+        )
+    );
+
+    assert_eq!(
+        repo_path_label("build box", true),
+        "Repository path on build box"
+    );
+    assert_eq!(repo_path_label("Local", false), "Repository path");
+    assert_eq!(repo_path_label("Local", false), REPO_PATH_LABEL);
 }

@@ -25,6 +25,7 @@ fn client(port: u16) -> Client {
         port,
         token: TOKEN.into(),
         version: "0".into(),
+        tls: None,
     })
 }
 

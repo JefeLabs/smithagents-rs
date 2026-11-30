@@ -15,7 +15,8 @@
 //! runs, `Open` (`Back to it` on the open one, no button on an entry of a
 //! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
 //! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
-//! ([`remove`]).
+//! ([`remove`]): what stays of a Workspace on this computer is its folder,
+//! of one on another machine its daemon and its home there.
 //!
 //! Every shell has a Workspace card at the top of its left pane
 //! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
@@ -26,12 +27,17 @@ mod form;
 mod remove;
 
 pub use card::{
-    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, NEW_WORKSPACE_ITEM_ID,
+    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
+    CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIME_INFO_ID,
     WORKSPACES_ITEM_ID,
 };
 pub use form::{
-    CloseForm, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID,
-    NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID, WHERE_ID,
+    CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,
+    CONNECTION_HTTPS_ID, CONNECTION_ID, CREATE_ID, DESTINATION_ERROR_ID, DESTINATION_HELP_ID,
+    DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID, FORWARD_HELP_ID,
+    HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID,
+    SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 
@@ -44,14 +50,14 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Anchor, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    div, point, px, Anchor, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 
 use crate::views::pane_heading;
 use crate::workspace_vm::{
-    back_label, remove_local_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
+    back_label, remove_local_text, remove_ssh_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
 };
 use crate::workspaces::{workspace_folder, Runtime, WorkspaceId};
@@ -108,17 +114,33 @@ pub enum PageEvent {
     /// `Back to <name>`.
     Back,
     /// The New form's `Create Workspace`, with a name already checked and
-    /// trimmed ([`crate::workspace_vm::validate_name`]).
-    Create { name: String },
-    /// The Edit form's `Save`, with a name checked and trimmed as Create's.
-    Rename { id: WorkspaceId, name: String },
+    /// trimmed ([`crate::workspace_vm::validate_name`]) and the runtime its
+    /// fields make, each checked.
+    Create { name: String, runtime: Runtime },
+    /// The Edit form's `Save`, with a name and a runtime checked as
+    /// Create's; the runtime is of the kind the Workspace has.
+    Edit {
+        id: WorkspaceId,
+        name: String,
+        runtime: Runtime,
+    },
     /// The question's `Remove`: Workspace `id` leaves the list.
     Remove(WorkspaceId),
 }
 
+/// The room kept around a part of the form scrolled into view.
+const REVEAL_MARGIN: Pixels = px(8.);
+
 /// The start page. It shows what it was last given ([`WorkspacesPage::set_list`]).
 pub struct WorkspacesPage {
     focus: FocusHandle,
+    /// The page's scroll position: the open form scrolls its parts into
+    /// view with it ([`WorkspacesPage::reveal`]).
+    scroll: ScrollHandle,
+    /// Whether the window was active in the frame before the last one drawn,
+    /// and in the last: a focus that "enters" a part as the window becomes
+    /// active again did not move ([`WorkspacesPage::focus_moved_in_window`]).
+    window_active: (bool, bool),
     /// The app home, for the folder the question before a remove names.
     app_home: PathBuf,
     rows: Vec<WorkspaceRowVm>,
@@ -128,6 +150,10 @@ pub struct WorkspacesPage {
     notice: Option<String>,
     /// The New or the Edit form, while one is open.
     form: Option<WorkspaceForm>,
+    /// A form was just shown: the first part the focus enters is scrolled
+    /// into view once, whatever moved the focus there (an Edit chosen with
+    /// the pointer from a row far down opens the form out of view).
+    reveal_shown_form: bool,
     /// Why the last remove failed, until the rows are given again.
     remove_error: Option<String>,
 }
@@ -137,11 +163,14 @@ impl WorkspacesPage {
     pub fn new(app_home: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            window_active: (false, false),
             app_home,
             rows: Vec::new(),
             open_name: String::new(),
             notice: None,
             form: None,
+            reveal_shown_form: false,
             remove_error: None,
         }
     }
@@ -160,18 +189,20 @@ impl WorkspacesPage {
         self.show_form(form, window, cx);
     }
 
-    /// The Edit form of Workspace `id`: the title "Edit <title_name>", the
-    /// field filled in with `value` and focused, "Save" and "Cancel".
-    /// `title_name` is the Workspace's name as its row shows it (its id
-    /// when nothing of the name is left); `value` is the name as shown,
-    /// empty then. It takes the place of another form already open; the
-    /// Edit form of `id` already open stays, with what was typed in it, and
-    /// takes the focus.
+    /// The Edit form of Workspace `id`, which runs where `runtime` says: the
+    /// title "Edit <title_name>", the name field filled in with `value` and
+    /// focused, where it runs as a line, the SSH fields filled in for
+    /// another machine, "Save" and "Cancel". `title_name` is the
+    /// Workspace's name as its row shows it (its id when nothing of the
+    /// name is left); `value` is the name as shown, empty then. It takes the
+    /// place of another form already open; the Edit form of `id` already
+    /// open stays, with what was typed in it, and takes the focus.
     pub fn open_edit(
         &mut self,
         id: &WorkspaceId,
         title_name: &str,
         value: &str,
+        runtime: &Runtime,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -181,13 +212,14 @@ impl WorkspacesPage {
             return;
         }
         tracing::debug!(workspace = %id, "opening the Edit form");
-        let form = WorkspaceForm::edit(id.clone(), title_name, value, window, cx);
+        let form = WorkspaceForm::edit(id.clone(), title_name, value, runtime, window, cx);
         self.show_form(form, window, cx);
     }
 
     fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
         form.focus(window, cx);
         self.form = Some(form);
+        self.reveal_shown_form = true;
         cx.notify();
     }
 
@@ -254,6 +286,46 @@ impl WorkspacesPage {
         self.open_name = open_name;
         self.remove_error = None;
         cx.notify();
+    }
+
+    /// Whether a focus that entered a part of the form, as GPUI says at the
+    /// end of a frame, moved there from another element of this window: the
+    /// window was active already in the frame before. When the window
+    /// becomes active again, GPUI says the focus entered where it was.
+    fn focus_moved_in_window(&self) -> bool {
+        self.window_active.0
+    }
+
+    /// Scrolls the page the least that shows all of `target`, where a part
+    /// of the form was drawn in the last frame, with `room` more below it
+    /// and a small margin around it; its top when it is taller than the
+    /// page. Nothing when it was not drawn yet or is in view already.
+    fn reveal(&mut self, target: Option<Bounds<Pixels>>, room: Pixels, cx: &mut Context<Self>) {
+        let Some(target) = target else {
+            return;
+        };
+        let view = self.scroll.bounds();
+        let offset = self.scroll.offset();
+        let (top, bottom) = (
+            target.top() - REVEAL_MARGIN,
+            target.bottom() + room + REVEAL_MARGIN,
+        );
+        // How far the page's content moves up: enough for the bottom, but
+        // never so far that the top leaves the view.
+        let mut shift = px(0.);
+        if bottom > view.bottom() {
+            shift = bottom - view.bottom();
+        }
+        if top - shift < view.top() {
+            shift = top - view.top();
+        }
+        // The page clamps it to what it can scroll as it is drawn.
+        let y = (offset.y - shift).min(px(0.));
+        if y != offset.y {
+            tracing::trace!("scrolling the start page to show the focused part of the form");
+            self.scroll.set_offset(point(offset.x, y));
+            cx.notify();
+        }
     }
 
     /// Says `notice` once, above the rows: what loading the list at launch
@@ -325,6 +397,7 @@ impl WorkspacesPage {
         let row = row.clone();
         let remove_text = match &row.runtime {
             Some(Runtime::Local) => remove_local_text(&workspace_folder(&self.app_home, &row.id)),
+            Some(Runtime::Ssh(ssh)) => remove_ssh_text(ssh),
             None => NEWER_REMOVE_TEXT.to_owned(),
         };
         Button::new(workspace_menu_id(&row.id))
@@ -351,16 +424,17 @@ fn row_menu_items(
     if let Some(reason) = row.menu.reason {
         menu = menu.label(reason);
     }
-    if let Some(enabled) = row.menu.edit {
+    // Only an entry this version opens has a runtime, and an `Edit…`.
+    if let (Some(enabled), Some(runtime)) = (row.menu.edit, row.runtime.clone()) {
         let (page, id) = (page.clone(), row.id.clone());
         let (name, value) = (row.name.clone(), row.edit_name.clone());
         menu = menu.item(PopupMenuItem::new(EDIT_LABEL).disabled(!enabled).on_click(
             move |_, window, cx| {
-                let (page, id) = (page.clone(), id.clone());
+                let (page, id, runtime) = (page.clone(), id.clone(), runtime.clone());
                 let (name, value) = (name.clone(), value.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
-                        page.open_edit(&id, &name, &value, window, cx)
+                        page.open_edit(&id, &name, &value, &runtime, window, cx)
                     });
                 });
             },
@@ -393,7 +467,10 @@ impl Focusable for WorkspacesPage {
 impl EventEmitter<PageEvent> for WorkspacesPage {}
 
 impl Render for WorkspacesPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // What the frame being drawn records too: GPUI tells the focus
+        // listeners at its end.
+        self.window_active = (self.window_active.1, window.is_window_active());
         let theme = cx.theme();
         let (background, foreground, muted) =
             (theme.background, theme.foreground, theme.muted_foreground);
@@ -435,6 +512,7 @@ impl Render for WorkspacesPage {
             .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .bg(background)
             .text_color(foreground)
             .child(

@@ -36,6 +36,17 @@
 //! gets a second agent. `send`, `start`, `resolve` and `set_agent_defaults`
 //! run detached like `create`.
 //!
+//! A start and a polish pass each ask the agent service for the agent's
+//! environment, again for each one (`AgentService::agent_env`): a start
+//! first, before git runs or anything of it is made, and its agent's first
+//! message is given what it resolved; a pass before it runs. While the
+//! environment does not resolve a start fails as any other (its sentence in
+//! `last_start_error`, Send answering 409 `agent_env_unresolved`) and a
+//! pass fails with `polish pass N could not start: ` and the sentence; the
+//! log gives only the failure's class, since the sentence names variables
+//! of `secrets.toml`. What a pass's program answers is masked before
+//! anything reads it, and what is logged of a pass is masked for the log.
+//!
 //! On a repository with no source control the agent works in the folder
 //! itself, so its intents take turns: the queue starts none on a folder
 //! that `IntentService::held_folders` names, and Send on such a folder
@@ -52,6 +63,7 @@
 //! are never held.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -86,6 +98,7 @@ use crate::polish::{
     would_create_cycle, Candidate, DepContext, PolishError, SeedError, MAX_SEED_BYTES,
 };
 use crate::queue::{self, Kicker};
+use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
 use crate::service::{AgentService, CreateAgentOptions, ServiceError};
 use crate::store::{Store, StoreError};
 
@@ -205,6 +218,32 @@ impl IntentError {
             IntentError::NeedsSourceControl => "needs_source_control",
             IntentError::Service(_) => "service_error",
             IntentError::Store(_) => "store_error",
+        }
+    }
+
+    /// The error as the daemon's log gives it: its message, but for a
+    /// wrapped agent-service error what [`ServiceError::logged`] gives (the
+    /// class only of an agent environment that did not resolve, whose
+    /// sentence names variables of `secrets.toml`).
+    pub(crate) fn logged(&self) -> Cow<'_, str> {
+        match self {
+            IntentError::Service(inner) => inner.logged(),
+            // Every other variant by name, so that a new one is logged only
+            // once someone decides how.
+            IntentError::NotFound
+            | IntentError::RepoNotFound
+            | IntentError::AgentNotFound
+            | IntentError::InvalidState { .. }
+            | IntentError::Polishing
+            | IntentError::AlreadyAnswered
+            | IntentError::Invalid(_)
+            | IntentError::DependencyCycle
+            | IntentError::DependencyCrossRepo
+            | IntentError::EvidenceInRepo
+            | IntentError::FixedDependency
+            | IntentError::BaseBranchFailed
+            | IntentError::NeedsSourceControl
+            | IntentError::Store(_) => Cow::Owned(self.to_string()),
         }
     }
 
@@ -1158,15 +1197,16 @@ impl IntentService {
     }
 
     /// The start itself; the caller holds the intent's reservation and has
-    /// checked that it is `Complete` or `Queued`. In order: the agent (its
-    /// branch and worktree), its first message (the brief), the limits
-    /// monitor told of the start (spacing counts from it), then the intent
-    /// saved as `Sent`. On a failure the intent keeps its state, with the
-    /// error in `last_start_error`; an agent already made is closed. A
-    /// failure recorded so is logged here, at warn, or at debug when it is
-    /// the error the intent has recorded already: a queued start that fails
-    /// is tried again at every pass, and while another intent waits for a
-    /// limit that is every sample.
+    /// checked that it is `Complete` or `Queued`. In order: the agent's
+    /// environment, the agent (its branch and worktree), its first message
+    /// (the brief), the limits monitor told of the start (spacing counts
+    /// from it), then the intent saved as `Sent`. On a failure the intent
+    /// keeps its state, with the error in `last_start_error`; an agent
+    /// already made is closed. A failure recorded so is logged here
+    /// ([`IntentError::logged`]), at warn, or at debug when it is the error
+    /// the intent has recorded already: a queued start that fails is tried
+    /// again at every pass, and while another intent waits for a limit that
+    /// is every sample.
     ///
     /// A first message refused with `FolderBusy` is no failed start: another
     /// agent's turn took the plain folder after the decision to start, so the
@@ -1206,10 +1246,11 @@ impl IntentService {
             }
             Err(e) => {
                 let message = agent_start_error(&e);
+                let logged = e.logged();
                 if repeats_start_error(&intent, &message) {
-                    tracing::debug!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                    tracing::debug!(intent_id = %intent.id, "could not start the intent's agent: {logged}");
                 } else {
-                    tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                    tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {logged}");
                 }
                 self.record_start_error(&mut intent, message).await;
                 return Err(StartFailure::recorded(e));
@@ -1256,6 +1297,13 @@ impl IntentService {
     /// branch, and no git runs; an intent there that names a base branch or
     /// has a feedback origin is `NeedsSourceControl`, before anything is made.
     /// An agent whose first message is refused is closed again.
+    ///
+    /// The agent's environment is resolved once, after the plain-folder
+    /// check (which runs no git and makes nothing, so a lasting setup error
+    /// is not hidden behind the environment's) and before git runs or
+    /// anything is made: while it does not resolve the start fails with
+    /// `AgentEnvUnresolved`, and the environment resolved is the one the
+    /// first message's turn is given.
     async fn launch_agent(&self, intent: &Intent) -> Result<AgentId, IntentError> {
         let repo = self
             .inner
@@ -1267,6 +1315,7 @@ impl IntentService {
         if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
+        let env = self.inner.agents.agent_env().await?;
         let base = if in_place {
             None
         } else {
@@ -1313,7 +1362,10 @@ impl IntentService {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Err(e) = agents.send_message(agent.id, brief.first_message).await {
+        if let Err(e) = agents
+            .send_message_with(agent.id, brief.first_message, env)
+            .await
+        {
             self.discard_agent(agent.id).await;
             return Err(e.into());
         }
@@ -1390,7 +1442,8 @@ impl IntentService {
                 }
             },
             Err(e) => {
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
+                let logged = e.logged();
+                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
             }
         }
     }
@@ -1512,28 +1565,34 @@ impl IntentService {
     /// Runs one pass to its end: its result, or `Failed` on an error or a
     /// panic. The guard covers every other way out (task cancelled, a panic
     /// while recording the failure).
+    ///
+    /// A failure is logged as [`PassFailure::logged`] gives it, masked for
+    /// the log by the pass's own masker once its environment is resolved
+    /// (what the harness or the model wrote can hold a value, and an error
+    /// that quotes the masked answer a variable's mark). A panic is logged
+    /// as a fixed text: its message can hold anything the pass held.
     async fn polish_job(self, id: IntentId, pass: u8) {
         let guard = PolishGuard {
             svc: Some(self.clone()),
             id,
             pass,
         };
-        let failed = match AssertUnwindSafe(self.run_pass(id, pass))
+        let mut masker = None;
+        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker))
             .catch_unwind()
-            .await
-        {
+            .await;
+        let failed = match outcome {
             Ok(Ok(())) => None,
             Ok(Err(e)) => {
-                tracing::warn!(intent_id = %id, pass, "polish pass failed: {e}");
+                let logged = match &masker {
+                    Some(masker) => masker.mask_for_log(&e.logged()),
+                    None => e.logged().into_owned(),
+                };
+                tracing::warn!(intent_id = %id, pass, "polish pass failed: {logged}");
                 Some(e.user_message(pass))
             }
-            Err(panic) => {
-                tracing::error!(
-                    intent_id = %id,
-                    pass,
-                    "polish pass panicked: {}",
-                    panic_text(&*panic)
-                );
+            Err(_panic) => {
+                tracing::error!(intent_id = %id, pass, "polish pass panicked");
                 Some(stopped_message(pass))
             }
         };
@@ -1543,23 +1602,53 @@ impl IntentService {
         guard.disarm();
     }
 
-    async fn run_pass(&self, id: IntentId, pass: u8) -> Result<(), PassFailure> {
+    /// Runs `pass`, leaving in `masker` the masker of its environment once
+    /// that is resolved.
+    async fn run_pass(
+        &self,
+        id: IntentId,
+        pass: u8,
+        masker: &mut Option<Masker>,
+    ) -> Result<(), PassFailure> {
         if pass == 2 {
-            self.run_pass2(id).await
+            self.run_pass2(id, masker).await
         } else {
-            self.run_pass1(id).await
+            self.run_pass1(id, masker).await
         }
     }
 
-    async fn run_pass1(&self, id: IntentId) -> Result<(), PassFailure> {
+    /// The agent's environment for one pass, asked for again for each.
+    async fn pass_env(&self) -> Result<AgentEnv, PassFailure> {
+        self.inner.agents.agent_env().await.map_err(|e| match e {
+            ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
+            // `agent_env` answers no other error today; one would keep the
+            // pass from starting and be logged as itself.
+            other => PassFailure::Service(other),
+        })
+    }
+
+    async fn run_pass1(
+        &self,
+        id: IntentId,
+        masker: &mut Option<Masker>,
+    ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 1).await? else {
             return Ok(());
         };
         let root = self.repo_root(&intent).await?;
-        let request = pass1_request(&intent, &root, self.polish_model());
+        let env = self.pass_env().await?;
+        let masker = masker.insert(Masker::new(&env));
+        let request = pass1_request(&intent, &root, self.polish_model(), env);
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
-        let raw = result.value;
+        // The program's output: masked before anything reads it.
+        let mut raw = result.value;
+        masker.mask_json(&mut raw);
+        // The title makes the slug, which names the agent's branch and
+        // folder: it holds no variable's name, as the log does not.
+        if let Some(serde_json::Value::String(title)) = raw.get_mut("title") {
+            *title = masker.mask_for_log(title);
+        }
         let mut polished = intent.content.clone();
         apply_pass1(&mut polished, &raw)?;
 
@@ -1592,19 +1681,29 @@ impl IntentService {
         Ok(())
     }
 
-    async fn run_pass2(&self, id: IntentId) -> Result<(), PassFailure> {
+    async fn run_pass2(
+        &self,
+        id: IntentId,
+        masker: &mut Option<Masker>,
+    ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 2).await? else {
             return Ok(());
         };
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
-        let request = pass2_request(&intent, &root, self.polish_model(), &ctx.candidates);
+        let env = self.pass_env().await?;
+        let masker = masker.insert(Masker::new(&env));
+        let request = pass2_request(&intent, &root, self.polish_model(), &ctx.candidates, env);
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
-        let raw = result.value;
+        // The program's output: masked before anything reads it.
+        let mut raw = result.value;
+        masker.mask_json(&mut raw);
         let mut polished = intent.content.clone();
         let report = apply_pass2(&mut polished, &raw, &ctx)?;
         for (given, why) in &report.dropped_dependencies {
+            // What the model gave, masked already: logged without a mark.
+            let given = masker.mask_for_log(given);
             tracing::debug!(intent_id = %id, candidate = %given, "dropped a proposed dependency: {why}");
         }
 
@@ -1875,7 +1974,8 @@ async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast
             }
             Err(ServiceError::TurnInProgress) => {}
             Err(e) => {
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
+                let logged = e.logged();
+                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
                 return;
             }
         }
@@ -2005,7 +2105,8 @@ fn numbered_slug(base: &str, n: u32) -> String {
 }
 
 /// Why a polish pass produced no result. Only [`Self::user_message`] reaches
-/// the intent; the details (which may quote model output) go to the log.
+/// the intent; the details (which may quote model output) go to the log, as
+/// [`Self::logged`] gives them, masked.
 #[derive(Debug, thiserror::Error)]
 enum PassFailure {
     #[error(transparent)]
@@ -2016,10 +2117,36 @@ enum PassFailure {
     RepoMissing,
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The agent's environment did not resolve, so the pass did not start:
+    /// the source's sentence, which names variables of `secrets.toml`.
+    #[error("{0}")]
+    AgentEnv(String),
+    /// The agent service could not answer for the environment, for another
+    /// reason than the environment's (none today), so the pass did not start.
+    #[error(transparent)]
+    Service(ServiceError),
 }
 
 impl PassFailure {
+    /// The failure as the daemon's log gives it: its message, but for
+    /// `AgentEnv` only its class, which names no variable, and for `Service`
+    /// what [`ServiceError::logged`] gives.
+    fn logged(&self) -> Cow<'_, str> {
+        match self {
+            PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            PassFailure::Service(e) => e.logged(),
+            // By name, so that a new variant is logged only once someone
+            // decides how; the caller masks these with the pass's masker.
+            PassFailure::Harness(_)
+            | PassFailure::Output(_)
+            | PassFailure::RepoMissing
+            | PassFailure::Store(_) => Cow::Owned(self.to_string()),
+        }
+    }
+
     /// A fixed, user-readable sentence: never prompt text or model output.
+    /// A pass whose environment did not resolve says why, in its source's
+    /// sentence.
     fn user_message(&self, pass: u8) -> String {
         match self {
             PassFailure::Harness(HarnessError::Timeout) => {
@@ -2048,6 +2175,10 @@ impl PassFailure {
                 format!("polish pass {pass} could not find the intent's repository")
             }
             PassFailure::Store(_) => format!("polish pass {pass} could not save its result; retry"),
+            PassFailure::AgentEnv(sentence) => {
+                format!("polish pass {pass} could not start: {sentence}")
+            }
+            PassFailure::Service(_) => format!("polish pass {pass} could not start; retry"),
         }
     }
 }
@@ -2093,5 +2224,28 @@ impl Drop for PolishGuard {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move { svc.fail_polish(id, pass, stopped_message(pass)).await });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_failure_is_logged_as_its_own_error() {
+        let env = PassFailure::AgentEnv(
+            "the agent's environment could not be put together: GH_TOKEN (its command printed \
+             nothing). See Settings, Secrets."
+                .into(),
+        );
+        assert_eq!(env.logged(), AGENT_ENV_CLASS);
+        // Another error of the agent service is logged as what it is, never
+        // by the environment's class.
+        let other = PassFailure::Service(ServiceError::Git(GitError::NotInstalled));
+        assert_eq!(other.logged(), "git failed: git_not_installed");
+        assert_eq!(
+            other.user_message(1),
+            "polish pass 1 could not start; retry"
+        );
     }
 }

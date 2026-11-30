@@ -1,17 +1,26 @@
 //! The list of Workspaces and `app-workspaces.json`. Every test passes a scratch
-//! app home; none touches the real one.
+//! app home; none touches the real one. A Workspace on another machine is
+//! reached through `fake-ssh` only: no test runs the real `ssh`.
+
+mod common;
 
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use common::remote::{FakeRemote, READY_PATIENCE};
 use serde_json::{json, Value};
+use smithagents_app::link::{DaemonLink, DaemonPlace};
+use smithagents_app::model::{Action, Connection};
 use smithagents_app::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Workspace,
-    WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT,
-    SET_ASIDE_FILE, WORKSPACES_FILE,
+    make_workspace_folder, save_for_switch, workspace_folder, DataPathChoice, Entry, LoadedList,
+    Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
+use smithagents_client::remote::{Destination, HttpsListen, RemoteHome};
+use smithagents_core::daemon::read_lockfile;
 
 const A: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const B: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
@@ -34,6 +43,21 @@ fn names(list: &WorkspaceList) -> Vec<&str> {
 
 fn id(text: &str) -> WorkspaceId {
     WorkspaceId::parse(text).unwrap()
+}
+
+/// The app's configuration with the app home `home`: a daemon and an `ssh`
+/// program at paths where nothing is (no test here starts either).
+fn app_config(home: &Path) -> AppConfig {
+    AppConfig {
+        app_home: home.to_owned(),
+        daemon_bin: "/path/to/smithagentsd".into(),
+        version: "0.1.0".into(),
+        ssh_program: "/path/to/fake-ssh".into(),
+    }
+}
+
+fn build_example() -> Destination {
+    Destination::parse("dev@build.example").unwrap()
 }
 
 #[test]
@@ -114,7 +138,7 @@ fn a_last_opened_that_names_no_entry_is_dropped() {
 fn an_entry_of_a_newer_kind_is_kept_as_it_is() {
     let home = tempfile::tempdir().unwrap();
     let newer = json!({"id": B, "name": "build box", "extra": [1, 2],
-                       "runtime": {"kind": "ssh", "destination": "dev@build.example", "port": null}});
+                       "runtime": {"kind": "orbital", "destination": "dev@build.example", "port": null}});
     write_file(
         home.path(),
         &json!({"version": 1, "last_opened": B,
@@ -390,16 +414,20 @@ fn a_workspace_folder_never_leaves_the_workspaces_folder() {
 fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let app = AppConfig {
-        app_home: home.clone(),
-        daemon_bin: "/path/to/smithagentsd".into(),
-        version: "0.1.0".into(),
+    let app = app_config(&home);
+    let studio = Workspace {
+        id: WorkspaceId::random(),
+        name: "Studio".into(),
+        runtime: Runtime::Local,
     };
-    let folder = workspace_folder(&home, &WorkspaceId::random());
-    let options = shell_options(&app, &folder);
+    let folder = workspace_folder(&home, &studio.id);
+    let options = shell_options(&app, &studio, &folder);
     let link = options.link.as_ref().unwrap();
-    assert_eq!(link.home, folder);
-    assert_eq!(link.daemon_bin, Path::new("/path/to/smithagentsd"));
+    assert_eq!(link.home(), Some(folder.as_path()));
+    let DaemonPlace::Local { daemon_bin, .. } = &link.daemon else {
+        panic!("not a local daemon: {:?}", link.daemon);
+    };
+    assert_eq!(daemon_bin, Path::new("/path/to/smithagentsd"));
     assert_eq!(link.version, "0.1.0");
     assert_eq!(
         options.app_state.as_ref().unwrap().path(),
@@ -430,13 +458,13 @@ fn local_keeps_every_path_the_app_used_before_there_were_several() {
     // files where they were: all in the app home.
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let app = AppConfig {
-        app_home: home.clone(),
-        daemon_bin: "/path/to/smithagentsd".into(),
-        version: "0.1.0".into(),
-    };
-    let options = shell_options(&app, &workspace_folder(&home, &WorkspaceId::local()));
-    assert_eq!(options.link.as_ref().unwrap().home, home);
+    let app = app_config(&home);
+    let options = shell_options(
+        &app,
+        &Workspace::local(),
+        &workspace_folder(&home, &WorkspaceId::local()),
+    );
+    assert_eq!(options.link.as_ref().unwrap().home(), Some(home.as_path()));
     assert_eq!(
         options.app_state.as_ref().unwrap().path(),
         home.join("app-state.json")
@@ -473,7 +501,7 @@ fn local_is_never_removed_and_the_others_are() {
         home.path(),
         &json!({"version": 1, "last_opened": B,
             "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
-                           {"id": B, "name": "build box", "runtime": {"kind": "ssh"}}]}),
+                           {"id": B, "name": "build box", "runtime": {"kind": "orbital"}}]}),
     );
     let mut list = WorkspacesStore::new(home.path()).load().list;
     let newer_id = id(B);
@@ -721,4 +749,493 @@ fn something_that_is_not_a_folder_is_never_taken_for_one() {
     let (at, e) = make_workspace_folder(home, &a).unwrap_err();
     assert_eq!(at, home.join("app-workspaces"));
     assert_eq!(e.to_string(), "something that is not a folder is there");
+}
+
+// ---- A Workspace on another machine -------------------------------------------
+
+/// An `ssh` runtime in the design's shape, with the form's defaults.
+fn ssh_runtime_json() -> Value {
+    json!({"kind": "ssh", "destination": "dev@build.example", "port": null,
+           "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+           "https_listen": "0.0.0.0", "https_address": null})
+}
+
+#[test]
+fn an_ssh_workspace_round_trips_in_the_designs_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::new(home.path());
+    let mut list = WorkspaceList::local_only();
+    let ssh = SshRuntime::new(build_example());
+    assert_eq!(
+        ssh,
+        SshRuntime {
+            destination: build_example(),
+            port: None,
+            home: RemoteHome::parse("~/.smithagents").unwrap(),
+            data_path: DataPathChoice::Auto,
+            https_port: 7443,
+            https_listen: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            https_address: None,
+        },
+        "the form's defaults"
+    );
+    let id = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    store.save(&list).unwrap();
+    let written = read_json(&store.path());
+    assert_eq!(
+        written["workspaces"][1],
+        json!({"id": id.as_str(), "name": "build box", "runtime": ssh_runtime_json()})
+    );
+    assert_eq!(
+        keys(&written["workspaces"][1]["runtime"]),
+        [
+            "kind",
+            "destination",
+            "port",
+            "home",
+            "data_path",
+            "https_port",
+            "https_listen",
+            "https_address"
+        ]
+    );
+    assert_eq!(store.load().list, list);
+
+    // Every value set, and the port-forward.
+    let every = SshRuntime {
+        port: Some(2222),
+        home: RemoteHome::parse("/path/to/smithagents").unwrap(),
+        data_path: DataPathChoice::PortForward,
+        https_port: 8443,
+        https_listen: "::".parse().unwrap(),
+        https_address: Some("build.example".into()),
+        ..ssh
+    };
+    assert!(list.update(&id, "build box".into(), Runtime::Ssh(every.clone())));
+    store.save(&list).unwrap();
+    assert_eq!(
+        read_json(&store.path())["workspaces"][1]["runtime"],
+        json!({"kind": "ssh", "destination": "dev@build.example", "port": 2222,
+               "home": "/path/to/smithagents", "data_path": "port_forward", "https_port": 8443,
+               "https_listen": "::", "https_address": "build.example"})
+    );
+    let loaded = store.load().list;
+    assert_eq!(loaded, list);
+    assert_eq!(loaded.workspace(&id).unwrap().runtime, Runtime::Ssh(every));
+}
+
+#[test]
+fn an_ssh_entry_keeps_the_keys_this_version_does_not_know() {
+    let home = tempfile::tempdir().unwrap();
+    let mut runtime = ssh_runtime_json();
+    runtime
+        .as_object_mut()
+        .unwrap()
+        .insert("jump".into(), json!("bastion"));
+    let entry = json!({"id": A, "name": "build box", "pinned": true, "runtime": runtime});
+    write_file(
+        home.path(),
+        &json!({"version": 1, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}}, entry]}),
+    );
+    let mut store = WorkspacesStore::new(home.path());
+    let mut list = store.load().list;
+    let Runtime::Ssh(ssh) = list.workspace(&id(A)).unwrap().runtime.clone() else {
+        panic!("not an SSH Workspace");
+    };
+    let ssh = SshRuntime {
+        https_port: 8443,
+        ..ssh
+    };
+    assert!(list.update(&id(A), "Build box".into(), Runtime::Ssh(ssh)));
+    store.save(&list).unwrap();
+    let written = &read_json(&store.path())["workspaces"][1];
+    assert_eq!(keys(written), ["id", "name", "pinned", "runtime"]);
+    assert_eq!(written["name"], "Build box");
+    assert_eq!(written["runtime"]["jump"], "bastion");
+    assert_eq!(written["runtime"]["https_port"], 8443);
+    assert_eq!(keys(&written["runtime"]).last(), Some(&"jump"));
+}
+
+#[test]
+fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
+    let local = json!({"id": "local", "name": "Local", "runtime": {"kind": "local"}});
+    let studio = json!({"id": B, "name": "Studio", "runtime": {"kind": "local"}});
+    let with = |key: &str, value: Value| {
+        let mut runtime = ssh_runtime_json();
+        runtime.as_object_mut().unwrap().insert(key.into(), value);
+        runtime
+    };
+    let without = |key: &str| {
+        let mut runtime = ssh_runtime_json();
+        runtime.as_object_mut().unwrap().remove(key);
+        runtime
+    };
+    // An extra key first, so the order of an entry's keys is seen kept.
+    let entry =
+        |runtime: Value| json!({"pinned": 1, "id": A, "name": "build box", "runtime": runtime});
+    let mut bad: Vec<Value> = [
+        ("destination", json!("-oProxyCommand=x")),
+        ("destination", json!("dev@build example")),
+        ("destination", json!("dev@-x")),
+        ("destination", json!(7)),
+        ("port", json!(0)),
+        ("port", json!(65536)),
+        ("port", json!("22")),
+        ("home", json!("relative")),
+        ("home", json!("~/it's")),
+        ("home", json!("~/wow!")),
+        ("data_path", json!("sometimes")),
+        ("https_port", json!(0)),
+        ("https_port", json!(70000)),
+        ("https_port", json!(null)),
+        ("https_listen", json!("nowhere")),
+        ("https_address", json!("-x")),
+        ("https_address", json!("dev@build.example")),
+    ]
+    .into_iter()
+    .map(|(key, value)| entry(with(key, value)))
+    .collect();
+    for key in [
+        "destination",
+        "home",
+        "data_path",
+        "https_port",
+        "https_listen",
+    ] {
+        bad.push(entry(without(key)));
+    }
+    bad.push(json!({"id": A, "name": "  ", "runtime": ssh_runtime_json()}));
+    for entry in bad {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = json!({"version": 1, "last_opened": A,
+            "workspaces": [local, entry, studio]});
+        write_file(home, &file);
+        let mut store = WorkspacesStore::new(home);
+        let loaded = store.load();
+
+        // Not set aside: the other Workspaces are there as before.
+        assert_eq!(loaded.notice, None, "{entry}");
+        assert!(!home.join(SET_ASIDE_FILE).exists(), "{entry}");
+        let mut list = loaded.list;
+        assert_eq!(
+            names(&list),
+            ["Local", entry["name"].as_str().unwrap(), "Studio"]
+        );
+        assert!(list.workspace(&id(B)).is_some(), "Studio opens");
+        // Kept, and never opened or edited.
+        assert!(
+            matches!(&list.entries()[1], Entry::Unreadable { id: kept, name, .. }
+                if *kept == id(A) && name == entry["name"].as_str().unwrap()),
+            "{entry}: {:?}",
+            list.entries()[1]
+        );
+        assert_eq!(list.workspace(&id(A)), None, "{entry}");
+        assert_eq!(list.at_launch(), &Workspace::local(), "{entry}");
+        assert!(!list.update(&id(A), "x".into(), Runtime::Local));
+        assert!(!list.update(
+            &id(A),
+            "x".into(),
+            Runtime::Ssh(SshRuntime::new(build_example()))
+        ));
+        list.set_last_opened(&id(A));
+
+        // Written back as read, value for value and its keys in order, with
+        // the list's other changes.
+        list.add_local("New".into());
+        list.set_last_opened(&id(B));
+        store.save(&list).unwrap();
+        let written = read_json(&store.path());
+        assert_eq!(written["workspaces"][1], entry);
+        assert_eq!(keys(&written["workspaces"][1]), keys(&entry));
+        assert_eq!(
+            keys(&written["workspaces"][1]["runtime"]),
+            keys(&entry["runtime"])
+        );
+        assert_eq!(written["last_opened"], B);
+        assert_eq!(
+            names(&store.load().list),
+            ["Local", "build box", "Studio", "New"].map(|name| if name == "build box" {
+                entry["name"].as_str().unwrap()
+            } else {
+                name
+            })
+        );
+        // Removed like any other.
+        assert!(list.remove(&id(A)));
+        assert_eq!(names(&list), ["Local", "Studio", "New"]);
+    }
+
+    // What is still set aside: one that runs here but says ssh, and one
+    // without a name in text.
+    for entry in [
+        json!({"id": "local", "name": "Local", "runtime": ssh_runtime_json()}),
+        json!({"id": A, "name": 7, "runtime": with("port", json!(0))}),
+        json!({"id": A, "runtime": with("port", json!(0))}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let workspaces = if entry["id"] == "local" {
+            json!([entry])
+        } else {
+            json!([local, entry])
+        };
+        let text = json!({"version": 1, "workspaces": workspaces}).to_string();
+        fs::write(home.join(WORKSPACES_FILE), &text).unwrap();
+        let loaded = WorkspacesStore::new(home).load();
+        assert_eq!(
+            loaded.notice.as_deref(),
+            Some(LIST_SET_ASIDE_TEXT),
+            "{text}"
+        );
+        assert_eq!(loaded.list, WorkspaceList::local_only(), "{text}");
+        assert_eq!(
+            fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
+            text,
+            "set aside as it was"
+        );
+    }
+
+    // The keys that may be null may also be left out.
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = ssh_runtime_json();
+    runtime.as_object_mut().unwrap().remove("port");
+    runtime.as_object_mut().unwrap().remove("https_address");
+    write_file(
+        dir.path(),
+        &json!({"version": 1, "workspaces": [local, entry(runtime)]}),
+    );
+    let loaded = WorkspacesStore::new(dir.path()).load();
+    assert_eq!(loaded.notice, None);
+    assert_eq!(
+        loaded.list.workspace(&id(A)).unwrap().runtime,
+        Runtime::Ssh(SshRuntime::new(build_example()))
+    );
+}
+
+#[test]
+fn an_ssh_workspace_gets_a_remote_link_and_keeps_its_app_files_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = app_config(&home);
+    let ssh = SshRuntime {
+        port: Some(2222),
+        https_address: Some("build.example".into()),
+        ..SshRuntime::new(build_example())
+    };
+    let workspace = Workspace {
+        id: WorkspaceId::random(),
+        name: "build box".into(),
+        runtime: Runtime::Ssh(ssh.clone()),
+    };
+    let folder = workspace_folder(&home, &workspace.id);
+    let options = shell_options(&app, &workspace, &folder);
+    let link = options.link.as_ref().expect("a link");
+    assert_eq!(link.home(), None, "no daemon home on this computer");
+    assert_eq!(link.version, "0.1.0");
+    let DaemonPlace::Remote {
+        remote,
+        workspace: name,
+    } = &link.daemon
+    else {
+        panic!("not a remote daemon: {:?}", link.daemon);
+    };
+    let config = ssh.remote_config(Path::new("/path/to/fake-ssh"));
+    assert_eq!(remote.config(), &config);
+    assert_eq!(name, "build box");
+    assert_eq!(config.ssh_program, PathBuf::from("/path/to/fake-ssh"));
+    assert_eq!(config.destination, build_example());
+    assert_eq!(config.ssh_port, Some(2222));
+    assert_eq!(config.home, RemoteHome::parse("~/.smithagents").unwrap());
+    assert_eq!(
+        config.https,
+        Some(HttpsListen {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 7443
+        })
+    );
+    assert_eq!(config.https_address.as_deref(), Some("build.example"));
+    // Always the port-forward: the daemon opens no network port.
+    let forward = SshRuntime {
+        data_path: DataPathChoice::PortForward,
+        ..ssh
+    };
+    assert_eq!(
+        forward.remote_config(Path::new("/path/to/fake-ssh")).https,
+        None
+    );
+
+    // Its app files are on this computer, in its folder.
+    assert_eq!(
+        options.app_state.as_ref().unwrap().path(),
+        folder.join("app-state.json")
+    );
+    assert_eq!(
+        options
+            .feedback
+            .as_ref()
+            .unwrap()
+            .store
+            .as_ref()
+            .unwrap()
+            .dir(),
+        folder.join("feedback").join("draft")
+    );
+    assert_eq!(
+        options.layout.as_ref().unwrap().path(),
+        home.join("app-layout.json")
+    );
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "nothing is made");
+}
+
+#[test]
+fn update_never_moves_a_workspace_to_another_runtime() {
+    let mut list = WorkspaceList::local_only();
+    let studio = list.add_local("Studio".into());
+    let ssh = SshRuntime::new(build_example());
+    let far = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    let before = list.clone();
+
+    // From one kind of runtime to the other: refused, nothing changes.
+    assert!(!list.update(&studio, "Studio".into(), Runtime::Ssh(ssh.clone())));
+    assert!(!list.update(
+        &WorkspaceId::local(),
+        "Local".into(),
+        Runtime::Ssh(ssh.clone())
+    ));
+    assert!(!list.update(&far, "build box".into(), Runtime::Local));
+    // Not listed.
+    assert!(!list.update(&WorkspaceId::random(), "x".into(), Runtime::Local));
+    assert_eq!(list, before);
+
+    // Within one kind: the name and the runtime change.
+    assert!(list.update(&studio, "Lab".into(), Runtime::Local));
+    let moved = SshRuntime {
+        https_port: 8443,
+        ..ssh
+    };
+    assert!(list.update(&far, "Build box".into(), Runtime::Ssh(moved.clone())));
+    assert_eq!(list.workspace(&studio).unwrap().name, "Lab");
+    let far = list.workspace(&far).unwrap();
+    assert_eq!(far.name, "Build box");
+    assert_eq!(far.runtime, Runtime::Ssh(moved));
+
+    // An entry of a newer kind is never edited.
+    let home = tempfile::tempdir().unwrap();
+    write_file(
+        home.path(),
+        &json!({"version": 1, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": B, "name": "far", "runtime": {"kind": "orbital"}}]}),
+    );
+    let mut list = WorkspacesStore::new(home.path()).load().list;
+    assert!(!list.update(&id(B), "x".into(), Runtime::Local));
+}
+
+#[test]
+fn an_ssh_runtime_shows_only_what_is_public() {
+    let ssh = SshRuntime {
+        port: Some(2222),
+        home: RemoteHome::parse("/path/to/secret-place").unwrap(),
+        https_address: Some("inner.build.example".into()),
+        ..SshRuntime::new(build_example())
+    };
+    let shown = format!("{ssh:?}");
+    assert!(shown.contains("dev@build.example"), "{shown}");
+    assert!(shown.contains("2222"), "{shown}");
+    assert!(!shown.contains("secret-place"), "{shown}");
+    assert!(!shown.contains("inner"), "{shown}");
+}
+
+/// Every file under `dir`, with its path.
+fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(every_file(&path));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            files.push((path, bytes));
+        }
+    }
+    files
+}
+
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+#[tokio::test]
+async fn the_token_and_the_fingerprint_are_never_in_the_list() {
+    // The fake remote's daemon, put there by hand, over fake-ssh, with HTTPS
+    // on 127.0.0.1 at a port its system picks.
+    let fake = FakeRemote::new();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = AppConfig {
+        ssh_program: fake.ssh().program().to_owned(),
+        ..app_config(&home)
+    };
+    let ssh = SshRuntime {
+        https_port: 0,
+        https_listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        https_address: Some("127.0.0.1".into()),
+        ..SshRuntime::new(build_example())
+    };
+    let store = WorkspacesStore::new(&home);
+    let mut list = WorkspaceList::local_only();
+
+    // Added, edited, then opened, as the app does each.
+    let id = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    make_workspace_folder(&home, &id).unwrap();
+    store.save(&list).unwrap();
+    assert!(list.update(&id, "Build box".into(), Runtime::Ssh(ssh)));
+    store.save(&list).unwrap();
+    list.set_last_opened(&id);
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    let workspace = list.workspace(&id).unwrap().clone();
+    let folder = workspace_folder(&home, &id);
+    let options = shell_options(&app, &workspace, &folder);
+    let (link, mut rx) = DaemonLink::start(options.link.expect("a link"));
+    tokio::time::timeout(READY_PATIENCE, async {
+        while let Some(action) = rx.recv().await {
+            if action == Action::ConnectionChanged(Connection::Connected) {
+                return;
+            }
+        }
+        panic!("the link ended before it connected");
+    })
+    .await
+    .expect("connected within the patience");
+
+    // What the daemon on the other machine must never see written here.
+    let (_, token) = link.connection_info().expect("connected");
+    let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
+    assert_eq!(info.token.expose(), token.expose());
+    let tls = info.tls.as_ref().expect("the daemon serves HTTPS");
+    let digits = tls.fingerprint.as_str()["sha256:".len()..].to_owned();
+    assert_eq!(digits.len(), 64);
+    let secrets = [token.expose().to_owned(), digits];
+
+    // The list as saved at each step, and every file in the app home.
+    let saved = fs::read(store.path()).unwrap();
+    assert!(holds(&saved, "dev@build.example"), "the list was read");
+    store.save(&list).unwrap();
+    let files = every_file(&home);
+    assert!(files.iter().any(|(path, _)| *path == store.path()));
+    for secret in &secrets {
+        assert!(!holds(&saved, secret), "a secret in the list");
+        for (path, bytes) in &files {
+            assert!(!holds(bytes, secret), "a secret in {}", path.display());
+        }
+        assert!(!format!("{list:?}").contains(secret.as_str()));
+    }
+
+    tokio::task::spawn_blocking(move || drop(link))
+        .await
+        .unwrap();
 }

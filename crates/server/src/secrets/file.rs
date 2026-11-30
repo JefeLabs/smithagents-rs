@@ -1,7 +1,9 @@
 //! `<home>/secrets.toml`: read again when it changed, and edited one entry at
 //! a time.
 //!
-//! One table per plugin id; each key one pointer: `{ env = "NAME" }`,
+//! One table per plugin id, and `[agent_env]`, the variables every agent's
+//! process is given (each key a variable's name, none of the daemon's, at
+//! most 64); each key one pointer: `{ env = "NAME" }`,
 //! `{ command = ["program", "arg", ...] }` or
 //! `{ provider = "<plugin id>", reference = "<text>" }`. A file that group or
 //! others can write cannot be used, and neither can one with a mistake. The
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use smithagents_core::secrets::{FileState, FileStatus};
-use smithagents_plugin_protocol::PluginId;
+use smithagents_plugin_protocol::{CommandDecl, PluginId};
 use toml_edit::{DocumentMut, InlineTable, Item, Key, KeyMut, RawString, Table, TableLike, Value};
 
 use super::pointer::{is_reference, is_variable_name, Pointer};
@@ -43,10 +45,19 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// characters.
 const MAX_SHOWN: usize = 64;
 
+/// The one table that is not a plugin's: the variables every agent's process
+/// is given, each key a variable's name. No plugin's table has this name: a
+/// plugin id has no `_`. Its entries are `("agent_env", NAME)`.
+pub(crate) const AGENT_ENV: &str = "agent_env";
+
+/// The most variables `[agent_env]` holds.
+pub(crate) const MAX_AGENT_VARIABLES: usize = 64;
+
 /// The file's pointers by `(table, key)`.
 pub(crate) type Entries = BTreeMap<(String, String), Pointer>;
 
-/// What the last read found.
+/// What the last read found. Never log one, nor its `Debug`: it holds the
+/// file's tables, keys and pointers, or the sentence that names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileRead {
     /// There is no file: no entries.
@@ -57,16 +68,28 @@ pub(crate) enum FileRead {
 }
 
 /// Why the file cannot be used, in its two texts, both made from one
-/// [`Reason`].
+/// [`Reason`] (`From<Reason>` is the only way to make one, so the two always
+/// belong together). Never log one, nor its `Debug`, which prints the
+/// sentence: log [`Unusable::logged`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unusable {
+    sentence: String,
+    logged: String,
+}
+
+impl Unusable {
     /// `secrets.toml cannot be used: REASON`, for the overview and the
     /// API's answers, which reach the holder of the daemon's token only. It
     /// can name a table or a key as the owner wrote it.
-    pub(crate) sentence: String,
+    pub(crate) fn sentence(&self) -> &str {
+        &self.sentence
+    }
+
     /// `secrets.toml cannot be used: CLASS`, for the daemon's log: it names
     /// no table and no key, and holds nothing of the file but a line number.
-    pub(crate) logged: String,
+    pub(crate) fn logged(&self) -> &str {
+        &self.logged
+    }
 }
 
 impl From<Reason> for Unusable {
@@ -100,6 +123,13 @@ enum Reason {
         key: String,
         mistake: Mistake,
     },
+    /// A key of `[agent_env]` that is no variable's name.
+    AgentVariableName(String),
+    /// A key of `[agent_env]` that names one of the daemon's variables
+    /// ([`CommandDecl::is_reserved_env_name`]).
+    AgentVariableReserved(String),
+    /// `[agent_env]` has more than [`MAX_AGENT_VARIABLES`] keys.
+    TooManyAgentVariables,
 }
 
 impl Reason {
@@ -117,6 +147,18 @@ impl Reason {
                 key,
                 mistake,
             } => mistake.reason(table, key),
+            // Not "a variable's name is ...", which an entry whose `env` names
+            // no variable says ([`Mistake::VariableName`]): that one is about
+            // the variable it points at, this one about its own key.
+            Reason::AgentVariableName(name) => format!(
+                "{AGENT_ENV}.{}: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)",
+                shown(name)
+            ),
+            Reason::AgentVariableReserved(name) => format!(
+                "{AGENT_ENV}.{}: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)",
+                shown(name)
+            ),
+            Reason::TooManyAgentVariables => TOO_MANY_AGENT_VARIABLES.to_string(),
         }
     }
 
@@ -130,9 +172,18 @@ impl Reason {
             Reason::NotPluginId(_) => Cow::Borrowed("a table is not a plugin id"),
             Reason::NotTable(_) => Cow::Borrowed("a table does not hold secrets"),
             Reason::Entry { mistake, .. } => Cow::Borrowed(mistake.class()),
+            Reason::AgentVariableName(_) => Cow::Borrowed("an agent variable's name is not valid"),
+            Reason::AgentVariableReserved(_) => {
+                Cow::Borrowed("an agent variable's name is reserved")
+            }
+            // It names nothing the owner wrote: the same as the sentence.
+            Reason::TooManyAgentVariables => Cow::Borrowed(TOO_MANY_AGENT_VARIABLES),
         }
     }
 }
+
+/// [`Reason::TooManyAgentVariables`]'s sentence, and its class.
+const TOO_MANY_AGENT_VARIABLES: &str = "agent_env has more than 64 variables";
 
 /// `Reason("an entry has the wrong shape")`: the class, never a name.
 impl fmt::Debug for Reason {
@@ -141,7 +192,8 @@ impl fmt::Debug for Reason {
     }
 }
 
-/// `secrets.toml` as it was last read.
+/// `secrets.toml` as it was last read. Never log one, nor its `Debug`: it
+/// holds what [`FileRead`] holds.
 #[derive(Debug)]
 pub(crate) struct SecretsFile {
     path: PathBuf,
@@ -202,7 +254,9 @@ impl SecretsFile {
         let (state, message) = match &self.current {
             FileRead::Missing => (FileState::Missing, None),
             FileRead::Read(_) => (FileState::Ok, None),
-            FileRead::Unusable(unusable) => (FileState::Unusable, Some(unusable.sentence.clone())),
+            FileRead::Unusable(unusable) => {
+                (FileState::Unusable, Some(unusable.sentence().to_owned()))
+            }
         };
         FileStatus { state, message }
     }
@@ -374,13 +428,18 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
     })?;
     let mut entries = Entries::new();
     for (table, item) in doc.iter() {
-        if table.parse::<PluginId>().is_err() {
+        // The one table that is not a plugin's, known before any id is.
+        let agent_env = table == AGENT_ENV;
+        if !agent_env && table.parse::<PluginId>().is_err() {
             return Err(Reason::NotPluginId(table.to_string()));
         }
         let keys = item
             .as_table_like()
             .ok_or_else(|| Reason::NotTable(table.to_string()))?;
-        for (key, value) in keys.iter() {
+        for (before, (key, value)) in keys.iter().enumerate() {
+            if agent_env {
+                agent_variable(key, before)?;
+            }
             let pointer = pointer(value).map_err(|mistake| Reason::Entry {
                 table: table.to_string(),
                 key: key.to_string(),
@@ -390,6 +449,24 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
         }
     }
     Ok((doc, entries))
+}
+
+/// The rules of a key of `[agent_env]` that `before` keys come before, in
+/// order: a variable's name ([`is_variable_name`]), not one of the daemon's
+/// ([`CommandDecl::is_reserved_env_name`]), and at most
+/// [`MAX_AGENT_VARIABLES`] of them. Its pointer is checked after, as any
+/// entry's.
+fn agent_variable(name: &str, before: usize) -> Result<(), Reason> {
+    if !is_variable_name(name) {
+        return Err(Reason::AgentVariableName(name.to_string()));
+    }
+    if CommandDecl::is_reserved_env_name(name) {
+        return Err(Reason::AgentVariableReserved(name.to_string()));
+    }
+    if before >= MAX_AGENT_VARIABLES {
+        return Err(Reason::TooManyAgentVariables);
+    }
+    Ok(())
 }
 
 /// What is wrong with one entry.
@@ -1319,8 +1396,8 @@ mod tests {
                 "[Not_An_Id] is not a plugin id",
             ),
             (
-                "[agent_env]\nGH_TOKEN = { env = \"X\" }\n",
-                "[agent_env] is not a plugin id",
+                "[agent_env_2]\nGH_TOKEN = { env = \"X\" }\n",
+                "[agent_env_2] is not a plugin id",
             ),
             (
                 "[\"a\\nb\"]\ntoken = { env = \"X\" }\n",
@@ -1384,11 +1461,234 @@ mod tests {
         }
     }
 
+    const RESERVED: &str = "the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)";
+    /// Of a key of `[agent_env]`.
+    const NOT_A_NAME: &str =
+        "this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)";
+    /// Of an entry's `env`, which names the variable it points at.
+    const NOT_A_POINTED_NAME: &str =
+        "a variable's name is a letter or _, then up to 127 letters, digits or _";
+
+    /// `[agent_env]` with `count` variables, `{prefix}N = { env = "X" }`.
+    fn agent_env_of(prefix: &str, count: usize) -> String {
+        let mut text = "[agent_env]\n".to_string();
+        for n in 0..count {
+            text.push_str(&format!("{prefix}{n} = {{ env = \"X\" }}\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn the_agent_environment_table_is_read_with_its_rules() {
+        let entries = parse(
+            "[agent_env]\nGH_TOKEN = { provider = \"fake-vault\", reference = \"team/github-token\" }\n\
+             NPM_TOKEN = { env = \"WORK_NPM_TOKEN\" }\n\
+             [github]\ntoken = { env = \"GH\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            entries[&k("agent_env", "GH_TOKEN")],
+            Pointer::Provider {
+                provider: "fake-vault".parse().unwrap(),
+                reference: "team/github-token".into()
+            }
+        );
+        assert_eq!(
+            entries[&k("agent_env", "NPM_TOKEN")],
+            Pointer::Env("WORK_NPM_TOKEN".into())
+        );
+        assert_eq!(entries[&k("github", "token")], Pointer::Env("GH".into()));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(AGENT_ENV, "agent_env");
+
+        // Any layout, and names compared byte for byte: `Path` and
+        // `ld_preload` are not reserved; `_` and 128 characters are names.
+        let long = "A".repeat(128);
+        for (text, names) in [
+            (
+                "agent_env.Path = { env = \"X\" }\nagent_env.ld_preload.env = \"Y\"\n".to_string(),
+                vec!["Path", "ld_preload"],
+            ),
+            (
+                format!(
+                    "agent_env = {{ _ = {{ command = [\"x\"] }}, {long} = {{ env = \"X\" }} }}\n"
+                ),
+                vec![long.as_str(), "_"],
+            ),
+            (
+                "[agent_env]\nA = { env = \"X\" }\n[agent_env.SUB]\nenv = \"Y\"\n".to_string(),
+                vec!["A", "SUB"],
+            ),
+            ("[agent_env]\n".to_string(), vec![]),
+        ] {
+            let entries = parse(&text).unwrap();
+            let found: Vec<&str> = entries
+                .keys()
+                .map(|(table, key)| {
+                    assert_eq!(table, AGENT_ENV);
+                    key.as_str()
+                })
+                .collect();
+            assert_eq!(found, names, "{text:?}");
+        }
+
+        for (text, reason) in [
+            (
+                "[agent_env]\nPATH = { env = \"X\" }\n".to_string(),
+                format!("agent_env.PATH: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\nHOME = { env = \"X\" }\n".to_string(),
+                format!("agent_env.HOME: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\nLD_PRELOAD = { env = \"X\" }\n".to_string(),
+                format!("agent_env.LD_PRELOAD: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\nDYLD_INSERT_LIBRARIES = { env = \"X\" }\n".to_string(),
+                format!("agent_env.DYLD_INSERT_LIBRARIES: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\nSMITHAGENTS_HOME = { env = \"X\" }\n".to_string(),
+                format!("agent_env.SMITHAGENTS_HOME: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\n\"1X\" = { env = \"X\" }\n".to_string(),
+                format!("agent_env.1X: {NOT_A_NAME}"),
+            ),
+            (
+                "[agent_env]\nGH-TOKEN = { env = \"X\" }\n".to_string(),
+                format!("agent_env.GH-TOKEN: {NOT_A_NAME}"),
+            ),
+            (
+                "[agent_env]\n\"\" = { env = \"X\" }\n".to_string(),
+                format!("agent_env.: {NOT_A_NAME}"),
+            ),
+            (
+                format!("[agent_env]\n{} = {{ env = \"X\" }}\n", "A".repeat(129)),
+                format!("agent_env.{}…: {NOT_A_NAME}", "A".repeat(64)),
+            ),
+            (
+                "[agent_env]\nGH_TOKEN = \"literal-5ecret\"\n".to_string(),
+                "agent_env.GH_TOKEN must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }".to_string(),
+            ),
+            // A good key whose `env` names no variable: the sentence of
+            // any entry's, not the key's.
+            (
+                "[agent_env]\nGH_TOKEN = { env = \"literal-5ecret\" }\n".to_string(),
+                format!("agent_env.GH_TOKEN: {NOT_A_POINTED_NAME}"),
+            ),
+            // The name is checked before the pointer.
+            (
+                "[agent_env]\nPATH = \"literal-5ecret\"\n".to_string(),
+                format!("agent_env.PATH: {RESERVED}"),
+            ),
+            (
+                "[agent_env]\n\"1X\" = \"literal-5ecret\"\n".to_string(),
+                format!("agent_env.1X: {NOT_A_NAME}"),
+            ),
+            (
+                "agent_env = \"literal-5ecret\"\n".to_string(),
+                "agent_env must be a table of secrets".to_string(),
+            ),
+        ] {
+            let err = parse(&text).unwrap_err().text();
+            assert_eq!(err, reason, "{text:?}");
+            assert!(!err.contains("literal-5ecret"), "{err}");
+        }
+
+        // 64 variables are read; a 65th is refused, before its pointer is
+        // looked at.
+        assert_eq!(
+            TOO_MANY_AGENT_VARIABLES,
+            format!("agent_env has more than {MAX_AGENT_VARIABLES} variables")
+        );
+        assert_eq!(parse(&agent_env_of("V", 64)).unwrap().len(), 64);
+        for text in [
+            agent_env_of("V", 65),
+            format!("{}V64 = \"literal-5ecret\"\n", agent_env_of("V", 64)),
+        ] {
+            assert_eq!(
+                parse(&text).unwrap_err().text(),
+                "agent_env has more than 64 variables"
+            );
+        }
+        // A table named agent-env is a plugin's (a plugin id): its keys are
+        // the plugin's, under no variable's rule.
+        let plugin_s = format!(
+            "{}PATH = {{ env = \"X\" }}\n",
+            agent_env_of("V", 65).replace("[agent_env]", "[agent-env]")
+        );
+        let entries = parse(&plugin_s).unwrap();
+        assert_eq!(entries.len(), 66);
+        assert_eq!(entries[&k("agent-env", "PATH")], Pointer::Env("X".into()));
+        assert!(entries.keys().all(|(table, _)| table == "agent-env"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_edit_of_the_agent_environment_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        let text = "# mine\n[github]   # the CLI\ntoken = { command = [\"gh\", \"auth\", \"token\"] }\n\n# the end\n";
+        write_private(&path, text);
+        let gh = Pointer::Provider {
+            provider: "fake-vault".parse().unwrap(),
+            reference: "team/github-token".into(),
+        };
+        let set = |key, pointer| Edit::Set {
+            table: AGENT_ENV,
+            key,
+            pointer,
+        };
+        assert!(write_entry(&path, set("GH_TOKEN", &gh)).unwrap());
+        let one = format!(
+            "{text}\n[agent_env]\nGH_TOKEN = {{ provider = \"fake-vault\", reference = \"team/github-token\" }}\n"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), one);
+        assert_eq!(mode(&path), 0o600);
+        let npm = Pointer::Env("WORK_NPM_TOKEN".into());
+        assert!(write_entry(&path, set("NPM_TOKEN", &npm)).unwrap());
+        let two = format!("{one}NPM_TOKEN = {{ env = \"WORK_NPM_TOKEN\" }}\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), two);
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        assert_eq!(entries(&file)[&k("agent_env", "GH_TOKEN")], gh);
+        assert_eq!(entries(&file)[&k("agent_env", "NPM_TOKEN")], npm);
+
+        // Removing its last key removes the table, as for a plugin's.
+        for key in ["GH_TOKEN", "NPM_TOKEN"] {
+            let remove = Edit::Remove {
+                table: AGENT_ENV,
+                key,
+            };
+            assert!(write_entry(&path, remove).unwrap(), "{key}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{text}\n"));
+
+        // An edit that would break the table's rules writes nothing.
+        let x = Pointer::Env("X".into());
+        write_private(&path, agent_env_of("V", 64));
+        for edit in [set("PATH", &x), set("1X", &x), set("V64", &x)] {
+            let result = write_entry(&path, edit);
+            assert!(matches!(result, Err(WriteError::Io(_))), "{result:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), agent_env_of("V", 64));
+        }
+        // Replacing one of the 64 is an edit like any other.
+        let y = Pointer::Env("Y".into());
+        assert!(write_entry(&path, set("V0", &y)).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            agent_env_of("V", 64).replace("V0 = { env = \"X\" }", "V0 = { env = \"Y\" }")
+        );
+    }
+
     /// Tokens pasted as a table (a plugin id by the rule) and as a key.
     const PASTED_TABLE: &str = "fake-5ecret-0000000000000000000";
     const PASTED_KEY: &str = "ghp_fake5ecret0000000000000000000000000000";
 
-    // The log never holds text from the file: of each of the nine reasons,
+    // The log never holds text from the file: of each of the twelve reasons,
     // what the log says names no table and no key, while the sentence of the
     // overview, the check and the 409 names them as the owner wrote them.
     #[cfg(unix)]
@@ -1447,6 +1747,26 @@ mod tests {
                 "an entry's provider is not a plugin id",
                 Some(key),
             ),
+            // `[agent_env]`'s keys are variables' names: one pasted there with
+            // a `-` is not a name, and one after a reserved prefix is reserved.
+            (
+                format!("[agent_env]\n{table} = {{ env = \"X\" }}\n"),
+                format!("agent_env.{table}: {NOT_A_NAME}"),
+                "an agent variable's name is not valid",
+                Some(table),
+            ),
+            (
+                format!("[agent_env]\nLD_{key} = {{ env = \"X\" }}\n"),
+                format!("agent_env.LD_{key}: {RESERVED}"),
+                "an agent variable's name is reserved",
+                Some(key),
+            ),
+            (
+                agent_env_of(key, 65),
+                "agent_env has more than 64 variables".to_string(),
+                "agent_env has more than 64 variables",
+                None,
+            ),
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.toml");
@@ -1455,15 +1775,23 @@ mod tests {
             assert_eq!(format!("{found:?}"), format!("Reason({class:?})"));
             let unusable = Unusable::from(found);
             let sentence = format!("secrets.toml cannot be used: {reason}");
-            assert_eq!(unusable.sentence, sentence, "{text:?}");
+            assert_eq!(unusable.sentence(), sentence, "{text:?}");
             assert_eq!(
-                unusable.logged,
+                unusable.logged(),
                 format!("secrets.toml cannot be used: {class}"),
                 "{text:?}"
             );
-            assert!(!unusable.logged.contains("5ecret"), "{}", unusable.logged);
+            assert!(
+                !unusable.logged().contains("5ecret"),
+                "{}",
+                unusable.logged()
+            );
             if let Some(name) = names {
-                assert!(unusable.sentence.contains(name), "{}", unusable.sentence);
+                assert!(
+                    unusable.sentence().contains(name),
+                    "{}",
+                    unusable.sentence()
+                );
             }
             // The overview's file and the route's refusal keep the sentence.
             write_private(&path, text);
@@ -1483,37 +1811,29 @@ mod tests {
         }
 
         // The parser that names no place, and the two the file system gives.
-        let unknown = Unusable::from(Reason::NotToml(None));
+        let texts = |read: &FileRead| match read {
+            FileRead::Unusable(unusable) => {
+                (unusable.sentence().to_owned(), unusable.logged().to_owned())
+            }
+            other => panic!("usable: {other:?}"),
+        };
+        let not_toml = "secrets.toml cannot be used: it is not valid TOML".to_string();
         assert_eq!(
-            (unknown.sentence.as_str(), unknown.logged.as_str()),
-            (
-                "secrets.toml cannot be used: it is not valid TOML",
-                "secrets.toml cannot be used: it is not valid TOML"
-            )
+            texts(&FileRead::Unusable(Reason::NotToml(None).into())),
+            (not_toml.clone(), not_toml)
         );
         write_private(&path, format!("[{table}]\n{key} = {{ env = \"X\" }}\n"));
         chmod(&path, 0o666);
         let mut file = SecretsFile::new(path.clone());
         file.refresh();
-        assert_eq!(
-            file.current(),
-            &FileRead::Unusable(Unusable {
-                sentence: GROUP_OR_OTHERS.into(),
-                logged: GROUP_OR_OTHERS.into(),
-            })
-        );
+        let others = GROUP_OR_OTHERS.to_string();
+        assert_eq!(texts(file.current()), (others.clone(), others));
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         let mut file = SecretsFile::new(path.clone());
         file.refresh();
-        let cannot = "secrets.toml cannot be used: it cannot be read";
-        assert_eq!(
-            file.current(),
-            &FileRead::Unusable(Unusable {
-                sentence: cannot.into(),
-                logged: cannot.into(),
-            })
-        );
+        let cannot = "secrets.toml cannot be used: it cannot be read".to_string();
+        assert_eq!(texts(file.current()), (cannot.clone(), cannot));
     }
 
     #[cfg(unix)]

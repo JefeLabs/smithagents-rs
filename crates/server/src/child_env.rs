@@ -1,9 +1,15 @@
 //! What the processes the daemon starts (agents, git) inherit from it, and
-//! how one is stopped together with what it started.
+//! what an agent's process is given; and how one is stopped together with
+//! what it started.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::time::Duration;
 
+use smithagents_core::secrets::{assigns_sign_in, SignInRule};
 use tokio::process::Command;
+
+use crate::secrets::AgentEnv;
 
 /// The longest a process group that was asked to stop ([`GroupKiller::stop`])
 /// gets before it is killed: enough for git to remove its lock files and for
@@ -16,9 +22,10 @@ const STOP_POLL: Duration = Duration::from_millis(20);
 const PLUGIN_SECRET_PREFIX: &[u8] = b"SMITHAGENTS_SECRET_";
 
 /// Removes every `SMITHAGENTS_SECRET_*` variable from `cmd`'s environment,
-/// both those the daemon inherited and any set on `cmd` itself: an agent or
-/// git never needs a plugin's secret. Other `SMITHAGENTS_*` variables, such
-/// as `SMITHAGENTS_HOME`, stay.
+/// both those the daemon inherited and any set on `cmd` itself: git never
+/// needs a plugin's secret. Other `SMITHAGENTS_*` variables, such as
+/// `SMITHAGENTS_HOME`, stay. (An agent's process is built by
+/// [`set_agent_env`] instead.)
 pub(crate) fn remove_plugin_secrets(cmd: &mut Command) -> &mut Command {
     let inherited = std::env::vars_os().map(|(name, _)| name);
     let set_here = cmd.as_std().get_envs().map(|(name, _)| name.to_owned());
@@ -28,6 +35,90 @@ pub(crate) fn remove_plugin_secrets(cmd: &mut Command) -> &mut Command {
         .collect();
     for name in names {
         cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// What an agent's process is given, from `snapshot` (the daemon's
+/// environment, read once), in this order, the later winning:
+///
+/// 1. every variable of `snapshot`, but those that start with
+///    `SMITHAGENTS_SECRET_` (an agent never needs a plugin's secret; the
+///    daemon's other `SMITHAGENTS_*` variables, such as `SMITHAGENTS_HOME`,
+///    stay), and, when `given` names one that [`assigns_sign_in`] under
+///    `rule`, those of `rule.variables`: the sign-in `given` assigns is then
+///    the only one the process has. `rule.folder` stays unless named;
+/// 2. each variable of `given`, set to its value, replacing an inherited
+///    one of the same name.
+///
+/// Names are compared byte for byte. A variable of `snapshot` that is not
+/// UTF-8 is carried as it is. Each name comes once, sorted.
+///
+/// It knows no agent program: the harness of the agent's program passes
+/// that program's rule. This is the one place that takes the text of a
+/// value of `given` (`Secret::expose`); it goes only into what this returns.
+pub(crate) fn agent_process_env(
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    given: &AgentEnv,
+    rule: &SignInRule,
+) -> Vec<(OsString, OsString)> {
+    let assigned = given.names().any(|name| assigns_sign_in(rule, name));
+    let signs_in = |name: &OsString| {
+        let name = name.as_encoded_bytes();
+        rule.variables.iter().any(|v| v.as_bytes() == name)
+    };
+    let mut env: BTreeMap<OsString, OsString> = snapshot
+        .into_iter()
+        .filter(|(name, _)| {
+            !name.as_encoded_bytes().starts_with(PLUGIN_SECRET_PREFIX)
+                && !(assigned && signs_in(name))
+        })
+        .collect();
+    env.extend(
+        given
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value.expose()))),
+    );
+    env.into_iter().collect()
+}
+
+/// Gives `cmd` an agent's environment: `env_clear`, then
+/// [`agent_process_env`]`(std::env::vars_os(), given, rule)`, one `env` per
+/// variable (see [`set_agent_env_from`]).
+///
+/// For any process of an agent program, a turn or not: the caller passes
+/// that program's rule. Never put `cmd` in a log line or a message: its
+/// `Debug` shows the values.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "for the processes of an agent program that are not a turn, which a later part \
+                  adds; a harness builds with `set_agent_env_from`, so a test can hand it a snapshot"
+    )
+)]
+pub(crate) fn set_agent_env<'c>(
+    cmd: &'c mut Command,
+    given: &AgentEnv,
+    rule: &SignInRule,
+) -> &'c mut Command {
+    set_agent_env_from(cmd, std::env::vars_os(), given, rule)
+}
+
+/// [`set_agent_env`] from `snapshot`, the daemon's environment as the
+/// caller read it (once): `env_clear`, then [`agent_process_env`], one `env`
+/// per variable. Nothing reaches the process that is not in that result: not
+/// a variable the daemon sets after the snapshot, not one set on `cmd`
+/// before.
+pub(crate) fn set_agent_env_from<'c>(
+    cmd: &'c mut Command,
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    given: &AgentEnv,
+    rule: &SignInRule,
+) -> &'c mut Command {
+    cmd.env_clear();
+    for (name, value) in agent_process_env(snapshot, given, rule) {
+        cmd.env(name, value);
     }
     cmd
 }
@@ -120,9 +211,385 @@ fn signal_group(leader: Option<u32>, signal: rustix::process::Signal) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
+
+    use smithagents_core::secrets::{
+        SignInRule, CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES,
+    };
+    use smithagents_plugin_host::Secret;
 
     use super::*;
+    use crate::secrets::AgentEnv;
+
+    // Every value below is made up; `5ecret` marks the ones a leak would show.
+
+    /// A daemon's environment, injected: never the test process's own.
+    fn snapshot(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        vars.iter()
+            .map(|&(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    fn given(vars: &[(&str, &str)]) -> AgentEnv {
+        AgentEnv::new(
+            vars.iter()
+                .map(|&(k, v)| (k.to_owned(), Secret::new(v)))
+                .collect(),
+        )
+    }
+
+    /// What the process is given, by name; a name given twice would fail.
+    fn built(
+        snapshot: Vec<(OsString, OsString)>,
+        given: &AgentEnv,
+        rule: &SignInRule,
+    ) -> HashMap<OsString, OsString> {
+        let vars = agent_process_env(snapshot, given, rule);
+        let count = vars.len();
+        let env: HashMap<_, _> = vars.into_iter().collect();
+        assert_eq!(env.len(), count, "a name is given once");
+        env
+    }
+
+    fn value<'a>(env: &'a HashMap<OsString, OsString>, name: &str) -> Option<&'a str> {
+        env.get(OsStr::new(name))
+            .map(|v| v.to_str().expect("a test's values are UTF-8"))
+    }
+
+    const DAEMON: [(&str, &str); 13] = [
+        ("PATH", "/usr/bin"),
+        ("HOME", "/path/to/home"),
+        ("SMITHAGENTS_HOME", "/path/to/sa"),
+        ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
+        // One variable of each group of Claude Code's sign-in rule: a
+        // provider switch, credentials, the base address.
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("ANTHROPIC_API_KEY", "api-5ecret"),
+        ("ANTHROPIC_BASE_URL", "https://gateway.invalid"),
+        ("ANTHROPIC_AUTH_TOKEN", "auth-5ecret"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "inherited-5ecret"),
+        // Inherited on purpose.
+        ("CLAUDE_CONFIG_DIR", "/path/to/cfg"),
+        ("AWS_REGION", "eu-west-1"),
+        ("CLOUD_ML_REGION", "europe-west1"),
+        ("GH_TOKEN", "old"),
+    ];
+
+    #[test]
+    fn an_assigned_sign_in_is_the_only_one_the_agent_has() {
+        let rule = &CLAUDE_CODE_SIGN_IN;
+        let env = built(
+            snapshot(&DAEMON),
+            &given(&[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+                ("GH_TOKEN", "new-5ecret"),
+            ]),
+            rule,
+        );
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some("assigned-5ecret")
+        );
+        assert_eq!(value(&env, "GH_TOKEN"), Some("new-5ecret"));
+        for gone in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "SMITHAGENTS_SECRET_X__TOKEN",
+        ] {
+            assert_eq!(value(&env, gone), None, "{gone}");
+        }
+        for kept in [
+            "PATH",
+            "HOME",
+            "SMITHAGENTS_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "AWS_REGION",
+            "CLOUD_ML_REGION",
+        ] {
+            assert_eq!(
+                value(&env, kept),
+                DAEMON.iter().find(|(k, _)| *k == kept).map(|(_, v)| *v),
+                "{kept}"
+            );
+        }
+        assert_eq!(env.len(), 8, "nothing else");
+
+        // No sign-in assigned: everything passes as it did, plugin secrets
+        // aside.
+        let env = built(
+            snapshot(&DAEMON),
+            &given(&[("GH_TOKEN", "new-5ecret")]),
+            rule,
+        );
+        assert_eq!(value(&env, "GH_TOKEN"), Some("new-5ecret"));
+        assert_eq!(value(&env, "CLAUDE_CODE_USE_BEDROCK"), Some("1"));
+        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some("api-5ecret"));
+        assert_eq!(
+            value(&env, "ANTHROPIC_BASE_URL"),
+            Some("https://gateway.invalid")
+        );
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some("inherited-5ecret")
+        );
+        assert_eq!(value(&env, "SMITHAGENTS_SECRET_X__TOKEN"), None);
+        assert_eq!(env.len(), DAEMON.len() - 1);
+
+        // Named beside the sign-in, a variable of the rule is set again, to
+        // the value given; the others of the rule stay gone.
+        let env = built(
+            snapshot(&DAEMON),
+            &given(&[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+                ("CLAUDE_CODE_USE_BEDROCK", "1"),
+                ("ANTHROPIC_API_KEY", "named-api-5ecret"),
+                ("ANTHROPIC_BASE_URL", "https://named.invalid"),
+            ]),
+            rule,
+        );
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some("assigned-5ecret")
+        );
+        assert_eq!(value(&env, "CLAUDE_CODE_USE_BEDROCK"), Some("1"));
+        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some("named-api-5ecret"));
+        assert_eq!(
+            value(&env, "ANTHROPIC_BASE_URL"),
+            Some("https://named.invalid")
+        );
+        assert_eq!(value(&env, "ANTHROPIC_AUTH_TOKEN"), None);
+
+        // The folder alone assigns a sign-in too: then none of the rule's
+        // variables is inherited, all of them in the daemon's environment.
+        let mut every = snapshot(&DAEMON);
+        every.extend(snapshot(
+            &CLAUDE_CODE_SIGN_IN_VARIABLES.map(|name| (name, "inherited-5ecret")),
+        ));
+        let env = built(
+            every,
+            &given(&[("CLAUDE_CONFIG_DIR", "/path/to/given")]),
+            rule,
+        );
+        for name in CLAUDE_CODE_SIGN_IN_VARIABLES {
+            assert_eq!(value(&env, name), None, "{name}");
+        }
+        assert_eq!(value(&env, "CLAUDE_CONFIG_DIR"), Some("/path/to/given"));
+
+        // Given nothing: the snapshot as `remove_plugin_secrets` left it.
+        let env = built(snapshot(&DAEMON), &AgentEnv::default(), rule);
+        let want: HashMap<_, _> = snapshot(&DAEMON)
+            .into_iter()
+            .filter(|(k, _)| k != "SMITHAGENTS_SECRET_X__TOKEN")
+            .collect();
+        assert_eq!(env, want);
+    }
+
+    #[test]
+    fn the_rule_applied_is_the_one_handed_in() {
+        // A test's own rules: the builder knows no agent program, so
+        // Claude Code's variables are only another program's here.
+        let with_folder = SignInRule {
+            variables: &["A1_RULE_KEY"],
+            folder: Some("A1_RULE_HOME"),
+        };
+        let mut daemon = snapshot(&DAEMON);
+        daemon.extend(snapshot(&[
+            ("A1_RULE_KEY", "inherited"),
+            ("A1_RULE_HOME", "/path/to/old"),
+        ]));
+        let claude_codes = [
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("ANTHROPIC_API_KEY", "api-5ecret"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.invalid"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "inherited-5ecret"),
+        ];
+
+        let env = built(
+            daemon.clone(),
+            &given(&[("A1_RULE_KEY", "given-5ecret")]),
+            &with_folder,
+        );
+        assert_eq!(value(&env, "A1_RULE_KEY"), Some("given-5ecret"));
+        // A folder that is not named stays the daemon's.
+        assert_eq!(value(&env, "A1_RULE_HOME"), Some("/path/to/old"));
+        for (name, inherited) in claude_codes {
+            assert_eq!(value(&env, name), Some(inherited), "{name}");
+        }
+
+        let env = built(
+            daemon.clone(),
+            &given(&[("A1_RULE_HOME", "/path/to/new")]),
+            &with_folder,
+        );
+        assert_eq!(value(&env, "A1_RULE_KEY"), None);
+        assert_eq!(value(&env, "A1_RULE_HOME"), Some("/path/to/new"));
+
+        // Two variables and no folder: naming one drops the other; naming
+        // what is Claude Code's folder assigns this program nothing.
+        let two = SignInRule {
+            variables: &["A1_RULE_KEY", "A1_RULE_URL"],
+            folder: None,
+        };
+        daemon.extend(snapshot(&[("A1_RULE_URL", "https://old.invalid")]));
+        let env = built(
+            daemon.clone(),
+            &given(&[("A1_RULE_KEY", "given-5ecret")]),
+            &two,
+        );
+        assert_eq!(value(&env, "A1_RULE_KEY"), Some("given-5ecret"));
+        assert_eq!(value(&env, "A1_RULE_URL"), None);
+        assert_eq!(value(&env, "A1_RULE_HOME"), Some("/path/to/old"));
+        for (name, inherited) in claude_codes {
+            assert_eq!(value(&env, name), Some(inherited), "{name}");
+        }
+        let env = built(
+            daemon.clone(),
+            &given(&[("CLAUDE_CONFIG_DIR", "/path/to/given")]),
+            &two,
+        );
+        assert_eq!(value(&env, "A1_RULE_KEY"), Some("inherited"));
+        assert_eq!(value(&env, "A1_RULE_URL"), Some("https://old.invalid"));
+        assert_eq!(value(&env, "CLAUDE_CONFIG_DIR"), Some("/path/to/given"));
+    }
+
+    #[test]
+    fn names_are_compared_exactly() {
+        let rule = &CLAUDE_CODE_SIGN_IN;
+        let mut daemon = snapshot(&DAEMON);
+        daemon.extend(snapshot(&[
+            ("anthropic_api_key", "lower-5ecret"),
+            ("smithagents_secret_x__token", "lower-plugin-5ecret"),
+            ("SMITHAGENTS_SECRET", "no-underscore"),
+        ]));
+
+        // Not one of the rule's names: no sign-in is assigned.
+        let env = built(
+            daemon.clone(),
+            &given(&[("claude_code_oauth_token", "x")]),
+            rule,
+        );
+        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some("api-5ecret"));
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some("inherited-5ecret")
+        );
+        assert_eq!(value(&env, "claude_code_oauth_token"), Some("x"));
+
+        // Assigned: only the rule's exact names go, and only the exact
+        // plugin secret prefix.
+        let env = built(
+            daemon,
+            &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret")]),
+            rule,
+        );
+        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), None);
+        assert_eq!(value(&env, "anthropic_api_key"), Some("lower-5ecret"));
+        assert_eq!(value(&env, "SMITHAGENTS_SECRET_X__TOKEN"), None);
+        assert_eq!(
+            value(&env, "smithagents_secret_x__token"),
+            Some("lower-plugin-5ecret")
+        );
+        assert_eq!(value(&env, "SMITHAGENTS_SECRET"), Some("no-underscore"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_utf8_is_carried_as_it_is() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let odd_value = OsString::from_vec(b"caf\xe9".to_vec());
+        let odd_name = OsString::from_vec(b"A1_CAF\xc9".to_vec());
+        let mut daemon = snapshot(&DAEMON);
+        daemon.push((OsString::from("A1_LATIN1"), odd_value.clone()));
+        daemon.push((odd_name.clone(), OsString::from("plain")));
+        daemon.push((OsString::from("ANTHROPIC_PROFILE"), odd_value.clone()));
+
+        for agent in [
+            AgentEnv::default(),
+            given(&[("CLAUDE_CODE_OAUTH_TOKEN", "a-5ecret")]),
+        ] {
+            let env = built(daemon.clone(), &agent, &CLAUDE_CODE_SIGN_IN);
+            assert_eq!(env.get(OsStr::new("A1_LATIN1")), Some(&odd_value));
+            assert_eq!(env.get(&odd_name), Some(&OsString::from("plain")));
+        }
+        // One of the rule's, dropped by its name whatever its value.
+        let env = built(daemon.clone(), &AgentEnv::default(), &CLAUDE_CODE_SIGN_IN);
+        assert_eq!(env.get(OsStr::new("ANTHROPIC_PROFILE")), Some(&odd_value));
+        let assigned = given(&[("CLAUDE_CODE_OAUTH_TOKEN", "a-5ecret")]);
+        let env = built(daemon, &assigned, &CLAUDE_CODE_SIGN_IN);
+        assert_eq!(env.get(OsStr::new("ANTHROPIC_PROFILE")), None);
+    }
+
+    /// What `cmd` is spawned with beyond clearing: each name and its value,
+    /// `None` for a removal.
+    fn explicit(cmd: &Command) -> HashMap<&OsStr, Option<&OsStr>> {
+        cmd.as_std().get_envs().collect()
+    }
+
+    #[test]
+    fn the_command_is_given_exactly_what_is_built() {
+        // A snapshot of the test's own: the process's environment is
+        // neither read nor changed here.
+        let daemon = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("SMITHAGENTS_HOME", "/path/to/sa"),
+            ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
+            ("ANTHROPIC_API_KEY", "api-5ecret"),
+            ("A1_CHILD_ENV_ORDINARY", "ordinary"),
+        ]);
+        let mut cmd = Command::new("true");
+        cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped")
+            .env("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN", "plugin-5ecret");
+        set_agent_env_from(
+            &mut cmd,
+            daemon,
+            &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret")]),
+            &CLAUDE_CODE_SIGN_IN,
+        );
+        // Exactly this, each with its value: no plugin secret, none of the
+        // rule's variables but the one given, and nothing set before (the
+        // environment is cleared, not edited by name).
+        let want: HashMap<&OsStr, Option<&OsStr>> = [
+            ("PATH", "/usr/bin"),
+            ("SMITHAGENTS_HOME", "/path/to/sa"),
+            ("A1_CHILD_ENV_ORDINARY", "ordinary"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        .collect();
+        assert_eq!(explicit(&cmd), want);
+    }
+
+    #[test]
+    fn set_agent_env_starts_from_the_daemon_s_environment() {
+        // The one test that goes through `std::env::vars_os()`. It changes
+        // nothing and looks only at the names it chose: `PATH`, which cargo
+        // runs every test with, and its own.
+        let mut cmd = Command::new("true");
+        cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped");
+        set_agent_env(
+            &mut cmd,
+            &given(&[("A1_CHILD_ENV_GIVEN", "given-5ecret")]),
+            &CLAUDE_CODE_SIGN_IN,
+        );
+        let envs = explicit(&cmd);
+        assert!(
+            envs.contains_key(OsStr::new("PATH")),
+            "the daemon's PATH is not inherited"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("A1_CHILD_ENV_GIVEN")),
+            Some(&Some(OsStr::new("given-5ecret")))
+        );
+        assert!(!envs.contains_key(OsStr::new("A1_CHILD_ENV_SET_BEFORE")));
+        assert!(
+            envs.values().all(Option::is_some),
+            "nothing is removed by name"
+        );
+    }
 
     #[test]
     fn only_plugin_secret_variables_are_removed() {

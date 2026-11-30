@@ -85,8 +85,8 @@ pub use repositories::{
     repo_meta_tag_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
     repo_use_meta_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, META_TAG,
     REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
-    REPO_PATH_LABEL, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
-    TURN_OFF_TITLE_ID,
+    REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
+    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -228,7 +228,7 @@ impl SettingsPane {
         // arrives with the next snapshot.
         if dropped && self.adding.is_some() {
             tracing::warn!("the connection dropped while an add waited");
-            self.give_up_add();
+            self.give_up_add(cx);
         }
         if dropped && self.defaults_command.is_some() {
             self.give_up_defaults();
