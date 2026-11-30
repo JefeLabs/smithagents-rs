@@ -36,6 +36,8 @@ use smithagents_server::store::{RunKind, Store};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
+use common::logs::logs;
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<(IntentId, u8)>>);
 
@@ -43,56 +45,6 @@ impl PolishRunner for Recorder {
     fn start(&self, id: IntentId, pass: u8) {
         self.0.lock().unwrap().push((id, pass));
     }
-}
-
-/// Captured log output.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-
-    /// The lines that hold every one of `texts`.
-    fn lines_with(&self, texts: &[&str]) -> Vec<String> {
-        self.text()
-            .lines()
-            .filter(|line| texts.iter().all(|text| line.contains(text)))
-            .map(str::to_owned)
-            .collect()
-    }
-}
-
-/// Everything this test binary logs from the moment a test first asks, from
-/// every test and every thread, at every level, as in `api.rs`: a line
-/// logged off the test's thread (a polish job's, a start's, the
-/// scheduler's) is seen too, so a search for what must never be logged
-/// covers the whole log.
-fn logs() -> &'static Logs {
-    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
-    LOGS.get_or_init(|| {
-        let logs = Logs::default();
-        let sink = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
-        logs
-    })
 }
 
 /// `FakeHarness` plus two test controls for structured runs: a gate that

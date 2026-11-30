@@ -1,7 +1,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
+
+use common::logs::logs;
 
 const TOKEN: &str = "test-token-123";
 const INSTANCE_ID: &str = "0123456789abcdef";
@@ -66,47 +68,6 @@ impl AgentEnvSource for SwitchedEnv {
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.0.lock().unwrap().clone()
     }
-}
-
-/// Captured log output.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
-/// Everything this test binary logs from the moment a test first asks, from
-/// every test and every thread, at every level. Global on purpose, as in
-/// `secrets.rs`: a subscriber set for one thread misses events whose call
-/// site another test's thread reached first, and a line logged off the
-/// test's thread (a request's task, a turn's) is seen too.
-fn logs() -> &'static Logs {
-    static LOGS: OnceLock<Logs> = OnceLock::new();
-    LOGS.get_or_init(|| {
-        let logs = Logs::default();
-        let sink = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
-        logs
-    })
 }
 
 struct Fx {
@@ -1061,7 +1022,9 @@ async fn a_service_task_that_panics_is_logged_without_its_message() {
 // A git failure answered as a 500 on an agent's route: git's words name the
 // branch it was making and the worktree folder, which the answer gives (it
 // is for the holder of the token), and the log gives by its code only. The
-// log searched is the whole log.
+// log searched is the whole log. It needs a run that is not root: root
+// writes into a folder whose mode forbids it, so git would make the
+// worktree and nothing would fail.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_git_failure_answered_500_is_logged_by_its_code() {
