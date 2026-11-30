@@ -18,10 +18,11 @@
 //! - A record with a repository and a branch (a pull request, a branch)
 //!   offers "Start an agent from this branch…" ([`HostAction::StartAgent`]).
 //!   It asks first ([`start_agent_question`]): what is checked out is the
-//!   owner's local branch of that name as it is, its files may be someone
-//!   else's, and once the agent is sent a message they can instruct it,
-//!   where the Workspace's daemon runs ([`start_place`]). A refused start
-//!   says what to do ([`start_agent_error_text`]).
+//!   branch of that name in the repository, as it is, its files may be
+//!   someone else's, and once the agent is sent a message they can instruct
+//!   it, on the Workspace's runtime: this computer, or another machine
+//!   ([`start_place`]). A refused start says what to do
+//!   ([`start_agent_error_text`]).
 
 use gpui_kit::ElementId;
 use serde_json::Value;
@@ -187,16 +188,26 @@ pub fn create_intent_question(
     format!("{ticket} comes from {plugin} and may have been written by someone else. {starts}")
 }
 
-/// Where the start's question says the checkout and the agent's commands
-/// happen: "on this computer" for a Workspace on this computer; for one on
-/// another machine, "on <workspace>", the Workspace's name as the app shows
-/// it, as [`repo_path_label`](crate::workspace_vm::repo_path_label) names
-/// that machine.
-pub fn start_place(workspace: &str, remote: bool) -> String {
+/// Where the checkout and the agent's commands of a start happen: the
+/// Workspace's runtime, this computer or another machine. A Workspace is the
+/// grouping made in the app, never a machine, so the question names none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPlace {
+    /// The runtime is this computer.
+    ThisComputer,
+    /// The runtime is another machine.
+    AnotherMachine,
+}
+
+/// The [`StartPlace`] of a Workspace whose runtime is another machine when
+/// `remote`, else this computer. The Workspace's name (`_workspace`, what
+/// the pane holds) is not said: the question names the runtime, never the
+/// Workspace as if it were the machine.
+pub fn start_place(_workspace: &str, remote: bool) -> StartPlace {
     if remote {
-        format!("on {workspace}")
+        StartPlace::AnotherMachine
     } else {
-        "on this computer".to_owned()
+        StartPlace::ThisComputer
     }
 }
 
@@ -205,9 +216,12 @@ pub fn start_place(workspace: &str, remote: bool) -> String {
 /// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given;
 /// `place` is [`start_place`]'s, where the checkout and the agent's
 /// commands happen. It says that the record is the plugin's, that what is
-/// checked out is the owner's local branch of that name as it is (nothing
-/// fetched), that its files may be someone else's, what the checkout runs
-/// and does not, and what a message to the agent then allows. Of the record
+/// checked out is the branch of that name in the repository there, as it is
+/// (nothing fetched), that its files may be someone else's, what the
+/// checkout runs and does not, and what a message to the agent then allows:
+/// "your local branch …, on this computer" on this computer, and "the
+/// branch of that name in the repository on this Workspace's runtime
+/// (another machine) …, on that machine" on another. Of the record
 /// it holds only its reference, by [`create_intent_question`]'s short-token
 /// rule. `<subject>` is, for a record of shape `branch`, "Branch
 /// <reference>", else "This branch"; for any other shape, "The branch of
@@ -219,7 +233,7 @@ pub fn start_agent_question(
     shape: &str,
     fields: &[FieldInfo],
     plugin: &str,
-    place: &str,
+    place: &StartPlace,
 ) -> String {
     let reference = reference(item, fields);
     let subject = if shape == BRANCH_SHAPE {
@@ -238,12 +252,22 @@ pub fn start_agent_question(
             None => format!("The branch of this {word}"),
         }
     };
+    let (checks_out, there) = match place {
+        StartPlace::ThisComputer => (
+            "your local branch of that name, as it is now, into a new worktree on this computer",
+            "on this computer",
+        ),
+        StartPlace::AnotherMachine => (
+            "the branch of that name in the repository on this Workspace's runtime (another \
+             machine), as it is there now, into a new worktree on that machine",
+            "on that machine",
+        ),
+    };
     format!(
-        "{subject} is listed by {plugin}. Starting checks out your local branch of that name, \
-         as it is now, into a new worktree {place}: nothing is fetched, so it may not be the \
-         latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS \
-         files stay as pointers. No agent runs until you send it a message. Once you do, the \
-         branch's own files can instruct the agent and run commands {place}."
+        "{subject} is listed by {plugin}. Starting checks out {checks_out}: nothing is fetched, \
+         so it may not be the latest, and it may hold files someone else wrote. No git hook runs \
+         on them. Git LFS files stay as pointers. No agent runs until you send it a message. Once \
+         you do, the branch's own files can instruct the agent and run commands {there}."
     )
 }
 

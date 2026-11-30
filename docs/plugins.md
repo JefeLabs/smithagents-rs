@@ -748,12 +748,12 @@ said, for that record, that a source repository of this Workspace whose
 `origin` names the record's repository has a local branch of exactly that
 name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a
 remote-tracking branch or a commit id. The match, the checkout and the
-agent's commands all happen on the machine the Workspace's daemon runs on;
-the question says where ("on this computer", or "on <Workspace>" for a
-Workspace on another machine). It asks first. What is checked out is your
-local branch of that name, as it is now, not the pull request: nothing is
-fetched, so it may not be the latest, and it may hold files someone else
-wrote. Starting makes an idle agent on a new branch, `agent/<name>-<id>`,
+agent's commands all happen on the Workspace's runtime (this computer, or
+another machine); the question says which ("on this computer", or "on this
+Workspace's runtime (another machine)" and then "on that machine"). It asks
+first. What is checked out is the branch of that name in that repository,
+as it is there now, not the pull request: nothing is fetched, so it may not
+be the latest, and it may hold files someone else wrote. Starting makes an idle agent on a new branch, `agent/<name>-<id>`,
 cut from that branch's commit in a new worktree; the branch itself does not
 move. A start is refused when some of the branch's files are not in the
 repository (a partial clone), since nothing is downloaded for a start: they
@@ -780,8 +780,8 @@ reads the branch's own instruction and settings files, which the branch's
 author wrote: with Claude Code, its `CLAUDE.md` files, and its
 `.claude/settings.json`, whose hooks run commands, and `.mcp.json`, whose
 servers it starts; they can instruct the agent and run commands on the
-machine the Workspace's daemon runs on. The agent runs on the program a new
-agent gets.
+Workspace's runtime (this computer, or another machine). The agent runs on
+the program a new agent gets.
 
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
 chip, a filter's text and a title are drawn on one line, with each

@@ -19,8 +19,8 @@ use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::record_actions_vm::{
     create_intent_question, host_action_id, host_actions, start_agent_error_text,
-    start_agent_question, start_place, ticket_repo, HostAction, TicketRepo, AGENT_STARTED_TEXT,
-    AGENT_STARTED_TITLE, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
+    start_agent_question, start_place, ticket_repo, HostAction, StartPlace, TicketRepo,
+    AGENT_STARTED_TEXT, AGENT_STARTED_TITLE, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
     CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE,
     MAX_REFERENCE_TOKEN_CHARS, START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL,
     START_AGENT_SILENT_TEXT, START_AGENT_TITLE, START_FAILED_TITLE,
@@ -555,23 +555,23 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
     );
 }
 
-/// What the start's question says after `<subject>`, in a Workspace on this
-/// computer: the same for every record.
+/// What the start's question says after `<subject>`, in a Workspace whose
+/// runtime is this computer: the same for every record.
 const AFTER_SUBJECT: &str = " is listed by GitHub. Starting checks out your local branch of \
      that name, as it is now, into a new worktree on this computer: nothing is fetched, so it \
      may not be the latest, and it may hold files someone else wrote. No git hook runs on them. \
      Git LFS files stay as pointers. No agent runs until you send it a message. Once you do, the \
      branch's own files can instruct the agent and run commands on this computer.";
 
-/// Where a Workspace on this computer checks out and runs.
-fn here() -> String {
+/// Where a start of a Workspace whose runtime is this computer happens.
+fn here() -> StartPlace {
     start_place("Local", false)
 }
 
 #[test]
 fn the_start_question_says_where_it_happens() {
-    assert_eq!(start_place("Local", false), "on this computer");
-    assert_eq!(start_place("Build box", true), "on Build box");
+    assert_eq!(start_place("Local", false), StartPlace::ThisComputer);
+    assert_eq!(start_place("Build box", true), StartPlace::AnotherMachine);
     // On this computer.
     assert_eq!(
         start_agent_question(&pull7(), "change", &pull_fields(), "GitHub", &here()),
@@ -581,8 +581,9 @@ fn the_start_question_says_where_it_happens() {
          them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
          do, the branch's own files can instruct the agent and run commands on this computer."
     );
-    // In a Workspace whose daemon is on another machine, the match, the
-    // checkout and the agent's commands happen there.
+    // In a Workspace whose runtime is another machine, the match, the
+    // checkout and the agent's commands happen there. The Workspace is no
+    // machine: its name is not in the question.
     let there = start_agent_question(
         &pull7(),
         "change",
@@ -592,12 +593,14 @@ fn the_start_question_says_where_it_happens() {
     );
     assert_eq!(
         there,
-        "The branch of pull request #7 is listed by GitHub. Starting checks out your local branch \
-         of that name, as it is now, into a new worktree on Build box: nothing is fetched, so it \
-         may not be the latest, and it may hold files someone else wrote. No git hook runs on \
-         them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
-         do, the branch's own files can instruct the agent and run commands on Build box."
+        "The branch of pull request #7 is listed by GitHub. Starting checks out the branch of that \
+         name in the repository on this Workspace's runtime (another machine), as it is there \
+         now, into a new worktree on that machine: nothing is fetched, so it may not be the \
+         latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS files \
+         stay as pointers. No agent runs until you send it a message. Once you do, the branch's \
+         own files can instruct the agent and run commands on that machine."
     );
+    assert!(!there.contains("Build box"), "{there}");
     assert!(!there.contains("this computer"), "{there}");
 }
 

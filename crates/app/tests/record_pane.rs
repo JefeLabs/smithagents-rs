@@ -2467,10 +2467,11 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
     assert_eq!(tools.agent_starts().len(), 3);
 }
 
-// In a Workspace whose daemon is on another machine, the match, the
-// checkout and the agent's commands happen there, and the question says so.
+// In a Workspace whose runtime is another machine, the match, the checkout
+// and the agent's commands happen there, and the question says so, naming
+// the runtime and never the Workspace as if it were the machine.
 #[gpui_kit::test]
-fn the_start_question_names_the_machine_it_runs_on(cx: &mut TestAppContext) {
+fn the_start_question_says_the_runtime_is_another_machine(cx: &mut TestAppContext) {
     let (opened, _) = start_offered(
         cx,
         "fix-save",
@@ -2485,9 +2486,14 @@ fn the_start_question_names_the_machine_it_runs_on(cx: &mut TestAppContext) {
     let asked = label_of(cx, window, START_AGENT_DESCRIPTION_ID).unwrap();
     assert_eq!(
         asked,
-        START_QUESTION_7.replace("on this computer", "on Build box")
+        "The branch of pull request #7 is listed by GitHub. Starting checks out the branch of \
+         that name in the repository on this Workspace's runtime (another machine), as it is \
+         there now, into a new worktree on that machine: nothing is fetched, so it may not be \
+         the latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS \
+         files stay as pointers. No agent runs until you send it a message. Once you do, the \
+         branch's own files can instruct the agent and run commands on that machine."
     );
-    assert_eq!(asked.matches("on Build box").count(), 2, "{asked}");
+    assert!(!asked.contains("Build box"), "{asked}");
     assert!(!asked.contains("this computer"), "{asked}");
 }
 
