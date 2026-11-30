@@ -488,6 +488,11 @@ fn install_error(e: InstallError) -> ApiError {
             );
             return ApiError::new(failed.status, failed.code, clean_message(&message));
         }
+        // Node.js, installed first for an `npm:` spec, failed: its sentence
+        // names the command, which was not installed.
+        e @ (InstallError::NodeFailed { .. } | InstallError::NodeTimeout { .. }) => {
+            (S::BAD_GATEWAY, "install_failed", e.to_string())
+        }
     };
     ApiError::new(status, code, clean_message(&message))
 }

@@ -1405,6 +1405,54 @@ async fn listing_checking_and_syncing_download_nothing_and_write_nothing() {
     assert!(!home.path().join(".local").exists());
 }
 
+#[tokio::test]
+async fn a_node_install_that_fails_answers_install_failed_naming_the_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // No node in the search path; a mise that logs its arguments and exits
+    // 4 for node@lts.
+    let dir = TempDir::new().unwrap();
+    let mise = dir.path().join("mise");
+    std::fs::write(
+        &mise,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do echo \"$a\" >> '{}/mise.log'; done\n\
+             case \"$3\" in node@lts) exit 4 ;; esac\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+
+    let (status, body) = fx
+        .post("/v1/plugins/needs-npm/commands/example-cli/install")
+        .await;
+
+    assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
+    assert_eq!(
+        body["message"],
+        "mise could not install Node.js (exit status 4), so Example CLI was not installed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mise.log")).unwrap(),
+        "use\n--global\nnode@lts\n",
+        "never the program's spec"
+    );
+    assert!(!fx.state.plugins.installing(), "the install ended");
+}
+
 // ------------------------------------------------------ what a plugin declares
 //
 // The plugin is the typed test fixture, built in, so it is enabled at once and

@@ -44,6 +44,10 @@ pub(crate) const CHECK_ENV: [(&str, &str); 3] = [
     ("MISE_DISABLE_UPDATE_WARNING", "1"),
     ("MISE_STATE_DIR", "/dev/null/mise"),
 ];
+/// What mise is given to install Node.js, first, for an `npm:` spec.
+const NODE_SPEC: &str = "node@lts";
+/// The oldest `node` that counts as Node.js being there.
+const NODE_MIN: semver::Version = semver::Version::new(18, 0, 0);
 
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +119,13 @@ pub enum InstallError {
         installed: Vec<InstallItem>,
         error: Box<InstallError>,
     },
+    /// `mise use --global node@lts`, run first for an `npm:` spec, failed;
+    /// `label` is the command's, which was not installed.
+    #[error("mise could not install Node.js ({}), so {label} was not installed", exit_text(.status))]
+    NodeFailed { label: String, status: Option<i32> },
+    /// It did not finish within 10 minutes.
+    #[error("mise could not install Node.js (it did not finish within 10 minutes), so {label} was not installed")]
+    NodeTimeout { label: String },
 }
 
 fn exit_text(status: &Option<i32>) -> String {
@@ -494,11 +505,14 @@ impl CommandFinder {
     /// none, with `mise` (`MiseMissing` when it has no release for this
     /// machine, `MiseInstall` when it fails; on `MiseInstall(Write(NotOurs))`
     /// it looks mise up again and goes on with the one it now finds,
-    /// installing nothing, else answers that error); then `mise use --global
+    /// installing nothing, else answers that error); then, for a spec that
+    /// starts with `npm:`, `mise use --global node@lts` unless a `node` of
+    /// 18.0.0 or newer is found (run as the next step is; `NodeFailed`,
+    /// `NodeTimeout`), so that the program can run; then `mise use --global
     /// <spec>` with the found or installed mise (10 minutes, output
     /// discarded, no variable of `env`); then `check_with(decl, env)`. A
-    /// failure after mise was installed is `AfterInstalling`: mise stays.
-    /// Run only when a person asks.
+    /// failure after mise or Node.js was installed is `AfterInstalling`,
+    /// which names them: they stay. Run only when a person asks.
     pub async fn install_all(
         &self,
         decl: &CommandDecl,
@@ -537,6 +551,48 @@ impl CommandFinder {
                 Err(e) => return Err(InstallError::MiseInstall(e)),
             },
         };
+        // The program an `npm:` package installs runs on `node`, which
+        // mise's shims supply once Node.js is in the global configuration.
+        if spec.starts_with("npm:") && !self.node_is_there().await {
+            let args = [
+                "use".to_string(),
+                "--global".to_string(),
+                NODE_SPEC.to_string(),
+            ];
+            let node = run_command(
+                command_at(&program, &args),
+                &[],
+                &[],
+                INSTALL_TIMEOUT,
+                Discard,
+            )
+            .await;
+            if let Err(e) = node {
+                let label = decl.label.clone();
+                let error = match e {
+                    RunError::Status(status) => InstallError::NodeFailed {
+                        label,
+                        status: status.code(),
+                    },
+                    RunError::Spawn(e) | RunError::Lost(e) => {
+                        // The kind only: the system's message may name paths.
+                        tracing::warn!(kind = ?e.kind(), "mise could not be started or followed");
+                        InstallError::NodeFailed {
+                            label,
+                            status: None,
+                        }
+                    }
+                    RunError::Timeout => InstallError::NodeTimeout { label },
+                    // Its output is not read.
+                    RunError::TooMuchOutput => InstallError::NodeFailed {
+                        label,
+                        status: None,
+                    },
+                };
+                return Err(after_installing(installed, error));
+            }
+            installed.push(InstallItem::node(NODE_SPEC));
+        }
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
         let used = match run_command(
             command_at(&program, &args),
@@ -568,6 +624,21 @@ impl CommandFinder {
             state: self.check_with(decl, env).await,
             installed,
         })
+    }
+
+    /// Whether Node.js is there for a program an `npm:` spec installs: a
+    /// `node` the lookup finds whose first version, read as a check reads
+    /// one ([`version_line`], with none of the caller's variables), is at
+    /// least [`NODE_MIN`]. One whose version cannot be read is not there.
+    async fn node_is_there(&self) -> bool {
+        let Some(node) = self.find("node") else {
+            return false;
+        };
+        version_line(&node, &[])
+            .await
+            .as_deref()
+            .and_then(first_version)
+            .is_some_and(|found| found >= NODE_MIN)
     }
 
     /// Runs `<name> <args>` in `run.cwd` (absolute; see [`CommandRun`]) as

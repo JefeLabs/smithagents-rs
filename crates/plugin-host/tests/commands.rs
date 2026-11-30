@@ -2265,3 +2265,299 @@ async fn an_install_s_mise_use_is_no_check_and_is_given_none_of_them() {
         "the check after it is a check"
     );
 }
+
+// ---------------------------------------------------------------- Node.js first for an npm: package
+
+/// A fake `node` that appends its arguments to `<dir>/node.log` and prints `prints`.
+fn fake_node(dir: &Path, prints: &str) -> PathBuf {
+    let log = dir.join("node.log");
+    script(
+        dir,
+        "node",
+        &format!(
+            "for a in \"$@\"; do echo \"$a\" >> '{}'; done\nprintf '%s\\n' '{prints}'",
+            log.display()
+        ),
+    )
+}
+
+/// An `npm:` package as the install tests declare it: labelled `GitHub CLI`
+/// by [`decl`], mise's spec `npm:example-cli`.
+fn npm() -> CommandDecl {
+    decl("example-cli", None, &[("mise", "npm:example-cli")])
+}
+
+#[tokio::test]
+async fn an_npm_spec_gets_node_lts_first_when_no_node_new_enough_is_found() {
+    for node in [None, Some("v16.20.0"), Some("")] {
+        let dir = TempDir::new().unwrap();
+        fake_mise(dir.path(), "exit 0");
+        if let Some(prints) = node {
+            fake_node(dir.path(), prints);
+        }
+        let done = finder(&dir)
+            .install_all(&npm(), &[], &MiseInstaller::none())
+            .await
+            .unwrap();
+        assert_eq!(
+            mise_args(dir.path()).as_deref(),
+            Some("use\n--global\nnode@lts\nuse\n--global\nnpm:example-cli\n"),
+            "{node:?}"
+        );
+        if node.is_some() {
+            assert_eq!(
+                fs::read_to_string(dir.path().join("node.log")).unwrap(),
+                "--version\n",
+                "{node:?}"
+            );
+        }
+        assert_eq!(
+            done.installed,
+            [
+                InstallItem::node("node@lts"),
+                InstallItem::command("GitHub CLI", "npm:example-cli")
+            ],
+            "{node:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_node_new_enough_is_left_as_it_is() {
+    for prints in ["v22.11.0", "v18.0.0"] {
+        let dir = TempDir::new().unwrap();
+        fake_mise(dir.path(), "exit 0");
+        fake_node(dir.path(), prints);
+        let done = finder(&dir)
+            .install_all(&npm(), &[], &MiseInstaller::none())
+            .await
+            .unwrap();
+        assert_eq!(
+            mise_args(dir.path()).as_deref(),
+            Some("use\n--global\nnpm:example-cli\n"),
+            "{prints}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("node.log")).unwrap(),
+            "--version\n"
+        );
+        assert_eq!(
+            done.installed,
+            [InstallItem::command("GitHub CLI", "npm:example-cli")]
+        );
+    }
+}
+
+// `node` is usually a mise shim: its version is read as a check reads one.
+#[tokio::test]
+async fn node_s_version_is_read_as_a_check_reads_one() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    script(
+        dir.path(),
+        "node",
+        &format!(
+            "{}\necho v22.11.0",
+            writes_mise_variables(dir.path(), "node")
+        ),
+    );
+    finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap();
+    assert_eq!(
+        mise_variables_seen(dir.path(), "node"),
+        "false 1 /dev/null/mise\n"
+    );
+    assert_eq!(
+        mise_args(dir.path()).as_deref(),
+        Some("use\n--global\nnpm:example-cli\n")
+    );
+}
+
+#[tokio::test]
+async fn a_node_install_that_fails_stops_the_program_s() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "case \"$3\" in node@lts) exit 4 ;; esac");
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        InstallError::NodeFailed {
+            label: "GitHub CLI".into(),
+            status: Some(4)
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise could not install Node.js (exit status 4), so GitHub CLI was not installed"
+    );
+    assert_eq!(
+        mise_args(dir.path()).as_deref(),
+        Some("use\n--global\nnode@lts\n"),
+        "never the spec"
+    );
+    // Ended by a signal: no exit status.
+    let killed = TempDir::new().unwrap();
+    fake_mise(killed.path(), "case \"$3\" in node@lts) kill -9 $$ ;; esac");
+    let err = finder(&killed)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "mise could not install Node.js (no exit status), so GitHub CLI was not installed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_install_that_runs_ten_minutes_is_stopped() {
+    let dir = TempDir::new().unwrap();
+    // `exec`, so the process that is killed is the one sleeping.
+    fake_mise(
+        dir.path(),
+        "case \"$3\" in node@lts) exec sleep 600 ;; esac",
+    );
+    let started = std::time::Instant::now();
+    let virtual_start = tokio::time::Instant::now();
+
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err,
+        InstallError::NodeTimeout {
+            label: "GitHub CLI".into()
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise could not install Node.js (it did not finish within 10 minutes), so GitHub CLI was not installed"
+    );
+    assert!(virtual_start.elapsed() >= Duration::from_secs(600));
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// The built installs' specs (Task 4's list): no `node` is looked for, so
+// their mise logs are as they were.
+#[tokio::test]
+async fn a_spec_that_is_not_npm_looks_for_no_node() {
+    for spec in ["gh", "fail", "slow", "jq", "aqua:cli/cli@2.41.0"] {
+        let dir = TempDir::new().unwrap();
+        fake_mise(dir.path(), "exit 0");
+        fake_node(dir.path(), "v16.20.0");
+        let done = finder(&dir)
+            .install_all(
+                &decl("gh", None, &[("mise", spec)]),
+                &[],
+                &MiseInstaller::none(),
+            )
+            .await
+            .unwrap();
+        assert!(!dir.path().join("node.log").exists(), "{spec}");
+        assert_eq!(
+            mise_args(dir.path()),
+            Some(format!("use\n--global\n{spec}\n")),
+            "{spec}"
+        );
+        assert_eq!(done.installed, [InstallItem::command("GitHub CLI", spec)]);
+    }
+}
+
+// Under the daemon's switch the mise step answers before `node` is looked
+// up: `node`, usually a mise shim, is never run.
+#[tokio::test]
+async fn without_mise_looked_up_an_npm_spec_runs_no_node() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    fake_node(dir.path(), "v16.20.0");
+
+    let err = finder(&dir)
+        .never_looked_up("mise")
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err,
+        InstallError::MiseMissing {
+            install_url: "https://mise.jdx.dev".into()
+        }
+    );
+    assert!(!dir.path().join("node.log").exists(), "node ran");
+    assert_eq!(mise_args(dir.path()), None, "mise ran");
+}
+
+#[tokio::test]
+async fn mise_then_node_then_the_program_in_one_install() {
+    let (dir, home, work) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let log = work.path().join("mise.log");
+    let (_stand, mise) = serving(served_mise(&log, MISE_VERSION, "exit 0"), home.path()).await;
+
+    let done = finder(&dir).install_all(&npm(), &[], &mise).await.unwrap();
+
+    assert_eq!(
+        done.installed,
+        [
+            InstallItem::mise(MISE_VERSION, MISE_PLACE),
+            InstallItem::node("node@lts"),
+            InstallItem::command("GitHub CLI", "npm:example-cli")
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "--version\nuse\n--global\nnode@lts\nuse\n--global\nnpm:example-cli\n"
+    );
+
+    // A fresh home, with a stand-in of its own serving a mise that exits 4
+    // for node@lts (`finder(&dir)` does not search the first home, whose
+    // mise would answer Write(NotOurs)).
+    let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let log = work.path().join("mise.log");
+    let (_stand, mise) = serving(
+        served_mise(
+            &log,
+            MISE_VERSION,
+            "case \"$3\" in node@lts) exit 4 ;; esac",
+        ),
+        home.path(),
+    )
+    .await;
+
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &mise)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err,
+        InstallError::AfterInstalling {
+            installed: vec![InstallItem::mise(MISE_VERSION, MISE_PLACE)],
+            error: Box::new(InstallError::NodeFailed {
+                label: "GitHub CLI".into(),
+                status: Some(4)
+            }),
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise could not install Node.js (exit status 4), so GitHub CLI was not installed. Installed before it failed: mise 2026.11.9."
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "--version\nuse\n--global\nnode@lts\n"
+    );
+    assert!(home.path().join(".local/bin/mise").is_file(), "mise stays");
+}
