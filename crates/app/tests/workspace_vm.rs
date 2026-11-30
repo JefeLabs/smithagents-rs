@@ -1,9 +1,11 @@
-//! The start page's texts and rows ([`workspace_rows`]): one row per
-//! Workspace, the open one saying "Back to it", one of a newer kind with no
-//! way to open it; each row's menu ([`row_menu`]); how a name is checked
-//! ([`validate_name`]) and shown ([`shown_name`]); the Workspace card
-//! ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI. Every list
-//! is read from a scratch app home.
+//! The start page's texts and Workspaces ([`workspace_rows`]): one card per
+//! Workspace, the open one saying "Back to it", one whose first runtime this
+//! version cannot use with no way to open it, and one row per runtime; each
+//! Workspace's menu ([`workspace_menu`]) and the menu of the runtime this
+//! version uses; the question before a remove ([`remove_text`]); how a name
+//! is checked ([`validate_name`]) and shown ([`shown_name`]); the Workspace
+//! card ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI. Every
+//! list is read from a scratch app home.
 
 use std::fs;
 use std::io;
@@ -16,25 +18,27 @@ use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
     entry_shown_name, folder_failed_text, kept_shown_name, other_shown_names, remote_failure_text,
-    remove_local_text, remove_ssh_text, remove_title, row_menu, runtime_default_name,
-    runtime_in_sentence, runtime_name_taken, runtime_shown_name, save_failed_text, shown_name,
-    shown_name_or_id, validate_address, validate_destination, validate_listen, validate_name,
-    validate_port, validate_remote_home, validate_runtime_name, workspace_rows, CardChoiceVm,
-    CardStatus, RowMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
-    ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL, CONNECTION_LABEL,
-    CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
-    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
-    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
-    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
-    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
-    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RUNTIME_LABEL, SAVE_LABEL,
-    SSH_PORT_LABEL, THIS_COMPUTER, THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
+    remove_local_text, remove_ssh_text, remove_text, remove_title, rename_title,
+    runtime_default_name, runtime_in_sentence, runtime_menu_label, runtime_name_taken,
+    runtime_shown_name, save_failed_text, shown_name, shown_name_or_id, validate_address,
+    validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
+    validate_runtime_name, workspace_menu, workspace_menu_label, workspace_rows, CardChoiceVm,
+    CardStatus, RuntimeMenuVm, RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
+    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
+    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
+    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
+    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
+    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
+    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, NOT_USED_TEXT, OPEN_ANOTHER_FIRST, OPEN_LABEL,
+    PAGE_INTRO, PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL,
+    RUNTIMES_CAPTION, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
+    THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
 };
 use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
 use smithagents_app::workspaces::{
-    Place, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
-    WORKSPACES_FILE,
+    workspace_folder, Place, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
+    WorkspacesStore, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -57,33 +61,80 @@ fn list_of(workspaces: Value) -> WorkspaceList {
     loaded.list
 }
 
+/// The app home the rows are made with: only the question before a remove
+/// names it.
+const HOME: &str = "/path/to/home";
+
+/// The card of Workspace `id`, named `name` (as shown, and in the Rename
+/// form), with one runtime, `runtime`.
 fn row(
     id: &WorkspaceId,
     name: &str,
-    (line, runtime): (&str, Option<Place>),
     (is_open, open_label): (bool, Option<&'static str>),
-    menu: RowMenuVm,
+    menu: WorkspaceMenuVm,
+    runtime: RuntimeRowVm,
+    remove_text: String,
 ) -> WorkspaceRowVm {
     WorkspaceRowVm {
         id: id.clone(),
         name: name.to_owned(),
         edit_name: name.to_owned(),
-        line: line.to_owned(),
-        runtime,
         is_open,
         open_label,
         menu,
+        runtimes_caption: None,
+        runtimes: vec![runtime],
+        remove_text,
     }
 }
 
-/// A row's menu: `Edit…` and `Remove…` (`None`: not in it; `Some(enabled)`),
-/// and the line above them.
-fn menu(edit: Option<bool>, remove: Option<bool>, reason: Option<&'static str>) -> RowMenuVm {
-    RowMenuVm {
-        edit,
+/// A Workspace's menu: `Rename…` (enabled or not), `Remove…` (`None`: not
+/// in it; `Some(enabled)`), and the line above them.
+fn menu(rename: bool, remove: Option<bool>, reason: Option<&'static str>) -> WorkspaceMenuVm {
+    WorkspaceMenuVm {
+        rename,
         remove,
         reason,
     }
+}
+
+/// The one runtime of a Workspace, which this version uses: shown as
+/// `shown`, its line `line`, and its menu's `Edit…` (enabled or not) under
+/// `reason`.
+fn in_use(
+    shown: &str,
+    line: &str,
+    runtime: Runtime,
+    (edit, reason): (bool, Option<&'static str>),
+) -> RuntimeRowVm {
+    RuntimeRowVm {
+        index: 0,
+        shown: shown.to_owned(),
+        line: line.to_owned(),
+        note: None,
+        runtime: Some(runtime),
+        menu: Some(RuntimeMenuVm { edit, reason }),
+        others: Vec::new(),
+    }
+}
+
+/// The one runtime of a Workspace, which this version cannot use: its
+/// sentence is its line, and it has no menu.
+fn kept(line: &str) -> RuntimeRowVm {
+    RuntimeRowVm {
+        index: 0,
+        shown: "Runtime 1".to_owned(),
+        line: line.to_owned(),
+        note: None,
+        runtime: None,
+        menu: None,
+        others: Vec::new(),
+    }
+}
+
+/// The question's text for Workspace `id` with one runtime on this computer.
+fn stays_here(id: &WorkspaceId) -> String {
+    remove_local_text(&workspace_folder(Path::new(HOME), id))
 }
 
 #[test]
@@ -96,53 +147,77 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
     ]));
     let (local, studio, newer) = (WorkspaceId::local(), id(STUDIO), id(NEWER));
     let lab = id(BLANK);
-    let here = || ("This computer", Some(Place::ThisComputer));
+    let here = |id: &WorkspaceId| Runtime::first_of(id, Place::ThisComputer);
+    let laptop = Runtime {
+        name: Some("Laptop".into()),
+        ..here(&lab)
+    };
+    let home = Path::new(HOME);
     assert_eq!(
-        workspace_rows(&list, &studio),
+        workspace_rows(&list, &studio, home),
         vec![
             row(
                 &local,
                 "Local",
-                here(),
                 (false, Some("Open")),
-                menu(Some(true), None, None)
+                menu(true, None, None),
+                in_use(
+                    "This computer",
+                    "Runtime: This computer",
+                    here(&local),
+                    (true, None)
+                ),
+                remove_local_text(home)
             ),
             row(
                 &studio,
                 "Studio",
-                here(),
                 (true, Some("Back to it")),
-                menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+                menu(false, Some(false), Some(OPEN_ANOTHER_FIRST)),
+                in_use(
+                    "This computer",
+                    "Runtime: This computer",
+                    here(&studio),
+                    (false, Some(OPEN_ANOTHER_FIRST))
+                ),
+                stays_here(&studio)
             ),
             row(
                 &newer,
                 "build box",
-                ("Needs a newer SmithAgents", None),
                 (false, None),
-                menu(None, Some(true), None)
+                menu(true, Some(true), None),
+                kept("Needs a newer SmithAgents"),
+                NEWER_REMOVE_TEXT.to_owned()
             ),
             row(
                 &lab,
                 "Lab",
-                ("Laptop", Some(Place::ThisComputer)),
                 (false, Some("Open")),
-                menu(Some(true), Some(true), None)
+                menu(true, Some(true), None),
+                in_use(
+                    "Laptop",
+                    "Runtime: Laptop · This computer",
+                    laptop,
+                    (true, None)
+                ),
+                stays_here(&lab)
             ),
         ]
     );
-    // A row shows its runtime's line after the word; an entry of a newer
-    // kind, its own sentence alone; a named first runtime, its name.
-    let rows = workspace_rows(&list, &studio);
+    // A runtime's row says it after the word; one of a newer kind, its own
+    // sentence alone; a named runtime, its name and its default.
+    let rows = workspace_rows(&list, &studio, home);
     assert_eq!(
         [
-            rows[0].shown_line(),
-            rows[2].shown_line(),
-            rows[3].shown_line()
+            rows[0].runtimes[0].line.as_str(),
+            rows[2].runtimes[0].line.as_str(),
+            rows[3].runtimes[0].line.as_str()
         ],
         [
             "Runtime: This computer",
             "Needs a newer SmithAgents",
-            "Runtime: Laptop"
+            "Runtime: Laptop · This computer"
         ]
     );
     // The card shows a named first runtime by its name too.
@@ -166,12 +241,20 @@ fn the_page_says_what_a_workspace_is() {
     assert_eq!(PAGE_TITLE, "Workspaces");
     assert_eq!(
         PAGE_INTRO,
-        "A Workspace groups repositories, agents, a queue and routines. Its agents run on its \
-         runtime: this computer, or another machine."
+        "A Workspace groups repositories, agents, a queue and routines in this app. Its agents \
+         run on its runtime: this computer, or another machine."
     );
     assert_eq!(
         (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),
         ("Open", "Back to it", "Needs a newer SmithAgents")
+    );
+    assert_eq!(
+        (UNREADABLE_TEXT, NOT_USED_TEXT, RUNTIMES_CAPTION),
+        (
+            "This version of SmithAgents cannot read this runtime.",
+            "Not used: this version of SmithAgents uses a Workspace's first runtime only.",
+            "Runtimes"
+        )
     );
     assert_eq!(runtime_default_name(&Place::ThisComputer), THIS_COMPUTER);
     assert_eq!(THIS_COMPUTER, "This computer");
@@ -186,7 +269,7 @@ fn a_row_whose_name_is_blank_shows_its_id() {
         {"id": BLANK, "name": "", "runtime": {"kind": "orbital"}},
         {"id": NEWER, "name": " \n\t ", "runtime": {"kind": "orbital"}},
     ]));
-    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local())
+    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME))
         .into_iter()
         .map(|row| row.name)
         .collect();
@@ -194,7 +277,7 @@ fn a_row_whose_name_is_blank_shows_its_id() {
 }
 
 #[test]
-fn the_edit_form_of_a_name_shown_as_its_id_starts_empty() {
+fn the_rename_form_of_a_name_shown_as_its_id_starts_empty() {
     // A hand-edited name of control characters only: not blank to the
     // file's check, empty once shown.
     let list = list_of(json!([
@@ -202,7 +285,7 @@ fn the_edit_form_of_a_name_shown_as_its_id_starts_empty() {
         {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}},
         {"id": NEWER, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}},
     ]));
-    let rows = workspace_rows(&list, &WorkspaceId::local());
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
     let shown: Vec<(&str, &str)> = rows
         .iter()
         .map(|row| (row.name.as_str(), row.edit_name.as_str()))
@@ -282,7 +365,7 @@ fn a_hand_edited_name_is_shown_trimmed_on_one_line_and_cut_to_60_characters() {
         {"id": STUDIO, "name": long, "runtime": {"kind": "local"}},
         {"id": NEWER, "name": "\n\t", "runtime": {"kind": "orbital"}},
     ]));
-    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local())
+    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME))
         .into_iter()
         .map(|row| row.name)
         .collect();
@@ -305,35 +388,99 @@ fn a_name_that_shows_as_nothing_shows_the_id() {
         {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "\u{7}", "runtime": {"kind": "local"}},
     ]));
-    assert_eq!(workspace_rows(&list, &studio)[1].name, STUDIO);
+    assert_eq!(
+        workspace_rows(&list, &studio, Path::new(HOME))[1].name,
+        STUDIO
+    );
+}
+
+/// A runtime's menu: `Edit…` (enabled or not) under `reason`.
+fn runtime_menu(edit: bool, reason: Option<&'static str>) -> Option<RuntimeMenuVm> {
+    Some(RuntimeMenuVm { edit, reason })
 }
 
 #[test]
-fn the_row_menu_follows_the_open_workspace_and_local() {
+fn the_workspace_menu_and_the_runtime_menu() {
     let list = list_of(json!([
         {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
-        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+        {"id": BLANK, "name": "build box", "runtime": ssh_runtime("dev@build.example")},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
     ]));
-    let [local, studio, newer] = list.workspaces() else {
-        panic!("three entries: {:?}", list.workspaces());
+    let [local, studio, build_box, newer] = list.workspaces() else {
+        panic!("four entries: {:?}", list.workspaces());
     };
     let (local_id, studio_id) = (WorkspaceId::local(), id(STUDIO));
-    assert_eq!(row_menu(local, &studio_id), menu(Some(true), None, None));
+    let home = Path::new(HOME);
+
+    // Studio open: Rename… and Remove… disabled, under the reason; its
+    // runtime's Edit… too.
     assert_eq!(
-        row_menu(local, &local_id),
-        menu(Some(false), None, Some(OPEN_ANOTHER_FIRST))
+        workspace_menu(studio, &studio_id),
+        menu(false, Some(false), Some(OPEN_ANOTHER_FIRST))
+    );
+    // local, not open: Rename…, and no Remove…; build box: both; a
+    // Workspace whose first runtime this version cannot use: both.
+    assert_eq!(workspace_menu(local, &studio_id), menu(true, None, None));
+    assert_eq!(
+        workspace_menu(build_box, &studio_id),
+        menu(true, Some(true), None)
     );
     assert_eq!(
-        row_menu(studio, &local_id),
-        menu(Some(true), Some(true), None)
+        workspace_menu(newer, &studio_id),
+        menu(true, Some(true), None)
+    );
+    let rows = workspace_rows(&list, &studio_id, home);
+    let menus: Vec<_> = rows.iter().map(|row| row.menu).collect();
+    assert_eq!(
+        menus,
+        [
+            menu(true, None, None),
+            menu(false, Some(false), Some(OPEN_ANOTHER_FIRST)),
+            menu(true, Some(true), None),
+            menu(true, Some(true), None),
+        ]
+    );
+    let runtime_menus: Vec<_> = rows.iter().map(|row| row.runtimes[0].menu).collect();
+    assert_eq!(
+        runtime_menus,
+        [
+            runtime_menu(true, None),
+            runtime_menu(false, Some(OPEN_ANOTHER_FIRST)),
+            runtime_menu(true, None),
+            None,
+        ]
+    );
+
+    // local open: its Rename… disabled under the reason, and still no
+    // Remove…; Studio's both enabled.
+    assert_eq!(
+        workspace_menu(local, &local_id),
+        menu(false, None, Some(OPEN_ANOTHER_FIRST))
     );
     assert_eq!(
-        row_menu(studio, &studio_id),
-        menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+        workspace_menu(studio, &local_id),
+        menu(true, Some(true), None)
     );
-    assert_eq!(row_menu(newer, &local_id), menu(None, Some(true), None));
-    assert_eq!(row_menu(newer, &studio_id), menu(None, Some(true), None));
+    assert_eq!(
+        workspace_menu(newer, &local_id),
+        menu(true, Some(true), None)
+    );
+    let rows = workspace_rows(&list, &local_id, home);
+    assert_eq!(
+        (rows[0].runtimes[0].menu, rows[1].runtimes[0].menu),
+        (
+            runtime_menu(false, Some(OPEN_ANOTHER_FIRST)),
+            runtime_menu(true, None)
+        )
+    );
+
+    // What the buttons are called by assistive technology.
+    assert_eq!(workspace_menu_label("Studio"), "Studio menu");
+    assert_eq!(
+        runtime_menu_label("This computer", "Studio"),
+        "This computer menu, a runtime of Studio"
+    );
 }
 
 #[test]
@@ -345,12 +492,202 @@ fn the_remove_question_names_what_stays() {
          Work it has queued keeps running until it is done."
     );
     assert_eq!(NEWER_REMOVE_TEXT, "Nothing on disk is deleted.");
-    assert_eq!(edit_title("Studio"), "Edit Studio");
+    assert_eq!(edit_title("This computer"), "Edit This computer");
+    assert_eq!(rename_title("Studio"), "Rename Studio");
     assert_eq!(
-        (EDIT_LABEL, REMOVE_LABEL, OPEN_ANOTHER_FIRST),
-        ("Edit…", "Remove…", "Open another Workspace first.")
+        (RENAME_LABEL, EDIT_LABEL, REMOVE_LABEL, OPEN_ANOTHER_FIRST),
+        (
+            "Rename…",
+            "Edit…",
+            "Remove…",
+            "Open another Workspace first."
+        )
     );
-    assert_eq!((SAVE_LABEL, REMOVE_BUTTON), ("Save", "Remove"));
+    assert_eq!(
+        (SAVE_LABEL, REMOVE_BUTTON, RUNTIME_NAME_LABEL),
+        ("Save", "Remove", "Runtime name")
+    );
+}
+
+/// The id of build box's runtime, in Studio's `more_runtimes`.
+const BUILD_BOX_RUNTIME: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0e";
+/// The id of a runtime of a kind this version does not know.
+const ORBITAL_RUNTIME: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+/// Lab's and Annex's ids.
+const LAB: &str = "8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
+const ANNEX: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
+
+/// `build box`, on dev@build.example, with its own id.
+fn build_box_runtime() -> Value {
+    let mut runtime = ssh_runtime("dev@build.example");
+    runtime["id"] = json!(BUILD_BOX_RUNTIME);
+    runtime["name"] = json!("build box");
+    runtime
+}
+
+#[test]
+fn a_workspace_is_listed_with_one_row_per_runtime() {
+    // local; Studio: first this computer named "Laptop", then build box on
+    // dev@build.example, an item of kind "orbital", and an item whose id
+    // repeats build box's; Lab: one runtime, named; Annex: its first on
+    // dev@gpu.example, unnamed, then an item whose id repeats build box's,
+    // which came first in the file.
+    let mut lab_runtime = ssh_runtime("dev@build.example");
+    lab_runtime["name"] = json!("build box");
+    let mut repeat = ssh_runtime("dev@gpu.example");
+    repeat["id"] = json!(BUILD_BOX_RUNTIME);
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [
+                build_box_runtime(),
+                {"id": ORBITAL_RUNTIME, "kind": "orbital"},
+                {"id": BUILD_BOX_RUNTIME, "kind": "local"},
+            ]},
+        {"id": LAB, "name": "Lab", "runtime": lab_runtime},
+        {"id": ANNEX, "name": "Annex", "runtime": ssh_runtime("dev@gpu.example"),
+            "more_runtimes": [repeat]},
+    ]));
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
+    let studio = &rows[1];
+    assert_eq!(studio.runtimes_caption, Some("Runtimes"));
+    let lines: Vec<_> = studio
+        .runtimes
+        .iter()
+        .map(|r| (r.line.as_str(), r.note))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("Laptop · This computer", None),
+            ("build box · dev@build.example", Some(NOT_USED_TEXT)),
+            ("Runtime 3", Some("Needs a newer SmithAgents")),
+            (
+                "Runtime 4",
+                Some("This version of SmithAgents cannot read this runtime.")
+            ),
+        ]
+    );
+    assert!(
+        studio.runtimes[0].menu.is_some() && studio.runtimes[1..].iter().all(|r| r.menu.is_none())
+    );
+    assert_eq!(rows[0].runtimes[0].line, "Runtime: This computer");
+    assert_eq!(rows[0].runtimes_caption, None);
+    assert_eq!(studio.open_label, Some("Open"));
+
+    // In the file's order, each by its shown name, checked against the
+    // others; only the first, which this version uses, carries its runtime.
+    let shown: Vec<(usize, &str)> = studio
+        .runtimes
+        .iter()
+        .map(|r| (r.index, r.shown.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (0, "Laptop"),
+            (1, "build box"),
+            (2, "Runtime 3"),
+            (3, "Runtime 4")
+        ]
+    );
+    assert_eq!(
+        studio.runtimes[0].others,
+        ["build box", "Runtime 3", "Runtime 4"]
+    );
+    assert_eq!(
+        studio.runtimes[1].others,
+        ["Laptop", "Runtime 3", "Runtime 4"]
+    );
+    assert_eq!(
+        studio.runtimes[0].runtime,
+        Some(Runtime {
+            name: Some("Laptop".into()),
+            ..Runtime::first_of(&id(STUDIO), Place::ThisComputer)
+        })
+    );
+    assert!(studio.runtimes[1..].iter().all(|r| r.runtime.is_none()));
+
+    // One runtime, named: its line says the word, its name and its default.
+    assert_eq!(
+        (
+            rows[2].runtimes_caption,
+            rows[2].runtimes.len(),
+            rows[2].runtimes[0].line.as_str(),
+            rows[2].runtimes[0].note
+        ),
+        (None, 1, "Runtime: build box · dev@build.example", None)
+    );
+    // The id came first in Studio: Annex's item cannot be read.
+    let annex: Vec<_> = rows[3]
+        .runtimes
+        .iter()
+        .map(|r| (r.line.as_str(), r.note))
+        .collect();
+    assert_eq!(
+        annex,
+        [
+            ("dev@gpu.example", None),
+            ("Runtime 2", Some(UNREADABLE_TEXT))
+        ]
+    );
+    assert_eq!(rows[3].runtimes_caption, Some(RUNTIMES_CAPTION));
+}
+
+#[test]
+fn the_remove_question_names_each_runtime_when_there_are_several() {
+    let mut gpu = ssh_runtime("dev@gpu.example");
+    gpu["id"] = json!(BUILD_BOX_RUNTIME);
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [{"id": ORBITAL_RUNTIME, "kind": "ssh", "name": "build box",
+                "destination": "dev@build.example", "port": null, "home": "~/.smithagents",
+                "data_path": "auto", "https_port": 7443, "https_listen": "0.0.0.0",
+                "https_address": null}]},
+        {"id": ANNEX, "name": "Annex", "runtime": gpu,
+            "more_runtimes": [{"kind": "orbital"}]},
+        {"id": LAB, "name": "Lab", "runtime": ssh_runtime("dev@build.example")},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
+    ]));
+    let [local, studio_with_build_box, annex, lab, newer] = list.workspaces() else {
+        panic!("five entries: {:?}", list.workspaces());
+    };
+    let home = Path::new(HOME);
+    let folder = workspace_folder(home, &id(STUDIO));
+    assert_eq!(
+        remove_text(studio_with_build_box, home),
+        format!(
+            "Laptop: Its folder, {}, stays on disk with its intents and chats. Work it has queued \
+             keeps running until it is done.\nbuild box: The daemon and everything in \
+             ~/.smithagents on dev@build.example stay as they are. The daemon keeps running there \
+             until you stop it.",
+            folder.display()
+        )
+    );
+    assert_eq!(
+        remove_text(annex, home),
+        "dev@gpu.example: The daemon and everything in ~/.smithagents on dev@gpu.example stay \
+         as they are. The daemon keeps running there until you stop it.\nRuntime 2: Nothing on \
+         disk is deleted."
+    );
+    // One runtime: its sentence alone, as today.
+    assert_eq!(remove_text(local, home), remove_local_text(home));
+    assert_eq!(
+        remove_text(lab, home),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. The \
+         daemon keeps running there until you stop it."
+    );
+    assert_eq!(remove_text(newer, home), NEWER_REMOVE_TEXT);
+    // Each card carries its question's text.
+    let rows = workspace_rows(&list, &WorkspaceId::local(), home);
+    let texts: Vec<&str> = rows.iter().map(|row| row.remove_text.as_str()).collect();
+    let expected: Vec<String> = list
+        .workspaces()
+        .iter()
+        .map(|workspace| remove_text(workspace, home))
+        .collect();
+    assert_eq!(texts, expected);
 }
 
 // ---- The Workspace card ------------------------------------------------------
@@ -876,15 +1213,21 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
         "dev@build.example"
     );
     assert_eq!(runtime_default_name(&Place::ThisComputer), "This computer");
-    let rows = workspace_rows(&list, &WorkspaceId::local());
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
     assert_eq!(
         rows[1],
         row(
             &id(STUDIO),
             "build box",
-            ("dev@build.example", Some(Place::Ssh(ssh.clone()))),
             (false, Some("Open")),
-            menu(Some(true), Some(true), None)
+            menu(true, Some(true), None),
+            in_use(
+                "dev@build.example",
+                "Runtime: dev@build.example",
+                Runtime::first_of(&id(STUDIO), Place::Ssh(ssh.clone())),
+                (true, None)
+            ),
+            remove_ssh_text(&ssh)
         )
     );
     let workspace = Workspace::new(
@@ -905,7 +1248,7 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
 }
 
 #[test]
-fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
+fn an_ssh_entry_this_version_cannot_read_has_its_own_line_rename_and_remove() {
     let list = list_of(json!([
         {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
@@ -916,21 +1259,22 @@ fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
     ]));
     assert_eq!(
         UNREADABLE_TEXT,
-        "This version of SmithAgents cannot read this Workspace."
+        "This version of SmithAgents cannot read this runtime."
     );
-    let rows = workspace_rows(&list, &WorkspaceId::local());
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
     assert_eq!(
         rows[1],
         row(
             &id(STUDIO),
             "build box",
-            (UNREADABLE_TEXT, None),
             (false, None),
-            menu(None, Some(true), None)
+            menu(true, Some(true), None),
+            kept(UNREADABLE_TEXT),
+            NEWER_REMOVE_TEXT.to_owned()
         )
     );
     // An unknown kind keeps its own sentence.
-    assert_eq!(rows[2].line, NEWER_KIND_TEXT);
+    assert_eq!(rows[2].runtimes[0].line, NEWER_KIND_TEXT);
     let choices: Vec<WorkspaceId> = card_choices(&list, &WorkspaceId::local())
         .into_iter()
         .map(|choice| choice.id)

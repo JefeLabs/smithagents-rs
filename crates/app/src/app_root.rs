@@ -41,13 +41,13 @@
 //! machine ([`AppRoot::create_workspace`]): its folder on this computer is
 //! made, then the list is saved with it, then it opens.
 //!
-//! A row's menu edits a Workspace ([`AppRoot::edit_workspace`]: its name,
-//! and for one on another machine how it is reached, never where it runs) or
-//! removes it ([`AppRoot::remove_workspace`]) from the list. Removing deletes
-//! nothing on disk: its folder, daemon home, database and app files stay.
-//! Neither acts on the open Workspace, `local` is never removed, and a save
-//! that fails takes the change back. The page lists the Workspaces again
-//! after each.
+//! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
+//! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
+//! the runtime ([`AppRoot::edit_runtime`]: its name, and for one on another
+//! machine how it is reached, never its kind). Removing deletes nothing on
+//! disk: its folder, daemon home, database and app files stay. None acts on
+//! the open Workspace, `local` is never removed, and a save that fails
+//! takes the change back. The page lists the Workspaces again after each.
 //!
 //! In an app process that does not hold the app home's lock
 //! ([`AppRootOptions::list_read_only`]) the list is read and shown as
@@ -83,13 +83,15 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    folder_failed_text, runtime_in_sentence, save_failed_text, shown_name_or_id, validate_name,
+    folder_failed_text, other_shown_names, runtime_in_sentence, runtime_name_taken,
+    runtime_shown_name, save_failed_text, shown_name_or_id, validate_name, validate_runtime_name,
     workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
     UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
-    RuntimeEntry, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
+    RuntimeEntry, RuntimeId, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    LIST_READ_ONLY_TEXT,
 };
 
 gpui_kit::actions!(
@@ -108,11 +110,15 @@ pub const KEY_CONTEXT: &str = "SmithAgentsApp";
 
 /// Why `local` is never removed: the row menu has no `Remove…` for it.
 const LOCAL_STAYS_TEXT: &str = "This Workspace is built in and cannot be removed.";
-/// Why a Workspace that is not in the list is neither edited nor removed.
+/// Why a Workspace that is not in the list is neither renamed, edited nor
+/// removed.
 const NOT_LISTED_TEXT: &str = "That Workspace is no longer in the list.";
-/// Why an edit that would move a Workspace to another kind of runtime is
+/// Why a runtime that is not in its Workspace's list is not edited.
+const RUNTIME_NOT_LISTED_TEXT: &str = "That runtime is no longer in the list.";
+/// Why an edit that would move a runtime to another kind of place is
 /// refused: the Edit form never offers it.
-const SAME_RUNTIME_TEXT: &str = "Where a Workspace runs cannot be changed.";
+const SAME_RUNTIME_TEXT: &str =
+    "A runtime cannot be changed from this computer to another machine, or back.";
 
 /// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
 /// Escape in the page's New form is CloseForm, in the form's context: it is
@@ -232,7 +238,7 @@ impl AppRoot {
         if let Some(notice) = notice {
             say_lasting(&shell, notice, cx);
         }
-        let page = cx.new(|cx| WorkspacesPage::new(app_home.clone(), window, cx));
+        let page = cx.new(|cx| WorkspacesPage::new(window, cx));
         let shell_area = cx.focus_handle();
 
         let subscriptions = vec![
@@ -341,8 +347,9 @@ impl AppRoot {
     /// process holds it). The status bar that said it at launch is under the
     /// page, and a later status may have replaced it there.
     ///
-    /// Shown again while it is shown, the page keeps its open form (New or
-    /// Edit), what was typed in it and a focus already on the page.
+    /// Shown again while it is shown, the page keeps its open form (New,
+    /// Rename or Edit), what was typed in it and a focus already on the
+    /// page.
     pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "showing the start page");
         self.list_on_page(cx);
@@ -361,7 +368,7 @@ impl AppRoot {
 
     /// The page, with the New form open (the card's "New Workspace…"). A New
     /// form already open stays, with what was typed in it, as ⇧⌘O keeps it;
-    /// an Edit form gives way to it. It is the page's own New Workspace:
+    /// a Rename or an Edit form gives way to it. It is the page's own New Workspace:
     /// what a create then does where the list is held or read-only is the
     /// root's, as for the page's button.
     pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -396,10 +403,10 @@ impl AppRoot {
         }
     }
 
-    /// Gives the page the rows of the list as it is now: they are a
+    /// Gives the page the cards of the list as it is now: they are a
     /// snapshot, taken again after every change to the list while it shows.
     fn list_on_page(&mut self, cx: &mut Context<Self>) {
-        let rows = workspace_rows(&self.list, &self.open_id);
+        let rows = workspace_rows(&self.list, &self.open_id, &self.app_home);
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
@@ -427,8 +434,8 @@ impl AppRoot {
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
-    /// form says, the page and the form staying. `Edit` closes the Edit
-    /// form once saved, else the form says why; `Remove` leaves the page
+    /// form says, the page and the form staying. `Rename` and `EditRuntime`
+    /// close their form once saved, else the form says why; `Remove` leaves the page
     /// shown, which says why when it failed. This runs after the page's
     /// update, never inside the shell's, so the switch may drop the shell.
     /// After a switch the new shell has the focus: what had it before was
@@ -450,8 +457,20 @@ impl AppRoot {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
                 }
             }
-            PageEvent::Edit { id, name, runtime } => {
-                let edited = self.edit_workspace(id, name.clone(), runtime.clone(), cx);
+            PageEvent::Rename { id, name } => {
+                let renamed = self.rename_workspace(id, name.clone(), cx);
+                self.page.update(cx, |page, cx| match renamed {
+                    Ok(()) => page.close_form(cx),
+                    Err(text) => page.form_failed(text, cx),
+                });
+            }
+            PageEvent::EditRuntime {
+                workspace,
+                runtime,
+                name,
+                place,
+            } => {
+                let edited = self.edit_runtime(workspace, runtime, name.clone(), place.clone(), cx);
                 self.page.update(cx, |page, cx| match edited {
                     Ok(()) => page.close_form(cx),
                     Err(text) => page.form_failed(text, cx),
@@ -546,66 +565,122 @@ impl AppRoot {
     }
 
     /// Gives Workspace `id` the name `name`, checked and trimmed again
-    /// ([`validate_name`]), and its first runtime `place`, of the kind it has
-    /// (for one on another machine its ports and address checked again, as
-    /// a create's are), the runtime's name kept; and saves the list through
-    /// the store that loaded it; the page lists the Workspaces again.
+    /// ([`validate_name`]), and saves the list through the store that loaded
+    /// it; the page lists the Workspaces again. Its runtimes are not
+    /// touched: one this version cannot use is written back as it was read.
     /// Nothing on disk but `app-workspaces.json` is touched. Refused, the
     /// list as it was:
     ///
     /// - in an app process that does not hold the app home's lock, with
     ///   [`LIST_READ_ONLY_TEXT`];
     /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
-    /// - a name or a value the checks refuse, with its sentence;
-    /// - a Workspace whose first runtime this version cannot use, which is
-    ///   never edited, with [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`];
-    /// - a place of the other kind: a runtime never moves between this
-    ///   computer and another machine.
+    /// - a name the check refuses, with its sentence;
+    /// - a Workspace that is no longer listed.
     ///
     /// A save that fails (it always does on a list that could not be read
     /// or set aside) takes the change back and answers [`save_failed_text`].
-    pub fn edit_workspace(
+    pub fn rename_workspace(
         &mut self,
         id: &WorkspaceId,
         name: String,
-        place: Place,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.store.is_read_only() {
-            tracing::info!(workspace = %id, "not editing: another app process holds the list");
+            tracing::info!(workspace = %id, "not renaming: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
         if *id == self.open_id {
             return Err(OPEN_ANOTHER_FIRST.to_owned());
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
+        let before = self.list.clone();
+        if !self.list.rename(id, name) {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        }
+        tracing::info!(workspace = %id, "renaming a Workspace");
+        self.save_change(before, cx)
+    }
+
+    /// Gives the runtime `runtime` of Workspace `workspace` the name `name`,
+    /// checked and trimmed again ([`validate_runtime_name`]; blank or `None`
+    /// is no name), and the place `place`, of the kind it has (for one on
+    /// another machine its ports and address checked again, as a create's
+    /// are); and saves the list through the store that loaded it; the page
+    /// lists the Workspaces again. The Workspace's name, its other runtimes
+    /// and every other entry are not touched. Nothing on disk but
+    /// `app-workspaces.json` is touched. Refused, the list as it was:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
+    /// - a name or a value the checks refuse, with its sentence;
+    /// - a Workspace or a runtime that is no longer listed;
+    /// - a runtime this version cannot use, which is never edited, with
+    ///   [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`];
+    /// - a place of the other kind: a runtime never moves between this
+    ///   computer and another machine;
+    /// - a name another runtime of the Workspace is shown by
+    ///   ([`runtime_name_taken`]'s sentence).
+    ///
+    /// A save that fails (it always does on a list that could not be read
+    /// or set aside) takes the change back and answers [`save_failed_text`].
+    pub fn edit_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        name: Option<String>,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %workspace, "not editing a runtime: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if *workspace == self.open_id {
+            return Err(OPEN_ANOTHER_FIRST.to_owned());
+        }
+        let name = match name {
+            Some(name) => validate_runtime_name(&name).map_err(str::to_owned)?,
+            None => None,
+        };
         if let Some(text) = runtime_refused(&place) {
             return Err(text.to_owned());
         }
-        let before = self.list.clone();
-        // The first runtime keeps its name; the Workspace is renamed only
-        // once its runtime took `place`.
-        let refused = match self.list.get(id).map(|workspace| workspace.first().clone()) {
-            None => Some(NOT_LISTED_TEXT),
-            Some(RuntimeEntry::Kept { why, .. }) => Some(match why {
+        let Some(listed) = self.list.get(workspace) else {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        };
+        // Found by its id: where it stands may have changed.
+        let Some(index) = listed
+            .runtimes()
+            .iter()
+            .position(|entry| entry.id() == Some(runtime))
+        else {
+            return Err(RUNTIME_NOT_LISTED_TEXT.to_owned());
+        };
+        if let RuntimeEntry::Kept { why, .. } = &listed.runtimes()[index] {
+            return Err(match why {
                 Kept::NewerKind => NEWER_KIND_TEXT,
                 Kept::Unreadable => UNREADABLE_TEXT,
-            }),
-            Some(RuntimeEntry::Known(first)) => {
-                if !self.list.update_runtime(id, &first.id, first.name, place) {
-                    Some(SAME_RUNTIME_TEXT)
-                } else if !self.list.rename(id, name) {
-                    Some(NOT_LISTED_TEXT)
-                } else {
-                    None
-                }
             }
-        };
-        if let Some(text) = refused {
-            self.list = before;
-            return Err(text.to_owned());
+            .to_owned());
         }
-        tracing::info!(workspace = %id, "editing a Workspace");
+        let before = self.list.clone();
+        if !self.list.update_runtime(workspace, runtime, name, place) {
+            return Err(SAME_RUNTIME_TEXT.to_owned());
+        }
+        // The name it is now shown by, against the others'.
+        let taken = self.list.get(workspace).and_then(|edited| {
+            let shown = edited.runtimes()[index]
+                .known()
+                .map(runtime_shown_name)
+                .unwrap_or_default();
+            runtime_name_taken(&other_shown_names(edited, index), &shown)
+        });
+        if let Some(text) = taken {
+            self.list = before;
+            return Err(text);
+        }
+        tracing::info!(workspace = %workspace, "editing a runtime");
         self.save_change(before, cx)
     }
 

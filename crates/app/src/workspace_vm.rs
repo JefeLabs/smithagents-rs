@@ -1,7 +1,9 @@
 //! What the start page shows for the list of Workspaces
-//! ([`crate::views::workspaces`]): its rows and each row's menu
-//! ([`row_menu`]), the texts of its New and Edit forms and of the question
-//! before a remove, how a name is checked ([`validate_name`]) and shown
+//! ([`crate::views::workspaces`]): each Workspace with its menu
+//! ([`workspace_menu`]) and one row per runtime, the runtime this version
+//! uses with a menu of its own ([`workspace_rows`]), the texts of its New,
+//! Rename and Edit forms and of the question before a remove
+//! ([`remove_text`]), how a name is checked ([`validate_name`]) and shown
 //! ([`shown_name`]), and how the fields of a Workspace on another machine
 //! are checked ([`validate_destination`], [`validate_port`],
 //! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
@@ -24,26 +26,32 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    Kept, Place, Runtime, RuntimeEntry, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
-    MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, Runtime, RuntimeEntry, SshRuntime, Workspace, WorkspaceId,
+    WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
 /// The sentence under the heading.
-pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines. \
-     Its agents run on its runtime: this computer, or another machine.";
+pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines in \
+     this app. Its agents run on its runtime: this computer, or another machine.";
 /// A row's button, on every Workspace this version opens but the open one.
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
 pub const BACK_TO_IT_LABEL: &str = "Back to it";
 /// The runtime line of a Workspace on this computer.
 pub const THIS_COMPUTER: &str = "This computer";
-/// The line of an entry of a kind this version does not know.
+/// What is said of a runtime of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
-/// The line of an entry of a kind this version knows (a Workspace on another
-/// machine) whose values it cannot read.
-pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this Workspace.";
+/// What is said of a runtime of a kind this version knows whose values, id,
+/// name or `connect` it cannot read.
+pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this runtime.";
+/// The note under a runtime this version could use but does not: one after
+/// its Workspace's first.
+pub const NOT_USED_TEXT: &str =
+    "Not used: this version of SmithAgents uses a Workspace's first runtime only.";
+/// The caption over a Workspace's runtimes when it has two or more.
+pub const RUNTIMES_CAPTION: &str = "Runtimes";
 
 /// The page's button that opens the New form, and the form's title.
 pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
@@ -119,22 +127,44 @@ pub const LISTEN_INVALID: &str = "Enter an IP address, such as 0.0.0.0.";
 /// Under the field of the address this computer connects to.
 pub const ADDRESS_INVALID: &str = "Enter a host name or an IP address.";
 
-/// A row menu's item that opens the Edit form.
+/// A Workspace menu's item that opens the Rename form.
+pub const RENAME_LABEL: &str = "Rename…";
+/// A runtime menu's item that opens the runtime's Edit form.
 pub const EDIT_LABEL: &str = "Edit…";
-/// A row menu's item that asks before removing the Workspace.
+/// A Workspace menu's item that asks before removing the Workspace.
 pub const REMOVE_LABEL: &str = "Remove…";
 /// The line above the open Workspace's menu items, which are disabled.
 pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
-/// The Edit form's primary button.
+/// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";
+/// The Edit form's field of the runtime's own name, which may be blank.
+pub const RUNTIME_NAME_LABEL: &str = "Runtime name";
 /// The question's button that removes the Workspace from the list.
 pub const REMOVE_BUTTON: &str = "Remove";
-/// The question's text for an entry of a kind this version does not know.
+/// The question's text for a runtime this version cannot use.
 pub const NEWER_REMOVE_TEXT: &str = "Nothing on disk is deleted.";
 
-/// The Edit form's title, `name` being the Workspace's as shown.
+/// The Edit form's title, `name` being the runtime's shown name.
 pub fn edit_title(name: &str) -> String {
     format!("Edit {name}")
+}
+
+/// The Rename form's title, `name` being the Workspace's as its card shows
+/// it.
+pub fn rename_title(name: &str) -> String {
+    format!("Rename {name}")
+}
+
+/// The accessible name of the button that opens the menu of the Workspace
+/// shown as `name`.
+pub fn workspace_menu_label(name: &str) -> String {
+    format!("{name} menu")
+}
+
+/// The accessible name of the button that opens the menu of the runtime
+/// shown as `runtime`, of the Workspace shown as `workspace`.
+pub fn runtime_menu_label(runtime: &str, workspace: &str) -> String {
+    format!("{runtime} menu, a runtime of {workspace}")
 }
 
 /// The question before a remove, `name` being the Workspace's as shown.
@@ -371,121 +401,219 @@ pub fn runtime_name_taken(others: &[String], shown: &str) -> Option<String> {
         })
 }
 
-/// The items of a row's menu: `None`, not in the menu; `Some(enabled)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowMenuVm {
-    /// [`EDIT_LABEL`].
-    pub edit: Option<bool>,
-    /// [`REMOVE_LABEL`].
+/// The items of a Workspace's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceMenuVm {
+    /// [`RENAME_LABEL`], always in the menu: whether it is enabled.
+    pub rename: bool,
+    /// [`REMOVE_LABEL`]: `None`, not in the menu; `Some(enabled)`.
     pub remove: Option<bool>,
-    /// The line above the items, which says why they are disabled.
+    /// The line above the items, which says why one is disabled; set only
+    /// when one is.
     pub reason: Option<&'static str>,
 }
 
-/// The menu of `workspace`'s row, `open` being the open Workspace: `local`
-/// can be edited, never removed; another Workspace this version opens can be
-/// edited and removed; on the open one both are disabled, under
-/// [`OPEN_ANOTHER_FIRST`]. A Workspace whose first runtime this version
-/// cannot use can only be removed.
-pub fn row_menu(workspace: &Workspace, open: &WorkspaceId) -> RowMenuVm {
-    match workspace.runtime() {
-        Some(_) => {
-            let is_open = &workspace.id == open;
-            RowMenuVm {
-                edit: Some(!is_open),
-                remove: (!workspace.id.is_local()).then_some(!is_open),
-                reason: is_open.then_some(OPEN_ANOTHER_FIRST),
-            }
-        }
-        None => RowMenuVm {
-            edit: None,
-            remove: Some(true),
-            reason: None,
-        },
+/// The menu of `workspace`, `open` being the open Workspace: `Rename…` on
+/// every Workspace, also one whose first runtime this version cannot use;
+/// `Remove…` on every one but `local`. On the open one both are disabled,
+/// under [`OPEN_ANOTHER_FIRST`].
+pub fn workspace_menu(workspace: &Workspace, open: &WorkspaceId) -> WorkspaceMenuVm {
+    let is_open = &workspace.id == open;
+    WorkspaceMenuVm {
+        rename: !is_open,
+        remove: (!workspace.id.is_local()).then_some(!is_open),
+        reason: is_open.then_some(OPEN_ANOTHER_FIRST),
     }
 }
 
-/// One row of the page: a Workspace of the list.
+/// The items of a runtime's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeMenuVm {
+    /// [`EDIT_LABEL`], always in the menu: whether it is enabled.
+    pub edit: bool,
+    /// The line above the item, which says why it is disabled; set only
+    /// when it is.
+    pub reason: Option<&'static str>,
+}
+
+/// One row of a Workspace's card: one of its runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeRowVm {
+    /// Its place among its Workspace's runtimes, from 0, which the row's
+    /// element ids carry.
+    pub index: usize,
+    /// Its shown name ([`entry_shown_name`]).
+    pub shown: String,
+    /// What the row says of it. Alone in its Workspace: "Runtime: {shown}",
+    /// and for a named runtime this version can use " · {its default}"
+    /// after it; for one it cannot use, its [`Self::note`]'s sentence in
+    /// the line's place. One of several: "{shown}", with a named usable
+    /// one's default after it.
+    pub line: String,
+    /// Under the line, one of several: [`NOT_USED_TEXT`] for a usable
+    /// runtime after the first, [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]
+    /// for one this version cannot use.
+    pub note: Option<&'static str>,
+    /// The runtime this version uses, which its Edit form starts with;
+    /// `None` for every other.
+    pub runtime: Option<Runtime>,
+    /// Its menu; `None`: no menu button (every row but the runtime in use,
+    /// in this version).
+    pub menu: Option<RuntimeMenuVm>,
+    /// The other runtimes' shown names ([`other_shown_names`]), which the
+    /// Edit form checks against.
+    pub others: Vec<String>,
+}
+
+/// One Workspace of the page: its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRowVm {
     pub id: WorkspaceId,
     /// Its name as shown, or its id when nothing of the name is left
-    /// ([`shown_name_or_id`]), so the row always shows something.
+    /// ([`shown_name_or_id`]), so the card always shows something.
     pub name: String,
-    /// What the Edit form's name field starts with: the name as shown
+    /// What the Rename form's name field starts with: the name as shown
     /// ([`shown_name`]), empty when nothing of it is left, so that Save
     /// never stores the id as a name.
     pub edit_name: String,
-    /// What its line says of its runtime ([`runtime_shown_name`]), or
-    /// [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]; the row shows
-    /// [`Self::shown_line`].
-    pub line: String,
-    /// Where its first runtime is; `None` for one this version cannot use.
-    pub runtime: Option<Place>,
     pub is_open: bool,
-    /// OPEN_LABEL, BACK_TO_IT_LABEL on the open one, None for a newer kind.
+    /// [`OPEN_LABEL`], [`BACK_TO_IT_LABEL`] on the open one; `None` when its
+    /// first runtime cannot be used.
     pub open_label: Option<&'static str>,
-    /// Its menu ([`row_menu`]).
-    pub menu: RowMenuVm,
+    /// Its menu ([`workspace_menu`]).
+    pub menu: WorkspaceMenuVm,
+    /// [`RUNTIMES_CAPTION`] over the rows when the Workspace has two or more
+    /// runtimes.
+    pub runtimes_caption: Option<&'static str>,
+    /// One row per runtime, in the file's order.
+    pub runtimes: Vec<RuntimeRowVm>,
+    /// What the question before a remove says stays ([`remove_text`]).
+    pub remove_text: String,
 }
 
-impl WorkspaceRowVm {
-    /// What the row shows under the name: [`shown_runtime_line`] of
-    /// [`Self::line`]; for an entry this version cannot read, its line
-    /// alone.
-    pub fn shown_line(&self) -> String {
-        match self.runtime {
-            Some(_) => shown_runtime_line(&self.line),
-            None => self.line.clone(),
-        }
-    }
-}
-
-/// One row per Workspace of `list`, in its order, each shown from its first
-/// runtime; `open` is the open Workspace.
-pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<WorkspaceRowVm> {
+/// One card per Workspace of `list`, in its order, `open` being the open
+/// Workspace and `app_home` the app's home, where every Workspace's folder
+/// is ([`workspace_folder`]), which the question before a remove names.
+pub fn workspace_rows(
+    list: &WorkspaceList,
+    open: &WorkspaceId,
+    app_home: &Path,
+) -> Vec<WorkspaceRowVm> {
     list.workspaces()
         .iter()
         .map(|workspace| {
             let id = workspace.id.clone();
-            let name = shown_name_or_id(&workspace.name, &id);
-            let edit_name = shown_name(&workspace.name);
-            let menu = row_menu(workspace, open);
-            match workspace.first() {
-                RuntimeEntry::Known(runtime) => {
-                    let is_open = &workspace.id == open;
-                    WorkspaceRowVm {
-                        id,
-                        name,
-                        edit_name,
-                        line: runtime_shown_name(runtime),
-                        runtime: Some(runtime.place.clone()),
-                        is_open,
-                        open_label: Some(if is_open {
-                            BACK_TO_IT_LABEL
-                        } else {
-                            OPEN_LABEL
-                        }),
-                        menu,
-                    }
-                }
-                RuntimeEntry::Kept { why, .. } => WorkspaceRowVm {
-                    id,
-                    name,
-                    edit_name,
-                    line: match why {
-                        Kept::NewerKind => NEWER_KIND_TEXT,
-                        Kept::Unreadable => UNREADABLE_TEXT,
-                    }
-                    .to_owned(),
-                    runtime: None,
-                    is_open: false,
-                    open_label: None,
-                    menu,
-                },
+            let usable = workspace.runtime().is_some();
+            let is_open = usable && &workspace.id == open;
+            let several = workspace.runtimes().len() > 1;
+            let runtimes = workspace
+                .runtimes()
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| runtime_row(workspace, index, entry, is_open, several))
+                .collect();
+            WorkspaceRowVm {
+                name: shown_name_or_id(&workspace.name, &id),
+                edit_name: shown_name(&workspace.name),
+                is_open,
+                open_label: usable.then_some(if is_open {
+                    BACK_TO_IT_LABEL
+                } else {
+                    OPEN_LABEL
+                }),
+                menu: workspace_menu(workspace, open),
+                runtimes_caption: several.then_some(RUNTIMES_CAPTION),
+                runtimes,
+                remove_text: remove_text(workspace, app_home),
+                id,
             }
         })
         .collect()
+}
+
+/// The row of `entry`, the runtime at `index` of `workspace`, which is the
+/// open one when `is_open` and has `several` runtimes when it does.
+fn runtime_row(
+    workspace: &Workspace,
+    index: usize,
+    entry: &RuntimeEntry,
+    is_open: bool,
+    several: bool,
+) -> RuntimeRowVm {
+    let shown = entry_shown_name(workspace, index);
+    let others = other_shown_names(workspace, index);
+    match entry {
+        RuntimeEntry::Known(runtime) => {
+            // A named runtime also says its default, where a row has room.
+            let line = match own_shown_name(runtime.name.as_deref()) {
+                Some(_) => format!("{shown} · {}", runtime_default_name(&runtime.place)),
+                None => shown.clone(),
+            };
+            let in_use = index == 0;
+            RuntimeRowVm {
+                index,
+                line: if several {
+                    line
+                } else {
+                    shown_runtime_line(&line)
+                },
+                note: (!in_use).then_some(NOT_USED_TEXT),
+                runtime: in_use.then(|| runtime.clone()),
+                menu: in_use.then_some(RuntimeMenuVm {
+                    edit: !is_open,
+                    reason: is_open.then_some(OPEN_ANOTHER_FIRST),
+                }),
+                shown,
+                others,
+            }
+        }
+        RuntimeEntry::Kept { why, .. } => {
+            let said = match why {
+                Kept::NewerKind => NEWER_KIND_TEXT,
+                Kept::Unreadable => UNREADABLE_TEXT,
+            };
+            let (line, note) = if several {
+                (shown.clone(), Some(said))
+            } else {
+                (said.to_owned(), None)
+            };
+            RuntimeRowVm {
+                index,
+                shown,
+                line,
+                note,
+                runtime: None,
+                menu: None,
+                others,
+            }
+        }
+    }
+}
+
+/// What the question before `workspace` is removed says stays, `app_home`
+/// being the app's home: for one runtime its sentence alone
+/// ([`remove_local_text`] of the Workspace's folder, [`remove_ssh_text`], or
+/// [`NEWER_REMOVE_TEXT`] for one this version cannot use); for several, one
+/// line per runtime, each "{shown name}: {its sentence}".
+pub fn remove_text(workspace: &Workspace, app_home: &Path) -> String {
+    let said = |entry: &RuntimeEntry| match entry {
+        RuntimeEntry::Known(runtime) => match &runtime.place {
+            Place::ThisComputer => remove_local_text(&workspace_folder(app_home, &workspace.id)),
+            Place::Ssh(ssh) => remove_ssh_text(ssh),
+        },
+        RuntimeEntry::Kept { .. } => NEWER_REMOVE_TEXT.to_owned(),
+    };
+    match workspace.runtimes() {
+        [one] => said(one),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                format!("{}: {}", entry_shown_name(workspace, index), said(entry))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 // ---- The Workspace card ------------------------------------------------------
