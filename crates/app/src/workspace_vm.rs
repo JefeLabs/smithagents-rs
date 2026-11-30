@@ -24,7 +24,7 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    Entry, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    Kept, Place, RuntimeEntry, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
@@ -275,10 +275,10 @@ pub fn back_label(name: &str) -> String {
 
 /// What a Workspace's line says of its runtime: "This computer", or the
 /// destination. [`shown_runtime_line`] puts the word before it.
-pub fn runtime_line(runtime: &Runtime) -> String {
-    match runtime {
-        Runtime::Local => THIS_COMPUTER.to_owned(),
-        Runtime::Ssh(ssh) => ssh.destination.as_str().to_owned(),
+pub fn runtime_line(place: &Place) -> String {
+    match place {
+        Place::ThisComputer => THIS_COMPUTER.to_owned(),
+        Place::Ssh(ssh) => ssh.destination.as_str().to_owned(),
     }
 }
 
@@ -302,13 +302,14 @@ pub struct RowMenuVm {
     pub reason: Option<&'static str>,
 }
 
-/// The menu of `entry`'s row, `open` being the open Workspace: `local` can
-/// be edited, never removed; another Workspace this version opens can be
+/// The menu of `workspace`'s row, `open` being the open Workspace: `local`
+/// can be edited, never removed; another Workspace this version opens can be
 /// edited and removed; on the open one both are disabled, under
-/// [`OPEN_ANOTHER_FIRST`]. An entry of a newer kind can only be removed.
-pub fn row_menu(entry: &Entry, open: &WorkspaceId) -> RowMenuVm {
-    match entry {
-        Entry::Known(workspace) => {
+/// [`OPEN_ANOTHER_FIRST`]. A Workspace whose first runtime this version
+/// cannot use can only be removed.
+pub fn row_menu(workspace: &Workspace, open: &WorkspaceId) -> RowMenuVm {
+    match workspace.runtime() {
+        Some(_) => {
             let is_open = &workspace.id == open;
             RowMenuVm {
                 edit: Some(!is_open),
@@ -316,7 +317,7 @@ pub fn row_menu(entry: &Entry, open: &WorkspaceId) -> RowMenuVm {
                 reason: is_open.then_some(OPEN_ANOTHER_FIRST),
             }
         }
-        Entry::Newer { .. } | Entry::Unreadable { .. } => RowMenuVm {
+        None => RowMenuVm {
             edit: None,
             remove: Some(true),
             reason: None,
@@ -339,8 +340,8 @@ pub struct WorkspaceRowVm {
     /// [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]; the row shows
     /// [`Self::shown_line`].
     pub line: String,
-    /// Its runtime; `None` for an entry this version cannot read.
-    pub runtime: Option<Runtime>,
+    /// Where its first runtime is; `None` for one this version cannot use.
+    pub runtime: Option<Place>,
     pub is_open: bool,
     /// OPEN_LABEL, BACK_TO_IT_LABEL on the open one, None for a newer kind.
     pub open_label: Option<&'static str>,
@@ -360,24 +361,25 @@ impl WorkspaceRowVm {
     }
 }
 
-/// One row per entry of `list`, in its order; `open` is the open Workspace.
+/// One row per Workspace of `list`, in its order, each shown from its first
+/// runtime; `open` is the open Workspace.
 pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<WorkspaceRowVm> {
-    list.entries()
+    list.workspaces()
         .iter()
-        .map(|entry| {
-            let id = entry.id().clone();
-            let name = shown_name_or_id(entry.name(), &id);
-            let edit_name = shown_name(entry.name());
-            let menu = row_menu(entry, open);
-            match entry {
-                Entry::Known(workspace) => {
+        .map(|workspace| {
+            let id = workspace.id.clone();
+            let name = shown_name_or_id(&workspace.name, &id);
+            let edit_name = shown_name(&workspace.name);
+            let menu = row_menu(workspace, open);
+            match workspace.first() {
+                RuntimeEntry::Known(runtime) => {
                     let is_open = &workspace.id == open;
                     WorkspaceRowVm {
                         id,
                         name,
                         edit_name,
-                        line: runtime_line(&workspace.runtime),
-                        runtime: Some(workspace.runtime.clone()),
+                        line: runtime_line(&runtime.place),
+                        runtime: Some(runtime.place.clone()),
                         is_open,
                         open_label: Some(if is_open {
                             BACK_TO_IT_LABEL
@@ -387,13 +389,13 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                         menu,
                     }
                 }
-                Entry::Newer { .. } | Entry::Unreadable { .. } => WorkspaceRowVm {
+                RuntimeEntry::Kept { why, .. } => WorkspaceRowVm {
                     id,
                     name,
                     edit_name,
-                    line: match entry {
-                        Entry::Newer { .. } => NEWER_KIND_TEXT,
-                        _ => UNREADABLE_TEXT,
+                    line: match why {
+                        Kept::NewerKind => NEWER_KIND_TEXT,
+                        Kept::Unreadable => UNREADABLE_TEXT,
                     }
                     .to_owned(),
                     runtime: None,
@@ -531,11 +533,14 @@ pub fn card_vm_with(
     held: bool,
 ) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
-    let mut line = runtime_line(&workspace.runtime);
+    // The card's Workspace is the open one, which this version opens: its
+    // first runtime is one it can use.
+    let place = workspace.runtime().map(|runtime| &runtime.place);
+    let mut line = place.map(runtime_line).unwrap_or_default();
     let mut reason = None;
     let mut still_listens = None;
     let path = path.filter(|_| status == CardStatus::Connected);
-    if let (Runtime::Ssh(_), Some(path)) = (&workspace.runtime, path) {
+    if let (Some(Place::Ssh(_)), Some(path)) = (place, path) {
         match path {
             PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
             PathInUse::PortForward(why) => {
@@ -647,17 +652,16 @@ pub struct CardChoiceVm {
 
 /// The Workspaces the card's menu lists, before [`NEW_WORKSPACE_ITEM`] and
 /// [`WORKSPACES_ITEM`]: every one this version opens, in the list's order,
-/// `open` checked. An entry of a newer kind is not listed.
+/// `open` checked. One whose first runtime this version cannot use is not
+/// listed.
 pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceVm> {
-    list.entries()
+    list.workspaces()
         .iter()
-        .filter_map(|entry| match entry {
-            Entry::Known(workspace) => Some(CardChoiceVm {
-                id: workspace.id.clone(),
-                name: shown_name_or_id(&workspace.name, &workspace.id),
-                checked: &workspace.id == open,
-            }),
-            Entry::Newer { .. } | Entry::Unreadable { .. } => None,
+        .filter(|workspace| workspace.runtime().is_some())
+        .map(|workspace| CardChoiceVm {
+            id: workspace.id.clone(),
+            name: shown_name_or_id(&workspace.name, &workspace.id),
+            checked: &workspace.id == open,
         })
         .collect()
 }

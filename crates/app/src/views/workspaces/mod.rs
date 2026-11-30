@@ -60,7 +60,7 @@ use crate::workspace_vm::{
     back_label, remove_local_text, remove_ssh_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
 };
-use crate::workspaces::{workspace_folder, Runtime, WorkspaceId};
+use crate::workspaces::{workspace_folder, Place, WorkspaceId};
 use form::WorkspaceForm;
 use remove::confirm_remove;
 
@@ -114,15 +114,15 @@ pub enum PageEvent {
     /// `Back to <name>`.
     Back,
     /// The New form's `Create Workspace`, with a name already checked and
-    /// trimmed ([`crate::workspace_vm::validate_name`]) and the runtime its
-    /// fields make, each checked.
-    Create { name: String, runtime: Runtime },
-    /// The Edit form's `Save`, with a name and a runtime checked as
-    /// Create's; the runtime is of the kind the Workspace has.
+    /// trimmed ([`crate::workspace_vm::validate_name`]) and the place of the
+    /// runtime its fields make, each checked.
+    Create { name: String, runtime: Place },
+    /// The Edit form's `Save`, with a name and a place checked as Create's;
+    /// the place is of the kind the Workspace's first runtime has.
     Edit {
         id: WorkspaceId,
         name: String,
-        runtime: Runtime,
+        runtime: Place,
     },
     /// The question's `Remove`: Workspace `id` leaves the list.
     Remove(WorkspaceId),
@@ -202,7 +202,7 @@ impl WorkspacesPage {
         id: &WorkspaceId,
         title_name: &str,
         value: &str,
-        runtime: &Runtime,
+        runtime: &Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -396,8 +396,10 @@ impl WorkspacesPage {
         let page = cx.entity().downgrade();
         let row = row.clone();
         let remove_text = match &row.runtime {
-            Some(Runtime::Local) => remove_local_text(&workspace_folder(&self.app_home, &row.id)),
-            Some(Runtime::Ssh(ssh)) => remove_ssh_text(ssh),
+            Some(Place::ThisComputer) => {
+                remove_local_text(&workspace_folder(&self.app_home, &row.id))
+            }
+            Some(Place::Ssh(ssh)) => remove_ssh_text(ssh),
             None => NEWER_REMOVE_TEXT.to_owned(),
         };
         Button::new(workspace_menu_id(&row.id))

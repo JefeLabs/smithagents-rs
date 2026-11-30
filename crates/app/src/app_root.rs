@@ -87,8 +87,8 @@ use crate::workspace_vm::{
     ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Runtime,
-    Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
+    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
+    RuntimeEntry, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
 };
 
 gpui_kit::actions!(
@@ -464,7 +464,7 @@ impl AppRoot {
         }
     }
 
-    /// Adds a Workspace that runs where `runtime` says, makes its folder on
+    /// Adds a Workspace whose one runtime is at `place`, makes its folder on
     /// this computer (0700, and `app-workspaces/` 0700 when missing), saves
     /// the list, then opens it and hides the page.
     /// No failure leaves an entry without a folder, nor a folder this call
@@ -490,7 +490,7 @@ impl AppRoot {
     pub fn create_workspace(
         &mut self,
         name: String,
-        runtime: Runtime,
+        place: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<WorkspaceId, String> {
@@ -503,11 +503,11 @@ impl AppRoot {
             return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
-        if let Some(text) = runtime_refused(&runtime) {
+        if let Some(text) = runtime_refused(&place) {
             return Err(text.to_owned());
         }
-        let here = matches!(runtime, Runtime::Local);
-        let id = self.list.add(name, runtime);
+        let here = matches!(place, Place::ThisComputer);
+        let id = self.list.add(name, None, place);
         if here {
             tracing::info!(workspace = %id, "creating a Workspace on this computer");
         } else {
@@ -544,18 +544,20 @@ impl AppRoot {
     }
 
     /// Gives Workspace `id` the name `name`, checked and trimmed again
-    /// ([`validate_name`]), and `runtime`, of the kind it has (for one on
-    /// another machine its ports and address checked again, as a create's
-    /// are), and saves the list through the store that loaded it; the page
-    /// lists the Workspaces again. Nothing on disk but `app-workspaces.json`
-    /// is touched. Refused, changing nothing:
+    /// ([`validate_name`]), and its first runtime `place`, of the kind it has
+    /// (for one on another machine its ports and address checked again, as
+    /// a create's are), the runtime's name kept; and saves the list through
+    /// the store that loaded it; the page lists the Workspaces again.
+    /// Nothing on disk but `app-workspaces.json` is touched. Refused, the
+    /// list as it was:
     ///
     /// - in an app process that does not hold the app home's lock, with
     ///   [`LIST_READ_ONLY_TEXT`];
     /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
     /// - a name or a value the checks refuse, with its sentence;
-    /// - an entry of a newer kind, which is never edited;
-    /// - a runtime of the other kind: a Workspace never moves between this
+    /// - a Workspace whose first runtime this version cannot use, which is
+    ///   never edited, with [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`];
+    /// - a place of the other kind: a runtime never moves between this
     ///   computer and another machine.
     ///
     /// A save that fails (it always does on a list that could not be read
@@ -564,7 +566,7 @@ impl AppRoot {
         &mut self,
         id: &WorkspaceId,
         name: String,
-        runtime: Runtime,
+        place: Place,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.store.is_read_only() {
@@ -575,19 +577,31 @@ impl AppRoot {
             return Err(OPEN_ANOTHER_FIRST.to_owned());
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
-        if let Some(text) = runtime_refused(&runtime) {
+        if let Some(text) = runtime_refused(&place) {
             return Err(text.to_owned());
         }
         let before = self.list.clone();
-        if !self.list.update(id, name, runtime) {
-            let entry = self.list.entries().iter().find(|entry| entry.id() == id);
-            return Err(match entry {
-                Some(Entry::Known(_)) => SAME_RUNTIME_TEXT,
-                Some(Entry::Newer { .. }) => NEWER_KIND_TEXT,
-                Some(Entry::Unreadable { .. }) => UNREADABLE_TEXT,
-                None => NOT_LISTED_TEXT,
+        // The first runtime keeps its name; the Workspace is renamed only
+        // once its runtime took `place`.
+        let refused = match self.list.get(id).map(|workspace| workspace.first().clone()) {
+            None => Some(NOT_LISTED_TEXT),
+            Some(RuntimeEntry::Kept { why, .. }) => Some(match why {
+                Kept::NewerKind => NEWER_KIND_TEXT,
+                Kept::Unreadable => UNREADABLE_TEXT,
+            }),
+            Some(RuntimeEntry::Known(first)) => {
+                if !self.list.update_runtime(id, &first.id, first.name, place) {
+                    Some(SAME_RUNTIME_TEXT)
+                } else if !self.list.rename(id, name) {
+                    Some(NOT_LISTED_TEXT)
+                } else {
+                    None
+                }
             }
-            .to_owned());
+        };
+        if let Some(text) = refused {
+            self.list = before;
+            return Err(text.to_owned());
         }
         tracing::info!(workspace = %id, "editing a Workspace");
         self.save_change(before, cx)
@@ -753,7 +767,10 @@ fn build_shell(
 ) -> Entity<Shell> {
     let mut options = shells(workspace, &workspace_folder(app_home, &workspace.id));
     options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
-    options.workspace_is_remote = matches!(workspace.runtime, Runtime::Ssh(_));
+    options.workspace_is_remote = matches!(
+        workspace.runtime().map(|runtime| &runtime.place),
+        Some(Place::Ssh(_))
+    );
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
@@ -766,12 +783,12 @@ fn build_shell(
     shell
 }
 
-/// The sentence for a value of `runtime` the file would not read back (a
+/// The sentence for a value of `place` the file would not read back (a
 /// port 0, an address [`parse_address`] refuses), which the form never
 /// sends; `None` when there is none. The destination and the home were
 /// checked when they were made.
-fn runtime_refused(runtime: &Runtime) -> Option<&'static str> {
-    let Runtime::Ssh(ssh) = runtime else {
+fn runtime_refused(place: &Place) -> Option<&'static str> {
+    let Place::Ssh(ssh) = place else {
         return None;
     };
     if ssh.port == Some(0) || ssh.https_port == 0 {

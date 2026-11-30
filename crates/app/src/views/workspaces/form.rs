@@ -82,7 +82,7 @@ use crate::workspace_vm::{
     NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
 };
 use crate::workspaces::{
-    DataPathChoice, Runtime, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN, DEFAULT_HTTPS_PORT,
+    DataPathChoice, Place, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN, DEFAULT_HTTPS_PORT,
     DEFAULT_REMOTE_HOME,
 };
 
@@ -365,15 +365,15 @@ impl WorkspaceForm {
         Self::with_kind(FormKind::New, None, window, cx)
     }
 
-    /// The Edit form of Workspace `id`, which runs where `runtime` says: its
-    /// title names it `title_name`, as its row does, its name field is
+    /// The Edit form of Workspace `id`, whose first runtime is at `runtime`:
+    /// its title names it `title_name`, as its row does, its name field is
     /// filled in with `value`, and for another machine the SSH fields with
     /// what `runtime` holds.
     pub(super) fn edit(
         id: WorkspaceId,
         title_name: &str,
         value: &str,
-        runtime: &Runtime,
+        runtime: &Place,
         window: &mut Window,
         cx: &mut Context<WorkspacesPage>,
     ) -> Self {
@@ -382,8 +382,8 @@ impl WorkspaceForm {
             title: edit_title(title_name),
         };
         let ssh = match runtime {
-            Runtime::Local => None,
-            Runtime::Ssh(ssh) => Some(ssh),
+            Place::ThisComputer => None,
+            Place::Ssh(ssh) => Some(ssh),
         };
         let form = Self::with_kind(kind, ssh, window, cx);
         let value = value.to_owned();
@@ -498,9 +498,10 @@ impl WorkspaceForm {
         .find(|field| field.error.is_some())
     }
 
-    /// The name and the runtime the shown fields make, each checked; `None`
-    /// when one is refused, with every refusal under its field.
-    fn read(&mut self, cx: &App) -> Option<(String, Runtime)> {
+    /// The name and the place of the runtime the shown fields make, each
+    /// checked; `None` when one is refused, with every refusal under its
+    /// field.
+    fn read(&mut self, cx: &App) -> Option<(String, Place)> {
         let name = self.name.checked(validate_name, cx);
         if !self.ssh {
             for field in [
@@ -513,7 +514,7 @@ impl WorkspaceForm {
             ] {
                 field.error = None;
             }
-            return name.map(|name| (name, Runtime::Local));
+            return name.map(|name| (name, Place::ThisComputer));
         }
         let destination = self.destination.checked(validate_destination, cx);
         let port = self.ssh_port.checked(|text| validate_port(text, true), cx);
@@ -546,7 +547,7 @@ impl WorkspaceForm {
             https_listen: https_listen?,
             https_address: https_address?,
         };
-        Some((name?, Runtime::Ssh(runtime)))
+        Some((name?, Place::Ssh(runtime)))
     }
 
     pub(super) fn render(&self, cx: &Context<WorkspacesPage>) -> impl IntoElement {

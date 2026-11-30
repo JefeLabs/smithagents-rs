@@ -63,7 +63,7 @@ use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
 use crate::workspace_vm::shown_name_or_id;
-use crate::workspaces::{Runtime, Workspace};
+use crate::workspaces::{Place, Workspace};
 
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
@@ -99,26 +99,29 @@ pub struct AppConfig {
 /// `LinkConfig::remote(SshRemote::new(runtime.remote_config(ssh_program)),
 /// <its name as shown>, version)`: its daemon's home is on that machine,
 /// and its app files are in `folder` all the same. Building it runs
-/// nothing: the link's thread does, once the shell starts it.
+/// nothing: the link's thread does, once the shell starts it. The link goes
+/// to the runtime the Workspace uses ([`Workspace::runtime`]); one whose
+/// first runtime this version cannot use, which the root never opens, has
+/// none.
 ///
 /// The one place a Workspace's paths are decided. For `local`, whose folder
 /// is the app home, every path is the one the app used before there were
 /// several Workspaces.
 pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> ShellOptions {
-    let link = match &workspace.runtime {
-        Runtime::Local => LinkConfig::new(
+    let link = workspace.runtime().map(|runtime| match &runtime.place {
+        Place::ThisComputer => LinkConfig::new(
             folder.to_owned(),
             app.daemon_bin.clone(),
             app.version.clone(),
         ),
-        Runtime::Ssh(ssh) => LinkConfig::remote(
+        Place::Ssh(ssh) => LinkConfig::remote(
             Arc::new(SshRemote::new(ssh.remote_config(&app.ssh_program))),
             shown_name_or_id(&workspace.name, &workspace.id),
             app.version.clone(),
         ),
-    };
+    });
     ShellOptions {
-        link: Some(link),
+        link,
         layout: Some(LayoutStore::new(&app.app_home)),
         settings: Some(AppSettingsStore::new(&app.app_home)),
         app_state: Some(AppStateStore::new(folder)),

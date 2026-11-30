@@ -92,11 +92,11 @@ use smithagents_app::views::workspaces::{
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
-    HTTPS_HELP, LISTEN_INVALID, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL,
-    UNREADABLE_TEXT,
+    HTTPS_HELP, LISTEN_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID,
+    REMOVE_LABEL, UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Runtime, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
+    workspace_folder, Place, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
     LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
@@ -589,7 +589,10 @@ fn a_last_opened_that_is_gone_opens_local(cx: &mut TestAppContext) {
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(*folders.borrow(), vec![home.clone()]);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
         written,
@@ -1407,7 +1410,10 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
         folders,
         ..
     } = open_listed(cx, &home);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 3);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        3
+    );
     let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     let shell = root.read_with(cx, |root, _| root.shell().clone());
 
@@ -2411,7 +2417,10 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "no shell was built");
     assert_eq!(
@@ -2451,7 +2460,10 @@ fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1);
     assert!(
@@ -2488,7 +2500,10 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
         home.join("app-workspaces").display()
     );
     assert_eq!(said, expected);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert!(!home.join(WORKSPACES_FILE).exists(), "nothing was saved");
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
@@ -2764,7 +2779,10 @@ fn a_create_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut Test
     click(cx, window, CREATE_ID);
 
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(rows_drawn(cx, window), 2);
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
@@ -2888,9 +2906,9 @@ fn names(json: &Value) -> Vec<String> {
 fn listed_names(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Vec<String> {
     root.read_with(cx, |root, _| {
         root.list()
-            .entries()
+            .workspaces()
             .iter()
-            .map(|entry| entry.name().to_owned())
+            .map(|workspace| workspace.name.clone())
             .collect()
     })
 }
@@ -3090,11 +3108,14 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
         .update(cx, |root, cx| root.edit_workspace(
             &studio(),
             "Lab".into(),
-            Runtime::Local,
+            Place::ThisComputer,
             cx
         ))
         .is_err());
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(rows_drawn(cx, window), 2);
@@ -3159,11 +3180,11 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
 
     // The root checks the name again, with Create's check.
     let renamed = root.update(cx, |root, cx| {
-        root.edit_workspace(&studio(), " \n ".into(), Runtime::Local, cx)
+        root.edit_workspace(&studio(), " \n ".into(), Place::ThisComputer, cx)
     });
     assert_eq!(renamed, Err("Enter a name".to_owned()));
     let renamed = root.update(cx, |root, cx| {
-        root.edit_workspace(&studio(), " Annex\n wing ".into(), Runtime::Local, cx)
+        root.edit_workspace(&studio(), " Annex\n wing ".into(), Place::ThisComputer, cx)
     });
     assert_eq!(renamed, Ok(()));
     assert_eq!(
@@ -3257,7 +3278,10 @@ fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
     assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
     assert!(!drawn(cx, window, WHERE_SSH_ID), "not the New form");
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     // What was typed in the New form is gone with it.
     click(cx, window, CANCEL_FORM_ID);
     click(cx, window, NEW_WORKSPACE_ID);
@@ -3378,7 +3402,7 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
         .update(cx, |root, cx| root.edit_workspace(
             &blank,
             "Annex".into(),
-            Runtime::Local,
+            Place::ThisComputer,
             cx
         ))
         .is_err());
@@ -4126,7 +4150,10 @@ fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refuse
     click(cx, window, CREATE_ID);
 
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(open_id(cx, &root), studio());
@@ -4166,7 +4193,10 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(
@@ -4288,7 +4318,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), Runtime::Local, window, cx)
+                root.create_workspace("Studio".into(), Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -4304,7 +4334,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
 
     // A rename and a remove.
     root.update(cx, |root, cx| {
-        root.edit_workspace(&created, "Lab".into(), Runtime::Local, cx)
+        root.edit_workspace(&created, "Lab".into(), Place::ThisComputer, cx)
     })
     .unwrap();
     assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
@@ -4492,8 +4522,8 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(opened.id, id);
     assert_eq!(
-        opened.runtime,
-        Runtime::Ssh(SshRuntime::new(build_example()))
+        opened.runtime().unwrap().place,
+        Place::Ssh(SshRuntime::new(build_example()))
     );
     assert_eq!(workspace_name(cx, &root), "build box");
     assert!(!page_shown(cx, &root));
@@ -4689,10 +4719,10 @@ fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
     // The root takes no other kind of runtime for it, and checks the ports
     // again.
     let moved = root.update(cx, |root, cx| {
-        root.edit_workspace(&far(), "build box".into(), Runtime::Local, cx)
+        root.edit_workspace(&far(), "build box".into(), Place::ThisComputer, cx)
     });
     assert!(moved.is_err(), "{moved:?}");
-    let port_zero = Runtime::Ssh(SshRuntime {
+    let port_zero = Place::Ssh(SshRuntime {
         https_port: 0,
         ..SshRuntime::new(build_example())
     });
@@ -4766,25 +4796,26 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
     let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(
-        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
-            Runtime::Local => offline(workspace, folder),
-            Runtime::Ssh(_) => {
-                let free = relay_port
-                    .get()
-                    .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
-                seen.borrow_mut().push((alive(&built), free));
-                let mut options = shell_options(&app, workspace, folder);
-                let link = options.link.as_ref().expect("a link");
-                let DaemonPlace::Remote { remote, .. } = &link.daemon else {
-                    panic!("not a remote link: {:?}", link.daemon);
-                };
-                built.borrow_mut().push(Arc::downgrade(remote));
-                options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
-                options
+    let shells: ShellFactory =
+        Box::new(move |workspace: &Workspace, folder: &Path| {
+            match &workspace.runtime().unwrap().place {
+                Place::ThisComputer => offline(workspace, folder),
+                Place::Ssh(_) => {
+                    let free = relay_port
+                        .get()
+                        .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                    seen.borrow_mut().push((alive(&built), free));
+                    let mut options = shell_options(&app, workspace, folder);
+                    let link = options.link.as_ref().expect("a link");
+                    let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                        panic!("not a remote link: {:?}", link.daemon);
+                    };
+                    built.borrow_mut().push(Arc::downgrade(remote));
+                    options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+                    options
+                }
             }
-        },
-    );
+        });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -4932,15 +4963,16 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
         ssh_program: fake.ssh().program().to_owned(),
     };
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(
-        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
-            Runtime::Local => offline(workspace, folder),
-            Runtime::Ssh(_) => ShellOptions {
-                system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
-                ..shell_options(&app, workspace, folder)
-            },
-        },
-    );
+    let shells: ShellFactory =
+        Box::new(move |workspace: &Workspace, folder: &Path| {
+            match &workspace.runtime().unwrap().place {
+                Place::ThisComputer => offline(workspace, folder),
+                Place::Ssh(_) => ShellOptions {
+                    system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+                    ..shell_options(&app, workspace, folder)
+                },
+            }
+        });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -4954,7 +4986,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     frame(cx, window);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(
-        root.read_with(cx, |root, _| root.list().entries().len()),
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
         11
     );
 
@@ -4995,7 +5027,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
             root.edit_workspace(
                 id,
                 "x".into(),
-                Runtime::Ssh(SshRuntime::new(build_example())),
+                Place::Ssh(SshRuntime::new(build_example())),
                 cx,
             )
         });
@@ -5005,7 +5037,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), Runtime::Local, window, cx)
+                root.create_workspace("New".into(), Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -6604,4 +6636,92 @@ fn the_popover_never_shows_over_the_start_page(cx: &mut TestAppContext) {
     // The page's Escape closes the page: the popover had none to take.
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn an_edit_refused_changes_nothing_in_the_list(cx: &mut TestAppContext) {
+    // A Workspace whose first runtime is of a kind this version does not
+    // know, and one whose first runtime it cannot read, both not open.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let newer_entry = json!({"name": "Far away", "id": NEWER, "pinned": 1,
+        "runtime": {"kind": "orbital", "at": "x"}});
+    let unreadable = WorkspaceId::random();
+    let unreadable_entry = json!({"id": unreadable.as_str(), "name": "Bad box",
+        "runtime": {"kind": "ssh", "destination": "-dev@build.example"}});
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend([newer_entry.clone(), unreadable_entry.clone()]);
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let newer = WorkspaceId::parse(NEWER).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+
+    for (id, place, refusal) in [
+        (&newer, Place::ThisComputer, NEWER_KIND_TEXT),
+        (
+            &newer,
+            Place::Ssh(SshRuntime::new(build_example())),
+            NEWER_KIND_TEXT,
+        ),
+        (&unreadable, Place::ThisComputer, UNREADABLE_TEXT),
+        (
+            &unreadable,
+            Place::Ssh(SshRuntime::new(build_example())),
+            UNREADABLE_TEXT,
+        ),
+    ] {
+        let edited = root.update(cx, |root, cx| {
+            root.edit_workspace(id, "Lab".into(), place, cx)
+        });
+        assert_eq!(edited, Err(refusal.to_owned()));
+        assert_eq!(
+            listed_names(cx, &root),
+            ["Local", "Studio", "Far away", "Bad box"]
+        );
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    }
+    // Studio's runtime is this computer: it never moves to another machine,
+    // and its name stays.
+    let moved = root.update(cx, |root, cx| {
+        root.edit_workspace(
+            &studio(),
+            "Lab".into(),
+            Place::Ssh(SshRuntime::new(build_example())),
+            cx,
+        )
+    });
+    assert!(moved.is_err(), "{moved:?}");
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+
+    // A create that saves afterwards writes both entries exactly as they
+    // were read: the refused renames are not in memory either.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("New".into(), Place::ThisComputer, window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        names(&json),
+        ["Local", "Studio", "Far away", "Bad box", "New"]
+    );
+    let keys =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    for (written, entry) in [
+        (&json["workspaces"][2], &newer_entry),
+        (&json["workspaces"][3], &unreadable_entry),
+    ] {
+        assert_eq!(written, entry);
+        assert_eq!(keys(written), keys(entry));
+        assert_eq!(keys(&written["runtime"]), keys(&entry["runtime"]));
+    }
+    assert_eq!(json["workspaces"][4]["id"], created.as_str());
 }

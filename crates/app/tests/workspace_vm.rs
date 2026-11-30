@@ -31,7 +31,8 @@ use smithagents_app::workspace_vm::{
 };
 use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
 use smithagents_app::workspaces::{
-    Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    Place, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -57,7 +58,7 @@ fn list_of(workspaces: Value) -> WorkspaceList {
 fn row(
     id: &WorkspaceId,
     name: &str,
-    (line, runtime): (&str, Option<Runtime>),
+    (line, runtime): (&str, Option<Place>),
     (is_open, open_label): (bool, Option<&'static str>),
     menu: RowMenuVm,
 ) -> WorkspaceRowVm {
@@ -91,7 +92,7 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
         {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
     ]));
     let (local, studio, newer) = (WorkspaceId::local(), id(STUDIO), id(NEWER));
-    let here = || ("This computer", Some(Runtime::Local));
+    let here = || ("This computer", Some(Place::ThisComputer));
     assert_eq!(
         workspace_rows(&list, &studio),
         vec![
@@ -140,7 +141,7 @@ fn the_page_says_what_a_workspace_is() {
         (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),
         ("Open", "Back to it", "Needs a newer SmithAgents")
     );
-    assert_eq!(runtime_line(&Runtime::Local), THIS_COMPUTER);
+    assert_eq!(runtime_line(&Place::ThisComputer), THIS_COMPUTER);
     assert_eq!(THIS_COMPUTER, "This computer");
 }
 
@@ -257,7 +258,7 @@ fn a_hand_edited_name_is_shown_trimmed_on_one_line_and_cut_to_60_characters() {
     assert_eq!(shown.chars().count(), 60);
     assert_eq!(names, ["Local", shown.as_str(), NEWER]);
     // The list keeps the name as read: only what is shown changes.
-    assert_eq!(list.entries()[1].name(), long);
+    assert_eq!(list.workspaces()[1].name, long);
 }
 
 #[test]
@@ -282,8 +283,8 @@ fn the_row_menu_follows_the_open_workspace_and_local() {
         {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
         {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
     ]));
-    let [local, studio, newer] = list.entries() else {
-        panic!("three entries: {:?}", list.entries());
+    let [local, studio, newer] = list.workspaces() else {
+        panic!("three entries: {:?}", list.workspaces());
     };
     let (local_id, studio_id) = (WorkspaceId::local(), id(STUDIO));
     assert_eq!(row_menu(local, &studio_id), menu(Some(true), None, None));
@@ -452,11 +453,11 @@ fn the_card_says_each_state_of_the_connection() {
 
 #[test]
 fn the_card_shows_a_hand_edited_name_on_one_line() {
-    let studio = Workspace {
-        id: id(STUDIO),
-        name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
-        runtime: Runtime::Local,
-    };
+    let studio = Workspace::new(
+        id(STUDIO),
+        format!("  Studio\nnorth {}  ", "é".repeat(300)),
+        Runtime::first_of(&id(STUDIO), Place::ThisComputer),
+    );
     let vm = card_vm(&studio, &Connection::Connected, None, None, false);
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
@@ -467,10 +468,8 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         format!("Workspace {shown}, Runtime: This computer, connected")
     );
     // Nothing of the name left: the id, as everywhere else.
-    let blank = Workspace {
-        name: "\u{7}".into(),
-        ..studio
-    };
+    let mut blank = studio;
+    blank.name = "\u{7}".into();
     let vm = card_vm(&blank, &Connection::Connected, None, None, false);
     assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
 }
@@ -815,27 +814,24 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
             "https_address": null}},
     ]));
     let ssh = build_example();
-    assert_eq!(
-        runtime_line(&Runtime::Ssh(ssh.clone())),
-        "dev@build.example"
-    );
-    assert_eq!(runtime_line(&Runtime::Local), "This computer");
+    assert_eq!(runtime_line(&Place::Ssh(ssh.clone())), "dev@build.example");
+    assert_eq!(runtime_line(&Place::ThisComputer), "This computer");
     let rows = workspace_rows(&list, &WorkspaceId::local());
     assert_eq!(
         rows[1],
         row(
             &id(STUDIO),
             "build box",
-            ("dev@build.example", Some(Runtime::Ssh(ssh.clone()))),
+            ("dev@build.example", Some(Place::Ssh(ssh.clone()))),
             (false, Some("Open")),
             menu(Some(true), Some(true), None)
         )
     );
-    let workspace = Workspace {
-        id: id(STUDIO),
-        name: "build box".into(),
-        runtime: Runtime::Ssh(ssh),
-    };
+    let workspace = Workspace::new(
+        id(STUDIO),
+        "build box".into(),
+        Runtime::first_of(&id(STUDIO), Place::Ssh(ssh)),
+    );
     let vm = card_vm(&workspace, &Connection::Connected, None, None, false);
     assert_eq!(vm.line, "dev@build.example");
     assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
@@ -877,11 +873,11 @@ fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
 
 /// `build box`, a Workspace on `dev@build.example`.
 fn build_box() -> Workspace {
-    Workspace {
-        id: id(STUDIO),
-        name: "build box".into(),
-        runtime: Runtime::Ssh(build_example()),
-    }
+    Workspace::new(
+        id(STUDIO),
+        "build box".into(),
+        Runtime::first_of(&id(STUDIO), Place::Ssh(build_example())),
+    )
 }
 
 #[test]
@@ -1058,10 +1054,8 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         "The daemon on build box was started without HTTPS. It uses HTTPS after its next start."
     );
     // The reason names the Workspace as shown.
-    let renamed = Workspace {
-        name: " north\nbox ".into(),
-        ..build_box()
-    };
+    let mut renamed = build_box();
+    renamed.name = " north\nbox ".into();
     let no_https = PathInUse::PortForward(ForwardReason::NoHttps);
     assert_eq!(
         card_vm(

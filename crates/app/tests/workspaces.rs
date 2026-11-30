@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use smithagents_app::link::{DaemonLink, DaemonPlace};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, DataPathChoice, Entry, LoadedList,
-    Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
-    LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    make_workspace_folder, save_for_switch, workspace_folder, DataPathChoice, Kept, LoadedList,
+    Place, Runtime, RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
+    WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_client::remote::{Destination, HttpsListen, RemoteHome};
@@ -38,7 +38,10 @@ fn write_file(home: &Path, value: &Value) {
 }
 
 fn names(list: &WorkspaceList) -> Vec<&str> {
-    list.entries().iter().map(Entry::name).collect()
+    list.workspaces()
+        .iter()
+        .map(|workspace| workspace.name.as_str())
+        .collect()
 }
 
 fn id(text: &str) -> WorkspaceId {
@@ -66,7 +69,7 @@ fn a_missing_file_is_local_alone_and_nothing_is_written() {
     let loaded = WorkspacesStore::new(home.path()).load();
     assert_eq!(loaded.notice, None);
     assert_eq!(loaded.list.at_launch(), &Workspace::local());
-    assert_eq!(loaded.list.entries().len(), 1);
+    assert_eq!(loaded.list.workspaces().len(), 1);
     assert!(!home.path().join(WORKSPACES_FILE).exists());
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
@@ -106,7 +109,7 @@ fn a_file_without_local_gets_it_back_first() {
     assert_eq!(loaded.notice, None);
     let list = loaded.list;
     assert_eq!(names(&list), ["Local", "Studio"]);
-    assert_eq!(list.entries()[0], Entry::Known(Workspace::local()));
+    assert_eq!(list.workspaces()[0], Workspace::local());
     assert_eq!(list.at_launch().name, "Studio");
     assert_eq!(list.at_launch().id, id(A));
 }
@@ -149,21 +152,42 @@ fn an_entry_of_a_newer_kind_is_kept_as_it_is() {
     assert_eq!(loaded.notice, None);
     let mut list = loaded.list;
     let id_b = id(B);
-    assert!(matches!(&list.entries()[1], Entry::Newer { name, .. } if name == "build box"));
-    assert_eq!(list.entries()[1].id(), &id_b);
+    let listed = &list.workspaces()[1];
+    assert_eq!(listed.name, "build box");
+    assert!(matches!(
+        listed.first(),
+        RuntimeEntry::Kept {
+            why: Kept::NewerKind,
+            ..
+        }
+    ));
+    assert_eq!(listed.id, id_b);
     assert_eq!(list.workspace(&id_b), None);
     assert_eq!(
         list.at_launch().id,
         WorkspaceId::local(),
         "a newer kind is never opened"
     );
-    assert!(!list.rename(&id_b, "x".into()));
     list.add_local("Studio".into());
     store.save(&list).unwrap();
     let written = read_json(&store.path());
     assert_eq!(written["workspaces"][1], newer);
     assert_eq!(written["last_opened"], B, "last_opened is written back");
     assert_eq!(names(&store.load().list), ["Local", "build box", "Studio"]);
+
+    // It can be renamed: its runtime is written back exactly as read.
+    assert!(list.rename(&id_b, "x".into()));
+    store.save(&list).unwrap();
+    let written = read_json(&store.path());
+    let mut renamed = newer.clone();
+    renamed["name"] = json!("x");
+    assert_eq!(written["workspaces"][1], renamed);
+    assert_eq!(keys(&written["workspaces"][1]), keys(&newer));
+    assert_eq!(
+        keys(&written["workspaces"][1]["runtime"]),
+        keys(&newer["runtime"])
+    );
+    assert_eq!(names(&store.load().list), ["Local", "x", "Studio"]);
 }
 
 /// The keys of the JSON object `value`, in the order the file has them.
@@ -415,11 +439,12 @@ fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let app = app_config(&home);
-    let studio = Workspace {
-        id: WorkspaceId::random(),
-        name: "Studio".into(),
-        runtime: Runtime::Local,
-    };
+    let studio_id = WorkspaceId::random();
+    let studio = Workspace::new(
+        studio_id.clone(),
+        "Studio".into(),
+        Runtime::first_of(&studio_id, Place::ThisComputer),
+    );
     let folder = workspace_folder(&home, &studio.id);
     let options = shell_options(&app, &studio, &folder);
     let link = options.link.as_ref().unwrap();
@@ -779,7 +804,7 @@ fn an_ssh_workspace_round_trips_in_the_designs_shape() {
         },
         "the form's defaults"
     );
-    let id = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
     store.save(&list).unwrap();
     let written = read_json(&store.path());
     assert_eq!(
@@ -811,7 +836,12 @@ fn an_ssh_workspace_round_trips_in_the_designs_shape() {
         https_address: Some("build.example".into()),
         ..ssh
     };
-    assert!(list.update(&id, "build box".into(), Runtime::Ssh(every.clone())));
+    assert!(list.update_runtime(
+        &id,
+        &RuntimeId::of_workspace(&id),
+        None,
+        Place::Ssh(every.clone())
+    ));
     store.save(&list).unwrap();
     assert_eq!(
         read_json(&store.path())["workspaces"][1]["runtime"],
@@ -821,7 +851,10 @@ fn an_ssh_workspace_round_trips_in_the_designs_shape() {
     );
     let loaded = store.load().list;
     assert_eq!(loaded, list);
-    assert_eq!(loaded.workspace(&id).unwrap().runtime, Runtime::Ssh(every));
+    assert_eq!(
+        loaded.workspace(&id).unwrap().runtime().unwrap().place,
+        Place::Ssh(every)
+    );
 }
 
 #[test]
@@ -840,14 +873,27 @@ fn an_ssh_entry_keeps_the_keys_this_version_does_not_know() {
     );
     let mut store = WorkspacesStore::new(home.path());
     let mut list = store.load().list;
-    let Runtime::Ssh(ssh) = list.workspace(&id(A)).unwrap().runtime.clone() else {
+    let Place::Ssh(ssh) = list
+        .workspace(&id(A))
+        .unwrap()
+        .runtime()
+        .unwrap()
+        .place
+        .clone()
+    else {
         panic!("not an SSH Workspace");
     };
     let ssh = SshRuntime {
         https_port: 8443,
         ..ssh
     };
-    assert!(list.update(&id(A), "Build box".into(), Runtime::Ssh(ssh)));
+    assert!(list.update_runtime(
+        &id(A),
+        &RuntimeId::of_workspace(&id(A)),
+        None,
+        Place::Ssh(ssh)
+    ));
+    assert!(list.rename(&id(A), "Build box".into()));
     store.save(&list).unwrap();
     let written = &read_json(&store.path())["workspaces"][1];
     assert_eq!(keys(written), ["id", "name", "pinned", "runtime"]);
@@ -925,19 +971,28 @@ fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
         );
         assert!(list.workspace(&id(B)).is_some(), "Studio opens");
         // Kept, and never opened or edited.
+        let kept = &list.workspaces()[1];
         assert!(
-            matches!(&list.entries()[1], Entry::Unreadable { id: kept, name, .. }
-                if *kept == id(A) && name == entry["name"].as_str().unwrap()),
-            "{entry}: {:?}",
-            list.entries()[1]
+            kept.id == id(A)
+                && kept.name == entry["name"].as_str().unwrap()
+                && matches!(
+                    kept.first(),
+                    RuntimeEntry::Kept {
+                        why: Kept::Unreadable,
+                        ..
+                    }
+                ),
+            "{entry}: {kept:?}"
         );
         assert_eq!(list.workspace(&id(A)), None, "{entry}");
         assert_eq!(list.at_launch(), &Workspace::local(), "{entry}");
-        assert!(!list.update(&id(A), "x".into(), Runtime::Local));
-        assert!(!list.update(
+        let first = RuntimeId::of_workspace(&id(A));
+        assert!(!list.update_runtime(&id(A), &first, None, Place::ThisComputer));
+        assert!(!list.update_runtime(
             &id(A),
-            "x".into(),
-            Runtime::Ssh(SshRuntime::new(build_example()))
+            &first,
+            None,
+            Place::Ssh(SshRuntime::new(build_example()))
         ));
         list.set_last_opened(&id(A));
 
@@ -1009,8 +1064,14 @@ fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
     let loaded = WorkspacesStore::new(dir.path()).load();
     assert_eq!(loaded.notice, None);
     assert_eq!(
-        loaded.list.workspace(&id(A)).unwrap().runtime,
-        Runtime::Ssh(SshRuntime::new(build_example()))
+        loaded
+            .list
+            .workspace(&id(A))
+            .unwrap()
+            .runtime()
+            .unwrap()
+            .place,
+        Place::Ssh(SshRuntime::new(build_example()))
     );
 }
 
@@ -1024,11 +1085,12 @@ fn an_ssh_workspace_gets_a_remote_link_and_keeps_its_app_files_here() {
         https_address: Some("build.example".into()),
         ..SshRuntime::new(build_example())
     };
-    let workspace = Workspace {
-        id: WorkspaceId::random(),
-        name: "build box".into(),
-        runtime: Runtime::Ssh(ssh.clone()),
-    };
+    let far = WorkspaceId::random();
+    let workspace = Workspace::new(
+        far.clone(),
+        "build box".into(),
+        Runtime::first_of(&far, Place::Ssh(ssh.clone())),
+    );
     let folder = workspace_folder(&home, &workspace.id);
     let options = shell_options(&app, &workspace, &folder);
     let link = options.link.as_ref().expect("a link");
@@ -1094,32 +1156,38 @@ fn update_never_moves_a_workspace_to_another_runtime() {
     let mut list = WorkspaceList::local_only();
     let studio = list.add_local("Studio".into());
     let ssh = SshRuntime::new(build_example());
-    let far = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    let far = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
     let before = list.clone();
+    let first = RuntimeId::of_workspace;
 
     // From one kind of runtime to the other: refused, nothing changes.
-    assert!(!list.update(&studio, "Studio".into(), Runtime::Ssh(ssh.clone())));
-    assert!(!list.update(
+    assert!(!list.update_runtime(&studio, &first(&studio), None, Place::Ssh(ssh.clone())));
+    assert!(!list.update_runtime(
         &WorkspaceId::local(),
-        "Local".into(),
-        Runtime::Ssh(ssh.clone())
+        &first(&WorkspaceId::local()),
+        None,
+        Place::Ssh(ssh.clone())
     ));
-    assert!(!list.update(&far, "build box".into(), Runtime::Local));
+    assert!(!list.update_runtime(&far, &first(&far), None, Place::ThisComputer));
     // Not listed.
-    assert!(!list.update(&WorkspaceId::random(), "x".into(), Runtime::Local));
+    let gone = WorkspaceId::random();
+    assert!(!list.update_runtime(&gone, &first(&gone), None, Place::ThisComputer));
+    assert!(!list.rename(&gone, "x".into()));
     assert_eq!(list, before);
 
     // Within one kind: the name and the runtime change.
-    assert!(list.update(&studio, "Lab".into(), Runtime::Local));
+    assert!(list.rename(&studio, "Lab".into()));
+    assert!(list.update_runtime(&studio, &first(&studio), None, Place::ThisComputer));
     let moved = SshRuntime {
         https_port: 8443,
         ..ssh
     };
-    assert!(list.update(&far, "Build box".into(), Runtime::Ssh(moved.clone())));
+    assert!(list.rename(&far, "Build box".into()));
+    assert!(list.update_runtime(&far, &first(&far), None, Place::Ssh(moved.clone())));
     assert_eq!(list.workspace(&studio).unwrap().name, "Lab");
     let far = list.workspace(&far).unwrap();
     assert_eq!(far.name, "Build box");
-    assert_eq!(far.runtime, Runtime::Ssh(moved));
+    assert_eq!(far.runtime().unwrap().place, Place::Ssh(moved));
 
     // An entry of a newer kind is never edited.
     let home = tempfile::tempdir().unwrap();
@@ -1130,7 +1198,7 @@ fn update_never_moves_a_workspace_to_another_runtime() {
             {"id": B, "name": "far", "runtime": {"kind": "orbital"}}]}),
     );
     let mut list = WorkspacesStore::new(home.path()).load().list;
-    assert!(!list.update(&id(B), "x".into(), Runtime::Local));
+    assert!(!list.update_runtime(&id(B), &first(&id(B)), None, Place::ThisComputer));
 }
 
 #[test]
@@ -1190,10 +1258,11 @@ async fn the_token_and_the_fingerprint_are_never_in_the_list() {
     let mut list = WorkspaceList::local_only();
 
     // Added, edited, then opened, as the app does each.
-    let id = list.add("build box".into(), Runtime::Ssh(ssh.clone()));
+    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
     make_workspace_folder(&home, &id).unwrap();
     store.save(&list).unwrap();
-    assert!(list.update(&id, "Build box".into(), Runtime::Ssh(ssh)));
+    assert!(list.rename(&id, "Build box".into()));
+    assert!(list.update_runtime(&id, &RuntimeId::of_workspace(&id), None, Place::Ssh(ssh)));
     store.save(&list).unwrap();
     list.set_last_opened(&id);
     assert_eq!(save_for_switch(&store, &list, None), None);
