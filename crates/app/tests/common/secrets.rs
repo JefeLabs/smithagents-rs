@@ -4,14 +4,230 @@
 //! command, and three overviews (the design's, one with the daemon's
 //! warning, and one while `secrets.toml` cannot be used). Every value is
 //! made up; the provider is `fake-vault` ("Fake Vault").
+//!
+//! [`FakeSecrets`] stands in for the link's secrets commands: it records
+//! each call and answers it when the test says so.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
 
 use chrono::{DateTime, Utc};
-use smithagents_app::link::LinkError;
+use futures::channel::oneshot;
+use futures::FutureExt as _;
+use smithagents_app::link::{LinkError, SecretAnswer, SecretCommands};
 use smithagents_client::ClientError;
 use smithagents_core::secrets::{
-    AgentVariable, FileState, FileStatus, PluginSecrets, ProviderInfo, SecretOrigin, SecretState,
-    SecretStatus, SecretsOverview, UnusedEntry,
+    AgentVariable, FileState, FileStatus, PluginSecrets, PointerInput, ProviderInfo, SecretOrigin,
+    SecretState, SecretStatus, SecretsOverview, UnusedEntry,
 };
+
+/// One secrets command, as the section sent it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SecretCall {
+    Refresh,
+    Check,
+    SetPlugin {
+        plugin_id: String,
+        key: String,
+        pointer: PointerInput,
+    },
+    RemovePlugin {
+        plugin_id: String,
+        key: String,
+    },
+    SetVariable {
+        name: String,
+        pointer: PointerInput,
+    },
+    RemoveVariable {
+        name: String,
+    },
+}
+
+/// The daemon's answer to a secrets command: the overview (a refresh, a
+/// check), a plugin's secret (its set or remove), a variable (its set),
+/// a variable removed, or a failure (any command).
+pub enum SecretReply {
+    Overview(SecretsOverview),
+    Status(SecretStatus),
+    Variable(AgentVariable),
+    Removed,
+    Failed(LinkError),
+}
+
+impl SecretReply {
+    /// What the reply is, for a panic's message (never its content).
+    fn kind(&self) -> &'static str {
+        match self {
+            SecretReply::Overview(_) => "an overview",
+            SecretReply::Status(_) => "a secret's status",
+            SecretReply::Variable(_) => "a variable",
+            SecretReply::Removed => "a removal",
+            SecretReply::Failed(_) => "a failure",
+        }
+    }
+
+    /// Whether this is an answer `call` can be given.
+    fn answers(&self, call: &SecretCall) -> bool {
+        matches!(
+            (call, self),
+            (_, SecretReply::Failed(_))
+                | (
+                    SecretCall::Refresh | SecretCall::Check,
+                    SecretReply::Overview(_)
+                )
+                | (
+                    SecretCall::SetPlugin { .. } | SecretCall::RemovePlugin { .. },
+                    SecretReply::Status(_)
+                )
+                | (SecretCall::SetVariable { .. }, SecretReply::Variable(_))
+                | (SecretCall::RemoveVariable { .. }, SecretReply::Removed)
+        )
+    }
+
+    fn overview(self) -> Result<SecretsOverview, LinkError> {
+        match self {
+            SecretReply::Overview(overview) => Ok(overview),
+            SecretReply::Failed(e) => Err(e),
+            other => unreachable!("an overview was answered with {}", other.kind()),
+        }
+    }
+
+    fn status(self) -> Result<SecretStatus, LinkError> {
+        match self {
+            SecretReply::Status(status) => Ok(status),
+            SecretReply::Failed(e) => Err(e),
+            other => unreachable!("a secret's status was answered with {}", other.kind()),
+        }
+    }
+
+    fn variable(self) -> Result<AgentVariable, LinkError> {
+        match self {
+            SecretReply::Variable(variable) => Ok(variable),
+            SecretReply::Failed(e) => Err(e),
+            other => unreachable!("a variable was answered with {}", other.kind()),
+        }
+    }
+
+    fn removed(self) -> Result<(), LinkError> {
+        match self {
+            SecretReply::Removed => Ok(()),
+            SecretReply::Failed(e) => Err(e),
+            other => unreachable!("a removal was answered with {}", other.kind()),
+        }
+    }
+}
+
+/// Secrets commands that record each call in `calls`, then answer it with
+/// the next reply [`FakeSecrets::queue`]d, or else wait until the test
+/// [`FakeSecrets::answer`]s it (or forever). As a fake, it leaves the
+/// overview's `Action::SecretsLoaded` to the test.
+#[derive(Default)]
+pub struct FakeSecrets {
+    pub calls: RefCell<Vec<SecretCall>>,
+    replies: RefCell<VecDeque<SecretReply>>,
+    pending: RefCell<VecDeque<(SecretCall, oneshot::Sender<SecretReply>)>>,
+}
+
+impl FakeSecrets {
+    /// The answer of the next call (calls made before take no queued
+    /// answer). A reply of another call's kind panics, naming the call.
+    pub fn queue(&self, reply: SecretReply) {
+        self.replies.borrow_mut().push_back(reply);
+    }
+
+    /// Answers the oldest call still waiting (a reply of another call's kind
+    /// panics, naming the call). A call the section gave up on takes its
+    /// answer too, and nothing hears it.
+    pub fn answer(&self, reply: SecretReply) {
+        let (call, sender) = self
+            .pending
+            .borrow_mut()
+            .pop_front()
+            .expect("a secrets command waits for an answer");
+        assert!(
+            reply.answers(&call),
+            "{call:?} cannot be answered with {}",
+            reply.kind()
+        );
+        let _ = sender.send(reply);
+    }
+
+    /// Records `call`, then answers it with the queued reply or waits for
+    /// [`FakeSecrets::answer`]; `take` reads the reply as `call`'s answer.
+    fn reply<T: 'static>(
+        &self,
+        call: SecretCall,
+        take: fn(SecretReply) -> Result<T, LinkError>,
+    ) -> SecretAnswer<T> {
+        self.calls.borrow_mut().push(call.clone());
+        if let Some(reply) = self.replies.borrow_mut().pop_front() {
+            assert!(
+                reply.answers(&call),
+                "{call:?} cannot be answered with {}",
+                reply.kind()
+            );
+            let answer = take(reply);
+            return async move { answer }.boxed_local();
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.borrow_mut().push_back((call, tx));
+        async move {
+            match rx.await {
+                Ok(reply) => take(reply),
+                Err(_) => Err(LinkError::Stopped),
+            }
+        }
+        .boxed_local()
+    }
+}
+
+impl SecretCommands for FakeSecrets {
+    fn refresh_secrets(&self) -> SecretAnswer<SecretsOverview> {
+        self.reply(SecretCall::Refresh, SecretReply::overview)
+    }
+
+    fn check_secrets(&self) -> SecretAnswer<SecretsOverview> {
+        self.reply(SecretCall::Check, SecretReply::overview)
+    }
+
+    fn set_plugin_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        pointer: PointerInput,
+    ) -> SecretAnswer<SecretStatus> {
+        let call = SecretCall::SetPlugin {
+            plugin_id: plugin_id.to_owned(),
+            key: key.to_owned(),
+            pointer,
+        };
+        self.reply(call, SecretReply::status)
+    }
+
+    fn remove_plugin_secret(&self, plugin_id: &str, key: &str) -> SecretAnswer<SecretStatus> {
+        let call = SecretCall::RemovePlugin {
+            plugin_id: plugin_id.to_owned(),
+            key: key.to_owned(),
+        };
+        self.reply(call, SecretReply::status)
+    }
+
+    fn set_agent_variable(&self, name: &str, pointer: PointerInput) -> SecretAnswer<AgentVariable> {
+        let call = SecretCall::SetVariable {
+            name: name.to_owned(),
+            pointer,
+        };
+        self.reply(call, SecretReply::variable)
+    }
+
+    fn remove_agent_variable(&self, name: &str) -> SecretAnswer<()> {
+        let call = SecretCall::RemoveVariable {
+            name: name.to_owned(),
+        };
+        self.reply(call, SecretReply::removed)
+    }
+}
 
 /// The daemon's warning of an `env` pointer whose variable every agent
 /// inherits, as the daemon gives it.

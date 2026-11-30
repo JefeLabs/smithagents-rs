@@ -11,6 +11,11 @@
 //! - **Agent defaults** (Workspace scope, [`agent_defaults`]): "Agents
 //!   working at once", a menu of "No limit" and 1 to 16. The daemon's
 //!   answer, not the press, changes the value shown.
+//! - **Secrets** (Workspace scope, [`secrets`]): where each of the daemon's
+//!   secrets points and whether it resolves, never a value: the agent's
+//!   environment, the providers, each plugin's declared secrets and the
+//!   entries nothing uses, from the model's overview, and "Check now". The
+//!   overview is read again when the section comes into view.
 //! - **Source repositories** (Workspace scope, [`repositories`]): the
 //!   daemon's repositories, each with its source control and the button that
 //!   turns it on or off, and an "Add repository" form: which of the three a
@@ -41,6 +46,7 @@ mod agent_defaults;
 mod appearance;
 mod limits;
 mod repositories;
+mod secrets;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -87,6 +93,15 @@ pub use repositories::{
     REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
     REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
     TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+};
+pub use secrets::{
+    plugin_group_id, provider_line_id, secret_change_id, secret_message_id, secret_origin_id,
+    secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
+    secret_warning_id, secret_warning_mark_id, sign_in_line_id, ADD_VARIABLE_ID,
+    AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID, AGENT_ENV_INHERITED_ID,
+    AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID,
+    SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID,
+    UNUSED_LINE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -145,6 +160,21 @@ pub struct SettingsPane {
     switching: Option<(RepoId, Task<()>)>,
     /// The line in a repository's row: why its last switch failed.
     switch_error: Option<(RepoId, String)>,
+    /// The one secrets command in flight, if any, and what it is. Dropping
+    /// it gives it up.
+    secrets_busy: Option<(secrets::SecretsBusy, Task<()>)>,
+    /// The line under Check now: why the last check failed, or that the
+    /// daemon goes on checking.
+    secrets_check_error: Option<String>,
+    /// The line in a row of the Secrets section: why its last command
+    /// failed.
+    secret_row_error: Option<(crate::secrets_vm::RowTarget, String)>,
+    /// The read of the secrets overview asked for as the section came into
+    /// view; it blocks nothing.
+    secrets_refresh: Option<Task<()>>,
+    /// Whether the Secrets section is in view (Settings in the right dock,
+    /// the section expanded), to notice it coming into view.
+    secrets_in_view: bool,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     /// One focus handle per theme option, and per font option (their radio
@@ -196,6 +226,7 @@ impl SettingsPane {
         ];
         Self {
             connection: state.read(cx).model().connection(),
+            secrets_in_view: secrets::secrets_in_view(state.read(cx)),
             state,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -212,6 +243,10 @@ impl SettingsPane {
             meta_error: None,
             switching: None,
             switch_error: None,
+            secrets_busy: None,
+            secrets_check_error: None,
+            secret_row_error: None,
+            secrets_refresh: None,
             theme_focus: Vec::new(),
             font_focus: Vec::new(),
             add_choice_focus: Vec::new(),
@@ -239,7 +274,11 @@ impl SettingsPane {
         if dropped && self.switching.is_some() {
             self.give_up_switch();
         }
+        if dropped && self.secrets_busy.is_some() {
+            self.give_up_secrets();
+        }
         self.notice_late_add(window, cx);
+        self.notice_secrets_in_view(window, cx);
         cx.notify();
     }
 
@@ -387,6 +426,7 @@ impl Render for SettingsPane {
                     SettingsSection::AgentDefaults => {
                         self.agent_defaults_content(&paint, cx).into_any_element()
                     }
+                    SettingsSection::Secrets => self.secrets_content(&paint, cx).into_any_element(),
                     SettingsSection::Repositories => {
                         self.repositories_content(&paint, cx).into_any_element()
                     }
