@@ -25,6 +25,27 @@ fn status(entry: &Value) -> Option<&'static str> {
     }
 }
 
+/// The `branch` of a pull request of `repo`: the head's branch name
+/// (`head.ref`) only when the head is in the base repository itself
+/// (`head.repo.full_name` is the base's, `base.repo.full_name`, else the
+/// repository listed, ASCII case ignored). For a fork's head, or one whose
+/// repository is gone, GitHub's own label (`head.label`, `owner:ref`): no
+/// valid branch name, so no local branch of the base repository is taken
+/// for the fork's branch of the same name.
+fn head_branch(repo: &str, entry: &Value) -> Option<Value> {
+    let head = entry.get("head")?;
+    let base = entry
+        .get("base")
+        .and_then(|base| base.get("repo"))
+        .and_then(|repo| opt_str(repo, "full_name"))
+        .unwrap_or(repo);
+    let same = head
+        .get("repo")
+        .and_then(|repo| opt_str(repo, "full_name"))
+        .is_some_and(|name| name.eq_ignore_ascii_case(base));
+    nested(entry, "head", if same { "ref" } else { "label" })
+}
+
 fn item(repo: &str, entry: &Value) -> Option<Item> {
     let n = entry.get("number")?.as_u64()?;
     let updated = opt_str(entry, "updated_at");
@@ -44,7 +65,7 @@ fn item(repo: &str, entry: &Value) -> Option<Item> {
             ("assignees", logins(entry, "assignees")),
             ("labels", labels(entry)),
             ("reviewers", logins(entry, "requested_reviewers")),
-            ("branch", nested(entry, "head", "ref")),
+            ("branch", head_branch(repo, entry)),
             ("base_branch", nested(entry, "base", "ref")),
             ("created_at", datetime(entry, "created_at")),
             ("closed_at", datetime(entry, "closed_at")),

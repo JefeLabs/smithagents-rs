@@ -6,8 +6,9 @@
 //! could start a line of its own, reorder the words around it, or draw
 //! nothing at all, so that a label reads as blank or as another one. The
 //! daemon refuses a manifest's text that holds one, and every text the daemon
-//! and the app show takes [`line`]'s form (the app's record detail keeps line
-//! breaks, by the same rule).
+//! and the app show takes [`line`]'s form, or [`keep_lines`]'s where a text
+//! keeps its line breaks (the app's record detail, the seed of an intent made
+//! from a record).
 
 /// Whether `c` is hidden: a control character (tabs and line breaks among
 /// them), or one that draws nothing, or nothing but a blank, or reorders or
@@ -51,17 +52,47 @@ pub fn hidden(c: char) -> bool {
         )
 }
 
+/// `text` with its line breaks kept and nothing else [`hidden`]: `\n`,
+/// `\r\n`, a lone `\r`, U+2028 and U+2029 each become one `\n`, and every
+/// other hidden character becomes a space, as in a [`line`]. Nothing is
+/// trimmed, collapsed or cut, and the whole text is read: a caller bounds
+/// it.
+pub fn keep_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            c if hidden(c) => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// What a cut [`line`] ends with.
 pub const ELLIPSIS: char = '…';
+
+/// The most characters of a text `line` reads, whatever they are.
+pub const MAX_READ_CHARS: usize = 65_536;
 
 /// `text` as one line: each [`hidden`] character a space, each run of white
 /// space one space, trimmed, and cut to `max` characters, the last of them
 /// [`ELLIPSIS`] when cut.
 ///
 /// It reads no further into `text` than the first character it does not
-/// keep, so a long text costs what is kept of it, not its length. (A run of
-/// white space is read to its end: only what follows it says whether the
-/// line goes on.)
+/// keep, so a long text costs what is kept of it, not its length, and never
+/// more than [`MAX_READ_CHARS`] characters, whatever they are. A run of
+/// white space or hidden characters, which only what follows it could end,
+/// is read up to that bound: a text that goes on past it is cut there as at
+/// `max`, what was kept and then [`ELLIPSIS`], so one whose first
+/// [`MAX_READ_CHARS`] characters show nothing reads as `…`. As at `max`, it
+/// reads the one character after them that says the text goes on, so a
+/// text of exactly [`MAX_READ_CHARS`] characters is not cut.
 pub fn line(text: &str, max: usize) -> String {
     line_of(text.chars(), max)
 }
@@ -74,19 +105,17 @@ fn line_of(chars: impl Iterator<Item = char>, max: usize) -> String {
     // A run of white space lies between the last kept character and the
     // next one; it is dropped at the start and at the end.
     let mut space = false;
-    for c in chars {
+    for (read, c) in chars.enumerate() {
+        if read == MAX_READ_CHARS {
+            // The text goes on past what is read of it.
+            return cut(out, kept, max);
+        }
         if hidden(c) || c.is_whitespace() {
             space = kept > 0;
             continue;
         }
         if kept + usize::from(space) + 1 > max {
-            // The line is longer than `max`: keep `max - 1` and the ellipsis.
-            if kept == max && max > 0 {
-                out.pop();
-            }
-            out.truncate(out.trim_end().len());
-            out.push(ELLIPSIS);
-            return out;
+            return cut(out, kept, max);
         }
         if space {
             out.push(' ');
@@ -96,6 +125,17 @@ fn line_of(chars: impl Iterator<Item = char>, max: usize) -> String {
         out.push(c);
         kept += 1;
     }
+    out
+}
+
+/// `out`, which holds `kept` characters of a line longer than `max`, cut:
+/// at most `max - 1` of them, any trailing space dropped, and the ellipsis.
+fn cut(mut out: String, kept: usize, max: usize) -> String {
+    if kept == max && max > 0 {
+        out.pop();
+    }
+    out.truncate(out.trim_end().len());
+    out.push(ELLIPSIS);
     out
 }
 
@@ -166,6 +206,42 @@ mod tests {
     }
 
     #[test]
+    fn a_text_keeps_its_line_breaks_and_nothing_else_hidden() {
+        // Each kind of line break is one `\n`; a lone `\r` too.
+        assert_eq!(
+            keep_lines("a\r\nb\rc\nd\u{2028}e\u{2029}f"),
+            "a\nb\nc\nd\ne\nf"
+        );
+        assert_eq!(keep_lines("\r\r\n\n"), "\n\n\n");
+        // Every other hidden character is a space: nothing is trimmed,
+        // collapsed or cut.
+        assert_eq!(
+            keep_lines("\t x\u{0}\u{1b}[0m\u{202e}y\u{200b}z\u{feff}\u{85}"),
+            "  x  [0m y z  "
+        );
+        assert_eq!(keep_lines("  a  \n\n  "), "  a  \n\n  ");
+        assert_eq!(keep_lines(""), "");
+        assert_eq!(keep_lines("plain é 😀"), "plain é 😀");
+        for &(first, last) in RANGES {
+            for c in [first, last] {
+                let expected = if matches!(c, '\u{2028}' | '\u{2029}') {
+                    "\n"
+                } else {
+                    " "
+                };
+                assert_eq!(keep_lines(&c.to_string()), expected, "{c:?}");
+            }
+        }
+        for c in ('\u{0}'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
+            let expected = if matches!(c, '\n' | '\r') { "\n" } else { " " };
+            assert_eq!(keep_lines(&c.to_string()), expected, "{c:?}");
+        }
+        // A joined emoji loses its joiner and its variation selector, as a
+        // line does.
+        assert_eq!(keep_lines("👩\u{200d}💻 ❤\u{fe0f}"), "👩 💻 ❤ ");
+    }
+
+    #[test]
     fn a_long_line_is_cut_with_an_ellipsis() {
         assert_eq!(line("abcd", 4), "abcd");
         assert_eq!(line("abcde", 4), "abc…");
@@ -194,5 +270,30 @@ mod tests {
         assert_eq!(shown.chars().count(), 4096);
         assert!(shown.ends_with(ELLIPSIS));
         assert_eq!(read, 4097);
+    }
+
+    #[test]
+    fn a_megabyte_of_spaces_or_zero_width_characters_is_not_read_to_its_end() {
+        for filler in [" ", "\u{200b}"] {
+            let text = filler.repeat(1 << 20);
+            let mut read = 0usize;
+            let shown = line_of(text.chars().inspect(|_| read += 1), 128);
+            assert_eq!(shown, "…", "{filler:?}");
+            assert_eq!(read, MAX_READ_CHARS + 1, "{filler:?}");
+        }
+        // What was kept, then the ellipsis.
+        let text = format!("x{}", " ".repeat(1 << 20));
+        let mut read = 0usize;
+        assert_eq!(line_of(text.chars().inspect(|_| read += 1), 128), "x…");
+        assert_eq!(read, MAX_READ_CHARS + 1);
+        // At `max` as well, the ellipsis takes the last place.
+        let text = format!("abcd{}", " ".repeat(1 << 20));
+        assert_eq!(line(&text, 4), "abc…");
+        // Exactly MAX_READ_CHARS characters: not cut.
+        assert_eq!(line(&" ".repeat(MAX_READ_CHARS), 128), "");
+        let whole = "x".repeat(MAX_READ_CHARS);
+        assert_eq!(line(&whole, MAX_READ_CHARS), whole);
+        let text = format!("{}y", " ".repeat(MAX_READ_CHARS - 1));
+        assert_eq!(line(&text, 128), "y");
     }
 }

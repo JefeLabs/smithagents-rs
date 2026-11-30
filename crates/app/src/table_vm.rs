@@ -1,8 +1,9 @@
 //! What the table of a plugin's tool shows and asks the daemon for: its
 //! columns ([`columns`]), the cell of each value by its type ([`cell`],
-//! [`child_cells`]), the address a link cell may open ([`cell_link`]), and
-//! [`TableModel`], which holds the pages read for one query and says what to
-//! read next.
+//! [`child_cells`]), the address a link cell may open ([`cell_link`]), the
+//! Sort menu's entries and its button's name ([`sort_entries`],
+//! [`sort_name`]), and [`TableModel`], which holds the pages read for one
+//! query and says what to read next.
 //!
 //! Every value in a record is text a plugin controls. A cell shows it on one
 //! line, cleaned as the rail cleans what a plugin says (each control
@@ -174,6 +175,111 @@ fn column(key: &str, fields: &[FieldInfo]) -> ColumnVm {
 /// The first field declared under `key`.
 fn field<'f>(fields: &'f [FieldInfo], key: &str) -> Option<&'f FieldInfo> {
     fields.iter().find(|field| field.key == key)
+}
+
+// ---- The Sort menu -------------------------------------------------------------
+
+/// The label of the button that opens the Sort menu, at the end of the
+/// filter bar.
+pub const SORT_LABEL: &str = "Sort";
+/// The most sortable columns the Sort menu lists: a view has at most 16 columns
+/// (`plugin-protocol/src/views.rs:18`), and the app does not count on it.
+pub const MAX_SORT_COLUMNS: usize = 16;
+
+/// The guide's words for the two ways a column sorts.
+const DESCENDING: &str = "descending";
+const ASCENDING: &str = "ascending";
+const DIRS: [&str; 2] = ["desc", "asc"];
+
+/// What a Sort menu entry, or a click on a header, sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortChoice {
+    /// By the sortable column at `col` of the view's columns; `dir` is "desc" or "asc".
+    Column { col: usize, dir: &'static str },
+    /// The view's own sort.
+    ViewSort,
+}
+
+/// One entry of the Sort menu: what choosing it sets, its text (which is
+/// also its name), and whether it is the sort in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortEntryVm {
+    pub choice: SortChoice,
+    pub text: String,
+    pub checked: bool,
+}
+
+/// The guide's word for `dir`: "asc" is ascending, and anything else
+/// descending, as a manifest's sort without a direction is.
+fn dir_text(dir: &str) -> &'static str {
+    if dir == "asc" {
+        ASCENDING
+    } else {
+        DESCENDING
+    }
+}
+
+/// "<label>, descending" (or "ascending"), the label of `sort`'s key as
+/// [`columns`] reads it.
+fn sort_text(sort: &SortInfo, fields: &[FieldInfo]) -> String {
+    format!(
+        "{}, {}",
+        column(&sort.by, fields).label,
+        dir_text(&sort.dir)
+    )
+}
+
+/// For each sortable column of `columns`, in the view's order (the first MAX_SORT_COLUMNS),
+/// "<label>, descending" then "<label>, ascending"; then "The view's own sort (<label>,
+/// descending)" (or "ascending"), the view's sort said as `sort_name` says one. Exactly one is
+/// checked, the current one: the last while `sort` is `view_sort`, else the first that is
+/// `sort`. No sortable column: no entry at all.
+pub fn sort_entries(
+    columns: &[ColumnVm],
+    sort: &SortInfo,
+    view_sort: &SortInfo,
+    fields: &[FieldInfo],
+) -> Vec<SortEntryVm> {
+    let own = sort == view_sort;
+    let mut checked = false;
+    let mut entries: Vec<SortEntryVm> = Vec::new();
+    let sortable = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.sortable)
+        .take(MAX_SORT_COLUMNS);
+    for (col, column) in sortable {
+        for dir in DIRS {
+            let current = !own && !checked && column.key == sort.by && dir == sort.dir;
+            checked |= current;
+            entries.push(SortEntryVm {
+                choice: SortChoice::Column { col, dir },
+                text: format!("{}, {}", column.label, dir_text(dir)),
+                checked: current,
+            });
+        }
+    }
+    if entries.is_empty() {
+        return entries;
+    }
+    entries.push(SortEntryVm {
+        choice: SortChoice::ViewSort,
+        text: format!("The view's own sort ({})", sort_text(view_sort, fields)),
+        checked: own,
+    });
+    entries
+}
+
+/// The Sort button's tooltip and accessible name: "Sort: <label>, descending" (or
+/// "ascending"), then " (the view's own sort)" while `sort` is `view_sort`; <label> is the
+/// key's label as `columns` reads it.
+pub fn sort_name(sort: &SortInfo, view_sort: &SortInfo, fields: &[FieldInfo]) -> String {
+    let name = format!("{SORT_LABEL}: {}", sort_text(sort, fields));
+    if sort == view_sort {
+        format!("{name} (the view's own sort)")
+    } else {
+        name
+    }
 }
 
 /// What one cell draws.

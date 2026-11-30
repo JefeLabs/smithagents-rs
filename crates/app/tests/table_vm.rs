@@ -1,8 +1,8 @@
 //! The table a plugin's tool shows, without a window: its columns and the
 //! cell of each value by its type (every value is text a plugin controls,
-//! so each is cleaned, bounded and total), the pages it asks the daemon for,
-//! its refreshes, the children of an expanded row, and the cap of 2,000
-//! records. Sorting and filtering happen in the daemon: the table only
+//! so each is cleaned, bounded and total), the Sort menu's entries and its
+//! button's name, the pages it asks the daemon for, its refreshes, the
+//! children of an expanded row, and the cap of 2,000 records. Sorting and filtering happen in the daemon: the table only
 //! carries the query.
 
 mod common;
@@ -11,14 +11,14 @@ use chrono::{DateTime, Utc};
 use common::tools::{github_status, item, page};
 use serde_json::{json, Map, Value};
 use smithagents_app::table_vm::{
-    cell, cell_link, child_cell, child_cells, columns, figure_text, tone_token, web_address, Cell,
-    CellKind, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef, TableModel, CAP_TEXT,
-    CHILDREN_CAP_TEXT, CHILDREN_LIMIT, CHILDREN_NONE_TEXT, LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS,
-    MAX_EXPANDED, MAX_ROWS, NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE,
-    TRY_AGAIN_LABEL,
+    cell, cell_link, child_cell, child_cells, columns, figure_text, sort_entries, sort_name,
+    tone_token, web_address, Cell, CellKind, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
+    SortChoice, TableModel, CAP_TEXT, CHILDREN_CAP_TEXT, CHILDREN_LIMIT, CHILDREN_NONE_TEXT,
+    LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS, MAX_EXPANDED, MAX_ROWS, MAX_SORT_COLUMNS,
+    NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE, SORT_LABEL, TRY_AGAIN_LABEL,
 };
 use smithagents_client::PluginItemsParams;
-use smithagents_core::plugin::{FieldInfo, ResourceItem, ViewInfo};
+use smithagents_core::plugin::{FieldInfo, ResourceItem, SortInfo, ViewInfo};
 
 fn t(at: &str) -> DateTime<Utc> {
     at.parse().unwrap()
@@ -804,6 +804,180 @@ fn a_reset_sort_goes_back_to_the_views_sort() {
     assert_eq!(reset.params.after, None);
     assert_eq!(table.query().sort, issues_view().sort);
     assert!(table.records().is_empty());
+}
+
+// ---- The Sort menu -------------------------------------------------------------
+
+#[test]
+fn the_sort_menu_lists_each_way_of_each_sortable_column_and_the_views_own() {
+    // The issues view's columns: title, comments and updated_at are
+    // sortable (columns 1, 5 and 6).
+    let fields = issue_fields();
+    let cols = columns(&keys(&issues_view()), &fields);
+    let view_sort = SortInfo {
+        by: "updated_at".into(),
+        dir: "desc".into(),
+    };
+    let entries = |sort: &SortInfo| {
+        sort_entries(&cols, sort, &view_sort, &fields)
+            .into_iter()
+            .map(|e| (e.choice, e.text, e.checked))
+            .collect::<Vec<_>>()
+    };
+    use SortChoice::{Column, ViewSort};
+    assert_eq!(
+        entries(&view_sort),
+        [
+            (
+                Column {
+                    col: 1,
+                    dir: "desc"
+                },
+                "Title, descending".into(),
+                false
+            ),
+            (
+                Column { col: 1, dir: "asc" },
+                "Title, ascending".into(),
+                false
+            ),
+            (
+                Column {
+                    col: 5,
+                    dir: "desc"
+                },
+                "Comments, descending".into(),
+                false
+            ),
+            (
+                Column { col: 5, dir: "asc" },
+                "Comments, ascending".into(),
+                false
+            ),
+            (
+                Column {
+                    col: 6,
+                    dir: "desc"
+                },
+                "Updated, descending".into(),
+                false
+            ),
+            (
+                Column { col: 6, dir: "asc" },
+                "Updated, ascending".into(),
+                false
+            ),
+            (
+                ViewSort,
+                "The view's own sort (Updated, descending)".into(),
+                true
+            ),
+        ]
+    );
+    let by_comments = SortInfo {
+        by: "comments".into(),
+        dir: "asc".into(),
+    };
+    let checked: Vec<_> = entries(&by_comments)
+        .into_iter()
+        .filter(|e| e.2)
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(
+        checked,
+        [Column { col: 5, dir: "asc" }],
+        "exactly one, the current one"
+    );
+    assert_eq!(
+        sort_name(&view_sort, &view_sort, &fields),
+        "Sort: Updated, descending (the view's own sort)"
+    );
+    assert_eq!(
+        sort_name(&by_comments, &view_sort, &fields),
+        "Sort: Comments, ascending"
+    );
+    // The view's own sort is said by its key's label, a column or not.
+    let by_created = SortInfo {
+        by: "created_at".into(),
+        dir: "asc".into(),
+    };
+    let own = sort_entries(&cols, &by_created, &by_created, &fields);
+    assert_eq!(
+        (
+            own.last().unwrap().text.as_str(),
+            own.last().unwrap().checked
+        ),
+        ("The view's own sort (Created, ascending)", true)
+    );
+    assert_eq!(own.iter().filter(|e| e.checked).count(), 1);
+
+    // No sortable column: no entry at all.
+    let unsortable = columns(
+        &["reference".into(), "status".into(), "url".into()],
+        &fields,
+    );
+    assert_eq!(
+        sort_entries(&unsortable, &view_sort, &view_sort, &fields),
+        []
+    );
+
+    // Twenty sortable columns: the first 16, twice each, then the view's
+    // own (33 entries).
+    let many: Vec<FieldInfo> = (0..20)
+        .map(|n| FieldInfo {
+            sortable: true,
+            ..field(&format!("n{n:02}"), &format!("Number {n}"), "number")
+        })
+        .collect();
+    let many_keys: Vec<String> = many.iter().map(|f| f.key.clone()).collect();
+    let listed = sort_entries(&columns(&many_keys, &many), &view_sort, &view_sort, &many);
+    assert_eq!(listed.len(), 2 * MAX_SORT_COLUMNS + 1);
+    assert_eq!(listed.len(), 33);
+    assert_eq!(
+        listed[31].choice,
+        Column {
+            col: 15,
+            dir: "asc"
+        }
+    );
+    assert_eq!(listed[31].text, "Number 15, ascending");
+    assert_eq!(listed[32].choice, ViewSort);
+
+    // A sortable field whose label is 300 characters with a zero-width
+    // space in it: its entries and the name hold it as `columns` shows it,
+    // cut to 128 characters, the space a plain one.
+    let mut long_fields = issue_fields();
+    long_fields.push(FieldInfo {
+        sortable: true,
+        ..field(
+            "long",
+            &format!("{}\u{200b}{}", "a".repeat(100), "b".repeat(199)),
+            "text",
+        )
+    });
+    let long_cols = columns(&["long".into()], &long_fields);
+    let shown = long_cols[0].label.clone();
+    assert_eq!(shown.chars().count(), 128);
+    assert!(
+        shown.starts_with(&format!("{} b", "a".repeat(100))),
+        "{shown}"
+    );
+    assert!(shown.ends_with('…'));
+    let by_long = SortInfo {
+        by: "long".into(),
+        dir: "desc".into(),
+    };
+    let listed = sort_entries(&long_cols, &by_long, &view_sort, &long_fields);
+    assert_eq!(
+        (listed[0].text.clone(), listed[0].checked),
+        (format!("{shown}, descending"), true)
+    );
+    assert_eq!(listed[1].text, format!("{shown}, ascending"));
+    assert_eq!(
+        sort_name(&by_long, &view_sort, &long_fields),
+        format!("Sort: {shown}, descending")
+    );
+    assert_eq!(SORT_LABEL, "Sort");
 }
 
 #[test]

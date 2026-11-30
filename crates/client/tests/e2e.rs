@@ -602,6 +602,92 @@ async fn failed_turn_marks_agent_dead_then_resume_works() {
     .await;
 }
 
+#[tokio::test]
+async fn an_agent_starts_from_a_local_branch_and_nothing_runs() {
+    use smithagents_core::agent::RepoMatch;
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        // An identity no repository of the daemon names.
+        assert_eq!(
+            client
+                .repo_match("github.com/octo-org/nobody", "main")
+                .await
+                .unwrap(),
+            RepoMatch {
+                repo_id: None,
+                branch_exists: false
+            }
+        );
+
+        // The remote is made up and never contacted.
+        let repo_dir = home.scratch().join("repo");
+        init_repo(&repo_dir);
+        git(
+            &repo_dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:octo-org/widgets.git",
+            ],
+        );
+        git(&repo_dir, &["branch", "feat/x"]);
+        git(&repo_dir, &["checkout", "-q", "feat/x"]);
+        git(
+            &repo_dir,
+            &["commit", "-q", "--allow-empty", "-m", "feat x"],
+        );
+        git(&repo_dir, &["checkout", "-q", "main"]);
+        let repo = client
+            .add_repo(&repo_dir, AddSourceControl::Git)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .repo_match("github.com/octo-org/widgets", "feat/x")
+                .await
+                .unwrap(),
+            RepoMatch {
+                repo_id: Some(repo.id),
+                branch_exists: true
+            }
+        );
+
+        let agent = client
+            .create_agent_from_branch(repo.id, "feat/x")
+            .await
+            .unwrap();
+        let branch = agent.branch.as_deref().unwrap();
+        assert!(branch.starts_with("agent/"), "{branch}");
+        assert_eq!(agent.state, AgentState::Idle);
+        assert_eq!(
+            git(&repo_dir, &["rev-parse", &format!("refs/heads/{branch}")]),
+            git(&repo_dir, &["rev-parse", "refs/heads/feat/x"])
+        );
+        assert_ne!(
+            git(&repo_dir, &["rev-parse", "refs/heads/feat/x"]),
+            git(&repo_dir, &["rev-parse", "refs/heads/main"])
+        );
+        match client.create_agent_from_branch(repo.id, "gone").await {
+            Err(smithagents_client::ClientError::Api { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (409, "branch_not_found"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // The agent is idle and was sent nothing: its program never ran.
+        assert!(chat(&client, agent.id).await.is_empty());
+        assert!(
+            !fake.args_file.exists(),
+            "the agent program ran; daemon log:\n{}",
+            home.log()
+        );
+    })
+    .await;
+}
+
 /// Bounds the smoke run as a whole; a real turn can take a while.
 const SMOKE_DEADLINE: Duration = Duration::from_secs(300);
 

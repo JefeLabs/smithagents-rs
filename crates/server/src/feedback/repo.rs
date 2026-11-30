@@ -214,8 +214,11 @@ async fn commit_in_worktree(
     if name_taken(root, &base, placement).await? {
         return Err(FeedbackError::NameTaken);
     }
+    // Read once for the commands that write: the worktree, the commit and
+    // the branch.
+    let hooks = git::HooksOff::read(root).await;
     worktree.registered.store(true, Ordering::SeqCst);
-    git::add_detached_worktree(root, dir, &base, &lock_reason())
+    git::add_detached_worktree(root, dir, &base, &lock_reason(), &hooks)
         .await
         .map_err(git_failed(WORKTREE_STEP))?;
 
@@ -226,7 +229,7 @@ async fn commit_in_worktree(
         "docs(issues): {}\n\n{FEEDBACK_ID_TRAILER}: {id}",
         one_line(title)
     );
-    let commit = git::commit_paths(dir, &paths, &message)
+    let commit = git::commit_paths(dir, &paths, &message, &hooks)
         .await
         .map_err(|e| match e {
             CommitError::IdentityMissing => FeedbackError::GitIdentityMissing,
@@ -238,7 +241,7 @@ async fn commit_in_worktree(
             CommitError::Io(e) if e.kind() == io::ErrorKind::InvalidInput => unsafe_name(),
             CommitError::Io(e) => git_not_run(COMMIT_STEP, &e),
         })?;
-    create_branch(root, worktree, &placement.branch, &commit).await?;
+    create_branch(root, worktree, &placement.branch, &commit, &hooks).await?;
     Ok(commit)
 }
 
@@ -250,6 +253,7 @@ async fn create_branch(
     worktree: &TempWorktree,
     branch: &str,
     commit: &str,
+    hooks: &git::HooksOff,
 ) -> Result<(), FeedbackError> {
     let refs = git::common_dir(root)
         .await
@@ -262,7 +266,7 @@ async fn create_branch(
         path: lock,
         commit: commit.to_string(),
     });
-    let created = git::create_branch(root, branch, commit).await;
+    let created = git::create_branch(root, branch, commit, hooks).await;
     let lock = worktree.take_branch_lock();
     let failure = match created {
         Ok(()) => return Ok(()),

@@ -489,6 +489,12 @@ pub struct ResourceDecl {
 }
 
 impl ResourceDecl {
+    /// Whether `kind` is a resource kind a manifest may declare:
+    /// `^[a-z][a-z0-9_-]{0,63}$`.
+    pub fn is_valid_kind(kind: &str) -> bool {
+        is_plain_name(kind)
+    }
+
     /// The declared field `key`. The members every item has
     /// ([`BUILT_IN_FIELDS`]) are never declared.
     pub fn field(&self, key: &str) -> Option<&FieldDecl> {
@@ -676,7 +682,7 @@ pub enum ManifestError {
     UnknownCommand { key: String, command: String },
     /// Names the field only (with keys already checked): the refused text is
     /// file text.
-    #[error("{field} must be 1 to {max} characters with no control characters")]
+    #[error("{field} must be 1 to {max} characters with no hidden characters")]
     BadText { field: String, max: usize },
     #[error("resource {resource:?}: field key {field:?}: use a lower-case letter, then up to 63 lower-case letters, digits or '_'")]
     BadFieldKey { resource: String, field: String },
@@ -771,7 +777,7 @@ pub enum ManifestError {
     #[error("view {view:?}: where: {error}")]
     BadFilter { view: String, error: FilterError },
     /// Names the view only: the refused text is file text.
-    #[error("view {view:?}: where holds a text that is blank or has a control, line separator or direction character")]
+    #[error("view {view:?}: where holds a text that is blank or has a hidden character")]
     BadFilterText { view: String },
     #[error("view {view:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
     FilterTooLong { view: String },
@@ -846,7 +852,7 @@ impl ManifestError {
                 "a secret names a command the plugin does not declare"
             }
             ManifestError::BadText { .. } => {
-                "a name, label, value or help text is empty, too long or holds control characters"
+                "a name, label, value or help text is empty, too long or holds hidden characters"
             }
             ManifestError::BadFieldKey { .. } => "a field key is not valid",
             ManifestError::ReservedFieldKey { .. } => {
@@ -907,7 +913,7 @@ impl ManifestError {
             }
             ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
             ManifestError::BadFilterText { .. } => {
-                "a view's preset filter holds blank text or control characters"
+                "a view's preset filter holds blank text or hidden characters"
             }
             ManifestError::FilterTooLong { .. } => {
                 "a view's preset filter is longer than 4096 bytes as compact JSON"

@@ -20,12 +20,61 @@
 //! Anything else of a record, links that are not web addresses among them,
 //! is drawn as text and opens nothing.
 //!
+//! **What it offers.** Under the fields and `Other fields`, a row of what
+//! the pane can do with the record ([`host_actions`]). Each button asks
+//! first, in an alert dialog in the app's own words: Cancel has the focus
+//! and is what Enter does, Escape cancels too, and only the question's
+//! confirm button sends the request, for what the question named when the
+//! button was pressed, whatever is selected by then. A press asks only about
+//! the record its button was drawn for. However the question closes, the
+//! focus goes back to the button. While a request waits (at most the
+//! shell's command timeout) every action's button is disabled, the waiting
+//! one loading: one at a time. A refusal is a notification; so is no answer,
+//! or a connection that drops while it waits, which also says that what was
+//! asked for may still be made.
+//!
+//! - For a ticket, "Create an intent from this…" ([`create_intent_question`]):
+//!   a ticket may have been written by someone else, and the intent has a
+//!   model read it, and a repository. A ticket that names its repository is
+//!   sent with none, so the daemon makes the intent in that one or refuses;
+//!   one that names none goes to the repository the create screen would
+//!   preselect, which the question names ([`ticket_repo`]). The answer
+//!   opens the Intents pane on the new intent while the pane still shows
+//!   that record; an owner who went elsewhere is not pulled away, and a
+//!   notification says the intent is in the Intents list.
+//! - For a record with a repository and a branch (a pull request, a branch),
+//!   "Start an agent from this branch…" ([`start_agent_question`]): what is
+//!   checked out is the owner's local branch of that name as it is, its
+//!   files may be someone else's, and once the agent is sent a message they
+//!   can instruct it, on the machine the Workspace's daemon runs on. Once
+//!   such a record has stayed the one shown for [`MATCH_REST`] (a selection
+//!   the keys move on sooner, or a right dock that shows something else by
+//!   then, asks nothing), the pane asks the daemon once (`repo_match`)
+//!   whether a source repository of this Workspace has that local branch,
+//!   and the button is drawn only once it says so, for that record as it is
+//!   shown. Any other answer draws no button and says nothing, and is not
+//!   asked again until the record is shown anew or changes, unless no
+//!   answer of the daemon's came (no link, a link error, no answer in time):
+//!   that one is asked again when the connection returns. A match is never
+//!   used for another record, nor for a newer copy whose repository or
+//!   branch changed. "Start agent" asks for an idle agent on a new branch
+//!   cut from that branch, in the repository the match named: nothing is
+//!   fetched and no message is sent. The status says the agent was created;
+//!   while the pane still shows that record its chat opens, as soon as the
+//!   model has the agent, and otherwise (also when the owner moved on before
+//!   the model had it) a notification says it is in the Agents list.
+//!
+//! The actions are in the `actions` module.
+//!
 //! The pane reads the record at every render, so a newer copy
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
 //! out again only when the record, its fields or the time offset change.
 
+mod actions;
+
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::FixedOffset;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,8 +90,15 @@ use gpui_kit::{
 use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
+use self::actions::{Creating, Match, Opening};
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
+};
+use crate::model::Connection;
+// For the links of the module's doc.
+#[cfg(doc)]
+use crate::record_actions_vm::{
+    create_intent_question, host_actions, start_agent_question, ticket_repo,
 };
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
@@ -57,7 +113,28 @@ pub const RECORD_TITLE_ID: &str = "record-title";
 pub const RECORD_OTHER_ID: &str = "record-other";
 /// Element id of the other fields' JSON, while shown.
 pub const RECORD_OTHER_TEXT_ID: &str = "record-other-text";
+/// Element id of the row of the record's host actions, under the fields
+/// and `Other fields`.
+pub const RECORD_ACTIONS_ID: &str = "record-actions";
+/// The text of the pane's notification (a `Label`), as the agents pane's
+/// `NOTICE_ID`.
+pub const RECORD_NOTICE_ID: &str = "record-notice";
+/// The question's title, text and buttons.
+pub const CREATE_INTENT_TITLE_ID: &str = "record-create-intent-title";
+pub const CREATE_INTENT_DESCRIPTION_ID: &str = "record-create-intent-description";
+pub const CREATE_INTENT_CANCEL_ID: &str = "record-create-intent-cancel";
+pub const CREATE_INTENT_CONFIRM_ID: &str = "record-create-intent-confirm";
+/// The start's question: its title, text and buttons.
+pub const START_AGENT_TITLE_ID: &str = "record-start-agent-title";
+pub const START_AGENT_DESCRIPTION_ID: &str = "record-start-agent-description";
+pub const START_AGENT_CANCEL_ID: &str = "record-start-agent-cancel";
+pub const START_AGENT_CONFIRM_ID: &str = "record-start-agent-confirm";
 const RECORD_SCROLL_ID: &str = "record-scroll";
+
+/// How long a record that offers a start stays the record shown before the
+/// pane asks the daemon its match: a selection that moves on sooner, as the
+/// arrow keys move it over rows, asks nothing.
+pub const MATCH_REST: Duration = Duration::from_millis(250);
 
 /// The row of one field: its label and its value, named `<Label>: <value>`.
 pub fn record_field_id(key: &str) -> ElementId {
@@ -127,13 +204,31 @@ pub(crate) struct RecordPanel {
     /// The focus of each field's link, by the field's key: a tab stop of
     /// its own, so the focus a person moves to it can be seen.
     link_focus: HashMap<String, FocusHandle>,
+    /// The focus of "Create an intent from this…", which its question gives
+    /// back when it closes.
+    create_focus: FocusHandle,
+    /// The focus of "Start an agent from this branch…", which its question
+    /// gives back when it closes.
+    start_focus: FocusHandle,
+    /// The create or the start in flight, if any: one at a time.
+    creating: Option<Creating>,
+    /// What the daemon is asked, once the record shown has rested, or was
+    /// asked of it, whether a source repository has its branch, and its
+    /// answer: at most one, for that record as it is shown.
+    matched: Option<Match>,
+    /// An agent started from the record shown, whose chat opens as soon as
+    /// the model has it, while the pane still shows that record.
+    opening: Option<Opening>,
+    /// The connection as last seen, to notice it dropping.
+    connection: Connection,
     _observe: Subscription,
 }
 
 impl RecordPanel {
     pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&state, |_, _, cx| cx.notify());
+        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
         Self {
+            connection: state.read(cx).model().connection(),
             state,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -141,8 +236,45 @@ impl RecordPanel {
             other_open: false,
             drawn: None,
             link_focus: HashMap::new(),
+            create_focus: cx.focus_handle(),
+            start_focus: cx.focus_handle(),
+            creating: None,
+            matched: None,
+            opening: None,
             _observe: observe,
         }
+    }
+
+    /// Redraws; when the connection drops while a create or a start waits,
+    /// gives the wait up: its answer may never come (and a started agent's
+    /// chat not opened yet is not opened). When it returns, drops a match
+    /// that drew nothing for want of an answer, so it is asked again. Drops
+    /// a match that is no longer for the selected record as it is, and
+    /// opens a started agent's chat once the model has the agent.
+    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
+        let connection = self.state.read(cx).model().connection();
+        let dropped =
+            self.connection == Connection::Connected && connection != Connection::Connected;
+        let returned =
+            self.connection != Connection::Connected && connection == Connection::Connected;
+        self.connection = connection;
+        if returned {
+            self.drop_unanswered_match();
+        }
+        if dropped {
+            if let Some(give_up) = self
+                .creating
+                .as_mut()
+                .and_then(|creating| creating.give_up.take())
+            {
+                tracing::warn!("the connection dropped while a command waited");
+                let _ = give_up.send(());
+            }
+            self.opening = None;
+        }
+        self.drop_stale_match(cx);
+        self.open_started(None, cx);
+        cx.notify();
     }
 
     /// The selected record's detail, worked out again only when the
@@ -347,8 +479,9 @@ impl Focusable for RecordPanel {
 }
 
 impl Render for RecordPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let detail = self.detail(cx);
+        self.keep_match(window, cx);
         let native = self.state.read(cx).shared_native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let paint = Paint {
@@ -428,6 +561,7 @@ impl Render for RecordPanel {
                     )
                 })
         });
+        let actions = self.actions_row(&drawn.record, &drawn.fields, cx);
         frame.child(
             v_flex()
                 .id(RECORD_SCROLL_ID)
@@ -445,7 +579,8 @@ impl Render for RecordPanel {
                         .pb_2(),
                 )
                 .children(rows)
-                .children(other),
+                .children(other)
+                .children(actions),
         )
     }
 }

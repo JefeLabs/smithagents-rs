@@ -865,8 +865,7 @@ async fn an_idea_goes_from_feedback_to_a_draft_pull_request() {
     .await
     .unwrap();
     let package = opened
-        .origin
-        .as_ref()
+        .feedback_origin()
         .and_then(|origin| origin.idea.as_ref())
         .expect("an idea package");
     assert!(

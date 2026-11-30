@@ -423,6 +423,20 @@ fn names_labels_and_help_are_plain_short_text() {
 }
 
 #[test]
+fn a_refused_text_is_said_to_hold_hidden_characters() {
+    // A zero-width space is no control character, and is refused all the same.
+    let text = with(
+        "",
+        "[[resources]]\nkind = \"issue\"\nlabel = \"Issues\"\ninterval_secs = 300\n\n\
+         [[tools]]\nid = \"issues\"\nlabel = \"Iss\\u200bues\"\nresource = \"issue\"\n",
+    );
+    let e = err(&text);
+    assert_eq!(e, bad_text("tool \"issues\" label", 128));
+    assert!(e.to_string().contains("hidden characters"), "{e}");
+    assert!(e.rule().contains("hidden characters"), "{}", e.rule());
+}
+
+#[test]
 fn a_bad_text_error_never_quotes_the_text() {
     let text = COMMANDS_SAMPLE.replace("name = \"GitHub\"", "name = \"SECRET-ish\\u0007\"");
     let e = err(&text);

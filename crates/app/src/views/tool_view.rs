@@ -9,6 +9,16 @@
 //! reads its tool from the model at every render. In the bottom pane it has
 //! a Close button ([`ToolViewEvent::Close`]).
 //!
+//! On the table, Right and Left move through its rows as in a tree
+//! ([`ToolTable::right`], [`ToolTable::left`]): the frame around the table
+//! takes them before the kit's table, whose own Right and Left would select
+//! a column, and a move to another row selects it as the person's own
+//! selection, as Down does. With no row selected they do nothing. The keys
+//! read the daemon only as the pointer would: Down, End and Page Down read
+//! the next page as scrolling does; a selection that rests on a record that
+//! offers a start reads its match once (the right pane's); an expansion
+//! reads its children.
+//!
 //! The table reads its first page when the view is made, and reads again
 //! when the data revision of its resource, or of its children's resource,
 //! moves (looked at while the model is connected: the plugins a reconnect
@@ -27,6 +37,7 @@
 
 use std::collections::HashMap;
 
+use gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::label::Label;
@@ -36,8 +47,9 @@ use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window,
 };
 use smithagents_core::plugin::ToolInfo;
 
@@ -51,7 +63,7 @@ use crate::tools_vm::{
 };
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::pane_heading;
-use crate::views::tool_table::{note_line, Retry, ToolTable, TOOL_TABLE_ID};
+use crate::views::tool_table::{note_line, KeyMove, Retry, ToolTable, TOOL_TABLE_ID};
 
 /// Element id of a tool view's frame, which holds its focus.
 pub const TOOL_VIEW_ID: &str = "tool-view";
@@ -216,6 +228,33 @@ impl ToolView {
                 table.delegate_mut().changed(rows, children, cx)
             });
         }
+    }
+
+    /// Right (`right`) or Left on the table's selected row: what
+    /// [`ToolTable::right`] or [`ToolTable::left`] says, a move to another
+    /// row selected as the person's own selection, so the detail follows,
+    /// and brought into view only when it is not in view, at the nearest
+    /// edge (a child below the bottom comes in at the bottom, its parent
+    /// still in view above it). Nothing with no row selected.
+    fn row_key(&mut self, right: bool, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let Some(row) = table.selected_row() else {
+                return;
+            };
+            let moved = if right {
+                table.delegate_mut().right(row, cx)
+            } else {
+                table.delegate_mut().left(row, cx)
+            };
+            tracing::debug!(right, ?moved, "a row key on the table");
+            if let KeyMove::Select(to) = moved {
+                table.set_selected_row(to, cx);
+                table
+                    .vertical_scroll_handle
+                    .scroll_to_item(to, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+        });
     }
 }
 
@@ -383,6 +422,17 @@ impl Render for ToolView {
                     div()
                         .id(TOOL_TABLE_ID)
                         .test_support()
+                        // Before the kit's table, which is inside: its own
+                        // Right and Left select a column, even with column
+                        // selection off. They stop here.
+                        .capture_action(cx.listener(|this, _: &SelectNextColumn, _, cx| {
+                            cx.stop_propagation();
+                            this.row_key(true, cx);
+                        }))
+                        .capture_action(cx.listener(|this, _: &SelectPrevColumn, _, cx| {
+                            cx.stop_propagation();
+                            this.row_key(false, cx);
+                        }))
                         .flex_1()
                         .min_h_0()
                         .w_full()

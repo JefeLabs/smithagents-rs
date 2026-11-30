@@ -26,6 +26,19 @@
 //! menu of values, none over [`MAX_VALUE_CHARS`] characters) and as many
 //! declared ones, plus the chosen ones it does not list, and scrolls; each
 //! item is one line, cut.
+//!
+//! **Sort.** At the end of the chips' line, while the view has a sortable
+//! column, `Sort` opens a menu as a chip of values does, from the keyboard
+//! too ([`sort_entries`]: two entries for each sortable column, at most
+//! [`MAX_SORT_COLUMNS`] of them, then the view's own sort; the one in effect
+//! checked). It scrolls and is at most [`MENU_WIDTH`] wide, as a filter menu
+//! is, and each entry is one line cut with an ellipsis inside it, at every
+//! text scale ([`sort_entry_width`]). Its tooltip and name say the sort in
+//! effect ([`sort_name`]). A choice sets that sort at once through the
+//! table's [`ToolTable::sort_to`], where a click on a header ends too, and
+//! the table reads its first page again in it; choosing the entry already in
+//! effect asks nothing. The bar is drawn while it has a chip, `Reset
+//! filters` or `Sort`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,9 +51,9 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    div, px, Anchor, AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     TestSupportExt as _, WeakEntity, Window,
 };
 use serde_json::{Map, Value};
@@ -54,7 +67,10 @@ use crate::filters_vm::{
 use crate::link::LinkError;
 use crate::model::Connection;
 use crate::shell_state::ShellState;
-use crate::table_vm::LOADING_TEXT;
+// For the links of the module's doc.
+#[cfg(doc)]
+use crate::table_vm::MAX_SORT_COLUMNS;
+use crate::table_vm::{sort_entries, sort_name, SortChoice, SortEntryVm, LOADING_TEXT, SORT_LABEL};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 use crate::view_models::NOT_CONNECTED_TEXT;
@@ -98,6 +114,11 @@ pub const FILTER_EDITOR_NOTE_ID: &str = "filters-editor-note";
 pub const CHIP_WIDTH: f32 = 240.;
 /// The widest a menu is drawn; each item is cut with an ellipsis.
 const MENU_WIDTH: f32 = 320.;
+/// How much narrower than the menu a Sort menu entry is drawn
+/// ([`sort_entry_width`]), in rems: the menu's padding and an item's (4 and
+/// 8 px a side at 16 px a rem) and an item's check and gap (12 and 4 px), as
+/// the kit draws them; all of them grow with the text scale.
+const SORT_ENTRY_INSET_REMS: f32 = 2.5;
 /// The width of an input on the editor line.
 const INPUT_WIDTH: f32 = 180.;
 
@@ -121,6 +142,15 @@ pub fn filter_item_id(ix: usize) -> ElementId {
     ("filters-item", ix).into()
 }
 
+/// Element id of the `Sort` button, at the end of the chips' line. Not
+/// `filter-…`, which names a chip.
+pub const SORT_BUTTON_ID: &str = "filters-sort";
+
+/// The `ix`th entry of the open Sort menu.
+pub fn sort_item_id(ix: usize) -> ElementId {
+    ("filters-sort-item", ix).into()
+}
+
 /// What the bar tells the tool's view.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterBarEvent {
@@ -136,6 +166,9 @@ struct Editing {
     first: Entity<InputState>,
     /// The most bound, for a range.
     second: Option<Entity<InputState>>,
+    /// The texts it opened with, when it opened on the condition in effect:
+    /// a cleaned copy of it, which can read as another condition.
+    opened: Option<(String, String)>,
     _inputs: Vec<Subscription>,
 }
 
@@ -147,6 +180,17 @@ impl Editing {
             Some(second) => typed_range(&first, &second.read(cx).value()),
             None => typed_contains(&first),
         }
+    }
+
+    /// Whether it opened on the condition in effect and its inputs still
+    /// hold the texts it opened with.
+    fn unchanged(&self, cx: &App) -> bool {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let now = (
+            text(&self.first),
+            self.second.as_ref().map(text).unwrap_or_default(),
+        );
+        self.opened.as_ref() == Some(&now)
     }
 }
 
@@ -192,6 +236,8 @@ pub struct FilterBar {
     table: Entity<TableState<ToolTable>>,
     /// Each chip's focus by its key, so the focus goes back to it.
     focus: HashMap<String, FocusHandle>,
+    /// The focus of `Sort`, which its menu gives back when it closes.
+    sort_focus: FocusHandle,
     /// The chip that had the focus at the last render.
     focused: Option<String>,
     scroll: ScrollHandle,
@@ -222,6 +268,7 @@ impl FilterBar {
             state,
             table,
             focus: HashMap::new(),
+            sort_focus: cx.focus_handle(),
             focused: None,
             scroll: ScrollHandle::new(),
             editing: None,
@@ -286,6 +333,36 @@ impl FilterBar {
         if preset != self.filter(cx) {
             cx.emit(FilterBarEvent::Changed(preset));
         }
+    }
+
+    // ---- Sort -------------------------------------------------------------------
+
+    /// The Sort menu's entries as the table lists now: none while the view
+    /// has no sortable column.
+    fn sort_entries(&self, cx: &App) -> Vec<SortEntryVm> {
+        let table = self.table.read(cx).delegate();
+        sort_entries(
+            table.columns(),
+            table.query_sort(),
+            &table.view().sort,
+            table.fields(),
+        )
+    }
+
+    /// A Sort menu's choice: the table sorts so at once, as after a click
+    /// on a header. The entry already in effect asks nothing.
+    fn sort_to(&mut self, choice: SortChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let in_effect = self
+            .sort_entries(cx)
+            .iter()
+            .any(|entry| entry.checked && entry.choice == choice);
+        if in_effect {
+            tracing::debug!("the sort chosen is the one in effect; nothing is read");
+            return;
+        }
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().sort_to(choice, window, cx)
+        });
     }
 
     // ---- Menus ------------------------------------------------------------------
@@ -549,17 +626,19 @@ impl FilterBar {
             self.close_editor(window, cx);
             return;
         }
-        let (first_text, second_text) = match self.condition(key, cx) {
-            // A preset's text is the plugin's: cleaned as its chip shows it.
+        let opened = match self.condition(key, cx) {
+            // The text in effect may be a preset's, which is the plugin's:
+            // any is cleaned as its chip shows it.
             Some(Condition::Contains(text)) if editor == Editor::Contains => {
-                (shown_text(&text, MAX_CONTAINS_CHARS), String::new())
+                Some((shown_text(&text, MAX_CONTAINS_CHARS), String::new()))
             }
             Some(Condition::Range { min, max }) if editor == Editor::Range => {
                 let bound = |n: Option<f64>| n.map(|n| n.to_string()).unwrap_or_default();
-                (bound(min), bound(max))
+                Some((bound(min), bound(max)))
             }
-            _ => (String::new(), String::new()),
+            _ => None,
         };
+        let (first_text, second_text) = opened.clone().unwrap_or_default();
         let input = |placeholder: &'static str,
                      text: String,
                      window: &mut Window,
@@ -597,6 +676,7 @@ impl FilterBar {
             editor,
             first,
             second,
+            opened,
             _inputs: inputs,
         });
         cx.notify();
@@ -614,11 +694,19 @@ impl FilterBar {
     }
 
     /// `Apply` or Enter: what was typed, once it is read; else nothing
-    /// changes and the line says why.
+    /// changes and the line says why. Unchanged since it opened on the
+    /// condition in effect, it changes nothing and closes.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
         };
+        if editing.unchanged(cx) {
+            // Its text is a cleaned copy of the condition in effect, which
+            // can read as another (a run of spaces as one): that one stays.
+            self.refused = None;
+            self.close_editor(window, cx);
+            return;
+        }
         let Typed::Ready(condition) = editing.typed(cx) else {
             cx.notify();
             return;
@@ -670,17 +758,20 @@ fn sentence_case(words: &str) -> String {
 /// `role`: a choice is a group, a note a status (the arrow keys skip a
 /// note, a disabled item, so assistive technology is told it).
 fn entry_item(id: ElementId, text: String, role: Role) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, _| {
-        div()
-            .id(id.clone())
-            .role(role)
-            .test_support()
-            .aria_label(text.clone())
-            .min_w_0()
-            .text_sm()
-            .truncate()
-            .child(text.clone())
-    })
+    PopupMenuItem::element(move |_, _| entry_line(id.clone(), text.clone(), role))
+}
+
+/// What [`entry_item`] draws: `text`, on one line, cut, named by itself.
+fn entry_line(id: ElementId, text: String, role: Role) -> impl IntoElement + Styled {
+    div()
+        .id(id)
+        .role(role)
+        .test_support()
+        .aria_label(text.clone())
+        .min_w_0()
+        .text_sm()
+        .truncate()
+        .child(text)
 }
 
 /// `entries`, then `Clear`; choosing one sets `key`'s condition through
@@ -728,6 +819,38 @@ fn fill_menu(
             let _ = bar.update(cx, |bar, cx| bar.set(&key, None, cx));
         }),
     )
+}
+
+/// The widest a Sort menu entry is drawn in `window`, so a long one is cut
+/// with an ellipsis inside its item: [`MENU_WIDTH`] less
+/// [`SORT_ENTRY_INSET_REMS`] at the window's text scale. The kit's item
+/// never shrinks an entry to fit.
+fn sort_entry_width(window: &Window) -> Pixels {
+    px(MENU_WIDTH) - window.rem_size() * SORT_ENTRY_INSET_REMS
+}
+
+/// The Sort menu: `entries`, each one line, cut, named by its text, the
+/// one in effect checked; choosing one sets it through `bar`.
+fn fill_sort_menu(
+    mut menu: PopupMenu,
+    entries: Vec<SortEntryVm>,
+    bar: &WeakEntity<FilterBar>,
+) -> PopupMenu {
+    menu = menu.scrollable(true).max_w(px(MENU_WIDTH));
+    for (ix, entry) in entries.into_iter().enumerate() {
+        let (bar, choice, text) = (bar.clone(), entry.choice, entry.text);
+        let line = move |window: &mut Window, _: &mut App| {
+            entry_line(sort_item_id(ix), text.clone(), Role::Group).max_w(sort_entry_width(window))
+        };
+        menu = menu.item(
+            PopupMenuItem::element(line)
+                .checked(entry.checked)
+                .on_click(move |_, window, cx| {
+                    let _ = bar.update(cx, |bar, cx| bar.sort_to(choice, window, cx));
+                }),
+        );
+    }
+    menu
 }
 
 /// The colours the bar is drawn in, from the theme's tokens.
@@ -799,6 +922,29 @@ impl FilterBar {
                     .into_any_element()
             }
         }
+    }
+
+    /// `Sort`, named and tipped `name` (the sort in effect), which opens
+    /// the Sort menu under its right edge, at the end of the line.
+    fn sort_button(&self, name: String, cx: &mut Context<Self>) -> AnyElement {
+        let name = SharedString::from(name);
+        let bar = cx.entity().downgrade();
+        Button::new(SORT_BUTTON_ID)
+            .label(SORT_LABEL)
+            .accessibility_label(name.clone())
+            .tooltip(name)
+            .outline()
+            .small()
+            .flex_none()
+            .track_focus(&self.sort_focus)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let entries = bar
+                    .upgrade()
+                    .map(|bar| bar.read(cx).sort_entries(cx))
+                    .unwrap_or_default();
+                fill_sort_menu(menu, entries, &bar)
+            })
+            .into_any_element()
     }
 
     /// The editor line: its input or inputs, `Apply` while what is typed is
@@ -881,7 +1027,12 @@ impl Render for FilterBar {
                 differs_from_preset(table.view(), table.filter()),
             )
         };
-        if chips_now.is_empty() && !reset {
+        // `Sort` while its menu has an entry, named by the sort in effect.
+        let sort = (!self.sort_entries(cx).is_empty()).then(|| {
+            let table = self.table.read(cx).delegate();
+            sort_name(table.query_sort(), &table.view().sort, table.fields())
+        });
+        if chips_now.is_empty() && !reset && sort.is_none() {
             return div().into_any_element();
         }
         let native = self.state.read(cx).shared_native_theme();
@@ -957,7 +1108,8 @@ impl Render for FilterBar {
                                 .flex_none()
                                 .on_click(cx.listener(|bar, _, _, cx| bar.reset(cx))),
                         )
-                    }),
+                    })
+                    .children(sort.map(|name| self.sort_button(name, cx))),
             )
             .children(editor_line)
             .children(refused)

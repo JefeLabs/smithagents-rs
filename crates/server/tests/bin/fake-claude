@@ -2,6 +2,7 @@
 # Test double for the `claude` CLI. Behavior is driven by environment:
 #   FAKE_CLAUDE_FIXTURE      file to print on stdout (not on a run that printed a structured result)
 #   FAKE_CLAUDE_ARGS_FILE    overwritten each run with argv, one entry per line
+#   FAKE_CLAUDE_CWD_FILE     overwritten each run with the folder it runs in
 #   FAKE_CLAUDE_STDIN_FILE   overwritten each run with everything read from stdin
 #                            (stdin is not read at all when unset)
 #   FAKE_CLAUDE_EXIT         exit code (default 0)
@@ -33,12 +34,24 @@
 #   FAKE_CLAUDE_ENV_VALUES   names separated by spaces, for FAKE_CLAUDE_ENV_VALUES_FILE
 #   FAKE_CLAUDE_ENV_VALUES_FILE  overwritten each run with `NAME=value`, one per line, for
 #                            each of FAKE_CLAUDE_ENV_VALUES that is set, and nothing else
+#   FAKE_CLAUDE_VERSION      what `--version` alone prints, then exit 0; unset, it prints
+#                            nothing and exits 1. `--version` alone is no run: it is
+#                            answered before anything else, and records, sleeps and
+#                            prints nothing more
 # The environment of a test's agent holds what the developer's own holds, real
 # credentials among it: this script never prints the whole of it, and a test asks
 # for the value only of a variable that holds the test's own made-up value. Both
 # files go into the test's own folder.
 #
-# What the environment holds is written first, before any other branch: one that
+# `--version` alone first: it is no run, so it leaves every record of a run as it was.
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  if [ -n "$FAKE_CLAUDE_VERSION" ]; then
+    printf '%s\n' "$FAKE_CLAUDE_VERSION"
+    exit 0
+  fi
+  exit 1
+fi
+# What the environment holds is written next, before any other branch: one that
 # exits early still has it recorded. awk reads the names and values from its own
 # environment, so no value passes through the shell's words.
 if [ -n "$FAKE_CLAUDE_ENV_NAMES_FILE" ]; then
@@ -66,6 +79,9 @@ if [ -n "$FAKE_CLAUDE_ARGS_FILE" ]; then
   for a in "$@"; do
     printf '%s\n' "$a" >> "$FAKE_CLAUDE_ARGS_FILE"
   done
+fi
+if [ -n "$FAKE_CLAUDE_CWD_FILE" ]; then
+  pwd -P > "$FAKE_CLAUDE_CWD_FILE"
 fi
 if [ -n "$FAKE_CLAUDE_STDIN_FILE" ]; then
   cat > "$FAKE_CLAUDE_STDIN_FILE"

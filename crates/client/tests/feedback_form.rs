@@ -332,21 +332,26 @@ fn idea_intent() -> smithagents_core::intent::Intent {
         resolved_at: Some(at),
         last_start_error: None,
         base_branch: Some("idea/fix-the-zoom".into()),
-        origin: Some(FeedbackOrigin {
-            folder: "docs/issues/2026-11-26-fix-the-zoom".into(),
-            branch: "idea/fix-the-zoom".into(),
-            commit: "0123456789abcdef0123456789abcdef01234567".into(),
-            idea: Some(IdeaPackage {
-                explainer: true,
-                diagrams: false,
-                demo_video: false,
-                pr_url: Some("https://github.com/smithagents-test-invalid/widgets/pull/8".into()),
-                not_done: None,
-                implementation_intent_id: None,
-                pr_commit: Some("89abcdef0123456789abcdef0123456789abcdef".into()),
-                pr_pushed: true,
-            }),
-        }),
+        origin: Some(
+            FeedbackOrigin {
+                folder: "docs/issues/2026-11-26-fix-the-zoom".into(),
+                branch: "idea/fix-the-zoom".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                idea: Some(IdeaPackage {
+                    explainer: true,
+                    diagrams: false,
+                    demo_video: false,
+                    pr_url: Some(
+                        "https://github.com/smithagents-test-invalid/widgets/pull/8".into(),
+                    ),
+                    not_done: None,
+                    implementation_intent_id: None,
+                    pr_commit: Some("89abcdef0123456789abcdef0123456789abcdef".into()),
+                    pr_pushed: true,
+                }),
+            }
+            .into(),
+        ),
     }
 }
 

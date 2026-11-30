@@ -151,7 +151,7 @@ fn cut_to_bytes(mut text: String, max: usize) -> String {
 
 /// The origin and idea package of an idea intent; `NotAnIdea` otherwise.
 fn idea_of(intent: &Intent) -> Result<(&FeedbackOrigin, &IdeaPackage), FeedbackError> {
-    let origin = intent.origin.as_ref().ok_or(FeedbackError::NotAnIdea)?;
+    let origin = intent.feedback_origin().ok_or(FeedbackError::NotAnIdea)?;
     let idea = origin.idea.as_ref().ok_or(FeedbackError::NotAnIdea)?;
     Ok((origin, idea))
 }
@@ -416,7 +416,7 @@ impl FeedbackService {
             Err(e) => {
                 tracing::error!(intent_id = %id, step = "record_pull_request", code = e.code(), "the idea pull request was opened but not recorded");
                 let mut answer = intent.clone();
-                if let Some(p) = answer.origin.as_mut().and_then(|o| o.idea.as_mut()) {
+                if let Some(p) = answer.feedback_origin_mut().and_then(|o| o.idea.as_mut()) {
                     change(p);
                 }
                 answer
@@ -573,12 +573,15 @@ impl FeedbackService {
         };
         let extras = CreateExtras {
             base_branch: Some(branch.to_owned()),
-            origin: Some(FeedbackOrigin {
-                folder: origin.folder.clone(),
-                branch: branch.to_owned(),
-                commit: head,
-                idea: None,
-            }),
+            origin: Some(
+                FeedbackOrigin {
+                    folder: origin.folder.clone(),
+                    branch: branch.to_owned(),
+                    commit: head,
+                    idea: None,
+                }
+                .into(),
+            ),
             fixed_criteria: Vec::new(),
             fixed_dependency: Some(id),
         };
