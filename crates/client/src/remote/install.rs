@@ -7,6 +7,11 @@
 //!   passed: the machine is checked first ([`Remote::check_machine`], which
 //!   changes nothing), and what would stop the run is asked of that check
 //!   before anything is copied;
+//! - a daemon that runs there is asked what it is
+//!   ([`Remote::ask_running`]) before anything could stop it: one that
+//!   answers newer is never stopped, an install stops none, and one that
+//!   does not answer is stopped only after the owner was asked again
+//!   ([`Unanswered`]);
 //! - the daemon there is stopped only by [`Remote::activate`], asked only
 //!   right after a copy that answered Ok in the same run, or by a restart's
 //!   [`Remote::stop`]: a `bin.new` an earlier run left there is never put
@@ -19,6 +24,8 @@
 //!
 //! The tools' call and the connection of its own keep their own failures in
 //! the [`MachineCheck`]; neither stops a run. Nothing here logs.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use smithagents_core::text;
@@ -49,6 +56,16 @@ pub enum InstallKind {
     Reinstall,
     /// Stops this app's daemon there and starts it again; copies nothing.
     Restart,
+}
+
+/// What a run does with a daemon that runs there and did not answer its question, when the
+/// run would stop it (B3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// It ends at the check with `DidNotAnswer`: the owner is asked again first.
+    Refuse,
+    /// It goes on: the owner said yes to a question that said it did not answer.
+    Proceed,
 }
 
 /// The client's steps; the app adds "Connect" and "Add the repository".
@@ -139,15 +156,40 @@ pub fn install_stops(
 
 /// Runs `kind`'s steps on `remote`, telling `events` each; the daemon running at the end.
 ///
-/// `Ssh` and `Check` are one call, [`Remote::check_machine`]: a failure of
-/// SSH itself (`SshMissing`, `SshFailed`, `SshTimedOut`) fails `Ssh`, any
-/// other `Check`. Then the first of [`install_stops`] fails its step
-/// (`Check`, or `Copy`). The copy, when one is needed, tells its
-/// [`InstallEvent::Progress`]; otherwise `Copy` is done
-/// [`StepNote::AlreadyInstalled`]. `Start` is [`Remote::activate`] right
-/// after a copy, for a restart [`Remote::stop`] then [`Remote::start`], and
-/// else [`Remote::start`]. Err: the step that failed and why, which was the
-/// last event told.
+/// `Ssh` and `Check` are one call, [`Remote::check_machine`]: `Ssh` is done
+/// once the machine's first call answered (its `connected`; a [`Remote`]
+/// that never tells it, a test's, is told both when the check returns). A
+/// failure of SSH itself (`SshMissing`, `SshFailed`, `SshTimedOut`) before
+/// that fails `Ssh`, any other `Check`. Then the first of [`install_stops`]
+/// fails its step (`Check`, or `Copy`).
+///
+/// When nothing of those stops the run and a daemon runs there (the
+/// check's lockfile), it is asked what it is ([`Remote::ask_running`],
+/// once) before `Check` is done, and its answer, when it gave one
+/// (`asked`), decides, in this order:
+/// 1. `asked` newer than `expected`: `Check` fails with `Newer`, for every
+///    kind, whatever the program file there is;
+/// 2. an install that copies (the file there is missing or cannot be
+///    used): `Older` when `asked` is older, else `RunsWithoutProgram`, also
+///    when it did not answer: an install stops no daemon;
+/// 3. an install, the file this app's, `asked` older: `Older`;
+/// 4. an upgrade, the file this app's, `asked` older: `Start` stops it
+///    ([`Remote::stop`]) and starts it ([`Remote::start`]), as a restart
+///    does;
+/// 5. it did not answer, and the run would stop it (an upgrade or a
+///    reinstall that activates, a restart): with [`Unanswered::Refuse`]
+///    `Check` fails with `DidNotAnswer`, nothing copied or stopped; with
+///    [`Unanswered::Proceed`] the run goes on;
+/// 6. otherwise the run goes on.
+///
+/// "Did not answer" is never read as older or as this app's. Nothing of
+/// the answer is logged.
+///
+/// The copy, when one is needed, tells its [`InstallEvent::Progress`];
+/// otherwise `Copy` is done [`StepNote::AlreadyInstalled`]. `Start` is
+/// [`Remote::activate`] right after a copy, for a restart (and rule 4)
+/// [`Remote::stop`] then [`Remote::start`], and else [`Remote::start`].
+/// Err: the step that failed and why, which was the last event told.
 ///
 /// No start of the same home may run from before the copy until the run
 /// has ended: the caller holds its own link to that daemon off for the
@@ -163,20 +205,29 @@ pub async fn run_install(
     kind: InstallKind,
     bundles: &BundleRoots,
     expected: &DaemonVersion,
+    unanswered: Unanswered,
     events: &(dyn Fn(InstallEvent) + Send + Sync),
 ) -> Result<DaemonInfo, (Step, RemoteError)> {
     events(InstallEvent::Running(Step::Ssh));
-    let check = match remote.check_machine().await {
-        Ok(check) => check,
-        Err(error) if ssh_failure(&error) => return failed(events, Step::Ssh, error),
-        Err(error) => {
+    let told = AtomicBool::new(false);
+    // "Connect over SSH" is done, and the check runs: told once.
+    let connected = || {
+        if !told.swap(true, Ordering::SeqCst) {
             events(InstallEvent::Done(Step::Ssh, StepNote::None));
             events(InstallEvent::Running(Step::Check));
+        }
+    };
+    let check = match remote.check_machine(&connected).await {
+        Ok(check) => check,
+        Err(error) if ssh_failure(&error) && !told.load(Ordering::SeqCst) => {
+            return failed(events, Step::Ssh, error)
+        }
+        Err(error) => {
+            connected();
             return failed(events, Step::Check, error);
         }
     };
-    events(InstallEvent::Done(Step::Ssh, StepNote::None));
-    events(InstallEvent::Running(Step::Check));
+    connected();
     let copy = match plan(&check, kind, bundles, expected) {
         Plan::Stopped {
             first: (Step::Check, error),
@@ -196,6 +247,16 @@ pub async fn run_install(
         }
         Plan::Clear(copy) => copy,
     };
+    let mut restart = kind == InstallKind::Restart;
+    if let Some(info) = &check.check.running {
+        let asked = remote.ask_running(info).await.ok();
+        let copies = matches!(copy, Copying::Bundle(_));
+        match after_the_question(kind, copies, asked, expected, unanswered) {
+            Ok(GoOn::AsPlanned) => {}
+            Ok(GoOn::Restarting) => restart = true,
+            Err(error) => return failed(events, Step::Check, error),
+        }
+    }
     events(InstallEvent::Done(
         Step::Check,
         StepNote::Machine(Box::new(check)),
@@ -237,7 +298,7 @@ pub async fn run_install(
     events(InstallEvent::Running(Step::Start));
     let started = if copied {
         remote.activate().await
-    } else if kind == InstallKind::Restart {
+    } else if restart {
         match remote.stop().await {
             Ok(()) => remote.start().await,
             Err(error) => Err(error),
@@ -254,6 +315,58 @@ pub async fn run_install(
             Ok(info)
         }
         Err(error) => failed(events, Step::Start, error),
+    }
+}
+
+/// How a run that its question did not stop goes on.
+#[derive(Debug, PartialEq, Eq)]
+enum GoOn {
+    /// As the check planned it.
+    AsPlanned,
+    /// Its start stops the daemon there first, as a restart's does (rule 4).
+    Restarting,
+}
+
+/// The rules of [`run_install`] for a daemon that runs there, in their
+/// order: `asked` is its answer, None when it did not answer, and `copies`
+/// whether the run copies (and so activates).
+fn after_the_question(
+    kind: InstallKind,
+    copies: bool,
+    asked: Option<DaemonVersion>,
+    expected: &DaemonVersion,
+    unanswered: Unanswered,
+) -> Result<GoOn, RemoteError> {
+    let order = asked
+        .as_ref()
+        .map(|running| version_order(running, expected));
+    let needed = || expected.clone();
+    match (kind, asked, order) {
+        // 1.
+        (_, Some(running), Some(VersionOrder::Newer)) => Err(RemoteError::Newer {
+            running,
+            needed: needed(),
+        }),
+        // 2 and 3.
+        (InstallKind::Install, Some(running), Some(VersionOrder::Older)) => {
+            Err(RemoteError::Older {
+                running,
+                needed: needed(),
+            })
+        }
+        // 2: an install stops no daemon.
+        (InstallKind::Install, _, _) if copies => Err(RemoteError::RunsWithoutProgram),
+        // 4.
+        (InstallKind::Upgrade, Some(_), Some(VersionOrder::Older)) if !copies => {
+            Ok(GoOn::Restarting)
+        }
+        // 5.
+        (_, None, _) if copies || kind == InstallKind::Restart => match unanswered {
+            Unanswered::Refuse => Err(RemoteError::DidNotAnswer),
+            Unanswered::Proceed => Ok(GoOn::AsPlanned),
+        },
+        // 6.
+        _ => Ok(GoOn::AsPlanned),
     }
 }
 

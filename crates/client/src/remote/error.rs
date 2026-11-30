@@ -132,6 +132,14 @@ pub enum RemoteError {
     /// `Display` names no folder.
     #[error("what is mounted in the daemon's folder there cannot be told")]
     CannotTellMounts,
+    /// An install found a daemon running whose program file there is missing or cannot be used:
+    /// an install stops no daemon. Not retried.
+    #[error("a daemon runs there whose program is missing or cannot be used")]
+    RunsWithoutProgram,
+    /// A daemon runs there and did not answer what it is, and the run would have stopped it. Not
+    /// retried.
+    #[error("the daemon there did not answer")]
+    DidNotAnswer,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -347,6 +355,8 @@ mod tests {
                 count: 1,
             },
             RemoteError::CannotTellMounts,
+            RemoteError::RunsWithoutProgram,
+            RemoteError::DidNotAnswer,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -397,6 +407,8 @@ mod tests {
                 count: 1,
             },
             RemoteError::CannotTellMounts,
+            RemoteError::RunsWithoutProgram,
+            RemoteError::DidNotAnswer,
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

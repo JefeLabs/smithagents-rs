@@ -1182,11 +1182,19 @@ impl Remote for FailingChecks {
         unreachable!("the link reads no log")
     }
 
-    fn check_machine(
-        &self,
-    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::MachineCheck, RemoteError>>
+    fn check_machine<'a>(
+        &'a self,
+        _connected: &'a (dyn Fn() + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Result<smithagents_client::remote::MachineCheck, RemoteError>>
     {
         unreachable!("the link does not check the machine")
+    }
+
+    fn ask_running<'a>(
+        &'a self,
+        _info: &'a DaemonInfo,
+    ) -> futures::future::BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        unreachable!("no check passes")
     }
 }
 

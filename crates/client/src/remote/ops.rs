@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -12,6 +13,7 @@ use smithagents_core::text;
 use super::bundle::{write_tar, Bundle};
 use super::check::{parse_check, read_lock, CheckReport};
 use super::config::RemoteConfig;
+use super::connect::Connector;
 use super::error::RemoteError;
 use super::machine::{parse_machine, parse_own_connection, parse_tools, MachineCheck};
 use super::scripts::{
@@ -174,7 +176,23 @@ pub trait Remote: Send + Sync + 'static {
     /// TOOLS_SCRIPT (the two FINDER_FIXED_DIRS; TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on
     /// a connection of its own (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH,
     /// NoCheck, BadAnswer), and nothing more is run.
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
+    ///
+    /// `connected` is called once, when the first call (MACHINE_SCRIPT) answered and was read,
+    /// before the tools' call and the connection of its own. Never called when that call fails.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>>;
+    /// What the daemon the lockfile `info` names says it is: one health request (5 s) over a path
+    /// of its own, HTTPS pinned to `info`'s fingerprint where this runtime has HTTPS and the
+    /// daemon listens, else an SSH port-forward to its loopback port. Its version and protocol,
+    /// whatever they are. Err: it could not be reached, another pid answered, or no version
+    /// (`NotAnswering { in_a_row: 1 }`), or SSH's own failure. Changes nothing there; nothing of
+    /// it is kept or logged.
+    fn ask_running<'a>(
+        &'a self,
+        info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>>;
 }
 
 /// The end of run/daemon.log there.
@@ -359,8 +377,12 @@ impl Remote for SshRemote {
     /// [`OWN_CONNECTION_SCRIPT`] on a connection of its own within
     /// [`OWN_CONNECTION_LIMIT`], each keeping its own failure. What the
     /// machine answered is the other machine's text: kept as
-    /// [`MachineCheck`] says, never logged.
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+    /// [`MachineCheck`] says, never logged. `connected` is called once the
+    /// first call's answer was read, before the two others.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
         Box::pin(async move {
             let port = self
                 .config
@@ -369,6 +391,7 @@ impl Remote for SshRemote {
             let args = [ShellWord::from(&self.config.home), port, mount_table()];
             let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
             let (check, machine) = parse_machine(&out.stdout)?;
+            connected();
             // Absolute paths of plain characters: always words.
             let fixed = FINDER_FIXED_DIRS
                 .map(|dir| ShellWord::new(dir).expect("a fixed folder is a shell word"));
@@ -388,6 +411,27 @@ impl Remote for SshRemote {
                 tools,
                 own_connection,
             })
+        })
+    }
+
+    /// [`Connector::ask`] on a [`Connector`] of its own, over
+    /// `SshRemote::new(self.config.clone())`: its relay, its forward (an
+    /// `ssh` of its own) and its connections go when this ends, whatever the
+    /// ending, its future dropped half way included. The bounds are its
+    /// path's (a route 10 s, a pinned connection 5 s and its handshake 10 s,
+    /// a forward ready within 15 s) and one health request of 5 s, again over
+    /// a forward when HTTPS fails. A relay that cannot start is
+    /// `NotAnswering { in_a_row: 1 }`.
+    fn ask_running<'a>(
+        &'a self,
+        info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        Box::pin(async move {
+            let own: Arc<dyn Remote> = Arc::new(SshRemote::new(self.config.clone()));
+            let Ok(mut connector) = Connector::start(own, DaemonVersion::this_build()).await else {
+                return Err(RemoteError::NotAnswering { in_a_row: 1 });
+            };
+            connector.ask(info).await
         })
     }
 }

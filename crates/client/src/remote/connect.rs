@@ -65,6 +65,10 @@
 //! before it waits to connect again: from then on the relay carries nothing
 //! to the forward, whose remote port any process there may have taken.
 //!
+//! **A question.** [`Connector::ask`] runs steps 4 to 6 for a lockfile read
+//! elsewhere (an install's check of the machine) and says what version
+//! answers, refusing none; whatever its ending, it keeps nothing it opened.
+//!
 //! Nothing here logs or shows the token, the fingerprint or a forward's
 //! socket path.
 
@@ -105,6 +109,20 @@ pub enum ForwardReason {
     /// The HTTPS port is answered by something other than this runtime's
     /// daemon: another certificate, or no TLS 1.3.
     Impostor { host: String, port: u16 },
+}
+
+impl ForwardReason {
+    /// What a log says of it: "always", "no HTTPS", "proxied", "unreachable", "impostor".
+    /// Never its host, which names a machine.
+    pub fn logged(&self) -> &'static str {
+        match self {
+            Self::Always { .. } => "always",
+            Self::NoHttps => "no HTTPS",
+            Self::Proxied { .. } => "proxied",
+            Self::Unreachable { .. } => "unreachable",
+            Self::Impostor { .. } => "impostor",
+        }
+    }
 }
 
 /// How the relay reaches the daemon.
@@ -206,7 +224,8 @@ impl Drop for Connector {
     }
 }
 
-/// A connect under way. Dropped before it succeeded (it failed, or its
+/// A connect under way, or a question ([`Connector::ask`], which never
+/// succeeds as a connect). Dropped before it succeeded (it failed, or its
 /// future was dropped half way), it leaves nothing half-open: no
 /// connection is carried until a connect succeeds, no `ssh` is left
 /// running, and no daemon is known.
@@ -319,6 +338,55 @@ impl Connector {
             connecting.succeeded = true;
         }
         connected
+    }
+
+    /// Steps 4 to 6 of a connect for the daemon `info` names, without refusing another
+    /// version: its version and protocol. Afterwards the relay carries nothing and no daemon is
+    /// known (as `disconnect` leaves it).
+    ///
+    /// Health is asked once through the path step 5 opens, and once more through a forward when
+    /// it fails over HTTPS. Err: an answer of another pid, or with no version, or none (each
+    /// `NotAnswering { in_a_row: 1 }`, the connects in a row left as they are), or the path's own
+    /// failure (the route's, the forward's). Whatever its ending, its future dropped half way
+    /// included, nothing it opened is kept: the forward and its `ssh` go, and the relay carries
+    /// nothing. Nothing of the answer is kept or logged.
+    pub async fn ask(&mut self, info: &DaemonInfo) -> Result<DaemonVersion, RemoteError> {
+        // Never marked as succeeded: dropped, it leaves the relay carrying
+        // nothing, no forward and no daemon known.
+        let asking = Connecting {
+            connector: self,
+            succeeded: false,
+        };
+        asking.connector.what_runs(info).await
+    }
+
+    /// [`Connector::ask`]'s steps.
+    async fn what_runs(&mut self, info: &DaemonInfo) -> Result<DaemonVersion, RemoteError> {
+        // 4 and 5.
+        let path = self.open_path(info).await?;
+        // 6, with no version refused.
+        let mut answer = self.answer_of(&self.client_for(info), info.pid).await;
+        if let (Err(why), PathInUse::Https { host, port }) = (&answer, &path) {
+            tracing::debug!("the daemon asked what it is did not answer over HTTPS ({why})");
+            let reason = ForwardReason::Unreachable {
+                host: host.clone(),
+                port: *port,
+            };
+            self.use_forward(info, reason).await?;
+            // A client of its own: the one before may keep a connection
+            // carried to HTTPS.
+            answer = self.answer_of(&self.client_for(info), info.pid).await;
+        }
+        match answer {
+            Ok(health) => Ok(DaemonVersion {
+                version: health.version,
+                protocol: health.protocol,
+            }),
+            Err(why) => {
+                tracing::debug!("the daemon asked what it is did not answer ({why})");
+                Err(RemoteError::NotAnswering { in_a_row: 1 })
+            }
+        }
     }
 
     async fn steps(&mut self) -> Result<Connected, RemoteError> {
@@ -494,7 +562,7 @@ impl Connector {
             Ok(probe) => {
                 // Nothing was written on it.
                 drop(probe);
-                tracing::debug!(%host, port, "the relay uses HTTPS");
+                tracing::debug!(port, "the relay uses HTTPS");
                 self.relay.set_upstream(Some(Upstream::Tls {
                     host: host.clone(),
                     port,
@@ -505,8 +573,8 @@ impl Connector {
                 Ok(PathInUse::Https { host, port })
             }
             Err(e) => {
-                tracing::debug!(%host, port, "HTTPS cannot be used: {e}");
                 let reason = forward_reason(&e, host, port);
+                tracing::debug!(port, "HTTPS cannot be used: {}", reason.logged());
                 self.use_forward(info, reason).await
             }
         }
@@ -526,7 +594,11 @@ impl Connector {
         let before = self.forward.replace(forward);
         self.relay.set_upstream(Some(Upstream::Plain { socket }));
         drop(before);
-        tracing::debug!(?reason, "the relay uses the SSH port-forward");
+        tracing::debug!(
+            port = info.port,
+            reason = reason.logged(),
+            "the relay uses the SSH port-forward"
+        );
         Ok(PathInUse::PortForward(reason))
     }
 
@@ -544,6 +616,18 @@ impl Connector {
     /// One health request through the relay: an answer of `pid` with this
     /// app's version and protocol.
     async fn health(&self, client: &Client, pid: u32) -> Result<Health, Unhealthy> {
+        let health = self.answer_of(client, pid).await?;
+        let running = DaemonVersion {
+            version: health.version.clone(),
+            protocol: health.protocol,
+        };
+        self.this_apps(running).map_err(Unhealthy::Version)?;
+        Ok(health)
+    }
+
+    /// One health request through the relay: an answer of `pid` with a
+    /// version, whichever.
+    async fn answer_of(&self, client: &Client, pid: u32) -> Result<Health, Unhealthy> {
         match client.health_within(self.limits.health).await {
             Ok(health) if health.pid != pid => {
                 Err(Unhealthy::Failed("another process answered".to_owned()))
@@ -552,14 +636,7 @@ impl Connector {
             Ok(health) if !DaemonVersion::is_version(&health.version) => {
                 Err(Unhealthy::Failed("its version is not a version".to_owned()))
             }
-            Ok(health) => {
-                let running = DaemonVersion {
-                    version: health.version.clone(),
-                    protocol: health.protocol,
-                };
-                self.this_apps(running).map_err(Unhealthy::Version)?;
-                Ok(health)
-            }
+            Ok(health) => Ok(health),
             Err(e) => Err(unhealthy(e)),
         }
     }

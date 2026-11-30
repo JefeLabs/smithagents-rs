@@ -6,6 +6,7 @@
 //! reads this machine's SSH configuration, keys or agent.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,6 +22,7 @@ use smithagents_client::remote::{
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::daemon::{no_program_looked_up, stop_a_starting_daemon, stop_daemon};
@@ -643,6 +645,7 @@ pub enum Asked {
     Stop,
     Log,
     CheckMachine,
+    AskRunning,
 }
 
 /// How a [`ScriptedRemote`] answers a forward.
@@ -683,6 +686,8 @@ pub struct ScriptedRemote {
     asked: Mutex<Vec<(Asked, Instant)>>,
     open: Arc<AtomicUsize>,
     tasks: Mutex<Vec<AbortHandle>>,
+    running: Mutex<VecDeque<Result<DaemonVersion, RemoteError>>>,
+    holds: Mutex<Vec<(Asked, watch::Receiver<bool>)>>,
 }
 
 impl ScriptedRemote {
@@ -703,6 +708,8 @@ impl ScriptedRemote {
             asked: Mutex::new(Vec::new()),
             open: Arc::new(AtomicUsize::new(0)),
             tasks: Mutex::new(Vec::new()),
+            running: Mutex::new(VecDeque::new()),
+            holds: Mutex::new(Vec::new()),
         })
     }
 
@@ -747,6 +754,46 @@ impl ScriptedRemote {
     /// again.
     pub fn answer_machine_checks(&self, answers: Vec<Result<MachineCheck, RemoteError>>) {
         *self.machine_checks.lock().unwrap() = answers.into();
+    }
+
+    /// The questions to a running daemon from now on: these in turn, then the last again. With
+    /// none given it answers this build's version (`DaemonVersion::this_build()`): a test that
+    /// does not care sees the run it saw before this question existed.
+    pub fn answer_running(&self, answers: Vec<Result<DaemonVersion, RemoteError>>) {
+        *self.running.lock().unwrap() = answers.into();
+    }
+
+    /// Until the returned function is called, every later call of `what`'s kind (any port for a
+    /// Forward) waits, then answers as queued. It waits by awaiting, never by blocking a thread,
+    /// so a runtime that is dropped meanwhile ends it. A held check of the machine waits after
+    /// `connected` was called; a held copy after its first half's progress was told. The
+    /// function dropped without being called lets them through too.
+    pub fn hold(&self, what: Asked) -> impl FnOnce() + Send + 'static {
+        let (release, held) = watch::channel(false);
+        self.holds.lock().unwrap().push((what, held));
+        move || {
+            let _ = release.send(true);
+        }
+    }
+
+    /// What a call of `what`'s kind asked now waits for: every hold of its
+    /// kind given so far, until released.
+    fn held(&self, what: Asked) -> impl Future<Output = ()> + Send + 'static {
+        let kind = std::mem::discriminant(&what);
+        let holds: Vec<watch::Receiver<bool>> = self
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, _)| std::mem::discriminant(of) == kind)
+            .map(|(_, held)| held.clone())
+            .collect();
+        async move {
+            for mut held in holds {
+                // An error: the release was dropped, which lets it through.
+                let _ = held.wait_for(|released| *released).await;
+            }
+        }
     }
 
     /// How the forwards asked from now on answer.
@@ -883,25 +930,39 @@ impl Remote for ScriptedRemote {
     fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
         self.ask(Asked::Check);
         let answer = next_answer(&self.checks, "check");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Check);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         self.ask(Asked::Start);
         let answer = next_answer(&self.starts, "start");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Start);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
         self.ask(Asked::Route);
         let answer = next_answer(&self.routes, "route");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Route);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
         self.ask(Asked::Forward(remote_port));
         let how = self.forwards.lock().unwrap().clone();
+        let held = self.held(Asked::Forward(remote_port));
         Box::pin(async move {
+            held.await;
             match how {
                 Forwards::AsAsked => Ok(self.open_forward(remote_port)),
                 Forwards::Fails(e) => Err(e),
@@ -918,9 +979,11 @@ impl Remote for ScriptedRemote {
     ) -> BoxFuture<'a, Result<(), RemoteError>> {
         self.ask(Asked::Copy);
         let answer = next_answer(&self.copies, "copy");
+        let held = self.held(Asked::Copy);
         Box::pin(async move {
             let len = tar_len(bundle);
             progress(len / 2);
+            held.await;
             progress(len);
             answer
         })
@@ -929,25 +992,66 @@ impl Remote for ScriptedRemote {
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         self.ask(Asked::Activate);
         let answer = next_answer(&self.activates, "new daemon's activation");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Activate);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
         self.ask(Asked::Stop);
         let answer = next_answer(&self.stops, "stop");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Stop);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
         self.ask(Asked::Log);
         let answer = next_answer(&self.logs, "log");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Log);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+    /// It calls `connected` before an `Ok` answer, as the machine's first
+    /// call answering does, and never before an error.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
         self.ask(Asked::CheckMachine);
         let answer = next_answer(&self.machine_checks, "check of the machine");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::CheckMachine);
+        Box::pin(async move {
+            if answer.is_ok() {
+                connected();
+            }
+            held.await;
+            answer
+        })
+    }
+
+    fn ask_running<'a>(
+        &'a self,
+        _info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        self.ask(Asked::AskRunning);
+        let answer = if self.running.lock().unwrap().is_empty() {
+            Ok(DaemonVersion::this_build())
+        } else {
+            next_answer(&self.running, "question to a running daemon")
+        };
+        let held = self.held(Asked::AskRunning);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 }
 

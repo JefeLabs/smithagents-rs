@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use smithagents_client::remote::{
     install_stops, run_install, tar_len, BinFolder, BinOthers, Bundle, BundleRoots, Connector,
     DaemonFound, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError,
-    SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT,
+    SshRemote, Step, StepNote, Unanswered, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT,
     MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
@@ -119,16 +119,33 @@ fn sent<F: Future + Send>(future: F) -> F {
 }
 
 /// `run_install` of `kind` on `remote` for this build, with every event it
-/// told, in order.
+/// told, in order: a daemon running there that does not answer is not
+/// stopped ([`Unanswered::Refuse`]).
 async fn run(
     remote: &dyn Remote,
     kind: InstallKind,
     bundles: &BundleRoots,
 ) -> (Result<DaemonInfo, (Step, RemoteError)>, Vec<InstallEvent>) {
+    run_with(remote, kind, bundles, Unanswered::Refuse).await
+}
+
+/// [`run`], with what the run does with a daemon running there that does
+/// not answer.
+async fn run_with(
+    remote: &dyn Remote,
+    kind: InstallKind,
+    bundles: &BundleRoots,
+    unanswered: Unanswered,
+) -> (Result<DaemonInfo, (Step, RemoteError)>, Vec<InstallEvent>) {
     let events = Mutex::new(Vec::new());
-    let answer = sent(run_install(remote, kind, bundles, &this(), &|event| {
-        events.lock().unwrap().push(event)
-    }))
+    let answer = sent(run_install(
+        remote,
+        kind,
+        bundles,
+        &this(),
+        unanswered,
+        &|event| events.lock().unwrap().push(event),
+    ))
     .await;
     (answer, events.into_inner().unwrap())
 }
@@ -219,11 +236,13 @@ async fn the_right_daemon_is_not_copied_again() {
             "{events:?}"
         );
         assert_told_in_order(&events, kind);
-        assert_eq!(
-            remote.asked(),
-            [Asked::CheckMachine, Asked::Start],
-            "{kind:?}"
-        );
+        // The daemon running there, when one does, is asked what it is: it
+        // answers this app's version.
+        let asked = match running {
+            Some(_) => vec![Asked::CheckMachine, Asked::AskRunning, Asked::Start],
+            None => vec![Asked::CheckMachine, Asked::Start],
+        };
+        assert_eq!(remote.asked(), asked, "{kind:?}");
     }
 
     let remote = remote_with(machine_check(DaemonFound::Found(this()), Some(info(4242))));
@@ -232,7 +251,12 @@ async fn the_right_daemon_is_not_copied_again() {
     assert_told_in_order(&events, Reinstall);
     assert_eq!(
         remote.asked(),
-        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
     );
 }
 
@@ -282,7 +306,12 @@ async fn an_install_on_an_older_daemon_asks_for_the_upgrade() {
     assert_told_in_order(&events, Upgrade);
     assert_eq!(
         remote.asked(),
-        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
     );
 
     // An upgrade where nothing is installed installs; a daemon that cannot
@@ -304,7 +333,8 @@ async fn an_install_on_an_older_daemon_asks_for_the_upgrade() {
 }
 
 /// Which script each call of `calls` ran: its last argument is
-/// `sh -c '<script>' smithagents <arguments>`.
+/// `sh -c '<script>' smithagents <arguments>`. A port-forward (`-N`) runs
+/// none: it is `forward`.
 fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
     let scripts = [
         ("check", CHECK_SCRIPT),
@@ -320,6 +350,9 @@ fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
     calls
         .iter()
         .map(|call| {
+            if call.iter().any(|arg| arg == "-N") {
+                return "forward";
+            }
             let command = call.last().unwrap();
             scripts
                 .iter()
@@ -371,7 +404,10 @@ async fn an_upgrade_whose_copy_fails_leaves_the_old_daemon_running() {
     assert_eq!(answer, Err((Copy, failed.clone())));
     assert_eq!(events.last(), Some(&Failed(Copy, failed)));
     assert_told_in_order(&events, Upgrade);
-    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::Copy]);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
 
     // End to end: a copy that runs there and is refused there.
     let fake = FakeRemote::new();
@@ -404,9 +440,11 @@ async fn an_upgrade_whose_copy_fails_leaves_the_old_daemon_running() {
     assert_eq!(read_lockfile(&home).unwrap(), Some(running));
     assert_eq!(std::fs::read(&program).unwrap(), before);
     assert!(!home.join("bin.new").exists());
+    // The daemon running there was asked what it is, over a port-forward
+    // of the question's own, before the copy.
     assert_eq!(
         scripts_run(&fake.ssh().calls()[calls_before..]),
-        ["machine", "tools", "own connection", "copy"]
+        ["machine", "tools", "own connection", "forward", "copy"]
     );
 }
 
@@ -781,7 +819,12 @@ async fn a_restart_stops_then_starts() {
     );
     assert_eq!(
         remote.asked(),
-        [Asked::CheckMachine, Asked::Stop, Asked::Start]
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
     );
 
     // A daemon that does not stop is not started again.
@@ -790,7 +833,299 @@ async fn a_restart_stops_then_starts() {
     let (answer, events) = run(&*remote, Restart, &no_bundle).await;
     assert_eq!(answer, Err((Start, RemoteError::DidNotStop)));
     assert_told_in_order(&events, Restart);
-    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::Stop]);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Stop]
+    );
+}
+
+/// A daemon that runs there and answers that it is newer than this app is
+/// never stopped, by any kind of run, whatever its program file there says
+/// (missing, unusable, older or this app's): the run ends at the check,
+/// right after the question, with nothing copied, stopped or started.
+#[tokio::test]
+async fn a_running_newer_daemon_is_never_stopped_whatever_its_file_says() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let refusal = RemoteError::Newer {
+        running: newer(),
+        needed: this(),
+    };
+    let cases = [
+        (
+            DaemonFound::Missing,
+            [Install, Upgrade, Reinstall].as_slice(),
+        ),
+        (
+            DaemonFound::Unusable,
+            [Install, Upgrade, Reinstall].as_slice(),
+        ),
+        (DaemonFound::Found(older()), [Upgrade, Reinstall].as_slice()),
+        (
+            DaemonFound::Found(this()),
+            [Install, Upgrade, Reinstall, Restart].as_slice(),
+        ),
+    ];
+    for (daemon, kinds) in cases {
+        for &kind in kinds {
+            let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+            remote.answer_running(vec![Ok(newer())]);
+            let (answer, events) = run(&*remote, kind, &bundles).await;
+            assert_eq!(answer, Err((Check, refusal.clone())), "{daemon:?} {kind:?}");
+            assert_eq!(events.last(), Some(&Failed(Check, refusal.clone())));
+            assert_eq!(
+                remote.asked(),
+                [Asked::CheckMachine, Asked::AskRunning],
+                "{daemon:?} {kind:?}"
+            );
+            assert_told_in_order(&events, kind);
+        }
+    }
+}
+
+/// This app's program file there, while an older program still runs: an
+/// upgrade stops it and starts this app's ("Copy the daemon" says it was
+/// there already), and an install refuses, saying it is older.
+#[tokio::test]
+async fn an_older_program_beside_this_apps_file_is_restarted_by_an_upgrade_and_refused_by_an_install(
+) {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let check = machine_check(DaemonFound::Found(this()), Some(info(4242)));
+    let remote = remote_with(check.clone());
+    remote.answer_running(vec![Ok(older())]);
+    let (answer, events) = run(&*remote, Upgrade, &bundles).await;
+    assert_eq!(answer.unwrap().pid, 6161);
+    assert_eq!(
+        remote.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert!(steps(&events).contains(&Done(Copy, StepNote::AlreadyInstalled)));
+    assert_told_in_order(&events, Upgrade);
+
+    let remote = remote_with(check);
+    remote.answer_running(vec![Ok(older())]);
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(
+        answer,
+        Err((
+            Check,
+            RemoteError::Older {
+                running: older(),
+                needed: this()
+            }
+        ))
+    );
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    assert_told_in_order(&events, Install);
+}
+
+/// An install where a daemon runs and its program file there is missing or
+/// cannot be used stops at the check, whatever the daemon answered: an
+/// install stops no daemon. An older one is said to be older.
+#[tokio::test]
+async fn an_install_never_stops_a_daemon_that_runs() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    for daemon in [DaemonFound::Missing, DaemonFound::Unusable] {
+        for answer in [Ok(this()), Err(RemoteError::NotAnswering { in_a_row: 1 })] {
+            let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+            remote.answer_running(vec![answer.clone()]);
+            let (ran, events) = run(&*remote, Install, &bundles).await;
+            assert_eq!(
+                ran,
+                Err((Check, RemoteError::RunsWithoutProgram)),
+                "{daemon:?} {answer:?}"
+            );
+            assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+            assert_told_in_order(&events, Install);
+        }
+        let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+        remote.answer_running(vec![Ok(older())]);
+        let (ran, _) = run(&*remote, Install, &bundles).await;
+        assert_eq!(
+            ran,
+            Err((
+                Check,
+                RemoteError::Older {
+                    running: older(),
+                    needed: this()
+                }
+            )),
+            "{daemon:?}"
+        );
+        assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    }
+}
+
+/// A daemon that runs there and does not answer is never read as older or
+/// as this app's: a run that would stop it (an activation, a restart) ends
+/// at the check with `DidNotAnswer` before anything is copied or stopped,
+/// and goes on only when the owner said yes to a question that said so
+/// (`Unanswered::Proceed`). A run that stops nothing goes on either way.
+#[tokio::test]
+async fn a_daemon_that_does_not_answer_is_stopped_only_after_its_own_question() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let silent = || Err(RemoteError::NotAnswering { in_a_row: 1 });
+    // Reinstall over a missing file, a daemon running and silent:
+    let remote = remote_with(machine_check(DaemonFound::Missing, Some(info(4242))));
+    remote.answer_running(vec![silent()]);
+    let (ran, events) = run_with(&*remote, Reinstall, &bundles, Unanswered::Refuse).await;
+    assert_eq!(ran, Err((Check, RemoteError::DidNotAnswer)));
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    assert_told_in_order(&events, Reinstall);
+    let remote = remote_with(machine_check(DaemonFound::Missing, Some(info(4242))));
+    remote.answer_running(vec![silent()]);
+    let (ran, _) = run_with(&*remote, Reinstall, &bundles, Unanswered::Proceed).await;
+    assert_eq!(ran.unwrap().pid, 5151);
+    assert_eq!(
+        remote.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+
+    // Every other run that activates: the same.
+    for (kind, daemon) in [
+        (Upgrade, DaemonFound::Missing),
+        (Upgrade, DaemonFound::Unusable),
+        (Upgrade, DaemonFound::Found(older())),
+        (Reinstall, DaemonFound::Found(this())),
+    ] {
+        let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+        remote.answer_running(vec![silent()]);
+        let (ran, _) = run_with(&*remote, kind, &bundles, Unanswered::Refuse).await;
+        assert_eq!(
+            ran,
+            Err((Check, RemoteError::DidNotAnswer)),
+            "{kind:?} {daemon:?}"
+        );
+        assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+        let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+        remote.answer_running(vec![silent()]);
+        let (ran, _) = run_with(&*remote, kind, &bundles, Unanswered::Proceed).await;
+        assert_eq!(ran, Ok(info(5151)), "{kind:?} {daemon:?}");
+    }
+
+    // A Restart: Refuse ends at the check; Proceed asks Stop, Start.
+    let restart = || remote_with(machine_check(DaemonFound::Found(this()), Some(info(4242))));
+    let remote = restart();
+    remote.answer_running(vec![silent()]);
+    let (ran, events) = run_with(&*remote, Restart, &bundles, Unanswered::Refuse).await;
+    assert_eq!(ran, Err((Check, RemoteError::DidNotAnswer)));
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    assert_told_in_order(&events, Restart);
+    let remote = restart();
+    remote.answer_running(vec![silent()]);
+    let (ran, _) = run_with(&*remote, Restart, &bundles, Unanswered::Proceed).await;
+    assert_eq!(ran, Ok(info(6161)));
+    assert_eq!(
+        remote.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+
+    // An Upgrade or an Install whose file is this app's, its daemon
+    // silent, stops nothing (a start only): it goes on with Refuse too.
+    for kind in [Upgrade, Install] {
+        let remote = restart();
+        remote.answer_running(vec![silent()]);
+        let (ran, _) = run_with(&*remote, kind, &bundles, Unanswered::Refuse).await;
+        assert_eq!(ran, Ok(info(6161)), "{kind:?}");
+        assert_eq!(
+            remote.asked(),
+            [Asked::CheckMachine, Asked::AskRunning, Asked::Start],
+            "{kind:?}"
+        );
+    }
+}
+
+/// The question is asked only of a daemon that runs, and only when the
+/// check does not stop the run first.
+#[tokio::test]
+async fn nothing_is_asked_when_nothing_runs_or_the_check_stops_the_run() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let remote = remote_with(machine_check(DaemonFound::Missing, None));
+    let (answer, _) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Ok(info(5151)));
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+
+    let remote = remote_with(machine_check(DaemonFound::Found(newer()), Some(info(4242))));
+    let (answer, _) = run(&*remote, Upgrade, &bundles).await;
+    assert_eq!(
+        answer,
+        Err((
+            Check,
+            RemoteError::Newer {
+                running: newer(),
+                needed: this()
+            }
+        ))
+    );
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    let mut foreign = machine_check(DaemonFound::Found(this()), Some(info(4242)));
+    foreign.machine.bin = Some(BinFolder::NotOurs);
+    foreign.machine.bin_others = None;
+    let remote = remote_with(foreign);
+    let (answer, events) = run(&*remote, Reinstall, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    assert_told_in_order(&events, Reinstall);
+}
+
+/// "Connect over SSH" is done as soon as the machine's first call answered,
+/// while the rest of the check (the tools' call, a connection of its own)
+/// still runs.
+#[tokio::test]
+async fn ssh_is_done_once_the_machine_answered() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let remote = remote_with(machine_check(DaemonFound::Missing, None));
+    let release = remote.hold(Asked::CheckMachine);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let run = tokio::spawn({
+        let (remote, events) = (Arc::clone(&remote), Arc::clone(&events));
+        async move {
+            run_install(
+                &*remote,
+                Install,
+                &bundles,
+                &this(),
+                Unanswered::Refuse,
+                &|event| events.lock().unwrap().push(event),
+            )
+            .await
+        }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while !events.lock().unwrap().contains(&Running(Check)) {
+        assert!(Instant::now() < deadline, "the check was never told");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        steps(&events.lock().unwrap()),
+        [Running(Ssh), Done(Ssh, StepNote::None), Running(Check)]
+    );
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    release();
+    let ran = tokio::time::timeout(PATIENCE, run)
+        .await
+        .expect("the run did not end")
+        .unwrap();
+    assert!(ran.is_ok(), "{ran:?}");
+    assert_told_in_order(&events.lock().unwrap(), Install);
 }
 
 /// Each step ends once, as done or failed; a failure ends the run: nothing
@@ -949,8 +1284,18 @@ mod over_counting {
             self.0.log()
         }
 
-        fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
-            self.0.check_machine()
+        fn check_machine<'a>(
+            &'a self,
+            connected: &'a (dyn Fn() + Send + Sync),
+        ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
+            self.0.check_machine(connected)
+        }
+
+        fn ask_running<'a>(
+            &'a self,
+            info: &'a DaemonInfo,
+        ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+            self.0.ask_running(info)
         }
     }
 

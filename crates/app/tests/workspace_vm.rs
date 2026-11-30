@@ -1380,6 +1380,26 @@ fn every_install_stop_has_its_sentence() {
     }
 }
 
+/// An install that finds a daemon running whose program is missing or
+/// cannot be used, and a daemon that does not answer what it is: each is
+/// said of the runtime by its name.
+#[test]
+fn an_install_that_finds_a_daemon_running_says_how_to_replace_it() {
+    assert_eq!(
+        remote_failure_text(
+            "build box",
+            "dev@build.example",
+            &RemoteError::RunsWithoutProgram
+        ),
+        "A SmithAgents daemon is running on build box, but its program there is missing or \
+         cannot be used. Reinstall daemon… replaces it, after asking."
+    );
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::DidNotAnswer),
+        "The daemon on build box did not answer, so its version is not known."
+    );
+}
+
 #[test]
 fn a_stray_entry_in_the_daemons_bin_is_named_and_left_for_the_owner() {
     let stray = |names: &[&str], count| RemoteError::StrayInBin {

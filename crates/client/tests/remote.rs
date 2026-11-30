@@ -34,6 +34,8 @@ mod common;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -874,7 +876,7 @@ async fn the_machine_check_changes_nothing_there() {
     fake.with_tools(&Tool::ALL);
     let before = tree(fake.remote_home());
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     assert_eq!(tree(fake.remote_home()), before);
@@ -912,7 +914,7 @@ async fn the_machine_check_changes_nothing_there() {
 async fn a_fake_remote_has_gits_stand_in_from_the_start() {
     let fake = FakeRemote::new();
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -932,7 +934,7 @@ async fn a_login_shell_that_prints_nothing_never_reaches_this_machines_git() {
     let silent = shell_script(&fake.scratch().join("silent-sh"), "exit 1");
     fake.ssh().login_shell(&silent);
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -956,7 +958,7 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     std::os::unix::fs::symlink("/usr/bin/printenv", own.join("printenv")).unwrap();
     fake.login_path(&[&fake.remote_bin(), &own]);
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -1020,7 +1022,7 @@ async fn the_check_finds_a_tool_only_the_daemon_would_find() {
         .unwrap();
     assert!(warmed.success(), "{warmed:?}");
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -1068,7 +1070,7 @@ async fn a_program_that_never_answers_its_version_costs_five_seconds() {
     // each took seconds. A check runs both, and asks no tool.
     remote.check().await.unwrap();
     let began = Instant::now();
-    let check = remote.check_machine().await.unwrap();
+    let check = remote.check_machine(&|| {}).await.unwrap();
     let took = began.elapsed();
     assert!(
         took >= Duration::from_secs(5) && took < Duration::from_secs(15),
@@ -1102,7 +1104,7 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
     let fake = FakeRemote::new();
     fake.with_tools(&Tool::ALL);
     let check = SshRemote::new(fake.config(https_on(7443)))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     assert_eq!(check.own_connection, Ok(()));
@@ -1148,7 +1150,7 @@ async fn a_check_that_ssh_cannot_make_runs_nothing_more() {
     let line = "dev@build.example: Permission denied (publickey).";
     fake.ssh().fail(255, line);
     let err = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap_err();
     assert_eq!(
@@ -1158,4 +1160,34 @@ async fn a_check_that_ssh_cannot_make_runs_nothing_more() {
         }
     );
     assert_eq!(fake.ssh().calls().len(), 1);
+}
+
+/// The check tells `connected` once, when the machine's first call answered
+/// and was read: before the tools' call and the connection of its own. A
+/// first call that fails tells it nothing.
+#[tokio::test]
+async fn the_machine_check_says_when_ssh_got_through() {
+    let fake = FakeRemote::new();
+    let remote = SshRemote::new(fake.config(None));
+    let calls_then = Mutex::new(Vec::new());
+    remote
+        .check_machine(&|| calls_then.lock().unwrap().push(fake.ssh().calls().len()))
+        .await
+        .unwrap();
+    assert_eq!(
+        *calls_then.lock().unwrap(),
+        [1],
+        "told once, after the machine's call, before the tools'"
+    );
+    assert_eq!(fake.ssh().calls().len(), 3);
+    fake.ssh().fail(
+        255,
+        "ssh: connect to host build.example port 22: Connection refused",
+    );
+    let told = AtomicBool::new(false);
+    assert!(remote
+        .check_machine(&|| told.store(true, SeqCst))
+        .await
+        .is_err());
+    assert!(!told.load(SeqCst));
 }

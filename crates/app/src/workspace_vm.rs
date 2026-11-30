@@ -1144,6 +1144,13 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
             "SmithAgents cannot tell what is mounted in the daemon's folder on {runtime}, so it \
              does not put a daemon there."
         ),
+        RemoteError::RunsWithoutProgram => format!(
+            "A SmithAgents daemon is running on {runtime}, but its program there is missing or \
+             cannot be used. Reinstall daemon… replaces it, after asking."
+        ),
+        RemoteError::DidNotAnswer => {
+            format!("The daemon on {runtime} did not answer, so its version is not known.")
+        }
     }
 }
 
