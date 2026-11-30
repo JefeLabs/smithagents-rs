@@ -137,8 +137,8 @@ impl fmt::Debug for AgentEnv {
 /// polish pass's intent stays polishing.
 ///
 /// The secrets service's bound, as its code has it: at most 64 variables,
-/// four at a time, so at most 16 rounds, each as long as its slowest
-/// variable. An `env` pointer is read at once; a command runs for at most 10
+/// four at a time, so at most 16 times what the slowest variable can take.
+/// An `env` pointer is read at once; a command runs for at most 10
 /// seconds; a provider's reference for at most its `timeout_secs` (1 to 60),
 /// after the provider's version check and its own secrets (at most 16, each
 /// a command of at most 10 seconds) and, before the service is connected, a

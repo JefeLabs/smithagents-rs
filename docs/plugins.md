@@ -1430,8 +1430,10 @@ NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
 ```
 
 - It is the one table that is not a plugin's: a plugin id has no `_`. A
-  variable has its entry and nothing else: neither a
-  `SMITHAGENTS_SECRET_...` variable nor a plugin's command stands in for it.
+  variable has its entry and nothing else: neither a daemon's variable of
+  the `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` kind nor a plugin's command
+  stands in for it, as they do for a plugin's secret (its entry may still
+  read a `SMITHAGENTS_SECRET_…` variable, below).
 - A name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not reserved: one
   that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, and `PATH` and `HOME`.
   Those decide which code a process loads or where it runs, and the
