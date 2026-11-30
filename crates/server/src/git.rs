@@ -878,8 +878,12 @@ async fn lacks_objects(repo_root: &Path, commit: &str) -> Result<bool, GitError>
 ///    hook from configuration and there is nothing to ask.
 /// 3. The worktree is filled ([`FILL`]) with those settings.
 ///
-/// Whatever fails after step 1 takes back what it made: the folder, its
-/// registration and the branch ([`take_back_worktree`]).
+/// Whatever fails from step 1 on takes back what it made, but a time-out
+/// (discarded as every agent's is) and a branch that was there before: the
+/// folder, its registration and the branch ([`take_back_worktree`]). When
+/// step 1 itself fails, git has removed what it made of the folder and its
+/// registration, and keeps the branch it made first: only that is taken
+/// back ([`delete_branch_made_from`]).
 async fn untrusted_worktree(
     repo_root: &Path,
     dir: PathBuf,
@@ -920,10 +924,19 @@ async fn untrusted_worktree(
             discard_unfinished_worktree(repo_root, &dir, branch, commit).await;
             return Err(GitError::TimedOut);
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            if !matches!(e, GitError::BranchExists(_)) {
+                let _ = delete_branch_made_from(repo_root, branch, commit).await;
+            }
+            return Err(e);
+        }
     };
     if !out.status.success() {
-        return Err(worktree_add_failure(stderr_of(&out), branch, &dir));
+        let failed = worktree_add_failure(stderr_of(&out), branch, &dir);
+        if !matches!(failed, GitError::BranchExists(_)) {
+            let _ = delete_branch_made_from(repo_root, branch, commit).await;
+        }
+        return Err(failed);
     }
     match fill_untrusted(&dir, version).await {
         Ok(()) => Ok(dir),

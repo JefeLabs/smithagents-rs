@@ -3530,3 +3530,70 @@ async fn a_failed_filling_leaves_nothing_and_a_file_name_is_not_a_missing_file()
     .await;
     w.assert_nothing_fetched();
 }
+
+#[tokio::test]
+async fn a_start_whose_empty_worktree_cannot_be_made_leaves_nothing() {
+    let mut ran_on = Vec::new();
+    for (program, version) in smithagents_server::git::programs_to_test() {
+        empty_worktree_not_made_with(program, &version).await;
+        ran_on.push(version);
+    }
+    println!("ran on: {}", ran_on.join("; "));
+}
+
+/// A folder made read-only for a test, its mode put back when it drops.
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn new(dir: std::path::PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// [`a_start_whose_empty_worktree_cannot_be_made_leaves_nothing`] with the
+/// git `program`, through the service in this test's own task.
+async fn empty_worktree_not_made_with(program: std::path::PathBuf, version: &str) {
+    use axum::response::IntoResponse as _;
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    // git makes the agent's branch first, then cannot register the
+    // worktree: the repository's `.git/worktrees` may not be written.
+    let registry = w.dir.join(".git/worktrees");
+    std::fs::create_dir(&registry).unwrap();
+    let _read_only = ReadOnly::new(registry);
+    let err = smithagents_server::git::with_git_program(
+        program,
+        fx.state
+            .service
+            .create_agent_from_branch(w.repo.id, "feat/x"),
+    )
+    .await
+    .unwrap_err();
+    let answer = smithagents_server::api::ApiError::from(err).into_response();
+    let status = answer.status();
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({
+                "error": "git_error",
+                "message": "git: git command failed: the agent's worktree could not be made from that branch",
+            })
+        ),
+        "{version}"
+    );
+    w.assert_nothing_left(&fx, "refs/heads/feat/x\nrefs/heads/main")
+        .await;
+    w.assert_nothing_fetched();
+}
