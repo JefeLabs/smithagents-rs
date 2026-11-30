@@ -15,13 +15,23 @@ use crate::ids::{ActionBatchId, ActionRunId};
 use crate::plugin::EnumValueInfo;
 
 /// The most bytes a command's arguments may hold together, as the daemon
-/// runs them (each whole, not as shown): 256 KiB, well under what a system
-/// lets one program be given.
+/// runs them (each whole, not as shown), measured by
+/// [`command_line_bytes`]: 256 KiB, well under what a system lets one
+/// program be given.
 pub const MAX_COMMAND_LINE_BYTES: usize = 256 * 1024;
 
 /// The most bytes of the working folder a command runs in, as the daemon
-/// runs it: 4 KiB, the longest path Linux takes (`PATH_MAX`).
+/// stores it: 4 KiB. Linux's `PATH_MAX` is 4096 bytes counting the NUL
+/// that ends a path, so the longest path it takes is 4095 bytes; the bound
+/// is on the stored text, which holds no NUL.
 pub const MAX_COMMAND_CWD_BYTES: usize = 4096;
+
+/// The size of a command line in bytes, as [`MAX_COMMAND_LINE_BYTES`]
+/// bounds it: the bytes of every argument summed, each whole. No separator
+/// between them is counted, and the program is not counted.
+pub fn command_line_bytes(args: &[String]) -> usize {
+    args.iter().map(String::len).sum()
+}
 
 /// An action a plugin declares, as its status and the catalog show it, in
 /// the manifest's order.
@@ -546,6 +556,19 @@ mod tests {
                 "{state:?} {awaits}"
             );
         }
+    }
+
+    #[test]
+    fn a_command_line_is_its_arguments_bytes_summed() {
+        // 64 arguments of 4 KiB, each of two-byte characters: the limit
+        // exactly, with no separator and no program counted.
+        let at_limit = vec!["é".repeat(MAX_COMMAND_LINE_BYTES / 64 / 2); 64];
+        assert_eq!(command_line_bytes(&at_limit), MAX_COMMAND_LINE_BYTES);
+        let mut over = at_limit.clone();
+        over[63].push('a');
+        assert_eq!(command_line_bytes(&over), MAX_COMMAND_LINE_BYTES + 1);
+        assert_eq!(command_line_bytes(&[]), 0);
+        assert_eq!(command_line_bytes(&["".into(), "ab".into()]), 2);
     }
 
     #[test]

@@ -16,8 +16,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use smithagents_core::action::{
-    ActionRun, PlannedRequest, RunFilter, RunPlan, RunState, MAX_COMMAND_CWD_BYTES,
-    MAX_COMMAND_LINE_BYTES,
+    command_line_bytes, ActionRun, PlannedRequest, RunFilter, RunPlan, RunState,
+    MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES,
 };
 use smithagents_core::ids::ActionRunId;
 use smithagents_plugin_protocol::{
@@ -37,8 +37,11 @@ const MAX_LIMIT: u32 = 200;
 /// steps over the rows it cannot read to fill its page, and stops here
 /// with what it kept, so that a store holding nothing else readable (as
 /// after a later build wrote every newer run) answers at once rather than
-/// read every row it has. A page is short only at the end of the runs or
-/// past this many unreadable rows in a row.
+/// read every row it has. A page is short at the end of the runs, or once
+/// this many rows were read to fill it (kept and skipped together), so a
+/// client pages on with `before` the last run returned until a page comes
+/// back empty. A page is empty while runs remain only past this many
+/// unreadable rows in a row.
 const MAX_ROWS_READ: usize = 5 * MAX_LIMIT as usize;
 
 /// A target's title, a plan's summary and each detail, and a header's
@@ -197,7 +200,12 @@ impl Store {
     /// `approved: Some(false)` keeps the runs that may be approved
     /// ([`ActionRun::approvable`]), and `Some(true)` those with an approval
     /// recorded. A run whose record cannot be read is left out, and the
-    /// listing reads on to fill its page, up to [`MAX_ROWS_READ`] rows.
+    /// listing reads on to fill its page, up to [`MAX_ROWS_READ`] rows; a
+    /// row whose place (its id or its time) cannot be read is left out and
+    /// ends the page there, since the listing cannot step past it.
+    ///
+    /// A page can be short while runs remain, so a client pages on with
+    /// `before` the last run returned until a page comes back empty.
     pub async fn action_runs(
         &self,
         filter: &RunFilter,
@@ -212,7 +220,12 @@ impl Store {
                 let Some(row) = row else {
                     return Ok(None);
                 };
-                Some(place_of(&row)?)
+                // A run whose place cannot be read has no runs listed after
+                // it.
+                let Some(place) = place_of(&row) else {
+                    return Ok(Some(Vec::new()));
+                };
+                Some(place)
             }
         };
         let limit = filter.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
@@ -230,8 +243,13 @@ impl Store {
                 .await?;
             read += rows.len();
             for row in &rows {
-                // On from the last row read, whether it could be read or not.
-                after = Some(place_of(row)?);
+                // On from the last row read, whether its record could be
+                // read or not; a row whose place cannot be read ends the
+                // page with what was kept.
+                let Some(place) = place_of(row) else {
+                    return Ok(Some(kept));
+                };
+                after = Some(place);
                 kept.extend(record_of(row));
             }
             if rows.len() < wanted {
@@ -261,9 +279,18 @@ impl Store {
     }
 }
 
-/// Where a row stands in a listing's order: its `(proposed_at, id)`.
-fn place_of(row: &SqliteRow) -> Result<(String, String), StoreError> {
-    Ok((row.try_get("proposed_at")?, row.try_get("id")?))
+/// Where a row stands in a listing's order: its `(proposed_at, id)`, or
+/// `None` when either cannot be read as text (edited by hand), so that
+/// the row is unreadable like any other: warned about once, by its id as
+/// [`record_of`] reads it (empty when that cannot be read either).
+fn place_of(row: &SqliteRow) -> Option<(String, String)> {
+    match (row.try_get("proposed_at"), row.try_get("id")) {
+        (Ok(proposed_at), Ok(id)) => Some((proposed_at, id)),
+        _ => {
+            warn_unreadable(&row.try_get::<String, _>("id").unwrap_or_default());
+            None
+        }
+    }
 }
 
 /// At most `n` rows of the listing `filter` asks for, newest proposal
@@ -391,10 +418,18 @@ fn record_of(row: &SqliteRow) -> Option<RunRecord> {
         .ok()
         .and_then(|json| serde_json::from_str::<RunRecord>(&json).ok())
         .filter(|record| record.run.id.to_string() == id);
-    if record.is_none() && first_sight(&id) {
-        tracing::warn!(run_id = ?id, "the stored record of an action run cannot be read, so it is left out");
+    if record.is_none() {
+        warn_unreadable(&id);
     }
     record
+}
+
+/// Warns that the run `id`'s row cannot be read and is left out, naming
+/// it by its id only, once while the daemon runs ([`first_sight`]).
+fn warn_unreadable(id: &str) {
+    if first_sight(id) {
+        tracing::warn!(run_id = ?id, "the stored record of an action run cannot be read, so it is left out");
+    }
 }
 
 /// Whether to warn about the run `id` now: at its first unreadable read,
@@ -423,9 +458,10 @@ fn longer(text: &str, max: usize) -> bool {
 /// of its first 8 KiB, a message in bytes as the manager cuts one. What is
 /// sent is held by the contract's own limits ([`ActionPlan::validate`]),
 /// and a command line, each argument whole, by its count of arguments and
-/// by [`MAX_COMMAND_LINE_BYTES`] and [`MAX_COMMAND_CWD_BYTES`]. What the
-/// daemon writes from a manifest it checked (ids, the label, a credential's
-/// names, the command's name) is not measured again.
+/// by [`MAX_COMMAND_LINE_BYTES`] (as [`command_line_bytes`] measures it)
+/// and [`MAX_COMMAND_CWD_BYTES`]. What the daemon writes from a manifest
+/// it checked (ids, the label, a credential's names, the command's name) is
+/// not measured again.
 fn over_bound(record: &RunRecord) -> Option<&'static str> {
     let run = &record.run;
     if let Some(target) = &run.target {
@@ -499,9 +535,7 @@ fn over_bound(record: &RunRecord) -> Option<&'static str> {
     match &record.plan {
         Some(PlanToSend::Requests { plan }) if plan.validate().is_err() => Some("plan to send"),
         Some(PlanToSend::Command { args, cwd, .. }) => {
-            if args.len() > MAX_ARGS
-                || args.iter().map(String::len).sum::<usize>() > MAX_COMMAND_LINE_BYTES
-            {
+            if args.len() > MAX_ARGS || command_line_bytes(args) > MAX_COMMAND_LINE_BYTES {
                 Some("command line")
             } else if cwd.as_os_str().len() > MAX_COMMAND_CWD_BYTES {
                 Some("command folder")
@@ -993,7 +1027,7 @@ mod tests {
                     approved: Some(false),
                     ..Default::default()
                 },
-                Box::new(|r: &ActionRun| r.awaits_decision),
+                Box::new(ActionRun::approvable),
             ),
             (
                 RunFilter {
@@ -1010,7 +1044,7 @@ mod tests {
                     ..Default::default()
                 },
                 Box::new(|r: &ActionRun| {
-                    r.plugin_id == "alpha" && r.state == RunState::Proposed && r.awaits_decision
+                    r.plugin_id == "alpha" && r.state == RunState::Proposed && r.approvable()
                 }),
             ),
             (
@@ -1390,6 +1424,102 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(list(&store, other).await, [oldest.run.id]);
+    }
+
+    #[tokio::test]
+    async fn a_row_whose_place_cannot_be_read_ends_the_page() {
+        let store = Store::open_in_memory().await.unwrap();
+        // Readable runs of `fixture` on either side of a row whose id is
+        // stored as a BLOB, holding a readable record, and one of another
+        // plugin among them.
+        let newer = record("fixture", RunState::Proposed, at(5));
+        let older = record("fixture", RunState::Proposed, at(1));
+        let other = record("other", RunState::Proposed, at(2));
+        store
+            .insert_action_runs(&[newer.clone(), older.clone(), other.clone()])
+            .await
+            .unwrap();
+        let hidden = record("fixture", RunState::Proposed, at(3));
+        sqlx::query(
+            "INSERT INTO action_runs (id, batch_id, plugin_id, action, resource, target, \
+             state, awaits_decision, open, approved_at, proposed_at, updated_at, run_json) \
+             VALUES (?, ?, 'fixture', 'note', 'items', 'item-1', 'proposed', 1, 1, NULL, \
+             ?, ?, ?)",
+        )
+        .bind(hidden.run.id.to_string().into_bytes())
+        .bind(hidden.run.batch_id.to_string())
+        .bind(ts(at(3)))
+        .bind(ts(at(3)))
+        .bind(serde_json::to_string(&hidden).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let kind: String = sqlx::query("SELECT typeof(id) FROM action_runs WHERE proposed_at = ?")
+            .bind(ts(at(3)))
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kind, "blob");
+
+        // The listing answers what it kept before the row, and the page after
+        // the newer run is empty: the cursor cannot step past it.
+        assert_eq!(list(&store, RunFilter::default()).await, [newer.run.id]);
+        let past_newer = RunFilter {
+            before: Some(newer.run.id),
+            ..Default::default()
+        };
+        assert!(list(&store, past_newer).await.is_empty());
+        // A listing its filter leaves out is unaffected.
+        let others = RunFilter {
+            plugin: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(list(&store, others).await, [other.run.id]);
+
+        // A row whose time is stored as a BLOB is first in every listing
+        // that keeps it (SQLite orders a BLOB after all text), so such a
+        // listing is empty, and is warned about once, by its id.
+        let late = record("fixture", RunState::Proposed, at(4));
+        store
+            .insert_action_runs(std::slice::from_ref(&late))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE action_runs SET proposed_at = ? WHERE id = ?")
+            .bind(ts(at(4)).into_bytes())
+            .bind(late.run.id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let logging = tracing::subscriber::set_default(subscriber);
+        for _ in 0..2 {
+            assert!(list(&store, RunFilter::default()).await.is_empty());
+        }
+        let latest = RunFilter {
+            before: Some(late.run.id),
+            ..Default::default()
+        };
+        assert!(list(&store, latest).await.is_empty());
+        let others = RunFilter {
+            plugin: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(list(&store, others).await, [other.run.id]);
+        drop(logging);
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let warnings = logs
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains(&late.run.id.to_string()))
+            .count();
+        assert_eq!(warnings, 1, "{logs}");
+        assert!(!logs.contains("Add a note"), "{logs}");
     }
 
     /// A run of `note` with every member that has a bound at it: in
