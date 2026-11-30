@@ -975,6 +975,13 @@ impl Remote for FailingChecks {
     {
         unreachable!("the link reads no log")
     }
+
+    fn check_machine(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::MachineCheck, RemoteError>>
+    {
+        unreachable!("the link does not check the machine")
+    }
 }
 
 /// A key refused or a host key not known needs the owner, and asking again

@@ -13,9 +13,11 @@
 //! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
 //! [`Remote::copy`] a [`Bundle`] there, [`Remote::activate`] the copy,
 //! [`Remote::stop`] the daemon and read the end of its [`Remote::log`]
-//! ([`DaemonLog`]). [`SshRemote`] does it with [`CHECK_SCRIPT`],
-//! [`START_SCRIPT`], [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`]
-//! and [`LOG_SCRIPT`].
+//! ([`DaemonLog`]); and [`Remote::check_machine`], what the machine, the
+//! tools on it and a connection of its own say ([`MachineCheck`]).
+//! [`SshRemote`] does it with [`CHECK_SCRIPT`], [`START_SCRIPT`],
+//! [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`], [`LOG_SCRIPT`],
+//! [`MACHINE_SCRIPT`], [`TOOLS_SCRIPT`] and [`OWN_CONNECTION_SCRIPT`].
 //!
 //! A [`Connector`] puts these together every time the link connects: it
 //! checks, starts the daemon if it must, and points its relay at HTTPS or
@@ -27,6 +29,7 @@ mod check;
 mod config;
 mod connect;
 mod error;
+mod machine;
 mod ops;
 mod pin;
 mod relay;
@@ -42,10 +45,12 @@ pub use config::{
 };
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
+pub use machine::{parse_machine, parse_tools, Machine, MachineCheck, Tool, ToolFound, Tools};
 pub use ops::{DaemonLog, Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
 pub use scripts::{
-    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
+    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

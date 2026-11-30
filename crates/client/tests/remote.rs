@@ -15,6 +15,13 @@
 //! would fail: `fake-ssh` clears the environment, so there is no
 //! `XDG_RUNTIME_DIR` (nor `DBUS_SESSION_BUS_ADDRESS`) to reach the user's
 //! own bus by. The start then goes on as before, which is harmless.
+//!
+//! The tools "Check the machine" looks for are the fake remote's stand-ins
+//! in its `remote-bin`, first on its login shell's `PATH`; a tool a test
+//! leaves out is looked up in `/usr/bin` and `/bin` too, where the support
+//! crate makes sure no agent program or `mise` is. Each `--version` there
+//! is bounded by this machine's own programs: the real `perl`'s alarm on
+//! macOS (no `timeout`), the real `timeout` on Linux.
 
 mod common;
 
@@ -25,7 +32,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Ssh, SshRemote, START_SCRIPT,
+    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Ssh, SshRemote, Tool, START_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -806,4 +813,206 @@ async fn a_token_in_the_log_is_never_shown() {
     );
     let shown = format!("{log:?}");
     assert!(!shown.contains(&token) && !shown.contains(&fingerprint));
+}
+
+// ---- Check the machine --------------------------------------------------------
+
+/// Every file and folder under `dir`, `dir` itself left out, with its size,
+/// mode and modification time, in order.
+fn tree(dir: &Path) -> Vec<(PathBuf, u64, u32, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut found = Vec::new();
+    for path in paths {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let is_dir = meta.is_dir();
+        found.push((
+            path.clone(),
+            meta.len(),
+            meta.mode(),
+            meta.modified().unwrap(),
+        ));
+        if is_dir {
+            found.extend(tree(&path));
+        }
+    }
+    found
+}
+
+/// The line each tool's stand-in in `remote-bin` says for `--version`.
+fn stand_in_line(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Git => "git version 2.43.0",
+        Tool::Mise => "2026.10.19 macos-arm64 (2026-10-19)",
+        Tool::ClaudeCode => "2.1.332 (Claude Code)",
+        Tool::Agy => "1.5.18",
+        Tool::Codex => "codex-cli 0.151.0",
+    }
+}
+
+#[tokio::test]
+async fn the_machine_check_changes_nothing_there() {
+    let fake = FakeRemote::new();
+    fake.with_tools(&Tool::ALL);
+    let before = tree(fake.remote_home());
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    assert_eq!(tree(fake.remote_home()), before);
+    assert_eq!(
+        check.check.daemon,
+        DaemonFound::Found(DaemonVersion::this_build())
+    );
+    assert_eq!(check.check.running, None);
+    let machine = &check.machine;
+    assert!(machine.tar && machine.home_exists);
+    assert_eq!(machine.writable, Some(true));
+    assert!(machine.free_bytes.is_some_and(|free| free > 0));
+    let tools = check.tools.as_ref().unwrap();
+    for tool in Tool::ALL {
+        let found = tools.get(tool).unwrap_or_else(|| panic!("no {tool:?}"));
+        assert!(
+            Path::new(&found.path).starts_with(fake.remote_bin()),
+            "{tool:?}"
+        );
+        assert_eq!(
+            found.version_line.as_deref(),
+            Some(stand_in_line(tool)),
+            "{tool:?}"
+        );
+    }
+    assert_eq!(check.own_connection, Ok(()));
+    assert_eq!(fake.ssh().calls().len(), 3);
+}
+
+#[tokio::test]
+async fn the_tools_are_found_on_the_login_shells_path_only() {
+    let fake = FakeRemote::new();
+    fake.with_tools(&[Tool::ClaudeCode]);
+    // The login shell's own `printenv`, and nothing of the system's
+    // folders: git, which this machine has there, is not found.
+    let own = fake.scratch().join("login-bin");
+    std::fs::create_dir(&own).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/printenv", own.join("printenv")).unwrap();
+    fake.login_path(&[&fake.remote_bin(), &own]);
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    let tools = check.tools.unwrap();
+    let claude = tools.get(Tool::ClaudeCode).unwrap();
+    assert!(
+        Path::new(&claude.path).starts_with(fake.remote_bin()),
+        "{claude:?}"
+    );
+    assert_eq!(
+        claude.version_line.as_deref(),
+        Some("2.1.332 (Claude Code)")
+    );
+    for tool in [Tool::Git, Tool::Mise, Tool::Agy, Tool::Codex] {
+        assert_eq!(tools.get(tool), None, "{tool:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_program_that_never_answers_its_version_costs_five_seconds() {
+    let fake = FakeRemote::new();
+    fake.with_tools(&Tool::ALL);
+    // It becomes the sleep (exec): an alarm reaches only the process it was
+    // set in, and a sleep of its own would hold the pipe.
+    let pid_file = fake.scratch().join("agy.pid");
+    fake.stand_in_tool(
+        "agy",
+        &format!(
+            "printf \"%s\" \"$$\" > {}\nexec /bin/sleep 60",
+            quote(text(&pid_file)).unwrap()
+        ),
+    );
+    let began = Instant::now();
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_secs(5) && took < Duration::from_secs(15),
+        "{took:?}"
+    );
+    let tools = check.tools.unwrap();
+    assert_eq!(tools.get(Tool::Agy).unwrap().version_line, None);
+    for tool in [Tool::Git, Tool::Mise, Tool::ClaudeCode, Tool::Codex] {
+        assert_eq!(
+            tools.get(tool).unwrap().version_line.as_deref(),
+            Some(stand_in_line(tool)),
+            "{tool:?}"
+        );
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(!pid_alive(pid.trim().parse().unwrap()), "the sleep is left");
+}
+
+#[tokio::test]
+async fn the_own_connection_check_never_rides_a_shared_one() {
+    let fake = FakeRemote::new();
+    fake.with_tools(&Tool::ALL);
+    let check = SshRemote::new(fake.config(https_on(7443)))
+        .check_machine()
+        .await
+        .unwrap();
+    assert_eq!(check.own_connection, Ok(()));
+    let calls = fake.ssh().calls();
+    assert_eq!(calls.len(), 3);
+    let has = |call: &[String], option: &str| call.windows(2).any(|w| w == ["-o", option]);
+    for option in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ClearAllForwardings=yes",
+    ] {
+        assert!(has(&calls[2], option), "{option}: {:?}", calls[2]);
+    }
+    for call in &calls[..2] {
+        assert!(has(call, "ClearAllForwardings=yes"), "{call:?}");
+        assert!(
+            !call
+                .iter()
+                .any(|arg| arg.starts_with("ControlMaster") || arg.starts_with("ControlPath")),
+            "{call:?}"
+        );
+    }
+    // The machine's call takes the home and the HTTPS port (a value only:
+    // nothing binds it); the others take nothing.
+    assert!(
+        calls[0][calls[0].len() - 1].ends_with("' smithagents '~/.smithagents' '7443'"),
+        "{:?}",
+        calls[0].last()
+    );
+    assert!(calls[1][calls[1].len() - 1].ends_with("' smithagents"));
+    assert_eq!(
+        calls[2][calls[2].len() - 1],
+        "sh -c 'echo smithagents_alone=1' smithagents"
+    );
+}
+
+#[tokio::test]
+async fn a_check_that_ssh_cannot_make_runs_nothing_more() {
+    let fake = FakeRemote::new();
+    let line = "dev@build.example: Permission denied (publickey).";
+    fake.ssh().fail(255, line);
+    let err = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::SshFailed {
+            last_line: line.into()
+        }
+    );
+    assert_eq!(fake.ssh().calls().len(), 1);
 }

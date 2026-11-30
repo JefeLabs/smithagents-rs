@@ -13,13 +13,43 @@ use super::bundle::{write_tar, Bundle};
 use super::check::{parse_check, read_lock, CheckReport};
 use super::config::RemoteConfig;
 use super::error::RemoteError;
+use super::machine::{parse_machine, parse_own_connection, parse_tools, MachineCheck};
 use super::scripts::{
-    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
+    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 
 /// How long the check gets, `ssh` included.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
+/// How long the machine check's first call gets, `ssh` included. It can
+/// spend: `ssh`'s own connection (`ConnectTimeout=10`); the check's own
+/// reads (`uname`, the lockfile, and the daemon's `--version`, which has
+/// no limit of its own there, as in the link's check); the usable-`timeout`
+/// test twice (`timeout -k 1 3 true`, which ends at once); logind's two
+/// questions and the user manager's, each up to 4 s (3 s, then the SIGKILL
+/// 1 s later), and about 10 s together, since an answer counts only inside
+/// 3 s and one cut is followed by no other (7 s when the second is cut, 10 s
+/// when two answer and the third is cut); and `df` and the read of
+/// `/proc`, milliseconds (`df` of a folder that does not answer, a hung
+/// network mount, has no limit of its own). About 20 s before `df`.
+const MACHINE_LIMIT: Duration = Duration::from_secs(30);
+/// How long the tools' call gets, `ssh` included. It can spend: `ssh`'s own
+/// connection (`ConnectTimeout=10`); the owner's own login script, read for
+/// its `PATH`, which has no limit; the usable-`timeout` test, or `perl -e
+/// "exit 0"`, which end at once; and five `--version`s, each up to 6 s
+/// through `timeout -k 1 5` (SIGTERM at 5 s, SIGKILL 1 s later) or 5 s by
+/// `perl`'s alarm, 30 s together. 40 s at most before the login script.
+/// Where the machine has neither, a `--version` has no limit of its own;
+/// one that never ends there (or ignores the alarm, or leaves a process
+/// that holds its output) makes this call fail at its 45 s, and the check
+/// keeps the machine's and the daemon's lines.
+const TOOLS_LIMIT: Duration = Duration::from_secs(45);
+/// How long the check of a connection of its own gets, `ssh` included: a
+/// new connection (`ConnectTimeout=10`) and its sign-in, which shares
+/// nothing with the owner's own connection, then an `echo`; nothing in the
+/// script waits.
+const OWN_CONNECTION_LIMIT: Duration = Duration::from_secs(20);
 /// How long the start gets, `ssh` included. It can spend: `ssh`'s own
 /// connection (`ConnectTimeout=10`); the two questions before the launch,
 /// each up to 4 s, and about 7 s together since the second is not asked
@@ -98,6 +128,11 @@ pub trait Remote: Send + Sync + 'static {
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
     /// LOG_LIMIT, 20 s.
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
+    /// MACHINE_SCRIPT (home, the HTTPS port or empty; MACHINE_LIMIT 30 s), then TOOLS_SCRIPT
+    /// (TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection of its own
+    /// (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck, BadAnswer), and
+    /// nothing more is run.
+    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
 }
 
 /// The end of run/daemon.log there.
@@ -253,6 +288,42 @@ impl Remote for SshRemote {
             let home = ShellWord::from(&self.config.home);
             let out = self.ssh.run(&LOG_SCRIPT, &[home], LOG_LIMIT).await?;
             parse_log(&out.stdout)
+        })
+    }
+
+    /// [`MACHINE_SCRIPT`] with the home and the HTTPS port (empty for none),
+    /// within [`MACHINE_LIMIT`]: its failure, or an answer that does not
+    /// read ([`parse_machine`]), is the check's, and nothing more is run.
+    /// Then [`TOOLS_SCRIPT`] within [`TOOLS_LIMIT`], and
+    /// [`OWN_CONNECTION_SCRIPT`] on a connection of its own within
+    /// [`OWN_CONNECTION_LIMIT`], each keeping its own failure. What the
+    /// machine answered is the other machine's text: kept as
+    /// [`MachineCheck`] says, never logged.
+    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+        Box::pin(async move {
+            let port = self
+                .config
+                .https
+                .map_or_else(ShellWord::default, |https| ShellWord::from(https.port));
+            let args = [ShellWord::from(&self.config.home), port];
+            let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
+            let (check, machine) = parse_machine(&out.stdout)?;
+            let tools = self
+                .ssh
+                .run(&TOOLS_SCRIPT, &[], TOOLS_LIMIT)
+                .await
+                .and_then(|out| parse_tools(&out.stdout));
+            let own_connection = self
+                .ssh
+                .run_on_own_connection(&OWN_CONNECTION_SCRIPT, &[], OWN_CONNECTION_LIMIT)
+                .await
+                .and_then(|out| parse_own_connection(&out.stdout));
+            Ok(MachineCheck {
+                check,
+                machine,
+                tools,
+                own_connection,
+            })
         })
     }
 }

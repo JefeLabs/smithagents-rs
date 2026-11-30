@@ -15,7 +15,8 @@ use std::time::Instant;
 use futures::future::BoxFuture;
 use smithagents_client::remote::{
     tar_len, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward, HttpsListen,
-    Remote, RemoteConfig, RemoteError, RemoteHome, Route,
+    Machine, MachineCheck, Remote, RemoteConfig, RemoteError, RemoteHome, Route, Tool, ToolFound,
+    Tools,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
@@ -173,6 +174,16 @@ impl FakeSsh {
 /// one per line, its `PATH` to `smithagentsd.path`, and a line to
 /// `smithagentsd.launches`.
 ///
+/// Its login shell (`SHELL` there, reading no profile) gives its commands
+/// the `PATH` [`FakeRemote::login_path`] names, by default
+/// `<scratch>/remote-bin:/usr/bin:/bin`: the tools the machine's check
+/// looks for are stand-ins a test puts in `remote-bin`
+/// ([`FakeRemote::with_tools`]), and one it leaves out is looked up in the
+/// system folders too. So that no test reaches a real agent program or
+/// `mise` there, making a fake remote panics, naming the program and the
+/// folder, when `claude`, `agy`, `codex` or `mise` is in `/usr/bin` or
+/// `/bin`.
+///
 /// Dropping it stops the daemon of each home it put a program in, and of
 /// `~/.smithagents` (where a copy and an activation put one), and one still
 /// starting there, before its scratch folder goes, through the helpers that
@@ -204,15 +215,85 @@ impl FakeRemote {
     /// activation start in `~/.smithagents` is still stopped on drop (there
     /// is nothing to stop where there is no lockfile).
     pub fn without_daemon() -> Self {
+        no_agent_program_or_mise_in_the_system_folders();
         let scratch = tempfile::tempdir().unwrap();
         let ssh = FakeSsh::new(scratch.path());
         let home = ssh.remote_home().join(".smithagents");
-        Self {
+        let remote = Self {
             ssh,
             homes: Mutex::new(vec![home]),
             bundles: AtomicUsize::new(0),
             scratch,
+        };
+        std::fs::create_dir(remote.remote_bin()).unwrap();
+        let login = remote.scratch().join("remote-login-sh");
+        remote.login_path(&[
+            &remote.remote_bin(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ]);
+        stand_in_script(
+            &login,
+            &format!(
+                "if [ \"$1\" = -l ]; then shift; fi\n\
+                 if [ \"$1\" = -lc ]; then shift; set -- -c \"$@\"; fi\n\
+                 IFS= read -r PATH < {}\nexport PATH\n\
+                 exec /bin/sh \"$@\"",
+                in_quotes(&remote.login_path_file())
+            ),
+        );
+        remote.ssh.login_shell(&login);
+        remote
+    }
+
+    /// `<scratch>/remote-bin`, first on the fake remote's login `PATH` by
+    /// default: where [`FakeRemote::with_tools`] puts the tools' stand-ins.
+    pub fn remote_bin(&self) -> PathBuf {
+        self.scratch().join("remote-bin")
+    }
+
+    /// The stand-ins of `tools` in `remote-bin`, each answering
+    /// `--version` alone with its line and exit 0 (anything else exits 1):
+    /// git `git version 2.43.0`, mise `2026.10.19 macos-arm64
+    /// (2026-10-19)`, Claude Code `2.1.332 (Claude Code)`, agy `1.5.18`,
+    /// Codex `codex-cli 0.151.0`. A tool left out is not there, but where
+    /// the login `PATH`'s system folders have one (git, on most machines).
+    pub fn with_tools(&self, tools: &[Tool]) {
+        for tool in tools {
+            let line = match tool {
+                Tool::Git => "git version 2.43.0",
+                Tool::Mise => "2026.10.19 macos-arm64 (2026-10-19)",
+                Tool::ClaudeCode => "2.1.332 (Claude Code)",
+                Tool::Agy => "1.5.18",
+                Tool::Codex => "codex-cli 0.151.0",
+            };
+            self.stand_in_tool(
+                tool.command(),
+                &format!(
+                    "if [ \"$*\" = --version ]; then printf \"%s\\n\" '{line}'; exit 0; fi\nexit 1"
+                ),
+            );
         }
+    }
+
+    /// `remote-bin/<name>`, a script of `body`, run once as it is written
+    /// (see [`stand_in_script`]): it replaces a stand-in of that name.
+    pub fn stand_in_tool(&self, name: &str, body: &str) {
+        stand_in_script(&self.remote_bin().join(name), body);
+    }
+
+    /// From now on, the fake remote's login shell gives its commands `PATH`
+    /// of `dirs`, in that order (by default `<scratch>/remote-bin:/usr/bin:/bin`).
+    pub fn login_path(&self, dirs: &[&Path]) {
+        let dirs: Vec<&str> = dirs.iter().map(|dir| dir.to_str().unwrap()).collect();
+        let path = dirs.join(":");
+        assert!(!path.contains('\n'), "{path}");
+        std::fs::write(self.login_path_file(), format!("{path}\n")).unwrap();
+    }
+
+    /// The file the fake remote's login shell reads its `PATH` from.
+    fn login_path_file(&self) -> PathBuf {
+        self.scratch().join("login-path")
     }
 
     pub fn ssh(&self) -> &FakeSsh {
@@ -355,6 +436,57 @@ impl FakeRemote {
     }
 }
 
+/// The programs no test may reach: the agent programs and `mise`.
+const NEVER_REACHED: [&str; 4] = ["claude", "agy", "codex", "mise"];
+
+/// Panics, naming the program and the folder, when one of
+/// [`NEVER_REACHED`] is in `/usr/bin` or `/bin`: a fake remote's login
+/// `PATH` ends in those folders, so a check of the machine through it would
+/// run that program's `--version` (decision 27). The way out is a login
+/// `PATH` of the test's own folders, with what the login shell itself needs.
+fn no_agent_program_or_mise_in_the_system_folders() {
+    for folder in ["/usr/bin", "/bin"] {
+        for program in NEVER_REACHED {
+            let path = Path::new(folder).join(program);
+            assert!(
+                std::fs::symlink_metadata(&path).is_err(),
+                "{program} is in {folder}, on the fake remote's login PATH: a check of the \
+                 machine there would run it, and no test may"
+            );
+        }
+    }
+}
+
+/// `path` in single quotes, for a script of a test.
+fn in_quotes(path: &Path) -> String {
+    let text = path.to_str().unwrap();
+    assert!(!text.contains('\''), "a path with a quote: {text}");
+    format!("'{text}'")
+}
+
+/// Writes an executable `sh` script, `body` after a first line that ends it
+/// at once when `STAND_IN_WARM_UP` is set, and runs it once so, with the
+/// environment cleared otherwise. macOS looks at a program the first time
+/// it runs, which took seconds while tests ran (as `scripts.rs`'s `warm`
+/// says), and a tool's stand-in has 5 s to answer: its second run takes
+/// milliseconds. Nothing the fake remote runs has that variable, since
+/// `fake-ssh` clears its environment.
+fn stand_in_script(path: &Path, body: &str) {
+    shell_script(
+        path,
+        &format!("[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}"),
+    );
+    let warmed = std::process::Command::new(path)
+        .env_clear()
+        .env("STAND_IN_WARM_UP", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(warmed.success(), "{}: {warmed:?}", path.display());
+}
+
 /// The wrapper of the built daemon: it exports fake-claude's fixture and
 /// execs the built daemon with `--claude-bin <fake-claude>` and its own
 /// arguments; for each run but `--version` it writes those arguments to
@@ -399,6 +531,7 @@ pub enum Asked {
     Activate,
     Stop,
     Log,
+    CheckMachine,
 }
 
 /// How a [`ScriptedRemote`] answers a forward.
@@ -433,6 +566,7 @@ pub struct ScriptedRemote {
     activates: Mutex<VecDeque<Result<DaemonInfo, RemoteError>>>,
     stops: Mutex<VecDeque<Result<(), RemoteError>>>,
     logs: Mutex<VecDeque<Result<DaemonLog, RemoteError>>>,
+    machine_checks: Mutex<VecDeque<Result<MachineCheck, RemoteError>>>,
     forwards: Mutex<Forwards>,
     silent: Arc<AtomicBool>,
     asked: Mutex<Vec<(Asked, Instant)>>,
@@ -452,6 +586,7 @@ impl ScriptedRemote {
             activates: Mutex::new(VecDeque::new()),
             stops: Mutex::new(VecDeque::new()),
             logs: Mutex::new(VecDeque::new()),
+            machine_checks: Mutex::new(VecDeque::new()),
             forwards: Mutex::new(Forwards::AsAsked),
             silent: Arc::new(AtomicBool::new(false)),
             asked: Mutex::new(Vec::new()),
@@ -495,6 +630,12 @@ impl ScriptedRemote {
     /// The log's reads from now on: these in turn, then the last again.
     pub fn answer_logs(&self, answers: Vec<Result<DaemonLog, RemoteError>>) {
         *self.logs.lock().unwrap() = answers.into();
+    }
+
+    /// The checks of the machine from now on: these in turn, then the last
+    /// again.
+    pub fn answer_machine_checks(&self, answers: Vec<Result<MachineCheck, RemoteError>>) {
+        *self.machine_checks.lock().unwrap() = answers.into();
     }
 
     /// How the forwards asked from now on answer.
@@ -691,6 +832,12 @@ impl Remote for ScriptedRemote {
         let answer = next_answer(&self.logs, "log");
         Box::pin(async move { answer })
     }
+
+    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+        self.ask(Asked::CheckMachine);
+        let answer = next_answer(&self.machine_checks, "check of the machine");
+        Box::pin(async move { answer })
+    }
 }
 
 /// A [`RemoteConfig`] for a [`ScriptedRemote`]: `dev@build.example`, the home
@@ -717,6 +864,48 @@ pub fn check_report(daemon: DaemonFound, running: Option<DaemonInfo>) -> CheckRe
         home: "/path/to/home/.smithagents".to_owned(),
         daemon,
         running,
+    }
+}
+
+/// A check of a Linux x86_64 machine (its report built here, not by
+/// [`check_report`], which gives this computer's kind) with `daemon` in the
+/// home and `running` the lockfile of the one running there: tar, a home
+/// that is there and can be written, 50 GB free, a usable `timeout`, no
+/// reading of logind's, git and Claude Code found with their versions, the
+/// tools' call and the connection of its own fine.
+pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck {
+    let found = |path: &str, line: &str| ToolFound {
+        path: path.to_owned(),
+        version_line: Some(line.to_owned()),
+    };
+    MachineCheck {
+        check: CheckReport {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            user_home: Some("/path/to/home".to_owned()),
+            home: "/path/to/home/.smithagents".to_owned(),
+            daemon,
+            running,
+        },
+        machine: Machine {
+            login_shell: Some("/bin/bash".to_owned()),
+            tar: true,
+            home_exists: true,
+            writable: Some(true),
+            free_bytes: Some(50_000_000_000),
+            usable_timeout: true,
+            ends_processes_at_logout: None,
+            lingers: None,
+            user_manager: None,
+            port_listening: None,
+        },
+        tools: Ok(Tools::default()
+            .with(Tool::Git, found("/usr/bin/git", "git version 2.43.0"))
+            .with(
+                Tool::ClaudeCode,
+                found("/path/to/home/.local/bin/claude", "2.1.332 (Claude Code)"),
+            )),
+        own_connection: Ok(()),
     }
 }
 

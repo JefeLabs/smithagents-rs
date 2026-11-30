@@ -2,7 +2,9 @@
 //! `sh -c '<script>' smithagents <arguments>` ([`super::Ssh::run`], and
 //! [`super::Ssh::run_with_input`] for the copy, whose standard input is the
 //! bundle's tar stream): the check, the start, the copy, the activation of a
-//! copy, the stop and the end of the log.
+//! copy, the stop, the end of the log, and the three of "Check the machine"
+//! (the machine, its tools, and a connection of its own, which
+//! [`super::Ssh::run_on_own_connection`] runs).
 //!
 //! Each is one line of POSIX `sh`, a [`Script`] constant checked when it is
 //! compiled: no single quote, no backslash, no exclamation mark, no line
@@ -11,12 +13,12 @@
 //! history event even inside single quotes) then all hand it to `sh` as it
 //! is. A script is a fixed text, and the scripts share their shell by
 //! fragments joined when they are compiled (`home!`, `running!`, `stop!`,
-//! `start_body!` and the rest). What varies (the home, the listen address,
-//! the version line a copy needs and the number of entries it is sent)
-//! reaches a script only as a positional argument, used only inside double
-//! quotes: never through `eval`, never unquoted, never as a command's name.
-//! A line is printed with `printf "key=%s" "$v"; echo`, so no value is ever
-//! read as a format.
+//! `start_body!`, `check_body!`, `login_path!` and the rest). What varies
+//! (the home, the listen address, the HTTPS port, the version line a copy
+//! needs and the number of entries it is sent) reaches a script only as a
+//! positional argument, used only inside double quotes: never through
+//! `eval`, never unquoted, never as a command's name. A line is printed
+//! with `printf "key=%s" "$v"; echo`, so no value is ever read as a format.
 //!
 //! All read the same in this machine's `/bin/sh` (bash in its POSIX mode),
 //! in a Linux `dash`, in ksh93 and in `zsh --emulate sh` (the tests run all
@@ -76,6 +78,18 @@
 //! - The copy's `tar` reads the script's own standard input, which a
 //!   command substitution inherits: `e="$(tar -x -f - … 2>&1 >/dev/null)"`
 //!   keeps `tar`'s standard error alone, and its status.
+//! - `"${o%%"$n"*}"` is `o` up to its first line break: the quoted `$n`
+//!   inside the pattern is a literal, in all four shells.
+//! - `b="$(PATH="$p"; command -v "$c")"` looks a command up under another
+//!   `PATH` in a subshell, so the script's own `PATH` is untouched; the
+//!   same in a `{ …; }` on the left of a pipe, which is a subshell too.
+//! - A program's exit status leaves a pipe it writes into on a line of its
+//!   own, printed after its output by the group that ran it (`{ …; x="$?";
+//!   echo; printf "smithagents_exit=%s" "$x"; } | dd …`): there is no
+//!   `pipefail`. ksh93 gives a program ended by a signal the status 256
+//!   plus the signal, the others 128 plus it; only 0 counts here.
+//! - `while read -r …; do …; done < "$f"` runs in the script's own shell
+//!   in all four (a variable it sets is set after it).
 
 use super::ssh::Script;
 
@@ -169,6 +183,23 @@ macro_rules! stop {
     };
 }
 
+/// `tm`: the path `command -v timeout` prints (empty for none), used only
+/// inside double quotes. See `timeout_works!`.
+macro_rules! find_timeout {
+    () => {
+        "tm=\"$(command -v timeout)\"; "
+    };
+}
+
+/// The condition that the machine has a usable `timeout`, with `tm` set
+/// (`find_timeout!`): `timeout -k 1 3 true` succeeds there. An older one
+/// that does not take `-k` counts as none.
+macro_rules! timeout_works {
+    () => {
+        "[ -n \"$tm\" ] && \"$tm\" -k 1 3 true </dev/null >/dev/null 2>&1"
+    };
+}
+
 /// `lg=1` when logind says this user lingers: `busctl` reads the `Linger`
 /// property of `user/_<uid>` (`id -u`'s answer, inside the object's path in
 /// double quotes), exits 0 and prints `b true`. `lg=0` when it prints `b
@@ -177,20 +208,24 @@ macro_rules! stop {
 ///
 /// The question is asked through the machine's own `timeout`, as `timeout
 /// -k 1 3` (SIGTERM after 3 s, SIGKILL 1 s later), and one it ends is "no":
-/// `busctl`'s own `--timeout=2` bounds only its call on the bus. A machine
-/// has a usable `timeout` (`tm`, the path its `command -v` prints, used
-/// only inside double quotes) when `timeout -k 1 3 true` succeeds there; an
-/// older one that does not take `-k` counts as none. With none, `lg` stays
-/// empty and nothing is asked: on a machine with systemd but no usable
-/// `timeout`, a lingering user's daemon is started inside the session.
+/// `busctl`'s own `--timeout=2` bounds only its call on the bus. Only a
+/// usable `timeout` is used (`find_timeout!`, `timeout_works!`, which leave
+/// `tm`). With none, `lg` stays empty and nothing is asked: on a machine
+/// with systemd but no usable `timeout`, a lingering user's daemon is
+/// started inside the session.
 macro_rules! lingers {
     () => {
-        "lg=; tm=\"$(command -v timeout)\"; \
-         if [ -n \"$tm\" ] && \"$tm\" -k 1 3 true </dev/null >/dev/null 2>&1; then \
-         la=\"$(\"$tm\" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 \
-         \"/org/freedesktop/login1/user/_$(id -u 2>/dev/null)\" org.freedesktop.login1.User \
-         Linger </dev/null 2>/dev/null)\" && \
-         case \"$la\" in \"b true\") lg=1;; \"b false\") lg=0;; esac; fi; "
+        concat!(
+            "lg=; ",
+            find_timeout!(),
+            "if ",
+            timeout_works!(),
+            "; then \
+             la=\"$(\"$tm\" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 \
+             \"/org/freedesktop/login1/user/_$(id -u 2>/dev/null)\" org.freedesktop.login1.User \
+             Linger </dev/null 2>/dev/null)\" && \
+             case \"$la\" in \"b true\") lg=1;; \"b false\") lg=0;; esac; fi; "
+        )
     };
 }
 
@@ -222,6 +257,54 @@ macro_rules! launch {
     };
 }
 
+/// `n`: a line break, for a `case` pattern or a parameter expansion. It is
+/// made as `$(printf x; echo; printf x)` with both `x` dropped: there is no
+/// `\n` to write, and a command substitution drops the line breaks it ends
+/// with.
+macro_rules! newline {
+    () => {
+        "n=\"$(printf x; echo; printf x)\"; n=\"${n#x}\"; n=\"${n%x}\"; "
+    };
+}
+
+/// The check's whole text: [`CHECK_SCRIPT`], which the machine check
+/// ([`MACHINE_SCRIPT`]) runs first, as it is. It leaves `h` (the home) and
+/// `n` (`newline!`).
+macro_rules! check_body {
+    () => {
+        concat!(
+            home!(),
+            newline!(),
+            "echo smithagents_check=1; ",
+            "printf \"os=%s\" \"$(uname -s)\"; echo; ",
+            "printf \"arch=%s\" \"$(uname -m)\"; echo; ",
+            "printf \"user_home=%s\" \"$HOME\"; echo; ",
+            "printf \"home=%s\" \"$h\"; echo; ",
+            "b=\"$h/bin/smithagentsd\"; v=; if [ -e \"$b\" ]; then ",
+            "v=\"$({ \"$b\" --version </dev/null 2>/dev/null || echo unusable; } ",
+            "| dd ibs=1 count=4096 2>/dev/null)\"; ",
+            "case \"$v\" in \"\"|*\"$n\"*) v=unusable;; esac; fi; ",
+            "printf \"daemon=%s\" \"$v\"; echo; ",
+            running!(),
+            "echo \"running=$r\"; if [ \"$r\" = 1 ]; then printf \"lock=%s\" \"$l\"; echo; fi",
+        )
+    };
+}
+
+/// `p`: the `PATH` the owner's login shell gives its commands, from the
+/// marker line it is made to print on a line of its own (`"$SHELL" -lc`);
+/// nothing else that shell prints is read, and the script's own `PATH`
+/// stays when that fails. The owner's login script has no limit of its
+/// own here.
+macro_rules! login_path {
+    () => {
+        concat!(
+            "p=\"$(\"$SHELL\" -lc \"echo; printf smithagents_path=; printenv PATH\" </dev/null 2>/dev/null ",
+            "| sed -n \"s/^smithagents_path=//p\" | tail -n 1)\"; [ -n \"$p\" ] || p=\"$PATH\"; ",
+        )
+    };
+}
+
 /// The check: the home as the owner typed it (`$1`). It prints, after
 /// whatever a login script printed, `smithagents_check=1`, then `os=` and
 /// `arch=` (`uname -s`, `uname -m`), `user_home=`, `home=` (the daemon
@@ -230,22 +313,144 @@ macro_rules! launch {
 /// none; `unusable` when it fails, prints nothing or more than one line),
 /// `running=` (see `running!`) and, with `running=1` only, `lock=` and the
 /// lockfile's line.
-pub const CHECK_SCRIPT: Script = checked(concat!(
-    home!(),
-    "n=\"$(printf x; echo; printf x)\"; n=\"${n#x}\"; n=\"${n%x}\"; ",
-    "echo smithagents_check=1; ",
-    "printf \"os=%s\" \"$(uname -s)\"; echo; ",
-    "printf \"arch=%s\" \"$(uname -m)\"; echo; ",
-    "printf \"user_home=%s\" \"$HOME\"; echo; ",
-    "printf \"home=%s\" \"$h\"; echo; ",
-    "b=\"$h/bin/smithagentsd\"; v=; if [ -e \"$b\" ]; then ",
-    "v=\"$({ \"$b\" --version </dev/null 2>/dev/null || echo unusable; } ",
-    "| dd ibs=1 count=4096 2>/dev/null)\"; ",
-    "case \"$v\" in \"\"|*\"$n\"*) v=unusable;; esac; fi; ",
-    "printf \"daemon=%s\" \"$v\"; echo; ",
-    running!(),
-    "echo \"running=$r\"; if [ \"$r\" = 1 ]; then printf \"lock=%s\" \"$l\"; echo; fi",
+pub const CHECK_SCRIPT: Script = checked(check_body!());
+
+/// "Check the machine", its first call: the home as the owner typed it
+/// (`$1`) and the Workspace's HTTPS port (`$2`, digits, or empty for none).
+///
+/// It runs the check whole ([`CHECK_SCRIPT`]), then prints
+/// `smithagents_machine=1` and a line for each of these, each value on one
+/// line:
+/// - `login_shell=`: the first line of `$SHELL`;
+/// - `tar=1|0`: whether `command -v tar` finds one;
+/// - `home_exists=1|0`: whether the home is a folder there;
+/// - `writable=1|0|`: `test -w` of the home, or of the nearest folder above
+///   it that exists (where an install would make it); empty when none was
+///   found (a home that is not an absolute path);
+/// - `free_kb=`: the fourth field of the second line `df -Pk` prints for
+///   that folder, the KiB free there, as `df` printed it (the reader takes
+///   digits alone); empty when it printed none;
+/// - `timeout=1|0`: whether the machine has a usable `timeout`
+///   (`find_timeout!`, `timeout_works!`);
+/// - `linger=1|0|`: whether logind says this user lingers (`lingers!`);
+/// - `logout_kill=1|0|`: logind's `KillUserProcesses`, read as `lingers!`
+///   reads `Linger` (through `timeout -k 1 3`; `b true` or `b false`, and
+///   only on exit 0), asked only when `linger` is 1 or 0: the machine has a
+///   usable `timeout`, and logind answered the first question (one that did
+///   not is not asked again);
+/// - `user_manager=1|0|`: whether the user's own service manager answers
+///   `busctl --user` for its `Version` (exit 0, through `timeout -k 1 3`),
+///   asked only when the user lingers and logind answered both questions:
+///   the one case where what it answers is read;
+/// - `port_listening=1|0|`: with a port, whether a line of `/proc/net/tcp`
+///   or `/proc/net/tcp6` has a local address ending in `:<the port in four
+///   hex digits>` and the state `0A` (listening), read with `while read -r`;
+///   empty without a port (or one that is not digits alone: `digits!`
+///   before `printf` reads it as a number), or where `/proc/net/tcp` cannot
+///   be read.
+///
+/// Without a usable `timeout`, neither logind nor the user's service
+/// manager is asked anything, and their three lines are empty. Each
+/// question that is asked gets 3 s, and 1 s more for its SIGKILL: an answer
+/// counts only inside 3 s, and one cut is followed by nothing more, so the
+/// three take about 10 s at most together. It writes nothing, changes no
+/// mode, starts nothing that stays, and reads no lockfile but the check's.
+pub const MACHINE_SCRIPT: Script = checked(concat!(
+    check_body!(),
+    "; echo smithagents_machine=1; ",
+    "s=\"${SHELL%%\"$n\"*}\"; printf \"login_shell=%s\" \"$s\"; echo; ",
+    "if command -v tar >/dev/null 2>&1; then echo tar=1; else echo tar=0; fi; ",
+    "if [ -d \"$h\" ]; then echo home_exists=1; else echo home_exists=0; fi; ",
+    "d=\"$h\"; while [ -n \"$d\" ]; do if [ -d \"$d\" ]; then break; fi; ",
+    "case \"$d\" in /) d=;; */*) e=\"${d%/*}\"; d=\"${e:-/}\";; *) d=;; esac; done; ",
+    "w=; if [ -n \"$d\" ]; then if [ -w \"$d\" ]; then w=1; else w=0; fi; fi; ",
+    "printf \"writable=%s\" \"$w\"; echo; ",
+    "k=; if [ -n \"$d\" ]; then k=\"$(df -Pk \"$d\" 2>/dev/null ",
+    "| { read -r x; read -r x x x k x; printf \"%s\" \"$k\"; })\"; fi; ",
+    "printf \"free_kb=%s\" \"$k\"; echo; ",
+    find_timeout!(),
+    "if ",
+    timeout_works!(),
+    "; then echo timeout=1; else echo timeout=0; fi; ",
+    lingers!(),
+    "printf \"linger=%s\" \"$lg\"; echo; ",
+    "lk=; if [ -n \"$lg\" ]; then la=\"$(\"$tm\" -k 1 3 busctl --timeout=2 get-property ",
+    "org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ",
+    "KillUserProcesses </dev/null 2>/dev/null)\" && ",
+    "case \"$la\" in \"b true\") lk=1;; \"b false\") lk=0;; esac; fi; ",
+    "printf \"logout_kill=%s\" \"$lk\"; echo; ",
+    "um=; if [ \"$lg\" = 1 ] && [ -n \"$lk\" ]; then if \"$tm\" -k 1 3 busctl --user --timeout=2 ",
+    "get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 ",
+    "org.freedesktop.systemd1.Manager Version </dev/null >/dev/null 2>&1; ",
+    "then um=1; else um=0; fi; fi; ",
+    "printf \"user_manager=%s\" \"$um\"; echo; ",
+    "o=; q=\"$2\"; ",
+    digits!(),
+    "if [ -n \"$t\" ] && [ -r \"/proc/net/tcp\" ]; then x=\"$(printf \"%04X\" \"$2\")\"; o=0; ",
+    "for f in \"/proc/net/tcp\" \"/proc/net/tcp6\"; do if [ -r \"$f\" ]; then ",
+    "while read -r s a z st z; do case \"$a\" in *:\"$x\") ",
+    "if [ \"$st\" = 0A ]; then o=1; fi;; esac; done < \"$f\"; fi; done; fi; ",
+    "printf \"port_listening=%s\" \"$o\"; echo",
 ));
+
+/// "Check the machine", its second call, with no argument: the tools
+/// there, as the owner's login shell finds them (`login_path!`).
+///
+/// It prints `smithagents_tools=1`, then, for each of `git`, `mise`,
+/// `claude`, `agy` and `codex` in that order, `<name>=` with the path
+/// `command -v <name>` prints under the login shell's `PATH` (empty when
+/// none is found, and when what it prints is not an absolute path or holds
+/// a line break), and `<name>_version=` with the first line of what that
+/// program printed for `--version`, of the first 4 KiB, when it exited 0
+/// (else, and for a tool not found, empty). Each program runs with the
+/// login shell's `PATH`, standard input from `/dev/null` and standard error
+/// thrown away, and `agy` with `AGY_CLI_DISABLE_AUTO_UPDATE=true` too.
+///
+/// Each `--version` is another party's program, which may never end. Where
+/// the machine has a usable `timeout` (`find_timeout!`, `timeout_works!`)
+/// it is asked as `timeout -k 1 5 <path> --version` (SIGTERM after 5 s,
+/// SIGKILL 1 s later); else, where a usable `perl` is found (`command -v
+/// perl`, and `perl -e "exit 0"` succeeds), as `perl -e "alarm shift; exec
+/// @ARGV" 5 <path> --version` (the alarm survives the `exec`, and SIGALRM
+/// ends a program that does not handle it); else with no bound of its own,
+/// and the call's limit on this side is its bound. A program ended by its
+/// bound (124 or 137 from `timeout`, 142 from the alarm) printed no version,
+/// whatever it printed first: the call's status is printed after its
+/// output, on a line of its own, and both are read through the one `dd`
+/// that bounds what is read, so a status cut off by the 4 KiB is no
+/// version either. It writes nothing.
+pub const TOOLS_SCRIPT: Script = checked(concat!(
+    newline!(),
+    login_path!(),
+    find_timeout!(),
+    "tu=; if ",
+    timeout_works!(),
+    "; then tu=1; fi; ",
+    "pl=; if [ -z \"$tu\" ]; then pl=\"$(command -v perl)\"; ",
+    "if [ -n \"$pl\" ] && \"$pl\" -e \"exit 0\" </dev/null >/dev/null 2>&1; then :; ",
+    "else pl=; fi; fi; ",
+    "echo smithagents_tools=1; ",
+    "for c in git mise claude agy codex; do ",
+    "b=\"$(PATH=\"$p\"; command -v \"$c\" 2>/dev/null)\"; ",
+    "case \"$b\" in *\"$n\"*) b=;; /*) ;; *) b=;; esac; ",
+    "v=; if [ -n \"$b\" ]; then o=\"$({ PATH=\"$p\"; export PATH; ",
+    "if [ \"$c\" = agy ]; then AGY_CLI_DISABLE_AUTO_UPDATE=true; ",
+    "export AGY_CLI_DISABLE_AUTO_UPDATE; fi; ",
+    "if [ -n \"$tu\" ]; then \"$tm\" -k 1 5 \"$b\" --version; ",
+    "elif [ -n \"$pl\" ]; then \"$pl\" -e \"alarm shift; exec @ARGV\" 5 \"$b\" --version; ",
+    "else \"$b\" --version; fi </dev/null 2>/dev/null; ",
+    "x=\"$?\"; echo; printf \"smithagents_exit=%s\" \"$x\"; } ",
+    "| dd ibs=1 count=4096 2>/dev/null)\"; ",
+    "case \"$o\" in *\"$n\"smithagents_exit=0) v=\"${o%%\"$n\"*}\";; esac; fi; ",
+    "printf \"%s=%s\" \"$c\" \"$b\"; echo; ",
+    "printf \"%s_version=%s\" \"$c\" \"$v\"; echo; done",
+));
+
+/// "Check the machine", its third call, on a connection of its own (as
+/// the SSH port-forward signs in, never the owner's shared one: see
+/// [`super::Ssh::run_on_own_connection`]): it prints
+/// `smithagents_alone=1`.
+pub const OWN_CONNECTION_SCRIPT: Script = checked("echo smithagents_alone=1");
 
 /// All of the start after the home (`h`): the start's body, which
 /// [`START_SCRIPT`] and [`ACTIVATE_SCRIPT`] both run, so activate re-types
@@ -261,8 +466,7 @@ macro_rules! start_body {
             "printf \"%s\" \"${e:-the folder $d could not be made}\"; echo; exit 0; }; ",
             "if [ -f \"$g\" ] && [ \"$(wc -c < \"$g\")\" -gt 10485760 ] 2>/dev/null; then ",
             "mv -f \"$g\" \"$g.1\"; fi; ",
-            "p=\"$(\"$SHELL\" -lc \"echo; printf smithagents_path=; printenv PATH\" </dev/null 2>/dev/null ",
-            "| sed -n \"s/^smithagents_path=//p\" | tail -n 1)\"; [ -n \"$p\" ] || p=\"$PATH\"; ",
+            login_path!(),
             "if [ -n \"$a\" ]; then set -- --listen \"$a\"; else set --; fi; ",
             lingers!(),
             launch!(),
@@ -387,7 +591,8 @@ macro_rules! copy_failed {
 ///
 /// Then it runs `bin.part/smithagentsd --version`, with standard input from
 /// `/dev/null` and standard error thrown away, through `timeout -k 1 5`
-/// where the machine has a usable `timeout` (as `lingers!` finds one), and
+/// where the machine has a usable `timeout` (`find_timeout!`,
+/// `timeout_works!`), and
 /// takes the first line of the first 4 KiB it prints. Without a usable
 /// `timeout` it is asked unbounded there, and this side's 60 s for the
 /// answer are its bound. Exactly `$2` makes `bin.part` the new `bin.new`
@@ -419,9 +624,10 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     "c=\"$(find \"$k\" 2>/dev/null | sed 1d | wc -l | tr -d \" \")\"; ",
     "if [ \"$c\" = \"$w\" ]; then :; else rm -rf \"$k\"; echo copied=0; ",
     "echo \"failed=the copy was cut short\"; exit 0; fi; ",
-    "tm=\"$(command -v timeout)\"; ",
-    "if [ -n \"$tm\" ] && \"$tm\" -k 1 3 true </dev/null >/dev/null 2>&1; then ",
-    "set -- \"$tm\" -k 1 5; else set --; fi; ",
+    find_timeout!(),
+    "if ",
+    timeout_works!(),
+    "; then set -- \"$tm\" -k 1 5; else set --; fi; ",
     "g=; if [ -f \"$k/smithagentsd\" ]; then g=\"$(\"$@\" \"$k/smithagentsd\" --version ",
     "</dev/null 2>/dev/null | dd ibs=1 count=4096 2>/dev/null | head -n 1)\"; fi; ",
     "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then e=\"$(mv \"$k\" \"$n\" 2>&1)\" || ",
@@ -528,8 +734,13 @@ mod tests {
     //!
     //! `timeout`, `busctl` and `systemd-run` are stand-ins first on the fake
     //! machine's `PATH` where a test says so ([`Machine::systemd`]); this
-    //! machine has none of them. On a Linux machine with systemd where the
-    //! test user lingers, a start with no stand-ins would ask that machine's
+    //! machine has none of them. So are `perl`, `df` and the five tools
+    //! where a test of "Check the machine" says so
+    //! ([`Machine::perl_stand_in`], [`Machine::df_answers`],
+    //! [`Machine::tools`]): this machine has a `perl`, a `df` and, often, a
+    //! `git` of its own in the system folders, and a test of the tools puts
+    //! a stand-in of each tool first. On a Linux machine with systemd where
+    //! the test user lingers, a start with no stand-ins would ask that machine's
     //! real `busctl` (a read) through its real `timeout`, and its real
     //! `systemd-run --user` probe would fail: the fake machine's environment
     //! is cleared, so there is no `XDG_RUNTIME_DIR` (nor
@@ -545,6 +756,7 @@ mod tests {
     use super::*;
     use crate::remote::bundle::{write_tar, Bundle};
     use crate::remote::check::{parse_check, DaemonFound};
+    use crate::remote::machine::{self, parse_machine, parse_tools, Tool};
     use crate::remote::ops::{parse_activate, parse_copy, parse_log, parse_start};
     use crate::remote::ssh::{quote, remote_command, ShellWord};
     use crate::remote::RemoteError;
@@ -596,6 +808,10 @@ mod tests {
     struct Machine {
         scratch: tempfile::TempDir,
         shell: &'static str,
+        /// The stand-ins of `bin` [`Machine::warm_bin`] ran once already,
+        /// each by its file's inode and modification time: one written
+        /// again is a new file to macOS, and is run once again.
+        warmed: std::sync::Mutex<std::collections::HashSet<(u64, i64, i64)>>,
     }
 
     impl Machine {
@@ -603,6 +819,7 @@ mod tests {
             let m = Self {
                 scratch: tempfile::tempdir().unwrap(),
                 shell,
+                warmed: std::sync::Mutex::default(),
             };
             std::fs::create_dir_all(m.home()).unwrap();
             std::fs::create_dir_all(m.path("bin")).unwrap();
@@ -780,9 +997,9 @@ mod tests {
         /// writes its own pid, its watcher's and each of the watcher's
         /// sleeps' to `timeout.pids`, one a line, so a test can see that
         /// none of them outlived the start ([`Machine::left_running`]).
-        /// `-k 1 5` (the copied daemon's `--version`) is the same with 5 s.
-        /// Anything but `-k 1 3` and `-k 1 5` is refused as a usage error
-        /// (125).
+        /// `-k 1 5` (the copied daemon's `--version`, and each tool's) is
+        /// the same with 5 s. Anything but `-k 1 3` and `-k 1 5` is refused
+        /// as a usage error (125).
         fn timeout_stand_in(&self) {
             let ended = quoted(self.path("timeout.ended"));
             let pids = quoted(self.path("timeout.pids"));
@@ -828,6 +1045,155 @@ mod tests {
             );
         }
 
+        /// A `perl` that takes exactly what the tools' check asks of one:
+        /// `-e "exit 0"` (exit 0), and `-e "alarm shift; exec @ARGV" <n>
+        /// <command…>`, which runs the command and sends it SIGALRM after a
+        /// real `<n>` s, as the alarm a real `perl` sets survives its `exec`
+        /// and reaches the program. It exits the command's status, 142 when
+        /// the alarm ended it. As in [`Machine::timeout_stand_in`], a
+        /// watcher does the wait and is ended once the command has, and the
+        /// stand-in writes its own pid, its watcher's and the watcher's
+        /// sleep's to `perl.pids` ([`Machine::left_running`]). Anything else
+        /// is refused (exit 2).
+        fn perl_stand_in(&self) {
+            let pids = quoted(self.path("perl.pids"));
+            self.stand_in_program(
+                "perl",
+                &format!(
+                    "if [ $# = 2 ] && [ \"$1\" = -e ] && [ \"$2\" = \"exit 0\" ]; then exit 0; fi\n\
+                     [ \"$1\" = -e ] && [ \"$2\" = \"alarm shift; exec @ARGV\" ] && [ $# -ge 4 ] \
+                     || {{ echo \"fake perl: $*\" >&2; exit 2; }}\n\
+                     t=$3; shift 3\n\
+                     printf \"%s\\n\" \"$$\" >> {pids}\n\
+                     \"$@\" &\n\
+                     c=$!\n\
+                     (trap 'kill \"$z\" 2>/dev/null; wait \"$z\"; exit 0' TERM\n\
+                     /bin/sleep \"$t\" & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
+                     kill -s ALRM \"$c\" 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
+                     w=$!\n\
+                     printf \"%s\\n\" \"$w\" >> {pids}\n\
+                     wait \"$c\"; s=$?\n\
+                     kill \"$w\" 2>/dev/null; wait \"$w\"\n\
+                     exit \"$s\""
+                ),
+            );
+        }
+
+        /// A `perl` that fails even `-e "exit 0"`: the machine has no usable
+        /// `perl`.
+        fn perl_refuses(&self) {
+            self.stand_in_program("perl", "echo \"perl: cannot run\" >&2\nexit 1");
+        }
+
+        /// `busctl` answers the machine check's three questions: logind's
+        /// `Linger` of this user and its `KillUserProcesses` (`b true`, `b
+        /// false`, or nothing and exit 1 for `None`), and the `Version` of
+        /// the user's own service manager (an answer, or exit 1). Anything
+        /// else fails. The answers are files it reads (`busctl.<question>`,
+        /// empty for none), so answering otherwise later writes no new
+        /// program for macOS to look at (see [`warm`]); the stand-in itself
+        /// is written only when `bin/busctl` is not it already.
+        fn busctl_answers(&self, linger: Option<bool>, kills: Option<bool>, manager: bool) {
+            let reading = |reading: Option<bool>| match reading {
+                Some(true) => "b true\n",
+                Some(false) => "b false\n",
+                None => "",
+            };
+            let answers = [
+                ("linger", reading(linger)),
+                ("kills", reading(kills)),
+                ("manager", if manager { "s \"252.30\"\n" } else { "" }),
+            ];
+            for (question, answer) in answers {
+                std::fs::write(self.path(&format!("busctl.{question}")), answer).unwrap();
+            }
+            let file = |question: &str| quoted(self.path(&format!("busctl.{question}")));
+            let body = format!(
+                "printf \"%s\\n\" \"$*\" >> {}\n\
+                 case \"$*\" in\n{}) f={};;\n{}) f={};;\n{}) f={};;\n*) exit 1;;\nesac\n\
+                 IFS= read -r a < \"$f\" || exit 1\nprintf \"%s\\n\" \"$a\"",
+                quoted(self.path("busctl.calls")),
+                quoted(self.linger_question()),
+                file("linger"),
+                quoted(KILLS_QUESTION),
+                file("kills"),
+                quoted(MANAGER_QUESTION),
+                file("manager"),
+            );
+            let busctl = self.path("bin").join("busctl");
+            if std::fs::read_to_string(&busctl).ok() != Some(script_text(&body)) {
+                script(&busctl, &body);
+            }
+        }
+
+        /// The five tools on the fake machine's `PATH`, each answering
+        /// `--version` alone with its line of [`TOOL_LINES`] and writing the
+        /// `PATH` it was given to `<name>.path`. `agy` answers only when it
+        /// was given `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and the others only
+        /// when they were not. They are hard links to one script, which
+        /// tells them apart by the name it was run by, written and run once
+        /// (see [`warm`]): one file for macOS to look at, not five.
+        fn tools(&self) {
+            let source = self.path("stand-in").join("tool");
+            if !source.exists() {
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                let lines: String = TOOL_LINES
+                    .iter()
+                    .map(|(name, line)| format!("{name}) l={};;\n", quoted(line)))
+                    .collect();
+                script(
+                    &source,
+                    &format!(
+                        "n=${{0##*/}}\n\
+                         [ \"$*\" = --version ] || exit 2\n\
+                         a=\"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n\
+                         case \"$n\" in agy) [ \"$a\" = true ] || exit 3;; \
+                         *) [ -z \"$a\" ] || exit 3;; esac\n\
+                         printf \"%s\" \"$PATH\" > {}/\"$n.path\"\n\
+                         case \"$n\" in\n{lines}*) exit 4;;\nesac\n\
+                         printf \"%s\\n\" \"$l\"",
+                        quoted(self.scratch.path())
+                    ),
+                );
+                warm(&source);
+            }
+            for (name, _) in TOOL_LINES {
+                let placed = self.path("bin").join(name);
+                let _ = std::fs::remove_file(&placed);
+                std::fs::hard_link(&source, &placed).unwrap();
+            }
+        }
+
+        /// The stand-in `agy` prints `prints` for its `--version` and then
+        /// becomes a 60 s sleep (`exec`: an alarm reaches only the process
+        /// it was set in, and a sleep of its own would hold the pipe), having
+        /// written its pid to `hung.pid`. It does so only when it was given
+        /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`; else it exits 3 at once.
+        fn agy_hangs(&self, prints: &str) {
+            self.stand_in_program(
+                "agy",
+                &format!(
+                    "[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 3\n\
+                     printf \"%s\" \"$$\" > {}\nprintf \"%s\" {}\nexec /bin/sleep 60",
+                    quoted(self.path("hung.pid")),
+                    quoted(prints)
+                ),
+            );
+        }
+
+        /// `df -Pk <folder>` prints its header and one line whose fourth
+        /// field, the free KiB, is `free_kb`.
+        fn df_answers(&self, free_kb: &str) {
+            self.stand_in_program(
+                "df",
+                &format!(
+                    "[ $# = 2 ] && [ \"$1\" = -Pk ] || exit 2\n\
+                     echo \"Filesystem 1024-blocks Used Available Capacity Mounted on\"\n\
+                     echo \"/dev/sda1 102400000 40000000 {free_kb} 41% /\""
+                ),
+            );
+        }
+
         /// `busctl` prints `b true` and then never ends, ignoring SIGTERM:
         /// only SIGKILL ends it, and what it printed must not count. It
         /// writes its pid to `hung.pid`.
@@ -854,19 +1220,39 @@ mod tests {
         }
 
         /// The pids still there of the process that wrote `hung.pid` and of
-        /// every process the stand-in `timeout` wrote to `timeout.pids`
-        /// (`kill -0`, which sends nothing).
+        /// every process the stand-in `timeout` wrote to `timeout.pids` and
+        /// the stand-in `perl` to `perl.pids` (`kill -0`, which sends
+        /// nothing).
         fn left_running(&self) -> Vec<String> {
             let text = |name: &str| std::fs::read_to_string(self.path(name)).unwrap_or_default();
             let (hung, started) = (text("hung.pid"), text("timeout.pids"));
+            let alarmed = text("perl.pids");
             hung.lines()
                 .chain(started.lines())
+                .chain(alarmed.lines())
                 .filter(|line| {
                     let pid = rustix::process::Pid::from_raw(line.trim().parse().unwrap());
                     rustix::process::test_kill_process(pid.unwrap()).is_ok()
                 })
                 .map(str::to_owned)
                 .collect()
+        }
+
+        /// [`Machine::left_running`] is empty; else it fails with what `ps`
+        /// says of each process left.
+        fn assert_nothing_left(&self, what: &str) {
+            let left = self.left_running();
+            if left.is_empty() {
+                return;
+            }
+            let ps = Command::new("/bin/ps")
+                .args(["-o", "pid,ppid,stat,command", "-p", &left.join(",")])
+                .output()
+                .unwrap();
+            panic!(
+                "{what}: left running: {left:?}\n{}",
+                String::from_utf8_lossy(&ps.stdout)
+            );
         }
 
         /// The pid `systemd-run` last ran a command in, if it ran one.
@@ -1236,19 +1622,26 @@ mod tests {
         }
 
         /// The stand-ins a 3 s `timeout` runs, `busctl` and `systemd-run`,
-        /// are run once (see [`warm`]) as they are now, just before the
-        /// fake machine runs anything: the ones a test replaced or took
-        /// away before then are never run.
+        /// and those a 5 s bound runs, the five tools, and the `perl` that
+        /// bounds them, are run once (see [`warm`]) as they are now, just
+        /// before the fake machine runs anything: the ones a test replaced
+        /// or took away before then are never run.
         fn warm_questions(&self) {
-            self.warm_bin(&["busctl", "systemd-run"]);
+            self.warm_bin(&["busctl", "systemd-run", "perl"]);
+            self.warm_bin(&TOOL_LINES.map(|(name, _)| name));
         }
 
         /// Each of `names` that is in the fake machine's `bin` is run once
-        /// (see [`warm`]).
+        /// (see [`warm`]), unless that same file was already (a hard link
+        /// to one that was is the same file).
         fn warm_bin(&self, names: &[&str]) {
             for name in names {
                 let path = self.path("bin").join(name);
-                if path.exists() {
+                let Ok(found) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let file = (found.ino(), found.mtime(), found.mtime_nsec());
+                if self.warmed.lock().unwrap().insert(file) {
                     warm(&path);
                 }
             }
@@ -1340,6 +1733,18 @@ mod tests {
             );
             (self.answer(&["/bin/sh"], status, &stdout, &stderr), took)
         }
+
+        /// [`TOOLS_SCRIPT`], run as [`Machine::run`] runs it, and how long
+        /// it took, every stand-in it runs (`sh`, `timeout`, `perl`, the
+        /// tools and the login shell) run once first (see [`warm`]).
+        fn timed_tools(&self) -> (String, std::time::Duration) {
+            self.warm_bin(&["sh", "timeout"]);
+            self.warm_questions();
+            warm(&self.path("login-sh"));
+            let began = std::time::Instant::now();
+            let out = self.run(TOOLS_SCRIPT, &[]);
+            (out, began.elapsed())
+        }
     }
 
     impl Drop for Machine {
@@ -1351,6 +1756,26 @@ mod tests {
 
     /// The version line the tests' stand-in daemons say.
     const STAND_IN_LINE: &str = "smithagentsd 0.1.0 protocol 2";
+
+    /// Each tool the tools' check looks for, and the line its stand-in
+    /// ([`Machine::tools`]) says for `--version`, in the check's order.
+    const TOOL_LINES: [(&str, &str); 5] = [
+        ("git", "git version 2.43.0"),
+        ("mise", "2026.10.19 macos-arm64 (2026-10-19)"),
+        ("claude", "2.1.332 (Claude Code)"),
+        ("agy", "1.5.18"),
+        ("codex", "codex-cli 0.151.0"),
+    ];
+
+    /// The arguments of `busctl` that ask logind whether it ends a user's
+    /// processes at logout.
+    const KILLS_QUESTION: &str = "--timeout=2 get-property org.freedesktop.login1 \
+         /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses";
+
+    /// The arguments of `busctl` that ask the user's own service manager
+    /// for its version.
+    const MANAGER_QUESTION: &str = "--user --timeout=2 get-property org.freedesktop.systemd1 \
+         /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version";
 
     /// What SIGTERM does to a stand-in of [`Machine::own_stand_in_at`].
     #[derive(Debug, Clone, Copy)]
@@ -1396,14 +1821,19 @@ mod tests {
 
     /// `path` is a script of `body`. Its first line ends it at once when
     /// `STAND_IN_WARM_UP` is set (see [`warm`]); nothing the fake machine
-    /// runs has that variable, since its environment is cleared.
+    /// runs has that variable, since its environment is cleared. Whatever
+    /// was at `path` is removed first, so a hard link there to a stand-in
+    /// of another name ([`Machine::tools`], [`Machine::place_stand_in`])
+    /// leaves that stand-in as it was.
     fn script(path: &Path, body: &str) {
-        std::fs::write(
-            path,
-            format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n"),
-        )
-        .unwrap();
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, script_text(body)).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The whole text [`script`] writes for `body`.
+    fn script_text(body: &str) -> String {
+        format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
     }
 
     /// The script at `path` is run once, where nothing is timed, and ends
@@ -3222,6 +3652,454 @@ mod tests {
                     assert_eq!(m.systemd_run_pid(), Some(pid), "{shell}");
                     assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{shell}");
                 });
+            }
+        });
+    }
+
+    /// The link's check at 5286173, before it was a fragment: the same
+    /// text, byte for byte. The machine check runs it whole, then its own
+    /// lines; the tools' check takes `PATH` as the start does; and the
+    /// usable-`timeout` test is the one `lingers!` runs.
+    #[test]
+    fn the_links_check_is_the_same_text() {
+        const CHECK_AT_5286173: &str = concat!(
+            r#"h="$1"; case "$h" in "~/"*) h="$HOME/${h#??}";; esac; "#,
+            r#"n="$(printf x; echo; printf x)"; n="${n#x}"; n="${n%x}"; "#,
+            r#"echo smithagents_check=1; printf "os=%s" "$(uname -s)"; echo; "#,
+            r#"printf "arch=%s" "$(uname -m)"; echo; printf "user_home=%s" "$HOME"; echo; "#,
+            r#"printf "home=%s" "$h"; echo; b="$h/bin/smithagentsd"; v=; "#,
+            r#"if [ -e "$b" ]; then v="$({ "$b" --version </dev/null 2>/dev/null "#,
+            r#"|| echo unusable; } | dd ibs=1 count=4096 2>/dev/null)"; "#,
+            r#"case "$v" in ""|*"$n"*) v=unusable;; esac; fi; printf "daemon=%s" "$v"; echo; "#,
+            r#"r=0; l=; f="$h/run/daemon.json"; if [ -f "$f" ]; then "#,
+            r#"l="$(dd if="$f" bs=4097 count=1 2>/dev/null)"; p="${l#*pid?:}"; p="${p%%,*}"; "#,
+            r#"t=; if [ "${#l}" -le 4096 ]; then q="$p"; t=; while [ -n "$q" ]; do "#,
+            r#"case "$q" in [0123456789]*) q="${q#?}"; t=1;; *) q=; t=;; esac; done; fi; "#,
+            r#"if [ -n "$t" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null; "#,
+            r#"then c=; if [ -r "/proc/$p/comm" ]; then { read -r c < "/proc/$p/comm"; } "#,
+            r#"2>/dev/null; else c="$(ps -p "$p" -o comm= 2>/dev/null)"; fi; case "$c" in "#,
+            r#"smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; echo "running=$r"; "#,
+            r#"if [ "$r" = 1 ]; then printf "lock=%s" "$l"; echo; fi"#,
+        );
+        assert_eq!(CHECK_SCRIPT.as_str(), CHECK_AT_5286173);
+        assert_eq!(CHECK_SCRIPT.as_str(), check_body!());
+        assert!(MACHINE_SCRIPT.as_str().starts_with(check_body!()));
+        for script in [START_SCRIPT, ACTIVATE_SCRIPT, TOOLS_SCRIPT] {
+            assert_eq!(script.as_str().matches(login_path!()).count(), 1);
+        }
+        assert!(lingers!().contains(concat!(find_timeout!(), "if ", timeout_works!(), "; then")));
+        for script in [COPY_SCRIPT, MACHINE_SCRIPT, TOOLS_SCRIPT] {
+            assert!(script.as_str().contains(timeout_works!()));
+        }
+        // The tools are asked in Tool's order, by their commands.
+        let commands = Tool::ALL.map(Tool::command).join(" ");
+        assert!(TOOLS_SCRIPT
+            .as_str()
+            .contains(&format!("for c in {commands}; do")));
+    }
+
+    /// Every file and folder under `dir`, `dir` itself left out, with its
+    /// size, mode and modification time, in order.
+    fn tree(dir: &Path) -> Vec<(PathBuf, u64, u32, std::time::SystemTime)> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        let mut found = Vec::new();
+        for path in paths {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let is_dir = meta.is_dir();
+            found.push((
+                path.clone(),
+                meta.len(),
+                meta.mode(),
+                meta.modified().unwrap(),
+            ));
+            if is_dir {
+                found.extend(tree(&path));
+            }
+        }
+        found
+    }
+
+    /// The machine check and the tools' check under every `sh` of
+    /// [`shells()`], each on a thread of its own: a machine with a usable
+    /// `timeout` (the stand-in), logind and the user's own service manager
+    /// answering, `df` answering one line, a `/proc` of the fake machine's
+    /// (the script's own replaced, as in
+    /// [`a_name_is_read_from_proc_where_there_is_one`]) and the five tools,
+    /// run by a login shell whose profile puts a folder of its own first in
+    /// `PATH`. Then each script through every login shell of
+    /// [`login_shells`], answering the same (with no usable `timeout` or
+    /// `perl` by then, which costs least). No script changes anything under
+    /// the remote's `HOME`, and none leaves a process behind.
+    #[test]
+    fn the_machine_and_tools_scripts_read_the_same_in_every_shell() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                std::thread::Builder::new()
+                    .name(shell.to_owned())
+                    .spawn_scoped(threads, move || machine_and_tools(shell))
+                    .unwrap();
+            }
+        });
+    }
+
+    fn machine_and_tools(shell: &'static str) {
+        let m = Machine::new(shell);
+        let (home, bin) = (m.home(), m.path("bin"));
+        let profile = format!("/path/to/profile/bin:{}:/usr/bin:/bin", bin.display());
+        m.login_shell(&format!(
+            "if [ \"$1\" = -lc ]; then shift; PATH={}; export PATH; exec /bin/sh -c \"$@\"; fi\n\
+             exec /bin/sh \"$@\"",
+            quoted(&profile)
+        ));
+        m.timeout_stand_in();
+        m.busctl_answers(Some(true), Some(true), true);
+        m.df_answers("48828125");
+        m.tools();
+        let proc = m.path("proc");
+        std::fs::create_dir_all(proc.join("net")).unwrap();
+        let entry = |at: &str, state: &str| {
+            format!("   0: {at} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000  1000 0 1\n")
+        };
+        let head =
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n";
+        // 7443 listens; 7444 is a connection, not a listener; 7445
+        // listens on IPv6.
+        let tcp = format!(
+            "{head}{}{}",
+            entry("0100007F:1D13", "0A"),
+            entry("0100007F:1D14", "01")
+        );
+        std::fs::write(proc.join("net").join("tcp"), tcp).unwrap();
+        let tcp6 = format!("{head}{}", entry(&format!("{}:1D15", "0".repeat(32)), "0A"));
+        std::fs::write(proc.join("net").join("tcp6"), tcp6).unwrap();
+        let from = "\"/proc/";
+        assert_eq!(
+            MACHINE_SCRIPT.as_str().matches(from).count(),
+            5,
+            "it reads /proc so"
+        );
+        let script = MACHINE_SCRIPT
+            .as_str()
+            .replace(from, &format!("\"{}/", proc.display()));
+
+        // Each run changes nothing under the remote's HOME.
+        let unchanged = |run: &dyn Fn() -> String| {
+            for name in ["timeout", "busctl", "df", "perl"] {
+                let _ = std::fs::remove_file(m.path(&format!("{name}.calls")));
+            }
+            let before = tree(&home);
+            let out = run();
+            assert_eq!(tree(&home), before, "{shell}: {out}");
+            out
+        };
+        let read = |home: &str, port: &str| {
+            let out = unchanged(&|| m.run_text(&script, &[home, port]));
+            parse_machine(&out).unwrap_or_else(|e| panic!("{shell}: {e:?}: {out}"))
+        };
+        let (check, found) = read("~/.smithagents", "7443");
+        assert_eq!(
+            check.home,
+            home.join(".smithagents").to_str().unwrap(),
+            "{shell}"
+        );
+        assert_eq!(check.daemon, DaemonFound::Missing, "{shell}");
+        let everything = machine::Machine {
+            login_shell: Some(m.path("login-sh").to_str().unwrap().to_owned()),
+            tar: true,
+            home_exists: false,
+            writable: Some(true),
+            free_bytes: Some(50_000_000_000),
+            usable_timeout: true,
+            ends_processes_at_logout: Some(true),
+            lingers: Some(true),
+            user_manager: Some(true),
+            port_listening: Some(true),
+        };
+        assert_eq!(found, everything, "{shell}");
+        let asked = |question: &str| format!("-k 1 3 busctl {question}");
+        assert_eq!(
+            m.calls("timeout"),
+            [
+                "-k 1 3 true".to_owned(),
+                "-k 1 3 true".to_owned(),
+                asked(&m.linger_question()),
+                asked(KILLS_QUESTION),
+                asked(MANAGER_QUESTION),
+            ],
+            "{shell}"
+        );
+        // The home is not there: the free space where it would be made.
+        assert_eq!(
+            m.calls("df"),
+            [format!("-Pk {}", home.display())],
+            "{shell}"
+        );
+
+        // A connection on the port is not a listener; one on IPv6 is; no
+        // port, nothing read.
+        assert_eq!(
+            read("~/.smithagents", "7444").1.port_listening,
+            Some(false),
+            "{shell}"
+        );
+        assert_eq!(
+            read("~/.smithagents", "7445").1.port_listening,
+            Some(true),
+            "{shell}"
+        );
+        assert_eq!(read("~/.smithagents", "").1.port_listening, None, "{shell}");
+
+        // The home there, and a home under a folder no one may write in.
+        std::fs::create_dir(home.join(".smithagents")).unwrap();
+        let there = read("~/.smithagents", "").1;
+        assert_eq!(
+            (there.home_exists, there.writable),
+            (true, Some(true)),
+            "{shell}"
+        );
+        assert_eq!(
+            m.calls("df"),
+            [format!("-Pk {}/.smithagents", home.display())],
+            "{shell}"
+        );
+        let locked = home.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = read("~/locked/deeper/sa", "").1;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!blocked.home_exists, "{shell}");
+        if blocked.writable == Some(true) {
+            eprintln!("skipped a home that cannot be made: this user can write in a 0500 folder");
+        } else {
+            assert_eq!(blocked.writable, Some(false), "{shell}");
+        }
+        assert_eq!(
+            m.calls("df"),
+            [format!("-Pk {}", locked.display())],
+            "{shell}"
+        );
+
+        // A user who does not linger: the user's own service manager is
+        // not asked.
+        m.busctl_answers(Some(false), Some(true), true);
+        let alone = read("~/.smithagents", "").1;
+        assert_eq!(
+            (
+                alone.lingers,
+                alone.ends_processes_at_logout,
+                alone.user_manager
+            ),
+            (Some(false), Some(true), None),
+            "{shell}"
+        );
+        assert_eq!(
+            m.calls("busctl"),
+            [m.linger_question(), KILLS_QUESTION.to_owned()],
+            "{shell}"
+        );
+        // One that does: its manager not answering is a reading too.
+        m.busctl_answers(Some(true), Some(false), false);
+        let alone = read("~/.smithagents", "").1;
+        assert_eq!(
+            (
+                alone.lingers,
+                alone.ends_processes_at_logout,
+                alone.user_manager
+            ),
+            (Some(true), Some(false), Some(false)),
+            "{shell}"
+        );
+
+        // The tools, each found on the login shell's PATH and asked through
+        // `timeout -k 1 5` under it.
+        let out = unchanged(&|| m.run(TOOLS_SCRIPT, &[]));
+        let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{shell}: {e:?}: {out}"));
+        for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+            assert_eq!(tool.command(), name);
+            let found = tools
+                .get(tool)
+                .unwrap_or_else(|| panic!("{shell}: no {name}"));
+            assert_eq!(found.path, bin.join(name).to_str().unwrap(), "{shell}");
+            assert_eq!(found.version_line.as_deref(), Some(line), "{shell}");
+            let path = std::fs::read_to_string(m.path(&format!("{name}.path"))).unwrap();
+            assert_eq!(path, profile, "{shell} {name}");
+        }
+        let mut bounded = vec!["-k 1 3 true".to_owned()];
+        bounded.extend(
+            TOOL_LINES.map(|(name, _)| format!("-k 1 5 {} --version", bin.join(name).display())),
+        );
+        assert_eq!(m.calls("timeout"), bounded, "{shell}");
+        assert_eq!(
+            unchanged(&|| m.run(OWN_CONNECTION_SCRIPT, &[])),
+            "smithagents_alone=1\n",
+            "{shell}"
+        );
+
+        // Each through every login shell, the same answer. What a login
+        // shell could misread is the text, not the branch it takes: here,
+        // with no usable timeout or perl, the quickest.
+        m.timeout_refuses_k();
+        m.perl_refuses();
+        let runs: [(Script, &[&str]); 3] = [
+            (MACHINE_SCRIPT, &["~/.smithagents", ""]),
+            (TOOLS_SCRIPT, &[]),
+            (OWN_CONNECTION_SCRIPT, &[]),
+        ];
+        for (script, args) in runs {
+            let expected = unchanged(&|| m.run(script, args));
+            for login in login_shells() {
+                let out = unchanged(&|| m.run_in(&login, script, args));
+                assert_eq!(out, expected, "{login:?} with sh as {shell}");
+            }
+        }
+        m.assert_nothing_left(shell);
+        assert_eq!(
+            pwned_files(m.scratch.path()),
+            Vec::<String>::new(),
+            "{shell}"
+        );
+    }
+
+    /// Without a usable `timeout` (none on the machine, or one that refuses
+    /// `-k`), neither logind nor the user's own service manager is asked
+    /// anything: lingering and the two other readings are empty. The shells
+    /// run side by side, each on one machine, the two in turn.
+    #[test]
+    fn without_a_usable_timeout_logind_is_not_asked() {
+        let own_timeout = system_timeout();
+        if let Some(own) = own_timeout {
+            eprintln!("skipped \"no timeout\": this machine has {own} on the fake machine's PATH");
+        }
+        type Setup = fn(&Machine);
+        let machines: [(&str, Setup); 2] = [
+            ("no timeout", Machine::no_timeout),
+            ("a timeout that refuses -k", Machine::timeout_refuses_k),
+        ];
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    let m = Machine::new(shell);
+                    m.busctl_answers(Some(true), Some(true), true);
+                    for (name, setup) in machines {
+                        if name == "no timeout" && own_timeout.is_some() {
+                            continue;
+                        }
+                        m.timeout_stand_in();
+                        setup(&m);
+                        let _ = std::fs::remove_file(m.path("busctl.calls"));
+                        let out = m.run(MACHINE_SCRIPT, &["~/.smithagents", ""]);
+                        let what = format!("{shell} {name}");
+                        for line in ["timeout=0", "linger=", "logout_kill=", "user_manager="] {
+                            assert!(out.lines().any(|l| l == line), "{what}: {out}");
+                        }
+                        let (_, found) = parse_machine(&out).unwrap();
+                        assert!(!found.usable_timeout, "{what}");
+                        let readings = (
+                            found.lingers,
+                            found.ends_processes_at_logout,
+                            found.user_manager,
+                        );
+                        assert_eq!(readings, (None, None, None), "{what}");
+                        assert_eq!(m.calls("busctl"), Vec::<String>::new(), "{what}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// Each tool's `--version` is asked through the machine's usable
+    /// `timeout -k 1 5`; else through a usable `perl`'s alarm of 5 s; else
+    /// with no bound of its own, which the tools' call's own limit then is.
+    /// An `agy` that never ends costs 5 s, reads as no version (also when it
+    /// printed a line before its bound ended it), leaves nothing running,
+    /// and the other tools are read all the same. `agy` gets
+    /// `AGY_CLI_DISABLE_AUTO_UPDATE=true` through each of the three (its
+    /// stand-ins end at once without it). Each shell and each of the two
+    /// bounds runs on a thread of its own: the bounds are mostly waiting.
+    #[test]
+    fn each_version_is_bounded_by_timeout_else_perl_else_the_call() {
+        /// The bound, 5 s, and a margin for a busy machine.
+        const LEAST: std::time::Duration = std::time::Duration::from_secs(5);
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+        /// `<bin>/<name>` of the fake machine.
+        fn path(m: &Machine, name: &str) -> String {
+            m.path("bin").join(name).display().to_string()
+        }
+
+        /// The tools' check on `m`, within the bound and its margin: every
+        /// tool found, each but `agy` with its line, `agy` with none, and
+        /// nothing left running.
+        fn bounded(m: &Machine, what: &str) {
+            let (out, took) = m.timed_tools();
+            assert!(took >= LEAST && took < LIMIT, "{what}: {took:?}");
+            let tools = parse_tools(&out).unwrap();
+            for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+                let found = tools
+                    .get(tool)
+                    .unwrap_or_else(|| panic!("{what}: no {name}"));
+                let expected = (name != "agy").then_some(line);
+                assert_eq!(found.version_line.as_deref(), expected, "{what}");
+            }
+            assert!(m.path("hung.pid").exists(), "{what}");
+            m.assert_nothing_left(what);
+        }
+
+        /// Through the usable timeout: a line printed before the bound
+        /// ended it is no version.
+        fn through_timeout(shell: &'static str) {
+            let m = Machine::new(shell);
+            m.timeout_stand_in();
+            m.tools();
+            m.agy_hangs("1.0");
+            let what = format!("{shell} through timeout");
+            bounded(&m, &what);
+            let agy = format!("-k 1 5 {} --version", path(&m, "agy"));
+            assert!(m.calls("timeout").contains(&agy), "{what}");
+        }
+
+        /// Through perl's alarm, where timeout does not take -k; then, on
+        /// the same machine (one new program for macOS to look at, not a
+        /// machine's), with neither: asked with no bound of its own.
+        fn through_perl_then_unbounded(shell: &'static str) {
+            let m = Machine::new(shell);
+            m.timeout_refuses_k();
+            m.perl_stand_in();
+            m.tools();
+            m.agy_hangs("");
+            let what = format!("{shell} through perl");
+            bounded(&m, &what);
+            let mut alarmed = vec!["-e exit 0".to_owned()];
+            alarmed.extend(TOOL_LINES.map(|(name, _)| {
+                format!("-e alarm shift; exec @ARGV 5 {} --version", path(&m, name))
+            }));
+            assert_eq!(m.calls("perl"), alarmed, "{what}");
+            assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
+
+            m.perl_refuses();
+            m.tools();
+            for name in ["timeout", "perl"] {
+                std::fs::remove_file(m.path(&format!("{name}.calls"))).unwrap();
+            }
+            let what = format!("{shell} unbounded");
+            let tools = parse_tools(&m.run(TOOLS_SCRIPT, &[])).unwrap();
+            for (tool, (_, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+                let found = tools.get(tool).unwrap();
+                assert_eq!(found.version_line.as_deref(), Some(line), "{what}");
+            }
+            assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
+            assert_eq!(m.calls("perl"), ["-e exit 0"], "{what}");
+        }
+
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                for check in [through_timeout, through_perl_then_unbounded] {
+                    threads.spawn(move || check(shell));
+                }
             }
         });
     }

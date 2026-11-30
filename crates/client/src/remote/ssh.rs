@@ -5,9 +5,11 @@
 //! -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] --
 //! <destination> <command>`: a command (the check, the start) adds
 //! `-o ClearAllForwardings=yes` before `-p`, so the owner's `LocalForward`,
-//! `RemoteForward` and `DynamicForward` are not set up for it; a forward
-//! adds its own options before `--` (and not that one, which would clear
-//! its own `-L`); `ssh -G` has `-p` alone. The destination is a checked [`Destination`],
+//! `RemoteForward` and `DynamicForward` are not set up for it, and one on a
+//! connection of its own ([`Ssh::run_on_own_connection`]) adds `-o
+//! ControlMaster=no -o ControlPath=none` as well; a forward adds its own
+//! options before `--` (and not that one, which would clear its own `-L`);
+//! `ssh -G` has `-p` alone. The destination is a checked [`Destination`],
 //! which never starts with `-`, and is one argument after `--`. A remote
 //! command is `sh -c '<script>' smithagents <arguments>`: the script is a
 //! fixed text of this crate checked once ([`Script`]) and each argument one
@@ -70,6 +72,10 @@ const RUN_OPTIONS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
 /// What a command with a standard input of its own adds to [`RUN_OPTIONS`]:
 /// what it sends is compressed on the way.
 const INPUT_OPTIONS: [&str; 2] = ["-o", "Compression=yes"];
+/// What a command on a connection of its own adds to [`RUN_OPTIONS`]: it
+/// signs in as the port-forward does, never on the owner's shared
+/// connection (a ControlMaster's).
+const OWN_CONNECTION_OPTIONS: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 /// The chunks a standard input is handed to `ssh` in.
 const INPUT_CHUNK: usize = 64 * 1024;
 /// How many chunks of a standard input wait for `ssh` at most.
@@ -138,6 +144,13 @@ impl From<&RemoteHome> for ShellWord {
 impl From<SocketAddr> for ShellWord {
     fn from(address: SocketAddr) -> Self {
         Self(address.to_string())
+    }
+}
+
+/// A port's digits, which no rule refuses.
+impl From<u16> for ShellWord {
+    fn from(port: u16) -> Self {
+        Self(port.to_string())
     }
 }
 
@@ -294,6 +307,20 @@ impl Ssh {
     ) -> Result<SshOutput, RemoteError> {
         let command = remote_command(script, args);
         self.call(self.args(&command), limit).await?.output()
+    }
+
+    /// As `run`, with `-o ControlMaster=no -o ControlPath=none` before `-p`: never the owner's
+    /// shared connection. It opens one connection of its own and closes it, and no socket is
+    /// made on this computer for it.
+    pub async fn run_on_own_connection(
+        &self,
+        script: &Script,
+        args: &[ShellWord],
+        limit: Duration,
+    ) -> Result<SshOutput, RemoteError> {
+        let command = remote_command(script, args);
+        let args = self.command_args(&command, &OWN_CONNECTION_OPTIONS);
+        self.call(args, limit).await?.output()
     }
 
     /// Runs `sh -c '<script>' smithagents <args quoted>` as `run` does (its arguments plus
@@ -1334,6 +1361,12 @@ mod tests {
         );
         let nothing = Script::new("true").unwrap();
         assert_eq!(remote_command(&nothing, &[]), "sh -c 'true' smithagents");
+        // A port is its digits.
+        let ports = [ShellWord::from(7443u16), ShellWord::from(0u16)];
+        assert_eq!(
+            remote_command(&echo, &ports),
+            "sh -c 'echo \"$1\"' smithagents '7443' '0'"
+        );
         assert!(Script::new("echo 'x'").is_err() && Script::new("printf \"%s\\n\" x").is_err());
         assert!(quote("a\0b").is_err());
         // A script constant can be checked when it is compiled.

@@ -1354,6 +1354,13 @@ impl Remote for GatedChecks {
     {
         self.inner.log()
     }
+
+    fn check_machine(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::MachineCheck, RemoteError>>
+    {
+        self.inner.check_machine()
+    }
 }
 
 /// After a connect over the forward, the next one checks first: nothing

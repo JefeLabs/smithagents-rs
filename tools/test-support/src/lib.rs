@@ -27,8 +27,8 @@ pub use daemon::{
 };
 pub use logs::{log_capture, Captured};
 pub use remote::{
-    check_report, https_on, not_running, running, scripted_config, Asked, FakeRemote, FakeSsh,
-    Forwards, ScriptedRemote,
+    check_report, https_on, machine_check, not_running, running, scripted_config, Asked,
+    FakeRemote, FakeSsh, Forwards, ScriptedRemote,
 };
 
 fn workspace_root() -> &'static Path {

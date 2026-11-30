@@ -195,7 +195,8 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
 mod tests {
     use super::*;
     use crate::remote::{
-        Script, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+        Script, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+        OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
     };
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
 
@@ -553,6 +554,9 @@ mod tests {
             ACTIVATE_SCRIPT,
             STOP_SCRIPT,
             LOG_SCRIPT,
+            MACHINE_SCRIPT,
+            TOOLS_SCRIPT,
+            OWN_CONNECTION_SCRIPT,
         ] {
             assert!(Script::new(script.as_str()).is_ok());
             assert!(!script.as_str().contains(['\'', '\\', '!', '\n', '\r']));
