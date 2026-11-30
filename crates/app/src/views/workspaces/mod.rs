@@ -10,13 +10,21 @@
 //! From the top: `Back to <name>` (the open Workspace's); the heading and
 //! the sentence that says what a Workspace is, with `New Workspace` beside
 //! them; what loading the list at launch found (when there is something to
-//! say: it was set aside, or its changes are not saved); the New or Edit form while one is open; why the last remove
-//! failed (when it did); then one row per Workspace: its name, its
-//! runtime's line, `Open` (`Back to it` on the open one, no button on an
-//! entry of a newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
-//! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
-//! ([`remove`]): what stays of a Workspace on this computer is its folder,
-//! of one on another machine its daemon and its home there.
+//! say: it was set aside, or its changes are not saved); the New, Rename or
+//! Edit form while one is open; why the last remove failed (when it did);
+//! then one card per Workspace. A card has the Workspace's name, `Open`
+//! (`Back to it` on the open one, no button when its first runtime cannot
+//! be used) and its menu ([`workspace_menu`](crate::workspace_vm::workspace_menu)):
+//! `Rename…`, which opens the Rename form, and `Remove…`, which asks first
+//! ([`remove`]) and says what stays of each runtime: of one on this computer
+//! the Workspace's folder, of one on another machine its daemon and its home
+//! there. Under them, `Runtimes` when there are two or more, then one row
+//! per runtime: its line, a note under it in words when this version does
+//! not use it or cannot, and, on the runtime this version uses, its menu,
+//! whose `Edit…` opens the runtime's Edit form.
+//!
+//! The Tab key goes through a card in that order: `Open`, the Workspace's
+//! menu button, then the runtime's menu button.
 //!
 //! Every shell has a Workspace card at the top of its left pane
 //! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
@@ -36,12 +44,11 @@ pub use form::{
     CONNECTION_HTTPS_ID, CONNECTION_ID, CREATE_ID, DESTINATION_ERROR_ID, DESTINATION_HELP_ID,
     DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID, FORWARD_HELP_ID,
     HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
-    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID,
+    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
-
-use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -57,10 +64,10 @@ use gpui_kit::{
 
 use crate::views::pane_heading;
 use crate::workspace_vm::{
-    back_label, remove_local_text, remove_ssh_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
-    NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
+    back_label, runtime_menu_label, workspace_menu_label, RuntimeRowVm, WorkspaceRowVm, EDIT_LABEL,
+    NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
 };
-use crate::workspaces::{workspace_folder, Runtime, WorkspaceId};
+use crate::workspaces::{Place, RuntimeId, WorkspaceId};
 use form::WorkspaceForm;
 use remove::confirm_remove;
 
@@ -82,16 +89,22 @@ pub const NOTICE_ID: &str = "workspaces-notice";
 /// Element id of why the last remove failed, above the rows (a status;
 /// absent when there is nothing to say).
 pub const REMOVE_ERROR_ID: &str = "workspace-remove-error";
-/// Element id of the list of rows.
+/// Element id of the list of Workspaces.
 pub const LIST_ID: &str = "workspaces-list";
-/// Element id of a row's name, inside the row ([`workspace_row_id`]).
+/// Element id of a Workspace's name, inside its card ([`workspace_row_id`]).
 pub const ROW_NAME_ID: &str = "workspace-row-name";
-/// Element id of a row's runtime line, inside the row.
+/// Element id of a runtime row's line, inside the row ([`runtime_row_id`]).
 pub const ROW_LINE_ID: &str = "workspace-row-line";
+/// Element id of the note under a runtime row's line, inside the row
+/// (absent when there is nothing to say).
+pub const ROW_NOTE_ID: &str = "workspace-row-note";
+/// Element id of the caption over a Workspace's runtimes, inside its card
+/// (absent with one runtime).
+pub const RUNTIMES_CAPTION_ID: &str = "workspace-runtimes-caption";
 /// Element id of `New Workspace`, which opens the New form.
 pub const NEW_WORKSPACE_ID: &str = "new-workspace";
 
-/// Element id of Workspace `id`'s row.
+/// Element id of Workspace `id`'s card.
 pub fn workspace_row_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-row-{id}").into())
 }
@@ -101,28 +114,52 @@ pub fn workspace_open_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-open-{id}").into())
 }
 
-/// Element id of the button that opens Workspace `id`'s row menu.
+/// Element id of the button that opens Workspace `id`'s menu.
 pub fn workspace_menu_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-menu-{id}").into())
+}
+
+/// Element id of the row of the runtime at `index` (from 0) of Workspace
+/// `workspace`, inside its card.
+pub fn runtime_row_id(workspace: &WorkspaceId, index: usize) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-{workspace}-{index}").into())
+}
+
+/// Element id of the button that opens the menu of the runtime at `index`
+/// of Workspace `workspace`.
+pub fn runtime_menu_id(workspace: &WorkspaceId, index: usize) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-menu-{workspace}-{index}").into())
 }
 
 /// What the owner chose on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
-    /// A row's `Open`, or `Back to it` on the open Workspace.
+    /// A card's `Open`, or `Back to it` on the open Workspace.
     Open(WorkspaceId),
     /// `Back to <name>`.
     Back,
     /// The New form's `Create Workspace`, with a name already checked and
-    /// trimmed ([`crate::workspace_vm::validate_name`]) and the runtime its
-    /// fields make, each checked.
-    Create { name: String, runtime: Runtime },
-    /// The Edit form's `Save`, with a name and a runtime checked as
-    /// Create's; the runtime is of the kind the Workspace has.
-    Edit {
-        id: WorkspaceId,
+    /// trimmed ([`crate::workspace_vm::validate_name`]), its first runtime's
+    /// name checked and trimmed
+    /// ([`crate::workspace_vm::validate_runtime_name`]; `None` when blank),
+    /// and the place of that runtime its fields make, each checked.
+    Create {
         name: String,
-        runtime: Runtime,
+        runtime_name: Option<String>,
+        place: Place,
+    },
+    /// The Rename form's `Save`, with a name checked as Create's.
+    Rename { id: WorkspaceId, name: String },
+    /// A runtime's Edit form's `Save`: the runtime `runtime` of Workspace
+    /// `workspace` gets the name `name`, checked and trimmed
+    /// ([`crate::workspace_vm::validate_runtime_name`]; `None` when blank),
+    /// and the place `place` its fields make, each checked, of the kind it
+    /// has.
+    EditRuntime {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        name: Option<String>,
+        place: Place,
     },
     /// The question's `Remove`: Workspace `id` leaves the list.
     Remove(WorkspaceId),
@@ -141,31 +178,28 @@ pub struct WorkspacesPage {
     /// and in the last: a focus that "enters" a part as the window becomes
     /// active again did not move ([`WorkspacesPage::focus_moved_in_window`]).
     window_active: (bool, bool),
-    /// The app home, for the folder the question before a remove names.
-    app_home: PathBuf,
     rows: Vec<WorkspaceRowVm>,
     /// The open Workspace's name, for the way back.
     open_name: String,
     /// What loading the list at launch found.
     notice: Option<String>,
-    /// The New or the Edit form, while one is open.
+    /// The New, Rename or Edit form, while one is open.
     form: Option<WorkspaceForm>,
     /// A form was just shown: the first part the focus enters is scrolled
-    /// into view once, whatever moved the focus there (an Edit chosen with
-    /// the pointer from a row far down opens the form out of view).
+    /// into view once, whatever moved the focus there (a Rename chosen with
+    /// the pointer from a card far down opens the form out of view).
     reveal_shown_form: bool,
     /// Why the last remove failed, until the rows are given again.
     remove_error: Option<String>,
 }
 
 impl WorkspacesPage {
-    /// The page of the Workspaces of `app_home`; the root gives it its rows.
-    pub fn new(app_home: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The page of the Workspaces; the root gives it its cards.
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             window_active: (false, false),
-            app_home,
             rows: Vec::new(),
             open_name: String::new(),
             notice: None,
@@ -175,11 +209,12 @@ impl WorkspacesPage {
         }
     }
 
-    /// The New form: an empty name, focused. It takes the place of an Edit
-    /// form; a New form already open stays, with what was typed in it, and
-    /// takes the focus (the card's "New Workspace…" while it is open).
+    /// The New form: an empty name, focused. It takes the place of a Rename
+    /// or an Edit form; a New form already open stays, with what was typed
+    /// in it, and takes the focus (the card's "New Workspace…" while it is
+    /// open).
     pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(form) = self.form.as_ref().filter(|form| form.edits().is_none()) {
+        if let Some(form) = self.form.as_ref().filter(|form| form.is_new()) {
             tracing::debug!("the New Workspace form is already open");
             form.focus(window, cx);
             return;
@@ -189,30 +224,68 @@ impl WorkspacesPage {
         self.show_form(form, window, cx);
     }
 
-    /// The Edit form of Workspace `id`, which runs where `runtime` says: the
-    /// title "Edit <title_name>", the name field filled in with `value` and
-    /// focused, its runtime as a line, the SSH fields filled in for
-    /// another machine, "Save" and "Cancel". `title_name` is the
-    /// Workspace's name as its row shows it (its id when nothing of the
-    /// name is left); `value` is the name as shown, empty then. It takes the
-    /// place of another form already open; the Edit form of `id` already
-    /// open stays, with what was typed in it, and takes the focus.
-    pub fn open_edit(
+    /// The Rename form of Workspace `id`: the title "Rename <title_name>",
+    /// the name field filled in with `value` and focused, "Save" and
+    /// "Cancel". `title_name` is the Workspace's name as its card shows it
+    /// (its id when nothing of the name is left); `value` is the name as
+    /// shown, empty then. It takes the place of another form already open;
+    /// the Rename form of `id` already open stays, with what was typed in
+    /// it, and takes the focus.
+    pub fn open_rename(
         &mut self,
         id: &WorkspaceId,
         title_name: &str,
         value: &str,
-        runtime: &Runtime,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(form) = self.form.as_ref().filter(|form| form.edits() == Some(id)) {
-            tracing::debug!(workspace = %id, "the Edit form is already open");
+        if let Some(form) = self.form.as_ref().filter(|form| form.renames() == Some(id)) {
+            tracing::debug!(workspace = %id, "the Rename form is already open");
             form.focus(window, cx);
             return;
         }
-        tracing::debug!(workspace = %id, "opening the Edit form");
-        let form = WorkspaceForm::edit(id.clone(), title_name, value, runtime, window, cx);
+        tracing::debug!(workspace = %id, "opening the Rename form");
+        let form = WorkspaceForm::rename(id.clone(), title_name, value, window, cx);
+        self.show_form(form, window, cx);
+    }
+
+    /// The Edit form of the runtime of `row`, of Workspace `workspace`: the
+    /// title "Edit <its shown name>", its `Runtime name` filled in with its
+    /// name as shown (empty when it has none) and focused, its kind as a
+    /// line, the SSH fields filled in for another machine, "Save" and
+    /// "Cancel". The form keeps what the row holds as it opens: the
+    /// runtime's id, its kind, and the other runtimes' shown names. It takes
+    /// the place of another form already open; the Edit form of that
+    /// runtime already open stays, with what was typed in it, and takes the
+    /// focus. A row with no runtime this version uses opens nothing. On the
+    /// open Workspace, as the cards last given say it is, the form changes
+    /// the name only: its SSH fields are drawn disabled.
+    pub fn open_edit_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        row: &RuntimeRowVm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = &row.runtime else {
+            tracing::debug!(workspace = %workspace, "no runtime this version uses to edit");
+            return;
+        };
+        let open = self
+            .form
+            .as_ref()
+            .filter(|form| form.edits_runtime() == Some((workspace, &runtime.id)));
+        if let Some(form) = open {
+            tracing::debug!(workspace = %workspace, "the runtime's Edit form is already open");
+            form.focus(window, cx);
+            return;
+        }
+        tracing::debug!(workspace = %workspace, "opening a runtime's Edit form");
+        let open = self
+            .rows
+            .iter()
+            .any(|listed| &listed.id == workspace && listed.is_open);
+        let form = WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, open, window, cx);
         self.show_form(form, window, cx);
     }
 
@@ -230,7 +303,7 @@ impl WorkspacesPage {
                 form.set_error(text);
                 cx.notify();
             }
-            None => tracing::debug!("a create or a rename failed with no form open"),
+            None => tracing::debug!("a create, a rename or an edit failed with no form open"),
         }
     }
 
@@ -247,7 +320,7 @@ impl WorkspacesPage {
         cx.emit(PageEvent::Remove(id));
     }
 
-    /// Gives the focus to the open form's name field while a form is open,
+    /// Gives the focus to the open form's first field while a form is open,
     /// else to the page.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.form {
@@ -268,19 +341,23 @@ impl WorkspacesPage {
         }
     }
 
-    /// The rows, and the open Workspace's name for its Back button. What
-    /// was said of a failed remove goes, and so does the Edit form of a
-    /// Workspace no longer listed.
+    /// The cards, and the open Workspace's name for its Back button. What
+    /// was said of a failed remove goes. A Rename form whose Workspace is
+    /// no longer listed goes, and so does an Edit form whose runtime is no
+    /// longer the one its Workspace uses (found by its id, never by its
+    /// place); one that stays checks its name against the other runtimes as
+    /// they are listed now.
     pub fn set_list(
         &mut self,
         rows: Vec<WorkspaceRowVm>,
         open_name: String,
         cx: &mut Context<Self>,
     ) {
-        let edited = self.form.as_ref().and_then(WorkspaceForm::edits);
-        if edited.is_some_and(|id| !rows.iter().any(|row| &row.id == id)) {
-            tracing::debug!("the Workspace being edited is no longer listed");
-            self.form = None;
+        if let Some(form) = self.form.as_mut() {
+            if !form.follow(&rows) {
+                tracing::debug!("what the open form changes is no longer listed");
+                self.form = None;
+            }
         }
         self.rows = rows;
         self.open_name = open_name;
@@ -335,12 +412,18 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    fn row(&self, row: &WorkspaceRowVm, cx: &Context<Self>) -> impl IntoElement {
+    /// The card of `row`'s Workspace: its name, `Open` and its menu button on
+    /// one line, then the caption over its runtimes when it has several, and
+    /// one row per runtime.
+    fn card(&self, row: &WorkspaceRowVm, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let (foreground, muted) = (theme.foreground, theme.muted_foreground);
         let open = row.open_label.map(|label| {
             let id = row.id.clone();
             Button::new(workspace_open_id(&row.id))
                 .label(label)
+                // Named with its Workspace: "Open" alone is on every card.
+                .accessibility_label(format!("{label} {}", row.name))
                 .small()
                 .when(row.is_open, |button| button.outline())
                 .when(!row.is_open, |button| button.primary())
@@ -349,100 +432,144 @@ impl WorkspacesPage {
                     cx.emit(PageEvent::Open(id.clone()));
                 }))
         });
-        h_flex()
+        let caption = row.runtimes_caption.map(|caption| {
+            Label::new(caption)
+                .id(RUNTIMES_CAPTION_ID)
+                .text_xs()
+                .text_color(muted)
+        });
+        let runtimes: Vec<_> = row
+            .runtimes
+            .iter()
+            .map(|runtime| self.runtime_row(row, runtime, (foreground, muted), cx))
+            .collect();
+        v_flex()
             .id(workspace_row_id(&row.id))
             .role(Role::ListItem)
             .test_support()
             .aria_label(row.name.clone())
             .w_full()
-            .items_center()
-            .gap_3()
+            .gap_2()
             .px_3()
             .py_2()
             .rounded_md()
             .border_1()
             .border_color(theme.border)
             .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(row.name.clone())
+                                .id(ROW_NAME_ID)
+                                .text_sm()
+                                .truncate(),
+                        ),
+                    )
+                    .children(open)
+                    .child(workspace_menu_button(row, foreground, cx)),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .children(caption)
+                    .children(runtimes),
+            )
+    }
+
+    /// The row of `runtime`, of the Workspace of `row`: its line, the note
+    /// under it in the muted tone, and its menu button at its end when it
+    /// has a menu.
+    fn runtime_row(
+        &self,
+        row: &WorkspaceRowVm,
+        runtime: &RuntimeRowVm,
+        (foreground, muted): (Hsla, Hsla),
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let note = runtime
+            .note
+            .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
+        let menu = runtime
+            .menu
+            .map(|_| runtime_menu_button(row, runtime, foreground, cx));
+        h_flex()
+            .id(runtime_row_id(&row.id, runtime.index))
+            .test_support()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .child(
-                        Label::new(row.name.clone())
-                            .id(ROW_NAME_ID)
-                            .text_sm()
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(row.shown_line())
+                        Label::new(runtime.line.clone())
                             .id(ROW_LINE_ID)
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(foreground)
                             .truncate(),
-                    ),
+                    )
+                    .children(note),
             )
-            .children(open)
-            .child(self.row_menu_button(row, theme.foreground, cx))
-    }
-
-    /// The button that opens `row`'s menu, which opens the Edit form or the
-    /// question before a remove. Both open after the menu has closed and
-    /// handed the focus back, so they keep the focus they take.
-    fn row_menu_button(
-        &self,
-        row: &WorkspaceRowVm,
-        foreground: Hsla,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let page = cx.entity().downgrade();
-        let row = row.clone();
-        let remove_text = match &row.runtime {
-            Some(Runtime::Local) => remove_local_text(&workspace_folder(&self.app_home, &row.id)),
-            Some(Runtime::Ssh(ssh)) => remove_ssh_text(ssh),
-            None => NEWER_REMOVE_TEXT.to_owned(),
-        };
-        Button::new(workspace_menu_id(&row.id))
-            .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
-            .ghost()
-            .small()
-            .accessibility_label(format!("{} menu", row.name))
-            // At the row's right end: the menu opens to the left.
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                row_menu_items(menu, &row, &remove_text, &page)
-            })
+            .children(menu)
     }
 }
 
-/// `row`'s menu: the line that says why its items are disabled, when they
-/// are, then `Edit…` and `Remove…` as [`WorkspaceRowVm::menu`] has them.
-/// `remove_text` is what the question says stays on disk.
-fn row_menu_items(
+/// The button that opens the menu of `row`'s Workspace, whose items open
+/// the Rename form or the question before a remove. Both open after the
+/// menu has closed and handed the focus back, so they keep the focus they
+/// take.
+fn workspace_menu_button(
+    row: &WorkspaceRowVm,
+    foreground: Hsla,
+    cx: &Context<WorkspacesPage>,
+) -> impl IntoElement {
+    let page = cx.entity().downgrade();
+    let row = row.clone();
+    Button::new(workspace_menu_id(&row.id))
+        .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
+        .ghost()
+        .small()
+        .accessibility_label(workspace_menu_label(&row.name))
+        // At the card's right end: the menu opens to the left.
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            workspace_menu_items(menu, &row, &page)
+        })
+}
+
+/// `row`'s Workspace's menu: the line that says why its items are
+/// disabled, when they are, then `Rename…` and `Remove…` as
+/// [`WorkspaceRowVm::menu`] has them.
+fn workspace_menu_items(
     mut menu: PopupMenu,
     row: &WorkspaceRowVm,
-    remove_text: &str,
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
     if let Some(reason) = row.menu.reason {
         menu = menu.label(reason);
     }
-    // Only an entry this version opens has a runtime, and an `Edit…`.
-    if let (Some(enabled), Some(runtime)) = (row.menu.edit, row.runtime.clone()) {
-        let (page, id) = (page.clone(), row.id.clone());
-        let (name, value) = (row.name.clone(), row.edit_name.clone());
-        menu = menu.item(PopupMenuItem::new(EDIT_LABEL).disabled(!enabled).on_click(
-            move |_, window, cx| {
-                let (page, id, runtime) = (page.clone(), id.clone(), runtime.clone());
+    let (rename_page, rename_id) = (page.clone(), row.id.clone());
+    let (name, value) = (row.name.clone(), row.edit_name.clone());
+    menu = menu.item(
+        PopupMenuItem::new(RENAME_LABEL)
+            .disabled(!row.menu.rename)
+            .on_click(move |_, window, cx| {
+                let (page, id) = (rename_page.clone(), rename_id.clone());
                 let (name, value) = (name.clone(), value.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
-                        page.open_edit(&id, &name, &value, &runtime, window, cx)
+                        page.open_rename(&id, &name, &value, window, cx)
                     });
                 });
-            },
-        ));
-    }
+            }),
+    );
     if let Some(enabled) = row.menu.remove {
         let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
-        let text = remove_text.to_owned();
+        let text = row.remove_text.clone();
         menu = menu.item(
             PopupMenuItem::new(REMOVE_LABEL)
                 .disabled(!enabled)
@@ -456,6 +583,56 @@ fn row_menu_items(
         );
     }
     menu
+}
+
+/// The button that opens the menu of `runtime`, of `row`'s Workspace, whose
+/// `Edit…` opens the runtime's Edit form after the menu has closed.
+fn runtime_menu_button(
+    row: &WorkspaceRowVm,
+    runtime: &RuntimeRowVm,
+    foreground: Hsla,
+    cx: &Context<WorkspacesPage>,
+) -> impl IntoElement {
+    let page = cx.entity().downgrade();
+    let (workspace, runtime) = (row.id.clone(), runtime.clone());
+    Button::new(runtime_menu_id(&workspace, runtime.index))
+        .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
+        .ghost()
+        .small()
+        .accessibility_label(runtime_menu_label(&runtime.shown, &row.name))
+        // At the row's right end: the menu opens to the left.
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            runtime_menu_items(menu, &workspace, &runtime, &page)
+        })
+}
+
+/// `runtime`'s menu: the line that says why its item is disabled, when it
+/// is, then `Edit…` as [`RuntimeRowVm::menu`] has it.
+fn runtime_menu_items(
+    mut menu: PopupMenu,
+    workspace: &WorkspaceId,
+    runtime: &RuntimeRowVm,
+    page: &WeakEntity<WorkspacesPage>,
+) -> PopupMenu {
+    let Some(items) = runtime.menu else {
+        return menu;
+    };
+    if let Some(reason) = items.reason {
+        menu = menu.label(reason);
+    }
+    let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+    menu.item(
+        PopupMenuItem::new(EDIT_LABEL)
+            .disabled(!items.edit)
+            .on_click(move |_, window, cx| {
+                let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.open_edit_runtime(&workspace, &runtime, window, cx)
+                    });
+                });
+            }),
+    )
 }
 
 impl Focusable for WorkspacesPage {
@@ -494,7 +671,7 @@ impl Render for WorkspacesPage {
                 .text_color(theme.danger)
                 .child(text)
         });
-        let rows: Vec<_> = self.rows.iter().map(|row| self.row(row, cx)).collect();
+        let rows: Vec<_> = self.rows.iter().map(|row| self.card(row, cx)).collect();
         let form = self.form.as_ref().map(|form| form.render(cx));
         // The form takes the button's place while it is open.
         let new_workspace = self.form.is_none().then(|| {

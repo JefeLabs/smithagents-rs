@@ -1,11 +1,13 @@
 //! What the start page shows for the list of Workspaces
-//! ([`crate::views::workspaces`]): its rows and each row's menu
-//! ([`row_menu`]), the texts of its New and Edit forms and of the question
-//! before a remove, how a name is checked ([`validate_name`]) and shown
-//! ([`shown_name`]), and how the fields of a Workspace on another machine
+//! ([`crate::views::workspaces`]): each Workspace with its menu
+//! ([`workspace_menu`]) and one row per runtime, the runtime this version
+//! uses with a menu of its own ([`workspace_rows`]), the texts of its New,
+//! Rename and Edit forms and of the question before a remove
+//! ([`remove_text`]), how a name is checked ([`validate_name`]) and shown
+//! ([`shown_name`]), and how the fields of a runtime on another machine
 //! are checked ([`validate_destination`], [`validate_port`],
 //! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
-//! ([`card_vm`], with how a Workspace on another machine is reached and why
+//! ([`card_vm`], with how a runtime on another machine is reached and why
 //! by an SSH port-forward, [`forward_reason_text`], and whether its
 //! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
@@ -29,25 +31,35 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    Entry, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, Runtime, RuntimeEntry, SshRuntime, Workspace, WorkspaceId,
+    WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
 /// The sentence under the heading.
-pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines. \
-     Its agents run on its runtime: this computer, or another machine.";
+pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines in \
+     this app. Its agents run on its runtime: this computer, or another machine.";
 /// A row's button, on every Workspace this version opens but the open one.
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
 pub const BACK_TO_IT_LABEL: &str = "Back to it";
-/// The runtime line of a Workspace on this computer.
+/// A runtime on this computer: the name it is shown by while it has none
+/// (the runtime line, the page's rows, [`runtime_default_name`]), the New
+/// form's choice of it, the Edit form's line that says its kind, and the
+/// grey placeholder of its Runtime name field.
 pub const THIS_COMPUTER: &str = "This computer";
-/// The line of an entry of a kind this version does not know.
+/// What is said of a runtime of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
-/// The line of an entry of a kind this version knows (a Workspace on another
-/// machine) whose values it cannot read.
-pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this Workspace.";
+/// What is said of a runtime of a kind this version knows whose values, id,
+/// name or `connect` it cannot read.
+pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this runtime.";
+/// The note under a runtime this version could use but does not: one after
+/// its Workspace's first.
+pub const NOT_USED_TEXT: &str =
+    "Not used: this version of SmithAgents uses a Workspace's first runtime only.";
+/// The caption over a Workspace's runtimes when it has two or more.
+pub const RUNTIMES_CAPTION: &str = "Runtimes";
 
 /// The page's button that opens the New form, and the form's title.
 pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
@@ -76,7 +88,7 @@ pub const CONNECTION_LABEL: &str = "Connection";
 pub const HTTPS_CHOICE: &str = "HTTPS, with an SSH port-forward when the port cannot be reached";
 pub const HTTPS_HELP: &str =
     "The daemon listens on this port on every network address of that machine (0.0.0.0) \
-     unless you change Listen address. It answers nothing without this Workspace's token.";
+     unless you change Listen address. It answers nothing without its daemon's token.";
 pub const FORWARD_CHOICE: &str = "Always an SSH port-forward";
 /// A daemon there runs as it was started until it is stopped: the choice
 /// takes effect at its next start.
@@ -123,22 +135,46 @@ pub const LISTEN_INVALID: &str = "Enter an IP address, such as 0.0.0.0.";
 /// Under the field of the address this computer connects to.
 pub const ADDRESS_INVALID: &str = "Enter a host name or an IP address.";
 
-/// A row menu's item that opens the Edit form.
+/// A Workspace menu's item that opens the Rename form.
+pub const RENAME_LABEL: &str = "Rename…";
+/// A runtime menu's item that opens the runtime's Edit form.
 pub const EDIT_LABEL: &str = "Edit…";
-/// A row menu's item that asks before removing the Workspace.
+/// A Workspace menu's item that asks before removing the Workspace.
 pub const REMOVE_LABEL: &str = "Remove…";
-/// The line above the open Workspace's menu items, which are disabled.
+/// The line above the open Workspace's menu items when one is disabled, and
+/// over its runtime's SSH fields, which are: a name is a label, but the open
+/// Workspace is not removed, and how its runtime is reached does not change.
 pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
-/// The Edit form's primary button.
+/// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";
+/// The Edit form's field of the runtime's own name, which may be blank.
+pub const RUNTIME_NAME_LABEL: &str = "Runtime name";
 /// The question's button that removes the Workspace from the list.
 pub const REMOVE_BUTTON: &str = "Remove";
-/// The question's text for an entry of a kind this version does not know.
+/// The question's text for a runtime this version cannot use.
 pub const NEWER_REMOVE_TEXT: &str = "Nothing on disk is deleted.";
 
-/// The Edit form's title, `name` being the Workspace's as shown.
+/// The Edit form's title, `name` being the runtime's shown name.
 pub fn edit_title(name: &str) -> String {
     format!("Edit {name}")
+}
+
+/// The Rename form's title, `name` being the Workspace's as its card shows
+/// it.
+pub fn rename_title(name: &str) -> String {
+    format!("Rename {name}")
+}
+
+/// The accessible name of the button that opens the menu of the Workspace
+/// shown as `name`.
+pub fn workspace_menu_label(name: &str) -> String {
+    format!("{name} menu")
+}
+
+/// The accessible name of the button that opens the menu of the runtime
+/// shown as `runtime`, of the Workspace shown as `workspace`.
+pub fn runtime_menu_label(runtime: &str, workspace: &str) -> String {
+    format!("{runtime} menu, a runtime of {workspace}")
 }
 
 /// The question before a remove, `name` being the Workspace's as shown.
@@ -146,8 +182,9 @@ pub fn remove_title(name: &str) -> String {
     format!("Remove {name} from this app?")
 }
 
-/// The question's text for a Workspace on another machine: nothing there is
-/// touched, and its daemon, started never to stop by itself, keeps running.
+/// The question's text for a Workspace whose runtime is on another machine:
+/// nothing there is touched, and the daemon, started never to stop by
+/// itself, keeps running.
 /// One function, so a later part can add its sentence after it.
 pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     format!(
@@ -158,9 +195,9 @@ pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     )
 }
 
-/// The question's text for a Workspace on this computer: its folder stays,
-/// and so does its daemon, which works through what it has queued: the app
-/// does not stop it (it stops by itself once idle).
+/// The question's text for a Workspace whose runtime is this computer: its
+/// folder stays, and so does the daemon there, which works through what it
+/// has queued: the app does not stop it (it stops by itself once idle).
 pub fn remove_local_text(folder: &Path) -> String {
     format!(
         "Its folder, {}, stays on disk with its intents and chats. \
@@ -172,8 +209,9 @@ pub fn remove_local_text(folder: &Path) -> String {
 /// The trimmed name, or the sentence under the field.
 ///
 /// A name is one line: its lines and tabs are joined by a space, as the
-/// banner shows the name on its first line. It is then 1 to
-/// [`MAX_NAME_CHARS`] characters (`char`s).
+/// banner shows the name on its first line, and so is what is around a
+/// character that draws nothing or reorders the text ([`text::hidden`]). It
+/// is then 1 to [`MAX_NAME_CHARS`] characters (`char`s).
 pub fn validate_name(input: &str) -> Result<String, &'static str> {
     let name = one_line(input);
     if name.is_empty() {
@@ -195,7 +233,7 @@ pub fn shown_name(name: &str) -> String {
 
 /// What the app shows for Workspace `id` named `name`: the name as shown
 /// ([`shown_name`]) or, when nothing of it is left (a hand-edited name of
-/// control characters only), the id. The rows, the page's way back, and the
+/// hidden characters only), the id. The rows, the page's way back, and the
 /// banner and status texts all show this.
 pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
     match shown_name(name) {
@@ -204,10 +242,14 @@ pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
     }
 }
 
-/// `text`'s lines, each trimmed, joined by one space; a tab or another
-/// control character ends a line too, and blank lines are left out.
+/// `text`'s lines, each trimmed, joined by one space; a tab, another
+/// control character or any other hidden character ([`text::hidden`]: one
+/// that draws nothing or reorders the text, the zero-width joiner and the
+/// variation selectors among them) ends a line too, and blank lines are
+/// left out. So two names never read the same and differ, and a joined
+/// emoji is shown as its parts.
 fn one_line(text: &str) -> String {
-    text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    text.split(text::hidden)
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
@@ -278,137 +320,344 @@ pub fn back_label(name: &str) -> String {
     format!("Back to {name}")
 }
 
-/// What a Workspace's line says of its runtime: "This computer", or the
-/// destination. [`shown_runtime_line`] puts the word before it.
-pub fn runtime_line(runtime: &Runtime) -> String {
-    match runtime {
-        Runtime::Local => THIS_COMPUTER.to_owned(),
-        Runtime::Ssh(ssh) => ssh.destination.as_str().to_owned(),
+/// "This computer" ([`THIS_COMPUTER`]), or the SSH destination.
+pub fn runtime_default_name(place: &Place) -> String {
+    match place {
+        Place::ThisComputer => THIS_COMPUTER.to_owned(),
+        Place::Ssh(ssh) => ssh.destination.as_str().to_owned(),
     }
 }
 
 /// A Workspace's runtime said in full (a row of the page, the Edit form,
-/// the card's popover, tooltip and accessible names): "Runtime: {line}",
-/// `line` being what is said of it ([`runtime_line`], with the card's path,
-/// or the Edit form's choice), as it is. The card's own line, which is
-/// narrow, draws `line` alone ([`CardVm::line`]).
+/// the card's runtime line, popover, tooltip and accessible names):
+/// "Runtime: {line}", `line` being what is said of it
+/// ([`runtime_shown_name`], or the Edit form's choice), as it is.
 pub fn shown_runtime_line(line: &str) -> String {
     format!("{RUNTIME_LABEL}: {line}")
 }
 
-/// The items of a row's menu: `None`, not in the menu; `Some(enabled)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowMenuVm {
-    /// [`EDIT_LABEL`].
-    pub edit: Option<bool>,
-    /// [`REMOVE_LABEL`].
-    pub remove: Option<bool>,
-    /// The line above the items, which says why they are disabled.
-    pub reason: Option<&'static str>,
+/// An unnamed runtime on this computer inside a sentence
+/// ([`runtime_in_sentence`]).
+pub const THIS_COMPUTER_IN_SENTENCE: &str = "this computer";
+
+/// A runtime's own name as shown ([`shown_name`]), when it has one with
+/// something left of it once cleaned.
+fn own_shown_name(name: Option<&str>) -> Option<String> {
+    name.map(shown_name).filter(|shown| !shown.is_empty())
 }
 
-/// The menu of `entry`'s row, `open` being the open Workspace: `local` can
-/// be edited, never removed; another Workspace this version opens can be
-/// edited and removed; on the open one both are disabled, under
-/// [`OPEN_ANOTHER_FIRST`]. An entry of a newer kind can only be removed.
-pub fn row_menu(entry: &Entry, open: &WorkspaceId) -> RowMenuVm {
-    match entry {
-        Entry::Known(workspace) => {
-            let is_open = &workspace.id == open;
-            RowMenuVm {
-                edit: Some(!is_open),
-                remove: (!workspace.id.is_local()).then_some(!is_open),
-                reason: is_open.then_some(OPEN_ANOTHER_FIRST),
-            }
-        }
-        Entry::Newer { .. } | Entry::Unreadable { .. } => RowMenuVm {
-            edit: None,
-            remove: Some(true),
-            reason: None,
-        },
+/// What a Rename form's Save stores for a Workspace whose file holds the
+/// name `stored`: `sent`, checked ([`validate_name`]), unless it is
+/// `stored` as the form showed it ([`shown_name`]), unchanged; then
+/// `stored`, as the file holds it. A name edited by hand (longer than the
+/// form shows, or on several lines) is the owner's: a Save that did not
+/// touch it keeps it.
+pub fn name_to_store(stored: &str, sent: String) -> String {
+    if sent == shown_name(stored) {
+        stored.to_owned()
+    } else {
+        sent
     }
 }
 
-/// One row of the page: a Workspace of the list.
+/// [`name_to_store`] for a runtime's name: `sent`, checked
+/// ([`validate_runtime_name`]; `None` is no name), unless it is what the
+/// Edit form showed of `stored` (its own name as shown, or nothing when it
+/// has none or nothing of it is left once cleaned); then `stored`.
+pub fn runtime_name_to_store(stored: Option<&str>, sent: Option<String>) -> Option<String> {
+    if sent == own_shown_name(stored) {
+        stored.map(str::to_owned)
+    } else {
+        sent
+    }
+}
+
+/// Its name as [`shown_name`] cleans it, else (no name, or nothing of it
+/// left) its default ([`runtime_default_name`]). The runtime keeps its name
+/// as read: only what is shown is cleaned.
+pub fn runtime_shown_name(runtime: &Runtime) -> String {
+    own_shown_name(runtime.name.as_deref()).unwrap_or_else(|| runtime_default_name(&runtime.place))
+}
+
+/// [`runtime_shown_name`], but an unnamed this computer reads
+/// [`THIS_COMPUTER_IN_SENTENCE`].
+pub fn runtime_in_sentence(runtime: &Runtime) -> String {
+    match (own_shown_name(runtime.name.as_deref()), &runtime.place) {
+        (Some(name), _) => name,
+        (None, Place::ThisComputer) => THIS_COMPUTER_IN_SENTENCE.to_owned(),
+        (None, place) => runtime_default_name(place),
+    }
+}
+
+/// A runtime this version cannot use, at `index` (from 0) in its Workspace:
+/// its name as shown when it has a text one with something left, else
+/// "Runtime {index + 1}".
+pub fn kept_shown_name(name: Option<&str>, index: usize) -> String {
+    own_shown_name(name).unwrap_or_else(|| format!("Runtime {}", index + 1))
+}
+
+/// The shown name of the runtime at `index` of `workspace`, usable
+/// ([`runtime_shown_name`]) or kept ([`kept_shown_name`]). `index` is one of
+/// its runtimes'.
+pub fn entry_shown_name(workspace: &Workspace, index: usize) -> String {
+    match &workspace.runtimes()[index] {
+        RuntimeEntry::Known(runtime) => runtime_shown_name(runtime),
+        RuntimeEntry::Kept { name, .. } => kept_shown_name(name.as_deref(), index),
+    }
+}
+
+/// The shown names of `workspace`'s runtimes but the one at `index`, in
+/// order.
+pub fn other_shown_names(workspace: &Workspace, index: usize) -> Vec<String> {
+    (0..workspace.runtimes().len())
+        .filter(|&other| other != index)
+        .map(|other| entry_shown_name(workspace, other))
+        .collect()
+}
+
+/// The runtime name typed: `Ok(None)` when blank; else the name on one
+/// line, 1 to [`MAX_NAME_CHARS`] characters ([`validate_name`]'s rule and
+/// its [`NAME_TOO_LONG`]).
+pub fn validate_runtime_name(input: &str) -> Result<Option<String>, &'static str> {
+    match validate_name(input) {
+        Ok(name) => Ok(Some(name)),
+        Err(NAME_REQUIRED) => Ok(None),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// When `shown` is already the shown name of one of `others` (compared
+/// ignoring letter case), the sentence under the runtime's name, naming
+/// that other as it is shown.
+pub fn runtime_name_taken(others: &[String], shown: &str) -> Option<String> {
+    let shown = shown.to_lowercase();
+    others
+        .iter()
+        .find(|other| other.to_lowercase() == shown)
+        .map(|other| {
+            format!(
+                "Another runtime of this Workspace is shown as {other}. Give this one another \
+                 name."
+            )
+        })
+}
+
+/// The items of a Workspace's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceMenuVm {
+    /// [`RENAME_LABEL`], always in the menu: whether it is enabled.
+    pub rename: bool,
+    /// [`REMOVE_LABEL`]: `None`, not in the menu; `Some(enabled)`.
+    pub remove: Option<bool>,
+    /// The line above the items, which says why one is disabled; set only
+    /// when one is.
+    pub reason: Option<&'static str>,
+}
+
+/// The menu of `workspace`, `open` being the open Workspace: `Rename…` on
+/// every Workspace, enabled, also on the open one (a name is a label) and
+/// one whose first runtime this version cannot use; `Remove…` on every one
+/// but `local`, disabled on the open one, under [`OPEN_ANOTHER_FIRST`]. The
+/// open `local`'s menu has no disabled item, so no line.
+pub fn workspace_menu(workspace: &Workspace, open: &WorkspaceId) -> WorkspaceMenuVm {
+    let is_open = &workspace.id == open;
+    let remove = (!workspace.id.is_local()).then_some(!is_open);
+    WorkspaceMenuVm {
+        rename: true,
+        remove,
+        reason: (remove == Some(false)).then_some(OPEN_ANOTHER_FIRST),
+    }
+}
+
+/// The items of a runtime's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeMenuVm {
+    /// [`EDIT_LABEL`], always in the menu: whether it is enabled.
+    pub edit: bool,
+    /// The line above the item, which says why it is disabled; set only
+    /// when it is.
+    pub reason: Option<&'static str>,
+}
+
+/// One row of a Workspace's card: one of its runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeRowVm {
+    /// Its place among its Workspace's runtimes, from 0, which the row's
+    /// element ids carry.
+    pub index: usize,
+    /// Its shown name ([`entry_shown_name`]).
+    pub shown: String,
+    /// What the row says of it. Alone in its Workspace: "Runtime: {shown}",
+    /// and for a named runtime this version can use " · {its default}"
+    /// after it; for one it cannot use, its [`Self::note`]'s sentence in
+    /// the line's place. One of several: "{shown}", with a named usable
+    /// one's default after it.
+    pub line: String,
+    /// Under the line, one of several: [`NOT_USED_TEXT`] for a usable
+    /// runtime after the first, [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]
+    /// for one this version cannot use.
+    pub note: Option<&'static str>,
+    /// The runtime this version uses, which its Edit form starts with;
+    /// `None` for every other.
+    pub runtime: Option<Runtime>,
+    /// Its menu; `None`: no menu button (every row but the runtime in use,
+    /// in this version).
+    pub menu: Option<RuntimeMenuVm>,
+    /// The other runtimes' shown names ([`other_shown_names`]), which the
+    /// Edit form checks against.
+    pub others: Vec<String>,
+}
+
+/// One Workspace of the page: its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRowVm {
     pub id: WorkspaceId,
     /// Its name as shown, or its id when nothing of the name is left
-    /// ([`shown_name_or_id`]), so the row always shows something.
+    /// ([`shown_name_or_id`]), so the card always shows something.
     pub name: String,
-    /// What the Edit form's name field starts with: the name as shown
+    /// What the Rename form's name field starts with: the name as shown
     /// ([`shown_name`]), empty when nothing of it is left, so that Save
     /// never stores the id as a name.
     pub edit_name: String,
-    /// What its line says of its runtime ([`runtime_line`]), or
-    /// [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]; the row shows
-    /// [`Self::shown_line`].
-    pub line: String,
-    /// Its runtime; `None` for an entry this version cannot read.
-    pub runtime: Option<Runtime>,
     pub is_open: bool,
-    /// OPEN_LABEL, BACK_TO_IT_LABEL on the open one, None for a newer kind.
+    /// [`OPEN_LABEL`], [`BACK_TO_IT_LABEL`] on the open one; `None` when its
+    /// first runtime cannot be used.
     pub open_label: Option<&'static str>,
-    /// Its menu ([`row_menu`]).
-    pub menu: RowMenuVm,
+    /// Its menu ([`workspace_menu`]).
+    pub menu: WorkspaceMenuVm,
+    /// [`RUNTIMES_CAPTION`] over the rows when the Workspace has two or more
+    /// runtimes.
+    pub runtimes_caption: Option<&'static str>,
+    /// One row per runtime, in the file's order.
+    pub runtimes: Vec<RuntimeRowVm>,
+    /// What the question before a remove says stays ([`remove_text`]).
+    pub remove_text: String,
 }
 
-impl WorkspaceRowVm {
-    /// What the row shows under the name: [`shown_runtime_line`] of
-    /// [`Self::line`]; for an entry this version cannot read, its line
-    /// alone.
-    pub fn shown_line(&self) -> String {
-        match self.runtime {
-            Some(_) => shown_runtime_line(&self.line),
-            None => self.line.clone(),
+/// One card per Workspace of `list`, in its order, `open` being the open
+/// Workspace and `app_home` the app's home, where every Workspace's folder
+/// is ([`workspace_folder`]), which the question before a remove names.
+pub fn workspace_rows(
+    list: &WorkspaceList,
+    open: &WorkspaceId,
+    app_home: &Path,
+) -> Vec<WorkspaceRowVm> {
+    list.workspaces()
+        .iter()
+        .map(|workspace| {
+            let id = workspace.id.clone();
+            let usable = workspace.runtime().is_some();
+            let is_open = usable && &workspace.id == open;
+            let several = workspace.runtimes().len() > 1;
+            let runtimes = workspace
+                .runtimes()
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| runtime_row(workspace, index, entry, several))
+                .collect();
+            WorkspaceRowVm {
+                name: shown_name_or_id(&workspace.name, &id),
+                edit_name: shown_name(&workspace.name),
+                is_open,
+                open_label: usable.then_some(if is_open {
+                    BACK_TO_IT_LABEL
+                } else {
+                    OPEN_LABEL
+                }),
+                menu: workspace_menu(workspace, open),
+                runtimes_caption: several.then_some(RUNTIMES_CAPTION),
+                runtimes,
+                remove_text: remove_text(workspace, app_home),
+                id,
+            }
+        })
+        .collect()
+}
+
+/// The row of `entry`, the runtime at `index` of `workspace`, which has
+/// `several` runtimes when it does.
+fn runtime_row(
+    workspace: &Workspace,
+    index: usize,
+    entry: &RuntimeEntry,
+    several: bool,
+) -> RuntimeRowVm {
+    let shown = entry_shown_name(workspace, index);
+    let others = other_shown_names(workspace, index);
+    match entry {
+        RuntimeEntry::Known(runtime) => {
+            // A named runtime also says its default, where a row has room.
+            let line = match own_shown_name(runtime.name.as_deref()) {
+                Some(_) => format!("{shown} · {}", runtime_default_name(&runtime.place)),
+                None => shown.clone(),
+            };
+            let in_use = index == 0;
+            RuntimeRowVm {
+                index,
+                line: if several {
+                    line
+                } else {
+                    shown_runtime_line(&line)
+                },
+                note: (!in_use).then_some(NOT_USED_TEXT),
+                runtime: in_use.then(|| runtime.clone()),
+                // Also on the open Workspace, whose runtime's Edit form
+                // changes its name and keeps how it is reached.
+                menu: in_use.then_some(RuntimeMenuVm {
+                    edit: true,
+                    reason: None,
+                }),
+                shown,
+                others,
+            }
+        }
+        RuntimeEntry::Kept { why, .. } => {
+            let said = match why {
+                Kept::NewerKind => NEWER_KIND_TEXT,
+                Kept::Unreadable => UNREADABLE_TEXT,
+            };
+            let (line, note) = if several {
+                (shown.clone(), Some(said))
+            } else {
+                (said.to_owned(), None)
+            };
+            RuntimeRowVm {
+                index,
+                shown,
+                line,
+                note,
+                runtime: None,
+                menu: None,
+                others,
+            }
         }
     }
 }
 
-/// One row per entry of `list`, in its order; `open` is the open Workspace.
-pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<WorkspaceRowVm> {
-    list.entries()
-        .iter()
-        .map(|entry| {
-            let id = entry.id().clone();
-            let name = shown_name_or_id(entry.name(), &id);
-            let edit_name = shown_name(entry.name());
-            let menu = row_menu(entry, open);
-            match entry {
-                Entry::Known(workspace) => {
-                    let is_open = &workspace.id == open;
-                    WorkspaceRowVm {
-                        id,
-                        name,
-                        edit_name,
-                        line: runtime_line(&workspace.runtime),
-                        runtime: Some(workspace.runtime.clone()),
-                        is_open,
-                        open_label: Some(if is_open {
-                            BACK_TO_IT_LABEL
-                        } else {
-                            OPEN_LABEL
-                        }),
-                        menu,
-                    }
-                }
-                Entry::Newer { .. } | Entry::Unreadable { .. } => WorkspaceRowVm {
-                    id,
-                    name,
-                    edit_name,
-                    line: match entry {
-                        Entry::Newer { .. } => NEWER_KIND_TEXT,
-                        _ => UNREADABLE_TEXT,
-                    }
-                    .to_owned(),
-                    runtime: None,
-                    is_open: false,
-                    open_label: None,
-                    menu,
-                },
-            }
-        })
-        .collect()
+/// What the question before `workspace` is removed says stays, `app_home`
+/// being the app's home: for one runtime its sentence alone
+/// ([`remove_local_text`] of the Workspace's folder, [`remove_ssh_text`], or
+/// [`NEWER_REMOVE_TEXT`] for one this version cannot use); for several, one
+/// line per runtime, each "{shown name}: {its sentence}".
+pub fn remove_text(workspace: &Workspace, app_home: &Path) -> String {
+    let said = |entry: &RuntimeEntry| match entry {
+        RuntimeEntry::Known(runtime) => match &runtime.place {
+            Place::ThisComputer => remove_local_text(&workspace_folder(app_home, &workspace.id)),
+            Place::Ssh(ssh) => remove_ssh_text(ssh),
+        },
+        RuntimeEntry::Kept { .. } => NEWER_REMOVE_TEXT.to_owned(),
+    };
+    match workspace.runtimes() {
+        [one] => said(one),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                format!("{}: {}", entry_shown_name(workspace, index), said(entry))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 // ---- The Workspace card ------------------------------------------------------
@@ -457,118 +706,165 @@ pub fn card_dot(status: CardStatus) -> DotStyle {
     }
 }
 
-/// What the card shows for the open Workspace.
+/// What the card shows for the open Workspace: its button (the dot, the
+/// name, the menu) and, under it, its runtime's line, whose popover says,
+/// top to bottom, [`Self::runtime_line`], [`Self::default_name`],
+/// [`Self::connection`], [`Self::version`], then what the runtime reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardVm {
     /// Its name as shown ([`shown_name_or_id`]): one line, at most
     /// [`MAX_NAME_CHARS`] characters.
     pub name: String,
-    /// What the runtime's line says of it ([`runtime_line`]) and, for a
-    /// Workspace on another machine while connected, how it is reached:
-    /// "{destination} · HTTPS" or "{destination} · SSH port-forward". The
-    /// card's line draws it as it is; its popover says it after
-    /// [`shown_runtime_line`]'s word ([`Self::shown_line`]), and so do the
-    /// tooltip and the accessible names.
-    pub line: String,
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
     pub status: CardStatus,
-    /// On an SSH port-forward while connected, why
-    /// ([`forward_reason_text`]): the runtime's popover and its line's
-    /// description say it, and nothing else does.
-    pub reason: Option<String>,
-    /// On the port-forward the Workspace always uses, while its daemon was
-    /// started with HTTPS and still listens there: [`still_listens_text`],
-    /// said under [`Self::reason`] by the same two.
-    pub still_listens: Option<String>,
-    /// The runtime's queue is held: the card carries a mark, and its names
-    /// say so.
+    /// The runtime's queue is held: the card carries a mark, and the
+    /// runtime's names say so.
     pub held: bool,
-    /// The tooltip on the name: "{name}\nRuntime: {line}".
+    /// The runtime's line, drawn as it is: "Runtime: <shown name>"
+    /// ([`shown_runtime_line`] of [`runtime_shown_name`]).
+    pub runtime_line: String,
+    /// A named runtime's default ([`runtime_default_name`]), under its line
+    /// in the popover.
+    pub default_name: Option<String>,
+    /// D28's item 2: the connection's lines, top to bottom. Connected:
+    /// [`connected_text`] and, on an SSH port-forward, why
+    /// ([`forward_reason_text`]) and, on the one the runtime always uses
+    /// while its daemon still listens for HTTPS, [`still_listens_text`].
+    /// Not connected: [`CONNECTING_TEXT`] or [`RECONNECTING_TEXT`] then the
+    /// banner's lines after its headline, while it is a warning;
+    /// [`CARD_NOT_CONNECTED_TEXT`] then the banner's lines, while it is an
+    /// error.
+    pub connection: Vec<String>,
+    /// While connected, [`daemon_version_text`].
+    pub version: Option<String>,
+    /// The tooltip on the name: "{name}\nRuntime: {shown name}".
     pub tooltip: String,
-    /// "Workspace {name}, Runtime: {line}, {connected | connecting | not
-    /// connected}", and ", queue held" while [`Self::held`].
+    /// The expanded card's button: "Workspace {name}, {connected |
+    /// connecting | not connected}".
     pub a11y_label: String,
-    /// The runtime's line's own accessible name: "Runtime: {line}", and ",
-    /// queue held" while [`Self::held`].
+    /// The expanded card's runtime line: "Runtime: {shown name}, {state}",
+    /// and ", queue held" while [`Self::held`].
     pub runtime_a11y_label: String,
+    /// The compact card, whose one node is its marker (no runtime line
+    /// beside it): "Workspace {name}, Runtime: {shown name}, {state}", and
+    /// ", queue held" while [`Self::held`].
+    pub compact_a11y_label: String,
 }
 
-impl CardVm {
-    /// The runtime's line as the card's popover shows it:
-    /// [`shown_runtime_line`] of [`Self::line`].
-    pub fn shown_line(&self) -> String {
-        shown_runtime_line(&self.line)
+/// The connection's first line while connected to a daemon on this
+/// computer, or on another machine before the link has said its path.
+pub const CONNECTED_TEXT: &str = "Connected";
+/// The connection's first line while connected through an SSH
+/// port-forward.
+pub const FORWARD_CONNECTED_TEXT: &str = "Connected through an SSH port-forward";
+/// The connection's first line while the link connects for the first time.
+pub const CONNECTING_TEXT: &str = "Connecting…";
+/// The connection's first line while the link connects again.
+pub const RECONNECTING_TEXT: &str = "Reconnecting…";
+/// The connection's first line while the link has stopped on something
+/// that needs the owner. (`view_models::NOT_CONNECTED_TEXT`, a command's
+/// sentence, is another text.)
+pub const CARD_NOT_CONNECTED_TEXT: &str = "Not connected";
+
+/// The connection's first line while connected, `path` being the path the
+/// link took at its last connect to a daemon on another machine (`None` for
+/// this computer): [`CONNECTED_TEXT`], "Connected over HTTPS, port {port}"
+/// or [`FORWARD_CONNECTED_TEXT`].
+pub fn connected_text(path: Option<&PathInUse>) -> String {
+    match path {
+        None => CONNECTED_TEXT.to_owned(),
+        Some(PathInUse::Https { port, .. }) => format!("Connected over HTTPS, port {port}"),
+        Some(PathInUse::PortForward(_)) => FORWARD_CONNECTED_TEXT.to_owned(),
     }
 }
 
-/// How the runtime's line names the path to a daemon on another machine.
-const HTTPS_PATH: &str = "HTTPS";
-const FORWARD_PATH: &str = "SSH port-forward";
-
-/// The card of `workspace`, its connection being `connection`, the link's
-/// last failure `failure`, the path the link took at its last connect
-/// `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)),
-/// and whether its runtime's queue is `held`
-/// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
-///
-/// The line of a Workspace on another machine says the path only while
-/// connected, "{destination} · HTTPS" or "{destination} · SSH port-forward",
-/// and on the forward [`CardVm::reason`] says why. While not connected it is
-/// the destination alone: the path of the last connect may be gone, and the
-/// next connect says its own before it is connected. A Workspace on this
-/// computer has no path to say.
-pub fn card_vm(
-    workspace: &Workspace,
-    connection: &Connection,
-    failure: Option<&LinkFailure>,
-    path: Option<&PathInUse>,
-    held: bool,
-) -> CardVm {
-    card_vm_with(workspace, card_status(connection, failure), path, held)
+/// The daemon's line while connected: the app's own version and protocol,
+/// since a link accepts no other.
+pub fn daemon_version_text() -> String {
+    format!(
+        "Daemon {}, protocol {}",
+        smithagents_core::VERSION,
+        smithagents_core::PROTOCOL
+    )
 }
 
-/// [`card_vm`] for a status already known ([`card_status_of`]).
-pub fn card_vm_with(
+/// The card of `workspace`, the name in a sentence its link started with
+/// being `runtime` ([`runtime_in_sentence`]), its connection `connection`,
+/// the banner the shell shows `banner` (`None` while connected), the path
+/// the link took at its last connect `path`
+/// ([`ShellModel::data_path`](crate::model::ShellModel::data_path)), and
+/// whether its runtime's queue is `held`
+/// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
+///
+/// The shown name and the default come from the Workspace's runtime;
+/// `runtime` names it only in the port-forward's reason. The path is said
+/// only for a runtime on another machine while connected: the path of the
+/// last connect may be gone, and the next connect says its own before it is
+/// connected. A runtime on this computer has no path to say.
+pub fn card_vm(
     workspace: &Workspace,
-    status: CardStatus,
+    runtime: &str,
+    connection: &Connection,
+    banner: Option<&BannerVm>,
     path: Option<&PathInUse>,
     held: bool,
 ) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
-    let mut line = runtime_line(&workspace.runtime);
-    let mut reason = None;
-    let mut still_listens = None;
-    let path = path.filter(|_| status == CardStatus::Connected);
-    if let (Runtime::Ssh(_), Some(path)) = (&workspace.runtime, path) {
-        match path {
-            PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
-            PathInUse::PortForward(why) => {
-                line = format!("{line} · {FORWARD_PATH}");
-                reason = Some(forward_reason_text(&name, why));
+    let status = card_status_of(banner);
+    // The card's Workspace is the open one, which this version opens: its
+    // first runtime is one it can use.
+    let first = workspace.runtime();
+    let runtime_line = shown_runtime_line(&first.map(runtime_shown_name).unwrap_or_default());
+    let default_name = first
+        .filter(|first| own_shown_name(first.name.as_deref()).is_some())
+        .map(|first| runtime_default_name(&first.place));
+    let connection = match banner {
+        None => {
+            let remote = first.is_some_and(|first| matches!(first.place, Place::Ssh(_)));
+            let path = path.filter(|_| remote);
+            let mut lines = vec![connected_text(path)];
+            if let Some(PathInUse::PortForward(why)) = path {
+                lines.push(forward_reason_text(runtime, why));
                 if let ForwardReason::Always {
                     still_listens: Some(port),
                 } = why
                 {
-                    still_listens = Some(still_listens_text(*port));
+                    lines.push(still_listens_text(*port));
                 }
             }
+            lines
         }
-    }
+        Some(banner) => {
+            // A warning's first line is its headline, which the word
+            // stands for; an error's text is all its own.
+            let (word, headline) = match (banner.severity, connection) {
+                (BannerSeverity::Warning, Connection::Reconnecting) => (RECONNECTING_TEXT, 1),
+                (BannerSeverity::Warning, _) => (CONNECTING_TEXT, 1),
+                (BannerSeverity::Error, _) => (CARD_NOT_CONNECTED_TEXT, 0),
+            };
+            let lines = banner.text.lines().skip(headline);
+            std::iter::once(word)
+                .chain(lines.filter(|line| !line.trim().is_empty()))
+                .map(str::to_owned)
+                .collect()
+        }
+    };
     let state = card_status_text(status);
     let held_text = if held { HELD_TEXT } else { "" };
-    let shown = shown_runtime_line(&line);
     CardVm {
         initial: agent_initial(&name),
-        tooltip: format!("{name}\n{shown}"),
-        a11y_label: format!("Workspace {name}, {shown}, {state}{held_text}"),
-        runtime_a11y_label: format!("{shown}{held_text}"),
+        tooltip: format!("{name}\n{runtime_line}"),
+        a11y_label: format!("Workspace {name}, {state}"),
+        runtime_a11y_label: format!("{runtime_line}, {state}{held_text}"),
+        compact_a11y_label: format!("Workspace {name}, {runtime_line}, {state}{held_text}"),
+        version: (status == CardStatus::Connected).then(daemon_version_text),
         name,
-        line,
         status,
-        reason,
-        still_listens,
         held,
+        runtime_line,
+        default_name,
+        connection,
     }
 }
 
@@ -585,40 +881,39 @@ pub fn card_status_text(status: CardStatus) -> &'static str {
     }
 }
 
-/// Why the link of the Workspace named `workspace` (as shown) reaches its
-/// daemon by an SSH port-forward, for the runtime's popover.
+/// Why the link to the runtime named `runtime` (its name in a sentence at
+/// the link's start) reaches its daemon by an SSH port-forward, for the
+/// runtime's popover.
 ///
 /// A host here is this computer's, never the other machine's: the
-/// Workspace's own address, or the host `ssh -G` reads from this
+/// runtime's own address, or the host `ssh -G` reads from this
 /// computer's SSH configuration. Both were checked when they were read: an
 /// address by [`parse_address`] (1 to 255 of `A-Z a-z 0-9 . _ : % [ ] -`),
 /// and the host of a machine reached through another one cleaned as the
 /// last line `ssh` prints is (no control, direction or zero-width
 /// character, at most 256 characters).
-pub fn forward_reason_text(workspace: &str, reason: &ForwardReason) -> String {
+pub fn forward_reason_text(runtime: &str, reason: &ForwardReason) -> String {
     match reason {
-        ForwardReason::Always { .. } => {
-            "This Workspace always uses an SSH port-forward.".to_owned()
-        }
+        ForwardReason::Always { .. } => "This runtime always uses an SSH port-forward.".to_owned(),
         ForwardReason::NoHttps => format!(
-            "The daemon on {workspace} was started without HTTPS. It uses HTTPS after its next \
+            "The daemon on {runtime} was started without HTTPS. It uses HTTPS after its next \
              start."
         ),
         ForwardReason::Proxied { host } => format!(
-            "{host} is reached through another machine, so this Workspace uses an SSH \
+            "{host} is reached through another machine, so this runtime uses an SSH \
              port-forward."
         ),
         ForwardReason::Unreachable { host, port } => {
             format!("Port {port} on {host} cannot be reached from this computer.")
         }
         ForwardReason::Impostor { host, port } => format!(
-            "Port {port} on {host} is answered by something other than this Workspace's daemon."
+            "Port {port} on {host} is answered by something other than this runtime's daemon."
         ),
     }
 }
 
-/// Under the reason of the port-forward a Workspace always uses, when its
-/// daemon was started with HTTPS: the Workspace's choice takes effect at the
+/// Under the reason of the port-forward a runtime always uses, when its
+/// daemon was started with HTTPS: the runtime's choice takes effect at the
 /// daemon's next start, and a daemon there never stops by itself. `port` is
 /// the number the app read over SSH from the daemon's lockfile; nothing else
 /// from the other machine is in the sentence.
@@ -630,11 +925,12 @@ pub fn still_listens_text(port: u16) -> String {
 }
 
 /// The label and accessible name of the repository path in Settings:
-/// "Repository path", or "Repository path on {workspace}" for a Workspace
-/// on another machine, where the path is one on that machine.
-pub fn repo_path_label(workspace: &str, remote: bool) -> String {
+/// "Repository path", or "Repository path on {runtime}" for a runtime on
+/// another machine, named as its link started with it, where the path is
+/// one on that machine.
+pub fn repo_path_label(runtime: &str, remote: bool) -> String {
     if remote {
-        format!("Repository path on {workspace}")
+        format!("Repository path on {runtime}")
     } else {
         "Repository path".to_owned()
     }
@@ -652,33 +948,33 @@ pub struct CardChoiceVm {
 
 /// The Workspaces the card's menu lists, before [`NEW_WORKSPACE_ITEM`] and
 /// [`WORKSPACES_ITEM`]: every one this version opens, in the list's order,
-/// `open` checked. An entry of a newer kind is not listed.
+/// `open` checked. One whose first runtime this version cannot use is not
+/// listed.
 pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceVm> {
-    list.entries()
+    list.workspaces()
         .iter()
-        .filter_map(|entry| match entry {
-            Entry::Known(workspace) => Some(CardChoiceVm {
-                id: workspace.id.clone(),
-                name: shown_name_or_id(&workspace.name, &workspace.id),
-                checked: &workspace.id == open,
-            }),
-            Entry::Newer { .. } | Entry::Unreadable { .. } => None,
+        .filter(|workspace| workspace.runtime().is_some())
+        .map(|workspace| CardChoiceVm {
+            id: workspace.id.clone(),
+            name: shown_name_or_id(&workspace.name, &workspace.id),
+            checked: &workspace.id == open,
         })
         .collect()
 }
 
-// ---- A Workspace on another machine -------------------------------------------
+// ---- A runtime on another machine ---------------------------------------------
 
 /// How the daemon's line begins when it cannot listen on its `--listen`
 /// address: `smithagentsd: could not listen on <ip>:<port>: <reason>`.
 const CANNOT_LISTEN: &str = "smithagentsd: could not listen on ";
 
-/// The sentence for `error` on the way to the daemon of the Workspace named
-/// `workspace` at `destination`; empty for NotAnswering with `in_a_row`
-/// below 3 (the banner then shows its headline alone). What came from the
-/// other machine (the last line `ssh` printed, the daemon's log) was cleaned
-/// and cut by the runner already, and only that is shown of it.
-pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteError) -> String {
+/// The sentence for `error` on the way to the daemon on the runtime named
+/// `runtime` (its name in a sentence at the link's start) at `destination`;
+/// empty for NotAnswering with `in_a_row` below 3 (the banner then shows its
+/// headline alone). What came from the other machine (the last line `ssh`
+/// printed, the daemon's log) was cleaned and cut by the runner already, and
+/// only that is shown of it.
+pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError) -> String {
     match error {
         RemoteError::SshMissing => "The ssh program was not found on this computer.".to_owned(),
         RemoteError::SshFailed { last_line } => {
@@ -701,18 +997,18 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             "{destination} answered, but SmithAgents could not run its check there. It needs a \
              POSIX sh on that machine."
         ),
-        RemoteError::NotInstalled => format!("SmithAgents is not installed on {workspace}."),
+        RemoteError::NotInstalled => format!("SmithAgents is not installed on {runtime}."),
         RemoteError::Unusable => {
-            format!("The SmithAgents daemon on {workspace} cannot be used by this app.")
+            format!("The SmithAgents daemon on {runtime} cannot be used by this app.")
         }
         RemoteError::Older { running, needed } => format!(
-            "{workspace} runs an older SmithAgents daemon ({}, protocol {}; this app needs {}, \
+            "{runtime} runs an older SmithAgents daemon ({}, protocol {}; this app needs {}, \
              protocol {}).",
             running.version, running.protocol, needed.version, needed.protocol
         ),
         RemoteError::Newer { running, needed } => format!(
-            "{workspace} runs a newer SmithAgents daemon ({}, protocol {}; this app has {}, \
-             protocol {}). Update this app to open it.",
+            "{runtime} runs a newer SmithAgents daemon ({}, protocol {}; this app has {}, \
+             protocol {}). Update this app to use it.",
             running.version, running.protocol, needed.version, needed.protocol
         ),
         RemoteError::DidNotStart { exit, log } => {
@@ -722,10 +1018,10 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
                 .and_then(|line| cannot_listen_on(line));
             let sentence = match port {
                 Some(port) => format!(
-                    "The daemon on {workspace} could not listen on port {port}. Choose another \
-                     HTTPS port for this Workspace."
+                    "The daemon on {runtime} could not listen on port {port}. Choose another \
+                     HTTPS port for this runtime."
                 ),
-                None => format!("The daemon did not start on {workspace}."),
+                None => format!("The daemon did not start on {runtime}."),
             };
             match last {
                 Some(line) => format!("{sentence}\n{line}"),
@@ -733,12 +1029,12 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             }
         }
         RemoteError::PortInUse { port } => format!(
-            "Port {port} is already in use on {workspace}. Choose another HTTPS port for this \
-             Workspace."
+            "Port {port} is already in use on {runtime}. Choose another HTTPS port for this \
+             runtime."
         ),
         RemoteError::NotAnswering { in_a_row } if *in_a_row < 3 => String::new(),
         RemoteError::NotAnswering { .. } => {
-            format!("The daemon on {workspace} is not answering.")
+            format!("The daemon on {runtime} is not answering.")
         }
         RemoteError::ForwardFailed { last_line } => {
             let mut text = format!("The SSH port-forward to {destination} failed: {last_line}");
@@ -760,7 +1056,7 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             format!("{destination} answered, but SmithAgents could not read the answer: {what}")
         }
         RemoteError::CopyFailed { last_line } => {
-            format!("Copying the daemon to {workspace} failed: {last_line}")
+            format!("Copying the daemon to {runtime} failed: {last_line}")
         }
         RemoteError::WrongBundle {
             folder,
@@ -774,9 +1070,9 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             needed.version,
             needed.protocol
         ),
-        RemoteError::DidNotStop => format!("The daemon on {workspace} did not stop."),
+        RemoteError::DidNotStop => format!("The daemon on {runtime} did not stop."),
         RemoteError::NoTar => {
-            format!("tar is not installed on {workspace}. SmithAgents needs it to copy the daemon.")
+            format!("tar is not installed on {runtime}. SmithAgents needs it to copy the daemon.")
         }
         RemoteError::NoBundle {
             os,
@@ -803,18 +1099,18 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             )
         }
         RemoteError::NotWritable => format!(
-            "The daemon's folder on {workspace} cannot be written, so the daemon cannot be put \
+            "The daemon's folder on {runtime} cannot be written, so the daemon cannot be put \
              there. Choose another folder with Edit…, or make it writable there."
         ),
         // Free space rounded down and what is needed rounded up: the two
         // never read the same while there is less free than needed.
         RemoteError::NoRoom { free, needed } => format!(
-            "Only {} free on {workspace}; the daemon needs {}.",
+            "Only {} free on {runtime}; the daemon needs {}.",
             size_text_rounded(*free, Rounding::Down),
             size_text_rounded(*needed, Rounding::Up)
         ),
         RemoteError::ForeignBin => format!(
-            "The daemon's folder on {workspace} has a bin folder that is not SmithAgents' own, \
+            "The daemon's folder on {runtime} has a bin folder that is not SmithAgents' own, \
              so the daemon cannot be put there. Choose another folder with Edit…."
         ),
     }

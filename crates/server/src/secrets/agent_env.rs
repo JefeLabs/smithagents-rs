@@ -19,12 +19,12 @@ use smithagents_plugin_host::Secret;
 pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME \
                                             are the daemon's: an agent's variable cannot have one.";
 /// The route's sentence for a new variable beyond the 64 `[agent_env]` holds.
-pub(crate) const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
+pub(crate) const TOO_MANY_VARIABLES: &str = "This daemon's agents are given at most 64 variables.";
 
 /// The warning of a variable whose `env` pointer reads a variable every
 /// agent inherits ([`pointer_warning`]): fixed, and naming nothing. It is
 /// for the overview and the `PUT`'s answer; nothing logs it.
-pub(crate) const INHERITED_POINTER: &str = "Agents of every Workspace started from the same \
+pub(crate) const INHERITED_POINTER: &str = "Agents of every daemon started from the same \
                                             environment can read the variable this points at. \
                                             Point at a variable named SMITHAGENTS_SECRET_…, a \
                                             command or a provider.";

@@ -125,8 +125,8 @@ certificate. [decided]
 
 - **App home**: where the app keeps its own files, `SMITHAGENTS_HOME` or
   `~/.smithagents` on this computer. Unchanged.
-- **Daemon home**: the state root of one daemon. One daemon home is one
-  Workspace. [decided]
+- **Daemon home**: the state root of one daemon. A daemon's folder is one
+  runtime of one Workspace. [decided]
 - **Runtime**: where a Workspace's daemon runs: `local` (this computer) or
   `ssh` (a machine reached by SSH).
 - **Destination**: what the owner types after `ssh`: `user@host`, or a Host

@@ -75,7 +75,7 @@ pub enum ServiceError {
     RepoInUse,
     /// A plain folder would contain, or lie inside, another repository's
     /// folder or the daemon's home.
-    #[error("the folder overlaps another repository of this Workspace, or the daemon's home")]
+    #[error("the folder overlaps another repository of this daemon, or the daemon's home")]
     RepoOverlaps,
     /// Source control cannot be turned off while an intent Feedback made for
     /// the repository is not Resolved: it starts from a branch.
@@ -1757,7 +1757,7 @@ mod tests {
         assert_eq!(fx.store.get_repo(notes.id).await.unwrap(), Some(notes));
 
         // A folder inside a git repository that is not one of the
-        // Workspace's keeps its own path: no root is looked for above it.
+        // daemon's keeps its own path: no root is looked for above it.
         let other = fx.tmp.path().join("other-repo");
         std::fs::create_dir(&other).unwrap();
         git(&other, &["init", "-b", "main"]);

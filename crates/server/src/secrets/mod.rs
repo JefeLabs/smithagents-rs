@@ -1349,7 +1349,7 @@ mod tests {
         }
         assert_eq!(
             agent_env::INHERITED_POINTER,
-            "Agents of every Workspace started from the same environment can read the variable \
+            "Agents of every daemon started from the same environment can read the variable \
              this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a \
              provider."
         );

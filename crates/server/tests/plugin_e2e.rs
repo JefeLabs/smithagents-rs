@@ -1579,7 +1579,7 @@ async fn a_ticket_becomes_an_intent_in_its_own_source_repository() {
 
     // With no repository named, and none the record's own: refused, with
     // or without the member.
-    let no_repository = "a repository is required: the record's repository is not a source repository of this Workspace";
+    let no_repository = "a repository is required: the record's repository is not a source repository of this daemon";
     assert_refused(
         gh.make_from_record(record_request("issue", &issue, &Value::Null))
             .await,

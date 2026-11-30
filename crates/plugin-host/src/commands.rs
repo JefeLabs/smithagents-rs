@@ -103,12 +103,12 @@ pub struct CommandRun<'a> {
     /// comes from a user must be joined to its option (`--title=<value>`)
     /// or follow `--`, never stand alone.
     pub args: &'a [String],
-    /// Where it runs: an absolute path (a relative or empty one is refused
-    /// with [`CommandRunError::NotStarted`] before anything starts, since it
-    /// would depend on the daemon's own working directory). A command found
-    /// through mise's shims picks its version from the mise configuration of
-    /// this directory and its parents: when the command does not need a
-    /// repository, prefer a neutral directory.
+    /// The folder it runs in: an absolute path (a relative or empty one is
+    /// refused with [`CommandRunError::NotStarted`] before anything starts,
+    /// since it would depend on the daemon's own working directory). A
+    /// command found through mise's shims picks its version from the mise
+    /// configuration of this directory and its parents: when the command does
+    /// not need a repository, prefer a neutral directory.
     pub cwd: &'a Path,
     /// What the daemon's code sets for this run: it wins over the daemon's
     /// own variables and over the secrets a manifest's `env` names.

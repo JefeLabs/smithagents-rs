@@ -379,8 +379,8 @@ impl Client {
 
     /// An intent made from a plugin's ticket record. The daemon reads the
     /// seed from the record it stores; the request names only the record and
-    /// the repository to use when none of this Workspace's source
-    /// repositories is the record's own.
+    /// the repository to use when none of this daemon's source repositories
+    /// is the record's own.
     pub async fn create_intent_from_record(
         &self,
         req: &RecordIntentRequest,

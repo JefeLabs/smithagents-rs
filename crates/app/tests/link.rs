@@ -1090,9 +1090,9 @@ async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on
     no_new_session(&mut rx);
 }
 
-// ---- A Workspace on another machine -----------------------------------------
+// ---- A runtime on another machine -------------------------------------------
 
-/// The link of a Workspace named build box on `remote`, with a backoff of
+/// The link to the runtime named build box on `remote`, with a backoff of
 /// 50 to 200 ms.
 fn remote_config(remote: Arc<dyn Remote>) -> LinkConfig {
     let mut config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
@@ -1310,7 +1310,9 @@ async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
     );
     assert_eq!(
         banner_text("build box", &Connection::Reconnecting, failure.as_ref()),
-        Some(format!("Reconnecting to build box…\n{sentence}"))
+        Some(format!(
+            "Reconnecting to the daemon on build box…\n{sentence}"
+        ))
     );
     drop_promptly(link).await;
 }
@@ -1368,7 +1370,7 @@ fn a_link_config_shows_where_the_daemon_is_and_no_more() {
     assert_eq!(cfg.home(), None);
     assert!(cfg.spawn_mut().is_none());
     for shown in [format!("{cfg:?}"), format!("{:?}", cfg.daemon)] {
-        // A remote prints as its destination, with the Workspace's name.
+        // A remote prints as its destination, with the runtime's name.
         assert!(
             shown.contains("dev@build.example") && shown.contains("build box"),
             "{shown}"
@@ -1468,7 +1470,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
             not_running(),
             Some(Err(RemoteError::PortInUse { port: 7443 })),
             "Port 7443 is already in use on build box. Choose another HTTPS port for this \
-             Workspace."
+             runtime."
                 .into(),
             LinkErrorKind::StartFailed,
             vec![Asked::Check, Asked::Start],
@@ -1623,7 +1625,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
             link.last_failure().as_ref()
         )
         .as_deref(),
-        Some("Reconnecting to build box…")
+        Some("Reconnecting to the daemon on build box…")
     );
     drop_promptly(link).await;
 

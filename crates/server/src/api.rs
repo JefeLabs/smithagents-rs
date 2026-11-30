@@ -1088,7 +1088,7 @@ struct RepoMatchQuery {
 /// twice): fixed, since a parser's message can quote what it read.
 const MATCH_QUERY: &str = "the query must be repository=<identity>&branch=<name>";
 
-/// Whether a source repository of this Workspace is the record's
+/// Whether a source repository of this daemon is the record's
 /// `repository` (its identity, compared in lower case as an intent from a
 /// record compares it) and has the record's `branch` as a local branch
 /// ([`crate::repo_identity::repo_match`]). Both values come from a record a

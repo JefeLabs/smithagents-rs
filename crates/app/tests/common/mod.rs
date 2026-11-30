@@ -1,8 +1,8 @@
 //! Helpers for the integration tests: the daemon binary, a temporary home
 //! that stops its daemon on drop, and a git fixture (the link tests), plus
 //! [`ui`] for the headless shell tests, [`root`] for those of the window's
-//! root view, [`intents`] for the intent tests, [`remote`] for the link of
-//! a Workspace on another machine and [`tools`] for those of the plugins'
+//! root view, [`intents`] for the intent tests, [`remote`] for the link to
+//! a runtime on another machine and [`tools`] for those of the plugins'
 //! tools.
 //! [`secrets`] has the daemon's secrets overviews, for the Secrets section's tests.
 #![allow(dead_code)]

@@ -474,8 +474,11 @@ fn reveal_settings_still_wins_over_feedback(cx: &mut TestAppContext) {
 }
 
 /// The window becomes the active one, as when the person clicks into it.
+/// The test platform activates a window in a task of its own, which is run
+/// here, so the window is active on return.
 fn activate(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     with_window(cx, window, |window, _| window.activate_window());
+    cx.run_until_parked();
     frame(cx, window);
 }
 

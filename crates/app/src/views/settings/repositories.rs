@@ -5,7 +5,7 @@
 //! with the native folder picker; a new repository's folder is missing or
 //! empty).
 //!
-//! The path is one on the daemon's machine. For a Workspace on another
+//! The path is one on the daemon's machine. For a runtime on another
 //! machine
 //! ([`ShellState::workspace_is_remote`](crate::shell_state::ShellState::workspace_is_remote))
 //! the field's label says so ([`repo_path_label`]: "Repository path on
@@ -79,11 +79,11 @@ pub const REPO_PATH_INPUT_ID: &str = "repo-path";
 /// Element id of the line under the path field (a status).
 pub const REPO_PATH_ERROR_ID: &str = "repo-path-error";
 /// Element id of the "Browse…" button (the native folder picker), drawn for
-/// a Workspace on this computer only.
+/// a runtime on this computer only.
 pub const BROWSE_REPO_ID: &str = "browse-repo";
 /// Element id of the "Add" button.
 pub const ADD_REPO_ID: &str = "add-repo";
-/// The path field's label and accessible name for a Workspace on this
+/// The path field's label and accessible name for a runtime on this
 /// computer ([`repo_path_label`]).
 pub const REPO_PATH_LABEL: &str = "Repository path";
 /// Element id of the label over the path field.
@@ -412,7 +412,7 @@ impl SettingsPane {
     /// Stops waiting for the add in flight (timeout, connection drop) and
     /// says so; its repository may still appear later
     /// ([`SettingsPane::notice_late_add`]). The path is resolved on disk
-    /// for a Workspace on this computer only: another machine's path says
+    /// for a runtime on this computer only: another machine's path says
     /// nothing of this computer's folders.
     pub(super) fn give_up_add(&mut self, cx: &App) {
         let remote = self.state.read(cx).workspace_is_remote();
@@ -459,7 +459,7 @@ impl SettingsPane {
     }
 
     /// Opens the native folder picker; the folder chosen fills the field
-    /// (it is not added until Add or Enter). Never for a Workspace on
+    /// (it is not added until Add or Enter). Never for a runtime on
     /// another machine: the picker shows this computer's folders.
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.adding.is_some()
@@ -520,7 +520,7 @@ impl SettingsPane {
         let (path_label, remote) = {
             let state = self.state.read(cx);
             (
-                repo_path_label(state.workspace_name(), state.workspace_is_remote()),
+                repo_path_label(state.runtime_name(), state.workspace_is_remote()),
                 state.workspace_is_remote(),
             )
         };
