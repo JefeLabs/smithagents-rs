@@ -21,15 +21,18 @@ use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     px, AppContext as _, ElementId, Entity, Focusable as _, Role, TestAppContext, WindowHandle,
 };
+use smithagents_app::intent_vm::start_error_text;
 use smithagents_app::model::Action;
-use smithagents_app::shell::{Shell, ShellOptions, INTENTS_PANEL};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
+use smithagents_app::shell::{Shell, ShellOptions, INTENTS_PANEL, SETTINGS_PANEL};
+use smithagents_app::shell_state::{RightView, ShellState};
+use smithagents_app::view_models::SettingsSection;
 use smithagents_app::views::intents::{
     intent_card_id, item_confirm_id, Busy, IntentsPane, Screen, DETAIL_BACK_ID, DETAIL_STATE_ID,
     DETAIL_TITLE_ID, DETAIL_TITLE_INPUT_ID, IMPLEMENT_ID, INTENT_ERROR_ID, OPEN_CHAT_ID,
     OPEN_PR_ID, PR_URL_ID, QUEUED_REASON_ID, RESOLVE_CANCEL_ID, RESOLVE_CONFIRM_ID,
     RESOLVE_DESCRIPTION, RESOLVE_DESCRIPTION_ID, RESOLVE_ID, RESOLVE_TITLE_ID, SEND_ID,
-    START_ERROR_ID,
+    START_ERROR_ID, START_ERROR_SECRETS_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_core::agent::{Agent, Repo, SourceControl};
@@ -864,6 +867,113 @@ fn a_send_refused_with_a_start_error_shows_one_line(cx: &mut TestAppContext) {
         Some("The intent changed, so this is no longer possible.")
     );
     assert!(is_drawn(cx, window, START_ERROR_ID));
+}
+
+/// The daemon's sentence when an agent's environment does not resolve, as
+/// a start error records it.
+const ENV_REFUSAL: &str = "could not start the agent: the agent's environment could not be put \
+     together: GH_TOKEN (Fake Vault is not signed in). See Settings, Secrets.";
+
+/// Whether the right dock shows Settings with the Secrets section expanded.
+fn on_settings_secrets(cx: &mut TestAppContext, opened: &Opened) -> bool {
+    opened.state.read_with(cx, |state, _| {
+        state.right_view() == RightView::Entry(RailEntry::Settings)
+            && state.right_dock_open()
+            && state.settings_section_expanded(SettingsSection::Secrets)
+    })
+}
+
+#[gpui_kit::test]
+fn a_start_refused_for_the_agent_s_environment_opens_settings_secrets(cx: &mut TestAppContext) {
+    let mut refused = complete();
+    refused.last_start_error = Some(ENV_REFUSAL.to_owned());
+    let opened = open_detail(cx, vec![refused.clone()], vec![]);
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, START_ERROR_ID),
+        Some(start_error_text(ENV_REFUSAL))
+    );
+    with_window(cx, window, |window, _| {
+        let error = window.find(START_ERROR_ID).bounds();
+        let button = window.find(START_ERROR_SECRETS_ID);
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.label(), Some(OPEN_SECRETS_LABEL));
+        let send = window.find(SEND_ID).bounds();
+        assert!(
+            button.bounds().top() >= error.bottom() && button.bounds().bottom() <= send.top(),
+            "{:?} is under the start error {error:?} and above the bar {send:?}",
+            button.bounds()
+        );
+    });
+    assert_eq!(buttons_labelled(cx, window, OPEN_SECRETS_LABEL), 1);
+
+    // It routes, and sends the daemon nothing; a collapsed section opens.
+    opened.state.update(cx, |state, cx| {
+        state.set_settings_section_expanded(SettingsSection::Secrets, false, cx)
+    });
+    click(cx, window, START_ERROR_SECRETS_ID);
+    assert!(on_settings_secrets(cx, &opened));
+    assert!(calls(&opened).is_empty());
+    // The keyboard reaches it, and the focus lands in Settings.
+    click(cx, window, RailEntry::Intents.element_id());
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+    tab_to(cx, window, START_ERROR_SECRETS_ID);
+    press(cx, window, "enter");
+    assert!(on_settings_secrets(cx, &opened));
+    assert!(is_focused(cx, window, SETTINGS_PANEL));
+
+    // Send refused for the same reason, the daemon recording it as the start
+    // error: one line, the start error's, with the button.
+    let complete = changed(&refused, |i| i.last_start_error = None);
+    click(cx, window, RailEntry::Intents.element_id());
+    upsert(cx, &opened, &complete);
+    assert!(!is_drawn(cx, window, START_ERROR_SECRETS_ID));
+    opened.fake.queue(Err(FakeIntents::api_error(
+        409,
+        "agent_env_unresolved",
+        ENV_REFUSAL,
+    )));
+    click(cx, window, SEND_ID);
+    upsert(
+        cx,
+        &opened,
+        &changed(&complete, |i| {
+            i.last_start_error = Some(ENV_REFUSAL.to_owned())
+        }),
+    );
+    assert_eq!(error_line(cx, window), None, "not said twice");
+    assert_eq!(
+        label_of(cx, window, START_ERROR_ID),
+        Some(start_error_text(ENV_REFUSAL))
+    );
+    assert_eq!(buttons_labelled(cx, window, OPEN_SECRETS_LABEL), 1);
+
+    // Any other start error has no button.
+    let moved = changed(&complete, |i| {
+        i.last_start_error = Some("could not start the agent: no directory at /moved/repo".into())
+    });
+    upsert(cx, &opened, &moved);
+    assert_eq!(
+        label_of(cx, window, START_ERROR_ID).as_deref(),
+        Some("The agent could not start: no directory at /moved/repo")
+    );
+    assert!(!is_drawn(cx, window, START_ERROR_SECRETS_ID));
+    assert_eq!(buttons_labelled(cx, window, OPEN_SECRETS_LABEL), 0);
+}
+
+/// Tab until `id` has the keyboard focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    for _ in 0..80 {
+        let focused = with_window(cx, window, |window, _| {
+            window.try_find(id).and_then(|element| element.focused())
+        });
+        if focused == Some(true) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id:?}");
 }
 
 #[gpui_kit::test]

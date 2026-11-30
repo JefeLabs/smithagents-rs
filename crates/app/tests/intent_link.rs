@@ -214,6 +214,10 @@ async fn create_review_send_through_the_link() {
         Action::PluginsLoaded { .. }
     ));
     assert!(matches!(
+        shell.next("secrets overview").await,
+        Action::SecretsLoaded(_)
+    ));
+    assert!(matches!(
         shell.next("the daemon's host").await,
         Action::DaemonHostLoaded(Some(_))
     ));

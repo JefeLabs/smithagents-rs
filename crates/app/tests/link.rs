@@ -18,6 +18,7 @@ use common::remote::{
 use common::{daemon_bin, fake_claude, init_repo, TestHome};
 use smithagents_app::link::{
     DaemonLink, DaemonPlace, IntentCommands, LinkConfig, LinkError, LinkErrorKind, LinkFailure,
+    SecretCommands,
 };
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::view_models::{banner_text, repo_error_text};
@@ -37,6 +38,9 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
+use smithagents_core::secrets::{
+    FileState, PointerInput, SecretOrigin, SecretState, SecretsOverview,
+};
 use smithagents_core::{PROTOCOL, VERSION};
 use tokio::sync::mpsc::Receiver;
 
@@ -108,12 +112,13 @@ type Loads = (
     LimitsStatus,
     Vec<PluginStatus>,
     Vec<ToolInfo>,
+    SecretsOverview,
 );
 
 /// What follows a snapshot: the intent list, the agent defaults, the feedback
-/// settings, the limits status, the plugins and their tools, the daemon's
-/// host (this computer's), no path (the daemon is on this computer), then
-/// `Connected`. Returns the six loads.
+/// settings, the limits status, the plugins and their tools, the secrets
+/// overview, the daemon's host (this computer's), no path (the daemon is on
+/// this computer), then `Connected`. Returns the seven loads.
 async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
     let intents = match next(rx, "intents").await {
         Action::IntentsLoaded(intents) => intents,
@@ -135,6 +140,10 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
         Action::PluginsLoaded { plugins, tools } => (plugins, tools),
         other => panic!("expected the plugins and their tools, got {other:?}"),
     };
+    let secrets = match next(rx, "secrets overview").await {
+        Action::SecretsLoaded(overview) => overview,
+        other => panic!("expected the secrets overview, got {other:?}"),
+    };
     assert_eq!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
@@ -144,7 +153,7 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
         next(rx, "connected").await,
         Action::ConnectionChanged(Connection::Connected)
     );
-    (intents, defaults, feedback, limits, plugins, tools)
+    (intents, defaults, feedback, limits, plugins, tools, secrets)
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
@@ -167,7 +176,8 @@ async fn snapshot_then_connected() {
         }
         other => panic!("expected a snapshot, got {other:?}"),
     }
-    let (intents, defaults, feedback, limits, plugins, tools) = loads_then_connected(&mut rx).await;
+    let (intents, defaults, feedback, limits, plugins, tools, secrets) =
+        loads_then_connected(&mut rx).await;
     assert!(intents.is_empty());
     assert_eq!(defaults, AgentDefaults::default());
     assert_eq!(feedback, FeedbackSettings::default());
@@ -189,6 +199,9 @@ async fn snapshot_then_connected() {
             tool.id
         );
     }
+    // The home has no secrets.toml: nothing is set and nothing is unused.
+    assert_eq!(secrets.file.state, FileState::Missing);
+    assert!(secrets.agent_env.is_empty() && secrets.unused.is_empty());
     let info = link.connection_info().expect("connection info");
     let lock = read_lockfile(home.path()).unwrap().unwrap();
     assert_eq!(info, (lock.port, lock.token));
@@ -418,6 +431,197 @@ async fn the_limits_status_is_read_again_while_connected() {
         .await;
         assert!(status.holds.is_empty(), "{status:?}");
     }
+}
+
+/// [`config`] for a home whose `secrets.toml` gives every agent
+/// `A1_LINK_ONE`, pointing at the daemon's `SMITHAGENTS_SECRET_A1_LINK_ONE`,
+/// which the daemon is given with a made-up value. The home is made 0700 and
+/// the file 0600 before the start, as the daemon wants them.
+fn config_with_agent_env(home: &TestHome) -> LinkConfig {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(home.path()).unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.path().join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[agent_env]\nA1_LINK_ONE = { env = \"SMITHAGENTS_SECRET_A1_LINK_ONE\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cfg = config(home);
+    cfg.spawn_mut().unwrap().env.push((
+        "SMITHAGENTS_SECRET_A1_LINK_ONE".into(),
+        "a1-link-fake-5ecret".into(),
+    ));
+    cfg
+}
+
+/// Receives until `done` holds, keeping each action received as `{:?}`
+/// prints it in `shown`.
+async fn recorded_until(
+    rx: &mut Receiver<Action>,
+    shown: &mut Vec<String>,
+    what: &str,
+    mut done: impl FnMut(&Action) -> bool,
+) {
+    within(what, async {
+        loop {
+            let action = rx.recv().await.expect("link closed");
+            shown.push(format!("{action:?}"));
+            if done(&action) {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// What is already queued, each action also kept in `shown` as `{:?}`
+/// prints it.
+fn recorded_queued(rx: &mut Receiver<Action>, shown: &mut Vec<String>) -> Vec<Action> {
+    let mut queued = Vec::new();
+    while let Ok(action) = rx.try_recv() {
+        shown.push(format!("{action:?}"));
+        queued.push(action);
+    }
+    queued
+}
+
+/// Whether `overview` lists the agent's variable `name`.
+fn lists(overview: &SecretsOverview, name: &str) -> bool {
+    overview.agent_env.iter().any(|v| v.name == name)
+}
+
+/// The overview comes at connect, after a change the link makes, after a
+/// change made elsewhere (its event), and when it is asked for. Nothing the
+/// link sends holds the variable's value. No check of everything is asked
+/// for: a built-in plugin beside the daemon could run a real command.
+#[tokio::test]
+async fn the_overview_arrives_at_connect_and_again_after_a_change() {
+    let home = TestHome::new();
+    let (link, mut rx) = DaemonLink::start(config_with_agent_env(&home));
+    // Every action received, as `{:?}` prints it. The host, the path and
+    // `Connected` are compared whole by `loads_then_connected`.
+    let mut shown = Vec::new();
+    let snapshot = next(&mut rx, "snapshot").await;
+    assert!(matches!(snapshot, Action::Snapshot { .. }));
+    shown.push(format!("{snapshot:?}"));
+    let loads = loads_then_connected(&mut rx).await;
+    shown.push(format!("{loads:?}"));
+    let overview = loads.6;
+    let names: Vec<&str> = overview.agent_env.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["A1_LINK_ONE"]);
+    let one = &overview.agent_env[0];
+    assert_eq!(
+        one.origin,
+        SecretOrigin::Env {
+            name: "SMITHAGENTS_SECRET_A1_LINK_ONE".into()
+        }
+    );
+    assert_eq!((one.state, &one.warning), (SecretState::Unchecked, &None));
+
+    // A change the link makes: the overview after it is sent before the
+    // answer comes (its event may bring another).
+    let pointer = PointerInput::Env {
+        name: "SMITHAGENTS_SECRET_A1_LINK_ONE".into(),
+    };
+    let two = within(
+        "the variable set",
+        link.set_agent_variable("A1_LINK_TWO", pointer),
+    )
+    .await
+    .unwrap();
+    shown.push(format!("{two:?}"));
+    assert_eq!(two.name, "A1_LINK_TWO");
+    assert_eq!((two.state, &two.warning), (SecretState::Ok, &None));
+    let queued = recorded_queued(&mut rx, &mut shown);
+    assert!(
+        queued
+            .iter()
+            .any(|a| matches!(a, Action::SecretsLoaded(o) if lists(o, "A1_LINK_TWO"))),
+        "no overview with A1_LINK_TWO before the answer"
+    );
+
+    // A change made elsewhere: its event brings the overview without it.
+    client_for(&home)
+        .remove_agent_variable("A1_LINK_TWO")
+        .await
+        .unwrap();
+    let mut event = false;
+    recorded_until(
+        &mut rx,
+        &mut shown,
+        "an overview without A1_LINK_TWO",
+        |a| match a {
+            Action::Event(e) if matches!(e.kind, EventKind::SecretsUpdated {}) => {
+                event = true;
+                false
+            }
+            Action::SecretsLoaded(o) => event && !lists(o, "A1_LINK_TWO"),
+            _ => false,
+        },
+    )
+    .await;
+
+    // Asked for: the answer, and the same overview sent before it.
+    let refreshed = within("the overview read again", link.refresh_secrets())
+        .await
+        .unwrap();
+    shown.push(format!("{refreshed:?}"));
+    assert!(lists(&refreshed, "A1_LINK_ONE") && !lists(&refreshed, "A1_LINK_TWO"));
+    let queued = recorded_queued(&mut rx, &mut shown);
+    assert!(
+        queued
+            .iter()
+            .any(|a| matches!(a, Action::SecretsLoaded(o) if *o == refreshed)),
+        "the overview read again was not sent before the answer"
+    );
+
+    for (i, line) in shown.iter().enumerate() {
+        assert!(!line.contains("5ecret"), "a value reached the app: {i}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_error_is_logged_by_its_kind_and_code_only() {
+    let answer = LinkError::Client(ClientError::Api {
+        status: 409,
+        code: "secrets_file_unusable".into(),
+        message: "secrets.toml cannot be used: agent_env.A1_PASTED_5ecret: the name is reserved"
+            .into(),
+    });
+    assert_eq!(answer.logged(), "daemon answered 409 secrets_file_unusable");
+    assert_eq!(LinkError::NotConnected.logged(), "not connected");
+    assert_eq!(LinkError::Stopped.logged(), "the link has stopped");
+
+    // A request that could not be made: its text holds the request's
+    // address, and the address a variable's name.
+    let refused = reqwest::Client::new()
+        .put(format!(
+            "http://127.0.0.1:{}/v1/secrets/agent-env/A1_PASTED_5ecret",
+            free_port()
+        ))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(refused.is_connect(), "{refused}");
+    let refused = LinkError::Client(ClientError::Http(refused));
+    assert!(refused.to_string().contains("5ecret"), "{refused}");
+    assert_eq!(refused.logged(), "the connection could not be made");
+
+    // A code is one line of at most 64 characters.
+    let long = LinkError::Client(ClientError::Api {
+        status: 500,
+        code: format!("a1-code\n{}", "x".repeat(92)),
+        message: String::new(),
+    });
+    let logged = long.logged();
+    let code = logged
+        .strip_prefix("daemon answered 500 ")
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(!logged.contains('\n'), "{logged}");
+    assert!(code.starts_with("a1-code x"), "{code}");
+    assert!(code.chars().count() <= 64, "{code}");
 }
 
 #[tokio::test]
@@ -1030,6 +1234,7 @@ async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInU
         "feedback settings",
         "limits status",
         "plugins",
+        "secrets overview",
     ] {
         next(rx, what).await;
     }
@@ -1389,6 +1594,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
             "FeedbackSettingsLoaded",
             "LimitsLoaded",
             "PluginsLoaded",
+            "SecretsLoaded",
             "DaemonHostLoaded",
             "DataPathChanged",
             "Connected"
@@ -1396,15 +1602,15 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         "{:?}",
         actions.iter().map(kind_of).collect::<Vec<_>>()
     );
-    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 6] else {
-        panic!("no host: {:?}", actions[from + 6]);
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 7] else {
+        panic!("no host: {:?}", actions[from + 7]);
     };
     assert_eq!(
         (host.os.as_str(), host.arch.as_str()),
         (std::env::consts::OS, std::env::consts::ARCH)
     );
     assert_eq!(
-        actions[from + 7],
+        actions[from + 8],
         Action::DataPathChanged(Some(PathInUse::Https {
             host: "127.0.0.1".into(),
             port: tls.port
@@ -1710,6 +1916,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::LimitsUnknown => "LimitsUnknown",
         Action::PluginsLoaded { .. } => "PluginsLoaded",
         Action::PluginsUnknown => "PluginsUnknown",
+        Action::SecretsLoaded(_) => "SecretsLoaded",
+        Action::SecretsUnknown => "SecretsUnknown",
         Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
         Action::DataPathChanged(_) => "DataPathChanged",
         Action::ConnectionChanged(Connection::Connected) => "Connected",

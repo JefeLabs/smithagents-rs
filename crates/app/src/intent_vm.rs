@@ -10,10 +10,12 @@ use smithagents_core::ids::{IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Phase, Question,
 };
+use smithagents_core::text;
 
 use crate::limits_vm::{hold_for, hold_reason, LocalZone};
 use crate::link::LinkError;
 use crate::model::{Connection, ShellModel};
+use crate::tools_vm::MAX_SHOWN_MESSAGE_CHARS;
 use crate::view_models::{
     capitalized, one_line, state_dot, state_kind, state_label, DotStyle, DAEMON_UNREACHABLE_TEXT,
     FILE_UNREADABLE_TEXT, FOLDER_BUSY_TEXT, NOT_CONNECTED_TEXT,
@@ -525,6 +527,21 @@ pub fn polishing_text(pass: u8) -> String {
     format!("Polishing… (pass {pass} of 2)")
 }
 
+/// "Polish failed: <message>", the message cleaned and cut at 300
+/// characters, then "…", as [`start_error_text`]'s is; "Polish failed."
+/// when nothing of the message is left once cleaned.
+pub fn polish_failed_text(message: &str) -> String {
+    let message = text::line(message, MAX_SHOWN_MESSAGE_CHARS);
+    if message.is_empty() {
+        return "Polish failed.".to_owned();
+    }
+    let mut kept: String = message.chars().take(START_ERROR_CHARS).collect();
+    if kept.len() < message.len() {
+        kept.push('…');
+    }
+    format!("Polish failed: {kept}")
+}
+
 /// The body to show: the current behavior, or the seed text when that is
 /// blank.
 pub fn body_text(intent: &Intent) -> &str {
@@ -668,12 +685,13 @@ const START_ERROR_CHARS: usize = 300;
 
 /// Why the daemon could not start an intent's agent, from its
 /// `last_start_error`: "The agent could not start: <message>". The message
-/// (stored as the daemon got it: any length, any lines) is put on one line,
+/// (stored as the daemon got it: any length, any lines) is cleaned onto one
+/// line (the plugin contract's `text::line`: each hidden character a space),
 /// loses the daemon's "could not start the agent:" (once, in any case), and
 /// is cut to [`START_ERROR_CHARS`] characters, with "…" when cut. With
 /// nothing left, the sentence is "The agent could not start."
 pub fn start_error_text(message: &str) -> String {
-    let message = one_line(message);
+    let message = text::line(message, MAX_SHOWN_MESSAGE_CHARS);
     let message = message
         .get(..DAEMON_START_PREFIX.len())
         .filter(|start| start.eq_ignore_ascii_case(DAEMON_START_PREFIX))
@@ -740,8 +758,9 @@ const MESSAGE_CHARS: usize = 300;
 const COULD_NOT_TEXT: &str = "The daemon could not do that.";
 
 /// What a failed intent command says, as one line: our sentence for a known
-/// code, else the daemon's message (first letter capitalized, on one line,
-/// at most 300 characters, "…" when cut). An answer that was not the
+/// code, else the daemon's message (cleaned onto one line as
+/// [`start_error_text`]'s is, first letter capitalized, at most 300
+/// characters, "…" when cut). An answer that was not the
 /// daemon's JSON (`http_<status>`: a proxy's page, a plain-text rejection)
 /// shows none of its body.
 pub fn intent_error_text(error: &LinkError) -> String {
@@ -778,7 +797,7 @@ fn daemon_text(error: &LinkError) -> String {
         }
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {
-            let line = one_line(message);
+            let line = text::line(message, MAX_SHOWN_MESSAGE_CHARS);
             if code.starts_with("http_") || line.is_empty() {
                 return COULD_NOT_TEXT.to_owned();
             }

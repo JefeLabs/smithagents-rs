@@ -9,6 +9,7 @@ use common::ui::agent;
 use smithagents_app::intent_vm::*;
 use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::secrets_vm::{sends_to_secrets, OPEN_SECRETS_LABEL, SEE_SECRETS};
 use smithagents_app::view_models::{DotStyle, DAEMON_UNREACHABLE_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_core::agent::{AgentState, Repo, SourceControl};
 use smithagents_core::ids::{IntentId, RepoId};
@@ -1083,6 +1084,79 @@ fn a_short_start_error_is_unchanged() {
         start_error_text("no directory at /moved/repo"),
         "The agent could not start: no directory at /moved/repo"
     );
+}
+
+#[test]
+fn a_refusal_for_the_agent_s_environment_is_cleaned_and_sends_to_secrets() {
+    assert_eq!(SEE_SECRETS, "See Settings, Secrets.");
+    assert_eq!(OPEN_SECRETS_LABEL, "Open Settings, Secrets");
+    let sentence = "the agent's environment could not be put together: GH_TOKEN (Fake Vault is not signed in). See Settings, Secrets.";
+    let start = format!("could not start the agent: {sentence}");
+    assert_eq!(
+        start_error_text(&start),
+        format!("The agent could not start: {sentence}")
+    );
+    assert!(sends_to_secrets(&start));
+    assert!(sends_to_secrets(&format!(
+        "polish pass 1 could not start: {sentence}\n"
+    )));
+    assert!(!sends_to_secrets("polish pass 1 timed out; retry"));
+    assert_eq!(
+        start_error_text("could not start the agent: a\u{202e}b\u{1b}c"),
+        "The agent could not start: a b c"
+    );
+    assert_eq!(
+        polish_failed_text(&format!("polish pass 1 could not start: {sentence}")),
+        format!("Polish failed: polish pass 1 could not start: {sentence}")
+    );
+    let long = polish_failed_text(&"é".repeat(400));
+    assert_eq!(
+        long.strip_prefix("Polish failed: ")
+            .unwrap()
+            .chars()
+            .count(),
+        301
+    );
+    assert!(long.ends_with('…'));
+    // Cut as a start error is: 300 characters whole, one more cut.
+    let fits = "a".repeat(300);
+    assert_eq!(polish_failed_text(&fits), format!("Polish failed: {fits}"));
+    assert_eq!(
+        polish_failed_text(&format!("{fits}b")),
+        format!("Polish failed: {fits}…")
+    );
+    assert_eq!(
+        polish_failed_text("polish pass 2 timed out;\u{202e} retry\n\tlater"),
+        "Polish failed: polish pass 2 timed out; retry later"
+    );
+    // A message with nothing to show once cleaned: the line alone, no
+    // dangling colon.
+    for blank in ["", "  \n\t", "\u{200b}"] {
+        assert_eq!(polish_failed_text(blank), "Polish failed.", "{blank:?}");
+    }
+    assert_eq!(
+        intent_error_text(&api_error("agent_env_unresolved", "x\u{200b}y")),
+        "X y"
+    );
+
+    // Only the daemon's own ending sends there: a text from another
+    // machine's daemon that only looks like it does not.
+    for lookalike in [
+        format!("could not start the agent: {SEE_SECRETS} Then it stopped."),
+        start.replace(SEE_SECRETS, "see settings, secrets."),
+        start.replace(SEE_SECRETS, "SEE SETTINGS, SECRETS."),
+        start.replace(SEE_SECRETS, "See Settings, Secrets\u{200b}."),
+        start.replace(SEE_SECRETS, "See Settings, Secrets\u{202e}."),
+        start.replace(SEE_SECRETS, "See\u{00a0}Settings, Secrets."),
+        start.replace(SEE_SECRETS, "See Settings, Secrets"),
+        format!("{start}\u{200b}"),
+        String::new(),
+    ] {
+        assert!(!sends_to_secrets(&lookalike), "{lookalike:?}");
+    }
+    // White space at the end aside.
+    assert!(sends_to_secrets(&format!("{start} \t\r\n")));
+    assert!(sends_to_secrets(SEE_SECRETS));
 }
 
 #[test]

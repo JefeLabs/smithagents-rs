@@ -31,6 +31,7 @@ use common::root::{
     engine_on, offline_shells, offline_shells_asked, offline_shells_with_tools, open_root,
     open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
 };
+use common::secrets::design_overview;
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
@@ -52,6 +53,7 @@ use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZ
 use smithagents_app::limits_vm::NO_READINGS_TEXT;
 use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::secrets_vm::{RowTarget, NOT_SAID_YET_TEXT};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::{RightView, ShellState};
 use smithagents_app::tabs::SharedHost;
@@ -67,6 +69,7 @@ use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SU
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
+use smithagents_app::views::settings::{secret_row_id, AGENT_ENV_GROUP_ID, SECRETS_UNKNOWN_ID};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -890,6 +893,49 @@ fn a_switch_drops_the_plugins_of_the_workspace_it_leaves(cx: &mut TestAppContext
         assert!(plugins.tools().is_empty());
         assert!(plugins.plugin("github").is_none());
     });
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_secrets_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    let gh_token = secret_row_id(&RowTarget::Variable {
+        name: "GH_TOKEN".into(),
+    });
+    // Local's daemon has said where its secrets point; Settings shows them.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SecretsLoaded(design_overview()), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(gh_token.clone()).is_some(), "local's row");
+        assert!(window.try_find(SECRETS_UNKNOWN_ID).is_none());
+    })
+    .unwrap();
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).update(cx, |state, cx| state.reveal(RailEntry::Settings, cx));
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let unknown = window.find(SECRETS_UNKNOWN_ID);
+        assert_eq!(
+            unknown.value().or(unknown.label()),
+            Some(NOT_SAID_YET_TEXT),
+            "Studio's daemon has said nothing yet"
+        );
+        assert!(window.try_find(gh_token.clone()).is_none());
+        assert!(window.try_find(AGENT_ENV_GROUP_ID).is_none());
+    })
+    .unwrap();
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().secrets().is_none()),
+        "the new shell's model starts with no overview"
+    );
 }
 
 #[gpui_kit::test]

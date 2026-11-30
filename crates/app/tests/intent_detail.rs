@@ -24,16 +24,17 @@ use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{point, px, AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
-use smithagents_app::intent_vm::{SectionKind, KIND_CHOICES};
+use smithagents_app::intent_vm::{polish_failed_text, SectionKind, KIND_CHOICES};
 use smithagents_app::model::Action;
+use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::shell_state::ShellState;
-use smithagents_app::view_models::DAEMON_SILENT_TEXT;
+use smithagents_app::shell_state::{RightView, ShellState};
+use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT};
 use smithagents_app::views::intents::{
     intent_card_id, kind_item_id, section_header_id, Busy, IntentsPane, Screen, DETAIL_BACK_ID,
     DETAIL_BODY_ID, DETAIL_KIND_ID, DETAIL_SCROLL_ID, DETAIL_SLUG_ID, DETAIL_STATE_ID,
     DETAIL_TITLE_ID, DETAIL_TITLE_INPUT_ID, INTENT_ERROR_ID, INTENT_LIST_ID, POLISHING_ID,
-    POLISH_FAILED_ID, RETRY_ID, SEND_ID,
+    POLISH_FAILED_ID, POLISH_SECRETS_ID, RETRY_ID, SEND_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_core::intent::{Intent, IntentKind, IntentState, Patch, Phase};
@@ -938,6 +939,96 @@ fn a_failed_polish_offers_try_again(cx: &mut TestAppContext) {
         label_of(cx, window, POLISHING_ID).as_deref(),
         Some("Polishing… (pass 2 of 2)")
     );
+}
+
+#[gpui_kit::test]
+fn a_pass_refused_for_the_agent_s_environment_opens_settings_secrets(cx: &mut TestAppContext) {
+    // A pass that failed otherwise: no button, and a hidden character reads
+    // as a space.
+    let timed_out = intent(
+        "fix-zoom",
+        IntentState::Draft,
+        Phase::Failed {
+            pass: 1,
+            message: "polish pass 1 timed out;\u{202e} retry".into(),
+        },
+    );
+    let opened = open_detail(cx, &timed_out);
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, POLISH_FAILED_ID).as_deref(),
+        Some("Polish failed: polish pass 1 timed out; retry")
+    );
+    assert!(is_drawn(cx, window, RETRY_ID));
+    assert!(!is_drawn(cx, window, POLISH_SECRETS_ID));
+
+    // A pass refused because the agent's environment does not resolve.
+    let message = "polish pass 1 could not start: the agent's environment could not be put \
+                   together: GH_TOKEN (Fake Vault is not signed in). See Settings, Secrets.";
+    let refused = changed(&timed_out, |i| {
+        i.phase = Phase::Failed {
+            pass: 1,
+            message: message.into(),
+        }
+    });
+    upsert(cx, &opened, &refused);
+    assert_eq!(
+        label_of(cx, window, POLISH_FAILED_ID),
+        Some(polish_failed_text(message))
+    );
+    with_window(cx, window, |window, _| {
+        let retry = window.find(RETRY_ID).bounds();
+        let button = window.find(POLISH_SECRETS_ID);
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.label(), Some(OPEN_SECRETS_LABEL));
+        // After Try again, in its row, or under it where the pane is too
+        // narrow for both, and inside the pane.
+        let bounds = button.bounds();
+        let beside = bounds.left() >= retry.right() && bounds.top() < retry.bottom();
+        let under = bounds.left() == retry.left() && bounds.top() >= retry.bottom();
+        assert!(beside || under, "{bounds:?} follows Try again {retry:?}");
+        let column = window.find(DETAIL_SCROLL_ID).bounds();
+        assert!(bounds.right() <= column.right(), "{bounds:?} in {column:?}");
+    });
+    assert!(enabled_button(cx, window, RETRY_ID), "Try again stays");
+
+    click(cx, window, POLISH_SECRETS_ID);
+    assert!(on_settings_secrets(cx, &opened));
+    assert!(calls(&opened).is_empty(), "nothing is sent");
+    assert_eq!(screen(cx, &opened), Screen::Detail(refused.id));
+
+    // The keyboard reaches it.
+    click(cx, window, RailEntry::Intents.element_id());
+    assert!(!on_settings_secrets(cx, &opened));
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+    tab_to(cx, window, POLISH_SECRETS_ID);
+    press(cx, window, "space");
+    assert!(on_settings_secrets(cx, &opened));
+    assert!(calls(&opened).is_empty());
+}
+
+/// Whether the right dock shows Settings with the Secrets section expanded.
+fn on_settings_secrets(cx: &mut TestAppContext, opened: &Opened) -> bool {
+    opened.state.read_with(cx, |state, _| {
+        state.right_view() == RightView::Entry(RailEntry::Settings)
+            && state.right_dock_open()
+            && state.settings_section_expanded(SettingsSection::Secrets)
+    })
+}
+
+/// Tab until `id` has the keyboard focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    for _ in 0..80 {
+        let focused = with_window(cx, window, |window, _| {
+            window.try_find(id).and_then(|element| element.focused())
+        });
+        if focused == Some(true) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id:?}");
 }
 
 // ---- Leaving -----------------------------------------------------------------

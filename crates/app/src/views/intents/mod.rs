@@ -38,6 +38,7 @@ pub use actions::{
     OPEN_PR_DESCRIPTION_ID, OPEN_PR_ID, OPEN_PR_TITLE_ID, PR_COPY_ID, PR_URL_ID, QUEUED_REASON_ID,
     RESOLVE_CANCEL_ID, RESOLVE_CONFIRM_ID, RESOLVE_DESCRIPTION, RESOLVE_DESCRIPTION_ID, RESOLVE_ID,
     RESOLVE_IN_FOLDER_DESCRIPTION, RESOLVE_TITLE_ID, SEND_ID, START_ERROR_ID,
+    START_ERROR_SECRETS_ID,
 };
 pub use create::{
     create_repo_item_id, kind_row_id, ChooseBug, ChooseEnhancement, ChooseMaintenance,
@@ -48,7 +49,7 @@ pub use create::{
 pub use detail::{
     kind_item_id, DETAIL_BACK_ID, DETAIL_BODY_ID, DETAIL_KIND_ID, DETAIL_SCROLL_ID, DETAIL_SLUG_ID,
     DETAIL_STATE_ID, DETAIL_TITLE_ID, DETAIL_TITLE_INPUT_ID, POLISHING_ID, POLISH_FAILED_ID,
-    RETRY_ID,
+    POLISH_SECRETS_ID, RETRY_ID,
 };
 pub use sections::{
     item_card_id, item_confirm_id, item_edit_id, item_input_id, item_skip_id, question_card_id,
@@ -413,7 +414,8 @@ impl IntentsPane {
                 done(self, intent, window, cx);
             }
             Some(Err(e)) => {
-                tracing::warn!(?key, "intent command failed: {e}");
+                // Never `{e}`: the daemon's message can name a variable.
+                tracing::warn!(?key, "intent command failed: {}", e.logged());
                 let text = match key {
                     Busy::PullRequest | Busy::Implementation => idea_action_error_text(&e),
                     _ => intent_error_text(&e),

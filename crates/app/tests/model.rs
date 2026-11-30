@@ -9,6 +9,7 @@ use smithagents_core::limits::{
     Hold, LimitsStatus, MachineStatus, PeriodUsage, PlanStatus, PlanWindow, UsageStatus,
 };
 use smithagents_core::palette::AgentColor;
+use smithagents_core::secrets::SecretsOverview;
 
 fn t(min: u32) -> DateTime<Utc> {
     format!("2026-11-24T09:{min:02}:00Z").parse().unwrap()
@@ -777,4 +778,53 @@ fn the_host_and_the_path_are_kept_until_replaced() {
     m.apply(Action::DataPathChanged(None));
     assert_eq!((m.daemon_host(), m.data_path()), (None, None));
     assert_eq!(m.revision(), r + 3);
+}
+
+/// A secrets overview with one plugin, `plugin_id`, of one secret that
+/// points nowhere; no variable, no unused entry.
+fn overview_with(plugin_id: &str) -> SecretsOverview {
+    serde_json::from_value(serde_json::json!({
+        "file": {"state": "ok", "message": null},
+        "providers": [],
+        "plugins": [{
+            "plugin_id": plugin_id,
+            "name": "Plain Plug",
+            "secrets": [{
+                "key": "token",
+                "label": "Token",
+                "help": null,
+                "origin": {"kind": "none"},
+                "state": "not_set",
+                "message": null,
+                "checked_at": null
+            }]
+        }],
+        "agent_env": [],
+        "unused": []
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_overview_is_replaced_and_dropped_and_counts_as_a_change() {
+    let mut m = ShellModel::new();
+    assert!(m.secrets().is_none());
+    let r0 = m.revision();
+    m.apply(Action::SecretsLoaded(overview_with("plain-plug")));
+    assert_eq!(m.secrets().unwrap().plugins[0].plugin_id, "plain-plug");
+    assert!(m.revision() > r0);
+    let r1 = m.revision();
+    m.apply(Action::SecretsLoaded(overview_with("plain-plug")));
+    assert_eq!(m.revision(), r1, "the same overview changes nothing");
+    // Another overview replaces it.
+    m.apply(Action::SecretsLoaded(overview_with("other-plug")));
+    assert_eq!(m.secrets().unwrap().plugins[0].plugin_id, "other-plug");
+    assert!(m.revision() > r1, "another overview is a change");
+    let r1 = m.revision();
+    m.apply(Action::SecretsUnknown);
+    assert!(m.secrets().is_none());
+    assert!(m.revision() > r1);
+    let r2 = m.revision();
+    m.apply(Action::SecretsUnknown);
+    assert_eq!(m.revision(), r2, "nothing to drop");
 }
