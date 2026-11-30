@@ -761,13 +761,25 @@ async fn a_copy_without_progress_is_given_up() {
     let s = setup();
     // It reads nothing: once the pipe to it is full, nothing more is taken.
     s.fake.hang();
+    let hung = s.fake.control_dir().join("hang.pid");
     let started = Instant::now();
     let err = within(
         "the call",
         s.ssh.run_with_input(
             &script("cat > got"),
             &[],
-            |w| w.write_all(&vec![7u8; 8 * 1024 * 1024]),
+            // A byte at a time, each taken into the pipe at once, until
+            // fake-ssh hangs; then more than the pipe holds. So the stall
+            // begins once there is a hanging fake-ssh to kill.
+            move |w| {
+                let deadline = Instant::now() + PATIENCE;
+                while !hung.exists() && Instant::now() < deadline {
+                    w.write_all(b"x")?;
+                    w.flush()?;
+                    std::thread::sleep(POLL);
+                }
+                w.write_all(&vec![7u8; 8 * 1024 * 1024])
+            },
             &|_| {},
             Duration::from_millis(300),
             secs(20),
@@ -777,15 +789,56 @@ async fn a_copy_without_progress_is_given_up() {
     .unwrap_err();
     assert_eq!(err, RemoteError::SshTimedOut);
     assert!(started.elapsed() < secs(5), "{:?}", started.elapsed());
-    // A fake-ssh killed before it wrote its pid (a machine slower than the
-    // 300 ms) leaves no pid to look for: it never got as far as hanging.
-    if let Some(pid) = s.fake.hang_pid().or_else(|| s.fake.pid(0)) {
-        let deadline = Instant::now() + secs(5);
-        while pid_alive(pid) {
-            assert!(Instant::now() < deadline, "the hanging ssh was not killed");
+    let pid = s
+        .fake
+        .hang_pid()
+        .expect("fake-ssh never hung: it wrote no pid within the patience");
+    let deadline = Instant::now() + secs(5);
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "the hanging ssh was not killed");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A copy dropped while it sends (as when its caller goes) kills the
+/// call's process group before it closes the standard input: the remote
+/// command never sees its input end.
+#[tokio::test]
+async fn a_dropped_copy_is_killed_before_its_input_ends() {
+    let s = setup();
+    let says = script("cat > got; echo ended > ended");
+    let got = s.fake.remote_home().join("got");
+    let mut call = Box::pin(s.ssh.run_with_input(
+        &says,
+        &[],
+        |w| {
+            w.write_all(&[1u8; 64 * 1024])?;
+            w.flush()?;
+            // Then nothing more for a while: the call is dropped meanwhile.
+            std::thread::sleep(secs(10));
+            Ok(())
+        },
+        &|_| {},
+        secs(20),
+        secs(20),
+    ));
+    let arrived = async {
+        while std::fs::metadata(&got).map_or(0, |m| m.len()) < 64 * 1024 {
             tokio::time::sleep(POLL).await;
         }
+    };
+    tokio::select! {
+        ended = &mut call => panic!("the call ended before it was dropped: {ended:?}"),
+        () = within("the bytes sent", arrived) => {}
     }
+    let pid = s.fake.pid(0).expect("fake-ssh wrote its pid");
+    drop(call);
+    assert_gone(pid, "the copy's ssh").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !s.fake.remote_home().join("ended").exists(),
+        "the remote command saw its input end"
+    );
 }
 
 #[tokio::test]

@@ -649,6 +649,12 @@ fn every_copy_failure_has_its_sentence() {
         }),
         "Copying the daemon to build box failed: tar: write error"
     );
+    assert_eq!(
+        t(RemoteError::CopyFailed {
+            last_line: "the copy was cut short".into()
+        }),
+        "Copying the daemon to build box failed: the copy was cut short"
+    );
     let needed = DaemonVersion {
         version: "0.1.0".into(),
         protocol: 5,

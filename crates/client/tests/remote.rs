@@ -588,11 +588,11 @@ async fn a_bundle_is_copied_checked_and_activated() {
     assert_eq!(calls.len(), 1);
     assert!(calls[0].windows(2).any(|w| w == ["-o", "Compression=yes"]));
     let line = DaemonVersion::this_build().line();
+    let entries = bundle.files.len();
     assert!(
-        calls[0]
-            .last()
-            .unwrap()
-            .ends_with(&format!("' smithagents '~/.smithagents' '{line}'")),
+        calls[0].last().unwrap().ends_with(&format!(
+            "' smithagents '~/.smithagents' '{line}' '{entries}'"
+        )),
         "{:?}",
         calls[0].last()
     );
@@ -662,10 +662,11 @@ async fn a_wrong_bundle_is_removed_there_and_the_running_daemon_is_untouched() {
 }
 
 /// A copy cut short on this side never reaches activate: a file of the
-/// bundle that changed after it was read fails the copy, whatever the other
-/// machine answers. The call is killed, so what was unpacked so far is left
-/// in `bin.new` (the next copy removes it first); the running daemon and
-/// `bin` are untouched.
+/// bundle that changed after it was read (its second file, after the
+/// daemon's and `plugins/`) fails the copy, whatever the other machine
+/// answers. The call is killed; what was unpacked so far is in `bin.part`,
+/// never in `bin.new` (the next copy removes both first); the running
+/// daemon and `bin` are untouched.
 #[tokio::test]
 async fn a_bundle_that_changes_while_it_is_sent_fails_the_copy() {
     let fake = FakeRemote::new();
@@ -694,19 +695,23 @@ async fn a_bundle_that_changes_while_it_is_sent_fails_the_copy() {
                 .into()
         }
     );
+    assert!(!home.join("bin.new").exists());
     assert_eq!(std::fs::read(&program).unwrap(), before);
     assert!(pid_alive(info.pid));
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
 
     // The next copy removes what was left, and copies.
     let whole = fake.bundle_of_this_daemon();
-    std::fs::create_dir_all(home.join("bin.new/left")).unwrap();
+    for left in ["bin.new/left", "bin.part/left"] {
+        std::fs::create_dir_all(home.join(left)).unwrap();
+    }
     remote
         .copy(&whole, &DaemonVersion::this_build(), &|_| {})
         .await
         .unwrap();
-    assert!(!home.join("bin.new/left").exists());
+    assert!(!home.join("bin.new/left").exists() && !home.join("bin.part").exists());
     assert!(!home.join("bin.new/plugins/big.bin").exists());
+    assert!(home.join("bin.new/plugins/fixture/plugin.toml").exists());
     assert!(pid_alive(info.pid));
 }
 
@@ -724,7 +729,8 @@ async fn stop_signals_only_the_daemon() {
     let info = start_patiently(&remote, &fake, &home).await;
     let began = Instant::now();
     remote.stop().await.unwrap();
-    assert!(began.elapsed() < Duration::from_secs(30));
+    // Within the stop's 35 s.
+    assert!(began.elapsed() < Duration::from_secs(35));
     assert!(!pid_alive(info.pid));
     assert_eq!(read_lockfile(&home).unwrap(), None);
     // Nothing runs now: a stop says so as well.

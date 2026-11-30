@@ -307,10 +307,14 @@ impl Ssh {
     /// (a broken pipe) is no error of its own: the call ends as its exit says (255: SshFailed).
     ///
     /// The call has no limit of its own besides those two. An `input` that
-    /// fails is never closed as a whole stream: the call is killed before
-    /// its standard input is, so what the other machine got is cut short,
-    /// whatever it then answers. Neither `input`'s bytes nor its error are
-    /// logged.
+    /// fails fails the call, whatever the other machine then answers, and
+    /// the call is killed before its standard input is closed (a dropped
+    /// call too). That kill reaches a command of the fake machine through
+    /// the process group, but over a real `ssh` the other machine sees only
+    /// its stream end where it was cut, and a `tar` there takes a stream cut
+    /// between two entries for a whole one (GNU tar, busybox and bsdtar
+    /// alike): the copy's script counts what it unpacked for that reason.
+    /// Neither `input`'s bytes nor its error are logged.
     pub async fn run_with_input(
         &self,
         script: &Script,
@@ -429,22 +433,7 @@ impl Ssh {
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let (mut out, mut tail) = (Vec::new(), Tail::default());
-        let reading = async {
-            tokio::try_join!(
-                read_chunks(stdout, |bytes| {
-                    if out.len() + bytes.len() > STDOUT_LIMIT {
-                        return Err(Lost::TooMuch);
-                    }
-                    out.extend_from_slice(bytes);
-                    Ok(())
-                }),
-                read_chunks(stderr, |bytes| {
-                    tail.push(bytes);
-                    Ok(())
-                }),
-            )
-            .map(|_| ())
-        };
+        let reading = read_output(stdout, stderr, &mut out, &mut tail);
         let ended = tokio::time::timeout(limit, until_ended(&mut child, reading)).await;
         let status = match ended {
             Ok(Ok(status)) => status,
@@ -461,12 +450,7 @@ impl Ssh {
                 return Err(RemoteError::SshTimedOut);
             }
         };
-        tracing::debug!(?options, status = ?status.code(), "ssh ended");
-        Ok(Ended {
-            status,
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            last_line: tail.last_line(),
-        })
+        Ok(Ended::new(&options, status, &out, &tail))
     }
 
     /// One call of `ssh` with `args` whose standard input is what `input`
@@ -481,29 +465,18 @@ impl Ssh {
         finish: Duration,
     ) -> Result<Ended, RemoteError> {
         let options = options_of(&args);
+        // Declared before the call it belongs to: locals go in the reverse
+        // order, so a call dropped in the middle kills `ssh`'s process
+        // group (`child`) before its standard input is closed (`stdin`).
+        let mut stdin;
         let mut child = self.spawn(&args, Stdio::piped(), Stdio::piped())?;
-        let mut stdin = child.stdin.take();
+        stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let chunks = start_input(input);
         let (mut out, mut tail) = (Vec::new(), Tail::default());
         let sent = {
-            let reading = async {
-                tokio::try_join!(
-                    read_chunks(stdout, |bytes| {
-                        if out.len() + bytes.len() > STDOUT_LIMIT {
-                            return Err(Lost::TooMuch);
-                        }
-                        out.extend_from_slice(bytes);
-                        Ok(())
-                    }),
-                    read_chunks(stderr, |bytes| {
-                        tail.push(bytes);
-                        Ok(())
-                    }),
-                )
-                .map(|_| ())
-            };
+            let reading = read_output(stdout, stderr, &mut out, &mut tail);
             let answer = until_ended(&mut child, reading);
             tokio::pin!(answer);
             let feeding = feed(&mut stdin, chunks, progress, stall);
@@ -529,12 +502,7 @@ impl Ssh {
         let failed = match sent {
             Sent::Ended(Ok(status)) => {
                 drop(stdin);
-                tracing::debug!(?options, status = ?status.code(), "ssh ended");
-                return Ok(Ended {
-                    status,
-                    stdout: String::from_utf8_lossy(&out).into_owned(),
-                    last_line: tail.last_line(),
-                });
+                return Ok(Ended::new(&options, status, &out, &tail));
             }
             Sent::Ended(Err(lost)) => {
                 tracing::debug!(?options, "the output of ssh could not be read");
@@ -549,8 +517,9 @@ impl Ssh {
                 RemoteError::BadAnswer(format!("what was sent could not be read: {e}"))
             }
         };
-        // Killed before its standard input is closed: what it got so far
-        // never ends as a whole stream.
+        // Killed before its standard input is closed. Over a real `ssh` the
+        // other machine still sees its stream end where it was cut, which
+        // the copy's script tells from a whole one by counting its entries.
         kill(&mut child);
         drop(stdin);
         reap(&mut child).await;
@@ -709,6 +678,32 @@ fn options_of(args: &[OsString]) -> Vec<OsString> {
         .collect()
 }
 
+/// Reads a call's standard output into `out`, up to [`STDOUT_LIMIT`] (more
+/// is [`Lost::TooMuch`]: it can hold the daemon's lockfile, and no more of
+/// it is kept), and the end of its standard error into `tail`, both until
+/// they end.
+async fn read_output(
+    stdout: impl AsyncRead + Unpin,
+    stderr: impl AsyncRead + Unpin,
+    out: &mut Vec<u8>,
+    tail: &mut Tail,
+) -> Result<(), Lost> {
+    tokio::try_join!(
+        read_chunks(stdout, |bytes| {
+            if out.len() + bytes.len() > STDOUT_LIMIT {
+                return Err(Lost::TooMuch);
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        }),
+        read_chunks(stderr, |bytes| {
+            tail.push(bytes);
+            Ok(())
+        }),
+    )
+    .map(|_| ())
+}
+
 /// Reads the output and waits for `child`: the output until it ends, or
 /// for [`DRAIN_AFTER_EXIT`] once the child exited.
 async fn until_ended(
@@ -796,6 +791,18 @@ struct Ended {
 }
 
 impl Ended {
+    /// How a call (`options`, logged) ended with `status`, its standard
+    /// output in `out` and its standard error's end in `tail`. It logs (at
+    /// debug) the options and the status, never the output.
+    fn new(options: &[OsString], status: ExitStatus, out: &[u8], tail: &Tail) -> Self {
+        tracing::debug!(?options, status = ?status.code(), "ssh ended");
+        Self {
+            status,
+            stdout: String::from_utf8_lossy(out).into_owned(),
+            last_line: tail.last_line(),
+        }
+    }
+
     /// The command's output, as [`Ssh::run`] answers: exit 255 or an end by
     /// a signal is SshFailed with the last line.
     fn output(self) -> Result<SshOutput, RemoteError> {

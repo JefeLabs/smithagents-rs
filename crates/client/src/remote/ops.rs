@@ -45,9 +45,12 @@ const COPY_FINISH: Duration = Duration::from_secs(60);
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a stop gets, `ssh` included. It can spend: `ssh`'s own
 /// connection (`ConnectTimeout=10`), then up to 15 s after SIGTERM and 2 s
-/// after SIGKILL, ticks of 0.2 s each followed by a look at the process
-/// (`kill -0` and its name, a few milliseconds): about 27 s.
-const STOP_LIMIT: Duration = Duration::from_secs(30);
+/// after SIGKILL, in 85 ticks of 0.2 s (`sleep` itself started each time
+/// where it is no builtin), each followed by a look at the process:
+/// `kill -0` and its name, read from `/proc` where there is one and from a
+/// `ps` started for each look where there is none (macOS), about 1 to 3 s
+/// in all there. 27 s, and up to 3 s of looks: 30 s, with 5 s to spare.
+const STOP_LIMIT: Duration = Duration::from_secs(35);
 /// How long the log's read gets, `ssh` included: `ssh`'s own connection
 /// (`ConnectTimeout=10`) and the read of at most 256 KiB of the log there;
 /// nothing in it waits.
@@ -86,7 +89,8 @@ pub trait Remote: Send + Sync + 'static {
     /// (ACTIVATE_LIMIT, 60 s; its doc names what it can spend: the connection, stop's 17 s, the
     /// moves, the two questions' 7 s, the 10 s wait, the owner's login script).
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>>;
-    /// STOP_LIMIT, 30 s (the connection, 15 s for SIGTERM, 2 s after SIGKILL).
+    /// STOP_LIMIT, 35 s (the connection, 15 s for SIGTERM, 2 s after SIGKILL, the looks between
+    /// its ticks).
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
     /// LOG_LIMIT, 20 s.
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
@@ -161,17 +165,20 @@ impl Remote for SshRemote {
         Box::pin(self.ssh.forward(remote_port))
     }
 
-    /// [`COPY_SCRIPT`] with the home and `expected`'s line, the bundle's tar
-    /// stream as its standard input ([`write_tar`]), compressed, each 64 KiB
-    /// that `ssh` takes told to `progress`. `copied=1` is Ok; `got=` is
-    /// WrongBundle (the bundle's folder, the line cleaned, None when it is
-    /// empty); `failed=` is CopyFailed with its line cleaned. A failure of
-    /// the call is CopyFailed too: `ssh`'s last line, `no answer in time`
-    /// when nothing was taken for 60 s or no answer came 60 s after the
-    /// whole bundle was sent (the runner does not tell those apart), or the
-    /// error of what was sent. A copy killed so (a stall, a file of the
-    /// bundle that changed) can leave `bin.new` there, never `bin`: the
-    /// next copy removes it before anything else.
+    /// [`COPY_SCRIPT`] with the home, `expected`'s line and how many entries
+    /// the bundle's tar stream holds, that stream as its standard input
+    /// ([`write_tar`]), compressed, each 64 KiB that `ssh` takes told to
+    /// `progress`. `copied=1` is Ok; `got=` is WrongBundle (the bundle's
+    /// folder, the line cleaned, None when it is empty); `failed=` is
+    /// CopyFailed with its line cleaned (`the copy was cut short` when what
+    /// was unpacked is not every entry). A failure of the call is CopyFailed
+    /// too: `ssh`'s last line, `no answer in time` when nothing was taken
+    /// for 60 s or no answer came 60 s after the whole bundle was sent (the
+    /// runner does not tell those apart), or the error of what was sent. A
+    /// copy cut so (a stall, a file of the bundle that changed) is the
+    /// other machine's stream ending early: there it leaves a `bin.part` at
+    /// most, never a `bin.new` and never a change to `bin`, and the next
+    /// copy removes it before anything else.
     fn copy<'a>(
         &'a self,
         bundle: &'a Bundle,
@@ -182,7 +189,10 @@ impl Remote for SshRemote {
             let line = ShellWord::new(&expected.line()).map_err(|_| RemoteError::CopyFailed {
                 last_line: "this app's version line cannot be sent there".to_owned(),
             })?;
-            let args = [ShellWord::from(&self.config.home), line];
+            // Digits: always a word.
+            let entries =
+                ShellWord::new(&bundle.files.len().to_string()).expect("a number is a shell word");
+            let args = [ShellWord::from(&self.config.home), line, entries];
             let stream = bundle.clone();
             let out = self
                 .ssh
@@ -560,6 +570,13 @@ mod tests {
             copy("copied=0\nfailed=tar: write error\n"),
             Err(RemoteError::CopyFailed {
                 last_line: "tar: write error".into()
+            })
+        );
+        // A stream cut between two entries, which tar took whole.
+        assert_eq!(
+            copy("copied=0\nfailed=the copy was cut short\n"),
+            Err(RemoteError::CopyFailed {
+                last_line: "the copy was cut short".into()
             })
         );
         // Cleaned as ssh's last line is: no escape reaches a sentence.

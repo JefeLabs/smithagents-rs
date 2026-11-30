@@ -337,63 +337,97 @@ macro_rules! start_body {
 pub const START_SCRIPT: Script = checked(concat!(home!(), start_body!()));
 
 /// What the copy does when `$what` (the command just run, whose standard
-/// error is in `e`) failed: `bin.new` is removed, and it prints `copied=0`
-/// and `failed=` with the last line `e` holds, or the command's exit code
-/// when it printed nothing.
+/// error is in `e`) failed: `bin.part` and `bin.new` are removed, and it
+/// prints `copied=0` and `failed=` with one line of `e` (`$pick` is `head`
+/// for its first, `tail` for its last), or the command's exit code when it
+/// printed nothing.
 macro_rules! copy_failed {
-    ($what:literal) => {
+    ($what:literal, $pick:literal) => {
         concat!(
-            "{ x=\"$?\"; rm -rf \"$n\" 2>/dev/null; echo copied=0; printf \"failed=%s\" ",
+            "{ x=\"$?\"; rm -rf \"$k\" \"$n\" 2>/dev/null; echo copied=0; printf \"failed=%s\" ",
             "\"$(printf \"%s\" \"${e:-",
             $what,
-            " exited with code $x}\" | tail -n 1)\"; echo; exit 0; }; "
+            " exited with code $x}\" | ",
+            $pick,
+            " -n 1)\"; echo; exit 0; }; "
         )
     };
 }
 
-/// The copy: the home as typed (`$1`) and the version line this app needs
-/// (`$2`, `smithagentsd <version> protocol <n>`), with the bundle's tar
-/// stream ([`super::write_tar`]) on its standard input.
+/// The copy: the home as typed (`$1`), the version line this app needs
+/// (`$2`, `smithagentsd <version> protocol <n>`) and how many entries the
+/// stream holds (`$3`, digits alone), with the bundle's tar stream
+/// ([`super::write_tar`]) on its standard input.
 ///
 /// A home that is not an absolute path once `~/` is expanded prints
-/// `copied=0` and `failed=the folder is not an absolute path there`, and
-/// nothing is made. Otherwise it makes the home when it is missing
-/// (`mkdir -p`, then mode 0700, only when it made it), removes
-/// `<home>/bin.new` with all it holds (what a copy killed in the middle left
-/// there), makes it again (0700) and unpacks the stream into it with
-/// `tar -x -f - -C`. When `mkdir` or `tar` fails, `bin.new` is removed and
-/// it prints `copied=0` and `failed=` with the last line that command
-/// printed on its standard error (its exit code when it printed none).
+/// `copied=0` and `failed=the folder is not an absolute path there`, and a
+/// count that is not digits alone (`digits!`) `copied=0` and `failed=the
+/// number of entries sent is not a number`: nothing is made. Otherwise it
+/// makes the home when it is missing (`mkdir -p`, then mode 0700, only when
+/// it made it), removes `<home>/bin.part` and `<home>/bin.new` with all they
+/// hold (what a copy cut short left there), makes `bin.part` (0700) and
+/// unpacks the stream into it with `tar -x -f - -C`. When `mkdir` or `tar`
+/// fails, `bin.part` is removed and it prints `copied=0` and `failed=` with
+/// the line that command printed on its standard error: `mkdir`'s last, and
+/// `tar`'s first, its reason (its last is a trailer such as "Exiting with
+/// failure status"), or the exit code when it printed none.
 ///
-/// Then it runs `bin.new/smithagentsd --version`, with standard input from
-/// `/dev/null` and standard error thrown away, and takes the first line of
-/// the first 4 KiB it prints: exactly `$2` prints `copied=1`; anything
-/// else, no file there included, removes `bin.new` and prints `copied=0`
-/// and `got=` with that line (empty when there was none). `bin` and a
-/// running daemon are never touched, and the lockfile is neither read nor
-/// printed. A copy killed in the middle (by this side, or a connection that
-/// dropped) runs none of this to its end: what was unpacked stays in
-/// `bin.new` until the next copy removes it.
+/// A stream cut between two entries is no error to `tar` (GNU tar, busybox
+/// and bsdtar unpack what came and exit 0), and a copy cut short on this
+/// side, or by a dropped connection, reaches this machine as just that: the
+/// end of the stream. So what was unpacked is counted (`find`, the folder
+/// itself left out; a name in the stream never holds a line break, which
+/// the bundle refuses) and must be exactly `$3` entries, else `bin.part` is
+/// removed and it prints `copied=0` and `failed=the copy was cut short`.
+///
+/// Then it runs `bin.part/smithagentsd --version`, with standard input from
+/// `/dev/null` and standard error thrown away, through `timeout -k 1 5`
+/// where the machine has a usable `timeout` (as `lingers!` finds one), and
+/// takes the first line of the first 4 KiB it prints. Without a usable
+/// `timeout` it is asked unbounded there, and this side's 60 s for the
+/// answer are its bound. Exactly `$2` makes `bin.part` the new `bin.new`
+/// (one `mv`) and prints `copied=1`; anything else, no file there included,
+/// removes `bin.part` and prints `copied=0` and `got=` with that line (empty
+/// when there was none). So a `bin.new` there is always a whole, checked
+/// copy; a copy killed in the middle leaves a `bin.part`, which the next
+/// one removes first. `bin` and a running daemon are never touched, and the
+/// lockfile is neither read nor printed.
 pub const COPY_SCRIPT: Script = checked(concat!(
     home!(),
-    "v=\"$2\"; n=\"$h/bin.new\"; ",
+    "v=\"$2\"; w=\"$3\"; n=\"$h/bin.new\"; k=\"$h/bin.part\"; ",
     "case \"$h\" in /*) ;; *) echo copied=0; ",
     "echo \"failed=the folder is not an absolute path there\"; exit 0;; esac; ",
+    "q=\"$w\"; ",
+    digits!(),
+    "if [ -n \"$t\" ]; then :; else echo copied=0; ",
+    "echo \"failed=the number of entries sent is not a number\"; exit 0; fi; ",
     "if [ -d \"$h\" ]; then :; else e=\"$(mkdir -p \"$h\" 2>&1 && chmod 700 \"$h\" 2>&1)\" || ",
-    copy_failed!("mkdir"),
+    copy_failed!("mkdir", "tail"),
     "fi; ",
-    "rm -rf \"$n\" 2>/dev/null; e=\"$(mkdir -m 700 \"$n\" 2>&1)\" || ",
-    copy_failed!("mkdir"),
-    "e=\"$(tar -x -f - -C \"$n\" 2>&1 >/dev/null)\" || ",
-    copy_failed!("tar"),
-    "g=; if [ -f \"$n/smithagentsd\" ]; then g=\"$(\"$n/smithagentsd\" --version ",
+    "rm -rf \"$k\" \"$n\" 2>/dev/null; e=\"$(mkdir -m 700 \"$k\" 2>&1)\" || ",
+    copy_failed!("mkdir", "tail"),
+    "e=\"$(tar -x -f - -C \"$k\" 2>&1 >/dev/null)\" || ",
+    copy_failed!("tar", "head"),
+    "c=\"$(find \"$k\" 2>/dev/null | sed 1d | wc -l | tr -d \" \")\"; ",
+    "if [ \"$c\" = \"$w\" ]; then :; else rm -rf \"$k\"; echo copied=0; ",
+    "echo \"failed=the copy was cut short\"; exit 0; fi; ",
+    "tm=\"$(command -v timeout)\"; ",
+    "if [ -n \"$tm\" ] && \"$tm\" -k 1 3 true </dev/null >/dev/null 2>&1; then ",
+    "set -- \"$tm\" -k 1 5; else set --; fi; ",
+    "g=; if [ -f \"$k/smithagentsd\" ]; then g=\"$(\"$@\" \"$k/smithagentsd\" --version ",
     "</dev/null 2>/dev/null | dd ibs=1 count=4096 2>/dev/null | head -n 1)\"; fi; ",
-    "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then echo copied=1; else rm -rf \"$n\"; ",
+    "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then e=\"$(mv \"$k\" \"$n\" 2>&1)\" || ",
+    copy_failed!("mv", "tail"),
+    "echo copied=1; else rm -rf \"$k\"; ",
     "echo copied=0; printf \"got=%s\" \"$g\"; echo; fi",
 ));
 
 /// The activation of a copy: the home as typed (`$1`) and the listen
 /// address (`$2`, empty for none), as for [`START_SCRIPT`].
+///
+/// First, before it looks at anything else: where `bin` is missing and
+/// `bin.old` is there (an activation that ended between its two moves),
+/// `bin.old` is moved back to `bin`.
 ///
 /// Without a `bin.new/smithagentsd` there it prints `moved=0` and
 /// `failed=nothing was copied there`, and stops nothing. Otherwise it stops
@@ -412,11 +446,14 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// lockfile's line on standard output only.
 pub const ACTIVATE_SCRIPT: Script = checked(concat!(
     home!(),
-    "n=\"$h/bin.new\"; if [ -f \"$n/smithagentsd\" ]; then :; else ",
+    "b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; ",
+    "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
+    "mv \"$o\" \"$b\" 2>/dev/null; fi; ",
+    "if [ -f \"$n/smithagentsd\" ]; then :; else ",
     "echo moved=0; echo \"failed=nothing was copied there\"; exit 0; fi; ",
     stop!(),
     "if [ \"$r\" = 1 ]; then exit 0; fi; ",
-    "b=\"$h/bin\"; o=\"$h/bin.old\"; m=1; e=\"$(rm -rf \"$o\" 2>&1)\"; ",
+    "m=1; e=\"$(rm -rf \"$o\" 2>&1)\"; ",
     "if [ -e \"$o\" ] || [ -h \"$o\" ]; then m=0; fi; ",
     "if [ \"$m\" = 1 ] && { [ -e \"$b\" ] || [ -h \"$b\" ]; }; then ",
     "e=\"$(mv \"$b\" \"$o\" 2>&1)\" || m=0; fi; ",
@@ -438,13 +475,20 @@ pub const STOP_SCRIPT: Script = checked(concat!(home!(), stop!()));
 /// The end of the daemon's log: the home as typed (`$1`). It prints
 /// `log_bytes=` with the size of `run/daemon.log` in digits (`0` when there
 /// is none), `log_begin=1`, then the last 200 lines of the log's last 256
-/// KiB. It reads nothing else: not `daemon.log.1`, not the lockfile.
+/// KiB. When the log is larger than that, the window's first line, which it
+/// begins inside of, is dropped before anything else: a run of hex digits
+/// it cuts would show fewer than the 64 the reader hides. It reads nothing
+/// else: not `daemon.log.1`, not the lockfile.
 pub const LOG_SCRIPT: Script = checked(concat!(
     home!(),
     "g=\"$h/run/daemon.log\"; s=0; if [ -f \"$g\" ]; then ",
     "s=\"$(wc -c < \"$g\" | tr -d \" \")\"; fi; ",
     "printf \"log_bytes=%s\" \"$s\"; echo; echo log_begin=1; ",
-    "if [ -f \"$g\" ]; then tail -c 262144 \"$g\" | tail -n 200; fi",
+    "q=\"$s\"; ",
+    digits!(),
+    "if [ -f \"$g\" ]; then if [ -n \"$t\" ] && [ \"$s\" -gt 262144 ] 2>/dev/null; then ",
+    "tail -c 262144 \"$g\" | sed 1d | tail -n 200; ",
+    "else tail -c 262144 \"$g\" | tail -n 200; fi; fi",
 ));
 
 #[cfg(all(test, unix))]
@@ -722,21 +766,24 @@ mod tests {
         /// writes its own pid, its watcher's and each of the watcher's
         /// sleeps' to `timeout.pids`, one a line, so a test can see that
         /// none of them outlived the start ([`Machine::left_running`]).
-        /// Anything but `-k 1 3` is refused as a usage error (125).
+        /// `-k 1 5` (the copied daemon's `--version`) is the same with 5 s.
+        /// Anything but `-k 1 3` and `-k 1 5` is refused as a usage error
+        /// (125).
         fn timeout_stand_in(&self) {
             let ended = quoted(self.path("timeout.ended"));
             let pids = quoted(self.path("timeout.pids"));
             self.stand_in_program(
                 "timeout",
                 &format!(
-                    "[ \"$1 $2 $3\" = \"-k 1 3\" ] || {{ echo \"fake timeout: $*\" >&2; exit 125; }}\n\
-                     shift 3\n\
+                    "case \"$1 $2 $3\" in \"-k 1 3\"|\"-k 1 5\") ;; \
+                     *) echo \"fake timeout: $*\" >&2; exit 125;; esac\n\
+                     t=$3; shift 3\n\
                      printf \"%s\\n\" \"$$\" >> {pids}\n\
                      \"$@\" &\n\
                      c=$!\n\
                      f={ended}.$$\n\
                      (trap 'kill \"$z\" 2>/dev/null; wait \"$z\"; exit 0' TERM\n\
-                     /bin/sleep 3 & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
+                     /bin/sleep \"$t\" & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
                      kill -s TERM \"$c\" 2>/dev/null || exit 0\n\
                      : > \"$f\"\n\
                      /bin/sleep 1 & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
@@ -1021,9 +1068,32 @@ mod tests {
         /// `plugins/a/` with `lib.so` (0755) and `plugin.toml` (0644).
         fn bundle_stream(&self, name: &str, version_line: &str) -> Vec<u8> {
             let folder = self.path(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            self.own_stand_in_at(&folder, version_line);
+            self.stream_of(&folder)
+        }
+
+        /// [`Machine::bundle_stream`] with a `smithagentsd` whose
+        /// `--version` never ends (SIGTERM ends it), having written its pid
+        /// to `hung.pid`.
+        fn hanging_bundle_stream(&self, name: &str) -> Vec<u8> {
+            let folder = self.path(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            script(
+                &folder.join("smithagentsd"),
+                &format!(
+                    "printf \"%s\" \"$$\" > {}\nexec /bin/sleep 30",
+                    quoted(self.path("hung.pid"))
+                ),
+            );
+            self.stream_of(&folder)
+        }
+
+        /// The tar stream of `folder`, its `smithagentsd` there already,
+        /// with `plugins/a/` of `lib.so` (0755) and `plugin.toml` (0644).
+        fn stream_of(&self, folder: &Path) -> Vec<u8> {
             let plugin = folder.join("plugins").join("a");
             std::fs::create_dir_all(&plugin).unwrap();
-            self.own_stand_in_at(&folder, version_line);
             std::fs::write(plugin.join("lib.so"), "not a library\n").unwrap();
             std::fs::set_permissions(
                 plugin.join("lib.so"),
@@ -1037,7 +1107,7 @@ mod tests {
             )
             .unwrap();
             let mut stream = Vec::new();
-            write_tar(&Bundle::read(&folder).unwrap(), &mut stream).unwrap();
+            write_tar(&Bundle::read(folder).unwrap(), &mut stream).unwrap();
             stream
         }
 
@@ -1117,20 +1187,38 @@ mod tests {
             let fed = self.path("input");
             std::fs::write(&fed, input).unwrap();
             self.warm_questions();
-            let out = self
-                .login(&["/bin/sh"], &remote_command(&script, &words))
-                .stdin(std::fs::File::open(&fed).unwrap())
-                .output()
-                .unwrap();
-            self.answer(&["/bin/sh"], out.status, &out.stdout, &out.stderr)
+            let mut login = self.login(&["/bin/sh"], &remote_command(&script, &words));
+            login.stdin(std::fs::File::open(&fed).unwrap());
+            self.output_of(&["/bin/sh"], login)
         }
 
         /// `command` run by the login shell `login` with `-c`, as `sshd`
         /// runs one: its standard output.
         fn run_command(&self, login: &[&str], command: &str) -> String {
             self.warm_questions();
-            let out = self.login(login, command).output().unwrap();
-            self.answer(login, out.status, &out.stdout, &out.stderr)
+            self.output_of(login, self.login(login, command))
+        }
+
+        /// What `shell`, the login shell `login` set to run a command,
+        /// prints on its standard output once it ended, as
+        /// [`Machine::answer`] takes it. Its standard output and error go
+        /// to files of the machine, not pipes, as in [`Machine::timed_start`]:
+        /// on macOS a new pipe gets its close-on-exec flag only after it is
+        /// made, so a process another test thread starts in between (a
+        /// stand-in daemon that stays up to a minute) can inherit its write
+        /// end, and `Command::output` would then wait for that process too.
+        fn output_of(&self, login: &[&str], mut shell: Command) -> String {
+            let (stdout, stderr) = (self.path("run.out"), self.path("run.err"));
+            let status = shell
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .status()
+                .unwrap();
+            let (stdout, stderr) = (
+                std::fs::read(stdout).unwrap(),
+                std::fs::read(stderr).unwrap(),
+            );
+            self.answer(login, status, &stdout, &stderr)
         }
 
         /// The stand-ins a 3 s `timeout` runs, `busctl` and `systemd-run`,
@@ -2389,6 +2477,7 @@ mod tests {
                         // with a `sleep` that takes no time.
                         activates(&m);
                         a_first_activation(&m);
+                        after_a_crash_between_the_moves(&m);
                         stops(&m);
                     })
                     .unwrap();
@@ -2414,11 +2503,32 @@ mod tests {
         stream
     }
 
+    /// Where each entry of a tar `stream` ends: its header, its data and
+    /// the data's padding to a whole block. A stream cut at one of these
+    /// is cut between two entries.
+    fn entry_ends(stream: &[u8]) -> Vec<usize> {
+        let (mut ends, mut at) = (Vec::new(), 0);
+        while at + 512 <= stream.len() && stream[at..at + 512].iter().any(|b| *b != 0) {
+            let field = std::str::from_utf8(&stream[at + 124..at + 136]).unwrap();
+            let size = u64::from_str_radix(field.trim_matches(['\0', ' ']), 8).unwrap();
+            at += 512 + usize::try_from(size.div_ceil(512) * 512).unwrap();
+            ends.push(at);
+        }
+        ends
+    }
+
+    /// How many entries `stream` holds, as the copy is told it.
+    fn entries(stream: &[u8]) -> String {
+        entry_ends(stream).len().to_string()
+    }
+
     fn copies(m: &Machine) {
         let shell = m.shell;
         let home = m.home().join("copies");
-        let new = home.join("bin.new");
+        let (new, part) = (home.join("bin.new"), home.join("bin.part"));
         let good = m.bundle_stream("good", STAND_IN_LINE);
+        let all = entries(&good);
+        assert_eq!(all, "5", "{shell}");
         let copy = |args: &[&str], input: &[u8]| m.run_fed(COPY_SCRIPT, args, input);
         let needed = smithagents_core::daemon::DaemonVersion {
             version: "0.1.0".into(),
@@ -2426,10 +2536,11 @@ mod tests {
         };
         let folder = Path::new("/path/to/bundle");
 
-        // Into a home that is not there yet: made, the daemon's alone.
+        // Into a home that is not there yet: made, the daemon's alone, and
+        // bin.new is the whole stream, unpacked and checked.
         assert!(!home.exists(), "{shell}");
         assert_eq!(
-            copy(&["~/copies", STAND_IN_LINE], &good),
+            copy(&["~/copies", STAND_IN_LINE, &all], &good),
             "copied=1\n",
             "{shell}"
         );
@@ -2444,46 +2555,106 @@ mod tests {
         ] {
             assert_eq!(mode(&new.join(file)), expected, "{shell} {file}");
         }
-        assert!(!home.join("bin").exists(), "{shell}");
+        assert!(!part.exists() && !home.join("bin").exists(), "{shell}");
 
-        // `bin` is never touched.
-        m.program(&home, "echo old");
+        // From here a daemon runs from `bin`: no copy touches it.
+        m.own_stand_in(&home, OnTerm::Ends);
+        m.start("~/copies", "");
+        let pid = m.started_pid(&home);
         let old = std::fs::read(home.join("bin").join("smithagentsd")).unwrap();
-        let unchanged = |what: &str| {
+        let untouched = |what: &str| {
             assert_eq!(
                 std::fs::read(home.join("bin").join("smithagentsd")).unwrap(),
                 old,
                 "{shell} {what}"
             );
+            assert!(alive(&pid), "{shell} {what}");
+            assert!(!new.exists() && !part.exists(), "{shell} {what}");
         };
 
-        // Not a tar stream: tar's own last line, and nothing left. What a
-        // copy killed in the middle left was removed first (else `mkdir`
-        // would have failed on it).
-        std::fs::create_dir_all(new.join("left")).unwrap();
-        let out = copy(&["~/copies", STAND_IN_LINE], b"not a tar stream at all\n");
+        // A stream cut between two entries, as a dropped connection or a
+        // call killed on this side ends it there: tar takes it whole, the
+        // count does not. What a copy cut short left (a bin.part, a
+        // bin.new) is removed before anything else.
+        let ends = entry_ends(&good);
+        for (what, stream) in [
+            ("cut after the daemon", &good[..ends[0]]),
+            ("cut after plugins/", &good[..ends[1]]),
+        ] {
+            for left in [&new, &part] {
+                std::fs::create_dir_all(left.join("left")).unwrap();
+            }
+            let out = copy(&["~/copies", STAND_IN_LINE, &all], stream);
+            assert_eq!(
+                out, "copied=0\nfailed=the copy was cut short\n",
+                "{shell} {what}"
+            );
+            untouched(what);
+        }
+        // Cut inside an entry, tar fails: its first line, the reason, not
+        // the trailer after it ("Error exit delayed from previous errors",
+        // "Exiting with failure status").
+        // (bsdtar's reason here names the entry: "smithagentsd: Truncated
+        // tar archive".)
+        let out = copy(&["~/copies", STAND_IN_LINE, &all], &good[..512 + 10]);
+        assert!(
+            out.starts_with("copied=0\nfailed=") && out.len() > 20,
+            "{shell}: {out}"
+        );
+        for trailer in [
+            "delayed from previous errors",
+            "with failure status",
+            "not recoverable",
+        ] {
+            assert!(!out.contains(trailer), "{shell}: {out}");
+        }
+        untouched("cut inside the daemon");
+        // An empty stream: whatever its tar says of it, nothing is kept.
+        let out = copy(&["~/copies", STAND_IN_LINE, &all], b"");
+        assert!(out.starts_with("copied=0\nfailed="), "{shell}: {out}");
+        untouched("an empty stream");
+        // More entries than it was told of: refused as well.
+        let out = copy(&["~/copies", STAND_IN_LINE, "4"], &good);
+        assert_eq!(out, "copied=0\nfailed=the copy was cut short\n", "{shell}");
+        untouched("more entries");
+        // A count that is not a number: refused before anything is made.
+        for count in ["", "5x", "-5", "5 ", "a[$(touch pwned)]"] {
+            let out = copy(&["~/never", STAND_IN_LINE, count], &good);
+            assert_eq!(
+                out, "copied=0\nfailed=the number of entries sent is not a number\n",
+                "{shell} {count:?}"
+            );
+            assert!(!m.home().join("never").exists(), "{shell} {count:?}");
+        }
+
+        // Not a tar stream: tar's first line, its reason (not a trailer).
+        let out = copy(
+            &["~/copies", STAND_IN_LINE, &all],
+            b"not a tar stream at all\n",
+        );
         let Err(RemoteError::CopyFailed { last_line }) = parse_copy(&out, folder, &needed) else {
             panic!("{shell}: {out}");
         };
-        assert!(out.starts_with("copied=0\nfailed="), "{shell}: {out}");
-        assert!(
-            !last_line.is_empty() && !last_line.contains("File exists"),
-            "{shell}: {out}"
-        );
-        assert!(!new.exists(), "{shell}");
-        unchanged("a stream that is not one");
+        assert!(out.starts_with("copied=0\nfailed=tar"), "{shell}: {out}");
+        for trailer in [
+            "delayed from previous errors",
+            "Exiting with failure status",
+        ] {
+            assert!(!last_line.contains(trailer), "{shell}: {out}");
+        }
+        untouched("a stream that is not one");
 
         // Another build: removed there, and what it printed is said.
         let other = m.bundle_stream("other", "smithagentsd 0.1.0 protocol 99");
-        let out = copy(&["~/copies", STAND_IN_LINE], &other);
+        let out = copy(&["~/copies", STAND_IN_LINE, &entries(&other)], &other);
         assert_eq!(
             out, "copied=0\ngot=smithagentsd 0.1.0 protocol 99\n",
             "{shell}"
         );
-        assert!(!new.exists(), "{shell}");
-        unchanged("another build");
+        untouched("another build");
         // No daemon in what was sent: nothing to say.
-        let out = copy(&["~/copies", STAND_IN_LINE], &stream_without_a_daemon());
+        let none = stream_without_a_daemon();
+        let out = copy(&["~/copies", STAND_IN_LINE, &entries(&none)], &none);
         assert_eq!(out, "copied=0\ngot=\n", "{shell}");
         assert_eq!(
             parse_copy(&out, folder, &needed),
@@ -2494,26 +2665,44 @@ mod tests {
             }),
             "{shell}"
         );
-        assert!(!new.exists(), "{shell}");
+        untouched("no daemon sent");
         // No line to match: an empty answer is never the one needed.
-        let out = copy(&["~/copies", ""], &stream_without_a_daemon());
+        let out = copy(&["~/copies", "", &entries(&none)], &none);
         assert_eq!(out, "copied=0\ngot=\n", "{shell}");
-        unchanged("no daemon sent");
+        untouched("no line to match");
+
+        // A whole stream, with a daemon running: copied, and `bin` as it was.
+        assert_eq!(
+            copy(&["~/copies", STAND_IN_LINE, &all], &good),
+            "copied=1\n",
+            "{shell}"
+        );
+        assert!(
+            new.join("plugins/a/plugin.toml").exists() && !part.exists(),
+            "{shell}"
+        );
+        assert!(alive(&pid), "{shell}");
+        assert_eq!(m.run(STOP_SCRIPT, &["~/copies"]), "stopped=1\n", "{shell}");
 
         // A home that is not absolute there, or cannot be made.
-        let out = copy(&["relative/home", STAND_IN_LINE], &good);
+        let out = copy(&["relative/home", STAND_IN_LINE, &all], &good);
         assert_eq!(
             out, "copied=0\nfailed=the folder is not an absolute path there\n",
             "{shell}"
         );
         assert!(!m.home().join("relative").exists(), "{shell}");
         std::fs::write(m.home().join("blocked"), "").unwrap();
-        let out = copy(&["~/blocked/sa", STAND_IN_LINE], &good);
+        let out = copy(&["~/blocked/sa", STAND_IN_LINE, &all], &good);
         assert!(
             out.starts_with("copied=0\nfailed=mkdir: "),
             "{shell}: {out}"
         );
         assert!(out.contains("blocked"), "{shell}: {out}");
+        assert_eq!(
+            pwned_files(m.scratch.path()),
+            Vec::<String>::new(),
+            "{shell}"
+        );
     }
 
     fn logs(m: &Machine) {
@@ -2548,6 +2737,46 @@ mod tests {
         std::fs::write(run.join("daemon.log"), "x".repeat(300 * 1024)).unwrap();
         let out = log();
         assert!(out.len() <= 262_144 + 64, "{shell}: {} bytes", out.len());
+
+        // A log of `first`, then lines of 1400 bytes (fewer than 200 in the
+        // window), `over` bytes longer than the 256 KiB window.
+        let sized = |first: &str, over: usize| {
+            let total = 262_144 + over;
+            let mut text = first.to_owned();
+            while total - text.len() > 1400 {
+                text.push_str(&"y".repeat(1399));
+                text.push('\n');
+            }
+            text.push_str(&"y".repeat(total - text.len() - 1));
+            text.push('\n');
+            assert_eq!(text.len(), total);
+            text
+        };
+        // The window begins inside a run of 64 digits: its first line,
+        // which it cuts, is dropped, so no digit of that run is shown.
+        let digits = "9876543210".repeat(7)[..64].to_owned();
+        let text = sized(&format!("start {digits}\n"), 20);
+        std::fs::write(run.join("daemon.log"), &text).unwrap();
+        let read = parse_log(&log()).unwrap();
+        assert_eq!(read.bytes, Some(text.len() as u64), "{shell}");
+        assert!(!read.lines.is_empty(), "{shell}");
+        assert!(
+            read.lines
+                .iter()
+                .all(|line| !line.contains(|c: char| c.is_ascii_digit())),
+            "{shell}: {:?}",
+            &read.lines[0][..read.lines[0].len().min(80)]
+        );
+        // A log the window holds whole keeps its first line.
+        let text = sized("first line\n", 0);
+        std::fs::write(run.join("daemon.log"), &text).unwrap();
+        assert_eq!(parse_log(&log()).unwrap().lines[0], "first line", "{shell}");
+        std::fs::write(run.join("daemon.log"), "first\nsecond\n").unwrap();
+        assert_eq!(
+            parse_log(&log()).unwrap().lines,
+            ["first", "second"],
+            "{shell}"
+        );
     }
 
     /// A copy, an activation, a log and a stop in a home with shell
@@ -2559,7 +2788,7 @@ mod tests {
         let home = PathBuf::from(format!("{}/{}", m.home().display(), &typed[2..]));
         let good = m.bundle_stream("strange", STAND_IN_LINE);
         assert_eq!(
-            m.run_fed(COPY_SCRIPT, &[typed, STAND_IN_LINE], &good),
+            m.run_fed(COPY_SCRIPT, &[typed, STAND_IN_LINE, &entries(&good)], &good),
             "copied=1\n",
             "{shell}"
         );
@@ -2671,6 +2900,46 @@ mod tests {
         assert!(new.join("third").exists() && !old.exists(), "{shell}");
         std::fs::remove_file(m.path("bin").join("mv")).unwrap();
         // The stop of that one is the stops' first.
+    }
+
+    /// An activation that ended between its two moves left no `bin` and a
+    /// `bin.old`: the next one puts `bin.old` back first, whatever it then
+    /// does.
+    fn after_a_crash_between_the_moves(m: &Machine) {
+        let shell = m.shell;
+        let home = m.home().join("crashed");
+        let (bin, new, old) = (home.join("bin"), home.join("bin.new"), home.join("bin.old"));
+        let activate = || m.run(ACTIVATE_SCRIPT, &["~/crashed", ""]);
+        // Nothing copied: the old bundle is back in `bin`, and the refusal
+        // is as before.
+        m.place_stand_in(&old);
+        std::fs::write(old.join("old"), "").unwrap();
+        assert_eq!(
+            activate(),
+            "moved=0\nfailed=nothing was copied there\n",
+            "{shell}"
+        );
+        assert!(bin.join("old").exists() && !old.exists(), "{shell}");
+        // A whole copy: the new bundle in `bin`, no `bin.old` left.
+        std::fs::rename(&bin, &old).unwrap();
+        m.place_stand_in(&new);
+        std::fs::write(new.join("new"), "").unwrap();
+        let out = activate();
+        let pid = m.started_pid(&home);
+        assert_eq!(
+            out,
+            format!(
+                "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                lockfile_of(pid.parse().unwrap())
+            ),
+            "{shell}"
+        );
+        assert!(
+            bin.join("new").exists() && !bin.join("old").exists(),
+            "{shell}"
+        );
+        assert!(!old.exists() && !new.exists(), "{shell}");
+        assert_eq!(m.run(STOP_SCRIPT, &["~/crashed"]), "stopped=1\n", "{shell}");
     }
 
     /// A first install: no `bin` at all, and the listen address given.
@@ -2787,6 +3056,44 @@ mod tests {
         assert_eq!(stop(), "stopped=0\n", "{shell}");
         assert_eq!(m.ticks(), ["0.2", "1"].repeat(17), "{shell}");
         drop(zombie);
+    }
+
+    /// The copied daemon's `--version` is asked through the machine's
+    /// usable `timeout` (`-k 1 5`): one that never answers costs the copy 5
+    /// s there, reads as no version at all, and leaves no process behind.
+    /// The shells run side by side: it is mostly waiting.
+    #[test]
+    fn a_copied_daemon_whose_version_never_ends_is_cut_by_the_machines_timeout() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    let m = Machine::new(shell);
+                    m.timeout_stand_in();
+                    let stream = m.hanging_bundle_stream("hangs");
+                    m.warm_bin(&["sh", "ps", "timeout"]);
+                    warm(&m.path("login-sh"));
+                    let count = entries(&stream);
+                    let began = std::time::Instant::now();
+                    let out = m.run_fed(COPY_SCRIPT, &["~/copies", STAND_IN_LINE, &count], &stream);
+                    let took = began.elapsed();
+                    assert_eq!(out, "copied=0\ngot=\n", "{shell}");
+                    let least = std::time::Duration::from_secs(5);
+                    assert!(took >= least && took < least * 3, "{shell}: {took:?}");
+                    let part = m.home().join("copies").join("bin.part");
+                    assert_eq!(
+                        m.calls("timeout"),
+                        [
+                            "-k 1 3 true".to_owned(),
+                            format!("-k 1 5 {}/smithagentsd --version", part.display())
+                        ],
+                        "{shell}"
+                    );
+                    assert!(m.path("hung.pid").exists(), "{shell}");
+                    assert_eq!(m.left_running(), Vec::<String>::new(), "{shell}");
+                    assert!(!part.exists(), "{shell}");
+                });
+            }
+        });
     }
 
     /// Where the user lingers, activate starts the new daemon in the user
