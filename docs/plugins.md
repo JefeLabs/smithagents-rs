@@ -602,9 +602,9 @@ answers 200 with its plugin's file when that loaded.
 
 ## In the app
 
-What the desktop app shows of a plugin comes from the open Workspace's
-daemon (`GET /v1/plugins`, `GET /v1/tools` and the items and values
-routes). Nothing of it is drawn in another Workspace: switching Workspaces
+What the desktop app shows of a plugin comes from the daemon on the open
+Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools` and the items and
+values routes). Nothing of it is drawn in another Workspace: switching Workspaces
 drops the tools, their records, the bottom pane's tool and the selected
 record with the shell that showed them.
 
@@ -884,10 +884,10 @@ daemon's memory, for a short while (see below).
 
 **The order.** A plugin's secret is looked for in this order:
 
-1. Its entry in `<home>/secrets.toml` (default home `~/.smithagents`; for a
-   Workspace other than the first, that Workspace's folder, see
-   [Workspaces](workspaces.md)). **An entry decides alone, also when it
-   resolves to nothing**: an empty
+1. Its entry in `<home>/secrets.toml` (default home `~/.smithagents`; for
+   the runtime on this computer of a Workspace other than the built-in
+   one, that Workspace's folder, see [Workspaces](workspaces.md)).
+   **An entry decides alone, also when it resolves to nothing**: an empty
    variable, a command that prints nothing or fails, or a provider that
    cannot answer leaves the secret missing. The daemon does not fall back to
    the variable below or to the plugin's own command.
@@ -1303,7 +1303,7 @@ API, besides when everything is dropped (above).
   A vault that has locked itself meanwhile answers that it is signed out
   (or fails), and every plugin that points at it waits in `needs_auth`,
   each as its run meets that answer, until a check after you unlock it.
-- **Each daemon remembers on its own.** Each Workspace has its own daemon,
+- **Each daemon remembers on its own.** Each runtime has its own daemon,
   and each daemon its own memory, so two daemons whose files point at one
   vault run its command twice, and a vault that asks to be unlocked asks
   each of them.
@@ -1358,8 +1358,8 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
-it starts, and, for an agent whose Workspace assigns it a sign-in, the
-sign-in variables of its program (see
+it starts, and, for an agent whose program `[agent_env]` assigns a sign-in,
+the sign-in variables of that program (see
 [the agent's environment](#the-agents-environment)). So a `{ env = "NAME" }`
 pointer names a variable that agents still inherit, unless `NAME` starts
 with `SMITHAGENTS_SECRET_`. For anything sensitive prefer a
@@ -1509,7 +1509,7 @@ sentence (see [the app's Secrets section](#secrets-in-the-app)): the reason
 before those words says what to fix in the file.
 
 <a id="the-agents-environment"></a>**The agent's environment.** `[agent_env]`
-names the variables every agent's process of the Workspace is given. Each
+names the variables every agent's process of the daemon is given. Each
 key is a variable's name, each value one of the three pointers:
 
 ```toml
@@ -1525,8 +1525,9 @@ NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
   read a `SMITHAGENTS_SECRET_…` variable, below).
 - A name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not reserved: one
   that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, and `PATH` and `HOME`.
-  Those decide which code a process loads or where it runs, and the
-  daemon's own are what the agent's program is found and run with. At most
+  Those decide which code a process loads, or where it finds its programs
+  and its home, and the daemon's own are what the agent's program is found
+  and run with. At most
   64 variables. A file that breaks this cannot be used (its reasons are
   under **The file is yours**), and the `PUT` route refuses it
   (`invalid_variable`).
@@ -1586,10 +1587,10 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output,
   `CLAUDE_CODE_OAUTH_TOKEN`, profile and federation credentials, then the
   login it stored, which `CLAUDE_CONFIG_DIR` picks. A key the daemon
-  inherited would win over the subscription token a Workspace assigns:
+  inherited would win over the subscription token `[agent_env]` assigns:
   that is why none of them is inherited once one is assigned.
 - The address and the headers are in the list because an inherited
-  gateway's address or header would otherwise receive the Workspace's
+  gateway's address or header would otherwise receive the assigned
   credential. To keep a gateway beside an assigned sign-in, name
   `ANTHROPIC_BASE_URL` in `[agent_env]` too, as a pointer to the daemon's
   own variable, which sets it again:
@@ -1606,20 +1607,20 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   daemon's, unless its name starts with `SMITHAGENTS_SECRET_`:
   `CLAUDE_CODE_OAUTH_TOKEN = { env = "WORK_TOKEN" }` gives the agent
   `WORK_TOKEN` as well. Every daemon the app starts on this computer has
-  the app's environment, so the agents of every Workspace there inherit
-  each Workspace's variable: Claude Code reads only its own names, but an
+  the app's environment, so the agents of every daemon there inherit
+  each daemon's variable: Claude Code reads only its own names, but an
   agent's tools can read the rest. Point at a variable named
   `SMITHAGENTS_SECRET_…` (above), a command or a provider instead: each
   keeps the token out of the environment agents inherit.
 - **Daemons on one computer are no wall between their agents.** Their
   agents run as one user, with the agent program's permission checks
-  bypassed, so an agent can run the command or ask the provider that another Workspace's
+  bypassed, so an agent can run the command or ask the provider that another daemon's
   entry names, read another daemon's files (its `secrets.toml`, and its
   `run/daemon.json`, which holds its token) and read another agent's or
   daemon's process environment (a daemon's holds every
   `SMITHAGENTS_SECRET_…` variable the app was started with). What a pointer chooses is only whether the token is
-  in the environment agents inherit. A wall needs separate runtimes:
-  another machine, or a container, for each Workspace.
+  in the environment agents inherit. A wall needs a machine of its own,
+  or a container, for each daemon.
 
 **When they are resolved.** Only when they are needed, four at a time,
 each by its own pointer:
@@ -1756,8 +1757,8 @@ What masking is never given: it masks what the daemon reads from the agent
 program, with the values `[agent_env]` gave that turn or pass.
 
 - A value an agent only inherited is not masked. A credential in the
-  daemon's own environment (an API key in a Workspace that assigns no
-  sign-in, another Workspace's token variable) prints as it is into the
+  daemon's own environment (an API key where `[agent_env]` assigns no
+  sign-in, another runtime's token variable) prints as it is into the
   chat, the transcript and the database.
 - Nor is a value given to an earlier turn and changed since: a turn is
   masked with the values it was given, and the agent may still repeat the
@@ -1789,8 +1790,8 @@ sends `secrets_updated`, which wakes the queue (above).
   built the process, the sign-in variables among them. (Both are how Claude
   Code's documentation describes its settings; SmithAgents does not check
   either.)
-- It is no wall between the Workspaces of one computer (above): an agent
-  can reach what another Workspace's agents are given.
+- Daemons on one computer are no wall between their agents (above): an
+  agent can reach what another daemon's agents are given.
 - Nothing Claude Code prints says which account ran a turn. The daemon sets
   the assigned variables and does not check the account.
 
@@ -1997,9 +1998,9 @@ answering and other plugins are unaffected.
   listed before every plugin directory and start enabled.
 - Built-in: `<directory of the daemon executable>/plugins/<id>/`. Built-in
   plugins start enabled.
-- Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`; for a
-  Workspace other than the first, it is that Workspace's folder,
-  `~/.smithagents/app-workspaces/<id>/`).
+- Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`; for
+  the runtime on this computer of a Workspace other than the built-in one,
+  it is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`).
   Installed plugins start disabled and are `wasm` only.
 
 **Discovery's trust rules** (Unix). The anchor is the directory that holds the
@@ -2057,9 +2058,9 @@ still stops the daemon at start.
 ## The API
 
 The routes are on the daemon's loopback port and, for a daemon started with
-`--listen <ip>:<port>` (the daemon of a Workspace on another machine, with
-HTTPS), over HTTPS on that address too: the same routes on both, each with
-the header `Authorization: Bearer <daemon token>`. Errors are JSON:
+`--listen <ip>:<port>` (a daemon on another machine, with HTTPS), over
+HTTPS on that address too: the same routes on both, each with the header
+`Authorization: Bearer <daemon token>`. Errors are JSON:
 `{"error": "<code>", "message": "<text>"}`.
 
 | Route | What it does |
@@ -2079,7 +2080,7 @@ the header `Authorization: Bearer <daemon token>`. Errors are JSON:
 | `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 | `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
-| `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the machine the Workspace's daemon runs on, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
+| `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the daemon's machine, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
 
 **Listing items.** The items route takes:
 
@@ -2617,8 +2618,9 @@ plugin, add it to the list in `tools/plugins/src/lib.rs`.
 ## Checking with curl
 
 The daemon writes `<home>/run/daemon.json` with its `port` and `token`. With a
-home of `~/.smithagents` (for a Workspace other than the first, use that
-Workspace's folder, `~/.smithagents/app-workspaces/<id>`, instead):
+home of `~/.smithagents` (for the runtime on this computer of a Workspace
+other than the built-in one, use that Workspace's folder,
+`~/.smithagents/app-workspaces/<id>`, instead):
 
 ```sh
 port=$(jq -r .port ~/.smithagents/run/daemon.json)

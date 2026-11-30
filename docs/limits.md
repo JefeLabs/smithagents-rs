@@ -4,7 +4,7 @@
 
 Every limit is off until you set it. With every limit off, starting an intent does not ask the limits anything, so nothing about limits can hold or fail a start, and the queue behaves as it did before there were limits. The daemon still measures the machine, records what every run used and keeps the plan's last readings, so the numbers can be shown before you set anything.
 
-Contents: [setting a limit](#setting-a-limit), [with several Workspaces](#with-several-workspaces), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
+Contents: [setting a limit](#setting-a-limit), [with several runtimes](#with-several-runtimes), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
 
 ## Setting a limit
 
@@ -31,9 +31,9 @@ The two help lines under the controls:
 - "Limits hold queued intents only. A turn that is running is never stopped, and agents you start yourself never wait. CPU use is averaged over the last minute. With a machine limit or the plan limit on, queued intents start at least a minute apart."
 - "Counts input, output and cache-write tokens of every turn and polish run. Cache reads are not counted. A day starts at midnight and a week on Monday, by the clock of the machine the daemon runs on."
 
-## With several Workspaces
+## With several runtimes
 
-Each Workspace has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. Two Workspaces can work at once, each within its own limits; nothing is shared or added up across them. Workspaces on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one Workspace only: three Workspaces with a budget of 5M tokens a day can use 15M between them.
+Each runtime has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new runtime's daemon starts with every limit off. Two runtimes can work at once, each within its own limits; nothing is shared or added up across them. Two runtimes on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one daemon only: three runtimes with a budget of 5M tokens a day can use 15M between them.
 
 ## What holds and what never waits
 
@@ -62,7 +62,7 @@ The daemon samples CPU use and free memory every 5 seconds, and the free space o
 
 - **CPU use.** Each sample is the use of all cores together over the 5 seconds before it, from 0 to 100% (100% means every core is busy). The limit is judged on the mean of the samples of the last 60 seconds, and holds while that mean is above it. It is CPU use, not the system's load average. After the machine has slept for a minute or more, the samples from before are too old to count, so the figure starts again from one fresh sample, and is a minute's mean again once a minute of samples has built up.
 - **Free memory** is the memory that can be given to a new program now, without swapping: on macOS, free, inactive and purgeable memory less the compressed pages; on Linux, the kernel's `MemAvailable`. It is about what a free-memory tool reports, and lower than Activity Monitor's "Memory Pressure" suggests: macOS keeps memory in use for caches, so a healthy machine can show little free. Look at the figure in Settings before choosing a floor: one chosen without looking can hold the queue for good. The limit is judged on the latest sample.
-- **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>` is `~/.smithagents`, or `SMITHAGENTS_HOME` when set; for a Workspace other than the first, it is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`), where the worktrees and the database are, and the folder of every repository of the Workspace (such as `/path/to/repo`). The limit is judged on the latest reading.
+- **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>`, the runtime's daemon folder: the app home, `~/.smithagents` or `SMITHAGENTS_HOME` when set, for the built-in Workspace's runtime, and `~/.smithagents/app-workspaces/<id>/` for the runtime on this computer of any other Workspace), where the worktrees and the database are, and the folder of every repository of the daemon (such as `/path/to/repo`). The limit is judged on the latest reading.
 
 **A reading that cannot be taken is not available, and its limit holds nothing.** That is: the system gives no figure, a repository's folder is gone, a disk does not answer within 2 seconds (it is not read again until that read ends), and every reading before the daemon's first sample. The Now block then says "CPU use cannot be read on this machine, so its limit is not applied." (and the same with "Memory", and with "Disk space" when no disk has a reading), and the runtime's popover leaves the number out. The daemon logs once when a reading goes and once when it comes back. The other way, holding until a reading comes, would stop all queued work on a machine where it never comes.
 
@@ -110,13 +110,13 @@ A start changes the machine after the decision that allowed it. So while a CPU, 
 - `Today: 3.2M tokens, est. $41.20, 57 runs`, with a budget `Today: 3.2M of 5M tokens, est. $41.20, 57 runs`; `This week: …` the same
 - One line per window: `5-hour window: 82% used, resets at 12:40 PM, read 12m ago`, or for a `rejected` one `5-hour window: limit reached, resets at 12:40 PM, read 12m ago` (a share or a reset time that is not known is left out; a reading less than a minute old says "read just now"). The windows are "5-hour window", "7-day window", "7-day Opus window", "7-day Sonnet window", "Extra usage", and "Plan" for one the daemon could not name; any other name as written, with spaces for `_`.
 
-**The runtime's popover**, on the Workspace card at the top of the left pane: the machine's numbers and the queue's hold are the runtime's, so they are shown with it, under the Workspace's name. It shows when the pointer rests on the runtime's line (the card's second line; in the compact pane, the card itself) and while that line has the keyboard's focus; Escape closes it ([the card](workspaces.md#the-card-and-the-start-page)). Under the runtime's line (and, on an SSH port-forward, why), while connected, it says:
+**The runtime's popover**, on the Workspace card at the top of the left pane: the machine's numbers and the queue's hold are the runtime's, so they are shown with it, under the card. It shows when the pointer rests on the runtime's line (under the Workspace's button; in the compact pane, the card itself) and while that line has the keyboard's focus; Escape closes it ([the card](workspaces.md#the-card-and-the-start-page)). It says, top to bottom: "Runtime: \<shown name\>", and a named runtime's default under it; then, while connected, "Connected" (for a runtime on another machine, "Connected over HTTPS, port 7443", or "Connected through an SSH port-forward" and why), the daemon's version, "Daemon \<version\>, protocol \<number\>", and:
 
 - while an intent is Queued and a hold on every intent other than `spacing` exists, the first such hold, in the warning colour: "Queue held: the plan's limit is reached until 12:40 PM", "Queue held: this week's token budget is used", "Queue held: today's token budget is used", "Queue held: 8.2 GB of disk space is free", "Queue held: 3.1 GB of memory is free", or "Queue held: CPU use is at 91%". `spacing` alone, or a repository's disk alone, never shows there;
 - then the machine's numbers the daemon last measured, one per line: `CPU 42%`, `Memory 6.1 GB free`, `Disk 120 GB free` (the least free disk, as in the Now block), a number that is not available left out;
 - "No readings yet." before the daemon's status is known, and also while it is known with no hold to show and no number (on a machine where none of the three can be read, it stays).
 
-The line's description (in the compact pane, the card's) is what the popover says, on one line. **The mark**: while the queue is held so, a dot in the warning colour sits at the end of the runtime's line (in the compact pane, at the card's top right), and the card's names end with ", queue held", so a hold is seen without opening the popover. The status bar shows none of this; it keeps the app's own message and version.
+The line's description is what the popover says after the line's own text (in the compact pane, the card's is what it says after the Workspace's name), on one line. **The mark**: while the queue is held so, a dot in the warning colour sits at the end of the runtime's line (in the compact pane, at the card's top right), and the names of the runtime's line and of the compact card end with ", queue held", so a hold is seen without opening the popover. The status bar shows none of this; it keeps the app's own message and version.
 
 **A queued intent** says why it waits, on the first of these that applies: its dependencies ("Waiting for a-one to be resolved."); then, on a plain folder, what holds the folder; then the first hold that applies to it, any hold on every intent or a disk hold of its own repository, with `spacing` after every other; and with none of these, "Waiting for a free agent slot."
 
@@ -138,11 +138,11 @@ The line's description (in the compact pane, the card's) is what the popover say
 
 **How fresh.** The app reads the daemon's status when it connects, again 5 seconds later (a daemon that has just started has its first CPU figure by then), and then every 15 seconds, and follows the daemon's `limits_updated` events for everything else (the holds, the usage, the plan's readings). So the machine's numbers in the runtime's popover and the Now block can be up to 15 seconds older than what the daemon last measured, while a hold that starts or ends, or a change of the usage or the plan's readings, reaches the app with its event within about 5 seconds: the daemon notices it at its next sample. If the status cannot be read when the app connects, the app connects without it and drops the status it had from before, which may be from a daemon that has restarted since: until a read succeeds it shows what it shows before the first read (no Now block, "No readings yet." in the runtime's popover and no mark, no limit named on a queued intent), and the reads after it keep trying. A read that fails while connected changes nothing: the last status stays.
 
-**While the app is not connected**, the Now block is not drawn, and the runtime's popover says "connecting" or "not connected" in place of the hold and the readings, with no mark on the card. A queued intent still says why it waits, from the last status the app has: the last reason known, which can be out of date. A hold may have ended since, and a time it names may have passed, which then reads with its date ("A new day starts on Nov 29 at 12:00 AM.").
+**While the app is not connected**, the Now block is not drawn, and the runtime's popover says "Connecting…", "Reconnecting…" or "Not connected", with the banner's sentence, in place of the version, the hold and the readings, with no mark on the card. A queued intent still says why it waits, from the last status the app has: the last reason known, which can be out of date. A hold may have ended since, and a time it names may have passed, which then reads with its date ("A new day starts on Nov 29 at 12:00 AM.").
 
 ## The API
 
-All routes are on the daemon's loopback port and, for a daemon started with `--listen <ip>:<port>` (the daemon of a Workspace on another machine, with HTTPS), over HTTPS on that address too: the same routes on both, each with the header `Authorization: Bearer <daemon token>`. Errors are JSON: `{"error": "<code>", "message": "<text>"}`.
+All routes are on the daemon's loopback port and, for a daemon started with `--listen <ip>:<port>` (a daemon on another machine, with HTTPS), over HTTPS on that address too: the same routes on both, each with the header `Authorization: Bearer <daemon token>`. Errors are JSON: `{"error": "<code>", "message": "<text>"}`.
 
 | Route | What it does |
 | --- | --- |
@@ -229,11 +229,11 @@ All routes are on the daemon's loopback port and, for a daemon started with `--l
 
 With every limit off, nothing about limits can fail a start. With a limit on, each decision to start reads the usage and the plan's readings from the daemon's database; if that read fails, nothing starts: the queue's pass logs the failure and is run again after the next sample, and a Send answers 500 `store_error`.
 
-To look at it by hand (the daemon writes its port and token to `<home>/run/daemon.json`; for a Workspace other than the first, `<home>` is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`):
+To look at it by hand (the daemon writes its port and token to `<home>/run/daemon.json`; `<home>` is the app home for the built-in Workspace's runtime, and `~/.smithagents/app-workspaces/<id>/` for the runtime on this computer of any other Workspace):
 
 ```sh
 home=${SMITHAGENTS_HOME:-$HOME/.smithagents}
-# home=$home/app-workspaces/<id>   # for a Workspace other than the first
+# home=$home/app-workspaces/<id>   # for the runtime on this computer of another Workspace
 port=$(jq -r .port "$home/run/daemon.json")
 token=$(jq -r .token "$home/run/daemon.json")
 
