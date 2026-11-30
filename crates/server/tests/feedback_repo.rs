@@ -906,7 +906,9 @@ async fn git_refuses_option_like_values() {
     assert!(unsafe_arg(
         git::list_folder(&nowhere, "-x", "docs").await.map(drop)
     ));
-    let err = git::commit_paths(&nowhere, &["-x"], "m").await.unwrap_err();
+    let err = git::commit_paths(&nowhere, &["-x"], "m", &git::HooksOff::default())
+        .await
+        .unwrap_err();
     assert!(
         matches!(&err, CommitError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
         "{err:?}"
@@ -1904,16 +1906,27 @@ async fn pathspec_magic_in_a_path_is_literal() {
     let fx = Fixture::new();
     let dir = fx.tmp.path().join("wt");
     let tip = git(fx.root(), &["rev-parse", "main"]);
-    git::add_detached_worktree(fx.root(), &dir, &tip, "a test of pathspecs")
-        .await
-        .unwrap();
+    git::add_detached_worktree(
+        fx.root(),
+        &dir,
+        &tip,
+        "a test of pathspecs",
+        &git::HooksOff::default(),
+    )
+    .await
+    .unwrap();
     std::fs::write(dir.join("x.md"), "x").unwrap();
     std::fs::write(dir.join("[x].md"), "pattern").unwrap();
     std::fs::write(dir.join(":(glob)y.md"), "magic").unwrap();
     std::fs::write(dir.join("y.md"), "y").unwrap();
-    let commit = git::commit_paths(&dir, &["[x].md", ":(glob)y.md"], "m")
-        .await
-        .unwrap();
+    let commit = git::commit_paths(
+        &dir,
+        &["[x].md", ":(glob)y.md"],
+        "m",
+        &git::HooksOff::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         git(fx.root(), &["show", "--name-only", "--format=", &commit]),
         ":(glob)y.md\n[x].md"

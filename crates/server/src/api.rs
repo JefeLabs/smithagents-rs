@@ -108,6 +108,7 @@ fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
+        .route("/v1/repos/match", get(repo_match))
         .route("/v1/repos/{id}", patch(set_source_control))
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route("/v1/agents/{id}/close", post(close_agent))
@@ -117,6 +118,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))
+        .route("/v1/intents/from-record", post(create_intent_from_record))
         .route("/v1/intents/{id}", get(get_intent).patch(patch_intent))
         .route("/v1/intents/{id}/versions", get(intent_versions))
         .route(
@@ -394,6 +396,16 @@ impl From<ManagerError> for ApiError {
                 S::BAD_REQUEST,
                 "invalid_filter",
                 clean_message(&e.to_string()),
+            ),
+            ManagerError::NotATicket => Self::new(
+                S::CONFLICT,
+                "not_a_ticket",
+                "only a ticket's record can become an intent",
+            ),
+            ManagerError::UnknownRecord => Self::new(
+                S::NOT_FOUND,
+                "record_not_found",
+                "the plugin has no stored record with that id",
             ),
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
@@ -696,6 +708,8 @@ async fn sync_plugin_resource(
             | ManagerError::CommandSecret { .. }
             | ManagerError::InvalidSort(_)
             | ManagerError::InvalidFilter(_)
+            | ManagerError::NotATicket
+            | ManagerError::UnknownRecord
             | ManagerError::Store(_)),
         ) => Err(e.into()),
     }
@@ -1053,17 +1067,74 @@ async fn list_repos(State(s): State<AppState>) -> Result<Json<Vec<Repo>>, ApiErr
     Ok(Json(s.store.list_repos().await?))
 }
 
+/// The query of `GET /v1/repos/match`, both values as a record holds them.
+#[derive(Deserialize)]
+struct RepoMatchQuery {
+    repository: Option<String>,
+    branch: Option<String>,
+}
+
+/// The refusal of a match query that cannot be read (a parameter given
+/// twice): fixed, since a parser's message can quote what it read.
+const MATCH_QUERY: &str = "the query must be repository=<identity>&branch=<name>";
+
+/// Whether a source repository of this Workspace is the record's
+/// `repository` (its identity, compared in lower case as an intent from a
+/// record compares it) and has the record's `branch` as a local branch
+/// ([`crate::repo_identity::repo_match`]). Both values come from a record a
+/// stranger may have written: each is required and bounded, a refusal names
+/// the parameter and never its value, and neither is logged. It reads, and
+/// fetches nothing.
+async fn repo_match(
+    State(s): State<AppState>,
+    uri: Uri,
+) -> Result<Json<smithagents_core::agent::RepoMatch>, ApiError> {
+    let RepoMatchQuery { repository, branch } = axum::extract::Query::try_from_uri(&uri)
+        .map(|q| q.0)
+        .map_err(|_| ApiError::bad_request(MATCH_QUERY))?;
+    let repository = match_param(
+        repository,
+        "repository",
+        smithagents_core::agent::MAX_REPOSITORY_BYTES,
+    )?;
+    let branch = match_param(branch, "branch", smithagents_core::agent::MAX_BRANCH_BYTES)?;
+    let found =
+        crate::repo_identity::repo_match(&s.store, &repository.to_lowercase(), &branch).await?;
+    Ok(Json(found))
+}
+
+/// The value of the match route's parameter `name`: present, not empty and
+/// at most `max` bytes.
+fn match_param(value: Option<String>, name: &str, max: usize) -> Result<String, ApiError> {
+    match value {
+        Some(value) if value.len() > max => Err(ApiError::bad_request(format!(
+            "{name} is at most {max} bytes"
+        ))),
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(ApiError::bad_request(format!("{name} is required"))),
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateAgentBody {
     repo_id: RepoId,
+    /// The local branch the agent's new branch is cut from; absent or
+    /// `null`: the repository's default branch.
+    #[serde(default)]
+    base: Option<String>,
 }
 
 async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
-    let CreateAgentBody { repo_id } = json_body(&body)?;
+    let CreateAgentBody { repo_id, base } = json_body(&body)?;
     let svc = s.service;
-    detached(async move { svc.create_agent(repo_id).await })
-        .await
-        .map(Json)
+    detached(async move {
+        match base {
+            Some(base) => svc.create_agent_from_branch(repo_id, &base).await,
+            None => svc.create_agent(repo_id).await,
+        }
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize, Default)]
@@ -1331,6 +1402,47 @@ async fn create_intent(
     let req: CreateIntentRequest = json_body(&body)?;
     let svc = s.intents;
     let intent = detached(async move { svc.create(req).await }).await?;
+    Ok((StatusCode::CREATED, Json(intent)))
+}
+
+/// The refusal of a body that is not a `RecordIntentRequest`. Fixed, as
+/// [`CHECK_BODY`] is: a parser's message quotes what it did not expect, and
+/// the members are a caller's or a plugin's text.
+const RECORD_BODY: &str = r#"the body must be {"record": {"plugin_id": ..., "resource": ..., "id": ...}}, with an optional "repo_id""#;
+
+impl From<crate::record_intent::FromRecordError> for ApiError {
+    fn from(e: crate::record_intent::FromRecordError) -> Self {
+        use crate::record_intent::FromRecordError as E;
+        match e {
+            E::Plugin(e) => e.into(),
+            E::Intent(e) => e.into(),
+        }
+    }
+}
+
+/// An intent from a plugin's ticket: see [`crate::record_intent`] for what
+/// the daemon does with a ticket's title and body, which whoever opened it
+/// wrote. The address is checked (400 `invalid`), the record read from the
+/// store (404 `plugin_not_found`, `resource_not_found`, `record_not_found`;
+/// 409 `not_a_ticket`), its repository found by reading remotes with `git`,
+/// and the intent made: 201 and the intent, a draft. Making it starts the
+/// polish passes, which run the agent program on the ticket's text with
+/// read-only tools that read only inside the intent's repository folder, as
+/// every intent's passes do, and tell it outside the fences that the text is
+/// an outside author's; their answer is shown for review and is what an
+/// agent started on the intent is later given, under a note that it was
+/// derived from an outside author's ticket. No agent is started and no
+/// plugin command is run here.
+/// Detached, as every route that changes something.
+async fn create_intent_from_record(
+    State(s): State<AppState>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Intent>), ApiError> {
+    let req: smithagents_core::intent::RecordIntentRequest =
+        json_object(&body).ok_or_else(|| ApiError::bad_request(RECORD_BODY))?;
+    let (plugins, store, intents) = (s.plugins, s.store, s.intents);
+    let made = async move { crate::record_intent::create(&plugins, &store, &intents, req).await };
+    let intent = detached(made).await?;
     Ok((StatusCode::CREATED, Json(intent)))
 }
 

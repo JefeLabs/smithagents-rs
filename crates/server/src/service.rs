@@ -85,6 +85,24 @@ pub enum ServiceError {
     Git(#[from] GitError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    /// A branch to start from is not a name a local branch can have.
+    #[error("that is not a valid branch name")]
+    InvalidBranch,
+    /// The repository has no local branch of the name to start from.
+    #[error("the repository has no local branch of that name")]
+    BranchNotFound,
+    /// The branch to start from is in a partial clone that lacks some of
+    /// its files, and they are not fetched for it.
+    #[error(
+        "some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start"
+    )]
+    BranchNotFetched,
+    /// The git in use could run a hook on the files of the branch to start
+    /// from, or could not be asked whether it would.
+    #[error(
+        "the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out"
+    )]
+    CheckoutNotSafe,
     /// A variable of the agent environment does not resolve: the message is
     /// not kept. The source's sentence, unchanged: it names the variables of
     /// `[agent_env]`, keys of `secrets.toml`, so it is never logged
@@ -115,6 +133,10 @@ impl ServiceError {
             | Self::RepoInUse
             | Self::RepoOverlaps
             | Self::FeedbackIntentsOpen
+            | Self::InvalidBranch
+            | Self::BranchNotFound
+            | Self::BranchNotFetched
+            | Self::CheckoutNotSafe
             | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }
@@ -146,6 +168,10 @@ impl ServiceError {
             Self::Git(_) => (S::INTERNAL_SERVER_ERROR, "git_error"),
             Self::Store(StoreError::DuplicateRepoPath) => (S::CONFLICT, "repo_exists"),
             Self::Store(_) => (S::INTERNAL_SERVER_ERROR, "store_error"),
+            Self::InvalidBranch => (S::BAD_REQUEST, "invalid_branch"),
+            Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
+            Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
+            Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
         }
     }
 }
@@ -209,7 +235,7 @@ struct Inner {
     /// Serializes adding repositories and switching their source control,
     /// so two cannot both pass the overlap check. Feedback holds it too
     /// ([`AgentService::hold_repos`]) around its check of a repository's
-    /// source control and the insert of an intent with an origin there, or
+    /// source control and the insert of an intent with a feedback origin there, or
     /// the store of the META choice.
     repos_lock: tokio::sync::Mutex<()>,
     reserved: Mutex<Reserved>,
@@ -553,7 +579,7 @@ impl AgentService {
                 .await?;
             let feedback_open = intents
                 .iter()
-                .any(|intent| intent.origin.is_some() && intent.state != IntentState::Resolved);
+                .any(|i| i.feedback_origin().is_some() && i.state != IntentState::Resolved);
             if feedback_open {
                 return Err(ServiceError::FeedbackIntentsOpen);
             }
@@ -572,7 +598,7 @@ impl AgentService {
     /// so while the guard lives: what a caller finds of a repository's
     /// source control under it stays true until the guard is dropped. The
     /// feedback service holds it while it checks a repository and makes an
-    /// intent with an origin there, or stores the META choice.
+    /// intent with a feedback origin there, or stores the META choice.
     pub(crate) async fn hold_repos(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.repos_lock.lock().await
     }
@@ -627,6 +653,22 @@ impl AgentService {
         repo_id: RepoId,
         opts: CreateAgentOptions,
     ) -> Result<Agent, ServiceError> {
+        self.create_agent_at(repo_id, opts, None).await
+    }
+
+    /// [`Self::create_agent_with`]; with `commit` (a commit id: what a
+    /// branch someone else may have written pointed at), the agent's branch
+    /// is cut from that commit, whatever `opts.base` says, in a checkout
+    /// that runs no hook on its files, starts no file-system monitor, runs
+    /// no git transport and downloads nothing through Git LFS, on every git
+    /// from 2.36 up, or refuses ([`git::Checkout::Untrusted`]). On a
+    /// repository with no source control it is `NeedsSourceControl`.
+    async fn create_agent_at(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+    ) -> Result<Agent, ServiceError> {
         // Held from name/color selection through the insert.
         let _serialized = self.inner.create_lock.lock().await;
         let store = &self.inner.store;
@@ -646,7 +688,7 @@ impl AgentService {
             // A plain repository: the agent works in the folder itself, and
             // no git runs.
             None => {
-                if opts.branch.is_some() || opts.base.is_some() {
+                if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
                     return Err(ServiceError::NeedsSourceControl);
                 }
                 require_folder(&repo.path).await?;
@@ -657,12 +699,18 @@ impl AgentService {
                 let worktrees = self.inner.paths.repo_worktrees_dir(&repo);
                 // Fully qualified, so a tag or remote-tracking ref of the same
                 // name is never taken instead.
-                let base = match &opts.base {
-                    Some(base) => format!("refs/heads/{base}"),
-                    None => default_branch.to_owned(),
+                let base = match (&commit, &opts.base) {
+                    (Some(commit), _) => commit.clone(),
+                    (None, Some(base)) => format!("refs/heads/{base}"),
+                    (None, None) => default_branch.to_owned(),
+                };
+                let checkout = match commit {
+                    Some(_) => git::Checkout::Untrusted,
+                    None => git::Checkout::Configured,
                 };
                 let worktree_path =
-                    git::create_worktree(&repo.path, &worktrees, &branch, &base).await?;
+                    git::create_worktree_with(&repo.path, &worktrees, &branch, &base, checkout)
+                        .await?;
                 (worktree_path, Some(branch), Some(base))
             }
         };
@@ -692,6 +740,82 @@ impl AgentService {
             .bus
             .publish(EventKind::AgentCreated(agent.clone()));
         Ok(agent)
+    }
+
+    /// An idle agent on a new branch cut from the local `refs/heads/<base>`, made by
+    /// `create_agent_with` as every agent is (so on the program a new agent gets); nothing is
+    /// fetched. RepoNotFound, NeedsSourceControl (a plain folder), InvalidBranch, BranchNotFound.
+    ///
+    /// `base` can be a stranger's choice (a pull request's head branch), so
+    /// no git runs for a plain folder, and otherwise the name is checked by
+    /// [`git::is_valid_branch_name`] (and is at most
+    /// [`MAX_BRANCH_BYTES`](smithagents_core::agent::MAX_BRANCH_BYTES)) before
+    /// git reads it. git reads it once, as `refs/heads/<base>` spelled
+    /// exactly so ([`git::local_branch_commit`]): a tag, a remote-tracking
+    /// branch, a commit id or another spelling of a branch is never taken.
+    /// The agent's branch is cut from the commit read then, so git never
+    /// reads the name again. The content is someone else's, so its checkout
+    /// ([`git::Checkout::Untrusted`]), on every git from 2.36 up, runs no
+    /// hook on its files (from the hooks folder or from configuration),
+    /// starts no file-system monitor, runs no git transport and downloads
+    /// nothing through Git LFS. It is made with no files first, and git is
+    /// asked whether a hook would run when it is filled: when git cannot
+    /// say none would (2.54 and later run hooks from configuration), it is
+    /// `CheckoutNotSafe`. A partial clone that lacks some of the branch's
+    /// files is `BranchNotFetched`, told before anything is made. After
+    /// any failure, what was made is taken back; only a daemon stopped in
+    /// the middle, or a lock git holds, can leave the agent's folder and
+    /// branch, and nothing of them has run. What
+    /// still runs on the content is the repository's own filters (each
+    /// given a file's content) and git's own conversions; making the
+    /// worktree can run a `reference-transaction` hook of the owner's in
+    /// the owner's repository, given the daemon's branch name and commit
+    /// ids only. The local branch does not move and is checked out
+    /// nowhere; the agent's branch and folder are named as every agent's,
+    /// with nothing of `base`. What git prints when the worktree cannot be
+    /// made can quote the content's paths: the answer is a fixed sentence,
+    /// and the log names the repository and the error's code
+    /// ([`ServiceError::logged`]), never git's words.
+    pub async fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> Result<Agent, ServiceError> {
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        if repo.is_plain() {
+            return Err(ServiceError::NeedsSourceControl);
+        }
+        if base.len() > smithagents_core::agent::MAX_BRANCH_BYTES
+            || !git::is_valid_branch_name(&repo.path, base).await?
+        {
+            return Err(ServiceError::InvalidBranch);
+        }
+        let Some(commit) = git::local_branch_commit(&repo.path, base).await? else {
+            return Err(ServiceError::BranchNotFound);
+        };
+        self.create_agent_at(repo_id, CreateAgentOptions::default(), Some(commit))
+            .await
+            .map_err(|e| match e {
+                ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
+                ServiceError::Git(GitError::NotSafe) => ServiceError::CheckoutNotSafe,
+                e @ ServiceError::Git(GitError::Command { .. }) => {
+                    // git's words quote the branch's file names, which its
+                    // author chose: the log gives the repository and the
+                    // error's code, as every git error is logged.
+                    let logged = e.logged();
+                    tracing::debug!(%repo_id, "the agent's worktree could not be made from a branch: {logged}");
+                    ServiceError::Git(GitError::Command {
+                        stderr: "the agent's worktree could not be made from that branch"
+                            .to_owned(),
+                    })
+                }
+                e => e,
+            })
     }
 
     /// Marks the agent closed, freeing its name and color; the worktree is kept.
@@ -1935,11 +2059,14 @@ mod tests {
             resolved_at: None,
             last_start_error: None,
             base_branch: feedback.then(|| format!("feedback/{slug}")),
-            origin: feedback.then(|| FeedbackOrigin {
-                folder: format!("docs/issues/{slug}"),
-                branch: format!("feedback/{slug}"),
-                commit: "0".repeat(40),
-                idea: None,
+            origin: feedback.then(|| {
+                FeedbackOrigin {
+                    folder: format!("docs/issues/{slug}"),
+                    branch: format!("feedback/{slug}"),
+                    commit: "0".repeat(40),
+                    idea: None,
+                }
+                .into()
             }),
         }
     }
@@ -1980,6 +2107,33 @@ mod tests {
         fx.store.save_intent(&fed).await.unwrap();
         let off = fx.svc.set_source_control(fx.repo.id, false).await.unwrap();
         assert_eq!(off.source_control, None);
+    }
+
+    #[tokio::test]
+    async fn an_intent_from_a_record_does_not_hold_source_control_on() {
+        use smithagents_core::intent::IntentOrigin;
+        use smithagents_core::plugin::RecordRef;
+
+        let fx = fixture(vec![]).await;
+        // Nothing of a record is on a branch of the repository.
+        let mut from_record = intent_in(fx.repo.id, "record", IntentState::Complete, false);
+        from_record.origin = Some(IntentOrigin::Record(RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#7".into(),
+        }));
+        insert_intent(&fx.store, &from_record).await;
+
+        let off = fx.svc.set_source_control(fx.repo.id, false).await.unwrap();
+
+        assert_eq!(off.source_control, None);
+        assert!(fx
+            .store
+            .get_repo(fx.repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_plain());
     }
 
     #[test]
@@ -3383,6 +3537,27 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
         let plan = fx.store.plan_windows().await.unwrap();
         assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_commit_needs_source_control() {
+        let fx = fixture(vec![]).await;
+        // A repository that lost its source control after its branch was
+        // read: no agent may work in the folder in its place.
+        let dir = fx.tmp.path().join("notes");
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-b", "main"]);
+        git(&dir, &["commit", "--allow-empty", "-m", "init"]);
+        let commit = git(&dir, &["rev-parse", "HEAD"]);
+        let plain = fx.svc.add_repo(&dir, AddSourceControl::None).await.unwrap();
+        let err = fx
+            .svc
+            .create_agent_at(plain.id, CreateAgentOptions::default(), Some(commit))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::NeedsSourceControl), "{err:?}");
+        assert!(fx.store.list_agents(true).await.unwrap().is_empty());
+        assert!(!fx.paths.repo_worktrees_dir(&plain).exists());
     }
 
     // ------------------------------------------------- the agent's environment

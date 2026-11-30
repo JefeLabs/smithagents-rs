@@ -732,7 +732,7 @@ async fn an_intent_submission_commits_the_folder_and_creates_the_intent() {
     assert_eq!(intent["base_branch"], BRANCH);
     assert_eq!(
         intent["origin"],
-        json!({"folder": FOLDER, "branch": BRANCH, "commit": commit})
+        json!({"feedback": {"folder": FOLDER, "branch": BRANCH, "commit": commit}})
     );
     let seed = intent["seed"]["text"].as_str().unwrap();
     assert!(
@@ -1805,7 +1805,7 @@ async fn a_commit_left_by_a_stopped_daemon_is_adopted() {
     assert_eq!(out["folder"], FOLDER);
     assert_eq!(out["commit"], commit);
     assert_eq!(out["failed"], Value::Null);
-    assert_eq!(out["intent"]["origin"]["commit"], commit);
+    assert_eq!(out["intent"]["origin"]["feedback"]["commit"], commit);
     // No second branch and no second commit: the folder is as first committed.
     assert_eq!(
         git_out(&repo.path, &["branch", "--list", "feedback/*"]),

@@ -458,9 +458,10 @@ fn the_detail_cleans_by_the_one_rule() {
 
 #[test]
 fn other_fields_are_bounded_in_size_and_depth() {
-    // Ten thousand keys: cut, and says how much more.
+    // Ten thousand keys, on lines long enough that the characters run out
+    // before the lines do: cut, and says how much more.
     let many: Map<String, Value> = (0..10_000)
-        .map(|n| (format!("key{n:05}"), json!("value")))
+        .map(|n| (format!("key{n:05}"), json!("value".repeat(20))))
         .collect();
     let d = record_detail(&item("x", "Keys", Value::Object(many.clone())), &[], utc());
     let drawn = d.other.unwrap();
@@ -491,6 +492,31 @@ fn other_fields_are_bounded_in_size_and_depth() {
     // Empty containers are written as they are, at any depth.
     let d = record_detail(&item("x", "E", json!({ "e": {}, "f": [] })), &[], utc());
     assert_eq!(other_json(&d), json!({ "e": {}, "f": [] }));
+}
+
+#[test]
+fn other_fields_are_bounded_in_lines_too() {
+    // Ten thousand numbers, one to a line: the lines run out long before
+    // the characters do.
+    let numbers: Vec<u32> = (0..10_000).collect();
+    let fields = json!({ "numbers": numbers });
+    let d = record_detail(&item("x", "Numbers", fields.clone()), &[], utc());
+    let drawn = d.other.unwrap();
+    let full = serde_json::to_string_pretty(&fields).unwrap();
+    assert_eq!(
+        drawn.lines().count(),
+        MAX_DETAIL_LINES + 1,
+        "and then the note"
+    );
+    let (kept, note) = drawn.rsplit_once('\n').unwrap();
+    assert_eq!(kept.lines().count(), MAX_DETAIL_LINES);
+    assert!(kept.chars().count() < MAX_OTHER_CHARS);
+    assert!(full.starts_with(kept), "the start of the pretty JSON");
+    assert_eq!(
+        note,
+        more_text(full.chars().count() - kept.chars().count()),
+        "what is not written"
+    );
 }
 
 #[test]

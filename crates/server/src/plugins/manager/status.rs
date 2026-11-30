@@ -21,7 +21,9 @@ const MAX_MESSAGE_BYTES: usize = 1024;
 /// event or a log: one [`line`], each hidden character
 /// ([`smithagents_plugin_protocol::text::hidden`]) a space and each run of
 /// white space one space, trimmed, and cut to 1 KiB on a character boundary,
-/// ending in an ellipsis when cut. Reads no further than it keeps.
+/// ending in an ellipsis when cut. Reads no further than it keeps, and never
+/// more than [`MAX_READ_CHARS`](smithagents_plugin_protocol::text::MAX_READ_CHARS)
+/// characters.
 pub(crate) fn clean_message(text: &str) -> String {
     let shown = line(text, MAX_MESSAGE_BYTES);
     if shown.len() <= MAX_MESSAGE_BYTES {
@@ -37,7 +39,10 @@ pub(crate) fn clean_message(text: &str) -> String {
 }
 
 /// [`clean_message`]'s cleaning without its byte cap, for user text the
-/// caller bounds by characters itself: one [`line`], not cut.
+/// caller bounds by characters itself: one [`line`], cut only where `line`
+/// stops reading, past
+/// [`MAX_READ_CHARS`](smithagents_plugin_protocol::text::MAX_READ_CHARS)
+/// characters.
 pub(crate) fn clean_text(text: &str) -> String {
     line(text, usize::MAX)
 }
