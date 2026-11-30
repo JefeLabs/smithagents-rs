@@ -2634,8 +2634,11 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
         reason(&client.plugin("codex").await.unwrap()),
         "not installed"
     );
+    // Each of the three has an install.mise, so each install is refused for
+    // the flag that gives its file.
     for (id, command, flag) in [
         ("claude-code", "claude", "--claude-bin"),
+        ("agy", "agy", "--agy-bin"),
         ("codex", "codex", "--codex-bin"),
     ] {
         match client.install_plugin_command(id, command).await {
@@ -2650,10 +2653,6 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(
-        refusal(client.install_plugin_command("agy", "agy").await),
-        (400, "no_installer".into())
-    );
     let log = daemon.log_text();
     assert!(
         !log.contains("agy-stand-in") && !log.contains("no-codex"),

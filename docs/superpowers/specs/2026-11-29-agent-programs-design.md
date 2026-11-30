@@ -114,6 +114,19 @@ opened.
   Antigravity's CLI install page (an install script that puts `agy` in
   `~/.local/bin`, Homebrew, winget; no mise package).
 
+Measured 2026-11-30 on a fresh Debian 12 machine (aarch64) with mise
+2026.11.9: `mise use --global npm:@anthropic-ai/claude-code` reports success
+and leaves a `claude` that does not run (mise installs an npm package with
+its own installer and does not run the package's post-install step, which is
+what fetches the real program; `MISE_NPM_PACKAGE_MANAGER=npm`,
+`MISE_NPM_SHELL_OUT=1` and `npm_config_ignore_scripts=false` change
+nothing). mise's own registry names `claude` (`aqua:anthropics/claude-code`),
+`codex` (`aqua:openai/codex`) and `agy`
+(`aqua:google-antigravity/antigravity-cli`) each install a native program
+that runs and needs no Node.js: Claude Code 2.1.332, Codex 0.172.0 and agy
+1.5.20. So the three manifests' `install.mise` are `claude`, `codex` and
+`agy`.
+
 ## Intent
 
 An agent today is Claude Code: one seam (`trait Harness`) has one
@@ -169,8 +182,8 @@ runtime where its agents run, and mise first when it is not there [owner:
 - Choosing a program automatically per task.
 - Installing anything on its own: at a daemon's start, by a check, or by
   anything but a person's Install. Installing a program with anything but
-  mise, or one that has no mise package (agy, "Installing a program, and
-  mise"). Installing `git`, Node.js or any system package. Signing in, ever.
+  mise, or one that has no mise package. Installing `git`, Node.js or any
+  system package. Signing in, ever.
 - An agent provider from a third party (an installed plugin), and approving
   a third party's commands; the app's screens for plugins; runtime
   providers (Coder, RunPod, Thunder Compute: another roadmap part names the
@@ -514,7 +527,7 @@ name = "claude"
 label = "Claude Code"
 min_version = "2.1.331"                  # the version of the committed recordings
 install_url = "https://code.claude.com/docs/en/setup"
-install = { mise = "npm:@anthropic-ai/claude-code" }
+install = { mise = "claude" }            # mise's registry name: a native program
 
 [provides.agent]                         # the declaration: what is provided
 sign_in_variables = [                    # A1 plan 3's 19, in its order
@@ -545,7 +558,7 @@ name = "agy"
 label = "agy"
 min_version = "1.5.18"
 install_url = "https://antigravity.google/docs/cli/install"
-                                         # no install.mise: none is documented [unconfirmed]
+install = { mise = "agy" }               # mise's registry name: a native program
 
 [provides.agent]
 sign_in_variables = ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]
@@ -565,7 +578,7 @@ name = "codex"
 label = "Codex"
 min_version = "0.151.0"                  # expected: the version of the recordings, once made
 install_url = "https://github.com/openai/codex"
-install = { mise = "npm:@openai/codex" }
+install = { mise = "codex" }             # mise's registry name: a native program
 
 [provides.agent]
 sign_in_variables = ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"]
@@ -666,9 +679,9 @@ status), or `disabled`.
 
 | `AgentProgram` and adapter | Plugin id | `name` | Command | `min_version` | `install.mise` |
 | --- | --- | --- | --- | --- | --- |
-| `claude_code` | `claude-code` | Claude Code | `claude` | `2.1.331` | `npm:@anthropic-ai/claude-code` |
-| `agy` | `agy` | agy | `agy` | `1.5.18` | none [unconfirmed] |
-| `codex` | `codex` | Codex | `codex` | `0.151.0` (expected) | `npm:@openai/codex` |
+| `claude_code` | `claude-code` | Claude Code | `claude` | `2.1.331` | `claude` |
+| `agy` | `agy` | agy | `agy` | `1.5.18` | `agy` |
+| `codex` | `codex` | Codex | `codex` | `0.151.0` (expected) | `codex` |
 
 Where each hint comes from is under "Installing a program, and mise".
 
@@ -1117,10 +1130,9 @@ file's path (notes on the table).
   2026.10.19 · Claude Code 2.1.332`. The app says after a check that finds
   a program missing: `Not found on build.example: agy, Codex. Agents there
   can use Claude Code only until they are installed. Once the daemon runs
-  there, Settings, Agent defaults, can install Codex with mise; agy is
-  installed by hand.` (only the missing ones named; the third sentence
-  names the missing ones that have a mise package, and its last clause is
-  there only when agy is missing; nothing when all three are found), and, when git is
+  there, Settings, Agent defaults, can install agy and Codex with mise.`
+  (only the missing ones named, in the first and the third sentence;
+  nothing when all three are found), and, when git is
   missing: `git is not installed on build.example, so agents there can work
   only in plain folders until it is installed.` A missing mise is not
   reported: an Install installs it.
@@ -1151,22 +1163,18 @@ install mise"; the coordinator's rulings 7 to 9 and 11]
 - **Signing in is never done by SmithAgents** [decided: ruling 9]. An
   install installs the program only; the owner signs it in on that runtime
   (A2's Sign-ins say how).
-- **The hints, and where each comes from** [decided: ruling 7]:
+- **The hints, and where each comes from** [decided: ruling 7; the specs,
+  the coordinator, on the measurement of 2026-11-30]:
 
   | Program | `install.mise` | From |
   | --- | --- | --- |
-  | Claude Code | `npm:@anthropic-ai/claude-code` | Claude Code's setup page names this npm package, beside its native installer (a script piped into a shell, so not used) and Homebrew. Claude Code's npm install needs Node.js 18 or newer to run [documented by Claude Code], and mise's npm backend does not install Node.js with what it installs [documented by mise]: so Install installs Node.js first when it is missing (below). |
-  | Codex | `npm:@openai/codex` | Codex's repository names `npm install -g @openai/codex`; the same need of Node.js [unconfirmed], met the same way. |
-  | agy | none [unconfirmed] | Antigravity's install page names an install script (which puts `agy` in `~/.local/bin`, a folder the lookup searches), Homebrew and winget, and no mise package; none was found elsewhere. So agy has no Install [decided: the coordinator, on question 4]: the route answers its built `no_installer`, and agy's block links to its install page, `Install agy by hand on this runtime: https://antigravity.google/docs/cli/install`. |
-
-  For later, a note only [unconfirmed]: specs that need no Node.js, taken
-  from mise's registry rather than the programs' documentation (Codex's
-  GitHub Releases binaries as `aqua:openai/codex`; for Claude Code, whatever
-  mise's registry maps `claude` to). Not used.
+  | Claude Code | `claude` | mise's own registry name, `aqua:anthropics/claude-code`: a native program that runs and needs no Node.js (measured on 2026-11-30, "What was read, and when"). The npm package Claude Code's setup page names, `@anthropic-ai/claude-code`, installed by mise as `npm:@anthropic-ai/claude-code`, leaves a `claude` that does not run, so it is not used. |
+  | Codex | `codex` | mise's own registry name, `aqua:openai/codex` (Codex's GitHub Releases binaries): a native program that runs and needs no Node.js (measured on 2026-11-30). |
+  | agy | `agy` | mise's own registry name, `aqua:google-antigravity/antigravity-cli`: a native program that runs and needs no Node.js (measured on 2026-11-30). Antigravity's own install page names an install script, Homebrew and winget, and no mise package. |
 
 **Node.js, for an `npm:` spec** [decided: the coordinator, on question 3].
 Before `mise use --global <spec>` for a spec that begins with `npm:`
-(Claude Code's, Codex's, and the feedback plugin's `npm:agent-browser`),
+(the feedback plugin's `npm:agent-browser`),
 the install makes sure Node.js is there, through mise: when the lookup
 finds no `node` whose `--version` (read as a command's version is) is 18
 or newer [my call: Claude Code's documented minimum], it runs `mise use
@@ -1187,14 +1195,13 @@ coordinator, on question 3]:
   refusals are the `POST`'s (`no_installer`, `not_allowed`,
   `command_overridden`, `mise_missing`). It answers
   `{"will_install": [{"name": "mise", "version": "VERSION", "place":
-  "~/.local/bin/mise"}, {"name": "Node.js", "spec": "node@lts"}, {"name":
-  "Claude Code", "spec": "npm:@anthropic-ai/claude-code"}]}`, each item
-  there only when it would be installed (the command's own always is).
+  "~/.local/bin/mise"}, {"name": "Claude Code", "spec": "claude"}]}`, each
+  item there only when it would be installed (the command's own always is).
 - The app asks before it installs (a question with **Install** and
   **Cancel**, Cancel the default), its text made from that answer: `Install
-  on this runtime, with mise: mise VERSION (in ~/.local/bin), Node.js
-  (node@lts), Claude Code (npm:@anthropic-ai/claude-code)? It can take a few
-  minutes.`, naming only what is in `will_install`.
+  on this runtime, with mise: mise VERSION (in ~/.local/bin), Claude Code
+  (claude)? It can take a few minutes.`, naming only what is in
+  `will_install`.
 - The `POST`'s answer, today the plugin's status, becomes `{"plugin":
   <the plugin's status>, "installed": [...]}`, `installed` in the same shape,
   naming what this install installed, in order (a change of the built
@@ -1665,7 +1672,7 @@ repeats what the client sent.
    "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null},
   {"program": "agy", "plugin_id": "agy", "name": "agy", "command": "agy",
    "state": "unsupported", "path": "/path/to/agy", "version": "1.5.18", "minimum": "1.5.18",
-   "installable": false, "install_url": "https://antigravity.google/docs/cli/install",
+   "installable": true, "install_url": "https://antigravity.google/docs/cli/install",
    "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z", "hold": null},
   {"program": "codex", "plugin_id": "codex", "name": "Codex", "command": "codex",
    "state": "missing", "path": null, "version": null, "minimum": "0.151.0",
@@ -1743,17 +1750,17 @@ defaults, as its limits are), and gains, above "Agents working at once":
   - when the state is `missing` or `too_old` and the program is
     `installable`: **Install…** (the plugin's install route), with under it
     `Installs PROGRAM on this runtime with mise, and mise itself (in
-    ~/.local/bin) and Node.js when they are not there.`. It asks first
+    ~/.local/bin) when it is not there.`. It asks first
     [decided: the coordinator, on question 3]: the route's `GET` says what
     will be installed, and the question names all of it (`Install on this
-    runtime, with mise: mise VERSION (in ~/.local/bin), Node.js (node@lts),
-    Claude Code (npm:@anthropic-ai/claude-code)? It can take a few
-    minutes.`, with **Install** and **Cancel**, Cancel the default); then
+    runtime, with mise: mise VERSION (in ~/.local/bin), Claude Code
+    (claude)? It can take a few minutes.`, with **Install** and **Cancel**,
+    Cancel the default); then
     the `POST`; while it runs, `Installing…`; when it ends, `Installed:
-    mise VERSION, Node.js, Claude Code.` from the answer's `installed`; a
+    mise VERSION, Claude Code.` from the answer's `installed`; a
     refusal shows the route's message under the block. When it is not
-    installable (agy): `Install agy by hand on this runtime:
-    https://antigravity.google/docs/cli/install`, a link.
+    installable: `Install PROGRAM by hand on this runtime: INSTALL_URL`, a
+    link.
   - `Model`, a text field, placeholder `The program's default` (agy's:
     `gemini-3.8-flash-medium`, its manifest's `default_model`, used when the
     field is empty);
@@ -1848,7 +1855,7 @@ words].
 | Case | Sentence |
 | --- | --- |
 | missing, found by name, installable | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.` |
-| missing, found by name, no mise package (agy) | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it there by hand (INSTALL_URL), then Check again in Settings, Agent defaults.` |
+| missing, found by name, no mise package | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it there by hand (INSTALL_URL), then Check again in Settings, Agent defaults.` |
 | missing, a path given | `PROGRAM is not installed on this runtime: nothing can run at PATH, which the daemon was given with FLAG. Install it there, then Check again in Settings, Agent defaults.` |
 | version unreadable (`unknown_version`: it runs, a warning) | `PROGRAM did not say its version; SmithAgents runs it anyway.` |
 | too old | `PROGRAM VERSION is older than MINIMUM, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults.` |
@@ -2182,9 +2189,9 @@ that hold none of the above.
   (choosing a program, each program's command lines, sign-ins, the agy FAQ
   sentence, versions, `--claude-bin`, `--agy-bin` and `--codex-bin`; each
   program as an agent provider and its manifest; Install with mise, mise
-  installed in `~/.local/bin` when it is missing, that Claude Code's and
-  Codex's npm packages need Node.js on the runtime, and agy installed by
-  hand; git reported; agy's own folder and
+  installed in `~/.local/bin` when it is missing, each program installed
+  by mise's own name for it, a native program that needs no Node.js;
+  git reported; agy's own folder and
   that agents run by agy have none of the owner's MCP servers, plugins or
   hooks; agy's logs, and leaving `logs/agy/` out of a copy of the home that
   leaves the machine).
@@ -2259,7 +2266,7 @@ can hold [decided: the coordinator's brief; the cut is my call]:
    runs needed" says; agy's own folder and `--log-file`; the first step's
    time limit; the plan run (the check's proof of `--gemini_dir`, the plan
    readings and agy's plan hold, the answer A2's check reads); its part of
-   the guide, with its install by hand.
+   the guide, with its install with mise.
 6. **The app**: Agent defaults' rows with Install (its question, from the
    route's `GET`, naming all it will install, and its answer's
    `installed`) and git's line, New
@@ -2404,7 +2411,7 @@ change set for the plan that builds it (the plan's number in brackets).
 - [1] An install of a command that a flag overrides is refused
   (`command_overridden`) before mise is looked for.
 - Unchanged: one install at a time (`install_in_progress`), `no_installer`
-  for a command with no `install.mise` (agy's), `not_allowed` for an
+  for a command with no `install.mise`, `not_allowed` for an
   installed plugin's command, `install_failed` for `mise use`, its 10
   minutes, its output never read.
 
@@ -2495,9 +2502,9 @@ Its machine check should show git, mise and the programs (not made here):
   <name>, so agents cannot run there yet. Install it on that machine and
   sign in there. SmithAgents never signs in for you.`) becomes one for
   "none of the three found": `No agent program is installed on <name>, so
-  agents cannot run there yet. Once the daemon runs, install Claude Code or
-  Codex from Settings, Agent defaults (with mise), or install one by hand
-  there, and sign in there. SmithAgents never signs in for you.`; with one
+  agents cannot run there yet. Once the daemon runs, install Claude Code,
+  agy or Codex from Settings, Agent defaults (with mise), or install one by
+  hand there, and sign in there. SmithAgents never signs in for you.`; with one
   or two found, E1's `Not found on <name>: …` sentence. A missing git gets
   `git is not installed on <name>, so agents there can work only in plain
   folders until it is installed.`; a missing mise gets nothing.
@@ -2550,14 +2557,11 @@ Its machine check should show git, mise and the programs (not made here):
 - **Shared files** (the harness, the store, the limits, the defaults, the
   plugin manager) touched by plans 1, 3 and 4 beside A1's third plan and
   A2; the old first plan is cut in three to keep each reviewable.
-- **Claude Code's and Codex's npm packages need Node.js** on the runtime,
-  which mise does not install with them: Install installs Node.js first
-  (`node@lts`, with mise) when the runtime has none new enough, and names
-  it before and after. A Node.js that is found, new enough, but broken is
-  not repaired: the program is then `unknown_version` or its turns fail
-  with their own message.
-- **agy has no Install**: its documentation names no mise package; it is
-  installed by hand.
+- **The programs are installed by mise's own registry names** (`claude`,
+  `codex`, `agy`), not by what their own pages name (an npm package for
+  Claude Code and Codex, no mise package for agy): measured on Linux
+  (aarch64) only, on 2026-11-30. On a machine where mise has no build of a
+  program, its Install answers with mise's own failure (`install_failed`).
 - **A program found through mise's shims runs the version a repository's
   own mise configuration names**, when it names one: the check runs from
   `/` and may read another version than a turn runs in that repository.
@@ -2707,11 +2711,12 @@ not listed here, only the gaps they left:
 30. A flag's path is used as given, with no trust check (as today); a flag
     with no `/` is a name to look up; Install is refused while a flag
     overrides (`command_overridden`).
-31. The specs: Claude Code's and Codex's documented npm packages; agy none.
-    Node.js "there" means a `node` of 18 or newer found by the lookup
+31. Node.js "there" means a `node` of 18 or newer found by the lookup
     (Claude Code's documented minimum). (Node.js installed first through
-    mise for an `npm:` spec, and agy without Install: decided by the
-    coordinator.)
+    mise for an `npm:` spec: decided by the coordinator. The specs, mise's
+    own registry names `claude`, `codex` and `agy`: decided by the
+    coordinator on the measurement of 2026-11-30, in place of Claude Code's
+    and Codex's documented npm packages and none for agy.)
 32. mise: GitHub's release files, Linux's static builds, a download of at
     most 5 minutes and 100 MB into a `.part` file in `~/.local/bin` (mode
     0600, then 0755 and renamed), its `--version` proved before it is used;

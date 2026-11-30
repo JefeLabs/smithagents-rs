@@ -9,7 +9,7 @@ name = "codex"
 label = "Codex"
 min_version = "0.151.0"                  # expected: the version of the recordings, once made
 install_url = "https://github.com/openai/codex"
-install = { mise = "npm:@openai/codex" }
+install = { mise = "codex" }             # mise's registry name: a native program
 
 [provides.agent]
 sign_in_variables = ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"]

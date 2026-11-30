@@ -9,7 +9,7 @@ name = "agy"
 label = "agy"
 min_version = "1.5.18"
 install_url = "https://antigravity.google/docs/cli/install"
-                                         # no install.mise: none is documented
+install = { mise = "agy" }               # mise's registry name: a native program
 
 [provides.agent]
 sign_in_variables = ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]

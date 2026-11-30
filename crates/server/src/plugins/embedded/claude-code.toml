@@ -9,7 +9,7 @@ name = "claude"
 label = "Claude Code"
 min_version = "2.1.331"                  # the version of the committed recordings
 install_url = "https://code.claude.com/docs/en/setup"
-install = { mise = "npm:@anthropic-ai/claude-code" }
+install = { mise = "claude" }            # mise's registry name: a native program
 
 [provides.agent]                         # the declaration: what is provided
 sign_in_variables = [                    # the 19 of the agent's environment, in its order
