@@ -986,11 +986,14 @@ async fn a_program_that_never_answers_its_version_costs_five_seconds() {
             quote(text(&child_file)).unwrap()
         ),
     );
+    let remote = SshRemote::new(fake.config(None));
+    // The first runs of the programs just written (the scratch `ssh`
+    // wrapper, and the daemon's wrapper, whose `--version` the machine's
+    // check asks) are made here, where nothing is timed: on a busy machine
+    // each took seconds. A check runs both, and asks no tool.
+    remote.check().await.unwrap();
     let began = Instant::now();
-    let check = SshRemote::new(fake.config(None))
-        .check_machine()
-        .await
-        .unwrap();
+    let check = remote.check_machine().await.unwrap();
     let took = began.elapsed();
     assert!(
         took >= Duration::from_secs(5) && took < Duration::from_secs(15),

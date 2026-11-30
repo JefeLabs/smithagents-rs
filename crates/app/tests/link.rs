@@ -2130,9 +2130,11 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
     assert!(gaps[2] >= ms(400), "{gaps:?}");
     drop_promptly(link).await;
 
-    // A second link, steady after 300 ms. Three checks that fail first
-    // double its wait to 800 ms; then a session of more than 300 ms ends,
-    // and the next wait is back to 100 ms.
+    // A second link, steady after 300 ms. Five checks that fail first
+    // double its wait to 3.2 s; then a session of more than 300 ms ends,
+    // and the next wait is back to 100 ms. The two are far apart: the wait
+    // is measured from before the session ends, so it holds the time the
+    // link takes to notice the end too, which a busy machine stretches.
     switch.carry();
     let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let timed_out = || Err(RemoteError::SshTimedOut);
@@ -2140,10 +2142,12 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
         timed_out(),
         timed_out(),
         timed_out(),
+        timed_out(),
+        timed_out(),
         running(&lockfile),
     ]);
     let mut cfg = scripted_link(&remote);
-    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(2));
+    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(10));
     cfg.steady = ms(300);
     let (link, mut rx) = DaemonLink::start(cfg);
     until(&mut rx, "connected", |a| {
@@ -2151,7 +2155,7 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
     })
     .await;
     let gaps = check_gaps(&remote);
-    assert!(gaps[2] >= ms(400), "{gaps:?}");
+    assert!(gaps[4] >= ms(1600), "{gaps:?}");
     tokio::time::sleep(ms(400)).await;
     let ended = Instant::now();
     switch.take_over();
@@ -2161,11 +2165,11 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
     .await;
     switch.carry();
     until_true("the check after the session", || {
-        remote.times(Asked::Check) >= 5
+        remote.times(Asked::Check) >= 7
     })
     .await;
-    let wait = check_times(&remote)[4] - ended;
-    assert!(wait >= ms(100) && wait < ms(800), "{wait:?}");
+    let wait = check_times(&remote)[6] - ended;
+    assert!(wait >= ms(100) && wait < ms(1600), "{wait:?}");
     drop_promptly(link).await;
 }
 

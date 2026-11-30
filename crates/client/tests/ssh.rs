@@ -772,6 +772,10 @@ async fn standard_input_reaches_the_remote_command_as_it_is_written() {
 #[tokio::test]
 async fn a_copy_without_progress_is_given_up() {
     let s = setup();
+    // The time below is the stall's and the kill's: the first run of the
+    // programs just written (the `ssh` wrapper, fake-ssh) is made first,
+    // since on a busy machine it took seconds.
+    run_each_program_once(&s).await;
     // It reads nothing: once the pipe to it is full, nothing more is taken.
     s.fake.hang();
     let hung = s.fake.control_dir().join("hang.pid");
