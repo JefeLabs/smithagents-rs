@@ -347,10 +347,21 @@ fn a_home_whose_daemon_looked_a_program_up_fails_when_dropped() {
         )
         .unwrap();
     };
+    let dropped = |home: TestHome| {
+        let log = home.path().join("run").join("daemon.log");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(home)))
+            .expect_err("the drop fails");
+        let text = panic.downcast_ref::<String>().expect("a panic with text");
+        assert!(text.contains(&log.display().to_string()), "{text}");
+        text.clone()
+    };
     let home = TestHome::new();
     planted(&home);
-    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(home)));
-    assert!(dropped.is_err(), "the drop fails on the line");
+    assert!(dropped(home).contains(AGENT_COMMAND_LOOKED_UP));
+    // A log that is there and cannot be read fails too.
+    let home = TestHome::new();
+    std::fs::create_dir_all(home.path().join("run").join("daemon.log")).unwrap();
+    assert!(dropped(home).contains("could not be read"));
     let home = TestHome::new();
     planted(&home);
     home.allow_program_lookup();

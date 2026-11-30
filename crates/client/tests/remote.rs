@@ -313,6 +313,8 @@ async fn a_folder_that_cannot_be_made_is_an_end_with_its_reason() {
     let last = log.last().unwrap();
     assert!(last.starts_with("mkdir:"), "{last}");
     assert_eq!(fake.launches(&home), 0);
+    // The remote's drop reads `run/daemon.log`, and fails on one it cannot read.
+    std::fs::remove_file(home.join("run")).unwrap();
 }
 
 #[tokio::test]

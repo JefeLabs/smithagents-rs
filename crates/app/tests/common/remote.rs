@@ -308,7 +308,7 @@ impl Drop for FakeRemote {
 /// When a daemon holds `home`'s instance lock and no lockfile names it yet,
 /// it is still starting (a test gave up on it first): waits, up to 60 s,
 /// until it writes its lockfile, then stops it, or until it lets the lock go.
-fn stop_a_starting_daemon(home: &Path) {
+pub(super) fn stop_a_starting_daemon(home: &Path) {
     let lock = home.join("run").join("daemon.lock");
     let deadline = Instant::now() + READY_PATIENCE;
     while Instant::now() < deadline && held_by_another(&lock) {

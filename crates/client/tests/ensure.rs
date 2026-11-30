@@ -418,6 +418,8 @@ async fn a_log_that_cannot_be_opened_is_named() {
             "{text}"
         );
         assert_eq!(read_lockfile(home.path()).unwrap(), None, "nothing started");
+        // The home's drop reads the log, and fails on one it cannot read.
+        std::fs::remove_dir(&log).unwrap();
     })
     .await;
 }

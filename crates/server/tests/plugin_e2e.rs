@@ -204,12 +204,16 @@ impl Daemon {
 
 impl Drop for Daemon {
     /// Stops the daemon, then fails if it looked an agent program up
-    /// because no flag gave its file (skipped while the thread panics).
+    /// because no flag gave its file, or if its log is there and cannot be
+    /// read (skipped while the thread panics).
     fn drop(&mut self) {
         stop_daemon(&self.home());
         if !std::thread::panicking() {
             let log = self.home().join("run").join("daemon.log");
-            let text = fs::read(&log).unwrap_or_default();
+            let text = match fs::read(&log) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
+            };
             assert!(
                 !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
                 "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \

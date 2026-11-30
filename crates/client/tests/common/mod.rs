@@ -943,12 +943,16 @@ impl Drop for TestHome {
 /// provider's command up because no flag gave its file: a test's daemon
 /// whose plugins are read is started with `--claude-bin`, `--agy-bin` and
 /// `--codex-bin`, or it could run this computer's own program. Called once
-/// the daemon has stopped; skipped while the thread panics.
+/// the daemon has stopped; skipped while the thread panics. A log that is
+/// not there is clean; one that cannot be read fails too.
 pub fn no_program_looked_up(log: &Path) {
     if std::thread::panicking() {
         return;
     }
-    let text = fs::read(log).unwrap_or_default();
+    let text = match fs::read(log) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
+    };
     assert!(
         !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
         "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \

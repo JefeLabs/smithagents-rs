@@ -69,10 +69,13 @@ struct Options {
     /// `None` means `SMITHAGENTS_HOME`, else `~/.smithagents`.
     home: Option<PathBuf>,
     claude_bin: PathBuf,
-    /// `--agy-bin` and `--codex-bin`: with `--claude-bin`, what the commands
-    /// `agy`, `codex` and `claude` are ([`program_finder`]). Each defaults to
-    /// the command's own name, which overrides nothing.
+    /// `--agy-bin`: what the command `agy` is, as `--claude-bin` is for
+    /// `claude` ([`program_finder`]). Defaults to the command's own name,
+    /// which overrides nothing.
     agy_bin: PathBuf,
+    /// `--codex-bin`: what the command `codex` is, as `--claude-bin` is for
+    /// `claude` ([`program_finder`]). Defaults to the command's own name,
+    /// which overrides nothing.
     codex_bin: PathBuf,
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,

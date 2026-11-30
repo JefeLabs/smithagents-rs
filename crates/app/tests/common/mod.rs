@@ -92,9 +92,11 @@ pub fn no_agy_or_codex(dir: &Path) -> Vec<OsString> {
 }
 
 /// A unique temporary SmithAgents home. Dropping it stops the daemon its
-/// lockfile names before the directory is deleted, so a failing test never
-/// leaves a daemon running, then fails if that daemon looked an agent
-/// program up ([`no_program_looked_up`]).
+/// lockfile names before the directory is deleted, and one that is still
+/// starting (it holds the home's instance lock and has not yet written its
+/// lockfile) once it has, so a failing test never leaves a daemon running;
+/// then it fails if that daemon looked an agent program up
+/// ([`no_program_looked_up`]).
 pub struct TestHome {
     home: PathBuf,
     tmp: tempfile::TempDir,
@@ -138,6 +140,7 @@ impl TestHome {
 impl Drop for TestHome {
     fn drop(&mut self) {
         stop_daemon(&self.home);
+        remote::stop_a_starting_daemon(&self.home);
         if !self.lookup_allowed.load(Ordering::SeqCst) {
             no_program_looked_up(&self.home.join("run").join("daemon.log"));
         }
@@ -148,12 +151,16 @@ impl Drop for TestHome {
 /// provider's command up because no flag gave its file: a test's daemon
 /// whose plugins are read is started with `--claude-bin`, `--agy-bin` and
 /// `--codex-bin`, or it could run this computer's own program. Called once
-/// the daemon has stopped; skipped while the thread panics.
+/// the daemon has stopped; skipped while the thread panics. A log that is
+/// not there is clean; one that cannot be read fails too.
 pub fn no_program_looked_up(log: &Path) {
     if std::thread::panicking() {
         return;
     }
-    let text = std::fs::read(log).unwrap_or_default();
+    let text = match std::fs::read(log) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
+    };
     assert!(
         !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
         "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
