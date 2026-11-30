@@ -55,6 +55,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::agents::{self, AgentProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
@@ -331,6 +332,8 @@ struct Inner {
     next_token: AtomicU64,
     stopping: AtomicBool,
     scheduler: Mutex<Option<JoinHandle<()>>>,
+    /// The agent providers honoured, in load order; fixed after `start`.
+    agents: Vec<AgentProvider>,
 }
 
 impl Drop for Inner {
@@ -349,7 +352,8 @@ struct Managed {
     /// The icon files that loaded ([`LoadedPlugin::icons`]).
     icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured: the manifest's notes, then the load
-    /// notes, each through [`clean_message`].
+    /// notes, then why its `[provides.agent]` is not honoured, each through
+    /// [`clean_message`].
     not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes
@@ -599,7 +603,9 @@ impl PluginManager {
     /// were stored has them rebuilt and lists again from the beginning. A
     /// plugin whose runtime failed to load, or one of whose stored rows
     /// cannot be decoded, is kept, as `LoadFailed`, and the others start as
-    /// usual. Any other store error fails the start.
+    /// usual. Any other store error fails the start. An installed plugin
+    /// that declares `[provides.agent]` is dropped, and which agent providers
+    /// are honoured is decided here, once ([`Self::agent_providers`]).
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -641,10 +647,21 @@ impl PluginManager {
                 }
                 first
             })
+            // As discovery refuses it, should a list bypass discovery.
+            .filter(|plugin| {
+                let refused =
+                    plugin.origin == Origin::Installed && plugin.manifest.provides.agent.is_some();
+                if refused {
+                    tracing::warn!(plugin = %plugin.manifest.id, reason = agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
+                }
+                !refused
+            })
             .collect();
+        let (agents, sentences) = agents::honour(&plugins);
         let mut managed = BTreeMap::new();
-        for plugin in plugins {
+        for (mut plugin, sentences) in plugins.into_iter().zip(sentences) {
             let id = plugin.manifest.id.to_string();
+            plugin.notes.extend(sentences);
             let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
             managed.insert(id, plugin);
         }
@@ -666,6 +683,7 @@ impl PluginManager {
             next_token: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
+            agents,
         });
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
@@ -1191,6 +1209,12 @@ impl PluginManager {
                 return;
             }
         }
+    }
+
+    /// The agent providers the daemon honours, in load order, whatever each
+    /// one's enabled state.
+    pub fn agent_providers(&self) -> Vec<AgentProvider> {
+        self.inner.agents.clone()
     }
 }
 

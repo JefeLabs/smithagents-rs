@@ -805,3 +805,20 @@ fn a_symlinked_builtin_root_keeps_every_installed_plugin_out() {
         ]
     );
 }
+
+#[test]
+fn an_installed_plugin_may_not_provide_an_agent_program_and_a_built_in_one_may() {
+    const ROLE: &str = "[[commands]]\nname = \"my-agent\"\nlabel = \"My agent\"\n\
+                        [provides.agent]\n[provides.agent.command]\nadapter = \"codex\"\ncommand = \"my-agent\"\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = plain_plugin(tmp.path(), "my-agent", ROLE);
+    assert_eq!(
+        reason_for(tmp.path(), &dir),
+        "plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built"
+    );
+    let builtin = tempfile::tempdir().unwrap();
+    plain_plugin(builtin.path(), "my-agent", ROLE);
+    let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found[0].manifest().id.as_ref(), "my-agent");
+}

@@ -15,6 +15,8 @@
 //! Icon files are read as well, through the plugin directory only, and
 //! checked to hold plain shapes. One that fails is left out with a note; it
 //! never rejects the plugin.
+//!
+//! An installed plugin that declares `[provides.agent]` is refused.
 
 use std::fs;
 use std::io::Read;
@@ -28,6 +30,7 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError};
 
+use super::agents::INSTALLED_AGENT_PROVIDER;
 use super::clean_message;
 use super::embedded::embedded_ids;
 
@@ -311,6 +314,9 @@ fn check_dir(
             return Err(format!("host mode {} is not supported yet", manifest.host));
         }
         _ => {}
+    }
+    if origin == Origin::Installed && manifest.provides.agent.is_some() {
+        return Err(INSTALLED_AGENT_PROVIDER.into());
     }
     let (entry_path, entry_id) = check_entry(dir, &manifest, origin)?;
     let (icons, notes) = load_icons(dir, &manifest);

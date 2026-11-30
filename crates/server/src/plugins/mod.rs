@@ -1,11 +1,13 @@
 //! Finding plugins on disk, building a runtime for each, and running their
 //! syncs; and the built-in plugins compiled into the daemon.
 
+mod agents;
 mod discovery;
 mod embedded;
 mod manager;
 mod settings;
 
+pub use agents::{AgentProvider, ADAPTERS};
 pub use discovery::{
     builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
 };
