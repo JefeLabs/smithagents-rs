@@ -4,11 +4,14 @@
 //! pass through: every request is checked against [`HttpPolicy`], and secrets
 //! named by a request's `auth` are resolved from a [`SecretSource`] and added
 //! by the host, so a plugin never sees a secret value.
+//!
+//! The plugin host also installs mise when an install finds none.
 
 mod commands;
 mod dylib;
 mod http;
 mod linked;
+mod mise;
 mod runtime;
 mod secrets;
 mod services;
@@ -22,6 +25,10 @@ pub use commands::{
 pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;
 pub use linked::LinkedRuntime;
+pub use mise::{
+    build_target, MiseInstaller, MiseRelease, MISE_DOWNLOAD_BASE, MISE_PLACE, MISE_RELEASES,
+    MISE_VERSION,
+};
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
