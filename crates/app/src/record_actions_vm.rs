@@ -238,8 +238,10 @@ pub enum HostAction {
 /// The host actions that apply to `item`, a record of a resource of
 /// `shape` (`None`: one the daemon does not know) with `fields`, in the
 /// order the pane draws them. Opening the record's address is not one: it
-/// is the detail's `URL` link. A record of a shape the daemon does not know
-/// offers nothing.
+/// is the detail's `URL` link. [`HostAction::StartAgent`] is offered only
+/// for a shape the daemon knows (`Some`), as an unknown shape offers no
+/// intent either: its question names the record by its shape. So a record
+/// of a shape the daemon does not know offers nothing.
 pub fn host_actions(
     item: &ResourceItem,
     shape: Option<&str>,
