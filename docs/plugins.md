@@ -144,8 +144,8 @@ through two more calls. Contract 2 is needed only for such an action, and a
 plugin built for it declares `contract = 2`. The two methods have default
 bodies, so a plugin of contract 1 builds and syncs as before. The host
 makes these calls in every mode ([host modes](#host-modes-and-discovery)),
-but nothing in the daemon starts an action yet: carrying out a run comes
-with a later build.
+and the daemon plans, proposes, approves and carries out a run of such an
+action ([runs and approval](#actions)), but no route starts one yet.
 
 - `plan_action` gets an `ActionRequest`: `action` (the action's id),
   `resource` (the kind its target belongs to, when it has one), `target`
@@ -160,8 +160,9 @@ with a later build.
   plugin saw of the target. A plan that breaks a limit is refused
   (`ActionPlan::validate`). Each request must also pass the rules a sync's
   request does (a host the manifest declares, `https` on port 443, no
-  header a plugin may not set); a later build refuses a plan whose request
-  breaks them, and sends nothing. Two plans send the same when their
+  header a plugin may not set); a run whose plan holds a request that
+  breaks them fails when it is planned (`request <n> of <m> could not be
+  sent: …`), and nothing is sent. Two plans send the same when their
   requests (method, URL, headers, body, `auth`) and `source_version` are
   equal; headers are compared in order, so a plugin that builds them from
   a map should give them in a fixed order. A summary or a detail alone
@@ -802,8 +803,11 @@ open = proposed, running, or conflict that awaits a decision
   it with the error's text. `Auth` also makes the daemon forget the
   plugin's cached secrets, and a call that timed out (dylib, in-process)
   or crashed (dylib) stops the plugin until the daemon restarts, as a
-  sync's would. A run whose first plan did not come is never proposed: it
-  holds no plan, and its record is free at once.
+  sync's would. A run whose first plan fails or is refused is never
+  proposed: it holds no plan, and its record is free at once. An action
+  bound to a command is not planned by the plugin's code: until a later
+  build carries a command out, its run fails at once (`this action runs a
+  command, which this build does not carry out yet; nothing was run`).
 - **What a proposal shows.** The plan's summary and each detail, as one
   line of at most 200 characters. For each request: its method; its host,
   with its port when that is not the scheme's default; its path with its
@@ -812,8 +816,13 @@ open = proposed, running, or conflict that awaits a decision
   a bearer or a basic one) and the key of each secret, never a value; and
   its body, as its first 8 KiB, line breaks kept and every other hidden
   character a space, with its whole size in bytes. `hidden_characters`
-  says showing changed a header's value or the body's text. The record is
-  shown by its id, exactly as it is stored, and its title as one line.
+  says showing changed a header's value (what is shown of it is not what
+  is sent: a hidden character, white space collapsed or trimmed, or a cut)
+  or the body's text (a hidden character, or bytes that are not UTF-8). A
+  body cut at 8 KiB does not set it: its size, beside the text, tells
+  that. A credential's header name is at most 256 bytes; a longer one
+  fails the run as a request the send would refuse. The record is shown
+  by its id, exactly as it is stored, and its title as one line.
 - **The digest.** Each plan shown has a `plan_digest`: SHA-256, in
   lower-case hex, over the plan as shown followed by the plan as it will
   be sent. Two plans that differ in anything shown, or in anything sent
@@ -1237,8 +1246,8 @@ request may do depends on the call it is made in:
 | The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL` |
 
 A plugin's own calls only read: what changes anything goes in a plan, and
-only the daemon sends a plan, once a person has approved it (nothing in the
-daemon starts an action yet). The send has a handle of its own
+only the daemon sends a plan, once a person has approved it (no route
+starts a run yet). The send has a handle of its own
 (`HostServices::begin_send`), the only one whose requests may write, and
 no call into a plugin takes it. The method overrides (`X-HTTP-Method-Override`,
 `X-HTTP-Method`, `X-Method-Override`) are refused in every call, since the

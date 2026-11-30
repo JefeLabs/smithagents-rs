@@ -541,8 +541,8 @@ pub struct ActionPlan {
     ///
     /// Each request must also pass the rules a sync's request does (a host
     /// the manifest declares, `https` on port 443, no header a plugin may
-    /// not set); a later build refuses a plan whose request breaks them,
-    /// and sends nothing.
+    /// not set); the daemon fails a run whose plan holds a request that
+    /// breaks them when it plans it, and sends nothing.
     pub requests: Vec<HttpRequest>,
     /// What the plugin saw of the target when it planned, such as its
     /// `updated_at`; at most 4 KiB. A plan asked for again with another

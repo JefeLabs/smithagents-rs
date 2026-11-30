@@ -13,17 +13,23 @@
 //!   run holds it, and so does storing and announcing a start's runs, so
 //!   that their events come out in the order the runs changed. It is never
 //!   held across a call into a plugin, a request or a command.
+//!
+//! Every public call that changes a run runs on a task of its own
+//! ([`detached`]), as a call into a plugin is never cancelled: a caller
+//! that gives up changes nothing, and never leaves a plugin's call, a
+//! claim or a stored run half done.
 
 mod plan;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use smithagents_core::action::{
     ActionBatch, ActionRun, Actor, RunFilter, RunPlan, RunState, RunStep, RunTarget,
-    StartRunsRequest, StepKind,
+    StartRunsRequest, StepKind, MAX_LINE_CHARS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
@@ -32,7 +38,7 @@ use smithagents_plugin_protocol::text::line;
 use smithagents_plugin_protocol::ActionDecl;
 use tokio::sync::{watch, Semaphore};
 
-use self::plan::{Planned, MAX_LINE_CHARS};
+use self::plan::Planned;
 use super::{clean_message, Inner, ManagerError, PluginManager};
 use crate::store::{PlanToSend, RunRecord};
 
@@ -168,13 +174,134 @@ impl PluginManager {
     /// digest; a first plan that fails is `refused` or `failed` at once, and
     /// gives its record back. The runs are stored in one transaction, then
     /// announced, an `action_run_updated` each. Nothing is sent.
+    ///
+    /// It runs detached: a caller that gives up leaves the start to finish,
+    /// its runs stored and its records held as if it had waited.
     pub async fn start_runs(
         &self,
         id: &str,
         action: &str,
         req: StartRunsRequest,
     ) -> Result<ActionBatch, ManagerError> {
-        let inner = &*self.inner;
+        let (id, action) = (id.to_owned(), action.to_owned());
+        detached(&self.inner, move |inner| async move {
+            inner.start_runs(&id, &action, req).await
+        })
+        .await
+    }
+
+    /// Cancels `run`, which must not have started: `UnknownRun`, or
+    /// `NotCancellable` unless it is open and not running
+    /// ([`ActionRun::cancellable`]). It becomes `cancelled` with no error,
+    /// gives its record back, and is announced. Nothing is sent. It runs
+    /// detached, as a start does.
+    pub async fn cancel_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
+        detached(&self.inner, move |inner| async move {
+            let _one_change = inner.actions.transitions.lock().await;
+            let mut record = inner
+                .store
+                .action_run(run)
+                .await?
+                .ok_or(ManagerError::UnknownRun)?;
+            if !record.run.cancellable() {
+                return Err(ManagerError::NotCancellable);
+            }
+            inner.cancel(&mut record).await?;
+            Ok(record.run)
+        })
+        .await
+    }
+
+    /// Cancels each run of `batch` that has not started, as
+    /// [`Self::cancel_run`] does, and leaves the others as they are:
+    /// `UnknownBatch` when no run is of it. The answer is every run of the
+    /// batch in the listing's order (newest proposal first), not the order
+    /// its records were named in. It runs detached, as a start does.
+    pub async fn cancel_batch(&self, batch: ActionBatchId) -> Result<ActionBatch, ManagerError> {
+        detached(&self.inner, move |inner| async move {
+            let _one_change = inner.actions.transitions.lock().await;
+            let mut records = inner.batch_runs(batch).await?;
+            if records.is_empty() {
+                return Err(ManagerError::UnknownBatch);
+            }
+            for record in &mut records {
+                if record.run.cancellable() {
+                    inner.cancel(record).await?;
+                }
+            }
+            Ok(ActionBatch {
+                id: batch,
+                runs: records.into_iter().map(|record| record.run).collect(),
+            })
+        })
+        .await
+    }
+
+    /// The runs `filter` asks for, by the store's rule, without their
+    /// inputs: newest proposal first, at most 200 a page. A page can be
+    /// short while runs remain, so a client pages on with `before` the last
+    /// run returned until a page comes back empty.
+    ///
+    /// `UnknownRun` when `filter.before` names no run.
+    pub async fn action_runs(&self, filter: &RunFilter) -> Result<Vec<ActionRun>, ManagerError> {
+        let records = self
+            .inner
+            .store
+            .action_runs(filter)
+            .await?
+            .ok_or(ManagerError::UnknownRun)?;
+        Ok(records
+            .into_iter()
+            .map(|record| ActionRun {
+                inputs: None,
+                ..record.run
+            })
+            .collect())
+    }
+
+    /// With its inputs.
+    pub async fn action_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
+        let record = self
+            .inner
+            .store
+            .action_run(run)
+            .await?
+            .ok_or(ManagerError::UnknownRun)?;
+        Ok(ActionRun {
+            inputs: Some(record.inputs),
+            ..record.run
+        })
+    }
+}
+
+/// Runs `work` on a task of its own, given the manager, and answers what
+/// it answers: a caller that gives up drops only its wait, and `work` goes
+/// on to its end, so no call into a plugin is dropped and no change is cut
+/// between what it changes and what it saves. A panic in `work` goes on in
+/// the caller, as it would have without the task.
+async fn detached<T, F>(inner: &Arc<Inner>, work: impl FnOnce(Arc<Inner>) -> F) -> T
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    match tokio::spawn(work(Arc::clone(inner))).await {
+        Ok(answer) => answer,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Only a runtime that shuts down cancels the task, and it drops
+        // this caller with it: there is nothing to answer.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+impl Inner {
+    /// [`PluginManager::start_runs`], on its own task.
+    async fn start_runs(
+        &self,
+        id: &str,
+        action: &str,
+        req: StartRunsRequest,
+    ) -> Result<ActionBatch, ManagerError> {
+        let inner = self;
         let plugin = inner.plugin(id)?;
         let decl = plugin
             .manifest
@@ -199,7 +326,11 @@ impl PluginManager {
                 })
                 .collect(),
         )?;
-        let planned: Vec<Planned> = futures::stream::iter(&start.targets)
+        // Each plan's future is made here and run only as `buffered` polls
+        // it, four at a time, its answer kept in the order of the targets.
+        let plans: Vec<_> = start
+            .targets
+            .iter()
             .map(|target| {
                 plan::plan_target(
                     inner,
@@ -211,6 +342,8 @@ impl PluginManager {
                     &start.settings,
                 )
             })
+            .collect();
+        let planned: Vec<Planned> = futures::stream::iter(plans)
             .buffered(PLANNED_AT_ONCE)
             .collect()
             .await;
@@ -253,85 +386,6 @@ impl PluginManager {
         })
     }
 
-    /// Cancels `run`, which must not have started: `UnknownRun`, or
-    /// `NotCancellable` unless it is open and not running
-    /// ([`ActionRun::cancellable`]). It becomes `cancelled` with no error,
-    /// gives its record back, and is announced. Nothing is sent.
-    pub async fn cancel_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
-        let inner = &*self.inner;
-        let _one_change = inner.actions.transitions.lock().await;
-        let mut record = inner
-            .store
-            .action_run(run)
-            .await?
-            .ok_or(ManagerError::UnknownRun)?;
-        if !record.run.cancellable() {
-            return Err(ManagerError::NotCancellable);
-        }
-        inner.cancel(&mut record).await?;
-        Ok(record.run)
-    }
-
-    /// Cancels each run of `batch` that has not started, as
-    /// [`Self::cancel_run`] does, and leaves the others as they are:
-    /// `UnknownBatch` when no run is of it. The answer is every run of the
-    /// batch, as a listing of it gives them.
-    pub async fn cancel_batch(&self, batch: ActionBatchId) -> Result<ActionBatch, ManagerError> {
-        let inner = &*self.inner;
-        let _one_change = inner.actions.transitions.lock().await;
-        let mut records = inner.batch_runs(batch).await?;
-        if records.is_empty() {
-            return Err(ManagerError::UnknownBatch);
-        }
-        for record in &mut records {
-            if record.run.cancellable() {
-                inner.cancel(record).await?;
-            }
-        }
-        Ok(ActionBatch {
-            id: batch,
-            runs: records.into_iter().map(|record| record.run).collect(),
-        })
-    }
-
-    /// The runs `filter` asks for, by the store's rule, without their
-    /// inputs: newest proposal first, at most 200 a page. A page can be
-    /// short while runs remain, so a client pages on with `before` the last
-    /// run returned until a page comes back empty.
-    ///
-    /// `UnknownRun` when `filter.before` names no run.
-    pub async fn action_runs(&self, filter: &RunFilter) -> Result<Vec<ActionRun>, ManagerError> {
-        let records = self
-            .inner
-            .store
-            .action_runs(filter)
-            .await?
-            .ok_or(ManagerError::UnknownRun)?;
-        Ok(records
-            .into_iter()
-            .map(|record| ActionRun {
-                inputs: None,
-                ..record.run
-            })
-            .collect())
-    }
-
-    /// With its inputs.
-    pub async fn action_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
-        let record = self
-            .inner
-            .store
-            .action_run(run)
-            .await?
-            .ok_or(ManagerError::UnknownRun)?;
-        Ok(ActionRun {
-            inputs: Some(record.inputs),
-            ..record.run
-        })
-    }
-}
-
-impl Inner {
     /// Ends `record`'s run as `cancelled`, saves it, gives its record back
     /// and announces it. The caller holds `transitions` and has read it as
     /// cancellable. Whatever cancels a run, only carrying it out gives back
@@ -467,7 +521,7 @@ fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
     run.plan_digest = None;
     run.history.clear();
     let error = clean_message(&format!(
-        "the daemon could not keep this run: its {member} is over its bound; nothing was sent"
+        "the daemon could not keep this run ({member} over its bound); nothing was sent"
     ));
     end(run, RunState::Failed, Some(error), at);
     record
@@ -613,7 +667,7 @@ mod tests {
         // Read back, the digest computed again from the two plans it holds
         // is the one the run carries.
         let read = store.action_run(record.run.id).await.unwrap().unwrap();
-        let again = digest(read.run.plan.as_ref().unwrap(), read.plan.as_ref().unwrap());
+        let again = digest(read.run.plan.as_ref().unwrap(), read.plan.as_ref().unwrap()).unwrap();
         assert_eq!(read.run.plan_digest.as_deref(), Some(again.as_str()));
         assert_eq!(read.run.plan_digest, record.run.plan_digest);
         assert_eq!(again.len(), 64);
@@ -627,7 +681,7 @@ mod tests {
             unreachable!()
         };
         plan.requests[0].body = Some(vec![b'h', b'i', 0xfe]);
-        assert_ne!(digest(&shown, &send), again);
+        assert_ne!(digest(&shown, &send), Some(again.clone()));
         // And the credential named.
         let (shown, mut send) = shown_and_sent();
         let PlanToSend::Requests { plan } = &mut send else {
@@ -636,7 +690,7 @@ mod tests {
         plan.requests[0].auth = Some(Auth::Bearer {
             secret: "other".into(),
         });
-        assert_ne!(digest(&shown, &send), again);
+        assert_ne!(digest(&shown, &send), Some(again));
     }
 
     #[test]
@@ -679,7 +733,7 @@ mod tests {
         );
         assert_eq!(
             kept.run.error.as_deref(),
-            Some("the daemon could not keep this run: its summary is over its bound; nothing was sent")
+            Some("the daemon could not keep this run (summary over its bound); nothing was sent")
         );
         assert_eq!((&kept.run.plan, &kept.plan), (&None, &None));
         let store = Store::open_in_memory().await.unwrap();

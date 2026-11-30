@@ -9,13 +9,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use smithagents_core::action::{
     Credential, PlannedRequest, RequestBody, RunPlan, StartRunsRequest,
+    MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS, MAX_TARGET_ID_BYTES,
 };
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose, HostServices, PlannedTarget};
-use smithagents_plugin_protocol::text::{hidden, keep_lines, line};
+use smithagents_plugin_protocol::text::{keep_lines, line};
 use smithagents_plugin_protocol::{
-    ActionDecl, ActionPlan, ActionRequest, Auth, HttpMethod, HttpRequest, Item, PluginError, Scope,
-    MAX_SELECTION,
+    ActionDecl, ActionPlan, ActionRequest, Auth, HostMode, HttpError, HttpMethod, HttpRequest,
+    Item, PluginError, Scope, MAX_SELECTION,
 };
 
 use super::super::run::stopped_by;
@@ -23,13 +24,15 @@ use super::super::{clean_message, Inner, Managed, ManagerError};
 use crate::plugins::settings;
 use crate::store::PlanToSend;
 
-/// A plan's summary and each detail, a header's value and a target's title,
-/// each shown as one line of at most this many characters.
-pub(super) const MAX_LINE_CHARS: usize = 200;
-/// The most bytes of a record's id, as the store holds one.
-const MAX_TARGET_ID_BYTES: usize = 4096;
 /// A body is shown as at most its first 8 KiB.
 const MAX_SHOWN_BODY_BYTES: usize = 8 * 1024;
+
+/// Why an action bound to a command fails, until this build carries a
+/// command out.
+const COMMAND_NOT_CARRIED_OUT: &str =
+    "this action runs a command, which this build does not carry out yet; nothing was run";
+/// Why a plan the daemon could not write down as JSON fails its run.
+const UNRECORDABLE: &str = "the daemon could not keep this plan; nothing was sent";
 
 const ONE_RECORD: &str = "this action applies to one record";
 const SELECTION: &str = "this action applies to 1 to 50 records";
@@ -196,10 +199,10 @@ fn check_targets(
 /// plugin's plan is validated, and each of its requests checked as the
 /// daemon's send would check it, before it is shown: a request the send
 /// would refuse fails the run. `Refused` from the plugin refuses the run;
-/// `Auth` fails it and forgets the plugin's cached secrets; a call that
-/// timed out or crashed fails it and stops the plugin as a sync's would
-/// ([`stopped_by`]); any other error fails it, its text through
-/// [`clean_message`].
+/// any other error fails it ([`failed_call`]).
+///
+/// An action bound to a command is not the plugin code's to plan: it fails
+/// at once, and the plugin is not called.
 pub(super) async fn plan_target(
     inner: &Inner,
     plugin: &Managed,
@@ -209,6 +212,9 @@ pub(super) async fn plan_target(
     inputs: &Value,
     settings: &Value,
 ) -> Planned {
+    if !decl.fulfilled_by_code() {
+        return Planned::Failed(COMMAND_NOT_CARRIED_OUT.to_owned());
+    }
     let loaded = match &plugin.loaded {
         Ok(loaded) => loaded,
         Err(message) => return Planned::Failed(clean_message(message)),
@@ -228,21 +234,45 @@ pub(super) async fn plan_target(
     if let CallError::Plugin(PluginError::Refused { message }) = &e {
         return Planned::Refused(clean_message(message));
     }
-    if matches!(&e, CallError::Plugin(PluginError::Auth { .. })) {
+    Planned::Failed(failed_call(inner, plugin, loaded.runtime.mode(), &e).await)
+}
+
+/// What a call into `plugin` for an action that failed with `e` leaves,
+/// beside the run it fails: `Auth` makes the daemon forget the plugin's
+/// cached secrets; a call that timed out or crashed stops the plugin as a
+/// sync's would ([`stopped_by`]), with one warning that names the plugin
+/// and why, never what the plugin said. The error as a run shows it,
+/// through [`clean_message`].
+pub(super) async fn failed_call(
+    inner: &Inner,
+    plugin: &Managed,
+    mode: HostMode,
+    e: &CallError,
+) -> String {
+    if matches!(e, CallError::Plugin(PluginError::Auth { .. })) {
         // The service refused the credentials: what was cached is not
         // asked for again.
         inner.secrets.forget(&plugin.manifest.id);
     }
     let error = clean_message(&e.to_string());
-    if let Some(stop) = stopped_by(&e, loaded.runtime.mode(), &error) {
+    if let Some(stop) = stopped_by(e, mode, &error) {
+        let reason = match e {
+            CallError::Timeout => "its call timed out",
+            CallError::Crashed { .. } => "it crashed",
+            CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => {
+                "its call failed"
+            }
+        };
+        tracing::warn!(plugin = %plugin.id, reason, "an action's call stopped the plugin until the daemon restarts");
         plugin.live().problem = Some(stop);
         inner.publish_status(plugin).await;
     }
-    Planned::Failed(error)
+    error
 }
 
 /// `plan` made ready to propose: validated, each request checked by
-/// `services` as the send would check it, and shown.
+/// `services` as the send would check it, its credential's header name
+/// within [`MAX_CREDENTIAL_HEADER_BYTES`], and shown.
 fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
     if let Err(e) = plan.validate() {
         return Planned::Failed(clean_message(&CallError::from(e).to_string()));
@@ -250,7 +280,10 @@ fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
     let m = plan.requests.len();
     let mut requests = Vec::with_capacity(m);
     for (n, request) in plan.requests.iter().enumerate() {
-        match services.check_request(request) {
+        match services
+            .check_request(request)
+            .and_then(|to| credential_within_bound(request).map(|()| to))
+        {
             Ok(to) => requests.push(shown_request(request, to)),
             Err(e) => {
                 return Planned::Failed(clean_message(&format!(
@@ -273,25 +306,46 @@ fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
 }
 
 /// A plan to propose: `shown` and `send` with their [`digest`], computed
-/// here, once, from exactly the two.
+/// here, once, from exactly the two; or, should either not be written as
+/// JSON, a run that fails with a fixed sentence, so that no two plans ever
+/// share a digest for being unwritable.
 pub(super) fn planned(shown: RunPlan, send: PlanToSend) -> Planned {
-    let digest = digest(&shown, &send);
-    Planned::Plan {
-        send,
-        shown,
-        digest,
+    match digest(&shown, &send) {
+        Some(digest) => Planned::Plan {
+            send,
+            shown,
+            digest,
+        },
+        None => Planned::Failed(UNRECORDABLE.to_owned()),
     }
 }
 
 /// SHA-256 over the shown plan's JSON followed by the send plan's JSON, in
 /// lower-case hex: two plans that differ in anything shown, or in anything
 /// sent (a header, the credential named, any byte of a body), differ in it.
-pub(super) fn digest(shown: &RunPlan, send: &PlanToSend) -> String {
+/// `None` when either cannot be written as JSON, which these types never
+/// give (every map in them is keyed by text), and never a digest of less.
+pub(super) fn digest(shown: &RunPlan, send: &PlanToSend) -> Option<String> {
     let mut sha = Sha256::new();
-    // Neither can fail to serialise: every map in them is keyed by text.
-    sha.update(serde_json::to_vec(shown).unwrap_or_default());
-    sha.update(serde_json::to_vec(send).unwrap_or_default());
-    format!("{:x}", sha.finalize())
+    sha.update(serde_json::to_vec(shown).ok()?);
+    sha.update(serde_json::to_vec(send).ok()?);
+    Some(format!("{:x}", sha.finalize()))
+}
+
+/// A request's credential names a header of at most
+/// [`MAX_CREDENTIAL_HEADER_BYTES`]: the plan names it, and the host's own
+/// parser takes one of up to 64 KiB. Refused as the host refuses a request.
+fn credential_within_bound(request: &HttpRequest) -> Result<(), HttpError> {
+    match &request.auth {
+        Some(Auth::Header { name, .. }) if name.len() > MAX_CREDENTIAL_HEADER_BYTES => {
+            Err(HttpError::Denied {
+                reason: format!(
+                    "the auth header's name is longer than {MAX_CREDENTIAL_HEADER_BYTES} bytes"
+                ),
+            })
+        }
+        Some(Auth::Bearer { .. } | Auth::Basic { .. } | Auth::Header { .. }) | None => Ok(()),
+    }
 }
 
 /// A stored record as the contract's [`Item`], exactly as the store holds
@@ -311,8 +365,9 @@ pub(super) fn item_of(stored: &ResourceItem) -> Item {
 /// goes (`to`, from [`HostServices::check_request`]), each header's value
 /// as one line, the credential it names by its secrets' keys, and its body
 /// ([`shown_body`]). `hidden_characters` says showing changed a header's
-/// value (a hidden character, or a cut) or the body's text (a hidden
-/// character, or bytes that are not UTF-8).
+/// value (whatever is shown of it differs from what is sent: a hidden
+/// character, white space collapsed or trimmed, or a cut) or the body's
+/// text (a hidden character, or bytes that are not UTF-8).
 fn shown_request(request: &HttpRequest, to: PlannedTarget) -> PlannedRequest {
     let mut hidden_characters = false;
     let headers = request
@@ -320,7 +375,7 @@ fn shown_request(request: &HttpRequest, to: PlannedTarget) -> PlannedRequest {
         .iter()
         .map(|(name, value)| {
             let shown = line(value, MAX_LINE_CHARS);
-            hidden_characters |= value.chars().any(hidden) || line(value, usize::MAX) != shown;
+            hidden_characters |= shown != *value;
             (name.clone(), shown)
         })
         .collect();
@@ -460,6 +515,65 @@ mod tests {
         assert_eq!(
             (shown.text.len(), shown.size, changed),
             (8 * 1024, 9 * 1024, false)
+        );
+    }
+
+    /// A `POST` with one header `X-Note: value` and the plain body "hello".
+    fn shown_with_header(value: &str) -> PlannedRequest {
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url: "https://fixture.invalid/note".into(),
+            headers: vec![("X-Note".into(), value.into())],
+            body: Some(b"hello".to_vec()),
+            auth: None,
+        };
+        let to = PlannedTarget {
+            host: "fixture.invalid".into(),
+            path: "/note".into(),
+        };
+        shown_request(&request, to)
+    }
+
+    #[test]
+    fn a_shown_header_says_when_showing_changed_it() {
+        // Plain throughout: nothing changed.
+        let plain = shown_with_header("text/plain");
+        assert_eq!(plain.headers, [("X-Note".into(), "text/plain".into())]);
+        assert!(!plain.hidden_characters);
+        // 201 plain characters: cut at 200, the last of them the ellipsis.
+        let long = shown_with_header(&"v".repeat(MAX_LINE_CHARS + 1));
+        let shown = &long.headers[0].1;
+        assert_eq!(shown.chars().count(), MAX_LINE_CHARS);
+        assert!(shown.ends_with(smithagents_plugin_protocol::text::ELLIPSIS));
+        assert!(long.hidden_characters);
+        // White space collapsed or trimmed, which hides nothing: still not
+        // what is sent.
+        for value in ["a  b", " x", "x "] {
+            let shown = shown_with_header(value);
+            assert!(shown.hidden_characters, "{value:?}");
+        }
+        // A hidden character.
+        assert!(shown_with_header("a\u{200b}b").hidden_characters);
+    }
+
+    #[test]
+    fn a_credential_header_longer_than_its_bound_is_refused() {
+        let with = |name: String| HttpRequest {
+            method: HttpMethod::Post,
+            url: "https://fixture.invalid/note".into(),
+            headers: Vec::new(),
+            body: None,
+            auth: Some(Auth::Header {
+                name,
+                secret: "key".into(),
+            }),
+        };
+        assert!(credential_within_bound(&with("x".repeat(MAX_CREDENTIAL_HEADER_BYTES))).is_ok());
+        assert_eq!(
+            credential_within_bound(&with("x".repeat(MAX_CREDENTIAL_HEADER_BYTES + 1)))
+                .unwrap_err()
+                .to_string(),
+            "denied: the auth header's name is longer than 256 bytes"
         );
     }
 

@@ -474,9 +474,16 @@ fn effect(end: End, mode: HostMode) -> Effect {
 /// library that crashed may be left in any state. The one rule a sync's
 /// call and an action's call are both read by.
 pub(super) fn stopped_by(e: &CallError, mode: HostMode, error: &str) -> Option<Problem> {
+    // Every mode named, so that a new one is decided here, not left running.
     let stops = match e {
-        CallError::Timeout => matches!(mode, HostMode::Dylib | HostMode::InProcess),
-        CallError::Crashed { .. } => matches!(mode, HostMode::Dylib),
+        CallError::Timeout => match mode {
+            HostMode::Dylib | HostMode::InProcess => true,
+            HostMode::Wasm | HostMode::Process => false,
+        },
+        CallError::Crashed { .. } => match mode {
+            HostMode::Dylib => true,
+            HostMode::InProcess | HostMode::Wasm | HostMode::Process => false,
+        },
         CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => false,
     };
     stops.then(|| Problem::Failed {

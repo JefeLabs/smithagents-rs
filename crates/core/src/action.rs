@@ -26,6 +26,21 @@ pub const MAX_COMMAND_LINE_BYTES: usize = 256 * 1024;
 /// is on the stored text, which holds no NUL.
 pub const MAX_COMMAND_CWD_BYTES: usize = 4096;
 
+/// A target's title, a plan's summary and each detail, and a header's
+/// value, each shown as one line of at most this many characters: the one
+/// bound both what shows a run and what stores one read.
+pub const MAX_LINE_CHARS: usize = 200;
+
+/// The most bytes of a record's id, as the store holds one and as a run's
+/// target names it.
+pub const MAX_TARGET_ID_BYTES: usize = 4096;
+
+/// The most bytes of the header name a request's credential fills
+/// ([`Credential::header`]). A plan names it, so it is bounded when the
+/// plan is shown and when the run is stored; the host's own parser takes
+/// names of up to 64 KiB.
+pub const MAX_CREDENTIAL_HEADER_BYTES: usize = 256;
+
 /// The size of a command line in bytes, as [`MAX_COMMAND_LINE_BYTES`]
 /// bounds it: the bytes of every argument summed, each whole. No separator
 /// between them is counted, and the program is not counted.
@@ -217,6 +232,7 @@ pub struct PlannedRequest {
 /// of each secret, never a value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Credential {
+    /// At most [`MAX_CREDENTIAL_HEADER_BYTES`].
     pub header: String,
     pub secrets: Vec<String>,
 }

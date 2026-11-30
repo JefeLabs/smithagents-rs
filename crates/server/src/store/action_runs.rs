@@ -17,7 +17,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use smithagents_core::action::{
     command_line_bytes, ActionRun, PlannedRequest, RunFilter, RunPlan, RunState,
-    MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES,
+    MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES, MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS,
+    MAX_TARGET_ID_BYTES,
 };
 use smithagents_core::ids::ActionRunId;
 use smithagents_plugin_protocol::{
@@ -44,11 +45,6 @@ const MAX_LIMIT: u32 = 200;
 /// unreadable rows in a row.
 const MAX_ROWS_READ: usize = 5 * MAX_LIMIT as usize;
 
-/// A target's title, a plan's summary and each detail, and a header's
-/// value, each shown as one line of at most this many characters.
-const MAX_LINE_CHARS: usize = 200;
-/// A target's id, as the store holds a record's.
-const MAX_TARGET_ID_BYTES: usize = 4096;
 /// A shown body is its first 8 KiB, each byte at most one character once
 /// read (a byte that is not UTF-8 reads as U+FFFD).
 const MAX_SHOWN_BODY_CHARS: usize = 8 * 1024;
@@ -470,8 +466,9 @@ fn longer(text: &str, max: usize) -> bool {
 /// and a command line, each argument whole, by its count of arguments and
 /// by [`MAX_COMMAND_LINE_BYTES`] (as [`command_line_bytes`] measures it)
 /// and [`MAX_COMMAND_CWD_BYTES`]. What the daemon writes from a manifest
-/// it checked (ids, the label, a credential's names, the command's name) is
-/// not measured again.
+/// it checked (ids, the label, a credential's secret keys, the command's
+/// name) is not measured again; the header a credential fills is the
+/// plan's, and is.
 fn over_bound(record: &RunRecord) -> Option<&'static str> {
     let run = &record.run;
     if let Some(target) = &run.target {
@@ -560,7 +557,8 @@ fn over_bound(record: &RunRecord) -> Option<&'static str> {
 /// The first member of a shown request over its bound, by name: its host
 /// and its path come from a URL of at most 4 KiB, it has at most 32
 /// headers whose names are at most 8 KiB together, each value one line,
-/// and its body's text is at most its first 8 KiB.
+/// its body's text is at most its first 8 KiB, and its credential fills a
+/// header of at most 256 bytes.
 fn shown_request_over_bound(request: &PlannedRequest) -> Option<&'static str> {
     if request.host.len() > MAX_PLAN_URL_BYTES {
         return Some("request host");
@@ -594,6 +592,13 @@ fn shown_request_over_bound(request: &PlannedRequest) -> Option<&'static str> {
     {
         return Some("request body");
     }
+    if request
+        .credential
+        .as_ref()
+        .is_some_and(|c| c.header.len() > MAX_CREDENTIAL_HEADER_BYTES)
+    {
+        return Some("request credential header");
+    }
     None
 }
 
@@ -603,7 +608,6 @@ mod tests {
 
     use chrono::{DateTime, TimeDelta, Utc};
     use serde_json::json;
-    use sha2::{Digest, Sha256};
     use smithagents_core::action::{
         Actor, Credential, PlannedRequest, RequestBody, RunFilter, RunOutcome, RunPlan, RunState,
         RunStep, RunTarget, StepKind,
@@ -617,7 +621,7 @@ mod tests {
     use sqlx::Row;
 
     use super::*;
-    use crate::store::{hex, ts, Store, StoreError};
+    use crate::store::{ts, Store, StoreError};
 
     const EVERY_STATE: [RunState; 7] = [
         RunState::Proposed,
@@ -635,13 +639,12 @@ mod tests {
         start + TimeDelta::minutes(i64::try_from(n).unwrap())
     }
 
-    /// SHA-256 over the shown plan's JSON followed by the plan to send's,
-    /// in lower-case hex: a plan's digest, as the manager makes it.
-    fn digest_of(record: &RunRecord) -> String {
-        let mut sha = Sha256::new();
-        sha.update(serde_json::to_vec(record.run.plan.as_ref().unwrap()).unwrap());
-        sha.update(serde_json::to_vec(record.plan.as_ref().unwrap()).unwrap());
-        hex(&sha.finalize())
+    /// A made-up digest in a digest's form. The store keeps a digest as
+    /// text and computes none; the manager's own test computes the real one
+    /// again from a run read back from a store
+    /// (`a_stored_runs_digest_is_the_digest_of_what_it_shows_and_sends`).
+    fn made_up_digest() -> String {
+        "5e".repeat(32)
     }
 
     /// A remote run of `note` by `plugin` on `item-1`, proposed at `when`,
@@ -716,7 +719,7 @@ mod tests {
             inputs: json!({"text": "hi", "count": 0.1}),
             plan: Some(PlanToSend::Requests { plan: send }),
         };
-        record.run.plan_digest = Some(digest_of(&record));
+        record.run.plan_digest = Some(made_up_digest());
         record
     }
 
@@ -775,8 +778,9 @@ mod tests {
             Some(run.clone())
         );
 
-        // Both plans and the digest, byte for byte: a digest computed now
-        // from what was read is the one computed when the run was made.
+        // Both plans and the digest, byte for byte, so that the digest
+        // computed again from what was read is the one computed when the
+        // run was made (the manager's test computes it with the real one).
         let read = store.action_run(run.run.id).await.unwrap().unwrap();
         assert_eq!(
             serde_json::to_vec(&read.run.plan).unwrap(),
@@ -787,7 +791,6 @@ mod tests {
             serde_json::to_vec(&run.plan).unwrap()
         );
         assert_eq!(send_bodies(&read), [Some(vec![b'h', b'i', 0xff])]);
-        assert_eq!(read.run.plan_digest, Some(digest_of(&read)));
         assert_eq!(read.run.plan_digest, run.run.plan_digest);
         assert_eq!(
             columns(&store, run.run.id).await,
@@ -1551,7 +1554,11 @@ mod tests {
             headers: (0..MAX_PLAN_HEADERS)
                 .map(|n| (format!("X-{n:0>254}"), line.clone()))
                 .collect(),
-            credential: None,
+            // A header name of 256 bytes, which the plan names.
+            credential: Some(Credential {
+                header: "c".repeat(256),
+                secrets: vec!["token".into()],
+            }),
             // 8 KiB of bytes that are not UTF-8, each read as U+FFFD.
             body: Some(RequestBody {
                 text: "\u{fffd}".repeat(8 * 1024),
@@ -1589,7 +1596,7 @@ mod tests {
                 source_version: Some("v".repeat(MAX_SOURCE_VERSION_BYTES)),
             },
         });
-        r.run.plan_digest = Some(digest_of(&r));
+        r.run.plan_digest = Some(made_up_digest());
         r.run.outcome = Some(RunOutcome {
             message: Some("m".repeat(1024)),
             url: Some("u".repeat(4096)),
@@ -1622,7 +1629,7 @@ mod tests {
             args: vec!["a".repeat(MAX_COMMAND_LINE_BYTES / 64); 64],
             cwd: format!("/{}", "f".repeat(MAX_COMMAND_CWD_BYTES - 1)).into(),
         });
-        r.run.plan_digest = Some(digest_of(&r));
+        r.run.plan_digest = Some(made_up_digest());
         r
     }
 
@@ -1680,7 +1687,7 @@ mod tests {
         );
 
         type Past = fn(&mut RunRecord);
-        let past_a_bound: [(&RunRecord, &str, Past); 24] = [
+        let past_a_bound: [(&RunRecord, &str, Past); 25] = [
             (&requests, "target id", |r| {
                 r.run.target.as_mut().unwrap().id.push('i')
             }),
@@ -1715,6 +1722,10 @@ mod tests {
             }),
             (&requests, "request body", |r| {
                 shown_requests(r).2[9].body.as_mut().unwrap().text.push('b')
+            }),
+            (&requests, "request credential header", |r| {
+                let credential = shown_requests(r).2[9].credential.as_mut().unwrap();
+                credential.header.push('c')
             }),
             (&requests, "outcome message", |r| {
                 r.run

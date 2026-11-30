@@ -10,8 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -30,12 +29,12 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::plugin::PluginState;
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
+    CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, Secret, SecretError, SecretSource,
 };
 use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Manifest, Plugin, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, HttpResponse, Item,
+    Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::ApiError;
 use smithagents_server::events::EventBus;
@@ -131,35 +130,77 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 
 // ---------------------------------------------------------------- the plugin
 
-/// The fixture plugin, counting its syncs. It answers a sync of `notes`
-/// with an empty page, and two actions of the tests' own: `long-refusal`
-/// refuses with over a megabyte of text, and `long-denial` plans a request
-/// whose header's name, of 4 KiB, the send refuses.
+/// The fixture plugin, counting its syncs and its plans. It answers a sync
+/// of `notes` with one record whose title is 300 characters, and actions
+/// of the tests' own: `long-refusal` refuses with over a megabyte of text;
+/// `long-denial` plans a request whose header's name, of 4 KiB, the send
+/// refuses; `ordered` plans a `POST` to `<url>/<record id>`, item-1 last
+/// of all (300 ms, the others 100 ms); `long-texts` plans a summary and a
+/// detail of 300 characters; `auth` answers `Auth`.
 struct Counting {
     syncs: AtomicUsize,
+    /// Plans asked for, and plans that ended (answered, failed or panicked).
+    plans: AtomicUsize,
+    plans_ended: AtomicUsize,
+    /// Plans being made now, and the most at any moment.
+    planning: AtomicUsize,
+    most_planning: AtomicUsize,
 }
 
-impl Plugin for Counting {
-    fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
-        self.syncs.fetch_add(1, Ordering::SeqCst);
-        if req.resource == "notes" {
-            return Ok(SyncPage {
-                upserts: Vec::new(),
-                deletes: Vec::new(),
-                next_cursor: None,
-                done: true,
-                snapshot_complete: false,
-            });
+/// Counts a plan's call out when it ends, however it ends.
+struct Planning<'a>(&'a Counting);
+
+impl Drop for Planning<'_> {
+    fn drop(&mut self) {
+        self.0.planning.fetch_sub(1, Ordering::SeqCst);
+        self.0.plans_ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Counting {
+    fn new() -> Counting {
+        Counting {
+            syncs: AtomicUsize::new(0),
+            plans: AtomicUsize::new(0),
+            plans_ended: AtomicUsize::new(0),
+            planning: AtomicUsize::new(0),
+            most_planning: AtomicUsize::new(0),
         }
-        Fixture.sync(host, req)
     }
 
-    fn plan_action(
-        &self,
-        host: &dyn HostApi,
-        req: ActionRequest,
-    ) -> Result<ActionPlan, PluginError> {
+    fn plan(&self, host: &dyn HostApi, req: ActionRequest) -> Result<ActionPlan, PluginError> {
+        let url = req.settings["url"].as_str().unwrap_or_default().to_owned();
+        let target = req
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let one_post = |summary: String, details: Vec<String>, url: String| ActionPlan {
+            summary,
+            details,
+            requests: vec![HttpRequest {
+                method: HttpMethod::Post,
+                url,
+                headers: Vec::new(),
+                body: Some(b"n".to_vec()),
+                auth: None,
+            }],
+            source_version: None,
+        };
         match req.action.as_str() {
+            "ordered" => {
+                let ms = if target == "item-1" { 300 } else { 100 };
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(one_post(
+                    format!("Note {target}"),
+                    Vec::new(),
+                    format!("{url}/{target}"),
+                ))
+            }
+            "long-texts" => Ok(one_post("s".repeat(300), vec!["d".repeat(300)], url)),
+            "auth" => Err(PluginError::Auth {
+                message: "the token was rejected".into(),
+            }),
             "long-refusal" => Err(PluginError::Refused {
                 message: long_text(),
             }),
@@ -177,6 +218,41 @@ impl Plugin for Counting {
             }),
             _ => Fixture.plan_action(host, req),
         }
+    }
+}
+
+impl Plugin for Counting {
+    fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        if req.resource == "notes" {
+            return Ok(SyncPage {
+                upserts: vec![Item {
+                    id: "note-1".into(),
+                    title: "t".repeat(300),
+                    url: None,
+                    updated_at: None,
+                    version: None,
+                    fields: json!({}),
+                }],
+                deletes: Vec::new(),
+                next_cursor: None,
+                done: true,
+                snapshot_complete: false,
+            });
+        }
+        Fixture.sync(host, req)
+    }
+
+    fn plan_action(
+        &self,
+        host: &dyn HostApi,
+        req: ActionRequest,
+    ) -> Result<ActionPlan, PluginError> {
+        self.plans.fetch_add(1, Ordering::SeqCst);
+        let now = self.planning.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_planning.fetch_max(now, Ordering::SeqCst);
+        let _ending = Planning(self);
+        self.plan(host, req)
     }
 
     fn complete_action(
@@ -262,6 +338,7 @@ inputs = [{text}]
         "panic",
         "long-refusal",
         "long-denial",
+        "auth",
     ] {
         toml.push_str(&format!(
             "\n[[actions]]\nid = \"{action}\"\nlabel = \"Do {action}\"\neffect = \"remote\"\n\
@@ -290,10 +367,45 @@ id = "own-note"
 label = "Note the plugin"
 effect = "remote"
 inputs = [{text}]
+
+[[actions]]
+id = "ordered"
+label = "Note in order"
+effect = "remote"
+applies_to = {{ resource = "items", scope = "selection" }}
+
+[[actions]]
+id = "long-texts"
+label = "Say a lot"
+effect = "remote"
+applies_to = {{ resource = "notes", scope = "row" }}
 "#
     ));
+    // A plugin whose one more action runs a command.
+    if id == COMMANDED {
+        toml.push_str(
+            r#"
+[[commands]]
+name = "fixture-cmd"
+label = "Fixture command"
+
+[[actions]]
+id = "run-command"
+label = "Run the command"
+effect = "remote"
+
+[actions.command]
+name = "fixture-cmd"
+args = ["note"]
+"#,
+        );
+    }
     Manifest::parse(&toml).unwrap()
 }
+
+/// The id of the plugin whose manifest also declares an action bound to a
+/// command, `run-command`.
+const COMMANDED: &str = "commanded";
 
 // ---------------------------------------------------------------- the log
 
@@ -337,18 +449,74 @@ type Spec = (&'static str, Duration);
 
 const FIXTURE: Spec = ("fixture", Duration::from_secs(60));
 
+/// The secrets the fixture's plugins resolve: `token` of each is [`TOKEN`].
+/// It counts how often it is told to forget a plugin's cached values, and
+/// panics on a `get` while `panics` is set.
+struct Secrets {
+    values: HashMap<(String, String), String>,
+    forgotten: AtomicUsize,
+    panics: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SecretSource for Secrets {
+    async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError> {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "the test's secret source panics"
+        );
+        let found = self.values.get(&(plugin.to_string(), key.to_string()));
+        Ok(found.map(|value| Secret::new(value.clone())))
+    }
+
+    fn forget(&self, _plugin: &PluginId) {
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// What a manager of the fixture is started from, the same again after a
+/// restart.
+struct Setup {
+    counting: Arc<Counting>,
+    secrets: Arc<Secrets>,
+    /// The wall time the manager reads; a test moves it.
+    now: Arc<Mutex<DateTime<Utc>>>,
+    plugins: Vec<Spec>,
+    /// How long the send waits for an answer.
+    http_timeout: Duration,
+    /// An empty folder: the only place the command finder searches.
+    scratch: TempDir,
+}
+
+impl Setup {
+    fn new(plugins: &[Spec], http_timeout: Duration) -> Setup {
+        Setup {
+            counting: Arc::new(Counting::new()),
+            secrets: Arc::new(Secrets {
+                values: plugins
+                    .iter()
+                    .map(|(id, _)| ((id.to_string(), "token".to_string()), TOKEN.to_string()))
+                    .collect(),
+                forgotten: AtomicUsize::new(0),
+                panics: AtomicBool::new(false),
+            }),
+            now: Arc::new(Mutex::new(
+                "2026-11-30T09:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+            )),
+            plugins: plugins.to_vec(),
+            http_timeout,
+            scratch: TempDir::new().unwrap(),
+        }
+    }
+}
+
 struct Fx {
     store: Store,
     bus: EventBus,
     manager: PluginManager,
     server: Server,
     events: Mutex<broadcast::Receiver<Event>>,
-    counting: Arc<Counting>,
-    /// The wall time the manager reads; a test moves it.
-    now: Arc<Mutex<DateTime<Utc>>>,
-    plugins: Vec<Spec>,
-    /// An empty folder: the only place the command finder searches.
-    scratch: TempDir,
+    setup: Setup,
 }
 
 async fn fixture() -> Fx {
@@ -358,28 +526,24 @@ async fn fixture() -> Fx {
 /// The fixture over `store`, with `plugins`, each set up and its records
 /// synced.
 async fn fixture_on(store: Store, plugins: &[Spec]) -> Fx {
+    fixture_with(store, plugins, HttpPolicy::default().timeout).await
+}
+
+/// [`fixture_on`], the send waiting `http_timeout` for an answer.
+async fn fixture_with(store: Store, plugins: &[Spec], http_timeout: Duration) -> Fx {
     captured_log();
     let server = Server::start().await;
     let bus = EventBus::new(4096);
     let events = Mutex::new(bus.subscribe(None).unwrap().live);
-    let now = Arc::new(Mutex::new(
-        "2026-11-30T09:00:00Z".parse::<DateTime<Utc>>().unwrap(),
-    ));
-    let counting = Arc::new(Counting {
-        syncs: AtomicUsize::new(0),
-    });
-    let scratch = TempDir::new().unwrap();
-    let manager = start(&store, &bus, &counting, &now, plugins, scratch.path()).await;
+    let setup = Setup::new(plugins, http_timeout);
+    let manager = start(&store, &bus, &setup).await;
     let fx = Fx {
         store,
         bus,
         manager,
         server,
         events,
-        counting,
-        now,
-        plugins: plugins.to_vec(),
-        scratch,
+        setup,
     };
     for (id, _) in plugins {
         fx.manager
@@ -392,20 +556,14 @@ async fn fixture_on(store: Store, plugins: &[Spec]) -> Fx {
 }
 
 /// A manager over `store` with the fixture's plugins, each over a
-/// `LinkedRuntime` of `counting` with its call timeout.
-async fn start(
-    store: &Store,
-    bus: &EventBus,
-    counting: &Arc<Counting>,
-    now: &Arc<Mutex<DateTime<Utc>>>,
-    plugins: &[Spec],
-    scratch: &Path,
-) -> PluginManager {
-    let loaded = plugins
+/// `LinkedRuntime` of `setup.counting` with its call timeout.
+async fn start(store: &Store, bus: &EventBus, setup: &Setup) -> PluginManager {
+    let loaded = setup
+        .plugins
         .iter()
         .map(|(id, timeout)| {
             let runtime: Arc<dyn PluginRuntime> =
-                Arc::new(LinkedRuntime::new(counting.clone(), *timeout));
+                Arc::new(LinkedRuntime::new(setup.counting.clone(), *timeout));
             LoadedPlugin {
                 manifest: manifest(id),
                 origin: Origin::Builtin,
@@ -415,26 +573,21 @@ async fn start(
             }
         })
         .collect();
-    let secrets = StaticSecrets(
-        plugins
-            .iter()
-            .map(|(id, _)| ((id.to_string(), "token".to_string()), TOKEN.to_string()))
-            .collect(),
-    );
     let cfg = ManagerConfig {
         http: HttpPolicy {
             allow_insecure_loopback: true,
+            timeout: setup.http_timeout,
             ..HttpPolicy::default()
         },
-        commands: CommandFinder::new(vec![scratch.to_path_buf()]),
+        commands: CommandFinder::new(vec![setup.scratch.path().to_path_buf()]),
         ..ManagerConfig::default()
     };
-    let now = Arc::clone(now);
+    let now = Arc::clone(&setup.now);
     let clock: WallClock = Arc::new(move || *now.lock().unwrap());
     PluginManager::start_with_clock(
         store.clone(),
         bus.clone(),
-        Arc::new(secrets),
+        setup.secrets.clone(),
         loaded,
         cfg,
         clock,
@@ -446,7 +599,7 @@ async fn start(
 impl Fx {
     /// Every plugin's `items` synced: six records, `item-1` to `item-6`.
     async fn sync_items(&self) {
-        for (id, _) in &self.plugins {
+        for (id, _) in &self.setup.plugins {
             // A sync may be running already: new settings made it due.
             match self.manager.sync_now(id, "items").await {
                 Ok(()) | Err(ManagerError::Busy) => {}
@@ -454,7 +607,7 @@ impl Fx {
             }
         }
         self.manager.run_due().await;
-        for (id, _) in &self.plugins {
+        for (id, _) in &self.setup.plugins {
             let status = self.manager.get(id).await.unwrap();
             let items = status.resources.iter().find(|r| r.kind == "items").unwrap();
             assert_eq!(items.item_count, 6, "{id}");
@@ -518,12 +671,12 @@ impl Fx {
     }
 
     fn syncs(&self) -> usize {
-        self.counting.syncs.load(Ordering::SeqCst)
+        self.setup.counting.syncs.load(Ordering::SeqCst)
     }
 
     /// Moves the manager's wall clock on by `secs`.
     fn advance(&self, secs: i64) -> DateTime<Utc> {
-        let mut now = self.now.lock().unwrap();
+        let mut now = self.setup.now.lock().unwrap();
         *now += TimeDelta::seconds(secs);
         *now
     }
@@ -542,15 +695,7 @@ impl Fx {
     /// A new manager over the same store, as after the daemon restarted.
     async fn restart(&mut self) {
         self.manager.shutdown().await;
-        self.manager = start(
-            &self.store,
-            &self.bus,
-            &self.counting,
-            &self.now,
-            &self.plugins,
-            self.scratch.path(),
-        )
-        .await;
+        self.manager = start(&self.store, &self.bus, &self.setup).await;
     }
 }
 
@@ -889,6 +1034,168 @@ async fn every_error_a_start_composes_is_one_bounded_line() {
         );
     }
     assert!(fx.server.methods().is_empty());
+}
+
+#[tokio::test]
+async fn auth_at_a_first_plan_forgets_the_plugins_cached_secrets() {
+    let fx = fixture().await;
+    let forgotten = fx.setup.secrets.forgotten.load(Ordering::SeqCst);
+    let run = fx.run_of("auth", "item-1").await;
+    assert_eq!(
+        (run.state, run.error.as_deref()),
+        (RunState::Failed, Some("auth: the token was rejected"))
+    );
+    assert_eq!(
+        fx.setup.secrets.forgotten.load(Ordering::SeqCst),
+        forgotten + 1
+    );
+    // Any other failure forgets nothing.
+    fx.run_of("panic", "item-2").await;
+    assert_eq!(
+        fx.setup.secrets.forgotten.load(Ordering::SeqCst),
+        forgotten + 1
+    );
+}
+
+#[tokio::test]
+async fn an_action_bound_to_a_command_is_not_planned_by_the_plugins_code() {
+    captured_log();
+    let store = Store::open_in_memory().await.unwrap();
+    let bus = EventBus::new(64);
+    let setup = Setup::new(
+        &[(COMMANDED, Duration::from_secs(60))],
+        Duration::from_secs(5),
+    );
+    let manager = start(&store, &bus, &setup).await;
+    // An address nothing listens on: nothing is planned or sent anyway.
+    manager
+        .set_settings(COMMANDED, json!({"url": "http://127.0.0.1:9/note"}))
+        .await
+        .unwrap();
+    let req = StartRunsRequest {
+        resource: None,
+        targets: Vec::new(),
+        inputs: json!({}),
+    };
+    let run = manager
+        .start_runs(COMMANDED, "run-command", req)
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    assert_eq!(
+        (run.state, run.error.as_deref(), &run.plan),
+        (
+            RunState::Failed,
+            Some("this action runs a command, which this build does not carry out yet; nothing was run"),
+            &None
+        )
+    );
+    assert_eq!(
+        setup.counting.plans.load(Ordering::SeqCst),
+        0,
+        "never planned"
+    );
+    manager.shutdown().await;
+}
+
+// ---------------------------------------------------------------- planning
+
+#[tokio::test]
+async fn a_start_whose_caller_gives_up_runs_to_its_end_and_holds_its_record() {
+    let fx = fixture().await;
+    // `slow-note` plans for 300 ms; its caller waits 50.
+    let given_up = tokio::time::timeout(
+        Duration::from_millis(50),
+        fx.start("slow-note", &["item-1"], json!({"text": "late"})),
+    )
+    .await;
+    assert!(given_up.is_err(), "the caller gave up mid-plan");
+    // The start goes on: its record is held while it plans...
+    assert!(matches!(
+        fx.start("slow-note", &["item-1"], json!({"text": "again"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
+    // ...and its run is stored as proposed once the plan came.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let run = loop {
+        if let Some(run) = fx.runs().await.pop() {
+            break run;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never stored");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!((run.state, run.awaits_decision), (RunState::Proposed, true));
+    let counting = &fx.setup.counting;
+    assert_eq!(
+        (
+            counting.plans.load(Ordering::SeqCst),
+            counting.plans_ended.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "the plugin's call ran to its end"
+    );
+    assert!(matches!(
+        fx.start("slow-note", &["item-1"], json!({"text": "again"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
+}
+
+#[tokio::test]
+async fn a_batchs_plans_belong_to_their_own_targets() {
+    let fx = fixture().await;
+    // item-1's plan ends after item-2's.
+    let batch = fx
+        .start("ordered", &["item-1", "item-2"], json!({}))
+        .await
+        .unwrap();
+    for (run, id) in batch.runs.iter().zip(["item-1", "item-2"]) {
+        assert_eq!(run.target.as_ref().unwrap().id, id);
+        let Some(RunPlan::Requests {
+            summary, requests, ..
+        }) = &run.plan
+        else {
+            panic!("{run:?}")
+        };
+        assert_eq!(summary, &format!("Note {id}"));
+        assert_eq!(requests[0].path, format!("/note/{id}"));
+    }
+}
+
+#[tokio::test]
+async fn never_more_than_four_plans_at_once() {
+    let fx = fixture().await;
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"];
+    let batch = fx.start("ordered", &ids, json!({})).await.unwrap();
+    assert!(batch.runs.iter().all(|run| run.state == RunState::Proposed));
+    let counting = &fx.setup.counting;
+    assert_eq!(counting.plans.load(Ordering::SeqCst), 6);
+    assert_eq!(counting.most_planning.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_summary_a_detail_and_a_title_are_shown_as_lines_of_200_characters() {
+    let fx = fixture().await;
+    let run = fx
+        .start("long-texts", &["note-1"], json!({}))
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    let Some(RunPlan::Requests {
+        summary, details, ..
+    }) = &run.plan
+    else {
+        panic!("{run:?}")
+    };
+    let title = &run.target.as_ref().unwrap().title;
+    for shown in [summary, &details[0], title] {
+        assert_eq!(shown.chars().count(), 200, "{shown}");
+        assert!(shown.ends_with(ELLIPSIS), "{shown}");
+    }
+    assert_eq!(fx.manager.action_run(run.id).await.unwrap().plan, run.plan);
 }
 
 #[tokio::test]
@@ -1253,6 +1560,18 @@ async fn a_start_is_refused_before_anything_is_planned() {
     fx.manager.set_enabled("fixture", false).await.unwrap();
     assert!(matches!(
         start("fixture", "note", None, ids(&["item-1"]), text()).await,
+        Err(ManagerError::Disabled)
+    ));
+    // The plugin is asked about before the records are: bad ones too.
+    assert!(matches!(
+        start(
+            "fixture",
+            "checked-note",
+            None,
+            ids(&["item-1", "item-1"]),
+            json!({})
+        )
+        .await,
         Err(ManagerError::Disabled)
     ));
     fx.manager.set_enabled("fixture", true).await.unwrap();
