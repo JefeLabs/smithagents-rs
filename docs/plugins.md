@@ -704,6 +704,62 @@ password, and no space, [hidden character](#the-manifest) or backslash, in
 at most 4,096 characters. What opens is the very text the link shows,
 in the system's browser. Anything else is drawn as text and opens nothing.
 
+**Host actions.** Under a record's fields and `Other fields`, the detail has
+a row of what the app itself can do with the record; a record of a resource
+with no shape the daemon knows offers none. Opening the record's address is
+not one of them: it is the detail's link (**What opens**). Each action is a
+button that asks first, in the app's own sentences, which hold of the record
+only its reference (when it is a short token: at most 32 characters and no
+white space) and the plugin's name, and do not say who wrote it. `Cancel`
+has the focus and is what Enter does; only the question's other button goes
+ahead, for what the question named. While one request waits, every action's
+button is disabled. What was made opens while the detail still shows its
+record (the intent in the Intents pane, the agent's chat); otherwise a
+notification says where it is. A refusal, no answer within the app's
+command timeout, or a connection that drops while it waits, is a
+notification.
+
+**Create an intent from this…** A record of a resource whose shape is
+`ticket` offers it. Its question says that the ticket comes from the plugin
+and may have been written by someone else, and that creating the intent
+starts polishing: a model reads the ticket's title and body, and the
+repository, to draft it. `Create intent` asks the daemon to make the intent
+from the record it stored, as **An intent from a ticket** (under
+[the API](#the-api)) says: the seed is the record's reference and title,
+its body and its address; the intent goes to the source repository whose
+`origin` names the record's repository, else to the repository the app
+would preselect for a new intent; and its `origin` is
+`{"record": {"plugin_id", "resource", "id"}}`.
+
+**Start an agent from this branch…** A record with a `repository` and a
+`branch`, such as a pull request or a branch, offers it once the daemon has
+said, for that record, that a source repository of this Workspace whose
+`origin` names the record's repository has a local branch of exactly that
+name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a
+remote-tracking branch or a commit id. It asks first. Starting makes an idle
+agent on a new branch, `agent/<name>-<id>`, cut from that branch's commit in
+a new worktree on this computer; the branch itself does not move. Nothing is
+fetched: a partial clone that lacks some of the branch's files is refused,
+and you fetch the branch yourself. The checkout runs no git hook on the
+branch's files, from the hooks folder or from git's configuration, and
+starts no file-system monitor; when the daemon cannot be sure that no hook
+would run, the start is refused: update git and try again, or check the
+branch out yourself and start an agent from it. (On git 2.54 and later,
+making the agent's branch, or taking it back after a failure, can run a
+`reference-transaction` hook of yours in the repository, given only that
+branch's name and commit ids, with none of the branch's files present.) Git
+LFS files stay pointers until you or the agent run `git lfs pull`. Your
+other git filters that the branch's `.gitattributes` selects still run on
+its files, each given a file's content, and so do git's own conversions. A
+start that is refused or fails leaves nothing of the agent behind: no agent,
+no worktree and no new branch. No message is sent, so the agent program does
+not run and nothing is spent. Once you send the agent a message, the agent
+program runs in that checkout with its permissions bypassed, as every
+agent's does, and reads the branch's own instruction and settings files,
+which the branch's author wrote: with Claude Code, its `CLAUDE.md` files,
+and its `.claude/settings.json`, whose hooks run commands, and `.mcp.json`,
+whose servers it starts. The agent runs on the program a new agent gets.
+
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
 chip, a filter's text and a title are drawn on one line, with each
 [hidden character](#the-manifest) made a space and each run of white space
@@ -1557,6 +1613,8 @@ The routes are on the daemon's loopback port, with the header
 | `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
 | `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
+| `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this Workspace a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
+| `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base`, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched`, `checkout_not_safe`, and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. |
 
 **Listing items.** The items route takes:
 
@@ -2171,8 +2229,8 @@ Be aware before relying on these; they do not exist today.
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
 - Actions: a plugin's writes, with proposals, approval, conflict detection
-  and audit, and the host's own actions on records of a shape. During a sync
-  a plugin can only read, and `POST` and friends are refused.
+  and audit. During a sync a plugin can only read, and `POST` and friends
+  are refused.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

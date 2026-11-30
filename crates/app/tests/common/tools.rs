@@ -13,6 +13,8 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_app::link::{IntentAnswer, LinkError, ToolCommands};
 use smithagents_client::{ClientError, PluginItemsParams};
+use smithagents_core::agent::{Agent, RepoMatch};
+use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{Intent, RecordIntentRequest};
 use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, ItemsPage, PluginState, PluginStatus,
@@ -438,24 +440,38 @@ pub enum ToolCall {
     },
     /// An intent asked for from a record.
     RecordIntent(RecordIntentRequest),
+    /// Which source repository has a record's repository and branch.
+    RepoMatch {
+        repository: String,
+        branch: String,
+    },
+    /// An agent asked for on a new branch cut from `base`.
+    AgentFromBranch {
+        repo_id: RepoId,
+        base: String,
+    },
 }
 
 type IconReply = Result<(Vec<u8>, String), LinkError>;
 
-/// Tool commands that record each call in `calls`. An items, a values or a
-/// record intent call waits until the test answers it
+/// Tool commands that record each call in `calls`. An items, a values, a
+/// record intent, a match or an agent call waits until the test answers it
 /// ([`FakeTools::answer_items`], [`FakeTools::answer_values`],
-/// [`FakeTools::answer_intent`], the oldest call first), or forever; an icon
+/// [`FakeTools::answer_intent`], [`FakeTools::answer_match`],
+/// [`FakeTools::answer_agent`], the oldest call first), or forever; an icon
 /// call answers at once with what [`FakeTools::set_icon`] gave for its tool,
-/// every time, else the daemon's `icon_not_found`. A record intent's answer
-/// reaches only the caller: the model learns of it when the test dispatches
-/// `Action::IntentUpserted`, as the link would.
+/// every time, else the daemon's `icon_not_found`. A record intent's or an
+/// agent's answer reaches only the caller: the model learns of it when the
+/// test dispatches `Action::IntentUpserted` or the `agent_created` event, as
+/// the link would.
 #[derive(Default)]
 pub struct FakeTools {
     pub calls: RefCell<Vec<ToolCall>>,
     items: RefCell<VecDeque<oneshot::Sender<Result<ItemsPage, LinkError>>>>,
     values: RefCell<VecDeque<oneshot::Sender<Result<ValuesPage, LinkError>>>>,
     intents: RefCell<VecDeque<oneshot::Sender<Result<Intent, LinkError>>>>,
+    matches: RefCell<VecDeque<oneshot::Sender<Result<RepoMatch, LinkError>>>>,
+    agents: RefCell<VecDeque<oneshot::Sender<Result<Agent, LinkError>>>>,
     /// By the tool's full id (`github:issues`).
     icons: RefCell<HashMap<String, IconReply>>,
 }
@@ -478,6 +494,38 @@ impl FakeTools {
             .iter()
             .filter_map(|call| match call {
                 ToolCall::RecordIntent(request) => Some(request.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answers the oldest match call still waiting.
+    pub fn answer_match(&self, result: Result<RepoMatch, LinkError>) {
+        let sender = self
+            .matches
+            .borrow_mut()
+            .pop_front()
+            .expect("a match call waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// Answers the oldest agent call still waiting.
+    pub fn answer_agent(&self, result: Result<Agent, LinkError>) {
+        let sender = self
+            .agents
+            .borrow_mut()
+            .pop_front()
+            .expect("an agent call waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// The repository and the base of each agent call, in order.
+    pub fn agent_starts(&self) -> Vec<(RepoId, String)> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                ToolCall::AgentFromBranch { repo_id, base } => Some((*repo_id, base.clone())),
                 _ => None,
             })
             .collect()
@@ -622,5 +670,29 @@ impl ToolCommands for FakeTools {
             .borrow_mut()
             .push(ToolCall::RecordIntent(request));
         waiting(&self.intents)
+    }
+
+    fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>> {
+        self.calls.borrow_mut().push(ToolCall::RepoMatch {
+            repository: repository.to_owned(),
+            branch: branch.to_owned(),
+        });
+        waiting(&self.matches)
+    }
+
+    fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+        self.calls.borrow_mut().push(ToolCall::AgentFromBranch {
+            repo_id,
+            base: base.to_owned(),
+        });
+        waiting(&self.agents)
     }
 }

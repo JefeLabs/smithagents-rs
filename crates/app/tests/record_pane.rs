@@ -13,6 +13,14 @@
 //! intent while its record is still shown, and a refusal or no answer is a
 //! notification. All of it from the keyboard too.
 //!
+//! A record with a repository and a branch offers "Start an agent from this
+//! branch…" once the daemon has said, for that record as it is shown, that
+//! a source repository has that local branch: one read per record shown, and
+//! a failed or slow one draws no button. It asks first, and "Start agent"
+//! sends one start, for the record, branch and repository the question
+//! named; the agent's chat opens while its record is still shown, and a
+//! refusal or no answer says what to do.
+//!
 //! Every shell here is offline, its tool commands a [`FakeTools`] and its
 //! clock fixed at noon UTC; the GitHub plugin's records changed at
 //! `ITEM_TIME`, 9:00 AM.
@@ -30,7 +38,7 @@ use common::intents::{intent, model_with};
 use common::tools::{
     github_status, item, page, right_tool_status, with_state, FakeTools, ToolCall,
 };
-use common::ui::open_shell_options;
+use common::ui::{agent, fake_connection, open_shell_options};
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::WindowExt as _;
@@ -44,7 +52,8 @@ use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::record_actions_vm::{
-    host_action_id, HostAction, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT, INTENT_CREATED_TEXT,
+    host_action_id, HostAction, AGENT_STARTED_TEXT, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT,
+    INTENT_CREATED_TEXT, START_AGENT_LABEL, START_AGENT_SILENT_TEXT,
 };
 use smithagents_app::shell::{Shell, ShellOptions, RECORD_PANEL};
 use smithagents_app::shell_state::{Clock, RightView, SelectedRecord, ShellState};
@@ -55,12 +64,13 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{
     record_field_id, record_link_id, CREATE_INTENT_CANCEL_ID, CREATE_INTENT_CONFIRM_ID,
     CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, RECORD_ACTIONS_ID, RECORD_NOTICE_ID,
-    RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID, RECORD_TITLE_ID,
+    RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID, RECORD_TITLE_ID, START_AGENT_CANCEL_ID,
+    START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID, START_AGENT_TITLE_ID,
 };
 use smithagents_app::views::settings::SETTINGS_TITLE_ID;
 use smithagents_app::views::tool_table::disclosure_id;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
-use smithagents_core::agent::{Repo, SourceControl};
+use smithagents_core::agent::{Agent, Repo, RepoMatch, SourceControl};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{Intent, IntentOrigin, IntentState, Phase, RecordIntentRequest};
@@ -860,9 +870,9 @@ fn drop_panel(value: &mut Value, name: &str) -> bool {
 // ---- Create an intent from this… --------------------------------------------
 
 /// What the question says for issue #7 of the GitHub plugin.
-const QUESTION_7: &str = "Ticket #7 was written by its author on GitHub, not by you. Creating \
-     the intent starts polishing: a model reads the ticket's title and body, and the repository, \
-     to draft it. Nothing else starts: no agent runs until you start one.";
+const QUESTION_7: &str = "Ticket #7 comes from GitHub and may have been written by someone else. \
+     Creating the intent starts polishing: a model reads the ticket's title and body, and the \
+     repository, to draft it. Nothing else starts: no agent runs until you start one.";
 
 /// "Create an intent from this…".
 fn create_button() -> ElementId {
@@ -1027,9 +1037,9 @@ fn creating_an_intent_from_a_ticket_asks_first(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
         Some(
-            "Ticket #7 was written by its author on GitHub, not by you. Creating the intent \
-             starts polishing: a model reads the ticket's title and body, and the repository, \
-             to draft it. Nothing else starts: no agent runs until you start one."
+            "Ticket #7 comes from GitHub and may have been written by someone else. Creating \
+             the intent starts polishing: a model reads the ticket's title and body, and the \
+             repository, to draft it. Nothing else starts: no agent runs until you start one."
         )
     );
     assert_eq!(
@@ -1696,4 +1706,779 @@ fn a_create_without_a_link_says_so_and_leaves_nothing_disabled(cx: &mut TestAppC
     assert!(!dialog_open(cx, window));
     assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
     assert_eq!(disabled(cx, window, create_button()), Some(false));
+}
+
+// ---- Start an agent from this branch… ---------------------------------------
+
+/// "Start an agent from this branch…".
+fn start_button() -> ElementId {
+    host_action_id(&HostAction::StartAgent {
+        repository: String::new(),
+        branch: String::new(),
+    })
+}
+
+/// Pull request #`n` of `octo/alpha`, from the branch `branch`.
+fn pull(n: u64, branch: &str) -> ResourceItem {
+    item(
+        &format!("github.com/octo/alpha#{n}"),
+        &format!("Pull request {n}"),
+        json!({
+            "repository": "github.com/octo/alpha",
+            "reference": format!("#{n}"),
+            "status": "open",
+            "author": "octo",
+            "branch": branch,
+            "base_branch": "main",
+        }),
+    )
+}
+
+/// `record` as a newer sync brings it.
+fn newer(mut record: ResourceItem) -> ResourceItem {
+    record.synced_at += TimeDelta::minutes(5);
+    record
+}
+
+/// Pull request #`n` as the table selects it.
+fn selected_pull(n: u64, branch: &str) -> SelectedRecord {
+    SelectedRecord {
+        tool_id: "github:pulls".into(),
+        plugin_id: "github".into(),
+        resource: "pull_request".into(),
+        item: pull(n, branch),
+    }
+}
+
+/// The repository and the branch of each match asked, in order.
+fn matches_asked(tools: &FakeTools) -> Vec<(String, String)> {
+    tools
+        .calls
+        .borrow()
+        .iter()
+        .filter_map(|call| match call {
+            ToolCall::RepoMatch { repository, branch } => {
+                Some((repository.clone(), branch.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A match of `octo/alpha`'s `branch`, as `matches_asked` lists it.
+fn alpha_branch(branch: &str) -> (String, String) {
+    ("github.com/octo/alpha".to_owned(), branch.to_owned())
+}
+
+/// What the daemon answers when the source repository `repo` has the
+/// branch.
+fn found(repo: RepoId) -> RepoMatch {
+    RepoMatch {
+        repo_id: Some(repo),
+        branch_exists: true,
+    }
+}
+
+/// What the start's question says for pull request #7 of the GitHub plugin.
+const START_QUESTION_7: &str = "The branch of pull request #7 comes from GitHub and may hold \
+     files someone else wrote. Starting checks the branch's files out into a new worktree on \
+     this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs \
+     until you send it a message. Once you do, the branch's own files can instruct the agent \
+     and run commands on this computer.";
+
+/// A shell from `options` with the GitHub plugin's pull requests open, #7
+/// from `branch` and #8 from `other` listed, and #7's detail on screen: its
+/// match is asked, and not answered.
+fn pull_shown(cx: &mut TestAppContext, branch: &str, options: ShellOptions) -> Opened {
+    let opened = open_with(cx, options);
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:pulls");
+    opened
+        .tools
+        .answer_items(Ok(page(vec![pull(7, branch), pull(8, "other")], None)));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    assert_eq!(matches_asked(&opened.tools), [alpha_branch(branch)]);
+    opened
+}
+
+/// [`pull_shown`], its match answered: the repository `repo` has the
+/// branch, and the button shows.
+fn start_offered(cx: &mut TestAppContext, branch: &str, options: ShellOptions) -> (Opened, RepoId) {
+    let opened = pull_shown(cx, branch, options);
+    let repo = RepoId::new();
+    opened.tools.answer_match(Ok(found(repo)));
+    frame(cx, opened.window);
+    assert_eq!(
+        label_of(cx, opened.window, start_button()).as_deref(),
+        Some(START_AGENT_LABEL)
+    );
+    (opened, repo)
+}
+
+/// Presses "Start an agent from this branch…", then the question's "Start
+/// agent".
+fn start_agent(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, start_button());
+    assert!(dialog_open(cx, window));
+    click(cx, window, START_AGENT_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+}
+
+/// The agent `name` the daemon starts in `repo`.
+fn started(name: &str, repo: RepoId) -> Agent {
+    let mut made = agent(name);
+    made.repo_id = repo;
+    made
+}
+
+/// The daemon's `agent_created` event for `made`, numbered `seq`.
+fn agent_created(cx: &mut TestAppContext, opened: &Opened, made: &Agent, seq: u64) {
+    dispatch(
+        cx,
+        opened,
+        Action::Event(Event {
+            seq,
+            at: made.created_at,
+            kind: EventKind::AgentCreated(made.clone()),
+        }),
+    );
+}
+
+fn status_text(cx: &mut TestAppContext, opened: &Opened) -> Option<String> {
+    opened
+        .state
+        .read_with(cx, |state, _| state.status_message().map(|m| m.text))
+}
+
+/// Whether the chat of `made` is open, the active tab, and its agent
+/// selected.
+fn chat_open(cx: &mut TestAppContext, opened: &Opened, made: &Agent) -> bool {
+    opened.state.read_with(cx, |state, _| {
+        let model = state.model();
+        model.tabs().contains(&made.id)
+            && model.active_tab() == Some(made.id)
+            && model.selected() == Some(made.id)
+    })
+}
+
+fn tab_open(cx: &mut TestAppContext, opened: &Opened, made: &Agent) -> bool {
+    opened
+        .state
+        .read_with(cx, |state, _| state.model().tabs().contains(&made.id))
+}
+
+#[gpui_kit::test]
+fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestAppContext) {
+    let opened = open_with(
+        cx,
+        ShellOptions {
+            command_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    );
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:repos");
+    let (window, tools) = (opened.window, opened.tools.clone());
+    let alpha = item(
+        "github.com/octo/alpha",
+        "octo/alpha",
+        json!({"repository": "github.com/octo/alpha", "default_branch": "main", "stars": 5}),
+    );
+    tools.answer_items(Ok(page(vec![alpha], None)));
+    frame(cx, window);
+    click(cx, window, disclosure_id(0));
+    let branch = |name: &str| {
+        item(
+            &format!("github.com/octo/alpha@{name}"),
+            if name.is_empty() { "unnamed" } else { name },
+            json!({"repository": "github.com/octo/alpha", "branch": name, "commit": "abc1234"}),
+        )
+    };
+    tools.answer_items(Ok(page(vec![branch("feat/x"), branch("")], None)));
+    frame(cx, window);
+
+    // Its branch feat/x shown: one match asked, and no button yet.
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("feat/x"));
+    assert_eq!(matches_asked(&tools), [alpha_branch("feat/x")]);
+    assert!(!drawn(cx, window, start_button()));
+    assert!(!drawn(cx, window, RECORD_ACTIONS_ID));
+    // A source repository has it: the button.
+    tools.answer_match(Ok(found(RepoId::new())));
+    frame(cx, window);
+    with_window(cx, window, |window, _| {
+        let buttons = window
+            .within(RECORD_ACTIONS_ID)
+            .find_all_by_role(Role::Button);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label(), Some(START_AGENT_LABEL));
+    });
+    // The same record shown again (Settings, then its row): nothing asked
+    // again, and the button is there.
+    click(cx, window, RailEntry::Settings.element_id());
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert!(drawn(cx, window, start_button()));
+    assert_eq!(matches_asked(&tools).len(), 1);
+
+    // Shown anew (the repository's record, which asks nothing, then the
+    // branch), with each answer that draws no button: no repository, no
+    // such local branch, a failure, no answer in the command timeout. None
+    // says anything, and none is asked again while the record stays.
+    let not_here = [
+        Some(Ok(RepoMatch {
+            repo_id: None,
+            branch_exists: false,
+        })),
+        Some(Ok(RepoMatch {
+            repo_id: Some(RepoId::new()),
+            branch_exists: false,
+        })),
+        Some(Err(FakeTools::api_error(
+            400,
+            "bad_request",
+            "`branch` is at most 1024 bytes",
+        ))),
+        None,
+    ];
+    for (n, answer) in not_here.into_iter().enumerate() {
+        click(cx, window, "table-cell-0:1");
+        assert_eq!(title(cx, &opened).as_deref(), Some("octo/alpha"));
+        assert_eq!(
+            matches_asked(&tools).len(),
+            n + 1,
+            "the repository asks nothing"
+        );
+        click(cx, window, "table-cell-1:1");
+        assert_eq!(matches_asked(&tools).len(), n + 2, "asked again");
+        assert!(!drawn(cx, window, start_button()));
+        match answer {
+            Some(answer) => tools.answer_match(answer),
+            None => {
+                cx.executor().advance_clock(Duration::from_secs(6));
+                // A late answer is never used.
+                tools.answer_match(Ok(found(RepoId::new())));
+            }
+        }
+        frame(cx, window);
+        assert!(!drawn(cx, window, start_button()), "case {n}");
+        assert!(!drawn(cx, window, RECORD_ACTIONS_ID), "case {n}");
+        assert_eq!(notice(cx, window), None, "case {n}");
+        frame(cx, window);
+        assert_eq!(matches_asked(&tools).len(), n + 2, "case {n}: asked once");
+    }
+
+    // A branch whose name is empty offers nothing, and asks nothing.
+    click(cx, window, "table-cell-2:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("unnamed"));
+    assert_eq!(matches_asked(&tools).len(), 5);
+    assert!(!drawn(cx, window, RECORD_ACTIONS_ID));
+
+    // An issue's detail asks no match.
+    open_tool(cx, &opened, "github:issues");
+    tools.answer_items(Ok(page(vec![issue(7, "Crash on save")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    assert!(drawn(cx, window, create_button()));
+    assert!(!drawn(cx, window, start_button()));
+    assert_eq!(matches_asked(&tools).len(), 5);
+}
+
+#[gpui_kit::test]
+fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext) {
+    let (opened, repo) = start_offered(cx, "fix-save", ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+
+    // Pressed: the question, and nothing sent.
+    click(cx, window, start_button());
+    assert!(dialog_open(cx, window));
+    assert_eq!(
+        label_of(cx, window, START_AGENT_TITLE_ID).as_deref(),
+        Some("Start an agent from this branch?")
+    );
+    assert_eq!(
+        label_of(cx, window, START_AGENT_DESCRIPTION_ID).as_deref(),
+        Some(
+            "The branch of pull request #7 comes from GitHub and may hold files someone else \
+             wrote. Starting checks the branch's files out into a new worktree on this \
+             computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs \
+             until you send it a message. Once you do, the branch's own files can instruct the \
+             agent and run commands on this computer."
+        )
+    );
+    assert_eq!(
+        label_of(cx, window, START_AGENT_CANCEL_ID).as_deref(),
+        Some("Cancel")
+    );
+    assert_eq!(
+        label_of(cx, window, START_AGENT_CONFIRM_ID).as_deref(),
+        Some("Start agent")
+    );
+    assert!(
+        is_focused(cx, window, START_AGENT_CANCEL_ID),
+        "Cancel is the default"
+    );
+    with_window(cx, window, |window, _| {
+        assert_eq!(window.find_all_by_role(Role::AlertDialog).len(), 1);
+        for id in [START_AGENT_TITLE_ID, START_AGENT_DESCRIPTION_ID] {
+            assert_eq!(window.find(id).role(), Some(Role::Label), "{id}");
+        }
+        for id in [START_AGENT_CANCEL_ID, START_AGENT_CONFIRM_ID] {
+            assert_eq!(window.find(id).role(), Some(Role::Button), "{id}");
+        }
+    });
+    assert!(tools.agent_starts().is_empty(), "nothing sent on the press");
+
+    // Enter closes it, even with the focus moved to Start agent by Tab;
+    // Cancel, Escape and the window closing its dialogs close it too.
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window), "Enter is Cancel");
+    assert!(tools.agent_starts().is_empty());
+    click(cx, window, start_button());
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, START_AGENT_CONFIRM_ID));
+    press(cx, window, "enter");
+    assert!(
+        !dialog_open(cx, window),
+        "Enter is Cancel on Start agent too"
+    );
+    assert!(tools.agent_starts().is_empty());
+    click(cx, window, start_button());
+    click(cx, window, START_AGENT_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+    assert!(tools.agent_starts().is_empty());
+    click(cx, window, start_button());
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    assert!(tools.agent_starts().is_empty());
+    click(cx, window, start_button());
+    with_window(cx, window, |window, cx| window.close_dialog(cx));
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    click(cx, window, start_button());
+    with_window(cx, window, |window, cx| window.close_all_dialogs(cx));
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert!(
+        tools
+            .calls
+            .borrow()
+            .iter()
+            .all(|call| !matches!(call, ToolCall::AgentFromBranch { .. })),
+        "each time, nothing sent"
+    );
+
+    // Pressed again; while it is open a newer copy of #7 arrives whose
+    // branch is "other", and the selection moves to #8: the question keeps
+    // what it asked, and Start agent sends exactly one start, for what it
+    // named.
+    click(cx, window, start_button());
+    opened.state.update(cx, |state, cx| {
+        state.refresh_selected("github", "pull_request", &newer(pull(7, "other")), cx)
+    });
+    frame(cx, window);
+    opened.state.update(cx, |state, cx| {
+        state.select_record(selected_pull(8, "other"), cx)
+    });
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+    assert_eq!(
+        label_of(cx, window, START_AGENT_DESCRIPTION_ID).as_deref(),
+        Some(START_QUESTION_7)
+    );
+    click(cx, window, START_AGENT_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.agent_starts(), [(repo, "fix-save".to_owned())]);
+
+    // #8's own match answered, its button is drawn, and disabled while #7's
+    // start waits: a press asks nothing.
+    assert_eq!(
+        matches_asked(&tools),
+        [
+            alpha_branch("fix-save"),
+            alpha_branch("other"),
+            alpha_branch("other")
+        ]
+    );
+    tools.answer_match(Ok(found(RepoId::new())));
+    let other = RepoId::new();
+    tools.answer_match(Ok(found(other)));
+    frame(cx, window);
+    assert_eq!(disabled(cx, window, start_button()), Some(true));
+    click(cx, window, start_button());
+    assert!(!dialog_open(cx, window), "disabled while it waits");
+    assert_eq!(tools.agent_starts().len(), 1);
+    let refused = || {
+        FakeTools::api_error(
+            409,
+            "branch_not_found",
+            "the repository has no local branch of that name",
+        )
+    };
+    tools.answer_agent(Err(refused()));
+    frame(cx, window);
+    assert_eq!(disabled(cx, window, start_button()), Some(false));
+
+    // A double click on Start agent: one start.
+    click(cx, window, start_button());
+    with_window(cx, window, |window, cx| {
+        window.double_click(START_AGENT_CONFIRM_ID, cx)
+    });
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.agent_starts()[1..], [(other, "other".to_owned())]);
+    tools.answer_agent(Err(refused()));
+    frame(cx, window);
+
+    // Enter held down on the button, where the focus went back once Start
+    // agent was chosen: nothing more while it waits.
+    start_agent(cx, window);
+    assert_eq!(tools.agent_starts().len(), 3);
+    assert!(is_focused(cx, window, start_button()));
+    hold(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.agent_starts().len(), 3);
+    tools.answer_agent(Err(refused()));
+    frame(cx, window);
+
+    // Enter held down in the question, on Start agent: it closes the
+    // question, as Cancel, and sends nothing.
+    click(cx, window, start_button());
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, START_AGENT_CONFIRM_ID));
+    hold(cx, window, "enter");
+    settle(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.agent_starts().len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
+    let opened = pull_shown(cx, "fix-save", ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // Before #7's match is answered, a newer copy of #7 arrives with the
+    // branch "fix-save-2": it is asked anew, and the first answer is never
+    // used.
+    opened.state.update(cx, |state, cx| {
+        state.refresh_selected("github", "pull_request", &newer(pull(7, "fix-save-2")), cx)
+    });
+    frame(cx, window);
+    assert_eq!(
+        matches_asked(&tools),
+        [alpha_branch("fix-save"), alpha_branch("fix-save-2")]
+    );
+    let (first, second) = (RepoId::new(), RepoId::new());
+    tools.answer_match(Ok(found(first)));
+    frame(cx, window);
+    assert!(!drawn(cx, window, start_button()));
+    tools.answer_match(Ok(found(second)));
+    frame(cx, window);
+    assert!(drawn(cx, window, start_button()));
+    start_agent(cx, window);
+    assert_eq!(tools.agent_starts(), [(second, "fix-save-2".to_owned())]);
+    tools.answer_agent(Err(FakeTools::api_error(
+        409,
+        "branch_not_found",
+        "the repository has no local branch of that name",
+    )));
+    frame(cx, window);
+
+    // The selection moves to #8 and back to #7: #7 is asked again, and no
+    // button is drawn until that answer (#8's, which comes first, is never
+    // used for it).
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    assert_eq!(
+        matches_asked(&tools)[2..],
+        [alpha_branch("other"), alpha_branch("fix-save")]
+    );
+    assert!(!drawn(cx, window, start_button()));
+    tools.answer_match(Ok(found(RepoId::new())));
+    frame(cx, window);
+    assert!(!drawn(cx, window, start_button()));
+    let again = RepoId::new();
+    tools.answer_match(Ok(found(again)));
+    frame(cx, window);
+    assert!(drawn(cx, window, start_button()));
+
+    // A press on the button drawn for #7, before a frame shows what changed:
+    // the selection moved to #8, or a newer copy of #7 changed its branch.
+    // Each asks nothing.
+    let at = with_window(cx, window, |window, _| {
+        window.find(start_button()).bounds().center()
+    });
+    with_window(cx, window, |window, cx| window.pointer_move(at, None, cx));
+    let press_at = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        window.dispatch_event(up.to_platform_input(), cx);
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        opened.state.update(cx, |state, cx| {
+            state.refresh_selected("github", "pull_request", &newer(pull(7, "moved")), cx)
+        });
+        press_at(window, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(
+        !dialog_open(cx, window),
+        "nothing asked of a branch not shown"
+    );
+    // Drawn for the newer copy once answered, then the selection moves.
+    assert_eq!(matches_asked(&tools).last(), Some(&alpha_branch("moved")));
+    tools.answer_match(Ok(found(again)));
+    frame(cx, window);
+    assert!(drawn(cx, window, start_button()));
+    cx.update_window(window.into(), |_, window, cx| {
+        opened.state.update(cx, |state, cx| {
+            state.select_record(selected_pull(8, "other"), cx)
+        });
+        press_at(window, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(
+        !dialog_open(cx, window),
+        "nothing asked of a record not shown"
+    );
+    assert_eq!(tools.agent_starts().len(), 1);
+}
+
+#[gpui_kit::test]
+fn starting_an_agent_creates_it_on_the_branch_and_opens_its_chat(cx: &mut TestAppContext) {
+    let (opened, repo) = start_offered(
+        cx,
+        "feat/x",
+        ShellOptions {
+            connection_info: Some(fake_connection()),
+            ..Default::default()
+        },
+    );
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // Pressed, then Start agent: one start, the button disabled until the
+    // answer.
+    start_agent(cx, window);
+    assert_eq!(
+        tools.calls.borrow().last(),
+        Some(&ToolCall::AgentFromBranch {
+            repo_id: repo,
+            base: "feat/x".into(),
+        })
+    );
+    assert_eq!(disabled(cx, window, start_button()), Some(true));
+
+    // Answered: the status says so, and once the model has the agent its
+    // chat opens and it is selected.
+    let mercury = started("Mercury", repo);
+    tools.answer_agent(Ok(mercury.clone()));
+    frame(cx, window);
+    assert_eq!(
+        status_text(cx, &opened).as_deref(),
+        Some("Agent Mercury created")
+    );
+    assert!(
+        !tab_open(cx, &opened, &mercury),
+        "not before the model has it"
+    );
+    agent_created(cx, &opened, &mercury, 10);
+    assert!(chat_open(cx, &opened, &mercury));
+    assert_eq!(notice(cx, window), None);
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(disabled(cx, window, start_button()), Some(false));
+
+    // Its event before the answer: the chat opens with the answer.
+    start_agent(cx, window);
+    let mars = started("Mars", repo);
+    agent_created(cx, &opened, &mars, 11);
+    assert!(!tab_open(cx, &opened, &mars));
+    tools.answer_agent(Ok(mars.clone()));
+    frame(cx, window);
+    assert!(chat_open(cx, &opened, &mars));
+    assert_eq!(
+        status_text(cx, &opened).as_deref(),
+        Some("Agent Mars created")
+    );
+
+    // The selection moved to #8 while it waited: no tab opens, the status
+    // is set, and a notification says where the agent is.
+    start_agent(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+    let venus = started("Venus", repo);
+    tools.answer_agent(Ok(venus.clone()));
+    agent_created(cx, &opened, &venus, 12);
+    assert!(!tab_open(cx, &opened, &venus));
+    assert_eq!(
+        status_text(cx, &opened).as_deref(),
+        Some("Agent Venus created")
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(AGENT_STARTED_TEXT));
+
+    // Settings shown in the right dock while it waited: the same.
+    clear_notices(cx, window);
+    click(cx, window, "table-cell-0:1");
+    tools.answer_match(Ok(found(repo)));
+    tools.answer_match(Ok(found(repo)));
+    frame(cx, window);
+    start_agent(cx, window);
+    click(cx, window, RailEntry::Settings.element_id());
+    let earth = started("Earth", repo);
+    tools.answer_agent(Ok(earth.clone()));
+    agent_created(cx, &opened, &earth, 13);
+    assert!(!tab_open(cx, &opened, &earth));
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(AGENT_STARTED_TEXT));
+
+    // The tool leaves the rail while it waits: the same, and nothing is
+    // left disabled once it is back.
+    clear_notices(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(disabled(cx, window, start_button()), Some(false));
+    start_agent(cx, window);
+    github_tools_leave(cx, &opened);
+    let jupiter = started("Jupiter", repo);
+    tools.answer_agent(Ok(jupiter.clone()));
+    agent_created(cx, &opened, &jupiter, 14);
+    assert!(!tab_open(cx, &opened, &jupiter));
+    assert_eq!(notice(cx, window).as_deref(), Some(AGENT_STARTED_TEXT));
+    load(cx, &opened, vec![github_status()]);
+    tools.answer_items(Ok(page(vec![pull(7, "feat/x")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    tools.answer_match(Ok(found(repo)));
+    frame(cx, window);
+    assert_eq!(disabled(cx, window, start_button()), Some(false));
+    assert_eq!(tools.agent_starts().len(), 5);
+}
+
+#[gpui_kit::test]
+fn a_start_that_fails_or_gets_no_answer_says_what_to_do(cx: &mut TestAppContext) {
+    let (opened, repo) = start_offered(
+        cx,
+        "fix-save",
+        ShellOptions {
+            command_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    );
+    let (window, tools) = (opened.window, opened.tools.clone());
+    let still_there = |cx: &mut TestAppContext| {
+        assert_eq!(disabled(cx, window, start_button()), Some(false));
+        assert_eq!(right_view(cx, &opened), RightView::Record);
+        assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    };
+
+    // Refused: the app's sentence, which says what to do.
+    for (code, said) in [
+        (
+            "branch_not_fetched",
+            "The branch's files are not all on this computer. Fetch the branch in that \
+             repository, then try again.",
+        ),
+        (
+            "checkout_not_safe",
+            "This computer's git could run a hook on the branch's files, so no agent was \
+             started. Update git and try again, or check the branch out yourself and start an \
+             agent from it.",
+        ),
+    ] {
+        start_agent(cx, window);
+        tools.answer_agent(Err(FakeTools::api_error(409, code, "the daemon's words")));
+        frame(cx, window);
+        assert_eq!(notice(cx, window).as_deref(), Some(said));
+        still_there(cx);
+        clear_notices(cx, window);
+    }
+
+    // No answer within the command timeout.
+    start_agent(cx, window);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    frame(cx, window);
+    assert_eq!(
+        disabled(cx, window, start_button()),
+        Some(true),
+        "still waiting before the timeout"
+    );
+    assert_eq!(notice(cx, window), None);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    frame(cx, window);
+    assert_eq!(notice(cx, window).as_deref(), Some(START_AGENT_SILENT_TEXT));
+    still_there(cx);
+    // A late answer opens nothing and says nothing more: the wait was given
+    // up.
+    let late = started("Saturn", repo);
+    tools.answer_agent(Ok(late.clone()));
+    agent_created(cx, &opened, &late, 20);
+    assert!(!tab_open(cx, &opened, &late));
+    assert_eq!(status_text(cx, &opened), None);
+    assert_eq!(notice(cx, window).as_deref(), Some(START_AGENT_SILENT_TEXT));
+
+    // The link is lost while the question is open, and Start agent is then
+    // chosen: the link refuses at once, which the pane says.
+    clear_notices(cx, window);
+    click(cx, window, start_button());
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    click(cx, window, START_AGENT_CONFIRM_ID);
+    tools.answer_agent(Err(LinkError::NotConnected));
+    frame(cx, window);
+    assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
+    still_there(cx);
+
+    // The connection drops while a start waits: given up at once, and said
+    // the same way.
+    clear_notices(cx, window);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    start_agent(cx, window);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(START_AGENT_SILENT_TEXT));
+    still_there(cx);
+
+    // A late answer: nothing more.
+    let later = started("Uranus", repo);
+    tools.answer_agent(Ok(later.clone()));
+    agent_created(cx, &opened, &later, 21);
+    assert!(!tab_open(cx, &opened, &later));
+    assert_ne!(
+        status_text(cx, &opened).as_deref(),
+        Some("Agent Uranus created")
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(START_AGENT_SILENT_TEXT));
+    assert_eq!(tools.agent_starts().len(), 5);
 }

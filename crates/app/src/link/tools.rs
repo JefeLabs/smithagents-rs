@@ -2,7 +2,8 @@
 //! limits status, the other read at connect the connect does not need), and
 //! the commands a tool's view and a record's detail send: a page of a
 //! resource's records, a field's values for a filter's menu, a tool's icon
-//! file, and an intent made from a ticket record.
+//! file, an intent made from a ticket record, which source repository has a
+//! record's branch, and an agent started from that branch.
 
 use std::future::Future;
 use std::time::Duration;
@@ -10,6 +11,8 @@ use std::time::Duration;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_client::{Client, ClientError, PluginItemsParams};
+use smithagents_core::agent::{Agent, RepoMatch};
+use smithagents_core::ids::RepoId;
 use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
@@ -61,6 +64,22 @@ pub trait ToolCommands {
     /// answer into the model, as for every intent command
     /// (`DaemonLink::intent_command`); a fake leaves that to the test.
     fn record_intent(&self, request: RecordIntentRequest) -> IntentAnswer;
+    /// Which source repository of the Workspace `repository` (a record's
+    /// repository identity) is, and whether it has the local branch
+    /// `branch`. Reads only.
+    fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>>;
+    /// Starts an idle agent on a new branch cut from the local branch
+    /// `base` of `repo_id`. The model learns of the agent from its
+    /// `agent_created` event, as for New agent.
+    fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
 }
 
 impl ToolCommands for DaemonLink {
@@ -104,6 +123,30 @@ impl ToolCommands for DaemonLink {
 
     fn record_intent(&self, request: RecordIntentRequest) -> IntentAnswer {
         self.intent_command(move |c| async move { c.create_intent_from_record(&request).await })
+            .boxed_local()
+    }
+
+    fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>> {
+        let (repository, branch) = (repository.to_owned(), branch.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.repo_match(&repository, &branch).await?) })
+            .boxed_local()
+    }
+
+    fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+        let base = base.to_owned();
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.create_agent_from_branch(repo_id, &base).await?) })
             .boxed_local()
     }
 }

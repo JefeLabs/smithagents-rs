@@ -21,21 +21,41 @@
 //! is drawn as text and opens nothing.
 //!
 //! **What it offers.** Under the fields and `Other fields`, a row of what
-//! the pane can do with the record ([`host_actions`]): for a ticket,
-//! "Create an intent from this…". A ticket is its author's text, and the
-//! intent has a model read it, so the button asks first, in an alert dialog
-//! in the app's own words ([`create_intent_question`]): Cancel has the focus
-//! and is what Enter does, Escape cancels too, and only "Create intent"
-//! sends the request, for the record the question named when the button was
-//! pressed, whatever is selected by then. A press asks only about the record
-//! its button was drawn for. However the question closes, the focus goes
-//! back to the button. While the request waits (at most the shell's command
-//! timeout) the button is disabled: one at a time. The answer opens the
-//! Intents pane on the new intent while the pane still shows that record;
-//! an owner who went elsewhere is not pulled away, and a notification says
-//! the intent is in the Intents list. A refusal is a notification; so is no
-//! answer, or a connection that drops while it waits, which also says that
-//! the intent may still be created. The actions are in the `actions` module.
+//! the pane can do with the record ([`host_actions`]). Each button asks
+//! first, in an alert dialog in the app's own words: Cancel has the focus
+//! and is what Enter does, Escape cancels too, and only the question's
+//! confirm button sends the request, for what the question named when the
+//! button was pressed, whatever is selected by then. A press asks only about
+//! the record its button was drawn for. However the question closes, the
+//! focus goes back to the button. While a request waits (at most the
+//! shell's command timeout) every action's button is disabled, the waiting
+//! one loading: one at a time. A refusal is a notification; so is no answer,
+//! or a connection that drops while it waits, which also says that what was
+//! asked for may still be made.
+//!
+//! - For a ticket, "Create an intent from this…" ([`create_intent_question`]):
+//!   a ticket may have been written by someone else, and the intent has a
+//!   model read it. The answer opens the Intents pane on the new intent
+//!   while the pane still shows that record; an owner who went elsewhere is
+//!   not pulled away, and a notification says the intent is in the Intents
+//!   list.
+//! - For a record with a repository and a branch (a pull request, a branch),
+//!   "Start an agent from this branch…" ([`start_agent_question`]): the
+//!   branch's files may be someone else's, and once the agent is sent a
+//!   message they can instruct it. Showing such a record asks the daemon
+//!   once (`repo_match`) whether a source repository of this Workspace has
+//!   that local branch, and the button is drawn only once it says so, for
+//!   that record as it is shown. A failed or slow answer draws no button and
+//!   says nothing, and is not asked again until the record is shown anew or
+//!   changes; a match is never used for another record, nor for a newer copy
+//!   whose repository or branch changed. "Start agent" asks for an idle agent
+//!   on a new branch cut from that branch, in the repository the match named:
+//!   nothing is fetched and no message is sent. The status says the agent
+//!   was created; while the pane still shows that record its chat opens, as
+//!   soon as the model has the agent, and otherwise a notification says it
+//!   is in the Agents list.
+//!
+//! The actions are in the `actions` module.
 //!
 //! The pane reads the record at every render, so a newer copy
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
@@ -57,17 +77,18 @@ use gpui_kit::{
     ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window,
 };
+use smithagents_core::ids::AgentId;
 use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
-use self::actions::Creating;
+use self::actions::{Creating, Match};
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
 use crate::model::Connection;
 // For the links of the module's doc.
 #[cfg(doc)]
-use crate::record_actions_vm::{create_intent_question, host_actions};
+use crate::record_actions_vm::{create_intent_question, host_actions, start_agent_question};
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -92,6 +113,11 @@ pub const CREATE_INTENT_TITLE_ID: &str = "record-create-intent-title";
 pub const CREATE_INTENT_DESCRIPTION_ID: &str = "record-create-intent-description";
 pub const CREATE_INTENT_CANCEL_ID: &str = "record-create-intent-cancel";
 pub const CREATE_INTENT_CONFIRM_ID: &str = "record-create-intent-confirm";
+/// The start's question: its title, text and buttons.
+pub const START_AGENT_TITLE_ID: &str = "record-start-agent-title";
+pub const START_AGENT_DESCRIPTION_ID: &str = "record-start-agent-description";
+pub const START_AGENT_CANCEL_ID: &str = "record-start-agent-cancel";
+pub const START_AGENT_CONFIRM_ID: &str = "record-start-agent-confirm";
 const RECORD_SCROLL_ID: &str = "record-scroll";
 
 /// The row of one field: its label and its value, named `<Label>: <value>`.
@@ -165,8 +191,18 @@ pub(crate) struct RecordPanel {
     /// The focus of "Create an intent from this…", which its question gives
     /// back when it closes.
     create_focus: FocusHandle,
-    /// The create in flight, if any.
+    /// The focus of "Start an agent from this branch…", which its question
+    /// gives back when it closes.
+    start_focus: FocusHandle,
+    /// The create or the start in flight, if any: one at a time.
     creating: Option<Creating>,
+    /// What the daemon was asked of the record shown, whether a source
+    /// repository has its branch, and its answer: at most one, for that
+    /// record as it is shown.
+    matched: Option<Match>,
+    /// An agent started from the record shown, whose chat opens as soon as
+    /// the model has it.
+    opening: Option<AgentId>,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     _observe: Subscription,
@@ -185,13 +221,19 @@ impl RecordPanel {
             drawn: None,
             link_focus: HashMap::new(),
             create_focus: cx.focus_handle(),
+            start_focus: cx.focus_handle(),
             creating: None,
+            matched: None,
+            opening: None,
             _observe: observe,
         }
     }
 
-    /// Redraws; when the connection drops while a create waits, gives the
-    /// wait up: its answer may never come.
+    /// Redraws; when the connection drops while a create or a start waits,
+    /// gives the wait up: its answer may never come (and a started agent's
+    /// chat not opened yet is not opened). Drops a match that is no longer
+    /// for the selected record as it is, and opens a started agent's chat
+    /// once the model has the agent.
     fn on_state_changed(&mut self, cx: &mut Context<Self>) {
         let connection = self.state.read(cx).model().connection();
         let dropped =
@@ -203,10 +245,13 @@ impl RecordPanel {
                 .as_mut()
                 .and_then(|creating| creating.give_up.take())
             {
-                tracing::warn!("the connection dropped while a create waited");
+                tracing::warn!("the connection dropped while a command waited");
                 let _ = give_up.send(());
             }
+            self.opening = None;
         }
+        self.drop_stale_match(cx);
+        self.open_started(cx);
         cx.notify();
     }
 
@@ -414,6 +459,7 @@ impl Focusable for RecordPanel {
 impl Render for RecordPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let detail = self.detail(cx);
+        self.keep_match(cx);
         let native = self.state.read(cx).shared_native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let paint = Paint {
