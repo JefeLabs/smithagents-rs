@@ -1696,10 +1696,12 @@ fn shell_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool 
 }
 
 /// Makes the window the active one, as the app's is: focus listeners hear
-/// only an active window's focus.
+/// only an active window's focus. The test platform activates a window in a
+/// task of its own, which is run here, so the window is active on return.
 fn activate(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.update_window(window.into(), |_, window, _| window.activate_window())
         .unwrap();
+    cx.run_until_parked();
     frame(cx, window);
 }
 
@@ -4093,6 +4095,9 @@ fn the_runtimes_line_is_its_own_element_under_the_workspaces_button(cx: &mut Tes
         node_of_line.description(),
         Some(format!("Connected. {version}. {NO_READINGS_TEXT}").as_str())
     );
+    // The popover shows in an active window, as in the app: the activation
+    // has completed before the pointer rests on the line.
+    activate(cx, window);
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
@@ -6579,8 +6584,8 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     });
 }
 
-/// The id of `gpu box`, a second Workspace on another machine in
-/// [`a_long_runtime_line_is_cut_to_the_card`]'s list.
+/// The id of `gpu box`, a second Workspace, whose runtime is another
+/// machine, in [`a_long_runtime_line_is_cut_to_the_card`]'s list.
 const GPU_BOX: &str = "6b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
 
 #[gpui_kit::test]
@@ -6835,6 +6840,11 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
         bounds(cx, window, RUNTIME_INFO_ID),
     );
     assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+    let runtime = bounds(cx, window, CARD_RUNTIME_ID);
+    assert!(
+        info.top() >= runtime.bottom(),
+        "{info:?} under the runtime's line {runtime:?}"
+    );
 
     // What assistive technology is given: the line's name, and what the
     // popover adds as its description, each line said as drawn and ended

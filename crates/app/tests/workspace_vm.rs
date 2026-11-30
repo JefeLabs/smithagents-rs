@@ -1587,7 +1587,16 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         assert_eq!(vm.connection, [RECONNECTING_TEXT]);
     }
     // No other path says it.
-    for path in [&https, &fwd] {
+    for (path, said) in [
+        (&https, vec!["Connected over HTTPS, port 7443"]),
+        (
+            &fwd,
+            vec![
+                "Connected through an SSH port-forward",
+                "Port 7443 on build.example cannot be reached from this computer.",
+            ],
+        ),
+    ] {
         let vm = card_vm(
             &ssh_ws,
             "dev@build.example",
@@ -1596,13 +1605,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
             Some(path),
             false,
         );
-        assert!(
-            vm.connection
-                .iter()
-                .all(|line| !line.contains("still listens")),
-            "{path:?}: {:?}",
-            vm.connection
-        );
+        assert_eq!(vm.connection, said, "{path:?}");
     }
     assert_eq!(
         forward_reason_text(
