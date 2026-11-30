@@ -1883,8 +1883,9 @@ nothing uses.
   An edit with no answer within the app's command timeout says
   `The daemon did not answer`; a command whose connection drops says
   `The daemon did not answer`, or `Could not reach the daemon` when its
-  own request failed before the drop was seen. The line under
-  `Check now` goes when the connection drops.
+  own request failed before the drop was seen. When the connection
+  drops, whatever the line under `Check now` said goes; a check still
+  waiting says `The daemon did not answer` there instead.
 - **While `secrets.toml` cannot be used**, the section shows the file's
   sentence and that nothing resolves
   (`secrets.toml cannot be used: it is writable by group or others. Nothing resolves until it is fixed.`),
