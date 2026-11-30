@@ -9,7 +9,10 @@
 //! by an SSH port-forward, [`forward_reason_text`], and whether its
 //! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
-//! on another machine ([`remote_failure_text`]), and the label of the
+//! on another machine ([`remote_failure_text`]) with how it names a kind of
+//! machine ([`machine_kind_text`]) and a size ([`size_text`]; the sentence
+//! of too little room rounds the free space down and what is needed up,
+//! so that its two figures never read the same), and the label of the
 //! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
 
 use std::io;
@@ -17,8 +20,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use smithagents_client::remote::{
-    parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError, RemoteHome,
+    megabytes, parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError,
+    RemoteHome,
 };
+use smithagents_core::text;
 
 use crate::link::LinkFailure;
 use crate::model::Connection;
@@ -736,11 +741,145 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             format!("The daemon on {workspace} is not answering.")
         }
         RemoteError::ForwardFailed { last_line } => {
-            format!("The SSH port-forward to {destination} failed: {last_line}")
+            let mut text = format!("The SSH port-forward to {destination} failed: {last_line}");
+            if error.host_key_failure() {
+                text.push_str(&format!(
+                    " Run \"ssh {destination}\" once in a terminal to accept that machine's host key."
+                ));
+            }
+            if error.permission_failure() {
+                text.push_str(&format!(
+                    " The port-forward signs in on a connection of its own: check that \"ssh -o \
+                     ControlMaster=no -o ControlPath=none {destination} true\" works in a terminal \
+                     without asking anything."
+                ));
+            }
+            text
         }
         RemoteError::BadAnswer(what) => {
             format!("{destination} answered, but SmithAgents could not read the answer: {what}")
         }
+        RemoteError::CopyFailed { last_line } => {
+            format!("Copying the daemon to {workspace} failed: {last_line}")
+        }
+        RemoteError::WrongBundle {
+            folder,
+            got,
+            needed,
+        } => format!(
+            "The daemon in {} is {}; this app needs smithagentsd {} protocol {}.",
+            folder.display(),
+            got.as_deref()
+                .unwrap_or("not a program that machine can run"),
+            needed.version,
+            needed.protocol
+        ),
+        RemoteError::DidNotStop => format!("The daemon on {workspace} did not stop."),
+        RemoteError::NoTar => {
+            format!("tar is not installed on {workspace}. SmithAgents needs it to copy the daemon.")
+        }
+        RemoteError::NoBundle {
+            os,
+            arch,
+            folder: Some(folder),
+        } => format!(
+            "There is no SmithAgents daemon for {} on this computer. Put smithagentsd for that \
+             kind of machine in {}, then try again.",
+            machine_kind_text(os, arch),
+            folder.display()
+        ),
+        RemoteError::NoBundle {
+            os,
+            arch,
+            folder: None,
+        } => format!(
+            "There is no SmithAgents daemon for {}, a kind of machine SmithAgents does not know.",
+            machine_kind_text(os, arch)
+        ),
+        RemoteError::BadBundle { path, reason } => {
+            format!(
+                "The daemon in {} cannot be copied: {reason}",
+                path.display()
+            )
+        }
+        RemoteError::NotWritable => format!(
+            "The daemon's folder on {workspace} cannot be written, so the daemon cannot be put \
+             there. Choose another folder with Edit…, or make it writable there."
+        ),
+        // Free space rounded down and what is needed rounded up: the two
+        // never read the same while there is less free than needed.
+        RemoteError::NoRoom { free, needed } => format!(
+            "Only {} free on {workspace}; the daemon needs {}.",
+            size_text_rounded(*free, Rounding::Down),
+            size_text_rounded(*needed, Rounding::Up)
+        ),
+        RemoteError::ForeignBin => format!(
+            "The daemon's folder on {workspace} has a bin folder that is not SmithAgents' own, \
+             so the daemon cannot be put there. Choose another folder with Edit…."
+        ),
+    }
+}
+
+/// The most characters of a word the other machine printed for its kind
+/// (an `os` or an `arch`) that are shown.
+const KIND_WORD_CHARS: usize = 32;
+
+/// "Linux x86_64", "macOS aarch64"; another os or arch as text::line(text, 32).
+///
+/// `os` and `arch` are the other machine's own words (Rust's names where
+/// the check knows them): each is shown on one line, its hidden characters
+/// gone, at most 32 characters, and as `unknown` when nothing is left of
+/// it.
+pub fn machine_kind_text(os: &str, arch: &str) -> String {
+    let word = |text: &str| match text::line(text, KIND_WORD_CHARS) {
+        shown if shown.is_empty() => "unknown".to_owned(),
+        shown => shown,
+    };
+    let os = match os {
+        "linux" => "Linux".to_owned(),
+        "macos" => "macOS".to_owned(),
+        other => word(other),
+    };
+    format!("{os} {}", word(arch))
+}
+
+/// "850 MB", "12 GB" (decision 7).
+///
+/// Decimal megabytes, rounded to the nearest whole, at least 1 (`0` is
+/// `1 MB`); from 1000 MB on, decimal gigabytes rounded to the nearest
+/// whole.
+pub fn size_text(bytes: u64) -> String {
+    match megabytes(bytes) {
+        mb if mb < 1000 => format!("{mb} MB"),
+        _ => {
+            let gb = bytes / 1_000_000_000 + u64::from(bytes % 1_000_000_000 >= 500_000_000);
+            format!("{gb} GB")
+        }
+    }
+}
+
+/// Which way [`size_text_rounded`] rounds.
+#[derive(Clone, Copy)]
+enum Rounding {
+    Down,
+    Up,
+}
+
+/// A size as [`size_text`] says it, in whole decimal megabytes below 1000
+/// and whole gigabytes from there, but rounded down or up rather than to
+/// the nearest; the unit is chosen by the figure so rounded, so it never
+/// reads `1000 MB` nor `0 GB`. Rounded down, less than 1 MB reads `0 MB`.
+/// The not-enough-room sentence shows its free space rounded down and
+/// what is needed rounded up, so that its two figures differ whenever free
+/// is less than needed.
+fn size_text_rounded(bytes: u64, rounding: Rounding) -> String {
+    let whole = |unit: u64| match rounding {
+        Rounding::Down => bytes / unit,
+        Rounding::Up => bytes / unit + u64::from(!bytes.is_multiple_of(unit)),
+    };
+    match whole(1_000_000) {
+        mb if mb < 1000 => format!("{mb} MB"),
+        _ => format!("{} GB", whole(1_000_000_000)),
     }
 }
 

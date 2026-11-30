@@ -330,7 +330,8 @@ async fn an_ordinary_answer_is_read_as_before() {
 /// them after "could not reach the daemon: ": a list of the snapshot (any
 /// JSON answer) is the client's refusal, with its fixed sentence; the events
 /// socket's first answer, its handshake's head, is read to at most 64 KiB
-/// (tungstenite's own bound), over which the socket is not opened. Neither
+/// (tungstenite's own bound), over which the socket is not opened, with a
+/// sentence of the client's own and none of the library's words. Neither
 /// holds a byte of the answer.
 #[tokio::test]
 async fn a_snapshot_or_an_events_answer_over_its_limit_says_so() {
@@ -369,8 +370,14 @@ async fn a_snapshot_or_an_events_answer_over_its_limit_says_so() {
         Err(error) => error,
     };
     assert!(!error.is_too_large());
+    let text = error.to_string();
     assert_eq!(
-        error.to_string(),
-        "event stream failed: Attack attempt detected"
+        text,
+        "event stream failed: the daemon's answer to the event stream's handshake is too large \
+         to read"
+    );
+    assert!(
+        !text.contains("IO error") && !text.contains("Attack attempt"),
+        "{text}"
     );
 }
