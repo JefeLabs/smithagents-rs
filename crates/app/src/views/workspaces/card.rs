@@ -4,13 +4,13 @@
 //! page.
 //!
 //! Expanded, the card is a button with the dot, the name and, under it, the
-//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, reading and
-//! named "Runtime: <line>" ([`CardVm::shown_line`],
-//! [`CardVm::runtime_a11y_label`]), that names the Workspace's runtime and,
-//! for one on another machine while connected, how it is reached (HTTPS or
-//! an SSH port-forward). Too long for the card, it is cut with an ellipsis.
-//! The name carries the card's tooltip ([`CARD_NAME_ID`],
-//! [`CardVm::tooltip`]). Compact, the card is a
+//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, reading
+//! <line> ([`CardVm::line`], without the word the popover and the names put
+//! before it) and named "Runtime: <line>" ([`CardVm::runtime_a11y_label`]),
+//! that names the Workspace's runtime and, for one on another machine while
+//! connected, how it is reached (HTTPS or an SSH port-forward). Too long for
+//! the card, it is cut with an ellipsis. The name carries the card's tooltip
+//! ([`CARD_NAME_ID`], [`CardVm::tooltip`]). Compact, the card is a
 //! marker with the name's initial and the dot ([`CARD_MARKER_ID`]), which
 //! is its one keyboard stop and its button for assistive technology. In both
 //! the accessible label says the name, the line and the connection
@@ -102,7 +102,7 @@ pub const CARD_DOT_ID: &str = "workspace-dot";
 /// tooltip.
 pub const CARD_NAME_ID: &str = "workspace-card-name";
 /// Element id of the expanded card's runtime line, under the Workspace's
-/// name: it reads, and its accessible name is, "Runtime: <line>".
+/// name: it reads <line>, and its accessible name is "Runtime: <line>".
 pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";
 /// Element id of the compact card's square, its keyboard stop.
 pub const CARD_MARKER_ID: &str = "workspace-marker";
@@ -532,7 +532,9 @@ fn runtime_line(
         .gap_1()
         .items_center()
         .child(
-            Label::new(vm.shown_line())
+            // The line alone: the card is narrow, and its names, tooltip
+            // and popover say whose line it is.
+            Label::new(vm.line.clone())
                 .text_xs()
                 .text_color(paint.muted_foreground)
                 .min_w_0()

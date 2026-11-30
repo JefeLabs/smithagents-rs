@@ -3625,10 +3625,7 @@ fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
         card_label(cx, window),
         "Workspace Local, Runtime: This computer, connected"
     );
-    assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        ["Local", "Runtime: This computer"]
-    );
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Local", "This computer"]);
     let card = bounds(cx, window, CARD_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
@@ -4198,7 +4195,7 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
     );
     assert_eq!(
         texts_in(cx, window, CARD_ID),
-        [shown.as_str(), "Runtime: This computer"]
+        [shown.as_str(), "This computer"]
     );
     let long = bounds(cx, window, CARD_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
@@ -5550,11 +5547,11 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     // Its own element, under the name, in the card.
     assert_eq!(
         texts_in(cx, window, CARD_ID),
-        ["build box", "Runtime: dev@build.example · SSH port-forward"]
+        ["build box", "dev@build.example · SSH port-forward"]
     );
     assert_eq!(
         texts_in(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example · SSH port-forward"]
+        ["dev@build.example · SSH port-forward"]
     );
     let (card, line) = (
         bounds(cx, window, CARD_ID),
@@ -5677,7 +5674,7 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(runtime(cx), "Runtime: dev@build.example");
     assert_eq!(
         texts_in(cx, window, CARD_ID),
-        ["build box", "Runtime: dev@build.example"]
+        ["build box", "dev@build.example"]
     );
     assert_eq!(
         card_tooltip(cx, window, "build box"),
@@ -5763,15 +5760,13 @@ fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
     let long = bounds(cx, window, CARD_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(long.right() <= left.right(), "{long:?} in {left:?}");
-    // The line, its word first, is cut to the card's width, not drawn past
-    // it.
-    let shown = format!("Runtime: {line}");
+    // The line is cut to the card's width, not drawn past it.
     let mut drawn = Bounds::default();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         drawn = test_support::texts(window)
             .iter()
-            .find(|text| text.text() == shown)
+            .find(|text| text.text() == line)
             .expect("the line is drawn")
             .bounds();
     })

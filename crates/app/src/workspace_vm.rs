@@ -50,7 +50,7 @@ pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
 pub const NAME_LABEL: &str = "Name";
 /// The New form's choice of the Workspace's runtime ([`THIS_COMPUTER`] or
 /// [`ANOTHER_MACHINE`]) and its radio group's name; the word that begins a
-/// runtime's line shown on a line of its own ([`shown_runtime_line`]).
+/// runtime's line where it is said in full ([`shown_runtime_line`]).
 pub const RUNTIME_LABEL: &str = "Runtime";
 /// The other runtime: another machine, reached with `ssh`.
 pub const ANOTHER_MACHINE: &str = "Another machine, over SSH";
@@ -273,8 +273,8 @@ pub fn back_label(name: &str) -> String {
     format!("Back to {name}")
 }
 
-/// What the line under a Workspace's name says of its runtime, after
-/// [`shown_runtime_line`]'s word: "This computer", or the destination.
+/// What a Workspace's line says of its runtime: "This computer", or the
+/// destination. [`shown_runtime_line`] puts the word before it.
 pub fn runtime_line(runtime: &Runtime) -> String {
     match runtime {
         Runtime::Local => THIS_COMPUTER.to_owned(),
@@ -282,10 +282,11 @@ pub fn runtime_line(runtime: &Runtime) -> String {
     }
 }
 
-/// A Workspace's runtime as it shows on a line of its own (a row of the
-/// page, the Edit form, the card, its popover and its tooltip):
-/// "Runtime: {line}", `line` being what is said of it ([`runtime_line`],
-/// with the card's path, or the Edit form's choice), as it is.
+/// A Workspace's runtime said in full (a row of the page, the Edit form,
+/// the card's popover, tooltip and accessible names): "Runtime: {line}",
+/// `line` being what is said of it ([`runtime_line`], with the card's path,
+/// or the Edit form's choice), as it is. The card's own line, which is
+/// narrow, draws `line` alone ([`CardVm::line`]).
 pub fn shown_runtime_line(line: &str) -> String {
     format!("{RUNTIME_LABEL}: {line}")
 }
@@ -460,8 +461,9 @@ pub struct CardVm {
     /// What the runtime's line says of it ([`runtime_line`]) and, for a
     /// Workspace on another machine while connected, how it is reached:
     /// "{destination} · HTTPS" or "{destination} · SSH port-forward". The
-    /// card shows it after [`shown_runtime_line`]'s word
-    /// ([`Self::shown_line`]).
+    /// card's line draws it as it is; its popover says it after
+    /// [`shown_runtime_line`]'s word ([`Self::shown_line`]), and so do the
+    /// tooltip and the accessible names.
     pub line: String,
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
@@ -488,7 +490,7 @@ pub struct CardVm {
 }
 
 impl CardVm {
-    /// The runtime's line as the card and its popover show it:
+    /// The runtime's line as the card's popover shows it:
     /// [`shown_runtime_line`] of [`Self::line`].
     pub fn shown_line(&self) -> String {
         shown_runtime_line(&self.line)
