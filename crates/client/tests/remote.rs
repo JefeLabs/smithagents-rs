@@ -402,6 +402,7 @@ async fn a_log_over_ten_mebibytes_is_moved_aside() {
     fake.install_program(&home, "echo boom\nexit 7");
     let run = home.join("run");
     std::fs::create_dir_all(&run).unwrap();
+    let made = std::fs::metadata(&run).unwrap().permissions().mode();
     let (log, moved) = (run.join("daemon.log"), run.join("daemon.log.1"));
     let len = |path: &Path| std::fs::metadata(path).unwrap().len();
     // Exactly 10 MiB (a file with nothing written in it) stays.
@@ -418,9 +419,10 @@ async fn a_log_over_ten_mebibytes_is_moved_aside() {
     assert!(!moved.exists());
     let grown = len(&log);
     assert!(grown > 10 * 1024 * 1024);
-    // The folder is the daemon's alone.
+    // A `run` the start did not make keeps its mode (the scripts' tests
+    // show one it makes is 0700).
     let mode = std::fs::metadata(&run).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(mode, made);
 
     // Over it, it is moved aside before the daemon starts.
     let RemoteError::DidNotStart { log: lines, .. } = start_answer(&remote).await.unwrap_err()
@@ -710,16 +712,17 @@ async fn a_bundle_that_changes_while_it_is_sent_fails_the_copy() {
     assert!(pid_alive(info.pid));
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
 
-    // The next copy removes what was left, and copies.
+    // The next copy removes what was left (folders that are SmithAgents'
+    // own, as a copy cut short leaves them), and copies.
     let whole = fake.bundle_of_this_daemon();
-    for left in ["bin.new/left", "bin.part/left"] {
+    for left in ["bin.new/plugins/left", "bin.part/plugins/left"] {
         std::fs::create_dir_all(home.join(left)).unwrap();
     }
     remote
         .copy(&whole, &DaemonVersion::this_build(), &|_| {})
         .await
         .unwrap();
-    assert!(!home.join("bin.new/left").exists() && !home.join("bin.part").exists());
+    assert!(!home.join("bin.new/plugins/left").exists() && !home.join("bin.part").exists());
     assert!(!home.join("bin.new/plugins/big.bin").exists());
     assert!(home.join("bin.new/plugins/fixture/plugin.toml").exists());
     assert!(pid_alive(info.pid));

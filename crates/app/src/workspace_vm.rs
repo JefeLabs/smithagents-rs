@@ -811,6 +811,10 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             size_text_rounded(*free, Rounding::Down),
             size_text_rounded(*needed, Rounding::Up)
         ),
+        RemoteError::ForeignBin => format!(
+            "The daemon's folder on {workspace} has a bin folder that is not SmithAgents' own, \
+             so the daemon cannot be put there. Choose another folder with Edit…."
+        ),
     }
 }
 

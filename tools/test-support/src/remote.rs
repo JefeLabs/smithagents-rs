@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 use smithagents_client::remote::{
-    tar_len, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward, HttpsListen,
-    Machine, MachineCheck, Remote, RemoteConfig, RemoteError, RemoteHome, Route, Tool, ToolFound,
-    Tools,
+    tar_len, BinFolder, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward,
+    HttpsListen, Machine, MachineCheck, Remote, RemoteConfig, RemoteError, RemoteHome, Route, Tool,
+    ToolFound, Tools,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
@@ -176,9 +176,11 @@ impl FakeSsh {
 /// whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper that
 /// exports fake-claude's fixture and execs the built daemon with
 /// `--claude-bin <fake-claude>` and its own arguments. The wrapper writes the
-/// arguments of each run but `--version` to `smithagentsd.args` beside it,
-/// one per line, its `PATH` to `smithagentsd.path`, and a line to
-/// `smithagentsd.launches`.
+/// arguments of each run but `--version` to `smithagentsd.args` in the
+/// daemon home (beside `bin`, never in it: a `bin` holding anything but the
+/// daemon's program and its plugins is not SmithAgents' own, and no install
+/// touches it), one per line, its `PATH` to `smithagentsd.path`, and a line
+/// to `smithagentsd.launches`.
 ///
 /// Its commands run with `PATH` [`FakeRemote::command_path`]
 /// (`<shared tools>:/usr/bin:/bin`), and its login shell (`SHELL` there,
@@ -412,29 +414,36 @@ impl FakeRemote {
         }
     }
 
-    /// Takes the daemon's program in `~/.smithagents` away (it is renamed):
-    /// the next check finds no daemon there. A daemon running goes on, and
-    /// is still stopped on drop.
+    /// Takes the daemon's program in `~/.smithagents` away: it is moved out
+    /// of `bin` to `smithagentsd.removed` in the daemon home, so the next
+    /// check finds no daemon there and `bin` is left empty, a folder an
+    /// install may still replace. A daemon running goes on, and is still
+    /// stopped on drop.
     pub fn remove_daemon(&self) {
-        let bin = self.daemon_home().join("bin");
-        std::fs::rename(bin.join("smithagentsd"), bin.join("smithagentsd.removed")).unwrap();
+        let home = self.daemon_home();
+        std::fs::rename(
+            home.join("bin").join("smithagentsd"),
+            home.join("smithagentsd.removed"),
+        )
+        .unwrap();
     }
 
     /// The arguments the wrapper in `home` was last started with.
     pub fn started_args(&self, home: &Path) -> Vec<String> {
-        let text = std::fs::read_to_string(home.join("bin").join("smithagentsd.args")).unwrap();
+        let text = std::fs::read_to_string(home.join("smithagentsd.args")).unwrap();
         text.lines().map(str::to_owned).collect()
     }
 
     /// The `PATH` the wrapper in `home` was last started with.
     pub fn started_path(&self, home: &Path) -> String {
-        std::fs::read_to_string(home.join("bin").join("smithagentsd.path")).unwrap()
+        std::fs::read_to_string(home.join("smithagentsd.path")).unwrap()
     }
 
-    /// How many times the wrapper in `home` was started (not counting
-    /// `--version`).
+    /// How many times a wrapper in `home`'s `bin` was started (not counting
+    /// `--version`), the wrappers that bin held before an activation
+    /// included.
     pub fn launches(&self, home: &Path) -> usize {
-        std::fs::read_to_string(home.join("bin").join("smithagentsd.launches"))
+        std::fs::read_to_string(home.join("smithagentsd.launches"))
             .map_or(0, |text| text.lines().count())
     }
 
@@ -552,7 +561,8 @@ fn warm(path: &Path) {
 /// The wrapper of the built daemon: it exports fake-claude's fixture and
 /// execs the built daemon with `--claude-bin <fake-claude>` and its own
 /// arguments; for each run but `--version` it writes those arguments to
-/// `smithagentsd.args` beside it, one per line, its `PATH` to
+/// `smithagentsd.args` in the folder above its own (the daemon home, for
+/// `<home>/bin/smithagentsd`), one per line, its `PATH` to
 /// `smithagentsd.path`, and a line to `smithagentsd.launches`.
 fn wrapper() -> String {
     let quoted = |path: &Path| {
@@ -561,8 +571,9 @@ fn wrapper() -> String {
         format!("'{text}'")
     };
     format!(
-        "case \" $* \" in *\" --version \"*) ;; *) printf \"%s\\n\" \"$@\" > \"$0.args\"; \
-         printf \"%s\" \"$PATH\" > \"$0.path\"; echo launched >> \"$0.launches\";; esac\n\
+        "case \" $* \" in *\" --version \"*) ;; *) r=\"${{0%/*/*}}/smithagentsd\"; \
+         printf \"%s\\n\" \"$@\" > \"$r.args\"; printf \"%s\" \"$PATH\" > \"$r.path\"; \
+         echo launched >> \"$r.launches\";; esac\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
          exec {} --claude-bin {} \"$@\"",
         quoted(&claude_fixture()),
@@ -932,13 +943,18 @@ pub fn check_report(daemon: DaemonFound, running: Option<DaemonInfo>) -> CheckRe
 /// A check of a Linux x86_64 machine (its report built here, not by
 /// [`check_report`], which gives this computer's kind) with `daemon` in the
 /// home and `running` the lockfile of the one running there: tar, a home
-/// that is there and can be written, 50 GB free, a usable `timeout`, no
+/// that is there and can be written, its `bin` none where no daemon is and
+/// SmithAgents' own where one is, 50 GB free, a usable `timeout`, no
 /// reading of logind's, git and Claude Code found with their versions, the
 /// tools' call and the connection of its own fine.
 pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck {
     let found = |path: &str, line: &str| ToolFound {
         path: path.to_owned(),
         version_line: Some(line.to_owned()),
+    };
+    let bin = match &daemon {
+        DaemonFound::Missing => BinFolder::Absent,
+        DaemonFound::Found(_) | DaemonFound::Unusable => BinFolder::Ours,
     };
     MachineCheck {
         check: CheckReport {
@@ -953,6 +969,7 @@ pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> Machin
             login_shell: Some("/bin/bash".to_owned()),
             tar: true,
             home_exists: true,
+            bin: Some(bin),
             writable: Some(true),
             free_bytes: Some(50_000_000_000),
             usable_timeout: true,

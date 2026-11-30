@@ -23,10 +23,11 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use smithagents_client::remote::{
-    install_stops, run_install, tar_len, Bundle, BundleRoots, CheckReport, Connector, DaemonFound,
-    DaemonLog, Forward, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteConfig,
-    RemoteError, Route, SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT,
-    LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    install_stops, run_install, tar_len, BinFolder, Bundle, BundleRoots, CheckReport, Connector,
+    DaemonFound, DaemonLog, Forward, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote,
+    RemoteConfig, RemoteError, Route, SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT,
+    COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+    TOOLS_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -411,11 +412,75 @@ async fn an_upgrade_whose_copy_fails_leaves_the_old_daemon_running() {
     );
 }
 
+/// Every file under `dir`, relative to it, with its bytes, in order.
+fn files_of(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    names.sort();
+    for path in names {
+        if path.is_dir() {
+            found.extend(files_of(&path));
+        } else {
+            found.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    found
+}
+
+/// A `bin` in the chosen folder that is not SmithAgents' own (here it holds
+/// the daemon and a program of the owner's: an owner who put the daemon on
+/// their `PATH` by hand, in a folder they share): a reinstall stops before
+/// a byte is copied, that `bin` is as it was, and its daemon runs on. Taken
+/// away, the program leaves a folder that is SmithAgents' own, and the same
+/// reinstall goes through.
+#[tokio::test]
+async fn a_reinstall_never_touches_a_bin_that_is_not_smithagents_own() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let running = start_patiently(&remote, &fake, &home).await;
+    let bin = home.join("bin");
+    std::fs::write(bin.join("tool"), "#!/bin/sh\necho tool\n").unwrap();
+    let before = files_of(&bin);
+    let bundles = daemons_holding(&fake, fake.bundle_of_this_daemon());
+    let calls_before = fake.ssh().calls().len();
+    let (answer, events) = run(&remote, Reinstall, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_told_in_order(&events, Reinstall);
+    assert_eq!(
+        scripts_run(&fake.ssh().calls()[calls_before..]),
+        ["machine", "tools", "own connection"]
+    );
+    assert_eq!(files_of(&bin), before);
+    assert!(!home.join("bin.new").exists() && !home.join("bin.part").exists());
+    assert!(pid_alive(running.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(running.clone()));
+
+    std::fs::remove_file(bin.join("tool")).unwrap();
+    let (answer, events) = run(&remote, Reinstall, &bundles).await;
+    assert_told_in_order(&events, Reinstall);
+    match answer {
+        Ok(info) => assert!(runs_the_daemon_of(info.pid, &home)),
+        // Still starting when the activation stopped waiting for it.
+        Err((Start, RemoteError::DidNotStart { exit: None, .. })) => {}
+        Err(e) => panic!(
+            "the reinstall failed: {e:?}; daemon log:\n{}",
+            fake.log(&home)
+        ),
+    }
+    assert!(!pid_alive(running.pid));
+    assert!(bin.join("plugins/fixture/plugin.toml").is_file());
+}
+
 #[tokio::test]
 async fn install_stops_names_every_stop_in_order() {
     let mut check = machine_check(DaemonFound::Missing, None);
     check.machine.tar = false;
     check.machine.writable = Some(false);
+    check.machine.bin = Some(BinFolder::NotOurs);
     check.machine.free_bytes = Some(10_000_000);
     let (_none, no_bundle) = daemons(None);
     let no_daemon = RemoteError::NoBundle {
@@ -425,7 +490,12 @@ async fn install_stops_names_every_stop_in_order() {
     };
     assert_eq!(
         install_stops(&check, Install, &no_bundle, &this()),
-        [RemoteError::NoTar, RemoteError::NotWritable, no_daemon]
+        [
+            RemoteError::NoTar,
+            RemoteError::NotWritable,
+            RemoteError::ForeignBin,
+            no_daemon
+        ]
     );
     let remote = remote_with(check.clone());
     let (answer, events) = run(&*remote, Install, &no_bundle).await;
@@ -457,6 +527,26 @@ async fn install_stops_names_every_stop_in_order() {
     // Whether the home can be written, not read: nothing stops.
     roomless.machine.writable = None;
     assert_eq!(install_stops(&roomless, Install, &bundles, &this()), NONE);
+    // A `bin` that is SmithAgents' own, none, or one not read: nothing
+    // stops. One that is not stops the copy, alone.
+    for bin in [Some(BinFolder::Ours), Some(BinFolder::Absent), None] {
+        roomless.machine.bin = bin;
+        assert_eq!(
+            install_stops(&roomless, Install, &bundles, &this()),
+            NONE,
+            "{bin:?}"
+        );
+    }
+    roomless.machine.bin = Some(BinFolder::NotOurs);
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        [RemoteError::ForeignBin]
+    );
+    let remote = remote_with(roomless.clone());
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
 
     // In the order the steps meet them: the check's, then the copy's.
     let mut older_one = check.clone();
@@ -471,6 +561,7 @@ async fn install_stops_names_every_stop_in_order() {
             },
             RemoteError::NoTar,
             RemoteError::NotWritable,
+            RemoteError::ForeignBin,
             RemoteError::NoRoom {
                 free: 10_000_000,
                 needed: 148_000_000

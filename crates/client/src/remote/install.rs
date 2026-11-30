@@ -25,7 +25,7 @@ use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use super::bundle::{tar_len, Bundle, BundleError, BundleRoots};
 use super::check::{version_order, DaemonFound, VersionOrder};
 use super::error::RemoteError;
-use super::machine::MachineCheck;
+use super::machine::{BinFolder, MachineCheck};
 use super::ops::Remote;
 use super::ssh::clean;
 
@@ -107,11 +107,14 @@ pub enum StepNote {
 /// no daemon (`NotInstalled`) or one that cannot be used (`Unusable`). Then
 /// the copy's, when one is needed (for a reinstall, or where the daemon is
 /// missing, cannot be used or is older, and never for a restart): no `tar`
-/// there (`NoTar`), a home that cannot be written (`NotWritable`), no
-/// bundle on this computer for that kind of machine (`NoBundle`) or one
-/// that cannot be copied (`BadBundle`), and, with a bundle found, less free
-/// there than its size and 100 MB (`NoRoom`). What was not read there (the
-/// free space, whether the home can be written) stops nothing.
+/// there (`NoTar`), a home that cannot be written (`NotWritable`), a `bin`
+/// in it that is not SmithAgents' own (`ForeignBin`: the copy and the
+/// activation would refuse it, so the run refuses before a byte is
+/// copied), no bundle on this computer for that kind of machine
+/// (`NoBundle`) or one that cannot be copied (`BadBundle`), and, with a
+/// bundle found, less free there than its size and 100 MB (`NoRoom`). What
+/// was not read there (the free space, whether the home can be written,
+/// what `bin` is) stops nothing.
 pub fn install_stops(
     check: &MachineCheck,
     kind: InstallKind,
@@ -365,6 +368,9 @@ fn plan(
     }
     if machine.writable == Some(false) {
         stops.push((Step::Copy, RemoteError::NotWritable));
+    }
+    if machine.bin == Some(BinFolder::NotOurs) {
+        stops.push((Step::Copy, RemoteError::ForeignBin));
     }
     match bundles.find(&check.check.os, &check.check.arch) {
         Ok(bundle) => {

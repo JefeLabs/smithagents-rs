@@ -743,6 +743,11 @@ fn every_install_stop_has_its_sentence() {
         "The daemon's folder on build box cannot be written, so the daemon cannot be put there. \
          Choose another folder with Edit…, or make it writable there."
     );
+    assert_eq!(
+        t(RemoteError::ForeignBin),
+        "The daemon's folder on build box has a bin folder that is not SmithAgents' own, so the \
+         daemon cannot be put there. Choose another folder with Edit…."
+    );
     // The other machine's words for its kind, bounded and cleaned.
     let hostile = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(100));
     let text = t(no_bundle(&hostile, "arch\nnext", None));
@@ -767,6 +772,7 @@ fn every_install_stop_has_its_sentence() {
             free: 120_000_000,
             needed: 148_000_000,
         },
+        RemoteError::ForeignBin,
     ] {
         let log = e.to_string();
         for word in ["/path", "plugins", "linux", "x86_64"] {

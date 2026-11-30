@@ -111,6 +111,12 @@ pub enum RemoteError {
     /// Less free there, in bytes, than the bundle and 100 MB.
     #[error("not enough free space there ({free} bytes free, {needed} needed)")]
     NoRoom { free: u64, needed: u64 },
+    /// The daemon's folder there has a `bin` that is not SmithAgents' own
+    /// ([`super::BinFolder::NotOurs`]: a folder holding other files, a
+    /// link, a file), which a copy and an activation would replace: no
+    /// install goes there.
+    #[error("the daemon's folder there has a bin folder that is not SmithAgents' own")]
+    ForeignBin,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -320,6 +326,7 @@ mod tests {
                 free: 120_000_000,
                 needed: 148_000_000,
             },
+            RemoteError::ForeignBin,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -364,6 +371,7 @@ mod tests {
                 free: 120_000_000,
                 needed: 148_000_000,
             },
+            RemoteError::ForeignBin,
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64"] {

@@ -292,6 +292,36 @@ macro_rules! newline {
     };
 }
 
+/// `ok=1` when the folder `od` names is SmithAgents' own to replace or
+/// remove, else `ok` empty: nothing is there (not even a link), or it is a
+/// real folder (not a link, not a file) that can be listed, every direct
+/// entry of which is one a bundle's top level can hold: the daemon's
+/// program or the plugins' folder (`daemon_name!`, `plugins_name!`). An
+/// empty folder is one (nothing is lost). Anything else is not: a folder
+/// the owner keeps programs of their own in (the `bin` of `~/.local` or of
+/// `/usr/local`), a link, a file. Every script tests a folder it did not
+/// itself just make so before it removes, replaces or moves it, and
+/// touches nothing when one is not.
+///
+/// The entries are listed by `"$od"/*` and `"$od"/.*` (`.` and `..` left
+/// out); a pattern that matched nothing stays as it is, and is told from a
+/// file of that name by `-e` and `-h`. What lies deeper (in `plugins/`) is
+/// not looked at.
+macro_rules! ours {
+    () => {
+        concat!(
+            "ok=1; if [ -h \"$od\" ]; then ok=; elif [ -d \"$od\" ]; then ",
+            "if [ -r \"$od\" ] && [ -x \"$od\" ]; then for oe in \"$od\"/* \"$od\"/.*; do ",
+            "case \"${oe##*/}\" in ",
+            daemon_name!(),
+            "|",
+            plugins_name!(),
+            "|.|..) ;; *) if [ -e \"$oe\" ] || [ -h \"$oe\" ]; then ok=; fi;; esac; done; ",
+            "else ok=; fi; elif [ -e \"$od\" ]; then ok=; fi; "
+        )
+    };
+}
+
 /// The check's whole text: [`CHECK_SCRIPT`], which the machine check
 /// ([`MACHINE_SCRIPT`]) runs first, as it is. It leaves `h` (the home) and
 /// `n` (`newline!`).
@@ -349,6 +379,11 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 /// - `login_shell=`: the first line of `$SHELL`;
 /// - `tar=1|0`: whether `command -v tar` finds one;
 /// - `home_exists=1|0`: whether the home is a folder there;
+/// - `bin=none|ours|other`: what `bin` in the home is: nothing, a folder
+///   that is SmithAgents' own (`ours!`: empty, or holding the daemon's
+///   program and its plugins and nothing else), or anything else (a
+///   folder that holds other files, a link, a file), which a copy and an
+///   activation refuse to touch;
 /// - `writable=1|0|`: `test -w` of the home, or of the nearest folder above
 ///   it that exists (where an install would make it); empty when none was
 ///   found (a home that is not an absolute path);
@@ -389,6 +424,10 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
     "s=\"${SHELL%%\"$n\"*}\"; printf \"login_shell=%s\" \"$s\"; echo; ",
     "if command -v tar >/dev/null 2>&1; then echo tar=1; else echo tar=0; fi; ",
     "if [ -d \"$h\" ]; then echo home_exists=1; else echo home_exists=0; fi; ",
+    "od=\"$h/bin\"; ",
+    ours!(),
+    "if [ -e \"$od\" ] || [ -h \"$od\" ]; then if [ -n \"$ok\" ]; then echo bin=ours; ",
+    "else echo bin=other; fi; else echo bin=none; fi; ",
     "d=\"$h\"; while [ -n \"$d\" ]; do if [ -d \"$d\" ]; then break; fi; ",
     "case \"$d\" in /) d=;; */*) e=\"${d%/*}\"; d=\"${e:-/}\";; *) d=;; esac; done; ",
     "w=; if [ -n \"$d\" ]; then if [ -w \"$d\" ]; then w=1; else w=0; fi; fi; ",
@@ -561,9 +600,10 @@ macro_rules! start_body {
             "a=\"$2\"; d=\"$h/run\"; g=\"$d/daemon.log\"; ",
             running!(),
             "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
+            "if [ -d \"$d\" ]; then :; else ",
             "e=\"$(mkdir -p \"$d\" 2>&1 && chmod 700 \"$d\" 2>&1)\" || { x=\"$?\"; ",
             "echo started=0; printf \"exit=%s\" \"$x\"; echo; echo log_begin=1; ",
-            "printf \"%s\" \"${e:-the folder $d could not be made}\"; echo; exit 0; }; ",
+            "printf \"%s\" \"${e:-the folder $d could not be made}\"; echo; exit 0; }; fi; ",
             "if [ -f \"$g\" ] && [ \"$(wc -c < \"$g\")\" -gt 10485760 ] 2>/dev/null; then ",
             "mv -f \"$g\" \"$g.1\"; fi; ",
             login_path!(),
@@ -592,10 +632,11 @@ macro_rules! start_body {
 ///
 /// A daemon of this home that runs already (see `running!`) is answered at
 /// once with `started=1` and `lock=` with its lockfile's line: nothing is
-/// started and no log is moved. Otherwise it makes `<home>/run` (0700); when
-/// that fails it prints `started=0`, `exit=` with the failing command's
-/// status, `log_begin=1` and that command's own message, since waiting would
-/// not change it. It moves `run/daemon.log` to `daemon.log.1` when it is
+/// started and no log is moved. Otherwise it makes `<home>/run` (0700) when
+/// it is not a folder there already (one that is keeps its mode: with a home
+/// of `/var` it would be the system's own); when that fails it prints
+/// `started=0`, `exit=` with the failing command's status, `log_begin=1`
+/// and that command's own message, since waiting would not change it. It moves `run/daemon.log` to `daemon.log.1` when it is
 /// over 10 MiB, takes `PATH` from the marker line it has the owner's login
 /// shell print on a line of its own (`"$SHELL" -lc`; nothing else that
 /// shell prints is read, and its own `PATH` stays when that fails), and runs
@@ -667,10 +708,16 @@ macro_rules! copy_failed {
 /// A home that is not an absolute path once `~/` is expanded prints
 /// `copied=0` and `failed=the folder is not an absolute path there`, and a
 /// count that is not digits alone (`digits!`) `copied=0` and `failed=the
-/// number of entries sent is not a number`: nothing is made. Otherwise it
-/// makes the home when it is missing (`mkdir -p`, then mode 0700, only when
-/// it made it) and removes `<home>/bin.part` and `<home>/bin.new` with all
-/// they hold (what a copy cut short left there). When either is still there
+/// number of entries sent is not a number`: nothing is made. So is a
+/// `bin`, `bin.part` or `bin.new` there that is not SmithAgents' own
+/// (`ours!`): it prints `copied=0` and `not_ours=` with that name, which
+/// [`super::ops`] reads as the line `the folder <name> there is not a
+/// SmithAgents daemon's, and was left as it is` (a script cannot hold its
+/// `'`), and nothing is made, removed or unpacked: a copy is not sent to a
+/// folder the activation would refuse. Otherwise it makes the home when it
+/// is missing (`mkdir -p`, then mode 0700, only when it made it) and
+/// removes `<home>/bin.part` and `<home>/bin.new` with all they hold (what
+/// a copy cut short left there). When either is still there
 /// after that (a file, a folder or a link, a dangling one too), it prints
 /// `copied=0` and `failed=an earlier copy could not be removed there` and
 /// unpacks nothing: the last `mv` would otherwise put this copy inside the
@@ -711,6 +758,10 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     digits!(),
     "if [ -n \"$t\" ]; then :; else echo copied=0; ",
     "echo \"failed=the number of entries sent is not a number\"; exit 0; fi; ",
+    "for od in \"$h/bin\" \"$k\" \"$n\"; do ",
+    ours!(),
+    "if [ -z \"$ok\" ]; then echo copied=0; printf \"not_ours=%s\" \"${od##*/}\"; echo; exit 0; ",
+    "fi; done; ",
     "if [ -d \"$h\" ]; then :; else e=\"$(mkdir -p \"$h\" 2>&1 && chmod 700 \"$h\" 2>&1)\" || ",
     copy_failed!("mkdir", "tail"),
     "fi; ",
@@ -741,10 +792,15 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 ///
 /// First, before it looks at anything else: where `bin` is missing and
 /// `bin.old` is there (an activation that ended between its two moves),
-/// `bin.old` is moved back to `bin`.
+/// `bin.old` is moved back to `bin`, when it is SmithAgents' own (`ours!`).
 ///
 /// Without a `bin.new/smithagentsd` there it prints `moved=0` and
-/// `failed=nothing was copied there`, and stops nothing. Otherwise it stops
+/// `failed=nothing was copied there`, and stops nothing. Then each of
+/// `bin`, `bin.new` and `bin.old` that is there must be SmithAgents' own
+/// (`ours!`): one that is not prints `moved=0` and `not_ours=` with its
+/// name (read as the copy's is), and nothing is stopped, moved or
+/// removed: `bin` in a folder the owner chose may be theirs
+/// (`~/.local/bin`, `/usr/local/bin`). Otherwise it stops
 /// the daemon (`stop!`, which prints `stopped=`); one that did not stop
 /// ends it there, with nothing moved. Then `bin.old` is removed, `bin`
 /// (when there: a first install has none) moved to `bin.old`, `bin.new` to
@@ -762,9 +818,15 @@ pub const ACTIVATE_SCRIPT: Script = checked(concat!(
     home!(),
     "b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; ",
     "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
-    "mv \"$o\" \"$b\" 2>/dev/null; fi; ",
+    "od=\"$o\"; ",
+    ours!(),
+    "if [ -n \"$ok\" ]; then mv \"$o\" \"$b\" 2>/dev/null; fi; fi; ",
     "if [ -f \"$n/smithagentsd\" ]; then :; else ",
     "echo moved=0; echo \"failed=nothing was copied there\"; exit 0; fi; ",
+    "for od in \"$b\" \"$n\" \"$o\"; do ",
+    ours!(),
+    "if [ -z \"$ok\" ]; then echo moved=0; printf \"not_ours=%s\" \"${od##*/}\"; echo; exit 0; ",
+    "fi; done; ",
     stop!(),
     "if [ \"$r\" = 1 ]; then exit 0; fi; ",
     "m=1; e=\"$(rm -rf \"$o\" 2>&1)\"; ",
@@ -854,9 +916,10 @@ mod tests {
     use smithagents_core::daemon::DaemonInfo;
 
     use super::*;
-    use crate::remote::bundle::{write_tar, Bundle};
+    use crate::remote::bundle::{write_tar, Bundle, BundleRoots};
     use crate::remote::check::{parse_check, DaemonFound};
-    use crate::remote::machine::{self, parse_machine, parse_tools, Tool};
+    use crate::remote::install::{install_stops, InstallKind};
+    use crate::remote::machine::{self, parse_machine, parse_tools, BinFolder, MachineCheck, Tool};
     use crate::remote::ops::{parse_activate, parse_copy, parse_log, parse_start};
     use crate::remote::ssh::{quote, remote_command, ShellWord};
     use crate::remote::RemoteError;
@@ -1468,8 +1531,9 @@ mod tests {
         }
 
         /// A stand-in daemon in `home`: it says its version; started, it
-        /// writes its arguments to `smithagentsd.args` beside it (one per
-        /// line), its `PATH` to `smithagentsd.path`, its own pid to
+        /// writes its arguments to `smithagentsd.args` in the folder above
+        /// its own (the home, never `bin`: see [`RECORDS`]), one per line,
+        /// its `PATH` to `smithagentsd.path`, its own pid to
         /// `smithagentsd.pid` (its lockfile names this test's process, so
         /// the lockfile says nothing of who launched it) and a line to
         /// `smithagentsd.launches`, then a lockfile naming this test's
@@ -1479,10 +1543,11 @@ mod tests {
                 home,
                 &format!(
                     "if [ \"$1\" = --version ]; then echo \"smithagentsd 0.1.0 protocol 2\"; exit 0; fi\n\
-                     printf \"%s\\n\" \"$@\" > \"$0.args\"\n\
-                     printf \"%s\" \"$PATH\" > \"$0.path\"\n\
-                     printf \"%s\" \"$$\" > \"$0.pid\"\n\
-                     echo launched >> \"$0.launches\"\n\
+                     {RECORDS}\n\
+                     printf \"%s\\n\" \"$@\" > \"$r.args\"\n\
+                     printf \"%s\" \"$PATH\" > \"$r.path\"\n\
+                     printf \"%s\" \"$$\" > \"$r.pid\"\n\
+                     echo launched >> \"$r.launches\"\n\
                      printf \"%s\" {} > \"$2/run/daemon.json\"\n\
                      {}",
                     quoted(lockfile_of(std::process::id())),
@@ -1575,10 +1640,11 @@ mod tests {
                 &folder.join("smithagentsd"),
                 &format!(
                     "if [ \"$1\" = --version ]; then {version}; fi\n\
-                     printf \"%s\\n\" \"$@\" > \"$0.args\"\n\
-                     printf \"%s\" \"$PATH\" > \"$0.path\"\n\
-                     printf \"%s\" \"$$\" > \"$0.pid\"\n\
-                     echo launched >> \"$0.launches\"\n\
+                     {RECORDS}\n\
+                     printf \"%s\\n\" \"$@\" > \"$r.args\"\n\
+                     printf \"%s\" \"$PATH\" > \"$r.path\"\n\
+                     printf \"%s\" \"$$\" > \"$r.pid\"\n\
+                     echo launched >> \"$r.launches\"\n\
                      t=ends; [ -f {on_term} ] && read -r t < {on_term}\n\
                      case \"$t\" in ignores) trap \"\" TERM;; another) trap \": > {daemons}\" TERM;; \
                      *) trap \"rm -f \\\"\\$2/run/daemon.json\\\"; exit 0\" TERM;; esac\n\
@@ -1598,10 +1664,16 @@ mod tests {
         /// has ended it, it is in state `Z` until then, which `kill -0`
         /// still finds: a daemon that ended where nothing reaps it.
         fn own_child(&self, home: &Path) -> Reaped {
+            self.own_child_of(&home.join("bin").join("smithagentsd"), home)
+        }
+
+        /// [`Machine::own_child`] of the stand-in `program`, which may be
+        /// anywhere, as the daemon of `home`.
+        fn own_child_of(&self, program: &Path, home: &Path) -> Reaped {
             std::fs::create_dir_all(home.join("run")).unwrap();
             let lock = home.join("run").join("daemon.json");
             let _ = std::fs::remove_file(&lock);
-            let child = Command::new(home.join("bin").join("smithagentsd"))
+            let child = Command::new(program)
                 .arg("--home")
                 .arg(home)
                 .arg("--no-idle-exit")
@@ -1742,23 +1814,25 @@ mod tests {
             )
         }
 
+        /// How many times a stand-in in `home`'s `bin` was started, those
+        /// `bin` held before an activation included ([`RECORDS`]).
         fn launches(&self, home: &Path) -> usize {
-            std::fs::read_to_string(home.join("bin").join("smithagentsd.launches"))
+            std::fs::read_to_string(home.join("smithagentsd.launches"))
                 .map_or(0, |text| text.lines().count())
         }
 
         fn started_args(&self, home: &Path) -> Vec<String> {
-            let args = std::fs::read_to_string(home.join("bin").join("smithagentsd.args"));
+            let args = std::fs::read_to_string(home.join("smithagentsd.args"));
             args.unwrap().lines().map(str::to_owned).collect()
         }
 
         fn started_path(&self, home: &Path) -> String {
-            std::fs::read_to_string(home.join("bin").join("smithagentsd.path")).unwrap()
+            std::fs::read_to_string(home.join("smithagentsd.path")).unwrap()
         }
 
         /// The pid of the stand-in daemon last started in `home`.
         fn started_pid(&self, home: &Path) -> String {
-            std::fs::read_to_string(home.join("bin").join("smithagentsd.pid")).unwrap()
+            std::fs::read_to_string(home.join("smithagentsd.pid")).unwrap()
         }
 
         fn lockfile(&self, home: &Path, text: &str) {
@@ -1978,6 +2052,13 @@ mod tests {
 
     /// The version line the tests' stand-in daemons say.
     const STAND_IN_LINE: &str = "smithagentsd 0.1.0 protocol 2";
+
+    /// How a stand-in daemon names its records: `r` is
+    /// `<the folder above its own>/smithagentsd`, the daemon home's for
+    /// `<home>/bin/smithagentsd`. Never `bin` itself: a `bin` holding
+    /// anything but the daemon's program and its plugins is not
+    /// SmithAgents' own, and no copy or activation touches it.
+    const RECORDS: &str = "r=\"${0%/*/*}/smithagentsd\"";
 
     /// The first line of a fake `ps` that knows processes: `ps -p <pid> -o
     /// stat=` is answered by this machine's own `ps`, so a process of a
@@ -2559,6 +2640,7 @@ mod tests {
                 ),
             );
             std::fs::create_dir_all(&run).unwrap();
+            let made = mode(&run);
             let (log, moved) = (run.join("daemon.log"), run.join("daemon.log.1"));
             let len = |path: &Path| std::fs::metadata(path).unwrap().len();
             // Exactly 10 MiB (a file with nothing written in it) stays.
@@ -2583,8 +2665,36 @@ mod tests {
             );
             assert_eq!(len(&moved), grown, "{shell}");
             assert!(len(&log) < 1024, "{shell}: {}", len(&log));
-            let mode = std::fs::metadata(&run).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700, "{shell}");
+            // A `run` the start did not make keeps its mode.
+            assert_eq!(mode(&run), made, "{shell}");
+        }
+    }
+
+    /// The start makes `run` private (0700) only when it makes it: one that
+    /// is there already is the owner's to keep as it is (with a home of
+    /// `/var` and a root login, `run` would be the system's own).
+    #[test]
+    fn the_run_folder_is_made_private_only_by_the_start_that_makes_it() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            for (typed, there) in [("~/made", false), ("~/there", true)] {
+                let home = m.home().join(&typed[2..]);
+                m.stand_in(&home);
+                m.this_process_is_the_daemon_of(&home);
+                let run = home.join("run");
+                if there {
+                    std::fs::create_dir(&run).unwrap();
+                    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let out = m.start(typed, "");
+                assert_eq!(
+                    parse_start(&out, None),
+                    Ok(this_lockfile()),
+                    "{shell}: {out}"
+                );
+                let expected = if there { 0o755 } else { 0o700 };
+                assert_eq!(mode(&run), expected, "{shell} {typed}");
+            }
         }
     }
 
@@ -3131,7 +3241,7 @@ mod tests {
     }
 
     /// The start at 152a769, before its body was a fragment: the same text,
-    /// byte for byte, but for `named!`.
+    /// byte for byte, but for `named!` and the mode of `run`.
     #[test]
     fn the_start_is_the_same_text() {
         const AT_152A769: &str = concat!(
@@ -3183,12 +3293,22 @@ mod tests {
             r#"done; echo started=0; echo exit=; echo log_begin=1; "#,
             r#"tail -c 8192 "$g" | tail -n 20"#,
         );
-        // Since then, one change: a process in state Z is not the daemon
-        // (`named!`, in each of its two looks).
+        // Since then, two changes: a process in state Z is not the daemon
+        // (`named!`, in each of its two looks), and `run` is made 0700 only
+        // when the start makes it.
+        const RUN_AT_152A769: &str = concat!(
+            r#"e="$(mkdir -p "$d" 2>&1 && chmod 700 "$d" 2>&1)" || { x="$?"; echo started=0; "#,
+            r#"printf "exit=%s" "$x"; echo; echo log_begin=1; "#,
+            r#"printf "%s" "${e:-the folder $d could not be made}"; echo; exit 0; }; "#,
+        );
+        let run_now = format!(r#"if [ -d "$d" ]; then :; else {RUN_AT_152A769}fi; "#);
         assert_eq!(AT_152A769.matches(NAMED_AT_5286173).count(), 2);
+        assert_eq!(AT_152A769.matches(RUN_AT_152A769).count(), 1);
         assert_eq!(
             START_SCRIPT.as_str(),
-            AT_152A769.replace(NAMED_AT_5286173, named!())
+            AT_152A769
+                .replace(NAMED_AT_5286173, named!())
+                .replace(RUN_AT_152A769, &run_now)
         );
     }
 
@@ -3257,6 +3377,19 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    /// Marks the bundle in `folder` with `plugins/<name>`, so a test can
+    /// tell which bundle is where: a file at its top level beside the
+    /// daemon would make it a folder that is not SmithAgents' own.
+    fn mark(folder: &Path, name: &str) {
+        std::fs::create_dir_all(folder.join("plugins")).unwrap();
+        std::fs::write(folder.join("plugins").join(name), "").unwrap();
+    }
+
+    /// Whether the bundle in `folder` has the mark `name` ([`mark`]).
+    fn marked(folder: &Path, name: &str) -> bool {
+        folder.join("plugins").join(name).exists()
+    }
+
     /// A tar stream with the folder `plugins/` alone: no daemon in it.
     fn stream_without_a_daemon() -> Vec<u8> {
         let mut header = tar::Header::new_ustar();
@@ -3289,11 +3422,13 @@ mod tests {
         entry_ends(stream).len().to_string()
     }
 
-    /// `left/stuck/file`, in a folder no one may write in (0500), so that a
-    /// copy cannot remove `left`, while `copy` runs: what it answered. The
-    /// folder is made writable again before this returns, also when it
-    /// panics, before the machine's scratch folder goes. None (and nothing
-    /// run) where the file system lets this user write in it anyway (root).
+    /// `left/plugins/stuck/file`, in a folder no one may write in (0500),
+    /// so that a copy cannot remove `left` (a folder that is SmithAgents'
+    /// own, as an earlier copy leaves one), while `copy` runs: what it
+    /// answered. The folder is made writable again before this returns,
+    /// also when it panics, before the machine's scratch folder goes. None
+    /// (and nothing run) where the file system lets this user write in it
+    /// anyway (root).
     fn with_an_earlier_copy_stuck(left: &Path, copy: impl FnOnce() -> String) -> Option<String> {
         struct Restore<'a>(&'a Path);
         impl Drop for Restore<'_> {
@@ -3301,7 +3436,7 @@ mod tests {
                 let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let stuck = left.join("stuck");
+        let stuck = left.join("plugins").join("stuck");
         std::fs::create_dir_all(&stuck).unwrap();
         std::fs::write(stuck.join("file"), "").unwrap();
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3375,7 +3510,7 @@ mod tests {
             ("cut after plugins/", &good[..ends[1]]),
         ] {
             for left in [&new, &part] {
-                std::fs::create_dir_all(left.join("left")).unwrap();
+                std::fs::create_dir_all(left.join("plugins").join("left")).unwrap();
             }
             let out = copy(&["~/copies", STAND_IN_LINE, &all], stream);
             assert_eq!(
@@ -3425,7 +3560,7 @@ mod tests {
                     let names: Vec<_> = std::fs::read_dir(dir)
                         .map(|list| list.map(|e| e.unwrap().file_name()).collect())
                         .unwrap_or_default();
-                    let expected: &[&str] = if dir == left { &["stuck"] } else { &[] };
+                    let expected: &[&str] = if dir == left { &["plugins"] } else { &[] };
                     assert_eq!(names, expected, "{shell} {left:?}: {dir:?}");
                 }
                 assert_eq!(
@@ -3686,7 +3821,7 @@ mod tests {
         // A copy there: the daemon stopped, the copy in bin's place, the old
         // bin gone, and the new daemon started as a start starts it.
         m.place_stand_in(&new);
-        std::fs::write(new.join("second"), "").unwrap();
+        mark(&new, "second");
         let out = activate();
         let second = m.started_pid(&home);
         assert_eq!(
@@ -3703,13 +3838,13 @@ mod tests {
         );
         assert!(!alive(&first), "{shell}");
         assert!(alive(&second), "{shell}");
-        assert!(bin.join("second").exists(), "{shell}");
+        assert!(marked(&bin, "second"), "{shell}");
         assert!(!new.exists() && !old.exists(), "{shell}");
 
         // A move that fails: the old bin is put back and its daemon started
         // again.
         m.place_stand_in(&new);
-        std::fs::write(new.join("third"), "").unwrap();
+        mark(&new, "third");
         m.stand_in_program(
             "mv",
             "case \"$1\" in */bin.new) echo \"mv: cannot move bin.new: Permission denied\" >&2; \
@@ -3737,11 +3872,8 @@ mod tests {
         );
         assert!(!alive(&second), "{shell}");
         assert!(alive(&again), "{shell}");
-        assert!(
-            bin.join("second").exists() && !bin.join("third").exists(),
-            "{shell}"
-        );
-        assert!(new.join("third").exists() && !old.exists(), "{shell}");
+        assert!(marked(&bin, "second") && !marked(&bin, "third"), "{shell}");
+        assert!(marked(&new, "third") && !old.exists(), "{shell}");
         std::fs::remove_file(m.path("bin").join("mv")).unwrap();
         // The stop of that one is the stops' first.
     }
@@ -3757,17 +3889,17 @@ mod tests {
         // Nothing copied: the old bundle is back in `bin`, and the refusal
         // is as before.
         m.place_stand_in(&old);
-        std::fs::write(old.join("old"), "").unwrap();
+        mark(&old, "old");
         assert_eq!(
             activate(),
             "moved=0\nfailed=nothing was copied there\n",
             "{shell}"
         );
-        assert!(bin.join("old").exists() && !old.exists(), "{shell}");
+        assert!(marked(&bin, "old") && !old.exists(), "{shell}");
         // A whole copy: the new bundle in `bin`, no `bin.old` left.
         std::fs::rename(&bin, &old).unwrap();
         m.place_stand_in(&new);
-        std::fs::write(new.join("new"), "").unwrap();
+        mark(&new, "new");
         let out = activate();
         let pid = m.started_pid(&home);
         assert_eq!(
@@ -3778,10 +3910,7 @@ mod tests {
             ),
             "{shell}"
         );
-        assert!(
-            bin.join("new").exists() && !bin.join("old").exists(),
-            "{shell}"
-        );
+        assert!(marked(&bin, "new") && !marked(&bin, "old"), "{shell}");
         assert!(!old.exists() && !new.exists(), "{shell}");
         assert_eq!(m.run(STOP_SCRIPT, &["~/crashed"]), "stopped=1\n", "{shell}");
     }
@@ -3927,10 +4056,7 @@ mod tests {
             "{shell}"
         );
         assert_eq!(m.ticks(), vec!["0.2"; 85], "{shell}");
-        assert!(
-            bin.join("second").exists() && new.join("third").exists(),
-            "{shell}"
-        );
+        assert!(marked(&bin, "second") && marked(&new, "third"), "{shell}");
         assert!(!home.join("bin.old").exists(), "{shell}");
         assert_eq!(m.launches(&home), launched, "{shell}");
         assert!(running(&deaf.pid().to_string()), "{shell}");
@@ -4020,6 +4146,361 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// `path` and, when it is a folder (not a link), everything under it,
+    /// in order, each with what it is and holds: a file's mode and bytes, a
+    /// folder's mode, a link's target (a link is not followed). What a test
+    /// compares to show that nothing there was touched.
+    fn contents(path: &Path) -> Vec<(PathBuf, String)> {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        let mode = meta.mode() & 0o7777;
+        let mut found = Vec::new();
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(path).unwrap();
+            found.push((path.to_path_buf(), format!("link to {}", target.display())));
+        } else if meta.is_dir() {
+            found.push((path.to_path_buf(), format!("folder {mode:o}")));
+            let mut names: Vec<PathBuf> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            names.sort();
+            for name in names {
+                found.extend(contents(&name));
+            }
+        } else {
+            let bytes = std::fs::read(path).unwrap();
+            found.push((path.to_path_buf(), format!("file {mode:o} {bytes:?}")));
+        }
+        found
+    }
+
+    /// The line a copy or an activation that refused to touch `folder`
+    /// fails with.
+    fn left_as_it_is(folder: &str) -> RemoteError {
+        RemoteError::CopyFailed {
+            last_line: format!(
+                "the folder {folder} there is not a SmithAgents daemon's, and was left as it is"
+            ),
+        }
+    }
+
+    /// What `bin` in the daemon's folder holds, in
+    /// [`a_bin_that_is_not_smithagents_own_is_never_touched`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BinHolds {
+        /// Programs and files of the owner's own, and no daemon.
+        OtherFiles,
+        /// The daemon's program and another program: an owner who put the
+        /// daemon on their `PATH` by hand, in a folder they share.
+        TheDaemonAndAnother,
+        /// It is a link, to a folder holding the daemon's program.
+        ALink,
+        /// Nothing: a folder that is SmithAgents' own.
+        Nothing,
+    }
+
+    /// A `bin` in the daemon's folder that is not SmithAgents' own (the
+    /// folder the owner chose keeps programs of their own in its `bin`) is
+    /// never touched: the machine check reads it, `install_stops` stops a
+    /// reinstall at it, the copy refuses before it makes or removes
+    /// anything, and an activation with a whole `bin.new` there refuses
+    /// before it stops anything. Every file of that `bin` stays as it was,
+    /// and the daemon that runs there runs on, with nothing started. An
+    /// empty `bin` is SmithAgents' own (nothing is lost): installed over.
+    /// So are the leftovers `bin.part`, `bin.new` and `bin.old`. Each shell
+    /// on a thread of its own.
+    #[test]
+    fn a_bin_that_is_not_smithagents_own_is_never_touched() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                std::thread::Builder::new()
+                    .name(shell.to_owned())
+                    .spawn_scoped(threads, move || {
+                        let m = Machine::new(shell);
+                        m.ps_knows_the_daemons();
+                        m.on_term(OnTerm::Ends);
+                        for holds in [
+                            BinHolds::OtherFiles,
+                            BinHolds::TheDaemonAndAnother,
+                            BinHolds::ALink,
+                            BinHolds::Nothing,
+                        ] {
+                            a_bin_that_holds(&m, holds);
+                        }
+                        foreign_leftovers(&m);
+                    })
+                    .unwrap();
+            }
+        });
+    }
+
+    fn a_bin_that_holds(m: &Machine, holds: BinHolds) {
+        let shell = m.shell;
+        let what = format!("{shell} {holds:?}");
+        let name = format!("{holds:?}").to_lowercase();
+        let typed = format!("~/{name}");
+        let home = m.home().join(&name);
+        let (bin, new) = (home.join("bin"), home.join("bin.new"));
+        std::fs::create_dir_all(&home).unwrap();
+        let elsewhere = m.path(&format!("{name}-elsewhere"));
+        match holds {
+            BinHolds::OtherFiles => {
+                std::fs::create_dir(&bin).unwrap();
+                script(&bin.join("tool"), "echo tool");
+                std::fs::write(bin.join("README"), "the owner's\n").unwrap();
+            }
+            BinHolds::TheDaemonAndAnother => {
+                m.place_stand_in(&bin);
+                script(&bin.join("tool"), "echo tool");
+            }
+            BinHolds::ALink => {
+                m.place_stand_in(&elsewhere);
+                std::os::unix::fs::symlink(&elsewhere, &bin).unwrap();
+            }
+            BinHolds::Nothing => std::fs::create_dir(&bin).unwrap(),
+        }
+        // A daemon of this home runs: started from `bin` where it holds
+        // one, else a stand-in of another folder given this home.
+        let child = match holds {
+            BinHolds::TheDaemonAndAnother | BinHolds::ALink => {
+                let out = m.start(&typed, "");
+                assert!(parse_start(&out, None).is_ok(), "{what}: {out}");
+                None
+            }
+            BinHolds::OtherFiles | BinHolds::Nothing => {
+                m.place_stand_in(&elsewhere);
+                Some(m.own_child_of(&elsewhere.join("smithagentsd"), &home))
+            }
+        };
+        let lock = std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap();
+        let pid = serde_json::from_str::<DaemonInfo>(&lock)
+            .unwrap()
+            .pid
+            .to_string();
+        assert!(running(&pid), "{what}");
+        let before: Vec<_> = contents(&bin)
+            .into_iter()
+            .chain(if holds == BinHolds::ALink {
+                contents(&elsewhere)
+            } else {
+                Vec::new()
+            })
+            .collect();
+        let launched = m.launches(&home);
+        let ours = holds == BinHolds::Nothing;
+
+        // What the machine check reads.
+        let (check, machine) = parse_machine(&m.run(MACHINE_SCRIPT, &[&typed, ""])).unwrap();
+        let reading = if ours {
+            BinFolder::Ours
+        } else {
+            BinFolder::NotOurs
+        };
+        assert_eq!(machine.bin, Some(reading), "{what}");
+
+        // What stops a reinstall (which always copies) there.
+        // (`daemons` is `ps`'s list of the stand-ins started.)
+        let daemons = m.path("daemons-here");
+        m.place_stand_in(&daemons.join(format!("{}-{}", check.os, check.arch)));
+        let roots = BundleRoots {
+            own: None,
+            daemons_dir: daemons,
+        };
+        let needed = smithagents_core::daemon::DaemonVersion {
+            version: "0.1.0".into(),
+            protocol: 2,
+        };
+        let full = MachineCheck {
+            check,
+            machine,
+            tools: Ok(machine::Tools::default()),
+            own_connection: Ok(()),
+        };
+        let stops = install_stops(&full, InstallKind::Reinstall, &roots, &needed);
+        let expected = if ours {
+            vec![]
+        } else {
+            vec![RemoteError::ForeignBin]
+        };
+        assert_eq!(stops, expected, "{what}");
+
+        // The copy.
+        let stream = m.bundle_stream(&format!("{name}-bundle"), STAND_IN_LINE);
+        let out = m.run_fed(
+            COPY_SCRIPT,
+            &[&typed, STAND_IN_LINE, &entries(&stream)],
+            &stream,
+        );
+        if ours {
+            assert_eq!(out, "copied=1\n", "{what}");
+        } else {
+            assert_eq!(out, "copied=0\nnot_ours=bin\n", "{what}");
+            assert_eq!(
+                parse_copy(&out, Path::new("/path/to/bundle"), &needed),
+                Err(left_as_it_is("bin")),
+                "{what}"
+            );
+            assert!(!new.exists() && !home.join("bin.part").exists(), "{what}");
+            // A whole copy there, as an earlier run may have left one.
+            m.place_stand_in(&new);
+            mark(&new, "new");
+        }
+
+        // The activation.
+        let out = m.run(ACTIVATE_SCRIPT, &[&typed, ""]);
+        if ours {
+            let started = m.started_pid(&home);
+            assert_eq!(
+                out,
+                format!(
+                    "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                    lockfile_of(started.parse().unwrap())
+                ),
+                "{what}"
+            );
+            assert!(!running(&pid) && running(&started), "{what}");
+            assert!(
+                bin.join("smithagentsd").exists() && marked(&bin, "a"),
+                "{what}"
+            );
+            assert_eq!(m.run(STOP_SCRIPT, &[&typed]), "stopped=1\n", "{what}");
+        } else {
+            assert_eq!(out, "moved=0\nnot_ours=bin\n", "{what}");
+            assert_eq!(
+                parse_activate(&out, None),
+                Err(left_as_it_is("bin")),
+                "{what}"
+            );
+            // Every file of that bin as it was, the copy where it was, and
+            // nothing stopped or started.
+            let after: Vec<_> = contents(&bin)
+                .into_iter()
+                .chain(if holds == BinHolds::ALink {
+                    contents(&elsewhere)
+                } else {
+                    Vec::new()
+                })
+                .collect();
+            assert_eq!(after, before, "{what}");
+            assert!(
+                marked(&new, "new") && !home.join("bin.old").exists(),
+                "{what}"
+            );
+            assert!(running(&pid), "{what}");
+            assert_eq!(
+                std::fs::read_to_string(home.join("run").join("daemon.json")).unwrap(),
+                lock,
+                "{what}"
+            );
+            assert_eq!(m.launches(&home), launched, "{what}");
+            if child.is_none() {
+                assert_eq!(m.run(STOP_SCRIPT, &[&typed]), "stopped=1\n", "{what}");
+            }
+        }
+        drop(child);
+    }
+
+    /// A leftover that is not SmithAgents' own: a `bin.part` or `bin.new`
+    /// that is a link or holds a file of its own is not removed by a copy,
+    /// nor a `bin.new` moved, nor a `bin.old` put back or removed by an
+    /// activation; each refuses with its name, before it makes, stops or
+    /// moves anything.
+    fn foreign_leftovers(m: &Machine) {
+        let shell = m.shell;
+        let home = m.home().join("leftovers");
+        let typed = "~/leftovers";
+        let (bin, new, old, part) = (
+            home.join("bin"),
+            home.join("bin.new"),
+            home.join("bin.old"),
+            home.join("bin.part"),
+        );
+        let stream = m.bundle_stream("leftovers-bundle", STAND_IN_LINE);
+        let copy = || {
+            m.run_fed(
+                COPY_SCRIPT,
+                &[typed, STAND_IN_LINE, &entries(&stream)],
+                &stream,
+            )
+        };
+        let activate = || m.run(ACTIVATE_SCRIPT, &[typed, ""]);
+        let needed = smithagents_core::daemon::DaemonVersion {
+            version: "0.1.0".into(),
+            protocol: 2,
+        };
+        m.place_stand_in(&bin);
+        let elsewhere = m.path("leftovers-elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("notes"), "the owner's\n").unwrap();
+
+        // The copy, before it removes what an earlier one left.
+        for (left, name) in [(&part, "bin.part"), (&new, "bin.new")] {
+            for link in [false, true] {
+                let what = format!("{shell} {name} link={link}");
+                if link {
+                    std::os::unix::fs::symlink(&elsewhere, left).unwrap();
+                } else {
+                    m.place_stand_in(left);
+                    std::fs::write(left.join("notes"), "the owner's\n").unwrap();
+                }
+                let before = contents(left);
+                let out = copy();
+                assert_eq!(out, format!("copied=0\nnot_ours={name}\n"), "{what}");
+                assert_eq!(
+                    parse_copy(&out, Path::new("/path/to/bundle"), &needed),
+                    Err(left_as_it_is(name)),
+                    "{what}"
+                );
+                assert_eq!(contents(left), before, "{what}");
+                if link {
+                    std::fs::remove_file(left).unwrap();
+                } else {
+                    std::fs::remove_dir_all(left).unwrap();
+                }
+            }
+        }
+        assert!(contents(&elsewhere).len() == 2, "{shell}");
+
+        // The activation: a bin.new, a bin.old that is not.
+        m.start(typed, "");
+        let pid = m.started_pid(&home);
+        let launched = m.launches(&home);
+        for (left, name) in [(&new, "bin.new"), (&old, "bin.old")] {
+            let what = format!("{shell} {name}");
+            m.place_stand_in(&new);
+            m.place_stand_in(left);
+            std::fs::write(left.join("notes"), "the owner's\n").unwrap();
+            let before = (contents(&bin), contents(&new), contents(left));
+            let out = activate();
+            assert_eq!(out, format!("moved=0\nnot_ours={name}\n"), "{what}");
+            assert_eq!(
+                parse_activate(&out, None),
+                Err(left_as_it_is(name)),
+                "{what}"
+            );
+            assert_eq!(
+                (contents(&bin), contents(&new), contents(left)),
+                before,
+                "{what}"
+            );
+            assert!(running(&pid), "{what}");
+            assert_eq!(m.launches(&home), launched, "{what}");
+            std::fs::remove_dir_all(left).unwrap();
+        }
+        // No bin, and a bin.old that is not SmithAgents' own: it is not put
+        // back in bin's place, and the activation refuses it.
+        assert_eq!(m.run(STOP_SCRIPT, &[typed]), "stopped=1\n", "{shell}");
+        std::fs::rename(&bin, &old).unwrap();
+        std::fs::write(old.join("notes"), "the owner's\n").unwrap();
+        m.place_stand_in(&new);
+        let before = contents(&old);
+        let out = activate();
+        assert_eq!(out, "moved=0\nnot_ours=bin.old\n", "{shell}");
+        assert!(!bin.exists(), "{shell}");
+        assert_eq!(contents(&old), before, "{shell}");
+        assert_eq!(m.launches(&home), launched, "{shell}");
     }
 
     /// The link's check at 5286173, before it was a fragment: the same
@@ -4184,6 +4665,7 @@ mod tests {
             login_shell: Some(m.path("login-sh").to_str().unwrap().to_owned()),
             tar: true,
             home_exists: false,
+            bin: Some(machine::BinFolder::Absent),
             writable: Some(true),
             free_bytes: Some(50_000_000_000),
             usable_timeout: true,

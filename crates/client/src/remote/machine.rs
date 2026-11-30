@@ -55,6 +55,9 @@ pub struct Machine {
     pub tar: bool,
     /// The daemon home exists there.
     pub home_exists: bool,
+    /// What `bin` in the daemon home is there (`bin=`); None where it was not read (an answer
+    /// without the line, or with another word). Only [`BinFolder::NotOurs`] stops a copy.
+    pub bin: Option<BinFolder>,
     /// `test -w` of the home, or of the nearest folder above it that exists; None: none was
     /// found.
     pub writable: Option<bool>,
@@ -76,6 +79,19 @@ pub struct Machine {
     /// Something listens on the Workspace's HTTPS port (/proc/net/tcp and tcp6, state 0A); None
     /// where it cannot be read, or the Workspace has no HTTPS.
     pub port_listening: Option<bool>,
+}
+
+/// What `bin` in the daemon home is, as [`super::MACHINE_SCRIPT`] read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinFolder {
+    /// Nothing is there (`bin=none`).
+    Absent,
+    /// A folder that is SmithAgents' own: empty, or holding the daemon's program, the plugins'
+    /// folder, or both, and nothing else (`bin=ours`). An install may replace it.
+    Ours,
+    /// Anything else (`bin=other`): a folder that holds other files (the `bin` of `~/.local` or
+    /// `/usr/local`), a link, a file. No copy or activation touches it.
+    NotOurs,
 }
 
 /// A program the tools' check looks for there.
@@ -205,8 +221,9 @@ impl Tools {
 ///
 /// `tar`, `home_exists` and `timeout` must be `1` or `0`, else BadAnswer;
 /// each reading is `1`, `0`, or not known (empty, missing or anything
-/// else); `free_kb` is digits alone, else not known; `login_shell` is
-/// `text::line`'d to 200 characters, None when nothing is left of it.
+/// else); `bin` is `none`, `ours` or `other`, else not known; `free_kb` is
+/// digits alone, else not known; `login_shell` is `text::line`'d to 200
+/// characters, None when nothing is left of it.
 pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError> {
     let check = parse_check(stdout)?;
     let keys = Keys::after(stdout, MACHINE_MARKER).ok_or_else(|| {
@@ -219,6 +236,12 @@ pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError
             .filter(|shell| !shell.is_empty()),
         tar: keys.flag("tar")?,
         home_exists: keys.flag("home_exists")?,
+        bin: match keys.get("bin") {
+            Some("none") => Some(BinFolder::Absent),
+            Some("ours") => Some(BinFolder::Ours),
+            Some("other") => Some(BinFolder::NotOurs),
+            _ => None,
+        },
         writable: keys.reading("writable"),
         free_bytes: keys
             .get("free_kb")
@@ -348,6 +371,7 @@ mod tests {
             "login_shell=/bin/zsh",
             "tar=0",
             "home_exists=0",
+            "bin=none",
             "writable=1",
             "free_kb=48828125",
             "timeout=1",
@@ -393,6 +417,7 @@ mod tests {
                 login_shell: Some("/bin/zsh".into()),
                 tar: false,
                 home_exists: false,
+                bin: Some(BinFolder::Absent),
                 writable: Some(true),
                 free_bytes: Some(50_000_000_000),
                 usable_timeout: true,
@@ -410,6 +435,7 @@ mod tests {
         let all = machine(&[
             "tar=1",
             "home_exists=1",
+            "bin=other",
             "writable=0",
             "free_kb=0",
             "timeout=0",
@@ -425,6 +451,7 @@ mod tests {
                 login_shell: None,
                 tar: true,
                 home_exists: true,
+                bin: Some(BinFolder::NotOurs),
                 writable: Some(false),
                 free_bytes: Some(0),
                 usable_timeout: false,
@@ -446,6 +473,17 @@ mod tests {
         }
         let too_large = format!("free_kb={}", u64::MAX / 1024 + 1);
         assert_eq!(machine(&[&too_large]).free_bytes, None);
+        assert_eq!(machine(&["bin=ours"]).bin, Some(BinFolder::Ours));
+        // What `bin` is, in any other word or not said, is not known.
+        for bin in ["bin=", "bin=Ours", "bin=ours ", "bin=1"] {
+            assert_eq!(machine(&[bin]).bin, None, "{bin}");
+        }
+        let mut without_bin = machine_lines(&[]);
+        without_bin.retain(|line| !line.starts_with("bin="));
+        assert_eq!(
+            parse_machine(&machine_answer(&without_bin)).unwrap().1.bin,
+            None
+        );
         // A reading that is neither 1 nor 0 is none.
         let odd = machine(&[
             "writable=yes",

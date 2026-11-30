@@ -232,7 +232,10 @@ impl Remote for SshRemote {
     /// `progress`. `copied=1` is Ok; `got=` is WrongBundle (the bundle's
     /// folder, the line cleaned, None when it is empty); `failed=` is
     /// CopyFailed with its line cleaned (`the copy was cut short` when what
-    /// was unpacked is not every entry). A failure of the call is CopyFailed
+    /// was unpacked is not every entry); `not_ours=` is CopyFailed with the
+    /// line of [`not_ours`] (a `bin`, `bin.part` or `bin.new` there that is
+    /// not SmithAgents' own: nothing was made, removed or unpacked). A
+    /// failure of the call is CopyFailed
     /// too: `ssh`'s last line, `no answer in time` when nothing was taken
     /// for 60 s or no answer came 60 s after the whole bundle was sent (the
     /// runner does not tell those apart), or the error of what was sent. A
@@ -353,7 +356,8 @@ impl Remote for SshRemote {
 /// What [`COPY_SCRIPT`] printed, after any login script's noise: from
 /// `copied=` on. `copied=1` is Ok; after `copied=0`, the first `failed=`
 /// is CopyFailed and the first `got=` WrongBundle, each line cleaned as
-/// `ssh`'s last line is (`got` None when nothing is left of it).
+/// `ssh`'s last line is (`got` None when nothing is left of it), and the
+/// first `not_ours=` is CopyFailed with the line of [`not_ours`].
 pub(super) fn parse_copy(
     stdout: &str,
     folder: &Path,
@@ -371,6 +375,9 @@ pub(super) fn parse_copy(
                         last_line: clean(failed),
                     });
                 }
+                if let Some(folder) = line.strip_prefix("not_ours=") {
+                    return Err(not_ours(folder));
+                }
                 if let Some(got) = line.strip_prefix("got=") {
                     let got = clean(got);
                     return Err(RemoteError::WrongBundle {
@@ -381,7 +388,7 @@ pub(super) fn parse_copy(
                 }
             }
             Err(RemoteError::BadAnswer(
-                "the copy printed neither failed= nor got=".to_owned(),
+                "the copy printed neither failed=, not_ours= nor got=".to_owned(),
             ))
         }
         _ => Err(RemoteError::BadAnswer(
@@ -393,8 +400,9 @@ pub(super) fn parse_copy(
 /// What [`ACTIVATE_SCRIPT`] printed, after any login script's noise: from
 /// its first `stopped=` or `moved=` on. `stopped=0` is DidNotStop;
 /// `moved=0` is CopyFailed with the first `failed=` after it, cleaned (the
-/// daemon of `bin` was started again all the same); after `moved=1`, the
-/// rest is the start's answer ([`parse_start`]).
+/// daemon of `bin` was started again all the same), or with the line of
+/// [`not_ours`] for a `not_ours=` (nothing was stopped); after `moved=1`,
+/// the rest is the start's answer ([`parse_start`]).
 pub(super) fn parse_activate(
     stdout: &str,
     https_port: Option<u16>,
@@ -414,14 +422,45 @@ pub(super) fn parse_activate(
             parse_start(&rest, https_port)
         }
         Some("moved=0") => {
-            let failed = lines.find_map(|line| line.strip_prefix("failed="));
+            for line in lines {
+                if let Some(folder) = line.strip_prefix("not_ours=") {
+                    return Err(not_ours(folder));
+                }
+                if let Some(failed) = line.strip_prefix("failed=") {
+                    return Err(RemoteError::CopyFailed {
+                        last_line: clean(failed),
+                    });
+                }
+            }
             Err(RemoteError::CopyFailed {
-                last_line: clean(failed.unwrap_or_default()),
+                last_line: String::new(),
             })
         }
         _ => Err(RemoteError::BadAnswer(
             "the activation printed neither moved=1 nor moved=0".to_owned(),
         )),
+    }
+}
+
+/// The folders a copy or an activation may refuse to touch, as their
+/// `not_ours=` names them.
+const NOT_OURS_FOLDERS: [&str; 4] = ["bin", "bin.new", "bin.old", "bin.part"];
+
+/// What a copy or an activation that refused to touch `folder` there (a
+/// `not_ours=` line: it is not SmithAgents' own, see [`COPY_SCRIPT`]) fails
+/// with: CopyFailed with the line `the folder <folder> there is not a
+/// SmithAgents daemon's, and was left as it is`, which the app reads after
+/// "Copying the daemon to <name> failed: ". A script cannot print it
+/// itself: a script holds no `'`. A name that is not one of
+/// [`NOT_OURS_FOLDERS`] is BadAnswer.
+fn not_ours(folder: &str) -> RemoteError {
+    match NOT_OURS_FOLDERS.iter().find(|name| **name == folder) {
+        Some(name) => RemoteError::CopyFailed {
+            last_line: format!(
+                "the folder {name} there is not a SmithAgents daemon's, and was left as it is"
+            ),
+        },
+        None => RemoteError::BadAnswer("the folder left as it is has no known name".to_owned()),
     }
 }
 
@@ -794,6 +833,54 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// A copy or an activation that refused to touch a folder there names
+    /// it by `not_ours=`: the line the app shows is made here, for the
+    /// four folders a script tests and no other name.
+    #[test]
+    fn a_folder_left_as_it_is_is_its_line() {
+        let needed = DaemonVersion::this_build();
+        let folder = Path::new("/path/to/bundle");
+        for name in ["bin", "bin.new", "bin.old", "bin.part"] {
+            let line = format!(
+                "the folder {name} there is not a SmithAgents daemon's, and was left as it is"
+            );
+            let refused = RemoteError::CopyFailed { last_line: line };
+            let copy = format!("Welcome\ncopied=0\nnot_ours={name}\n");
+            assert_eq!(
+                parse_copy(&copy, folder, &needed),
+                Err(refused.clone()),
+                "{name}"
+            );
+            let activation = format!("moved=0\nnot_ours={name}\n");
+            assert_eq!(parse_activate(&activation, None), Err(refused), "{name}");
+        }
+        for odd in ["", "bin/x", "/path/to/bin", "BIN", "bin "] {
+            let copy = format!("copied=0\nnot_ours={odd}\n");
+            assert!(
+                matches!(
+                    parse_copy(&copy, folder, &needed),
+                    Err(RemoteError::BadAnswer(_))
+                ),
+                "{odd:?}"
+            );
+            let activation = format!("moved=0\nnot_ours={odd}\n");
+            assert!(
+                matches!(
+                    parse_activate(&activation, None),
+                    Err(RemoteError::BadAnswer(_))
+                ),
+                "{odd:?}"
+            );
+        }
+        // An activation's failed= is read as before.
+        assert_eq!(
+            parse_activate("moved=0\nfailed=nothing was copied there\n", None),
+            Err(RemoteError::CopyFailed {
+                last_line: "nothing was copied there".into()
+            })
+        );
     }
 
     #[test]

@@ -28,9 +28,9 @@ use std::path::{Component, Path, PathBuf};
 use smithagents_core::text;
 
 /// The daemon's file in a bundle.
-const DAEMON: &str = "smithagentsd";
+const DAEMON: &str = daemon_name!();
 /// The folder of its built-in plugins in a bundle.
-const PLUGINS: &str = "plugins";
+const PLUGINS: &str = plugins_name!();
 
 /// The longest word of a kind of machine (an `os` or an `arch`).
 const KIND_WORD_MAX: usize = 32;
