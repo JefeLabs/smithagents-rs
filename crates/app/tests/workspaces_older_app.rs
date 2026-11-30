@@ -71,6 +71,31 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// The older app removes Studio from the list in `home`: this version then
+/// reads every other Workspace as it read them in `list`, and the file holds
+/// every other entry as it was.
+fn older_app_removes_studio(home: &Path, list: &WorkspaceList, case: &str) {
+    let path = home.join(WORKSPACES_FILE);
+    let before = read_json(&path);
+    let mut older = older_app::read(&fs::read(&path).unwrap()).expect(case);
+    assert!(older.remove(&older_id(STUDIO)), "{case}");
+    fs::write(&path, older_app::write(&older)).unwrap();
+
+    let after = WorkspacesStore::new(home).load();
+    assert_eq!(after.notice, None, "{case}");
+    let mut without = list.clone();
+    assert!(without.remove(&id(STUDIO)), "{case}");
+    assert_eq!(runtimes_of(&after.list), runtimes_of(&without), "{case}");
+    let others: Vec<Value> = before["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["id"] != STUDIO)
+        .cloned()
+        .collect();
+    assert_eq!(read_json(&path)["workspaces"], json!(others), "{case}");
+}
+
 /// The list `file` makes as this version reads it, from a scratch app home.
 fn load(file: &Value) -> WorkspaceList {
     let home = tempfile::tempdir().unwrap();
@@ -275,5 +300,170 @@ fn an_older_app_reads_what_this_one_writes_and_keeps_every_runtime() {
         assert_eq!(studio["pinned"], true, "{case}");
         assert_eq!(studio["runtime"]["nice"], 1, "{case}");
         assert_eq!(studio["more_runtimes"][0]["zone"], "west", "{case}");
+
+        older_app_removes_studio(home, &again.list, case);
+    }
+}
+
+#[test]
+fn an_older_app_keeps_the_shapes_this_version_writes_first() {
+    let built_in = |runtime: Value| json!({"id": "local", "name": "Local", "runtime": runtime});
+    let plain_built_in = || built_in(json!({"kind": "local"}));
+    let studio = || {
+        json!({"id": STUDIO, "pinned": true, "name": "Studio",
+               "runtime": {"kind": "local", "nice": 1}})
+    };
+    let far = |extra: Value| {
+        json!({"id": BUILD_BOX, "name": "build box",
+               "runtime": ssh("dev@build.example", extra)})
+    };
+    // Each case: the file's three entries; whether the older app opens
+    // Studio (and so can rename it); and what the file holds after the
+    // older app's edit, where that is this version's.
+    let table = [
+        (
+            "the built-in Workspace's runtime with a name",
+            [
+                built_in(json!({"kind": "local", "name": "Laptop"})),
+                studio(),
+                far(json!({})),
+            ],
+            true,
+            vec![("/workspaces/0/runtime/name", json!("Laptop"))],
+        ),
+        (
+            "the built-in Workspace's runtime not connected",
+            [
+                built_in(json!({"kind": "local", "connect": false})),
+                studio(),
+                far(json!({})),
+            ],
+            true,
+            vec![("/workspaces/0/runtime/connect", json!(false))],
+        ),
+        (
+            "build box's runtime named and not connected",
+            [
+                plain_built_in(),
+                studio(),
+                far(json!({"name": "gpu box", "connect": false})),
+            ],
+            true,
+            vec![
+                ("/workspaces/2/runtime/name", json!("gpu box")),
+                ("/workspaces/2/runtime/connect", json!(false)),
+            ],
+        ),
+        (
+            "a first runtime of a kind this version does not know",
+            [
+                plain_built_in(),
+                json!({"id": STUDIO, "pinned": true, "name": "Studio",
+                       "runtime": {"kind": "orbital", "zone": [1, 2], "name": "far"},
+                       "more_runtimes": [ssh("dev@gpu.example", json!({"id": R1}))]}),
+                far(json!({})),
+            ],
+            false,
+            vec![
+                (
+                    "/workspaces/1/runtime",
+                    json!({"kind": "orbital", "zone": [1, 2], "name": "far"}),
+                ),
+                ("/workspaces/1/more_runtimes/0/id", json!(R1)),
+            ],
+        ),
+        (
+            "more_runtimes that is not a list",
+            [
+                plain_built_in(),
+                json!({"id": STUDIO, "pinned": true, "name": "Studio",
+                       "runtime": {"kind": "local"}, "more_runtimes": {}}),
+                far(json!({})),
+            ],
+            true,
+            vec![("/workspaces/1/more_runtimes", json!({}))],
+        ),
+    ];
+    for (case, entries, older_opens_studio, kept) in table {
+        let file = json!({"version": 1, "last_opened": null, "workspaces": entries});
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(home.join(WORKSPACES_FILE), file.to_string()).unwrap();
+        let mut store = WorkspacesStore::new(home);
+        let loaded = store.load();
+        assert_eq!(loaded.notice, None, "{case}");
+        let mut list = loaded.list;
+        assert!(list.rename(&id(STUDIO), "Studio 2".into()), "{case}");
+        store.save(&list).unwrap();
+        let written = fs::read(store.path()).unwrap();
+
+        // Read whole: before any edit, the older app writes it back byte for byte.
+        let older = older_app::read(&written).expect(case);
+        assert_eq!(
+            String::from_utf8(older_app::write(&older)).unwrap(),
+            String::from_utf8(written.clone()).unwrap(),
+            "{case}"
+        );
+
+        // The older app renames Studio when it opens it, and edits build
+        // box's first runtime, which may hold this version's keys.
+        let mut older = older_app::read(&written).expect(case);
+        assert_eq!(
+            older.rename(&older_id(STUDIO), "Lab".into()),
+            older_opens_studio,
+            "{case}"
+        );
+        assert!(
+            older.update(&older_id(BUILD_BOX), "build box".into(), edited_ssh()),
+            "{case}"
+        );
+        fs::write(store.path(), older_app::write(&older)).unwrap();
+        let again = WorkspacesStore::new(home).load();
+        assert_eq!(again.notice, None, "{case}");
+
+        // This version reads what it read before, with the older app's edits.
+        let mut before_with_edits = list.clone();
+        if older_opens_studio {
+            assert!(before_with_edits.rename(&id(STUDIO), "Lab".into()));
+        }
+        let far_name = list
+            .workspace(&id(BUILD_BOX))
+            .and_then(|far| far.runtime())
+            .expect("build box opens")
+            .name
+            .clone();
+        assert!(before_with_edits.update_runtime(
+            &id(BUILD_BOX),
+            &RuntimeId::of_workspace(&id(BUILD_BOX)),
+            far_name,
+            Place::Ssh(SshRuntime {
+                https_port: 8443,
+                ..SshRuntime::new(build_example())
+            }),
+        ));
+        assert_eq!(
+            runtimes_of(&again.list),
+            runtimes_of(&before_with_edits),
+            "{case}"
+        );
+
+        // The file is what this version wrote, with the two edits and
+        // nothing else.
+        let mut expected: Value = serde_json::from_slice(&written).unwrap();
+        if older_opens_studio {
+            expected["workspaces"][1]["name"] = json!("Lab");
+        }
+        expected["workspaces"][2]["runtime"]["https_port"] = json!(8443);
+        let after_edits = read_json(&store.path());
+        assert_eq!(after_edits, expected, "{case}");
+        for (pointer, value) in &kept {
+            assert_eq!(
+                after_edits.pointer(pointer),
+                Some(value),
+                "{case}: {pointer}"
+            );
+        }
+
+        older_app_removes_studio(home, &again.list, case);
     }
 }

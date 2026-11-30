@@ -21,6 +21,8 @@ const B: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
 const R1: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
 /// A runtime id that can be used.
 const R2: &str = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+/// The id of a Workspace whose first runtime is of a newer kind.
+const C: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
 
 /// An `ssh` runtime object on a host whose name must never be logged, with
 /// the keys of `extra` first.
@@ -71,7 +73,8 @@ fn a_kept_runtime_is_logged_by_its_place_and_ids_only() {
     let file = json!({"version": 1, "last_opened": null, "workspaces": [
         {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
         {"id": A, "name": "logged name", "runtime": {"kind": "local"}, "more_runtimes": more},
-        {"id": B, "name": "logged name", "runtime": far}]});
+        {"id": B, "name": "logged name", "runtime": far},
+        {"id": C, "name": "logged name", "runtime": {"kind": "orbital", "name": "logged name"}}]});
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
 
@@ -112,6 +115,10 @@ fn a_kept_runtime_is_logged_by_its_place_and_ids_only() {
     let far_line = line("workspaces[2]");
     assert!(far_line.contains(B), "{far_line}");
     assert!(far_line.contains("runtime.destination"), "{far_line}");
+    let newer_line = line("workspaces[3]");
+    for said in [C, "runtime", "a kind this version does not know", "kept"] {
+        assert!(newer_line.contains(said), "{said}: {newer_line}");
+    }
     assert!(!log.contains("more_runtimes[0]"), "a runtime in use: {log}");
     for value in [
         "logged-host",
@@ -121,6 +128,7 @@ fn a_kept_runtime_is_logged_by_its_place_and_ids_only() {
         R1,
         R2,
         "3c4d5e6f",
+        "orbital",
     ] {
         assert!(!log.contains(value), "{value} in {log}");
     }

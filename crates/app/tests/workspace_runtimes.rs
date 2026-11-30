@@ -266,6 +266,28 @@ fn the_reader_follows_the_rules_for_ids_names_and_connect() {
 }
 
 #[test]
+fn a_first_runtime_whose_id_name_or_connect_cannot_be_used_is_kept() {
+    for extra in [
+        json!({"id": A}),
+        json!({"id": "local"}),
+        json!({"id": 5}),
+        json!({"id": R2.to_uppercase()}),
+        json!({"name": 5}),
+        json!({"connect": "no"}),
+    ] {
+        let far = json!({"id": B, "name": "build box", "runtime": ssh(extra.clone())});
+        let list = load(file(vec![local(), studio(), far.clone()]));
+        assert_eq!(
+            shape(list.get(&id(B)).unwrap().first()),
+            ("unreadable", None),
+            "{extra}"
+        );
+        assert!(list.workspace(&id(B)).is_none(), "build box opens: {extra}");
+        assert_eq!(saved(&list)["workspaces"][2], far, "kept as read: {extra}");
+    }
+}
+
+#[test]
 fn two_runtimes_never_end_with_one_id() {
     let studio = studio_with(vec![ssh(json!({"id": R1, "name": "gpu box"}))]);
     let far = json!({"id": B, "name": "build box", "runtime": ssh(json!({"id": R1}))});
