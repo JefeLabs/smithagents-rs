@@ -1787,3 +1787,77 @@ fn a_model_name_is_letters_digits_and_a_few_marks() {
         assert!(!AgentRole::is_model_name(bad), "{bad:?}");
     }
 }
+
+#[test]
+fn an_agent_provider_with_two_faults_is_refused_for_the_first_in_the_check_order() {
+    use ManifestError as E;
+    let no_binding = AGENT.split("[provides.agent.command]").next().unwrap();
+    let args17 = (0..17).map(|_| "\"a\"").collect::<Vec<_>>().join(", ");
+    let cases = [
+        (
+            no_binding.replace("EXAMPLE_BASE_URL", "1BAD"),
+            E::AgentNeedsCommand,
+        ),
+        (
+            AGENT
+                .replace("example-1.5-fast", "-fast")
+                .replace("command = \"example\"", "command = \"nope\""),
+            E::AgentDefaultModel,
+        ),
+        (
+            AGENT
+                .replace("command = \"example\"", "command = \"nope\"")
+                .replace("[\"-p\", \"/usage\"]", &format!("[{args17}]")),
+            E::AgentUnknownCommand,
+        ),
+        (
+            AGENT
+                .replace("plan_windows = \"own_run\"", "plan_windows = \"in_turn\"")
+                .replace("EXAMPLE_NO_UPDATE", "PATH"),
+            E::AgentPlanWindowsArgs,
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(err(&text), want, "{text}");
+    }
+}
+
+#[test]
+fn the_accepted_side_of_an_agent_provider_s_limits() {
+    // An argument of exactly 128 characters, and a single argument.
+    let long = AGENT.replace("\"/usage\"", &format!("\"{}\"", "u".repeat(128)));
+    let m = Manifest::parse(&long).unwrap();
+    let args = m
+        .provides
+        .agent
+        .as_ref()
+        .and_then(|r| r.command.as_ref())
+        .and_then(|b| b.plan_windows_args.as_ref())
+        .unwrap();
+    assert_eq!(args[1].chars().count(), 128);
+    let single = AGENT.replace("[\"-p\", \"/usage\"]", "[\"-p\"]");
+    Manifest::parse(&single).unwrap();
+
+    // A 1-character model.
+    let m = Manifest::parse(&AGENT.replace("example-1.5-fast", "m")).unwrap();
+    assert_eq!(
+        m.provides.agent.as_ref().unwrap().default_model.as_deref(),
+        Some("m")
+    );
+
+    // `in_turn` and `none` need no arguments, and add no note.
+    for (word, want) in [
+        ("in_turn", PlanWindows::InTurn),
+        ("none", PlanWindows::NotRead),
+    ] {
+        let text = AGENT
+            .replace(
+                "plan_windows = \"own_run\"",
+                &format!("plan_windows = \"{word}\""),
+            )
+            .replace("plan_windows_args = [\"-p\", \"/usage\"]\n", "");
+        let m = Manifest::parse(&text).unwrap();
+        assert_eq!(m.provides.agent.as_ref().unwrap().windows(), want, "{word}");
+        assert!(m.notes.is_empty(), "{word}");
+    }
+}
