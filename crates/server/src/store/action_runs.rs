@@ -86,6 +86,16 @@ pub struct RunRecord {
     pub plan: Option<PlanToSend>,
 }
 
+impl RunRecord {
+    /// The first member over the bound of what is stored about a run, by
+    /// name, which [`Store::insert_action_runs`] and
+    /// [`Store::save_action_run`] would refuse as [`StoreError::OverBound`];
+    /// `None` when every member is within its bound.
+    pub(crate) fn over_bound(&self) -> Option<&'static str> {
+        over_bound(self)
+    }
+}
+
 /// What a run sends or runs, exactly; the run's `plan` is what a person is
 /// shown of it. Stored as `{"kind": "requests", ...}` or
 /// `{"kind": "command", ...}`.

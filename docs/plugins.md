@@ -763,9 +763,88 @@ A daemon built before actions refuses any manifest with `[[actions]]`, a
 contract-1 one included, as `plugin.toml is not valid TOML for a plugin
 manifest (line <n>)` (an unknown key), not by its contract.
 
-This build reads and checks the declaration, and its contract 2 says how
-a plugin's code plans an action: nothing shows, offers or carries out an
-action yet ([not built yet](#not-built-yet)).
+**Runs and approval.** A run is one carrying-out of an action: on one
+record, on a resource as a whole, or of the plugin's own. A start names
+the records (one for `row`, 1 to 50 for `selection`, none for `resource`
+and for an action without `applies_to`), the resource they belong to (it
+may be left out when the action applies to one) and the inputs. It makes
+a run per record, all of one batch, answered in the order named. A run
+goes through these states:
+
+```text
+start, remote:   (plan) ──▶ proposed, awaits a decision     a first plan that fails ──▶ failed | refused
+start, local:    (plan) ──▶ proposed, approved at once (does not await a decision)
+proposed (awaits) ──approve, naming its plan_digest──▶ proposed, approved, waiting for one of its plugin's four places
+         ──place───▶ running ──▶ done | refused | failed | conflict (final: something was sent)
+                     running ──plan again differs──▶ conflict, awaiting a decision on the new plan (approve with the NEW digest, or cancel)
+                     running ──plan again refused or fails──▶ refused | failed (nothing sent)
+open and not running ──cancel──▶ cancelled;   awaiting a decision 24 hours ──▶ cancelled
+daemon start:    running ──▶ failed;  proposed and approved ──▶ cancelled
+open = proposed, running, or conflict that awaits a decision
+```
+
+- **A start is refused whole**, before anything is planned or stored,
+  when the plugin is turned off or cannot run, when its settings are not
+  valid, when the records or the resource do not fit the action (`this
+  action applies to one record`, `a record is named twice`, `name the
+  resource the records belong to`, …), when the inputs do not (`input
+  "body" is required`, or `input "area" names no stored record of its
+  resource` for an `options_from` input), when a record is not stored, or
+  when a run of the action on one of the records has not ended.
+- **Planning.** Each record is planned by the plugin's `plan_action`, four
+  at a time, during which the plugin may only read. Its plan is validated,
+  and each request is checked as the daemon's send would check it (where
+  it goes, its method, its headers, its body's size, the hosts of the
+  secret it names): a request the send would refuse fails the run
+  (`request <n> of <m> could not be sent: <the host's reason>`), so nobody
+  is asked to approve what cannot be sent. A plugin that refuses
+  (`Refused`) refuses the run with its own message; any other error fails
+  it with the error's text. `Auth` also makes the daemon forget the
+  plugin's cached secrets, and a call that timed out (dylib, in-process)
+  or crashed (dylib) stops the plugin until the daemon restarts, as a
+  sync's would. A run whose first plan did not come is never proposed: it
+  holds no plan, and its record is free at once.
+- **What a proposal shows.** The plan's summary and each detail, as one
+  line of at most 200 characters. For each request: its method; its host,
+  with its port when that is not the scheme's default; its path with its
+  query; its headers, each value one line of at most 200 characters; the
+  credential it names, as the header the daemon fills (`Authorization` for
+  a bearer or a basic one) and the key of each secret, never a value; and
+  its body, as its first 8 KiB, line breaks kept and every other hidden
+  character a space, with its whole size in bytes. `hidden_characters`
+  says showing changed a header's value or the body's text. The record is
+  shown by its id, exactly as it is stored, and its title as one line.
+- **The digest.** Each plan shown has a `plan_digest`: SHA-256, in
+  lower-case hex, over the plan as shown followed by the plan as it will
+  be sent. Two plans that differ in anything shown, or in anything sent
+  and not shown (a header, the credential named, any byte of a body, what
+  the plugin saw of the record), differ in it. It is computed once, when
+  the plan is shown, and kept with it. An approval names the digest of the
+  plan its approver was shown, so it approves that plan and no other: a
+  second client, an approval repeated after a lost answer, or a plan that
+  changed meanwhile never sends a plan nobody saw.
+- **One run at a time per action and record.** While a run of an action
+  on a record is open, a start of that action naming the record is
+  refused whole, before anything is planned: `a run of this action on one
+  of these records has not ended`. Other actions on the record are not
+  held by it. What is open is held again when the daemon restarts; a
+  conflict the plugin reported after something was sent is final and
+  holds nothing.
+- **Cancelling.** A run that is open and not running can be cancelled;
+  any other is `only a run that has not started can be cancelled`. It
+  becomes `cancelled`, with no error, and its record is free. Cancelling a
+  batch cancels each of its runs that has not started and leaves the
+  others as they are. Cancelling sends nothing, so it names no digest.
+- **What is told.** Each change is announced as `action_run_updated`,
+  carrying the run without its inputs, which only reading the one run
+  gives. A listing is newest first, at most 200 runs a page, and a page
+  can be short while runs remain: page on with `before` the last run
+  returned until a page comes back empty.
+
+This build reads and checks the declaration, plans a run of an action its
+plugin's code fulfils, proposes it with its digest, and cancels it:
+nothing approves, carries out or offers a run yet, and no route reaches
+runs ([not built yet](#not-built-yet)).
 
 ## Icons
 

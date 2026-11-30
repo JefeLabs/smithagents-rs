@@ -411,13 +411,6 @@ fn effect(end: End, mode: HostMode) -> Effect {
         next,
         problem,
     };
-    let stopped = |error: &str| {
-        Some(Problem::Failed {
-            message: clean_message(&format!(
-                "{error}; it will not run again until the daemon restarts"
-            )),
-        })
-    };
     match end {
         End::Finished => Effect {
             ok: true,
@@ -459,20 +452,10 @@ fn effect(end: End, mode: HostMode) -> Effect {
                 CallError::Plugin(PluginError::Http { .. } | PluginError::Other { .. })
                 | CallError::Limit { .. }
                 | CallError::Contract { .. } => failed(error, Next::Backoff, None),
-                // A native call that timed out still holds its thread; one
-                // that crashed may have left the library in any state.
-                CallError::Timeout => {
-                    let problem = match mode {
-                        HostMode::Dylib | HostMode::InProcess => stopped(&error),
-                        HostMode::Wasm | HostMode::Process => None,
-                    };
-                    failed(error, Next::Backoff, problem)
-                }
-                CallError::Crashed { .. } => {
-                    let problem = match mode {
-                        HostMode::Dylib => stopped(&error),
-                        HostMode::InProcess | HostMode::Wasm | HostMode::Process => None,
-                    };
+                // A native call that timed out or crashed may stop the
+                // plugin ([`stopped_by`]).
+                e @ (CallError::Timeout | CallError::Crashed { .. }) => {
+                    let problem = stopped_by(&e, mode, &error);
                     failed(error, Next::Backoff, problem)
                 }
                 // An action's errors: a sync that answers with one is
@@ -483,6 +466,24 @@ fn effect(end: End, mode: HostMode) -> Effect {
             }
         }
     }
+}
+
+/// The problem a call into a plugin running in `mode` leaves it in when its
+/// error `e` (shown as `error`) stops it until the daemon restarts, or
+/// `None`: a native call that timed out still holds its thread, and a
+/// library that crashed may be left in any state. The one rule a sync's
+/// call and an action's call are both read by.
+pub(super) fn stopped_by(e: &CallError, mode: HostMode, error: &str) -> Option<Problem> {
+    let stops = match e {
+        CallError::Timeout => matches!(mode, HostMode::Dylib | HostMode::InProcess),
+        CallError::Crashed { .. } => matches!(mode, HostMode::Dylib),
+        CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => false,
+    };
+    stops.then(|| Problem::Failed {
+        message: clean_message(&format!(
+            "{error}; it will not run again until the daemon restarts"
+        )),
+    })
 }
 
 /// Records how the run ended, saves the state and publishes the events.

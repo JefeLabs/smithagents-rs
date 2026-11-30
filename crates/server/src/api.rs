@@ -419,6 +419,35 @@ impl From<ManagerError> for ApiError {
                 tracing::error!("plugin request failed: {e}");
                 Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
             }
+            ManagerError::UnknownAction => Self::new(
+                S::NOT_FOUND,
+                "action_not_found",
+                "the plugin declares no such action",
+            ),
+            ManagerError::InvalidTargets(message) => {
+                Self::new(S::BAD_REQUEST, "invalid_targets", message)
+            }
+            ManagerError::InvalidInputs(message) => {
+                Self::new(S::BAD_REQUEST, "invalid_inputs", message)
+            }
+            ManagerError::ActionInProgress => Self::new(
+                S::CONFLICT,
+                "action_in_progress",
+                "a run of this action on one of these records has not ended",
+            ),
+            ManagerError::UnknownRun => {
+                Self::new(S::NOT_FOUND, "action_run_not_found", "no such action run")
+            }
+            ManagerError::UnknownBatch => Self::new(
+                S::NOT_FOUND,
+                "action_batch_not_found",
+                "no such batch of action runs",
+            ),
+            ManagerError::NotCancellable => Self::new(
+                S::CONFLICT,
+                "not_cancellable",
+                "only a run that has not started can be cancelled",
+            ),
         }
     }
 }
@@ -722,7 +751,14 @@ async fn sync_plugin_resource(
             | ManagerError::InvalidFilter(_)
             | ManagerError::NotATicket
             | ManagerError::UnknownRecord
-            | ManagerError::Store(_)),
+            | ManagerError::Store(_)
+            | ManagerError::UnknownAction
+            | ManagerError::InvalidTargets(_)
+            | ManagerError::InvalidInputs(_)
+            | ManagerError::ActionInProgress
+            | ManagerError::UnknownRun
+            | ManagerError::UnknownBatch
+            | ManagerError::NotCancellable),
         ) => Err(e.into()),
     }
 }

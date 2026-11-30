@@ -1,0 +1,710 @@
+//! The runs of plugin actions: starting them (each target planned, shown
+//! with the digest of what it shows and would send, stored and announced),
+//! reading them, and cancelling one that has not started.
+//!
+//! Two guards keep runs from being changed twice at once, since the store
+//! decides nothing about that (its save is last-writer-wins):
+//!
+//! - the claims: an open run holds its (plugin, action, resource, record),
+//!   so a second start on it is refused. A start claims every record it
+//!   names before it plans any, all or none, and gives back the claim of
+//!   each run that ended, and all of them when it fails;
+//! - `transitions`: one change at a time. Every read-change-save of a stored
+//!   run holds it, and so does storing and announcing a start's runs, so
+//!   that their events come out in the order the runs changed. It is never
+//!   held across a call into a plugin, a request or a command.
+
+mod plan;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use smithagents_core::action::{
+    ActionBatch, ActionRun, Actor, RunFilter, RunPlan, RunState, RunStep, RunTarget,
+    StartRunsRequest, StepKind,
+};
+use smithagents_core::event::EventKind;
+use smithagents_core::ids::{ActionBatchId, ActionRunId};
+use smithagents_core::plugin::ResourceItem;
+use smithagents_plugin_protocol::text::line;
+use smithagents_plugin_protocol::ActionDecl;
+use tokio::sync::{watch, Semaphore};
+
+use self::plan::{Planned, MAX_LINE_CHARS};
+use super::{clean_message, Inner, ManagerError, PluginManager};
+use crate::store::{PlanToSend, RunRecord};
+
+/// Runs of one plugin carried out at once: its places.
+const PLACES: usize = 4;
+/// Targets of one start planned at once.
+const PLANNED_AT_ONCE: usize = 4;
+/// A run's history: its first step and its last 63.
+const MAX_HISTORY: usize = 64;
+/// The most runs one batch has: a selection's most records.
+const MAX_BATCH: u32 = smithagents_plugin_protocol::MAX_SELECTION as u32;
+
+/// What an open run holds: its plugin, action, resource and record (none
+/// for an action that applies to no record).
+type ClaimKey = (String, String, Option<String>, Option<String>);
+
+/// The manager's state for the runs of plugin actions.
+pub(super) struct ActionsState {
+    /// The run that holds each claim: an open run, or one a start is
+    /// planning. Never held across an `.await`.
+    claims: Mutex<HashMap<ClaimKey, ActionRunId>>,
+    /// Each plugin's places, by plugin id: four runs of a plugin are
+    /// carried out at once, the others wait.
+    #[expect(dead_code, reason = "only carrying a run out takes a place")]
+    places: HashMap<String, Arc<Semaphore>>,
+    /// Runs approved and not ended: waiting for a place or running.
+    #[expect(dead_code, reason = "only approving and carrying out count runs")]
+    busy: watch::Sender<usize>,
+    /// One change of a stored run at a time.
+    transitions: tokio::sync::Mutex<()>,
+}
+
+impl ActionsState {
+    /// Four places for each of `plugins`, and a claim for each of the
+    /// `open` runs the store holds.
+    pub(super) fn new<'a>(
+        plugins: impl IntoIterator<Item = &'a String>,
+        open: &[RunRecord],
+    ) -> ActionsState {
+        ActionsState {
+            claims: Mutex::new(
+                open.iter()
+                    .map(|record| (claim_key(&record.run), record.run.id))
+                    .collect(),
+            ),
+            places: plugins
+                .into_iter()
+                .map(|id| (id.clone(), Arc::new(Semaphore::new(PLACES))))
+                .collect(),
+            busy: watch::channel(0).0,
+            transitions: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn claims(&self) -> MutexGuard<'_, HashMap<ClaimKey, ActionRunId>> {
+        // No code holding the lock leaves the map inconsistent if it panics.
+        self.claims.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Claims each key for its run, all of them or none: `ActionInProgress`
+    /// when a run holds any of them already.
+    fn claim(&self, wanted: Vec<(ClaimKey, ActionRunId)>) -> Result<Claims<'_>, ManagerError> {
+        let mut claims = self.claims();
+        if wanted.iter().any(|(key, _)| claims.contains_key(key)) {
+            return Err(ManagerError::ActionInProgress);
+        }
+        claims.extend(wanted.iter().cloned());
+        Ok(Claims {
+            state: self,
+            held: wanted,
+        })
+    }
+
+    /// Gives back the claim `run` holds, if it holds one.
+    fn release(&self, run: &ActionRun) {
+        let key = claim_key(run);
+        let mut claims = self.claims();
+        if claims.get(&key) == Some(&run.id) {
+            claims.remove(&key);
+        }
+    }
+}
+
+/// The claims one start took. Dropping it gives back every one not kept,
+/// so a start that fails, or is dropped half way, holds nothing.
+struct Claims<'a> {
+    state: &'a ActionsState,
+    held: Vec<(ClaimKey, ActionRunId)>,
+}
+
+impl Claims<'_> {
+    /// Keeps `run`'s claim past the start: the run is open.
+    fn keep(&mut self, run: ActionRunId) {
+        self.held.retain(|(_, id)| *id != run);
+    }
+}
+
+impl Drop for Claims<'_> {
+    fn drop(&mut self) {
+        let mut claims = self.state.claims();
+        for (key, run) in self.held.drain(..) {
+            if claims.get(&key) == Some(&run) {
+                claims.remove(&key);
+            }
+        }
+    }
+}
+
+fn claim_key(run: &ActionRun) -> ClaimKey {
+    (
+        run.plugin_id.clone(),
+        run.action.clone(),
+        run.resource.clone(),
+        run.target.as_ref().map(|target| target.id.clone()),
+    )
+}
+
+impl PluginManager {
+    /// Starts the action `action` of the plugin `id` on the records `req`
+    /// names, a run each (one run for an action that applies to no record),
+    /// and answers them in the order named.
+    ///
+    /// Refused before anything is planned or stored, in this order: the
+    /// plugin (`UnknownPlugin`) and the action (`UnknownAction`); the plugin
+    /// usable as for a sync (`Disabled`) and its settings valid
+    /// (`InvalidSettings`); the records and the resource for the action's
+    /// scope (`InvalidTargets`); the inputs (`InvalidInputs`); each record
+    /// stored (`UnknownRecord`); no open run of the action on any of them
+    /// (`ActionInProgress`), each claimed at once, all or none.
+    ///
+    /// Then each target is planned, four at a time. A remote run with a plan
+    /// is `proposed` and awaits a decision, with the plan as shown and its
+    /// digest; a first plan that fails is `refused` or `failed` at once, and
+    /// gives its record back. The runs are stored in one transaction, then
+    /// announced, an `action_run_updated` each. Nothing is sent.
+    pub async fn start_runs(
+        &self,
+        id: &str,
+        action: &str,
+        req: StartRunsRequest,
+    ) -> Result<ActionBatch, ManagerError> {
+        let inner = &*self.inner;
+        let plugin = inner.plugin(id)?;
+        let decl = plugin
+            .manifest
+            .action(action)
+            .ok_or(ManagerError::UnknownAction)?;
+        let start = plan::check_start(inner, plugin, decl, &req).await?;
+        let batch = ActionBatchId::new();
+        let runs: Vec<ActionRunId> = start.targets.iter().map(|_| ActionRunId::new()).collect();
+        let mut claims = inner.actions.claim(
+            start
+                .targets
+                .iter()
+                .zip(&runs)
+                .map(|(target, run)| {
+                    let key = (
+                        plugin.id.clone(),
+                        decl.id.clone(),
+                        start.resource.clone(),
+                        target.as_ref().map(|item| item.id.clone()),
+                    );
+                    (key, *run)
+                })
+                .collect(),
+        )?;
+        let planned: Vec<Planned> = futures::stream::iter(&start.targets)
+            .map(|target| {
+                plan::plan_target(
+                    inner,
+                    plugin,
+                    decl,
+                    start.resource.as_deref(),
+                    target.as_ref(),
+                    &start.inputs,
+                    &start.settings,
+                )
+            })
+            .buffered(PLANNED_AT_ONCE)
+            .collect()
+            .await;
+        let now = inner.now();
+        let records: Vec<RunRecord> = start
+            .targets
+            .iter()
+            .zip(runs)
+            .zip(planned)
+            .map(|((target, run), planned)| {
+                let new = NewRun {
+                    id: run,
+                    batch,
+                    decl,
+                    plugin: &plugin.id,
+                    resource: start.resource.as_deref(),
+                    target: target.as_ref(),
+                    inputs: &start.inputs,
+                    at: now,
+                };
+                within_bounds(new_record(new, planned), now)
+            })
+            .collect();
+
+        let _one_change = inner.actions.transitions.lock().await;
+        // On an error the claims are all given back as `claims` drops.
+        inner.store.insert_action_runs(&records).await?;
+        for record in &records {
+            let run = &record.run;
+            if run.is_open() {
+                claims.keep(run.id);
+            }
+            tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run was started");
+            inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
+        }
+        drop(claims);
+        Ok(ActionBatch {
+            id: batch,
+            runs: records.into_iter().map(|record| record.run).collect(),
+        })
+    }
+
+    /// Cancels `run`, which must not have started: `UnknownRun`, or
+    /// `NotCancellable` unless it is open and not running
+    /// ([`ActionRun::cancellable`]). It becomes `cancelled` with no error,
+    /// gives its record back, and is announced. Nothing is sent.
+    pub async fn cancel_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
+        let inner = &*self.inner;
+        let _one_change = inner.actions.transitions.lock().await;
+        let mut record = inner
+            .store
+            .action_run(run)
+            .await?
+            .ok_or(ManagerError::UnknownRun)?;
+        if !record.run.cancellable() {
+            return Err(ManagerError::NotCancellable);
+        }
+        inner.cancel(&mut record).await?;
+        Ok(record.run)
+    }
+
+    /// Cancels each run of `batch` that has not started, as
+    /// [`Self::cancel_run`] does, and leaves the others as they are:
+    /// `UnknownBatch` when no run is of it. The answer is every run of the
+    /// batch, as a listing of it gives them.
+    pub async fn cancel_batch(&self, batch: ActionBatchId) -> Result<ActionBatch, ManagerError> {
+        let inner = &*self.inner;
+        let _one_change = inner.actions.transitions.lock().await;
+        let mut records = inner.batch_runs(batch).await?;
+        if records.is_empty() {
+            return Err(ManagerError::UnknownBatch);
+        }
+        for record in &mut records {
+            if record.run.cancellable() {
+                inner.cancel(record).await?;
+            }
+        }
+        Ok(ActionBatch {
+            id: batch,
+            runs: records.into_iter().map(|record| record.run).collect(),
+        })
+    }
+
+    /// The runs `filter` asks for, by the store's rule, without their
+    /// inputs: newest proposal first, at most 200 a page. A page can be
+    /// short while runs remain, so a client pages on with `before` the last
+    /// run returned until a page comes back empty.
+    ///
+    /// `UnknownRun` when `filter.before` names no run.
+    pub async fn action_runs(&self, filter: &RunFilter) -> Result<Vec<ActionRun>, ManagerError> {
+        let records = self
+            .inner
+            .store
+            .action_runs(filter)
+            .await?
+            .ok_or(ManagerError::UnknownRun)?;
+        Ok(records
+            .into_iter()
+            .map(|record| ActionRun {
+                inputs: None,
+                ..record.run
+            })
+            .collect())
+    }
+
+    /// With its inputs.
+    pub async fn action_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
+        let record = self
+            .inner
+            .store
+            .action_run(run)
+            .await?
+            .ok_or(ManagerError::UnknownRun)?;
+        Ok(ActionRun {
+            inputs: Some(record.inputs),
+            ..record.run
+        })
+    }
+}
+
+impl Inner {
+    /// Ends `record`'s run as `cancelled`, saves it, gives its record back
+    /// and announces it. The caller holds `transitions` and has read it as
+    /// cancellable. Whatever cancels a run, only carrying it out gives back
+    /// a place it holds.
+    async fn cancel(&self, record: &mut RunRecord) -> Result<(), ManagerError> {
+        end(&mut record.run, RunState::Cancelled, None, self.now());
+        self.store.save_action_run(record).await?;
+        let run = &record.run;
+        self.actions.release(run);
+        tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run was cancelled");
+        self.bus.publish(EventKind::ActionRunUpdated(run.clone()));
+        Ok(())
+    }
+
+    /// Every run of `batch` the store can read, paged until a page is
+    /// empty.
+    async fn batch_runs(&self, batch: ActionBatchId) -> Result<Vec<RunRecord>, ManagerError> {
+        let mut runs: Vec<RunRecord> = Vec::new();
+        loop {
+            let filter = RunFilter {
+                batch: Some(batch),
+                before: runs.last().map(|record| record.run.id),
+                limit: Some(MAX_BATCH),
+                ..RunFilter::default()
+            };
+            let page = self.store.action_runs(&filter).await?.unwrap_or_default();
+            if page.is_empty() {
+                return Ok(runs);
+            }
+            runs.extend(page);
+        }
+    }
+}
+
+/// What a new run is made of, but how its planning went.
+struct NewRun<'a> {
+    id: ActionRunId,
+    batch: ActionBatchId,
+    decl: &'a ActionDecl,
+    plugin: &'a str,
+    resource: Option<&'a str>,
+    target: Option<&'a ResourceItem>,
+    /// As checked.
+    inputs: &'a serde_json::Value,
+    /// When it was proposed.
+    at: DateTime<Utc>,
+}
+
+/// A new run, proposed by the user at `new.at`, as `planned` leaves it: a
+/// plan is held ([`hold_plan`]) and awaits a decision; a refusal or a
+/// failure ends the run at once, with no plan.
+fn new_record(new: NewRun<'_>, planned: Planned) -> RunRecord {
+    let NewRun {
+        id,
+        batch,
+        decl,
+        plugin,
+        resource,
+        target,
+        inputs,
+        at,
+    } = new;
+    let mut record = RunRecord {
+        run: ActionRun {
+            id,
+            batch_id: batch,
+            plugin_id: plugin.to_owned(),
+            action: decl.id.clone(),
+            label: decl.label.clone(),
+            effect: decl.effect.name().to_owned(),
+            resource: resource.map(str::to_owned),
+            target: target.map(|item| RunTarget {
+                id: item.id.clone(),
+                title: line(&item.title, MAX_LINE_CHARS),
+            }),
+            state: RunState::Proposed,
+            awaits_decision: false,
+            plan: None,
+            plan_digest: None,
+            proposed_by: Actor::User,
+            proposed_at: at,
+            approved_by: None,
+            approved_at: None,
+            requests_sent: 0,
+            outcome: None,
+            error: None,
+            history: Vec::new(),
+            updated_at: at,
+            inputs: None,
+        },
+        inputs: inputs.clone(),
+        plan: None,
+    };
+    match planned {
+        Planned::Plan {
+            send,
+            shown,
+            digest,
+        } => {
+            hold_plan(&mut record, shown, send, digest);
+            record.run.awaits_decision = true;
+            step(&mut record.run, StepKind::Proposed, at);
+        }
+        Planned::Refused(error) => end(&mut record.run, RunState::Refused, Some(error), at),
+        Planned::Failed(error) => end(&mut record.run, RunState::Failed, Some(error), at),
+    }
+    record
+}
+
+/// Puts on `record` a plan as it is shown, as it will be sent, and the
+/// digest of the two, which [`plan::planned`] computed from exactly them:
+/// the one place a run's three are set, always together, so that the
+/// digest an approval names is the digest of what was shown and of what is
+/// sent.
+fn hold_plan(record: &mut RunRecord, shown: RunPlan, send: PlanToSend, digest: String) {
+    record.run.plan = Some(shown);
+    record.run.plan_digest = Some(digest);
+    record.plan = Some(send);
+}
+
+/// `record`, or, when a member of it is over a bound of what is stored, the
+/// run failed with no plan and a sentence that names the member: a slip of
+/// the daemon's, which bounds every text as it makes a run, and so logged
+/// as an error, naming the member and no text of the run.
+fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
+    let Some(member) = record.over_bound() else {
+        return record;
+    };
+    let run = &mut record.run;
+    tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, member, "an action run is over a bound of what is stored, so it failed");
+    record.plan = None;
+    run.plan = None;
+    run.plan_digest = None;
+    run.history.clear();
+    let error = clean_message(&format!(
+        "the daemon could not keep this run: its {member} is over its bound; nothing was sent"
+    ));
+    end(run, RunState::Failed, Some(error), at);
+    record
+}
+
+/// Ends `run` in `state` at `at`, with `error` and no decision awaited.
+fn end(run: &mut ActionRun, state: RunState, error: Option<String>, at: DateTime<Utc>) {
+    run.state = state;
+    run.awaits_decision = false;
+    run.error = error;
+    step(run, step_of(state), at);
+}
+
+/// Adds a step to `run`'s history, keeping its first step and its last
+/// 63, and makes it the run's last change.
+fn step(run: &mut ActionRun, kind: StepKind, at: DateTime<Utc>) {
+    run.history.push(RunStep { kind, at });
+    if run.history.len() > MAX_HISTORY {
+        run.history.remove(1);
+    }
+    run.updated_at = at;
+}
+
+/// The step a run takes as it comes to `state`.
+fn step_of(state: RunState) -> StepKind {
+    match state {
+        RunState::Proposed => StepKind::Proposed,
+        RunState::Running => StepKind::Running,
+        RunState::Done => StepKind::Done,
+        RunState::Refused => StepKind::Refused,
+        RunState::Failed => StepKind::Failed,
+        RunState::Conflict => StepKind::Conflict,
+        RunState::Cancelled => StepKind::Cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use smithagents_core::action::{Credential, PlannedRequest, RequestBody};
+    use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+
+    use super::plan::digest;
+    use super::*;
+    use crate::store::Store;
+
+    fn note() -> ActionDecl {
+        let manifest = Manifest::parse(
+            "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1.0.0\"\ncontract = 2\n\
+             host = \"in-process\"\nhosts = [\"fixture.invalid\"]\n\
+             [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 60\n\
+             [[actions]]\nid = \"note\"\nlabel = \"Note\"\neffect = \"remote\"\n\
+             applies_to = { resource = \"items\", scope = \"row\" }\n",
+        )
+        .unwrap();
+        manifest.action("note").unwrap().clone()
+    }
+
+    fn item() -> ResourceItem {
+        ResourceItem {
+            id: "item-1".into(),
+            title: "Item\u{200b} item-1".into(),
+            url: None,
+            updated_at: None,
+            version: None,
+            fields: json!({}),
+            synced_at: "2026-11-30T09:00:00Z".parse().unwrap(),
+        }
+    }
+
+    /// A plan of one `POST` whose body is 3 bytes, the last not UTF-8, as
+    /// it is shown and as it is sent.
+    fn shown_and_sent() -> (RunPlan, PlanToSend) {
+        let send = smithagents_plugin_protocol::ActionPlan {
+            summary: "Add a note to Item item-1".into(),
+            details: vec!["3 bytes".into()],
+            requests: vec![HttpRequest {
+                method: HttpMethod::Post,
+                url: "https://fixture.invalid/note".into(),
+                headers: vec![("X-Fixture".into(), "note".into())],
+                body: Some(vec![b'h', b'i', 0xff]),
+                auth: Some(Auth::Bearer {
+                    secret: "token".into(),
+                }),
+            }],
+            source_version: Some("v1".into()),
+        };
+        let shown = RunPlan::Requests {
+            summary: "Add a note to Item item-1".into(),
+            details: vec!["3 bytes".into()],
+            requests: vec![PlannedRequest {
+                method: "POST".into(),
+                host: "fixture.invalid".into(),
+                path: "/note".into(),
+                headers: vec![("X-Fixture".into(), "note".into())],
+                credential: Some(Credential {
+                    header: "Authorization".into(),
+                    secrets: vec!["token".into()],
+                }),
+                body: Some(RequestBody {
+                    text: "hi\u{fffd}".into(),
+                    size: 3,
+                }),
+                hidden_characters: true,
+            }],
+        };
+        (shown, PlanToSend::Requests { plan: send })
+    }
+
+    fn new_run<'a>(
+        decl: &'a ActionDecl,
+        item: &'a ResourceItem,
+        inputs: &'a serde_json::Value,
+    ) -> NewRun<'a> {
+        NewRun {
+            id: ActionRunId::new(),
+            batch: ActionBatchId::new(),
+            decl,
+            plugin: "fixture",
+            resource: Some("items"),
+            target: Some(item),
+            inputs,
+            at: "2026-11-30T09:01:00Z".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_runs_digest_is_the_digest_of_what_it_shows_and_sends() {
+        let (decl, item, inputs) = (note(), item(), json!({"text": "hi"}));
+        let (shown, send) = shown_and_sent();
+        let record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
+        assert_eq!(
+            (record.run.state, record.run.awaits_decision),
+            (RunState::Proposed, true)
+        );
+        assert_eq!(record.run.target.as_ref().unwrap().title, "Item item-1");
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .insert_action_runs(std::slice::from_ref(&record))
+            .await
+            .unwrap();
+
+        // Read back, the digest computed again from the two plans it holds
+        // is the one the run carries.
+        let read = store.action_run(record.run.id).await.unwrap().unwrap();
+        let again = digest(read.run.plan.as_ref().unwrap(), read.plan.as_ref().unwrap());
+        assert_eq!(read.run.plan_digest.as_deref(), Some(again.as_str()));
+        assert_eq!(read.run.plan_digest, record.run.plan_digest);
+        assert_eq!(again.len(), 64);
+        assert!(again
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        // Anything sent and not shown changes it: a byte of the body.
+        let (shown, mut send) = shown_and_sent();
+        let PlanToSend::Requests { plan } = &mut send else {
+            unreachable!()
+        };
+        plan.requests[0].body = Some(vec![b'h', b'i', 0xfe]);
+        assert_ne!(digest(&shown, &send), again);
+        // And the credential named.
+        let (shown, mut send) = shown_and_sent();
+        let PlanToSend::Requests { plan } = &mut send else {
+            unreachable!()
+        };
+        plan.requests[0].auth = Some(Auth::Bearer {
+            secret: "other".into(),
+        });
+        assert_ne!(digest(&shown, &send), again);
+    }
+
+    #[test]
+    fn a_first_plan_that_fails_holds_no_plan() {
+        let (decl, item, inputs) = (note(), item(), json!({}));
+        for (planned, state) in [
+            (Planned::Refused("no".into()), RunState::Refused),
+            (Planned::Failed("broke".into()), RunState::Failed),
+        ] {
+            let record = new_record(new_run(&decl, &item, &inputs), planned);
+            assert_eq!(record.run.state, state);
+            assert!(!record.run.awaits_decision && !record.run.is_open());
+            assert_eq!(
+                (&record.run.plan, &record.run.plan_digest, &record.plan),
+                (&None, &None, &None)
+            );
+            let kinds: Vec<StepKind> = record.run.history.iter().map(|s| s.kind).collect();
+            assert_eq!(kinds, [step_of(state)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_over_a_bound_is_failed_and_kept_without_its_plan() {
+        let (decl, item, inputs) = (note(), item(), json!({"text": "hi"}));
+        let (mut shown, send) = shown_and_sent();
+        let RunPlan::Requests { summary, .. } = &mut shown else {
+            unreachable!()
+        };
+        // One character more than a summary is shown with: only a slip of
+        // the daemon's could make it.
+        *summary = "s".repeat(MAX_LINE_CHARS + 1);
+        let at = "2026-11-30T09:02:00Z".parse().unwrap();
+        let record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
+        assert_eq!(record.over_bound(), Some("summary"));
+        let kept = within_bounds(record, at);
+        assert_eq!(kept.over_bound(), None);
+        assert_eq!(
+            (kept.run.state, kept.run.is_open()),
+            (RunState::Failed, false)
+        );
+        assert_eq!(
+            kept.run.error.as_deref(),
+            Some("the daemon could not keep this run: its summary is over its bound; nothing was sent")
+        );
+        assert_eq!((&kept.run.plan, &kept.plan), (&None, &None));
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .insert_action_runs(std::slice::from_ref(&kept))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_history_keeps_its_first_step_and_its_last_63() {
+        let (decl, item, inputs) = (note(), item(), json!({}));
+        let mut run = new_record(new_run(&decl, &item, &inputs), Planned::Failed("x".into())).run;
+        let first = run.history[0].clone();
+        let start: DateTime<Utc> = "2026-11-30T10:00:00Z".parse().unwrap();
+        for n in 0..100 {
+            step(
+                &mut run,
+                StepKind::Proposed,
+                start + chrono::TimeDelta::seconds(n),
+            );
+        }
+        assert_eq!(run.history.len(), 64);
+        assert_eq!(run.history[0], first);
+        assert_eq!(run.history[1].at, start + chrono::TimeDelta::seconds(37));
+        assert_eq!(run.updated_at, start + chrono::TimeDelta::seconds(99));
+    }
+}

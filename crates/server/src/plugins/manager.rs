@@ -23,6 +23,7 @@
 //! call would leave a stuck thread behind a plugin that looks healthy.
 //! Disabling, new settings and shutdown take effect between pages.
 
+mod actions;
 mod commands;
 mod run;
 mod schedule;
@@ -177,6 +178,29 @@ pub enum ManagerError {
     UnknownRecord,
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("the plugin declares no such action")]
+    UnknownAction,
+    /// The records or the resource a start names do not fit the action:
+    /// one of a start's fixed sentences.
+    #[error("{0}")]
+    InvalidTargets(&'static str),
+    /// The inputs do not fit the action: [`InputError`]'s text, or that an
+    /// input names no stored record of its resource. It names a declared
+    /// input at most, never a value or a key the caller sent.
+    ///
+    /// [`InputError`]: smithagents_plugin_protocol::InputError
+    #[error("{0}")]
+    InvalidInputs(String),
+    /// An open run of the action holds one of the records named.
+    #[error("a run of this action on one of these records has not ended")]
+    ActionInProgress,
+    #[error("no such action run")]
+    UnknownRun,
+    #[error("no such batch of action runs")]
+    UnknownBatch,
+    /// The run is running or has ended.
+    #[error("only a run that has not started can be cancelled")]
+    NotCancellable,
 }
 
 /// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
@@ -207,6 +231,17 @@ impl fmt::Debug for ManagerError {
             ManagerError::NotATicket => f.write_str("NotATicket"),
             ManagerError::UnknownRecord => f.write_str("UnknownRecord"),
             ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
+            ManagerError::UnknownAction => f.write_str("UnknownAction"),
+            ManagerError::InvalidTargets(message) => {
+                f.debug_tuple("InvalidTargets").field(message).finish()
+            }
+            ManagerError::InvalidInputs(message) => {
+                f.debug_tuple("InvalidInputs").field(message).finish()
+            }
+            ManagerError::ActionInProgress => f.write_str("ActionInProgress"),
+            ManagerError::UnknownRun => f.write_str("UnknownRun"),
+            ManagerError::UnknownBatch => f.write_str("UnknownBatch"),
+            ManagerError::NotCancellable => f.write_str("NotCancellable"),
         }
     }
 }
@@ -334,6 +369,9 @@ struct Inner {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     /// The agent providers honoured, in load order; fixed after `start`.
     agents: Vec<AgentProvider>,
+    /// The runs of plugin actions: which records open runs hold, and the
+    /// places runs are carried out in.
+    actions: actions::ActionsState,
 }
 
 impl Drop for Inner {
@@ -668,6 +706,8 @@ impl PluginManager {
             let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
             managed.insert(id, plugin);
         }
+        // Each open run holds its record again, as before the restart.
+        let actions = actions::ActionsState::new(managed.keys(), &store.open_action_runs().await?);
         let (active, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             store,
@@ -687,6 +727,7 @@ impl PluginManager {
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
             agents,
+            actions,
         });
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
