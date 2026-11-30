@@ -1,6 +1,7 @@
 //! Headless checks of Settings -> Secrets: where each of the daemon's
 //! secrets points and whether it resolves, the daemon's warning, a
-//! `secrets.toml` it cannot use, and Check now, one command at a time.
+//! `secrets.toml` it cannot use, Check now, and the form that changes a
+//! pointer (Change, Add variable) and Remove, one command at a time.
 //! Commands go to `FakeSecrets`, so no daemon runs; the overview reaches the
 //! model as the link sends it, by the test.
 //!
@@ -13,8 +14,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::secrets::{
-    api_error, design_overview, unusable_overview, warned_overview, FakeSecrets, SecretCall,
-    SecretReply, DAEMON_WARNING, FILE_SENTENCE,
+    api_error, design_overview, env, unusable_overview, variable as agent_variable,
+    warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
@@ -24,9 +25,9 @@ use gpui_kit::{Background, WindowHandle};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{
-    RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL,
-    INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT, NO_VARIABLES_TEXT, NO_WALL, SECRETS_INTRO,
-    VARIABLES_UNREADABLE_TEXT,
+    RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, FILE_STOPS_AGENTS,
+    FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT, NO_VARIABLES_TEXT, NO_WALL,
+    POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
 };
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
@@ -37,11 +38,16 @@ use smithagents_app::views::settings::{
     secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
     secret_warning_id, secret_warning_mark_id, section_header_id, section_id, sign_in_line_id,
     ADD_VARIABLE_ID, AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID,
-    AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, PROVIDERS_GROUP_ID,
-    SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
-    SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, UNUSED_LINE_ID,
+    AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
+    PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID,
+    SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
+    SECRET_FIELD_INPUT_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
+    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_REMOTE_NOTE_ID, SECRET_SAVE_ID,
+    UNUSED_LINE_ID,
 };
-use smithagents_core::secrets::{SecretState, SecretsOverview};
+use smithagents_core::secrets::{
+    PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
+};
 
 /// How long a command may go unanswered in these tests.
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -902,4 +908,1014 @@ fn a_workspace_on_another_machine_shows_its_daemon_s_section_the_same_way(cx: &m
         .read_with(cx, |state, _| state.workspace_is_remote()));
     assert_design_section(cx, &opened);
     says_nothing_of_this_computer(cx, opened.window);
+}
+
+// ---- The form: Change, Add variable; Remove ------------------------------------
+
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    with_window(cx, window, |window, cx| window.press(key, cx));
+    frame(cx, window);
+}
+
+/// Types `text` into the field `id` in place of what it holds (clicking it
+/// first, which gives it the focus).
+fn type_into(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
+    with_window(cx, window, |window, cx| {
+        window.click(id, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        if !text.is_empty() {
+            window.input(text, cx);
+        }
+    });
+    frame(cx, window);
+}
+
+/// The text a field holds.
+fn value_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    with_window(cx, window, |window, _| {
+        window.find(id).value().unwrap_or_default().to_owned()
+    })
+}
+
+/// A field's accessible name and its placeholder.
+fn field_names(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (Option<String>, Option<String>) {
+    with_window(cx, window, |window, _| {
+        let field = window.find(id);
+        (
+            field.label().map(str::to_owned),
+            field.placeholder().map(str::to_owned),
+        )
+    })
+}
+
+fn focused(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window.try_find(id).and_then(|element| element.focused()) == Some(true)
+    })
+}
+
+/// The form's "Points to" as drawn: each choice's label, whether it is
+/// checked and whether it is disabled.
+fn points_to(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool, bool)> {
+    with_window(cx, window, |window, _| {
+        window
+            .within(POINTS_TO_ID)
+            .find_all_by_role(Role::RadioButton)
+            .iter()
+            .map(|radio| {
+                (
+                    radio.label().unwrap_or_default().to_owned(),
+                    radio.checked() == Some(true),
+                    radio.disabled() == Some(true),
+                )
+            })
+            .collect()
+    })
+}
+
+/// The labels of the choices, and the one checked.
+fn choices(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (Vec<String>, String) {
+    let drawn = points_to(cx, window);
+    let checked: Vec<String> = drawn
+        .iter()
+        .filter(|(_, checked, _)| *checked)
+        .map(|(label, _, _)| label.clone())
+        .collect();
+    assert_eq!(checked.len(), 1, "one choice checked: {drawn:?}");
+    (
+        drawn.into_iter().map(|(label, _, _)| label).collect(),
+        checked[0].clone(),
+    )
+}
+
+/// Clicks the choice labelled `label` of the form's "Points to".
+fn choose(cx: &mut TestAppContext, window: WindowHandle<Root>, label: &str) {
+    with_window(cx, window, |window, cx| {
+        let target = window.within(POINTS_TO_ID).find_by_label(label);
+        window
+            .within(POINTS_TO_ID)
+            .click(target.path().last().unwrap().clone(), cx);
+    });
+    frame(cx, window);
+}
+
+/// How many forms are drawn, and how many text fields the one form holds.
+fn form_fields(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (usize, usize) {
+    with_window(cx, window, |window, _| {
+        (
+            window.find_all(SECRET_FORM_ID).len(),
+            window
+                .within(SECRET_FORM_ID)
+                .find_all_by_role(Role::TextInput)
+                .len(),
+        )
+    })
+}
+
+/// Whether every button and choice of the open form waits (`true`) or none
+/// does; panics on a mix. (An input exposes no disabled flag: see
+/// [`assert_typing_waits`].)
+fn form_waits(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    let mut states: Vec<(String, bool)> = [SECRET_SAVE_ID, SECRET_CANCEL_ID]
+        .into_iter()
+        .map(|id| (id.to_owned(), disabled(cx, window, id)))
+        .collect();
+    states.extend(
+        points_to(cx, window)
+            .into_iter()
+            .map(|(label, _, disabled)| (label, disabled)),
+    );
+    let first = states[0].1;
+    assert!(
+        states.iter().all(|(_, state)| *state == first),
+        "some of the form waits, some not: {states:?}"
+    );
+    first
+}
+
+/// Types into the field, which has the focus, while the form waits: the
+/// field takes nothing.
+fn assert_typing_waits(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    assert!(focused(cx, window, SECRET_FIELD_INPUT_ID));
+    let before = value_of(cx, window, SECRET_FIELD_INPUT_ID);
+    with_window(cx, window, |window, cx| window.input("Z", cx));
+    frame(cx, window);
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        before,
+        "the field waits"
+    );
+}
+
+/// The daemon's answer to a set of the agent's variable `name`.
+fn set_answer(name: &str, origin: SecretOrigin) -> SecretReply {
+    SecretReply::Variable(agent_variable(name, origin))
+}
+
+/// The daemon's answer to a set or a remove of a plugin's secret.
+fn status_answer(key: &str, label: &str, origin: SecretOrigin) -> SecretReply {
+    SecretReply::Status(SecretStatus {
+        key: key.into(),
+        label: label.into(),
+        help: None,
+        origin,
+        state: SecretState::Unchecked,
+        message: None,
+        checked_at: None,
+    })
+}
+
+/// The design's overview without its variable `name`, as after its Remove.
+fn without_variable(name: &str) -> SecretsOverview {
+    let mut overview = design_overview();
+    overview.agent_env.retain(|variable| variable.name != name);
+    overview
+}
+
+fn set_variable(name: &str, pointer: PointerInput) -> SecretCall {
+    SecretCall::SetVariable {
+        name: name.into(),
+        pointer,
+    }
+}
+
+fn env_pointer(name: &str) -> PointerInput {
+    PointerInput::Env { name: name.into() }
+}
+
+const VARIABLE_CHOICE: &str = "A variable of the daemon";
+
+#[gpui_kit::test]
+fn change_opens_the_form_from_the_row_and_save_sends_its_pointer(cx: &mut TestAppContext) {
+    // Review Focus 2.
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let gh = variable("GH_TOKEN");
+    assert!(!is_shown(cx, window, SECRET_FORM_ID), "no form at first");
+
+    // Change on GH_TOKEN: the form under its row, from the row's pointer.
+    click(cx, window, secret_change_id(&gh));
+    with_window(cx, window, |window, _| {
+        let form = window.find(SECRET_FORM_ID);
+        let row = window.find(secret_row_id(&gh));
+        assert_eq!(form.role(), Some(Role::Group));
+        assert_eq!(form.label(), Some("Change GH_TOKEN"));
+        assert!(form.path().starts_with(row.path()), "in GH_TOKEN's row");
+        let change = window.find(secret_change_id(&gh)).bounds();
+        assert!(change.origin.y < form.bounds().origin.y, "under the row");
+        let group = window.find(POINTS_TO_ID);
+        assert_eq!(group.role(), Some(Role::RadioGroup));
+        assert_eq!(group.label(), Some("Points to"));
+        // Top to bottom: the choice, the note, the field, Save and Cancel.
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(POINTS_TO_ID) < y(SECRET_FORM_NOTE_ID));
+        assert!(y(SECRET_FORM_NOTE_ID) < y(SECRET_FIELD_INPUT_ID));
+        assert!(y(SECRET_FIELD_INPUT_ID) < y(SECRET_SAVE_ID));
+        for id in [
+            POINTS_TO_ID,
+            SECRET_FORM_NOTE_ID,
+            SECRET_FIELD_INPUT_ID,
+            SECRET_SAVE_ID,
+            SECRET_CANCEL_ID,
+        ] {
+            assert!(window.find(id).path().starts_with(form.path()), "{id}");
+        }
+        // Its first field has the focus.
+        assert_eq!(window.find(SECRET_FIELD_INPUT_ID).focused(), Some(true));
+    });
+    assert_eq!(
+        choices(cx, window),
+        (
+            vec![VARIABLE_CHOICE.to_owned(), "Fake Vault".to_owned()],
+            "Fake Vault".to_owned()
+        )
+    );
+    assert_eq!(
+        field_names(cx, window, SECRET_FIELD_INPUT_ID),
+        (Some("Path".into()), Some("team/github-token".into()))
+    );
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "team/github-token"
+    );
+    assert!(!is_shown(cx, window, SECRET_NAME_INPUT_ID));
+    assert_eq!(form_fields(cx, window), (1, 1), "one form, one field");
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_NOTE_ID).as_deref(),
+        Some(COMMAND_BY_HAND_NOTE)
+    );
+    assert!(
+        !is_shown(cx, window, SECRET_REMOTE_NOTE_ID),
+        "this computer"
+    );
+    assert!(!is_shown(cx, window, SECRET_FIELD_PROBLEM_ID));
+    assert!(!is_shown(cx, window, SECRET_FORM_ERROR_ID));
+    assert_eq!(
+        label_of(cx, window, SECRET_SAVE_ID).as_deref(),
+        Some("Save")
+    );
+    assert_eq!(
+        label_of(cx, window, SECRET_CANCEL_ID).as_deref(),
+        Some("Cancel")
+    );
+    assert!(!form_waits(cx, window));
+    assert!(calls(&opened).is_empty(), "opening sends nothing");
+
+    // The variable chosen: its label and placeholder; the text stays.
+    choose(cx, window, VARIABLE_CHOICE);
+    assert_eq!(choices(cx, window).1, VARIABLE_CHOICE);
+    assert_eq!(
+        field_names(cx, window, SECRET_FIELD_INPUT_ID),
+        (
+            Some("Variable name".into()),
+            Some("SMITHAGENTS_SECRET_WORK_NPM".into())
+        )
+    );
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "team/github-token"
+    );
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_PANE",
+    );
+    let idle_width = bounds(cx, window, SECRET_SAVE_ID).size.width;
+
+    // Save: the form waits, Save with its spinner, until the answer.
+    click(cx, window, SECRET_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [set_variable(
+            "GH_TOKEN",
+            env_pointer("SMITHAGENTS_SECRET_A1_PANE")
+        )]
+    );
+    assert!(form_waits(cx, window));
+    assert_typing_waits(cx, window);
+    assert!(
+        bounds(cx, window, SECRET_SAVE_ID).size.width > idle_width,
+        "Save shows its spinner"
+    );
+    assert!(edits_disabled(cx, &opened, &design_rows()));
+    assert!(
+        disabled(cx, window, SECRETS_CHECK_ID),
+        "one command at a time"
+    );
+    click(cx, window, SECRET_SAVE_ID);
+    press(cx, window, "enter");
+    assert_eq!(calls(&opened).len(), 1, "a second Save waits");
+    // The answer closes the form; the row changes with the overview only.
+    opened
+        .fake
+        .answer(set_answer("GH_TOKEN", env("SMITHAGENTS_SECRET_A1_PANE")));
+    frame(cx, window);
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(
+        focused(cx, window, secret_change_id(&gh)),
+        "the focus is back on Change"
+    );
+    assert!(!edits_disabled(cx, &opened, &design_rows()));
+    assert!(!disabled(cx, window, SECRETS_CHECK_ID));
+    assert_eq!(
+        label_of(cx, window, secret_origin_id(&gh)).as_deref(),
+        Some("Fake Vault: team/github-token"),
+        "nothing is optimistic"
+    );
+
+    // GitHub's token, from its plugin's command: the variable or Fake Vault,
+    // starting on the variable, empty.
+    let github = plugin_secret("github", "token");
+    click(cx, window, secret_change_id(&github));
+    assert_eq!(
+        choices(cx, window),
+        (
+            vec![VARIABLE_CHOICE.to_owned(), "Fake Vault".to_owned()],
+            VARIABLE_CHOICE.to_owned()
+        )
+    );
+    assert_eq!(value_of(cx, window, SECRET_FIELD_INPUT_ID), "");
+    assert!(disabled(cx, window, SECRET_SAVE_ID), "an empty field");
+    with_window(cx, window, |window, _| {
+        let form = window.find(SECRET_FORM_ID);
+        assert_eq!(form.label(), Some("Change GitHub sign-in"));
+        assert!(form
+            .path()
+            .starts_with(window.find(secret_row_id(&github)).path()));
+    });
+    // Fake Vault's own secret: the variable only.
+    let config = plugin_secret("fake-vault", "config");
+    click(cx, window, secret_change_id(&config));
+    assert_eq!(
+        choices(cx, window),
+        (vec![VARIABLE_CHOICE.to_owned()], VARIABLE_CHOICE.to_owned())
+    );
+    assert_eq!(form_fields(cx, window), (1, 1));
+
+    // Change on NPM_TOKEN while GH_TOKEN's form is open: one form, NPM_TOKEN's;
+    // what was typed is gone.
+    click(cx, window, secret_change_id(&gh));
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "team/a1-typed");
+    let npm = variable("NPM_TOKEN");
+    click(cx, window, secret_change_id(&npm));
+    assert_eq!(form_fields(cx, window), (1, 1));
+    with_window(cx, window, |window, _| {
+        assert!(window
+            .find(SECRET_FORM_ID)
+            .path()
+            .starts_with(window.find(secret_row_id(&npm)).path()));
+    });
+    assert_eq!(choices(cx, window).1, VARIABLE_CHOICE);
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_WORK_NPM"
+    );
+    click(cx, window, secret_change_id(&gh));
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "team/github-token"
+    );
+    assert_eq!(calls(&opened).len(), 1, "opening and closing send nothing");
+}
+
+#[gpui_kit::test]
+fn the_daemon_s_warning_never_stops_a_save(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(warned_overview()));
+    let window = opened.window;
+    let gateway = variable("GATEWAY_URL");
+    click(cx, window, secret_change_id(&gateway));
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "A1_GATEWAY_URL"
+    );
+    // The form shows no warning of its own; the row's stays the daemon's.
+    let in_form = texts_within(cx, window, SECRET_FORM_ID);
+    assert!(!in_form.is_empty());
+    for text in &in_form {
+        assert!(!text.contains(DAEMON_WARNING), "the form says {text:?}");
+    }
+    with_window(cx, window, |window, _| {
+        assert_eq!(window.find_all(secret_warning_id(&gateway)).len(), 1);
+        assert!(!window
+            .find(secret_warning_id(&gateway))
+            .path()
+            .starts_with(window.find(SECRET_FORM_ID).path()));
+    });
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "A1_OTHER_GATEWAY");
+    assert!(!disabled(cx, window, SECRET_SAVE_ID));
+    click(cx, window, SECRET_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [set_variable("GATEWAY_URL", env_pointer("A1_OTHER_GATEWAY"))]
+    );
+}
+
+/// The daemon's refusal of a name that is its own.
+const RESERVED_NAME: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the \
+                             daemon's: an agent's variable cannot have one.";
+
+#[gpui_kit::test]
+fn add_variable_asks_for_a_name_and_a_refusal_keeps_what_was_typed(cx: &mut TestAppContext) {
+    // Review Focus 2.
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+
+    // The form under Add variable: the Name, then the choice and the field.
+    click(cx, window, ADD_VARIABLE_ID);
+    with_window(cx, window, |window, _| {
+        let form = window.find(SECRET_FORM_ID);
+        assert_eq!(form.role(), Some(Role::Group));
+        assert_eq!(form.label(), Some("Add variable"));
+        assert!(form
+            .path()
+            .starts_with(window.find(AGENT_ENV_GROUP_ID).path()));
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(ADD_VARIABLE_ID) < y(SECRET_FORM_ID), "under Add variable");
+        assert!(y(SECRET_NAME_INPUT_ID) < y(POINTS_TO_ID));
+        assert!(y(POINTS_TO_ID) < y(SECRET_FIELD_INPUT_ID));
+        assert_eq!(
+            window.find(SECRET_NAME_INPUT_ID).focused(),
+            Some(true),
+            "the Name has the focus"
+        );
+    });
+    assert_eq!(form_fields(cx, window), (1, 2), "the Name and the field");
+    assert_eq!(
+        field_names(cx, window, SECRET_NAME_INPUT_ID),
+        (Some("Name".into()), Some("GH_TOKEN".into()))
+    );
+    assert_eq!(
+        field_names(cx, window, SECRET_FIELD_INPUT_ID),
+        (
+            Some("Variable name".into()),
+            Some("SMITHAGENTS_SECRET_WORK_NPM".into())
+        )
+    );
+    assert_eq!(
+        choices(cx, window),
+        (
+            vec![VARIABLE_CHOICE.to_owned(), "Fake Vault".to_owned()],
+            VARIABLE_CHOICE.to_owned()
+        )
+    );
+    // Save waits for both, each trimmed.
+    assert!(disabled(cx, window, SECRET_SAVE_ID));
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "PATH");
+    assert!(disabled(cx, window, SECRET_SAVE_ID), "no pointer yet");
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "SMITHAGENTS_SECRET_A1_X");
+    assert!(!disabled(cx, window, SECRET_SAVE_ID));
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "   ");
+    assert!(disabled(cx, window, SECRET_SAVE_ID), "a blank name");
+    type_into(cx, window, SECRET_NAME_INPUT_ID, " PATH ");
+    // Enter in the Name saves too.
+    press(cx, window, "enter");
+    assert_eq!(
+        calls(&opened),
+        [set_variable("PATH", env_pointer("SMITHAGENTS_SECRET_A1_X"))]
+    );
+    opened.fake.answer(SecretReply::Failed(api_error(
+        400,
+        "invalid_variable",
+        RESERVED_NAME,
+    )));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_ERROR_ID).as_deref(),
+        Some(RESERVED_NAME)
+    );
+    with_window(cx, window, |window, _| {
+        let error = window.find(SECRET_FORM_ERROR_ID);
+        assert_eq!(error.role(), Some(Role::Status));
+        assert!(error.path().starts_with(window.find(SECRET_FORM_ID).path()));
+        assert!(window.find(SECRET_SAVE_ID).bounds().origin.y < error.bounds().origin.y);
+    });
+    assert_eq!(value_of(cx, window, SECRET_NAME_INPUT_ID), " PATH ");
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_A1_X"
+    );
+    assert!(!form_waits(cx, window));
+    // Typing clears it.
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "A1_WORK_NPM");
+    assert!(!is_shown(cx, window, SECRET_FORM_ERROR_ID));
+
+    // A Save not answered: the form stays, with what was typed.
+    click(cx, window, SECRET_SAVE_ID);
+    assert_eq!(calls(&opened).len(), 2);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!form_waits(cx, window));
+    assert_eq!(value_of(cx, window, SECRET_NAME_INPUT_ID), "A1_WORK_NPM");
+    // Its answer, coming after all, never closes the form.
+    opened
+        .fake
+        .answer(set_answer("A1_WORK_NPM", env("SMITHAGENTS_SECRET_A1_X")));
+    frame(cx, window);
+    assert!(is_shown(cx, window, SECRET_FORM_ID));
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+
+    // Enter in the field saves; the answer closes the form, and the focus
+    // goes back to Add variable.
+    with_window(cx, window, |window, cx| {
+        window.click(SECRET_FIELD_INPUT_ID, cx)
+    });
+    press(cx, window, "enter");
+    assert_eq!(
+        calls(&opened)[2],
+        set_variable("A1_WORK_NPM", env_pointer("SMITHAGENTS_SECRET_A1_X"))
+    );
+    opened
+        .fake
+        .answer(set_answer("A1_WORK_NPM", env("SMITHAGENTS_SECRET_A1_X")));
+    frame(cx, window);
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+
+    // Escape in a field closes the form, and so does Cancel; nothing more is
+    // sent, and the focus goes back to Add variable.
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "A1_ESCAPED");
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+    click(cx, window, ADD_VARIABLE_ID);
+    assert_eq!(value_of(cx, window, SECRET_NAME_INPUT_ID), "", "a new form");
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_CANCELLED",
+    );
+    click(cx, window, SECRET_CANCEL_ID);
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+    assert_eq!(calls(&opened).len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_pointer_that_would_not_show_as_typed_is_never_sent(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "A1_HIDDEN");
+
+    // A zero-width space pasted with the name: the sentence under the field,
+    // live, and Save off, saying why.
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_X\u{200B}",
+    );
+    assert_eq!(
+        label_of(cx, window, SECRET_FIELD_PROBLEM_ID).as_deref(),
+        Some(POINTER_NOT_AS_TYPED)
+    );
+    with_window(cx, window, |window, _| {
+        let problem = window.find(SECRET_FIELD_PROBLEM_ID);
+        assert_eq!(problem.role(), Some(Role::Status));
+        assert!(problem
+            .path()
+            .starts_with(window.find(SECRET_FORM_ID).path()));
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(SECRET_FIELD_INPUT_ID) < y(SECRET_FIELD_PROBLEM_ID));
+        assert!(y(SECRET_FIELD_PROBLEM_ID) < y(SECRET_SAVE_ID));
+        let save = window.find(SECRET_SAVE_ID);
+        assert_eq!(save.disabled(), Some(true));
+        assert_eq!(save.description(), Some(POINTER_NOT_AS_TYPED));
+    });
+    assert!(!is_shown(cx, window, SECRET_FORM_ERROR_ID), "not an error");
+    click(cx, window, SECRET_SAVE_ID);
+    press(cx, window, "enter");
+    assert!(calls(&opened).is_empty(), "neither Save nor Enter sends it");
+    // Typing does not take it away; removing the character does.
+    with_window(cx, window, |window, cx| window.input("Y", cx));
+    frame(cx, window);
+    assert!(is_shown(cx, window, SECRET_FIELD_PROBLEM_ID));
+    press(cx, window, "backspace");
+    press(cx, window, "backspace");
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_A1_X"
+    );
+    assert!(!is_shown(cx, window, SECRET_FIELD_PROBLEM_ID));
+    assert!(!disabled(cx, window, SECRET_SAVE_ID));
+    with_window(cx, window, |window, _| {
+        assert_eq!(window.find(SECRET_SAVE_ID).description(), None);
+    });
+
+    // Two spaces in a row in a reference: the same.
+    choose(cx, window, "Fake Vault");
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "team/a1  ref");
+    assert!(is_shown(cx, window, SECRET_FIELD_PROBLEM_ID));
+    assert!(disabled(cx, window, SECRET_SAVE_ID));
+    press(cx, window, "enter");
+    assert!(calls(&opened).is_empty());
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, " team/a1 ref ");
+    assert!(!is_shown(cx, window, SECRET_FIELD_PROBLEM_ID));
+    press(cx, window, "enter");
+    assert_eq!(
+        calls(&opened),
+        [set_variable(
+            "A1_HIDDEN",
+            PointerInput::Provider {
+                provider: "fake-vault".into(),
+                reference: "team/a1 ref".into(),
+            }
+        )]
+    );
+}
+
+#[gpui_kit::test]
+fn the_choice_in_effect_follows_the_overview_and_is_what_save_sends(cx: &mut TestAppContext) {
+    // A provider no longer listed reads as the variable: the radio, the
+    // field's label and the pointer sent never disagree.
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let gh = variable("GH_TOKEN");
+    click(cx, window, secret_change_id(&gh));
+    assert_eq!(choices(cx, window).1, "Fake Vault");
+
+    let mut unlisted = design_overview();
+    unlisted.providers.clear();
+    dispatch(cx, &opened, Action::SecretsLoaded(unlisted.clone()));
+    assert_eq!(
+        choices(cx, window),
+        (vec![VARIABLE_CHOICE.to_owned()], VARIABLE_CHOICE.to_owned())
+    );
+    assert_eq!(
+        field_names(cx, window, SECRET_FIELD_INPUT_ID),
+        (
+            Some("Variable name".into()),
+            Some("SMITHAGENTS_SECRET_WORK_NPM".into())
+        )
+    );
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "team/github-token",
+        "the text stays"
+    );
+    // Listed again: the owner's choice holds again.
+    dispatch(cx, &opened, Action::SecretsLoaded(design_overview()));
+    assert_eq!(choices(cx, window).1, "Fake Vault");
+    assert_eq!(
+        field_names(cx, window, SECRET_FIELD_INPUT_ID),
+        (Some("Path".into()), Some("team/github-token".into()))
+    );
+    // Gone again, and saved: the variable it reads as.
+    dispatch(cx, &opened, Action::SecretsLoaded(unlisted));
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_FALLBACK",
+    );
+    click(cx, window, SECRET_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [set_variable(
+            "GH_TOKEN",
+            env_pointer("SMITHAGENTS_SECRET_A1_FALLBACK")
+        )]
+    );
+}
+
+#[gpui_kit::test]
+fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let (gh, npm) = (variable("GH_TOKEN"), variable("NPM_TOKEN"));
+    let github = plugin_secret("github", "token");
+    let config = plugin_secret("fake-vault", "config");
+    let jira = plugin_secret("jira", "token");
+    // A plugin's command and the daemon's variable are no entries of the file.
+    assert!(!is_shown(cx, window, secret_remove_id(&github)));
+    assert!(!is_shown(cx, window, secret_remove_id(&config)));
+
+    // GH_TOKEN's Remove, while its form is open: one command, and the
+    // section waits for it.
+    click(cx, window, secret_change_id(&gh));
+    let idle_width = bounds(cx, window, secret_remove_id(&gh)).size.width;
+    click(cx, window, secret_remove_id(&gh));
+    assert_eq!(
+        calls(&opened),
+        [SecretCall::RemoveVariable {
+            name: "GH_TOKEN".into()
+        }]
+    );
+    assert!(
+        bounds(cx, window, secret_remove_id(&gh)).size.width > idle_width,
+        "Remove shows its spinner"
+    );
+    assert!(edits_disabled(cx, &opened, &design_rows()));
+    assert!(form_waits(cx, window));
+    assert_typing_waits(cx, window);
+    assert!(disabled(cx, window, SECRETS_CHECK_ID));
+    click(cx, window, secret_remove_id(&npm));
+    assert_eq!(calls(&opened).len(), 1, "one command at a time");
+    opened.fake.answer(SecretReply::Removed);
+    frame(cx, window);
+    assert!(!edits_disabled(cx, &opened, &design_rows()));
+    assert!(!is_shown(cx, window, secret_row_error_id(&gh)));
+    assert!(
+        is_shown(cx, window, secret_row_id(&gh)),
+        "nothing is optimistic"
+    );
+    // The overview without it: the row and its form are gone; the focus,
+    // which was in the form, goes to Add variable.
+    assert!(focused(cx, window, SECRET_FIELD_INPUT_ID));
+    dispatch(
+        cx,
+        &opened,
+        Action::SecretsLoaded(without_variable("GH_TOKEN")),
+    );
+    assert!(!is_shown(cx, window, secret_row_id(&gh)));
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+
+    // Jira's token, from Fake Vault: its plugin and key; a refusal shows in
+    // its row.
+    opened.fake.queue(SecretReply::Failed(api_error(
+        409,
+        "secrets_file_unusable",
+        FILE_SENTENCE,
+    )));
+    click(cx, window, secret_remove_id(&jira));
+    assert_eq!(
+        calls(&opened)[1],
+        SecretCall::RemovePlugin {
+            plugin_id: "jira".into(),
+            key: "token".into()
+        }
+    );
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&jira)).as_deref(),
+        Some(FILE_SENTENCE)
+    );
+    with_window(cx, window, |window, _| {
+        let error = window.find(secret_row_error_id(&jira));
+        assert_eq!(error.role(), Some(Role::Status));
+        assert!(error
+            .path()
+            .starts_with(window.find(secret_row_id(&jira)).path()));
+    });
+    assert!(!edits_disabled(cx, &opened, &[npm.clone(), jira.clone()]));
+
+    // A Remove not answered: "The daemon did not answer" in its row; its
+    // answer, coming after all, changes nothing.
+    click(cx, window, secret_remove_id(&npm));
+    assert_eq!(
+        calls(&opened)[2],
+        SecretCall::RemoveVariable {
+            name: "NPM_TOKEN".into()
+        }
+    );
+    assert!(
+        !is_shown(cx, window, secret_row_error_id(&jira)),
+        "a new command clears the last line"
+    );
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&npm)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!edits_disabled(cx, &opened, &[npm.clone(), jira.clone()]));
+    opened.fake.answer(SecretReply::Failed(api_error(
+        404,
+        "variable_not_found",
+        "no variable of that name",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&npm)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn a_lost_link_gives_save_and_remove_up_and_their_answers_never_land(cx: &mut TestAppContext) {
+    // Review Focus 5.
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let npm = variable("NPM_TOKEN");
+
+    click(cx, window, secret_change_id(&npm));
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_DROPPED",
+    );
+    click(cx, window, SECRET_SAVE_ID);
+    assert!(form_waits(cx, window));
+    assert_typing_waits(cx, window);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!form_waits(cx, window));
+    assert_eq!(
+        value_of(cx, window, SECRET_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_A1_DROPPED"
+    );
+    opened.fake.answer(set_answer(
+        "NPM_TOKEN",
+        env("SMITHAGENTS_SECRET_A1_DROPPED"),
+    ));
+    frame(cx, window);
+    assert!(is_shown(cx, window, SECRET_FORM_ID), "the form stays open");
+    assert_eq!(
+        label_of(cx, window, SECRET_FORM_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+
+    // Connected again: a Remove, then the link lost while it waits.
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    click(cx, window, SECRET_CANCEL_ID);
+    click(cx, window, secret_remove_id(&npm));
+    assert_eq!(calls(&opened).len(), 2);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&npm)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!edits_disabled(cx, &opened, &design_rows()));
+    opened.fake.answer(SecretReply::Failed(api_error(
+        409,
+        "secrets_file_unusable",
+        FILE_SENTENCE,
+    )));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&npm)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn the_form_waits_while_any_secrets_command_runs(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "A1_WAITING");
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_WAITING",
+    );
+    click(cx, window, SECRETS_CHECK_ID);
+    assert_eq!(calls(&opened), [SecretCall::Check]);
+    assert!(form_waits(cx, window));
+    assert_typing_waits(cx, window);
+    // Nothing of the form runs meanwhile: Save, Enter, Escape, a choice.
+    click(cx, window, SECRET_SAVE_ID);
+    press(cx, window, "enter");
+    press(cx, window, "escape");
+    choose(cx, window, "Fake Vault");
+    assert_eq!(calls(&opened), [SecretCall::Check]);
+    assert!(is_shown(cx, window, SECRET_FORM_ID));
+    assert_eq!(choices(cx, window).1, VARIABLE_CHOICE);
+    opened.fake.answer(SecretReply::Overview(design_overview()));
+    frame(cx, window);
+    assert!(!form_waits(cx, window));
+    assert_eq!(value_of(cx, window, SECRET_NAME_INPUT_ID), "A1_WAITING");
+
+    // While the file cannot be used, Save is off (the daemon would refuse it).
+    dispatch(cx, &opened, Action::SecretsLoaded(unusable_overview()));
+    assert!(is_shown(cx, window, SECRET_FORM_ID));
+    assert!(disabled(cx, window, SECRET_SAVE_ID));
+    click(cx, window, SECRET_CANCEL_ID);
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+}
+
+#[gpui_kit::test]
+fn a_remove_by_the_keyboard_leaves_the_focus_on_the_nearest_control(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let npm = variable("NPM_TOKEN");
+    // Escape gives the focus back to Change; Tab goes on to Remove.
+    click(cx, window, secret_change_id(&npm));
+    assert!(focused(cx, window, SECRET_FIELD_INPUT_ID));
+    press(cx, window, "escape");
+    assert!(focused(cx, window, secret_change_id(&npm)));
+    press(cx, window, "tab");
+    assert!(focused(cx, window, secret_remove_id(&npm)));
+    press(cx, window, "enter");
+    assert_eq!(
+        calls(&opened),
+        [SecretCall::RemoveVariable {
+            name: "NPM_TOKEN".into()
+        }]
+    );
+    // The variable's row goes: Add variable takes the focus.
+    opened.fake.answer(SecretReply::Removed);
+    frame(cx, window);
+    dispatch(
+        cx,
+        &opened,
+        Action::SecretsLoaded(without_variable("NPM_TOKEN")),
+    );
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+
+    // A plugin's secret keeps its row: its Change takes the focus.
+    let jira = plugin_secret("jira", "token");
+    click(cx, window, secret_change_id(&jira));
+    press(cx, window, "escape");
+    assert!(focused(cx, window, secret_change_id(&jira)));
+    press(cx, window, "tab");
+    assert!(focused(cx, window, secret_remove_id(&jira)));
+    press(cx, window, "space");
+    assert_eq!(
+        calls(&opened)[1],
+        SecretCall::RemovePlugin {
+            plugin_id: "jira".into(),
+            key: "token".into()
+        }
+    );
+    opened
+        .fake
+        .answer(status_answer("token", "Jira sign-in", SecretOrigin::None));
+    frame(cx, window);
+    assert!(focused(cx, window, secret_change_id(&jira)));
+
+    // A refusal leaves the form's controls reachable again by Tab.
+    click(cx, window, secret_change_id(&variable("GH_TOKEN")));
+    opened.fake.queue(SecretReply::Failed(api_error(
+        409,
+        "secrets_file_unusable",
+        FILE_SENTENCE,
+    )));
+    press(cx, window, "enter");
+    assert!(is_shown(cx, window, SECRET_FORM_ERROR_ID));
+    assert!(focused(cx, window, SECRET_FIELD_INPUT_ID));
+    press(cx, window, "tab");
+    assert!(focused(cx, window, SECRET_SAVE_ID));
+    press(cx, window, "tab");
+    assert!(focused(cx, window, SECRET_CANCEL_ID));
+}
+
+#[gpui_kit::test]
+fn on_another_machine_the_variable_choice_says_where_its_variables_come_from(
+    cx: &mut TestAppContext,
+) {
+    let opened = open_with(cx, Some(design_overview()), true, true);
+    let window = opened.window;
+    click(cx, window, ADD_VARIABLE_ID);
+    assert_eq!(choices(cx, window).1, VARIABLE_CHOICE);
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOTE_NOTE_ID).as_deref(),
+        Some(REMOTE_VARIABLE_NOTE)
+    );
+    with_window(cx, window, |window, _| {
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(SECRET_FORM_NOTE_ID) < y(SECRET_REMOTE_NOTE_ID));
+        assert!(y(SECRET_REMOTE_NOTE_ID) < y(SECRET_FIELD_INPUT_ID));
+    });
+    choose(cx, window, "Fake Vault");
+    assert!(!is_shown(cx, window, SECRET_REMOTE_NOTE_ID));
+    choose(cx, window, VARIABLE_CHOICE);
+    assert!(is_shown(cx, window, SECRET_REMOTE_NOTE_ID));
+    // GH_TOKEN's form starts on Fake Vault: no note.
+    click(cx, window, secret_change_id(&variable("GH_TOKEN")));
+    assert!(!is_shown(cx, window, SECRET_REMOTE_NOTE_ID));
+
+    // A Workspace on this computer: never drawn.
+    let local = open(cx, Some(design_overview()));
+    click(cx, local.window, ADD_VARIABLE_ID);
+    assert_eq!(choices(cx, local.window).1, VARIABLE_CHOICE);
+    assert!(!is_shown(cx, local.window, SECRET_REMOTE_NOTE_ID));
+    says_nothing_of_this_computer(cx, local.window);
+    choose(cx, local.window, "Fake Vault");
+    assert!(!is_shown(cx, local.window, SECRET_REMOTE_NOTE_ID));
 }

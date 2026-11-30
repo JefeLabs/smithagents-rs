@@ -15,7 +15,10 @@
 //!   secrets points and whether it resolves, never a value: the agent's
 //!   environment, the providers, each plugin's declared secrets and the
 //!   entries nothing uses, from the model's overview, and "Check now". The
-//!   overview is read again when the section comes into view.
+//!   overview is read again when the section comes into view. One inline
+//!   form at a time changes a pointer ("Change", "Add variable"), and a
+//!   row's "Remove" takes an entry of `secrets.toml` out; one secrets
+//!   command runs at a time.
 //! - **Source repositories** (Workspace scope, [`repositories`]): the
 //!   daemon's repositories, each with its source control and the button that
 //!   turns it on or off, and an "Add repository" form: which of the three a
@@ -99,9 +102,11 @@ pub use secrets::{
     secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
     secret_warning_id, secret_warning_mark_id, sign_in_line_id, ADD_VARIABLE_ID,
     AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID, AGENT_ENV_INHERITED_ID,
-    AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID,
-    SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID,
-    UNUSED_LINE_ID,
+    AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID, PROVIDERS_GROUP_ID,
+    SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
+    SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID,
+    SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID, SECRET_FORM_NOTE_ID,
+    SECRET_NAME_INPUT_ID, SECRET_REMOTE_NOTE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -169,6 +174,15 @@ pub struct SettingsPane {
     /// The line in a row of the Secrets section: why its last command
     /// failed.
     secret_row_error: Option<(crate::secrets_vm::RowTarget, String)>,
+    /// The Secrets section's one form, while it is open: what it is for,
+    /// its inputs and their subscriptions, its choice and its error line.
+    /// Dropping it drops what was typed.
+    secret_form: Option<secrets::SecretForm>,
+    /// The Secrets control the focus goes back to (a row's Change, or Add
+    /// variable) when the form closes or after a Remove; it tracks
+    /// `secret_return_focus`.
+    secret_return: Option<secrets::FormFor>,
+    secret_return_focus: FocusHandle,
     /// The read of the secrets overview asked for as the section came into
     /// view; it blocks nothing.
     secrets_refresh: Option<Task<()>>,
@@ -183,6 +197,8 @@ pub struct SettingsPane {
     font_focus: Vec<FocusHandle>,
     /// One focus handle per choice of the add form.
     add_choice_focus: Vec<FocusHandle>,
+    /// One focus handle per choice of the Secrets form's "Points to".
+    points_to_focus: Vec<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -246,10 +262,14 @@ impl SettingsPane {
             secrets_busy: None,
             secrets_check_error: None,
             secret_row_error: None,
+            secret_form: None,
+            secret_return: None,
+            secret_return_focus: cx.focus_handle(),
             secrets_refresh: None,
             theme_focus: Vec::new(),
             font_focus: Vec::new(),
             add_choice_focus: Vec::new(),
+            points_to_focus: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -279,6 +299,7 @@ impl SettingsPane {
         }
         self.notice_late_add(window, cx);
         self.notice_secrets_in_view(window, cx);
+        self.notice_secret_form_gone(window, cx);
         cx.notify();
     }
 
@@ -411,8 +432,9 @@ impl Focusable for SettingsPane {
 }
 
 impl Render for SettingsPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_radio_focus(cx);
+        self.sync_secret_placeholder(window, cx);
         let paint = Paint::new(self.state.read(cx), cx);
         // One child per section, in `SettingsSection::ALL` order, which is
         // what `SettingsSection::index` (the scroll target) counts.

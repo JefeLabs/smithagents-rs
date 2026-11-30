@@ -37,33 +37,65 @@
 //! nowhere. The connect reads it, so the pane's creation and a reconnect do
 //! not.
 //!
-//! The form that changes a pointer (Change, Add variable, Remove) is not
-//! wired yet: its buttons are drawn, disabled while a command runs or while
-//! the file cannot be used.
+//! One form at a time changes a pointer, inline: "Change" opens it under
+//! its row, from the row's pointer ([`form_start`]); "Add variable" opens it
+//! under that button with a Name field first. Opening another closes it and
+//! drops what was typed. It holds the Name (a new variable only), "Points
+//! to" (the variable, or each provider the row may use), the note that a
+//! command is written by hand, for a Workspace on another machine the note
+//! that this computer's variables do not reach its daemon (while the
+//! variable is chosen), and the one field, a variable's NAME or a
+//! provider's reference: never a value. The choice in effect is
+//! [`chosen`]'s at each frame, for the radio checked, the field's label and
+//! what Save sends alike. The field's text is sent trimmed, and not at all
+//! while the cleaner would change it ([`pointer_problem`]'s sentence shows
+//! under it meanwhile and Save is off, saying why). Enter in a field saves;
+//! Escape in a field and Cancel close the form. Its first field takes the
+//! focus when it opens; when it closes, the focus goes back to the control
+//! that opened it (Add variable when that row is gone).
+//!
+//! Save sends `set_agent_variable` or `set_plugin_secret`, and a row's
+//! Remove (an entry of the file only: `env`, `command` or `provider`)
+//! `remove_agent_variable` or `remove_plugin_secret`, each the row's target
+//! as the daemon gave it, through the command timeout, as Check now does:
+//! while one runs, the form waits and its button shows loading; the answer
+//! closes the form (the row changes when the overview reaches the model); a
+//! refusal or no answer shows under the form, what was typed kept, or in
+//! the row for Remove. A Remove pressed by the keyboard leaves the focus on
+//! the nearest control still there: the row's Change for a plugin's
+//! secret, Add variable for a variable, whose row goes. The log names the
+//! command's kind, and for a plugin's secret its plugin's id and key,
+//! cleaned and cut; never a variable's name or what was typed.
 
-use gpui_kit::component::button::Button;
+use futures::FutureExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, Context, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, App, AppContext as _, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
-use smithagents_core::secrets::SecretsOverview;
+use smithagents_core::secrets::{FileState, PointerInput, SecretsOverview};
 
+use super::appearance::{Choice, OptionVm};
 use super::{caption, Paint, SettingsPane};
-use crate::link::LinkError;
+use crate::link::{LinkError, SecretAnswer, SecretCommands};
 use crate::model::Connection;
 use crate::secrets_vm::{
-    secret_error_text, secrets_vm, PluginGroupVm, RowTarget, SecretRowVm, SecretsVm, StateTone,
-    ADD_VARIABLE_LABEL, AGENT_ENV_CAPTION, AGENT_ENV_HELP, CHANGE_LABEL, CHECKING_LABEL,
-    CHECK_GOES_ON_TEXT, CHECK_NOW_LABEL, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED,
-    NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL, PROVIDERS_CAPTION, REMOVE_LABEL,
-    SECRETS_INTRO,
+    chosen, field_label, form_start, new_variable_name, pointer_of, pointer_problem,
+    points_to_choices, secret_error_text, secrets_vm, PluginGroupVm, PointsTo, RowTarget,
+    SecretRowVm, SecretsVm, StateTone, ADD_VARIABLE_LABEL, AGENT_ENV_CAPTION, AGENT_ENV_HELP,
+    CANCEL_LABEL, CHANGE_LABEL, CHECKING_LABEL, CHECK_GOES_ON_TEXT, CHECK_NOW_LABEL,
+    COMMAND_BY_HAND_NOTE, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED, NAME_LABEL, NAME_PLACEHOLDER,
+    NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL, POINTS_TO_LABEL, PROVIDERS_CAPTION,
+    REMOTE_VARIABLE_NOTE, REMOVE_LABEL, SAVE_LABEL, SECRETS_INTRO,
 };
 use crate::shell_state::{RightView, ShellState};
 use crate::theme_adapter::token_paint;
+use crate::tools_vm::shown_text;
 use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::answered;
 use crate::views::rail::RailEntry;
@@ -103,9 +135,38 @@ pub const PROVIDERS_GROUP_ID: &str = "secrets-providers";
 pub const NO_PLUGIN_SECRETS_ID: &str = "secrets-no-plugin-secrets";
 /// Element id of the line of the entries nothing uses.
 pub const UNUSED_LINE_ID: &str = "secrets-unused";
+/// Element id of the form that changes a pointer (a group named for what
+/// opened it), under its row or under Add variable.
+pub const SECRET_FORM_ID: &str = "secrets-form";
+/// Element id of the form's Name field, a new variable's only.
+pub const SECRET_NAME_INPUT_ID: &str = "secrets-form-name";
+/// Element id of the form's choice of what the pointer is (a radio group
+/// named "Points to"; its radios are `0..`).
+pub const POINTS_TO_ID: &str = "secrets-points-to";
+/// Element id of the form's one pointer field: a variable's name, or a
+/// provider's reference.
+pub const SECRET_FIELD_INPUT_ID: &str = "secrets-form-field";
+/// Element id of the line under the field while its text could not be
+/// shown as typed (a status); Save is off meanwhile.
+pub const SECRET_FIELD_PROBLEM_ID: &str = "secrets-form-field-problem";
+/// Element id of the note under the choice: a command is written by hand.
+pub const SECRET_FORM_NOTE_ID: &str = "secrets-form-note";
+/// Element id of the note under that one for a Workspace on another
+/// machine, while the variable is chosen.
+pub const SECRET_REMOTE_NOTE_ID: &str = "secrets-form-remote-note";
+/// Element id of the form's "Save" button.
+pub const SECRET_SAVE_ID: &str = "secrets-form-save";
+/// Element id of the form's "Cancel" button.
+pub const SECRET_CANCEL_ID: &str = "secrets-form-cancel";
+/// Element id of the line at the bottom of the form (a status): why the
+/// last Save failed.
+pub const SECRET_FORM_ERROR_ID: &str = "secrets-form-error";
 
 /// The size of a state's mark, and of the warning's.
 const MARK_SIZE: f32 = 6.;
+/// How many characters of a plugin's id or of a secret's key a log line
+/// holds (for a Workspace on another machine, that machine's text).
+const MAX_LOGGED_ID_CHARS: usize = 64;
 
 /// Element id of the agent environment's `ix`th sign-in line.
 pub fn sign_in_line_id(ix: usize) -> ElementId {
@@ -195,6 +256,114 @@ pub fn secret_row_error_id(target: &RowTarget) -> ElementId {
 pub(super) enum SecretsBusy {
     /// Check now.
     Check,
+    /// The form's Save.
+    Save,
+    /// A row's Remove.
+    Remove(RowTarget),
+}
+
+/// What the form is for: a row's pointer (its target as the daemon gave
+/// it), or a new variable of the agent's environment. Also the control the
+/// focus goes back to: that row's Change, or Add variable. No `Debug`: it
+/// holds a variable's name.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum FormFor {
+    Row(RowTarget),
+    NewVariable,
+}
+
+/// The one open form. No `Debug`: it holds a variable's name and what the
+/// owner typed, which no log line may hold.
+pub(super) struct SecretForm {
+    of: FormFor,
+    /// The row's ([`SecretRowVm::providers_allowed`]); true for a new
+    /// variable.
+    providers_allowed: bool,
+    /// The choice as the owner made it; [`chosen`] reads it at each frame.
+    choice: PointsTo,
+    /// A new variable's name.
+    name: Option<Entity<InputState>>,
+    /// The pointer: a variable's name, or a provider's reference.
+    field: Entity<InputState>,
+    /// The placeholder the field shows, that of the choice in effect.
+    placeholder: Option<String>,
+    /// Why the last Save failed, at the bottom of the form; typing clears
+    /// it.
+    error: Option<String>,
+    /// Tracked by the form's group, to tell whether the focus is in it.
+    focus: FocusHandle,
+    _inputs: Vec<Subscription>,
+}
+
+/// What Save sends: a row's target as the daemon gave it, or the new
+/// variable's name trimmed, and the pointer [`pointer_of`] makes of the
+/// field.
+enum Edit {
+    Plugin {
+        plugin_id: String,
+        key: String,
+        pointer: PointerInput,
+    },
+    Variable {
+        name: String,
+        pointer: PointerInput,
+    },
+}
+
+/// A plugin's id or a secret's key as a log line holds it: cleaned, cut.
+fn logged(text: &str) -> String {
+    shown_text(text, MAX_LOGGED_ID_CHARS)
+}
+
+/// The command that sends `edit`, its answer reduced to whether it was made
+/// (the row changes when the overview reaches the model).
+fn edit_command(commands: &dyn SecretCommands, edit: Edit) -> SecretAnswer<()> {
+    match edit {
+        Edit::Plugin {
+            plugin_id,
+            key,
+            pointer,
+        } => commands
+            .set_plugin_secret(&plugin_id, &key, pointer)
+            .map(|answer| answer.map(|_| ()))
+            .boxed_local(),
+        Edit::Variable { name, pointer } => commands
+            .set_agent_variable(&name, pointer)
+            .map(|answer| answer.map(|_| ()))
+            .boxed_local(),
+    }
+}
+
+/// The command that removes `target`'s entry.
+fn remove_command(commands: &dyn SecretCommands, target: &RowTarget) -> SecretAnswer<()> {
+    match target {
+        RowTarget::Plugin { plugin_id, key } => commands
+            .remove_plugin_secret(plugin_id, key)
+            .map(|answer| answer.map(|_| ()))
+            .boxed_local(),
+        RowTarget::Variable { name } => commands.remove_agent_variable(name),
+    }
+}
+
+/// The row of `target` among `vm`'s.
+fn find_row<'a>(vm: &'a SecretsVm, target: &RowTarget) -> Option<&'a SecretRowVm> {
+    vm.variables
+        .iter()
+        .chain(vm.plugins.iter().flat_map(|group| group.rows.iter()))
+        .find(|row| row.target == *target)
+}
+
+/// Whether `overview` still has `target`'s row.
+fn has_row(overview: &SecretsOverview, target: &RowTarget) -> bool {
+    match target {
+        RowTarget::Variable { name } => overview
+            .agent_env
+            .iter()
+            .any(|variable| variable.name == *name),
+        RowTarget::Plugin { plugin_id, key } => overview.plugins.iter().any(|plugin| {
+            plugin.plugin_id == *plugin_id && plugin.secrets.iter().any(|secret| secret.key == *key)
+        }),
+    }
 }
 
 /// Whether the Secrets section is in view: the right dock shows Settings
@@ -321,19 +490,443 @@ impl SettingsPane {
             SecretsBusy::Check => {
                 self.secrets_check_error = Some(DAEMON_SILENT_TEXT.to_owned());
             }
+            SecretsBusy::Save => self.set_secret_form_error(DAEMON_SILENT_TEXT.to_owned()),
+            SecretsBusy::Remove(target) => {
+                self.secret_row_error = Some((target, DAEMON_SILENT_TEXT.to_owned()));
+            }
         }
+    }
+
+    /// How many choices the open form's "Points to" offers (none without a
+    /// form), so the radio group has a focus handle for each.
+    pub(super) fn points_to_count(&self, cx: &App) -> usize {
+        let Some(form) = &self.secret_form else {
+            return 0;
+        };
+        self.state.read(cx).model().secrets().map_or(0, |overview| {
+            points_to_choices(overview, form.providers_allowed).len()
+        })
+    }
+
+    /// The form's choice `ix` of "Points to" is chosen; nothing while a
+    /// secrets command runs. The field keeps its text; its label and
+    /// placeholder follow ([`SettingsPane::sync_secret_placeholder`]).
+    pub(super) fn choose_points_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.secrets_busy.is_some() {
+            return;
+        }
+        let choice = {
+            let (Some(form), Some(overview)) =
+                (&self.secret_form, self.state.read(cx).model().secrets())
+            else {
+                return;
+            };
+            points_to_choices(overview, form.providers_allowed)
+                .into_iter()
+                .nth(ix)
+                .map(|(choice, _)| choice)
+        };
+        let (Some(choice), Some(form)) = (choice, self.secret_form.as_mut()) else {
+            return;
+        };
+        tracing::debug!("the secrets form's choice changed");
+        form.choice = choice;
+        cx.notify();
+    }
+
+    /// Gives the open form's field the placeholder of the choice in effect,
+    /// keeping its text, its caret and its focus: it follows the owner's
+    /// choice, and an overview that no longer lists the chosen provider.
+    /// Each frame, before the form is drawn (a choice is made without a
+    /// window at hand).
+    pub(super) fn sync_secret_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = {
+            let (Some(form), Some(overview)) =
+                (&self.secret_form, self.state.read(cx).model().secrets())
+            else {
+                return;
+            };
+            field_label(&form.choice, overview, form.providers_allowed).1
+        };
+        let Some(form) = self.secret_form.as_mut() else {
+            return;
+        };
+        if form.placeholder == wanted {
+            return;
+        }
+        form.placeholder = wanted.clone();
+        form.field.update(cx, |input, cx| {
+            input.set_placeholder(wanted.unwrap_or_default(), window, cx)
+        });
+    }
+
+    /// Opens the form for `of`, a row's (Change) or a new variable's (Add
+    /// variable), from the row's pointer; any form open closes and what was
+    /// typed in it is dropped. Its first field takes the focus. Nothing
+    /// while a secrets command runs, without an overview, or for a row no
+    /// longer there.
+    fn open_secret_form(&mut self, of: FormFor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secrets_busy.is_some() {
+            tracing::debug!("a secrets command is already in flight");
+            return;
+        }
+        let start = {
+            let Some(overview) = self.state.read(cx).model().secrets() else {
+                return;
+            };
+            let row = match &of {
+                FormFor::NewVariable => Some((None, true)),
+                FormFor::Row(target) => find_row(&secrets_vm(overview), target)
+                    .map(|row| (row.prefill.clone(), row.providers_allowed)),
+            };
+            row.map(|(prefill, providers_allowed)| {
+                let (choice, text) = form_start(prefill.as_ref(), overview, providers_allowed);
+                let placeholder = field_label(&choice, overview, providers_allowed).1;
+                (providers_allowed, choice, text, placeholder)
+            })
+        };
+        let Some((providers_allowed, choice, text, placeholder)) = start else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            let input = InputState::new(window, cx).default_value(text);
+            match &placeholder {
+                Some(placeholder) => input.placeholder(placeholder.clone()),
+                None => input,
+            }
+        });
+        let name = (of == FormFor::NewVariable)
+            .then(|| cx.new(|cx| InputState::new(window, cx).placeholder(NAME_PLACEHOLDER)));
+        let inputs =
+            std::iter::once(&field)
+                .chain(name.as_ref())
+                .map(|input| {
+                    cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                        match event {
+                            InputEvent::PressEnter { .. } => this.save_secret(window, cx),
+                            InputEvent::Change => this.secret_form_typed(cx),
+                            InputEvent::Focus | InputEvent::Blur => {}
+                        }
+                    })
+                })
+                .collect();
+        name.as_ref()
+            .unwrap_or(&field)
+            .update(cx, |input, cx| input.focus(window, cx));
+        tracing::debug!("the secrets form opened");
+        self.secret_return = Some(of.clone());
+        self.secret_form = Some(SecretForm {
+            of,
+            providers_allowed,
+            choice,
+            name,
+            field,
+            placeholder,
+            error: None,
+            focus: cx.focus_handle(),
+            _inputs: inputs,
+        });
+        cx.notify();
+    }
+
+    /// Something was typed in the form: its error line goes (the field's
+    /// own sentence follows the text).
+    fn secret_form_typed(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.secret_form {
+            form.error = None;
+        }
+        cx.notify();
+    }
+
+    fn set_secret_form_error(&mut self, text: String) {
+        if let Some(form) = &mut self.secret_form {
+            form.error = Some(text);
+        }
+    }
+
+    /// Cancel, or Escape in a field: closes the form, dropping what was
+    /// typed, and gives the focus back to the control that opened it.
+    /// Nothing while a secrets command runs (the form waits).
+    fn cancel_secret_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.secrets_busy.is_some() {
+            return;
+        }
+        let Some(form) = self.secret_form.take() else {
+            return;
+        };
+        tracing::debug!("the secrets form is cancelled");
+        self.return_secret_focus(form.of, window, cx);
+        cx.notify();
+    }
+
+    /// Gives the focus to `to`'s control: that row's Change, or Add
+    /// variable when it is a new variable's or the row is gone (the pane
+    /// itself without an overview). The control tracks
+    /// `secret_return_focus` from the next frame on.
+    fn return_secret_focus(&mut self, to: FormFor, window: &mut Window, cx: &mut Context<Self>) {
+        let to = {
+            let Some(overview) = self.state.read(cx).model().secrets() else {
+                self.focus.focus(window, cx);
+                return;
+            };
+            match to {
+                FormFor::Row(target) if !has_row(overview, &target) => FormFor::NewVariable,
+                to => to,
+            }
+        };
+        self.secret_return = Some(to);
+        self.secret_return_focus.focus(window, cx);
+    }
+
+    /// Whether `of`'s control is the one the focus goes back to.
+    fn focus_returns_to(&self, of: &FormFor) -> bool {
+        self.secret_return.as_ref() == Some(of)
+    }
+
+    /// A form whose row is gone (removed here or elsewhere, or no overview
+    /// any more) closes, unless its Save waits (its answer decides); the
+    /// focus, if it was in the form, goes to the nearest control still
+    /// there.
+    pub(super) fn notice_secret_form_gone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.secrets_busy, Some((SecretsBusy::Save, _))) {
+            return;
+        }
+        let gone = {
+            let Some(form) = &self.secret_form else {
+                return;
+            };
+            match (self.state.read(cx).model().secrets(), &form.of) {
+                (None, _) => true,
+                (Some(_), FormFor::NewVariable) => false,
+                (Some(overview), FormFor::Row(target)) => !has_row(overview, target),
+            }
+        };
+        if !gone {
+            return;
+        }
+        let Some(form) = self.secret_form.take() else {
+            return;
+        };
+        tracing::debug!("the secrets form's row is gone");
+        if form.focus.contains_focused(window, cx) {
+            self.return_secret_focus(form.of, window, cx);
+        }
+    }
+
+    /// What Save would send now, or `None` while it is off: a secrets
+    /// command runs, there is no overview, the file cannot be used (the
+    /// daemon refuses every edit then), a field it needs is empty, or the
+    /// field's text would not show as typed. The pointer is [`pointer_of`]
+    /// the choice in effect ([`chosen`]), so it is what the field's label
+    /// asks for.
+    fn secret_edit(&self, cx: &App) -> Option<Edit> {
+        if self.secrets_busy.is_some() {
+            return None;
+        }
+        let form = self.secret_form.as_ref()?;
+        let overview = self.state.read(cx).model().secrets()?;
+        if overview.file.state == FileState::Unusable {
+            return None;
+        }
+        let choice = chosen(&form.choice, overview, form.providers_allowed);
+        let pointer = pointer_of(&choice, &form.field.read(cx).value())?;
+        Some(match &form.of {
+            FormFor::NewVariable => Edit::Variable {
+                name: new_variable_name(&form.name.as_ref()?.read(cx).value())?,
+                pointer,
+            },
+            FormFor::Row(RowTarget::Variable { name }) => Edit::Variable {
+                name: name.clone(),
+                pointer,
+            },
+            FormFor::Row(RowTarget::Plugin { plugin_id, key }) => Edit::Plugin {
+                plugin_id: plugin_id.clone(),
+                key: key.clone(),
+                pointer,
+            },
+        })
+    }
+
+    /// Save, or Enter in a field: sends the form's pointer through the
+    /// command timeout. Nothing while Save is off ([`Self::secret_edit`]).
+    fn save_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.secret_edit(cx) else {
+            return;
+        };
+        match &edit {
+            Edit::Plugin { plugin_id, key, .. } => tracing::debug!(
+                plugin = %logged(plugin_id),
+                key = %logged(key),
+                "setting a plugin's secret"
+            ),
+            Edit::Variable { .. } => tracing::debug!("setting an agent variable"),
+        }
+        let (command, timeout) = {
+            let state = self.state.read(cx);
+            (
+                state
+                    .secret_commands()
+                    .map(|commands| edit_command(commands, edit)),
+                state.command_timeout(),
+            )
+        };
+        let Some(command) = command else {
+            self.set_secret_form_error(NOT_CONNECTED_TEXT.to_owned());
+            cx.notify();
+            return;
+        };
+        if let Some(form) = &mut self.secret_form {
+            form.error = None;
+        }
+        let timer = cx.background_executor().timer(timeout);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answered(command, timer).await;
+            let _ = this.update_in(cx, |this, window, cx| this.finish_save(answer, window, cx));
+        });
+        self.secrets_busy = Some((SecretsBusy::Save, task));
+        cx.notify();
+    }
+
+    /// `answer` is `None` when the daemon did not answer in time. The answer
+    /// closes the form, and gives the focus back to the control that opened
+    /// it when the focus was in the form (or nowhere); the row changes when
+    /// the overview reaches the model.
+    fn finish_save(
+        &mut self,
+        answer: Option<Result<(), LinkError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.secrets_busy, Some((SecretsBusy::Save, _))) {
+            return;
+        }
+        self.secrets_busy = None;
+        match answer {
+            None => {
+                tracing::warn!("the daemon did not answer a secrets edit in time");
+                self.set_secret_form_error(DAEMON_SILENT_TEXT.to_owned());
+            }
+            Some(Ok(())) => {
+                tracing::debug!("the secret's pointer is set");
+                if let Some(form) = self.secret_form.take() {
+                    if form.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
+                        self.return_secret_focus(form.of, window, cx);
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e.logged(), "cannot set the secret's pointer");
+                self.set_secret_form_error(secret_error_text(&e));
+            }
+        }
+        cx.notify();
+    }
+
+    /// A row's Remove: sends the removal of its entry through the command
+    /// timeout. Nothing while a secrets command runs. `by_keyboard`: the
+    /// button has the focus, which goes to the nearest control still there
+    /// once the entry is removed.
+    fn remove_secret(
+        &mut self,
+        target: RowTarget,
+        by_keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secrets_busy.is_some() {
+            tracing::debug!("a secrets command is already in flight");
+            return;
+        }
+        let (command, timeout) = {
+            let state = self.state.read(cx);
+            (
+                state
+                    .secret_commands()
+                    .map(|commands| remove_command(commands, &target)),
+                state.command_timeout(),
+            )
+        };
+        let Some(command) = command else {
+            self.secret_row_error = Some((target, NOT_CONNECTED_TEXT.to_owned()));
+            cx.notify();
+            return;
+        };
+        match &target {
+            RowTarget::Plugin { plugin_id, key } => tracing::debug!(
+                plugin = %logged(plugin_id),
+                key = %logged(key),
+                "removing a plugin's secret"
+            ),
+            RowTarget::Variable { .. } => tracing::debug!("removing an agent variable"),
+        }
+        self.secret_row_error = None;
+        let focused = if by_keyboard {
+            window.focused(cx)
+        } else {
+            None
+        };
+        let sent = target.clone();
+        let timer = cx.background_executor().timer(timeout);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answered(command, timer).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_remove(&sent, answer, focused, window, cx)
+            });
+        });
+        self.secrets_busy = Some((SecretsBusy::Remove(target), task));
+        cx.notify();
+    }
+
+    /// `answer` is `None` when the daemon did not answer in time. A failure
+    /// shows in the row; a success changes nothing until the overview
+    /// reaches the model, but the focus, if it is still on the button
+    /// (`focused`), moves to the nearest control that stays.
+    fn finish_remove(
+        &mut self,
+        target: &RowTarget,
+        answer: Option<Result<(), LinkError>>,
+        focused: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(&self.secrets_busy, Some((SecretsBusy::Remove(sent), _)) if sent == target) {
+            return;
+        }
+        self.secrets_busy = None;
+        match answer {
+            None => {
+                tracing::warn!("the daemon did not answer a secrets removal in time");
+                self.secret_row_error = Some((target.clone(), DAEMON_SILENT_TEXT.to_owned()));
+            }
+            Some(Ok(())) => {
+                tracing::debug!("the secret's pointer is removed");
+                if focused.is_some_and(|handle| handle.is_focused(window)) {
+                    // A variable's row goes with its entry; a plugin's
+                    // secret keeps its row, and its Change.
+                    let to = match target {
+                        RowTarget::Variable { .. } => FormFor::NewVariable,
+                        RowTarget::Plugin { .. } => FormFor::Row(target.clone()),
+                    };
+                    self.return_secret_focus(to, window, cx);
+                }
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e.logged(), "cannot remove the secret's pointer");
+                self.secret_row_error = Some((target.clone(), secret_error_text(&e)));
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn secrets_content(&self, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let model = state.model();
         let connected = model.connection() == Connection::Connected;
-        let vm = model.secrets().map(secrets_vm);
         let busy = self.secrets_busy.as_ref().map(|(busy, _)| busy.clone());
         let tones = Tones::new(state, cx);
-        let body = match vm {
-            Some(vm) => self
-                .secrets_body(vm, busy.is_some(), paint, &tones)
+        let body = match model.secrets() {
+            Some(overview) => self
+                .secrets_body(overview, busy.is_some(), paint, &tones, cx)
                 .into_any_element(),
             None => line(
                 SECRETS_UNKNOWN_ID,
@@ -401,16 +994,19 @@ impl SettingsPane {
     /// Everything the overview says, under Check now.
     fn secrets_body(
         &self,
-        vm: SecretsVm,
+        overview: &SecretsOverview,
         busy: bool,
         paint: &Paint,
         tones: &Tones,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
+        let vm = secrets_vm(overview);
         // The daemon refuses every edit while the file cannot be used.
         let edits_disabled = busy || vm.file_unusable;
         let rows = Rows {
+            pane: self,
+            overview,
             edits_disabled,
-            error: self.secret_row_error.as_ref(),
         };
         let no_plugin = vm.plugins.is_empty();
         v_flex()
@@ -457,7 +1053,7 @@ impl SettingsPane {
                     .children(
                         vm.variables
                             .into_iter()
-                            .map(|row| rows.row(row, paint, tones)),
+                            .map(|row| rows.row(row, paint, tones, cx)),
                     )
                     .when_some(vm.variables_empty_text, |this, text| {
                         this.child(line(AGENT_ENV_EMPTY_ID, text, paint.muted_foreground))
@@ -473,8 +1069,28 @@ impl SettingsPane {
                                 .label(ADD_VARIABLE_LABEL)
                                 .outline()
                                 .small()
-                                .disabled(edits_disabled),
+                                .when(self.focus_returns_to(&FormFor::NewVariable), |button| {
+                                    button.track_focus(&self.secret_return_focus)
+                                })
+                                .disabled(edits_disabled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_secret_form(FormFor::NewVariable, window, cx)
+                                })),
                         ),
+                    )
+                    .when_some(
+                        self.secret_form
+                            .as_ref()
+                            .filter(|form| form.of == FormFor::NewVariable),
+                        |this, form| {
+                            this.child(self.secret_form_view(
+                                form,
+                                overview,
+                                ADD_VARIABLE_LABEL.into(),
+                                paint,
+                                cx,
+                            ))
+                        },
                     ),
             )
             .when(!vm.providers.is_empty(), |this| {
@@ -497,7 +1113,7 @@ impl SettingsPane {
             .children(
                 vm.plugins
                     .into_iter()
-                    .map(|group| rows.plugin_group(group, paint, tones)),
+                    .map(|group| rows.plugin_group(group, paint, tones, cx)),
             )
             .when(no_plugin, |this| {
                 this.child(line(
@@ -508,6 +1124,130 @@ impl SettingsPane {
             })
             .when_some(vm.unused_line, |this, text| {
                 this.child(line(UNUSED_LINE_ID, text, paint.muted_foreground))
+            })
+    }
+
+    /// The open form, a group named `name` (what opened it): the Name for a
+    /// new variable, "Points to", the notes, the field and why its text
+    /// cannot be sent, Save and Cancel, and why the last Save failed. While
+    /// a secrets command runs, all of it waits.
+    fn secret_form_view(
+        &self,
+        form: &SecretForm,
+        overview: &SecretsOverview,
+        name: SharedString,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let waits = self.secrets_busy.is_some();
+        let saving = matches!(self.secrets_busy, Some((SecretsBusy::Save, _)));
+        let in_effect = chosen(&form.choice, overview, form.providers_allowed);
+        let options = points_to_choices(overview, form.providers_allowed)
+            .into_iter()
+            .map(|(choice, label)| OptionVm {
+                label,
+                selected: choice == in_effect,
+            })
+            .collect();
+        let field_name: SharedString = field_label(&form.choice, overview, form.providers_allowed)
+            .0
+            .into();
+        let remote = in_effect == PointsTo::Variable && self.state.read(cx).workspace_is_remote();
+        let problem = pointer_problem(&form.field.read(cx).value());
+        let ready = self.secret_edit(cx).is_some();
+        v_flex()
+            .id(SECRET_FORM_ID)
+            .role(Role::Group)
+            .test_support()
+            .aria_label(name)
+            .track_focus(&form.focus)
+            // The inputs pass Escape on; it ends here.
+            .on_action(
+                cx.listener(|this, _: &Escape, window, cx| this.cancel_secret_form(window, cx)),
+            )
+            .w_full()
+            .gap_1p5()
+            .pt_2()
+            .when_some(form.name.as_ref(), |this, input| {
+                this.child(caption(NAME_LABEL, paint)).child(
+                    Input::new(input)
+                        .id(SECRET_NAME_INPUT_ID)
+                        .aria_label(NAME_LABEL)
+                        .small()
+                        .disabled(waits),
+                )
+            })
+            .child(caption(POINTS_TO_LABEL, paint))
+            .child(self.radio_group(Choice::PointsTo, options, paint, cx))
+            .child(line(
+                SECRET_FORM_NOTE_ID,
+                COMMAND_BY_HAND_NOTE,
+                paint.muted_foreground,
+            ))
+            .when(remote, |this| {
+                this.child(line(
+                    SECRET_REMOTE_NOTE_ID,
+                    REMOTE_VARIABLE_NOTE,
+                    paint.muted_foreground,
+                ))
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(paint.muted_foreground)
+                    .child(field_name.clone()),
+            )
+            .child(
+                Input::new(&form.field)
+                    .id(SECRET_FIELD_INPUT_ID)
+                    .aria_label(field_name)
+                    .small()
+                    .disabled(waits),
+            )
+            .when_some(problem, |this, text| {
+                this.child(status_line(
+                    SECRET_FIELD_PROBLEM_ID.into(),
+                    text.to_owned(),
+                    paint.destructive,
+                ))
+            })
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        Button::new(SECRET_SAVE_ID)
+                            .label(SAVE_LABEL)
+                            .primary()
+                            .small()
+                            .loading(saving)
+                            .disabled(!ready)
+                            // A Save that is off because of the field says
+                            // why.
+                            .when_some(problem, |button, text| button.tooltip(text))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_secret(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new(SECRET_CANCEL_ID)
+                            .label(CANCEL_LABEL)
+                            .outline()
+                            .small()
+                            .disabled(waits)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_secret_form(window, cx)
+                            })),
+                    ),
+            )
+            .when_some(form.error.clone(), |this, text| {
+                this.child(status_line(
+                    SECRET_FORM_ERROR_ID.into(),
+                    text,
+                    paint.destructive,
+                ))
             })
     }
 }
@@ -543,16 +1283,24 @@ impl Tones {
     }
 }
 
-/// How this frame draws the rows: whether their edits wait, and the row
-/// whose last command failed, with its sentence.
+/// How this frame draws the rows: the pane (the command in flight, the row
+/// whose last command failed, the open form), the overview the form reads,
+/// and whether the edits wait.
 struct Rows<'a> {
+    pane: &'a SettingsPane,
+    overview: &'a SecretsOverview,
     edits_disabled: bool,
-    error: Option<&'a (RowTarget, String)>,
 }
 
 impl Rows<'_> {
     /// A plugin's secrets, in a group named by the plugin's name.
-    fn plugin_group(&self, group: PluginGroupVm, paint: &Paint, tones: &Tones) -> impl IntoElement {
+    fn plugin_group(
+        &self,
+        group: PluginGroupVm,
+        paint: &Paint,
+        tones: &Tones,
+        cx: &Context<SettingsPane>,
+    ) -> impl IntoElement {
         v_flex()
             .id(plugin_group_id(&group.plugin_id))
             .role(Role::Group)
@@ -571,17 +1319,33 @@ impl Rows<'_> {
                 group
                     .rows
                     .into_iter()
-                    .map(|row| self.row(row, paint, tones)),
+                    .map(|row| self.row(row, paint, tones, cx)),
             )
     }
 
-    /// One row, a group named by its title (and a plugin secret's key).
-    fn row(&self, row: SecretRowVm, paint: &Paint, tones: &Tones) -> impl IntoElement {
+    /// One row, a group named by its title (and a plugin secret's key), with
+    /// the form under it while it is open for the row.
+    fn row(
+        &self,
+        row: SecretRowVm,
+        paint: &Paint,
+        tones: &Tones,
+        cx: &Context<SettingsPane>,
+    ) -> impl IntoElement {
+        let pane = self.pane;
         let target = &row.target;
-        let error = self
-            .error
+        let of = FormFor::Row(target.clone());
+        let error = pane
+            .secret_row_error
+            .as_ref()
             .filter(|(failed, _)| failed == target)
             .map(|(_, text)| text.clone());
+        let removing = matches!(
+            &pane.secrets_busy,
+            Some((SecretsBusy::Remove(sent), _)) if sent == target
+        );
+        let form = pane.secret_form.as_ref().filter(|form| form.of == of);
+        let change_name = format!("{CHANGE_LABEL} {}", row.title);
         let name = match &row.key {
             Some(key) => format!("{}, {key}", row.title),
             None => row.title.clone(),
@@ -657,17 +1421,38 @@ impl Rows<'_> {
                             .label(CHANGE_LABEL)
                             .outline()
                             .small()
-                            .accessibility_label(format!("{CHANGE_LABEL} {}", row.title))
-                            .disabled(self.edits_disabled),
+                            .accessibility_label(change_name.clone())
+                            .when(pane.focus_returns_to(&of), |button| {
+                                button.track_focus(&pane.secret_return_focus)
+                            })
+                            .disabled(self.edits_disabled)
+                            .on_click({
+                                let of = of.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_secret_form(of.clone(), window, cx)
+                                })
+                            }),
                     )
                     .when(row.removable, |this| {
+                        let target = target.clone();
                         this.child(
-                            Button::new(secret_remove_id(target))
+                            Button::new(secret_remove_id(&target))
                                 .label(REMOVE_LABEL)
                                 .outline()
                                 .small()
                                 .accessibility_label(format!("{REMOVE_LABEL} {}", row.title))
-                                .disabled(self.edits_disabled),
+                                .loading(removing)
+                                .disabled(self.edits_disabled)
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        this.remove_secret(
+                                            target.clone(),
+                                            event.is_keyboard(),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
                         )
                     }),
             )
@@ -676,6 +1461,15 @@ impl Rows<'_> {
                     secret_row_error_id(target),
                     text,
                     paint.destructive,
+                ))
+            })
+            .when_some(form, |this, form| {
+                this.child(pane.secret_form_view(
+                    form,
+                    self.overview,
+                    change_name.into(),
+                    paint,
+                    cx,
                 ))
             })
     }

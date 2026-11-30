@@ -1,9 +1,12 @@
 //! What the Settings pane's Secrets section logs: never a variable's name,
-//! a reference, a label, a state's sentence, the daemon's warning or a
-//! refusal's text (for a Workspace on another machine all of it is that
-//! machine's, and the app's log is a file on the owner's disk), through the
-//! section coming into view, a check that succeeds, one the daemon refuses,
-//! one that never answers and one the lost link gives up. Headless
+//! a reference, a label, a state's sentence, the daemon's warning, a
+//! refusal's text or anything the owner typed (for a Workspace on another
+//! machine all of it is that machine's, and the app's log is a file on the
+//! owner's disk), through the section coming into view, a check that
+//! succeeds, one the daemon refuses, one that never answers and one the lost
+//! link gives up, then a form opened and cancelled, a Save that succeeds
+//! (an agent's variable and a plugin's secret), one the daemon refuses, one
+//! that never answers, a Remove that succeeds and one refused. Headless
 //! (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -20,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::secrets::{
-    api_error, prov, variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
+    api_error, env, prov, variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
     DAEMON_WARNING,
 };
 use common::ui::open_shell_options;
@@ -29,11 +32,16 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::secrets_vm::RowTarget;
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::view_models::SettingsSection;
-use smithagents_app::views::settings::{section_header_id, SECRETS_CHECK_ID};
-use smithagents_core::secrets::SecretsOverview;
+use smithagents_app::views::settings::{
+    secret_change_id, secret_remove_id, section_header_id, ADD_VARIABLE_ID, POINTS_TO_ID,
+    SECRETS_CHECK_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID, SECRET_NAME_INPUT_ID,
+    SECRET_SAVE_ID,
+};
+use smithagents_core::secrets::{PointerInput, SecretState, SecretStatus, SecretsOverview};
 
 /// How long a command may go unanswered in this test.
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -45,9 +53,30 @@ const PASTED_REFERENCE: &str = "team/5ecret-ref";
 const REFUSAL: &str = "secrets.toml cannot be used: agent_env.A1_PASTED_5ecret_NAME: \
                        the name is reserved";
 
+/// What the owner types into the form, each made up and holding "5ecret": a
+/// reference typed and cancelled, a reference saved, a variable's name as
+/// a plugin's pointer, a new variable's name and its pointer.
+const TYPED_CANCELLED: &str = "team/5ecret-cancelled";
+const TYPED_REFERENCE: &str = "team/5ecret-typed";
+const TYPED_PLUGIN_POINTER: &str = "SMITHAGENTS_SECRET_A1_5ecret_JIRA";
+const TYPED_NAME: &str = "A1_TYPED_5ecret_NAME";
+const TYPED_POINTER: &str = "SMITHAGENTS_SECRET_A1_5ecret_X";
+const TYPED: [&str; 5] = [
+    TYPED_CANCELLED,
+    TYPED_REFERENCE,
+    TYPED_PLUGIN_POINTER,
+    TYPED_NAME,
+    TYPED_POINTER,
+];
+
+/// The daemon's refusals of the form's commands, naming what was typed.
+const NAME_REFUSAL: &str = "A1_TYPED_5ecret_NAME cannot be an agent's variable: the name \
+                            is the daemon's";
+const REMOVE_REFUSAL: &str = "There is no variable A1_PASTED_5ecret_NAME in secrets.toml";
+
 /// What the overview and the refusal hold that is not the plugins' ids or
 /// their keys: none of it may be in the log.
-const NEVER_LOGGED: [&str; 17] = [
+const NEVER_LOGGED: [&str; 19] = [
     "5ecret",
     "GH_TOKEN",
     "NPM_TOKEN",
@@ -58,6 +87,8 @@ const NEVER_LOGGED: [&str; 17] = [
     "team/github-token",
     "team/jira-token",
     "Fake Vault",
+    "GitHub",
+    "Jira",
     "GitHub sign-in",
     "Jira sign-in",
     "Device configuration",
@@ -203,21 +234,179 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
             SecretCall::Check,
         ]
     );
+    // The two checks given up take their answers; nothing hears them.
+    fake.answer(SecretReply::Overview(overview()));
+    fake.answer(SecretReply::Overview(overview()));
+    dispatch(
+        cx,
+        window,
+        &state,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+
+    // A form opened, typed into and cancelled.
+    let gh = RowTarget::Variable {
+        name: "GH_TOKEN".into(),
+    };
+    click(cx, window, secret_change_id(&gh));
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_CANCELLED);
+    click(cx, window, SECRET_CANCEL_ID);
+
+    // A Save that succeeds: the pasted variable, a reference typed.
+    let pasted = RowTarget::Variable {
+        name: PASTED.into(),
+    };
+    click(cx, window, secret_change_id(&pasted));
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_REFERENCE);
+    click(cx, window, SECRET_SAVE_ID);
+    fake.answer(SecretReply::Variable(variable(
+        PASTED,
+        prov("fake-vault", TYPED_REFERENCE),
+    )));
+    frame(cx, window);
+
+    // A plugin's secret saved: a variable's name as its pointer.
+    let jira = RowTarget::Plugin {
+        plugin_id: "jira".into(),
+        key: "token".into(),
+    };
+    click(cx, window, secret_change_id(&jira));
+    choose(cx, window, "A variable of the daemon");
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_PLUGIN_POINTER);
+    click(cx, window, SECRET_SAVE_ID);
+    fake.answer(SecretReply::Status(SecretStatus {
+        key: "token".into(),
+        label: "Jira sign-in".into(),
+        help: None,
+        origin: env(TYPED_PLUGIN_POINTER),
+        state: SecretState::Unchecked,
+        message: None,
+        checked_at: None,
+    }));
+    frame(cx, window);
+
+    // A new variable the daemon refuses, then one Save that never answers.
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, TYPED_NAME);
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_POINTER);
+    fake.queue(SecretReply::Failed(api_error(
+        400,
+        "invalid_variable",
+        NAME_REFUSAL,
+    )));
+    click(cx, window, SECRET_SAVE_ID);
+    click(cx, window, SECRET_SAVE_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    click(cx, window, SECRET_CANCEL_ID);
+    fake.answer(SecretReply::Failed(api_error(
+        400,
+        "invalid_variable",
+        NAME_REFUSAL,
+    )));
+    frame(cx, window);
+
+    // A Remove that succeeds, and one refused.
+    let gateway = RowTarget::Variable {
+        name: "GATEWAY_URL".into(),
+    };
+    fake.queue(SecretReply::Removed);
+    click(cx, window, secret_remove_id(&gateway));
+    fake.queue(SecretReply::Failed(api_error(
+        404,
+        "variable_not_found",
+        REMOVE_REFUSAL,
+    )));
+    click(cx, window, secret_remove_id(&pasted));
+
+    let typed_pointer = |name: &str| PointerInput::Env { name: name.into() };
+    assert_eq!(
+        fake.calls.borrow()[5..],
+        [
+            SecretCall::SetVariable {
+                name: PASTED.into(),
+                pointer: PointerInput::Provider {
+                    provider: "fake-vault".into(),
+                    reference: TYPED_REFERENCE.into(),
+                },
+            },
+            SecretCall::SetPlugin {
+                plugin_id: "jira".into(),
+                key: "token".into(),
+                pointer: typed_pointer(TYPED_PLUGIN_POINTER),
+            },
+            SecretCall::SetVariable {
+                name: TYPED_NAME.into(),
+                pointer: typed_pointer(TYPED_POINTER),
+            },
+            SecretCall::SetVariable {
+                name: TYPED_NAME.into(),
+                pointer: typed_pointer(TYPED_POINTER),
+            },
+            SecretCall::RemoveVariable {
+                name: "GATEWAY_URL".into(),
+            },
+            SecretCall::RemoveVariable {
+                name: PASTED.into(),
+            },
+        ]
+    );
 
     let log = captured.text();
     // The capture hears the section: its lines, with a refusal's status
-    // and code.
+    // and code, and the lines that prove the timeout and the lost link ran.
     for line in [
         "checking the secrets",
         "cannot check the secrets",
         "cannot read the secrets again",
         "daemon answered 409 secrets_file_unusable",
+        "the daemon is still checking the secrets after the command timeout",
+        "the connection dropped while a secrets command waited",
+        "setting an agent variable",
+        "setting a plugin's secret",
+        "the secret's pointer is set",
+        "cannot set the secret's pointer",
+        "daemon answered 400 invalid_variable",
+        "the daemon did not answer a secrets edit in time",
+        "removing an agent variable",
+        "the secret's pointer is removed",
+        "cannot remove the secret's pointer",
+        "daemon answered 404 variable_not_found",
     ] {
         assert!(log.contains(line), "the log holds {line:?}");
     }
     assert!(!log.contains(DAEMON_WARNING), "the log holds the warning");
     assert!(!log.contains(REFUSAL), "the log holds the refusal");
-    for text in NEVER_LOGGED {
+    assert!(!log.contains(NAME_REFUSAL), "the log holds a refusal");
+    assert!(!log.contains(REMOVE_REFUSAL), "the log holds a refusal");
+    for text in NEVER_LOGGED.into_iter().chain(TYPED) {
         assert!(!log.contains(text), "the log holds {text:?}");
     }
+}
+
+/// Types `text` into the field `id` in place of what it holds.
+fn type_into(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+/// Clicks the choice labelled `label` of the form's "Points to".
+fn choose(cx: &mut TestAppContext, window: WindowHandle<Root>, label: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let target = window.within(POINTS_TO_ID).find_by_label(label);
+        window
+            .within(POINTS_TO_ID)
+            .click(target.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    frame(cx, window);
 }
