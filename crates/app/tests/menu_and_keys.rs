@@ -301,6 +301,8 @@ fn quit_leaves_the_daemon_running(cx: &mut TestAppContext) {
         args: vec!["--claude-bin".into(), common::fake_claude().into()],
         ..SpawnOptions::default()
     };
+    let spawn = link.spawn_mut().unwrap();
+    spawn.args.extend(common::no_agy_or_codex(home.path()));
     let (_window, shell) = open_shell_options(
         cx,
         ShellOptions {

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use smithagents_client::{ClientError, PluginItemsParams, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
-use smithagents_core::plugin::{IconRef, PluginState, ValuesPage};
+use smithagents_core::plugin::{IconRef, PluginState, ValuesPage, AGENT_COMMAND_LOOKED_UP};
 
-use common::{daemon_bin, ensure_ready, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG};
+use common::{
+    daemon_bin, ensure_ready, fake_claude, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG,
+};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const SECRET: &str = "s3cr3t-value-for-the-client-test";
@@ -26,7 +28,14 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
     fs::create_dir_all(home.path()).unwrap();
     install_plugin(home.path());
     let options = SpawnOptions {
-        args: vec![],
+        args: vec![
+            "--claude-bin".into(),
+            fake_claude().into(),
+            "--agy-bin".into(),
+            home.path().join("no-agy").into(),
+            "--codex-bin".into(),
+            home.path().join("no-codex").into(),
+        ],
         env: vec![(
             "SMITHAGENTS_SECRET_FIXTURE_WASM__TOKEN".into(),
             SECRET.into(),
@@ -326,4 +335,35 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
         "the token is in the daemon log"
     );
     assert!(!log.contains(SECRET), "a secret is in the daemon log");
+}
+
+#[test]
+fn a_home_whose_daemon_looked_a_program_up_fails_when_dropped() {
+    let planted = |home: &TestHome| {
+        std::fs::create_dir_all(home.path().join("run")).unwrap();
+        std::fs::write(
+            home.path().join("run").join("daemon.log"),
+            format!("INFO x: {AGENT_COMMAND_LOOKED_UP} plugin=agy\n"),
+        )
+        .unwrap();
+    };
+    let dropped = |home: TestHome| {
+        let log = home.path().join("run").join("daemon.log");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(home)))
+            .expect_err("the drop fails");
+        let text = panic.downcast_ref::<String>().expect("a panic with text");
+        assert!(text.contains(&log.display().to_string()), "{text}");
+        text.clone()
+    };
+    let home = TestHome::new();
+    planted(&home);
+    assert!(dropped(home).contains(AGENT_COMMAND_LOOKED_UP));
+    // A log that is there and cannot be read fails too.
+    let home = TestHome::new();
+    std::fs::create_dir_all(home.path().join("run").join("daemon.log")).unwrap();
+    assert!(dropped(home).contains("could not be read"));
+    let home = TestHome::new();
+    planted(&home);
+    home.allow_program_lookup();
+    drop(home); // opted out: no panic
 }

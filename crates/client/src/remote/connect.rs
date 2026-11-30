@@ -530,13 +530,15 @@ impl Connector {
         Ok(PathInUse::PortForward(reason))
     }
 
-    /// A client of the daemon `info` names, on the relay.
+    /// A client of the daemon `info` names, on the relay: its error answers
+    /// are another machine's text, bounded ([`Client::from_another_machine`]).
     fn client_for(&self, info: &DaemonInfo) -> Client {
         Client::new(&DaemonInfo {
             port: self.relay.port(),
             tls: None,
             ..info.clone()
         })
+        .from_another_machine()
     }
 
     /// One health request through the relay: an answer of `pid` with this

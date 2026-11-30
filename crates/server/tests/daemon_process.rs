@@ -25,6 +25,7 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
+use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -146,9 +147,26 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Kills and reaps the daemon, then fails if it looked an agent program
+    /// up because no flag gave its file, or if its log is there and cannot
+    /// be read (skipped while the thread panics).
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if !std::thread::panicking() {
+            let text = match std::fs::read(&self.log) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                read => {
+                    read.unwrap_or_else(|e| panic!("{} could not be read: {e}", self.log.display()))
+                }
+            };
+            assert!(
+                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+                 --claude-bin, --agy-bin and --codex-bin",
+                self.log.display()
+            );
+        }
     }
 }
 
@@ -2559,4 +2577,87 @@ async fn a_message_is_refused_by_a_real_daemon_while_its_sign_in_does_not_resolv
     for held in ["A1_WS_UNSET_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "5ecret"] {
         assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
     }
+}
+
+#[tokio::test]
+async fn the_program_flags_give_the_agent_providers_their_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // A stand-in for agy: `--version` writes the one variable its binding sets.
+    let agy = bin.join("agy-stand-in");
+    std::fs::write(&agy, "#!/bin/sh\nprintf '%s\\n' \"${AGY_CLI_DISABLE_AUTO_UPDATE-unset}\" > \"$(dirname \"$0\")/agy.seen\"\necho 1.5.18\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let no_codex = tmp.path().join("no-codex");
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &[
+            "--agy-bin",
+            agy.to_str().unwrap(),
+            "--codex-bin",
+            no_codex.to_str().unwrap(),
+        ],
+        None,
+        &[
+            (
+                "FAKE_CLAUDE_VERSION",
+                Some(OsStr::new("2.1.330 (Claude Code)")),
+            ),
+            // The daemon starts without it, so what the stand-in sees is the
+            // manifest's, never the shell's that runs the tests.
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", None),
+        ],
+    );
+    let client = smithagents_client::Client::new(&daemon.wait_for_lockfile(&home).await);
+    let reason = |p: &PluginStatus| match &p.state {
+        PluginState::NeedsSetup { commands, .. } => commands[0].reason.clone(),
+        other => format!("{other:?}"),
+    };
+    // --claude-bin is fake-claude, saying a version older than the minimum.
+    assert_eq!(
+        reason(&client.plugin("claude-code").await.unwrap()),
+        "older than the required version 2.1.331"
+    );
+    assert_eq!(
+        client.plugin("agy").await.unwrap().state,
+        PluginState::Ready
+    );
+    assert_eq!(
+        std::fs::read_to_string(bin.join("agy.seen")).unwrap(),
+        "true\n"
+    );
+    assert_eq!(
+        reason(&client.plugin("codex").await.unwrap()),
+        "not installed"
+    );
+    for (id, command, flag) in [
+        ("claude-code", "claude", "--claude-bin"),
+        ("codex", "codex", "--codex-bin"),
+    ] {
+        match client.install_plugin_command(id, command).await {
+            Err(ClientError::Api {
+                status: 409,
+                code,
+                message,
+            }) => {
+                assert_eq!(code, "command_overridden");
+                assert_eq!(message, format!("this daemon was started with {flag}, so it runs that file; an install would not change what runs"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        refusal(client.install_plugin_command("agy", "agy").await),
+        (400, "no_installer".into())
+    );
+    let log = daemon.log_text();
+    assert!(
+        !log.contains("agy-stand-in") && !log.contains("no-codex"),
+        "{log}"
+    );
+    assert!(daemon.exited().is_none());
 }

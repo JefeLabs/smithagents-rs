@@ -55,6 +55,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::agents::{self, AgentProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
@@ -331,6 +332,8 @@ struct Inner {
     next_token: AtomicU64,
     stopping: AtomicBool,
     scheduler: Mutex<Option<JoinHandle<()>>>,
+    /// The agent providers honoured, in load order; fixed after `start`.
+    agents: Vec<AgentProvider>,
 }
 
 impl Drop for Inner {
@@ -349,7 +352,8 @@ struct Managed {
     /// The icon files that loaded ([`LoadedPlugin::icons`]).
     icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured: the manifest's notes, then the load
-    /// notes, each through [`clean_message`].
+    /// notes, then why its `[provides.agent]` is not honoured, each through
+    /// [`clean_message`].
     not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes
@@ -366,6 +370,9 @@ struct Managed {
     /// Serialises writes of the plugin's sync rows (cursor and state), so the
     /// last write always carries the newest state.
     sync_writes: tokio::sync::Mutex<()>,
+    /// This run has looked its agent command up with no flag giving its
+    /// file, and logged so ([`commands::note_lookup`]).
+    looked_up: AtomicBool,
 }
 
 struct Loaded {
@@ -599,7 +606,9 @@ impl PluginManager {
     /// were stored has them rebuilt and lists again from the beginning. A
     /// plugin whose runtime failed to load, or one of whose stored rows
     /// cannot be decoded, is kept, as `LoadFailed`, and the others start as
-    /// usual. Any other store error fails the start.
+    /// usual. Any other store error fails the start. An installed plugin
+    /// that declares `[provides.agent]` is dropped, and which agent providers
+    /// are honoured is decided here, once ([`Self::agent_providers`]).
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -641,10 +650,21 @@ impl PluginManager {
                 }
                 first
             })
+            // As discovery refuses it, should a list bypass discovery.
+            .filter(|plugin| {
+                let refused =
+                    plugin.origin == Origin::Installed && plugin.manifest.provides.agent.is_some();
+                if refused {
+                    tracing::warn!(plugin = %plugin.manifest.id, reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
+                }
+                !refused
+            })
             .collect();
+        let (agents, sentences) = agents::honour(&plugins);
         let mut managed = BTreeMap::new();
-        for plugin in plugins {
+        for (mut plugin, sentences) in plugins.into_iter().zip(sentences) {
             let id = plugin.manifest.id.to_string();
+            plugin.notes.extend(sentences);
             let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
             managed.insert(id, plugin);
         }
@@ -666,6 +686,7 @@ impl PluginManager {
             next_token: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
+            agents,
         });
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
@@ -678,13 +699,18 @@ impl PluginManager {
         Ok(PluginManager { inner })
     }
 
-    /// Every plugin, sorted by id.
+    /// Every plugin, sorted by id. Their statuses are read together, so the
+    /// version checks of several commands (each agent program's among them)
+    /// take about as long as the slowest, not their sum. A status read holds
+    /// no lock of the manager's across an `.await`.
     pub async fn list(&self) -> Vec<PluginStatus> {
-        let mut out = Vec::with_capacity(self.inner.plugins.len());
-        for plugin in self.inner.plugins.values() {
-            out.push(status::status(&self.inner, plugin).await);
-        }
-        out
+        futures::future::join_all(
+            self.inner
+                .plugins
+                .values()
+                .map(|plugin| status::status(&self.inner, plugin)),
+        )
+        .await
     }
 
     pub async fn get(&self, id: &str) -> Option<PluginStatus> {
@@ -898,7 +924,9 @@ impl PluginManager {
     /// Refused for an installed plugin (`NotAllowed`), a command the plugin
     /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
     /// while the plugin is disabled or cannot run (`Disabled`): a command that
-    /// may not run is not reported ready.
+    /// may not run is not reported ready. The command an agent provider's
+    /// binding names is checked with the binding's `fixed_env`; the state is
+    /// answered as found, `UnknownVersion` included.
     pub async fn command_state(
         &self,
         id: &str,
@@ -907,7 +935,12 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         let decl = commands::builtin_command(plugin, command)?;
         self.inner.commands_usable(plugin)?;
-        Ok(self.inner.commands.check(decl).await)
+        commands::note_lookup(&self.inner, plugin, decl);
+        Ok(self
+            .inner
+            .commands
+            .check_with(decl, &commands::fixed_env(&plugin.manifest, decl))
+            .await)
     }
 
     /// Runs the command `command` that the built-in plugin `id` declares, for
@@ -1191,6 +1224,12 @@ impl PluginManager {
                 return;
             }
         }
+    }
+
+    /// The agent providers the daemon honours, in load order, whatever each
+    /// one's enabled state.
+    pub fn agent_providers(&self) -> Vec<AgentProvider> {
+        self.inner.agents.clone()
     }
 }
 
@@ -1500,6 +1539,7 @@ async fn prepare(
         }),
         config_writes: tokio::sync::Mutex::new(()),
         sync_writes: tokio::sync::Mutex::new(()),
+        looked_up: AtomicBool::new(false),
         manifest,
     })
 }

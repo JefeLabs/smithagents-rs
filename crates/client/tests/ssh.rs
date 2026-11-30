@@ -12,11 +12,12 @@ mod common;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    parse_address, quote, Destination, InvalidRemote, RemoteConfig, RemoteError, RemoteHome, Route,
-    Script, ShellWord, Ssh,
+    parse_address, quote, write_tar, Bundle, Destination, InvalidRemote, RemoteConfig, RemoteError,
+    RemoteHome, Route, Script, ShellWord, Ssh,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -701,6 +702,240 @@ async fn the_route_comes_from_ssh_g() {
         RemoteError::SshFailed {
             last_line: "command-line line 0: garbage at end of line".into()
         }
+    );
+}
+
+/// What `Ssh::run_with_input` passes before the destination, in order: a
+/// command's options, then the copy's own.
+const INPUT_OPTIONS: [&str; 13] = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "Compression=yes",
+];
+
+#[tokio::test]
+async fn standard_input_reaches_the_remote_command_as_it_is_written() {
+    let s = setup();
+    let sent: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let input = sent.clone();
+    let progress = Mutex::new(Vec::new());
+    let out = within(
+        "the call",
+        s.ssh.run_with_input(
+            &script("cat > got"),
+            &[],
+            // In pieces that are no chunk's size.
+            move |w| input.chunks(7777).try_for_each(|piece| w.write_all(piece)),
+            &|n| progress.lock().unwrap().push(n),
+            secs(20),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, 0);
+    assert!(std::fs::read(s.fake.remote_home().join("got")).unwrap() == sent);
+    // Each chunk of 64 KiB, as ssh took it.
+    let taken: Vec<u64> = (1..=48).map(|n| n * 64 * 1024).collect();
+    assert_eq!(progress.into_inner().unwrap(), taken);
+    let mut expected: Vec<String> = INPUT_OPTIONS.map(String::from).to_vec();
+    expected.extend([
+        "--".to_owned(),
+        "dev@build.example".to_owned(),
+        "sh -c 'cat > got' smithagents".to_owned(),
+    ]);
+    assert_eq!(s.fake.calls(), [expected]);
+    // A plain run is not compressed.
+    within("the call", s.ssh.run(&script("true"), &[], secs(20)))
+        .await
+        .unwrap();
+    let plain = &s.fake.calls()[1];
+    assert!(plain
+        .windows(2)
+        .any(|w| w == ["-o", "ClearAllForwardings=yes"]));
+    assert!(
+        !plain.iter().any(|a| a.contains("Compression")),
+        "{plain:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_copy_without_progress_is_given_up() {
+    let s = setup();
+    // The time below is the stall's and the kill's: the first run of the
+    // programs just written (the `ssh` wrapper, fake-ssh) is made first,
+    // since on a busy machine it took seconds.
+    run_each_program_once(&s).await;
+    // It reads nothing: once the pipe to it is full, nothing more is taken.
+    s.fake.hang();
+    let hung = s.fake.control_dir().join("hang.pid");
+    let started = Instant::now();
+    let err = within(
+        "the call",
+        s.ssh.run_with_input(
+            &script("cat > got"),
+            &[],
+            // A byte at a time, each taken into the pipe at once, until
+            // fake-ssh hangs; then more than the pipe holds. So the stall
+            // begins once there is a hanging fake-ssh to kill.
+            move |w| {
+                let deadline = Instant::now() + PATIENCE;
+                while !hung.exists() && Instant::now() < deadline {
+                    w.write_all(b"x")?;
+                    w.flush()?;
+                    std::thread::sleep(POLL);
+                }
+                w.write_all(&vec![7u8; 8 * 1024 * 1024])
+            },
+            &|_| {},
+            Duration::from_millis(300),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, RemoteError::SshTimedOut);
+    assert!(started.elapsed() < secs(5), "{:?}", started.elapsed());
+    let pid = s
+        .fake
+        .hang_pid()
+        .expect("fake-ssh never hung: it wrote no pid within the patience");
+    let deadline = Instant::now() + secs(5);
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "the hanging ssh was not killed");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A copy dropped while it sends (as when its caller goes) kills the
+/// call's process group before it closes the standard input: the remote
+/// command never sees its input end.
+#[tokio::test]
+async fn a_dropped_copy_is_killed_before_its_input_ends() {
+    let s = setup();
+    let says = script("cat > got; echo ended > ended");
+    let got = s.fake.remote_home().join("got");
+    let mut call = Box::pin(s.ssh.run_with_input(
+        &says,
+        &[],
+        |w| {
+            w.write_all(&[1u8; 64 * 1024])?;
+            w.flush()?;
+            // Then nothing more for a while: the call is dropped meanwhile.
+            std::thread::sleep(secs(10));
+            Ok(())
+        },
+        &|_| {},
+        secs(20),
+        secs(20),
+    ));
+    let arrived = async {
+        while std::fs::metadata(&got).map_or(0, |m| m.len()) < 64 * 1024 {
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::select! {
+        ended = &mut call => panic!("the call ended before it was dropped: {ended:?}"),
+        () = within("the bytes sent", arrived) => {}
+    }
+    let pid = s.fake.pid(0).expect("fake-ssh wrote its pid");
+    drop(call);
+    assert_gone(pid, "the copy's ssh").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !s.fake.remote_home().join("ended").exists(),
+        "the remote command saw its input end"
+    );
+}
+
+#[tokio::test]
+async fn an_ssh_that_ends_before_its_input_says_why() {
+    let s = setup();
+    // It exits before it reads anything: the writer meets a broken pipe.
+    s.fake.fail(255, "Connection closed by 192.0.2.1 port 22");
+    let err = within(
+        "the call",
+        s.ssh.run_with_input(
+            &script("cat > got"),
+            &[],
+            |w| w.write_all(&vec![7u8; 8 * 1024 * 1024]),
+            &|_| {},
+            secs(20),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::SshFailed {
+            last_line: "Connection closed by 192.0.2.1 port 22".into()
+        }
+    );
+}
+
+/// What fails on this side while the stream is written fails the call, even
+/// where the other machine reads all it is sent and then answers success
+/// (as a `tar` that reads to its end would): the call is killed first.
+#[tokio::test]
+async fn an_input_that_fails_fails_the_call_whatever_the_remote_answers() {
+    let s = setup();
+    let answers = script("cat > got; echo copied=1");
+    // A bundle whose second file grew after it was read: its stream fails
+    // there, after the daemon's 300 KiB were sent.
+    let folder = s.scratch.path().join("bundle");
+    std::fs::create_dir_all(folder.join("plugins")).unwrap();
+    std::fs::write(folder.join("smithagentsd"), vec![b'x'; 300 * 1024]).unwrap();
+    std::fs::write(folder.join("plugins").join("big.bin"), [0u8; 1024]).unwrap();
+    let bundle = Bundle::read(&folder).unwrap();
+    std::fs::write(folder.join("plugins").join("big.bin"), [0u8; 2048]).unwrap();
+    let err = within(
+        "the call",
+        s.ssh.run_with_input(
+            &answers,
+            &[],
+            move |w| write_tar(&bundle, w),
+            &|_| {},
+            secs(20),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::BadAnswer(
+            "what was sent could not be read: plugins/big.bin: changed after the bundle was read"
+                .into()
+        )
+    );
+    // One that fails before it wrote a byte.
+    let err = within(
+        "the call",
+        s.ssh.run_with_input(
+            &answers,
+            &[],
+            |_| Err(std::io::Error::other("the disk went away")),
+            &|_| {},
+            secs(20),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::BadAnswer("what was sent could not be read: the disk went away".into())
     );
 }
 

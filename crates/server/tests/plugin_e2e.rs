@@ -28,7 +28,7 @@ use smithagents_client::{
 };
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_host::{
@@ -114,8 +114,16 @@ impl Daemon {
             }
         }
         let home = tmp.path().join("home");
+        // No agent program is found, so none runs, not even for its version.
         let options = SpawnOptions {
-            args: vec![],
+            args: vec![
+                "--claude-bin".into(),
+                tmp.path().join("no-claude").into(),
+                "--agy-bin".into(),
+                tmp.path().join("no-agy").into(),
+                "--codex-bin".into(),
+                tmp.path().join("no-codex").into(),
+            ],
             env: env
                 .iter()
                 .map(|(k, v)| ((*k).into(), (*v).into()))
@@ -195,8 +203,24 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Stops the daemon, then fails if it looked an agent program up
+    /// because no flag gave its file, or if its log is there and cannot be
+    /// read (skipped while the thread panics).
     fn drop(&mut self) {
         stop_daemon(&self.home());
+        if !std::thread::panicking() {
+            let log = self.home().join("run").join("daemon.log");
+            let text = match fs::read(&log) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
+            };
+            assert!(
+                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+                 --claude-bin, --agy-bin and --codex-bin",
+                log.display()
+            );
+        }
     }
 }
 
@@ -248,20 +272,46 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     .await;
     let client = &daemon.client;
 
-    // Both are built-ins running as native libraries, beside the plugin
-    // compiled into the daemon, which has no resources.
+    // Both are built-ins running as native libraries, beside the plugins
+    // compiled into the daemon, which have no resources.
     let all = client.plugins().await.unwrap();
     let ids: Vec<_> = all.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["feedback", "fixture-dylib", "github"], "{all:?}");
+    assert_eq!(
+        ids,
+        [
+            "agy",
+            "claude-code",
+            "codex",
+            "feedback",
+            "fixture-dylib",
+            "github"
+        ],
+        "{all:?}"
+    );
     for plugin in &all {
         assert!(plugin.builtin && plugin.enabled, "{plugin:?}");
         let host = match plugin.id.as_str() {
-            "feedback" => "in-process",
+            "feedback" | "claude-code" | "agy" | "codex" => "in-process",
             _ => "dylib",
         };
         assert_eq!(plugin.host, host, "{plugin:?}");
     }
-    assert_eq!(all[0].resources, [], "{:?}", all[0]);
+    let feedback = all.iter().find(|p| p.id == "feedback").unwrap();
+    assert_eq!(feedback.resources, [], "{feedback:?}");
+    for id in ["claude-code", "agy", "codex"] {
+        let p = all.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.provides, ["agent"], "{p:?}");
+        // The daemon was started with --claude-bin, --agy-bin and --codex-bin
+        // at files that do not exist: nothing on this machine was found.
+        assert!(
+            matches!(&p.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+            "{p:?}"
+        );
+    }
+    assert_eq!(
+        all.iter().find(|p| p.id == "github").unwrap().provides,
+        ["context"]
+    );
 
     // GitHub has no repositories configured: it waits for settings and runs
     // nothing (no command, no request).

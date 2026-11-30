@@ -93,6 +93,8 @@ fn config(home: &TestHome, commands: &Path) -> LinkConfig {
             ("FAKE_CLAUDE_FIXTURE".into(), HELLO_FIXTURE.into()),
         ],
     };
+    let spawn = config.spawn_mut().unwrap();
+    spawn.args.extend(common::no_agy_or_codex(home.path()));
     config.backoff_min = Duration::from_millis(50);
     config.backoff_max = Duration::from_millis(200);
     config

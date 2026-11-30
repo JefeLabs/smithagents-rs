@@ -26,10 +26,13 @@
 //! - otherwise the command, the words after the destination joined with
 //!   spaces as `ssh` joins them, runs as `/bin/sh -c <command>` in the folder
 //!   the file `home` names, with the environment cleared, then `HOME` (that
-//!   folder), `SHELL` (the file `shell`, default `/bin/sh`),
-//!   `PATH=/usr/bin:/bin` and `LC_ALL=C`: nothing of this machine's
-//!   environment reaches it. Stdin, stdout and stderr pass through, and the
-//!   call's exit code is the command's.
+//!   folder), `SHELL` (the file `shell`, default `/bin/sh`), `PATH` (the
+//!   file `path`, default `/usr/bin:/bin`) and `LC_ALL=C`: nothing of this
+//!   machine's environment reaches it. Stdin, stdout and stderr pass through (a copy's
+//!   stream reaches the command as it was written), and the call's exit
+//!   code is the command's. `fail` exits before it reads its standard input
+//!   and `hang` never reads it, so a writer meets a broken pipe, or stalls
+//!   once the pipe is full.
 //!
 //! The options it reads are `-T`, `-N`, `-G`, `-o <value>`, `-p <port>`,
 //! `-L <spec>` and `--`; the word after `--` is the destination. It is
@@ -40,7 +43,10 @@
 //! - every call but `-G` has `-o BatchMode=yes`;
 //! - an `-o` is one of [`KNOWN_OPTIONS`], exactly;
 //! - a forward has each of [`FORWARD_ONLY`], and no other call has one;
+//! - a forward has both of [`OWN_CONNECTION`]; a command has both (a
+//!   connection of its own) or neither, never one alone; `-G` has neither;
 //! - a command has each of [`COMMAND_ONLY`], and no other call has one;
+//! - a command may have [`COMMAND_MAY`] (the copy's), and no other call has it;
 //! - any other option is refused.
 //!
 //! A hanging call and a forward also end by themselves once the process that
@@ -122,7 +128,7 @@ fn fake_ssh() -> Result<ExitCode, String> {
 }
 
 /// The `-o` options a call may have, each exactly as the runner passes it.
-const KNOWN_OPTIONS: [&str; 9] = [
+const KNOWN_OPTIONS: [&str; 10] = [
     "BatchMode=yes",
     "ConnectTimeout=10",
     "ServerAliveInterval=15",
@@ -132,22 +138,27 @@ const KNOWN_OPTIONS: [&str; 9] = [
     "ControlMaster=no",
     "ControlPath=none",
     "ClearAllForwardings=yes",
+    "Compression=yes",
 ];
+
+/// Of [`KNOWN_OPTIONS`], those a command may have and no other call has: the
+/// copy compresses the stream it sends.
+const COMMAND_MAY: [&str; 1] = ["Compression=yes"];
 
 /// Of [`KNOWN_OPTIONS`], those a command must have and no other call has:
 /// a command sets up none of the owner's forwardings, and a forward must
 /// not clear its own `-L`.
 const COMMAND_ONLY: [&str; 1] = ["ClearAllForwardings=yes"];
 
-/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has: a
-/// forward never rides the owner's shared connection, and a command keeps
-/// it.
-const FORWARD_ONLY: [&str; 4] = [
-    "ExitOnForwardFailure=yes",
-    "StreamLocalBindMask=0177",
-    "ControlMaster=no",
-    "ControlPath=none",
-];
+/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has.
+const FORWARD_ONLY: [&str; 2] = ["ExitOnForwardFailure=yes", "StreamLocalBindMask=0177"];
+
+/// Of [`KNOWN_OPTIONS`], a connection of its own, never the owner's shared
+/// one: a forward must have both; a command has both (the check of a
+/// connection of its own, as the forward signs in) or neither (it keeps the
+/// owner's multiplexing), never one alone; `-G` makes no connection and has
+/// neither.
+const OWN_CONNECTION: [&str; 2] = ["ControlMaster=no", "ControlPath=none"];
 
 /// Reads a call's options, as `ssh` would for the ones it knows, and checks
 /// them as the module's documentation says.
@@ -203,17 +214,38 @@ fn read_call(args: &[String]) -> Result<Call, String> {
         return Err("a call without -o BatchMode=yes".into());
     }
     if matches!(ask, Ask::Forward { .. }) {
-        if let Some(missing) = FORWARD_ONLY.iter().find(|o| !options.contains(o)) {
+        let required = FORWARD_ONLY.iter().chain(&OWN_CONNECTION);
+        if let Some(missing) = required.into_iter().find(|o| !options.contains(o)) {
             return Err(format!("a forward without -o {missing}"));
         }
     } else if let Some(extra) = options.iter().find(|o| FORWARD_ONLY.contains(o)) {
         return Err(format!("-o {extra} on a call that is not a forward"));
     }
+    let own: Vec<&str> = OWN_CONNECTION
+        .into_iter()
+        .filter(|o| options.contains(o))
+        .collect();
+    match (&ask, own.as_slice()) {
+        // (Two at most: each of OWN_CONNECTION is there or not.)
+        (Ask::Forward { .. }, _) | (Ask::Run(_), [] | [_, _, ..]) | (Ask::Config, []) => {}
+        (Ask::Run(_), [alone]) => {
+            let other = OWN_CONNECTION.into_iter().find(|o| o != alone).unwrap();
+            return Err(format!(
+                "-o {alone} without -o {other}: a connection of its own needs both"
+            ));
+        }
+        (Ask::Config, [first, ..]) => {
+            return Err(format!("-o {first} on ssh -G, which makes no connection"));
+        }
+    }
     if matches!(ask, Ask::Run(_)) {
         if let Some(missing) = COMMAND_ONLY.iter().find(|o| !options.contains(o)) {
             return Err(format!("a command without -o {missing}"));
         }
-    } else if let Some(extra) = options.iter().find(|o| COMMAND_ONLY.contains(o)) {
+    } else if let Some(extra) = options
+        .iter()
+        .find(|o| COMMAND_ONLY.contains(o) || COMMAND_MAY.contains(o))
+    {
         return Err(format!("-o {extra} on a call that is not a command"));
     }
     Ok(Call {
@@ -462,6 +494,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
     };
     let home = read("home")?.ok_or("there is no file home in FAKE_SSH_DIR")?;
     let shell = read("shell")?.unwrap_or_else(|| "/bin/sh".to_owned());
+    let path = read("path")?.unwrap_or_else(|| "/usr/bin:/bin".to_owned());
     let status = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -469,7 +502,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
         .env_clear()
         .env("HOME", &home)
         .env("SHELL", &shell)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", &path)
         .env("LC_ALL", "C")
         .status()
         .map_err(|e| format!("cannot run /bin/sh in {home}: {e}"))?;
@@ -658,7 +691,9 @@ mod tests {
             let err = read(&words).unwrap_err();
             assert!(err.contains(FORWARD[left_out]), "{err}");
         }
-        // A command keeps the owner's multiplexing: these are a forward's only.
+        // A command has neither of a connection of its own's alone (see
+        // a_command_rides_its_own_connection_whole_or_not_at_all), nor a
+        // forward's own.
         for option in [
             "ControlMaster=no",
             "ControlPath=none",
@@ -761,6 +796,64 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("ClearAllForwardings=yes"), "{err}");
+    }
+
+    /// The copy compresses its stream; nothing else asks for it, and a
+    /// forward or `-G` that did would have lost its own options.
+    #[test]
+    fn compression_is_a_commands_only() {
+        assert_eq!(
+            read(&command_call(&[
+                "-o",
+                "Compression=yes",
+                "--",
+                "dev@build.example",
+                "true"
+            ]))
+            .unwrap(),
+            run_on("dev@build.example", "true")
+        );
+        // A command need not have it.
+        assert!(read(&command_call(&["--", "dev@build.example", "true"])).is_ok());
+        let mut forward = call(&["-o", "Compression=yes"]);
+        forward.extend(FORWARD);
+        forward.extend([
+            "-L",
+            "/tmp/s/forward:127.0.0.1:80",
+            "--",
+            "dev@build.example",
+        ]);
+        let err = read(&forward).unwrap_err();
+        assert!(err.contains("Compression=yes"), "{err}");
+        let err = read(&["-G", "-o", "Compression=yes", "--", "dev@build.example"]).unwrap_err();
+        assert!(err.contains("Compression=yes"), "{err}");
+    }
+
+    /// The check of a connection of its own runs a command as the forward
+    /// signs in: with both of a connection of its own's options, never one
+    /// alone; `-G` makes no connection and has neither.
+    #[test]
+    fn a_command_rides_its_own_connection_whole_or_not_at_all() {
+        let own = |options: &[&'static str]| {
+            let mut words = command_call(options);
+            words.extend(["--", "dev@build.example", "true"]);
+            read(&words)
+        };
+        let both = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
+        assert_eq!(own(&both).unwrap(), run_on("dev@build.example", "true"));
+        assert_eq!(own(&[]).unwrap(), run_on("dev@build.example", "true"));
+        for (alone, missing) in [
+            ("ControlMaster=no", "ControlPath=none"),
+            ("ControlPath=none", "ControlMaster=no"),
+        ] {
+            let err = own(&["-o", alone]).unwrap_err();
+            assert!(err.contains(alone) && err.contains(missing), "{err}");
+        }
+        let mut config = vec!["-G"];
+        config.extend(both);
+        config.extend(["--", "dev@build.example"]);
+        let err = read(&config).unwrap_err();
+        assert!(err.contains("ControlMaster=no"), "{err}");
     }
 
     #[test]

@@ -1,0 +1,21 @@
+id = "codex"
+name = "Codex"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "codex"
+label = "Codex"
+min_version = "0.151.0"                  # expected: the version of the recordings, once made
+install_url = "https://github.com/openai/codex"
+install = { mise = "npm:@openai/codex" }
+
+[provides.agent]
+sign_in_variables = ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"]
+sign_in_folder = "CODEX_HOME"
+plan_windows = "none"
+
+[provides.agent.command]
+adapter = "codex"
+command = "codex"

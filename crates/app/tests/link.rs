@@ -66,6 +66,8 @@ fn config_with_bin(home: &TestHome, bin: &std::path::Path) -> LinkConfig {
         ],
         env: Vec::new(),
     };
+    let spawn = config.spawn_mut().unwrap();
+    spawn.args.extend(common::no_agy_or_codex(home.path()));
     config.backoff_min = Duration::from_millis(50);
     config.backoff_max = Duration::from_millis(200);
     config
@@ -1110,7 +1112,7 @@ struct FailingChecks {
 impl FailingChecks {
     fn new(error: RemoteError) -> Arc<Self> {
         Arc::new(Self {
-            config: scripted_config(None),
+            config: scripted_config(None, Some("127.0.0.1")),
             error,
             asked: std::sync::Mutex::new(Vec::new()),
         })
@@ -1155,6 +1157,37 @@ impl Remote for FailingChecks {
     {
         unreachable!("no check passes")
     }
+
+    fn copy<'a>(
+        &'a self,
+        _bundle: &'a smithagents_client::remote::Bundle,
+        _expected: &'a DaemonVersion,
+        _progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Result<(), RemoteError>> {
+        unreachable!("the link copies nothing")
+    }
+
+    fn activate(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        unreachable!("the link activates nothing")
+    }
+
+    fn stop(&self) -> futures::future::BoxFuture<'_, Result<(), RemoteError>> {
+        unreachable!("the link stops nothing")
+    }
+
+    fn log(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::DaemonLog, RemoteError>>
+    {
+        unreachable!("the link reads no log")
+    }
+
+    fn check_machine(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::MachineCheck, RemoteError>>
+    {
+        unreachable!("the link does not check the machine")
+    }
 }
 
 /// A key refused or a host key not known needs the owner, and asking again
@@ -1165,7 +1198,7 @@ impl Remote for FailingChecks {
 /// short; only how long the link waited at least is asserted.
 #[tokio::test]
 async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let defaults = remote_config(remote);
     assert_eq!(
         (defaults.refused_backoff_min, defaults.refused_backoff_max),
@@ -1220,6 +1253,68 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
     }
 }
 
+/// When each check of `remote` was asked, in order.
+fn check_times(remote: &ScriptedRemote) -> Vec<Instant> {
+    remote
+        .asked_at()
+        .into_iter()
+        .filter(|(what, _)| *what == Asked::Check)
+        .map(|(_, at)| at)
+        .collect()
+}
+
+/// The waits between the checks of `remote` so far.
+fn check_gaps(remote: &ScriptedRemote) -> Vec<Duration> {
+    check_times(remote)
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .collect()
+}
+
+/// The port-forward signs in on an SSH connection of its own: a key refused
+/// there needs the owner as one refused on the check does, and is asked
+/// again as slowly, with a sentence that names the forward's own test.
+#[tokio::test]
+async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
+    let home = TestHome::new();
+    let info = local_daemon(&home).await;
+    assert!(info.tls.is_none(), "the daemon serves HTTPS");
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
+    remote.answer_checks(vec![running(&info)]);
+    let line = "dev@build.example: Permission denied (publickey).";
+    remote.forward_as(Forwards::Fails(RemoteError::ForwardFailed {
+        last_line: line.into(),
+    }));
+    let ms = Duration::from_millis;
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(10));
+    (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
+    let (link, _rx) = DaemonLink::start(cfg);
+    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
+    let gaps = check_gaps(&remote);
+    assert!(gaps[0] >= ms(150), "{gaps:?}");
+    assert!(gaps[1] >= ms(300), "{gaps:?}");
+    assert!(gaps[2] >= ms(300), "{gaps:?}");
+    let sentence = format!(
+        "The SSH port-forward to dev@build.example failed: {line} The port-forward signs in on a \
+         connection of its own: check that \"ssh -o ControlMaster=no -o ControlPath=none \
+         dev@build.example true\" works in a terminal without asking anything."
+    );
+    let failure = link.last_failure();
+    assert_eq!(
+        failure,
+        Some(LinkFailure::Other {
+            message: sentence.clone(),
+            kind: LinkErrorKind::Unreachable
+        })
+    );
+    assert_eq!(
+        banner_text("build box", &Connection::Reconnecting, failure.as_ref()),
+        Some(format!("Reconnecting to build box…\n{sentence}"))
+    );
+    drop_promptly(link).await;
+}
+
 /// [`remote_config`] on a scripted remote.
 fn scripted_link(remote: &Arc<ScriptedRemote>) -> LinkConfig {
     remote_config(Arc::clone(remote) as Arc<dyn Remote>)
@@ -1263,7 +1358,7 @@ async fn until_true(what: &str, ready: impl Fn() -> bool) {
 
 #[test]
 fn a_link_config_shows_where_the_daemon_is_and_no_more() {
-    let remote = ScriptedRemote::new(scripted_config(https_on(7443)));
+    let remote = ScriptedRemote::new(scripted_config(https_on(7443), Some("127.0.0.1")));
     let mut cfg = LinkConfig::remote(remote, "build box".into(), VERSION.into());
     assert_eq!(
         (cfg.backoff_min, cfg.backoff_max),
@@ -1381,7 +1476,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
     ];
     let mut stopped = Vec::new();
     for (check, start, sentence, kind, asked) in finals {
-        let remote = ScriptedRemote::new(scripted_config(None));
+        let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![check]);
         if let Some(start) = start {
             remote.answer_starts(vec![start]);
@@ -1455,7 +1550,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
         ),
     ];
     for (check, forwards, sentence) in transients {
-        let remote = ScriptedRemote::new(scripted_config(None));
+        let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![check]);
         remote.forward_as(forwards);
         let (link, mut rx) = DaemonLink::start(scripted_link(&remote));
@@ -1476,7 +1571,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
 
     // A daemon that does not answer: nothing but the headline for the first
     // two in a row, then its sentence; asked again all the while.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let nothing_there = DaemonInfo {
         port: free_port(),
         ..lockfile
@@ -1507,7 +1602,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
     });
     // Within its patience: asked again and again, with nothing shown but
     // the headline.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     remote.answer_starts(vec![still.clone()]);
     let mut cfg = scripted_link(&remote);
@@ -1534,7 +1629,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
 
     // Its patience spent: the sentence with the log's last line, and the
     // link asks nothing more.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     remote.answer_starts(vec![still]);
     let mut cfg = scripted_link(&remote);
@@ -1743,7 +1838,7 @@ async fn a_daemon_still_starting_shows_the_first_answers_log_line() {
     // Each start while the daemon is still starting launches another, which
     // exits and adds its own line to the log: the line shown is the one of
     // the first answer of the streak, the starting daemon's.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     let still = |log: &[&str]| {
         Err(RemoteError::DidNotStart {
@@ -1954,7 +2049,7 @@ async fn behind_a_switch() -> (TestHome, Switch, Arc<ScriptedRemote>, DaemonInfo
         port: switch.port,
         ..info
     };
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![running(&lockfile)]);
     (home, switch, remote, lockfile)
 }
@@ -2010,6 +2105,76 @@ async fn the_link_pauses_the_forward_the_moment_its_events_stream_ends() {
     assert_eq!(remote.open_forwards(), 0, "the forward went with the link");
 }
 
+/// A remote link whose session ends soon after its connect (a daemon that
+/// drops each events stream at once) waits longer each time, as after a
+/// failed connect; a session that stayed connected for `steady` resets the
+/// wait.
+#[tokio::test]
+async fn a_session_that_ends_at_once_waits_longer_each_time() {
+    let ms = Duration::from_millis;
+    let (_home, switch, remote, lockfile) = behind_a_switch().await;
+    switch.end_each_events_socket();
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(2));
+    cfg.steady = Duration::from_secs(3600);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
+    let gaps = check_gaps(&remote);
+    // Each of the first three sessions connected before it ended: the waits
+    // are not those of failed connects.
+    let mut connected = 0;
+    while let Ok(action) = rx.try_recv() {
+        connected += usize::from(action == Action::ConnectionChanged(Connection::Connected));
+    }
+    assert!(connected >= 3, "{connected} sessions connected");
+    assert!(gaps[0] >= ms(100), "{gaps:?}");
+    assert!(gaps[1] >= ms(200), "{gaps:?}");
+    assert!(gaps[2] >= ms(400), "{gaps:?}");
+    drop_promptly(link).await;
+
+    // A second link, steady after 300 ms. Five checks that fail first
+    // double its wait to 3.2 s; then a session of more than 300 ms ends,
+    // and the next wait is back to 100 ms. The two are far apart: the wait
+    // is measured from before the session ends, so it holds the time the
+    // link takes to notice the end too, which a busy machine stretches.
+    switch.carry();
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
+    let timed_out = || Err(RemoteError::SshTimedOut);
+    remote.answer_checks(vec![
+        timed_out(),
+        timed_out(),
+        timed_out(),
+        timed_out(),
+        timed_out(),
+        running(&lockfile),
+    ]);
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(10));
+    cfg.steady = ms(300);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    let gaps = check_gaps(&remote);
+    assert!(gaps[4] >= ms(1600), "{gaps:?}");
+    tokio::time::sleep(ms(400)).await;
+    let ended = Instant::now();
+    switch.take_over();
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+    switch.carry();
+    until_true("the check after the session", || {
+        remote.times(Asked::Check) >= 7
+    })
+    .await;
+    let wait = check_times(&remote)[6] - ended;
+    assert!(wait >= ms(100) && wait < ms(1600), "{wait:?}");
+    drop_promptly(link).await;
+}
+
 #[tokio::test]
 async fn a_request_that_finds_the_connection_closed_makes_the_link_connect_again() {
     let (_home, switch, remote, _) = behind_a_switch().await;
@@ -2050,7 +2215,7 @@ async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
     // Its forward takes the health's connection and answers nothing: each
     // connect waits there for the health's 5 s, with a backoff of 50 to
     // 200 ms between, so the link is dropped while a connect waits on it.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![running(&DaemonInfo {
         pid: 4242,
         port: free_port(),

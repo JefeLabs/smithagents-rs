@@ -5,10 +5,13 @@
 //!
 //! The daemon runs these programs; a plugin never does. Each is found by its
 //! bare name in a fixed list of absolute directories (never through a shell,
-//! never relative to the working directory) and run with [`run_command`]:
-//! stdin closed, stderr discarded, a timeout, and only the exit status in
-//! errors.
+//! never relative to the working directory), unless a daemon flag overrides
+//! it ([`CommandOverride`]): then the file the flag gives is run as given, or
+//! the name it gives is looked up in its place. Each is run with
+//! [`run_command`]: stdin closed, stderr discarded, a timeout, and only the
+//! exit status in errors.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,15 +44,21 @@ pub enum CommandState {
     TooOld {
         found: semver::Version,
     },
+    /// Found at `path`, but a `min_version` is set and `<name> --version`
+    /// printed no version (or failed), so it cannot be said to be new enough.
+    /// A plugin reads it as needs_setup (could not read its version), except
+    /// the command an agent provider's binding names, which its plugin reads
+    /// as ready (that program's own state is unknown_version: usable, with a
+    /// warning).
+    UnknownVersion {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingReason {
     /// No executable of that name in the search path.
     NotFound,
-    /// Found, but a `min_version` is set and `<name> --version` printed no
-    /// version (or failed), so it cannot be said to be new enough.
-    UnreadableVersion,
 }
 
 /// Why [`CommandFinder::install`] did not install the command. Carries nothing
@@ -67,6 +76,11 @@ pub enum InstallError {
     Failed { status: Option<i32> },
     #[error("mise did not finish within 10 minutes")]
     Timeout,
+    /// A daemon flag gives the command's file or name
+    /// ([`CommandFinder::with_override`]), so an install would not change
+    /// what runs. Names the flag, never the file.
+    #[error("this daemon was started with {flag}, so it runs that file; an install would not change what runs")]
+    Overridden { flag: String },
 }
 
 fn exit_text(status: &Option<i32>) -> String {
@@ -145,11 +159,66 @@ pub enum CommandRunError {
     Failed { status: Option<i32> },
 }
 
-/// Finds commands in a fixed list of directories. The daemon uses
-/// [`CommandFinder::default`]; tests give their own directories.
+/// What a daemon flag says about one command. Its `Debug` prints no file
+/// (`Path(..)`), so a finder or a config that holds one can never log it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OverrideTo {
+    /// This file, as given: no lookup, and no check of who owns it or who
+    /// can write it.
+    Path(PathBuf),
+    /// This name, looked up in place of the command's own.
+    Name(String),
+}
+
+impl std::fmt::Debug for OverrideTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverrideTo::Path(_) => f.write_str("Path(..)"),
+            OverrideTo::Name(name) => f.debug_tuple("Name").field(name).finish(),
+        }
+    }
+}
+
+/// A daemon flag's override of one command ([`CommandFinder::with_override`]):
+/// the person who started the daemon chose what runs for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOverride {
+    /// The flag that gave it (`--claude-bin`): an install's refusal names it.
+    pub flag: String,
+    pub to: OverrideTo,
+}
+
+impl CommandOverride {
+    /// `None` when `value` is `command` itself (the flag's default); a value
+    /// holding `/` is a file, made absolute against the working directory
+    /// (`std::path::absolute`, kept as given if that fails); any other value
+    /// is a name (lossy if not UTF-8).
+    pub fn from_flag(flag: &str, value: &Path, command: &str) -> Option<CommandOverride> {
+        let raw = value.as_os_str();
+        if raw == command {
+            return None;
+        }
+        let to = if raw.as_encoded_bytes().contains(&b'/') {
+            OverrideTo::Path(std::path::absolute(value).unwrap_or_else(|_| value.to_path_buf()))
+        } else {
+            OverrideTo::Name(raw.to_string_lossy().into_owned())
+        };
+        Some(CommandOverride {
+            flag: flag.to_owned(),
+            to,
+        })
+    }
+}
+
+/// Finds commands in a fixed list of directories, each command unless an
+/// override gives its file or another name ([`CommandFinder::with_override`]).
+/// The daemon uses [`CommandFinder::default`]; tests give their own
+/// directories.
 #[derive(Debug, Clone)]
 pub struct CommandFinder {
     dirs: Vec<PathBuf>,
+    /// By the command's name.
+    overrides: BTreeMap<String, CommandOverride>,
 }
 
 impl Default for CommandFinder {
@@ -192,8 +261,8 @@ fn default_dirs(
 }
 
 impl CommandFinder {
-    /// Searches `dirs` in order. Relative directories are dropped: they
-    /// would depend on the daemon's working directory.
+    /// Searches `dirs` in order, with no override. Relative directories are
+    /// dropped: they would depend on the daemon's working directory.
     pub fn new(dirs: Vec<PathBuf>) -> CommandFinder {
         let mut kept: Vec<PathBuf> = Vec::with_capacity(dirs.len());
         for dir in dirs {
@@ -201,7 +270,23 @@ impl CommandFinder {
                 kept.push(dir);
             }
         }
-        CommandFinder { dirs: kept }
+        CommandFinder {
+            dirs: kept,
+            overrides: BTreeMap::new(),
+        }
+    }
+
+    /// This finder, with `over` deciding what `command` is (replacing any
+    /// override `command` had): [`Self::find`] answers it before the
+    /// directories, and [`Self::install_with`] refuses to install `command`.
+    pub fn with_override(mut self, command: &str, over: CommandOverride) -> CommandFinder {
+        self.overrides.insert(command.to_owned(), over);
+        self
+    }
+
+    /// The override of `command`, if a flag gave one.
+    pub fn overridden(&self, command: &str) -> Option<&CommandOverride> {
+        self.overrides.get(command)
     }
 
     /// The directories searched, in order.
@@ -214,7 +299,27 @@ impl CommandFinder {
     /// allows (so never a path). The path is returned as found, not with its
     /// links resolved: a shim decides what to run from the name it was
     /// called by.
+    ///
+    /// An override of `name` is answered first. Its file is `name`'s when
+    /// it is (links followed) a regular file with an execute bit, whoever
+    /// owns it and whoever can write it, and otherwise `name` is not found:
+    /// the directories are never searched in its place. Its name is looked
+    /// up in the directories as `name` would be, and must itself be a bare
+    /// command name.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
+        if !CommandDecl::is_valid_name(name) {
+            return None;
+        }
+        match self.overrides.get(name).map(|over| &over.to) {
+            Some(OverrideTo::Path(path)) => is_executable_file(path).then(|| path.clone()),
+            Some(OverrideTo::Name(other)) => self.look_up(other),
+            None => self.look_up(name),
+        }
+    }
+
+    /// The first `<dir>/<name>` the trust rule keeps; `None` when `name` is
+    /// not a bare command name.
+    fn look_up(&self, name: &str) -> Option<PathBuf> {
         if !CommandDecl::is_valid_name(name) {
             return None;
         }
@@ -228,8 +333,17 @@ impl CommandFinder {
     /// Whether the command is there and, when the declaration sets a
     /// `min_version`, new enough: compared with the first version in the first
     /// line `<name> --version` prints. Without a `min_version` the command is
-    /// not run.
+    /// not run. [`Self::check_with`] with no variables.
     pub async fn check(&self, decl: &CommandDecl) -> CommandState {
+        self.check_with(decl, &[]).await
+    }
+
+    /// [`Self::check`], with `env` given to `<command> --version` as the
+    /// caller's variables (a `SMITHAGENTS_*` name among them is left out, as
+    /// always). Every other name is passed as given, a reserved one (`PATH`,
+    /// `HOME`, `LD_*`, `DYLD_*`) too, so a caller passes only variables the
+    /// manifest's rule has already checked (an agent provider's `fixed_env`).
+    pub async fn check_with(&self, decl: &CommandDecl, env: &[(&str, &str)]) -> CommandState {
         let Some(path) = self.find(&decl.name) else {
             return CommandState::Missing {
                 reason: MissingReason::NotFound,
@@ -241,12 +355,13 @@ impl CommandFinder {
                 version: None,
             };
         };
-        // Never given the command's secrets: its version is read without them.
+        // Never given the command's secrets: its version is read without
+        // them, with the caller's variables only.
         let args = ["--version".to_string()];
         let line = run_command(
             command_at(&path, &args),
             &[],
-            &[],
+            env,
             COMMAND_TIMEOUT,
             FirstLine,
         )
@@ -254,9 +369,7 @@ impl CommandFinder {
         .ok()
         .flatten();
         match line.as_deref().and_then(first_version) {
-            None => CommandState::Missing {
-                reason: MissingReason::UnreadableVersion,
-            },
+            None => CommandState::UnknownVersion { path },
             Some(found) if found < *min => CommandState::TooOld { found },
             Some(found) => CommandState::Ready {
                 path,
@@ -270,19 +383,36 @@ impl CommandFinder {
     /// configuration, so it is on the user's `PATH` too), then checks the
     /// command again. mise's output is discarded; it may run for 10 minutes.
     /// Neither mise nor the check is given the command's secrets. Run only
-    /// when the user asks for it.
+    /// when the user asks for it. [`Self::install_with`] with no variables.
     pub async fn install(&self, decl: &CommandDecl) -> Result<CommandState, InstallError> {
+        self.install_with(decl, &[]).await
+    }
+
+    /// [`Self::install`], refused with [`InstallError::Overridden`] (after
+    /// [`InstallError::NoMiseSpec`], before mise is looked for) when an
+    /// override names the command; `env` reaches only the check after the
+    /// install (as [`Self::check_with`] gives it), never mise.
+    pub async fn install_with(
+        &self,
+        decl: &CommandDecl,
+        env: &[(&str, &str)],
+    ) -> Result<CommandState, InstallError> {
         let spec = decl
             .install
             .get("mise")
             .filter(|spec| CommandDecl::is_valid_spec(spec))
             .ok_or(InstallError::NoMiseSpec)?;
+        if let Some(over) = self.overridden(&decl.name) {
+            return Err(InstallError::Overridden {
+                flag: over.flag.clone(),
+            });
+        }
         let mise = self.find("mise").ok_or_else(|| InstallError::MiseMissing {
             install_url: MISE_INSTALL_URL.to_string(),
         })?;
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
         match run_command(command_at(&mise, &args), &[], &[], INSTALL_TIMEOUT, Discard).await {
-            Ok(()) => Ok(self.check(decl).await),
+            Ok(()) => Ok(self.check_with(decl, env).await),
             Err(RunError::Status(status)) => Err(InstallError::Failed {
                 status: status.code(),
             }),
@@ -515,6 +645,20 @@ fn is_trusted_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// An override's file: a regular file (links followed) with an execute bit,
+/// whoever owns it and whoever can write it, since the person who started
+/// the daemon chose it.
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 /// The first word of `line` that is a semantic version, with an optional
 /// leading `v` and surrounding punctuation ignored: `gh version 2.41.0
 /// (2024-01-09)` gives 2.41.0.
@@ -630,5 +774,44 @@ mod tests {
         );
         assert_eq!(v("git version 2.39"), None);
         assert_eq!(v(""), None);
+    }
+
+    #[test]
+    fn the_agent_programs_version_lines_are_read() {
+        // As the design recorded them (Claude Code 2.1.332, Codex 0.151.0, agy 1.5.18).
+        let v = |s: &str| first_version(s).map(|v| v.to_string());
+        assert_eq!(v("2.1.332 (Claude Code)").as_deref(), Some("2.1.332"));
+        assert_eq!(v("codex-cli 0.151.0").as_deref(), Some("0.151.0"));
+        assert_eq!(v("1.5.18").as_deref(), Some("1.5.18"));
+    }
+
+    #[test]
+    fn a_flag_is_a_file_a_name_or_nothing() {
+        let o =
+            |value: &str| CommandOverride::from_flag("--claude-bin", Path::new(value), "claude");
+        assert_eq!(o("claude"), None, "the flag's default overrides nothing");
+        assert_eq!(
+            o("/bin/fake").map(|o| o.to),
+            Some(OverrideTo::Path("/bin/fake".into()))
+        );
+        assert_eq!(
+            o("bin/fake").map(|o| o.to),
+            Some(OverrideTo::Path(
+                std::env::current_dir().unwrap().join("bin/fake")
+            ))
+        );
+        assert_eq!(
+            o("claude-dev").map(|o| o.to),
+            Some(OverrideTo::Name("claude-dev".into()))
+        );
+        assert_eq!(
+            o("").map(|o| o.to),
+            Some(OverrideTo::Name(String::new())),
+            "an empty value is a name nothing finds"
+        );
+        assert_eq!(
+            o("/bin/fake").map(|o| o.flag).as_deref(),
+            Some("--claude-bin")
+        );
     }
 }
