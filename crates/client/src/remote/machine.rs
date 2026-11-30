@@ -135,13 +135,19 @@ pub enum BinFolder {
     Absent,
     /// A folder that is SmithAgents' own (`bin=ours`): a real folder, not a link, that could be
     /// listed and is empty or holds, hidden entries included, nothing but the daemon's program as
-    /// a plain file that is not a link and the plugins' folder as a folder that is not a link.
-    /// The kind counts, not only the name: a folder or a link named as the program, a file or a
-    /// link named as the plugins' folder, is not. An install may replace it.
+    /// a plain file that is not a link and the plugins' folder as a folder that is not a link, on
+    /// the file system of `bin` itself (`df -P`). The kind counts, not only the name: a folder or
+    /// a link named as the program, a file or a link named as the plugins' folder, is not. An
+    /// install may replace it.
     Ours,
     /// Anything else (`bin=other`): a folder that holds other files (the `bin` of `~/.local` or
     /// `/usr/local`), a hidden one included, or an entry of another kind than its name says, a
-    /// folder that cannot be listed, a link, a file. No copy or activation touches it.
+    /// plugins' folder mounted from another file system (or one whose file system cannot be
+    /// told: no `df`, one that fails), a folder that cannot be listed or whose `ls -A` lists
+    /// another number of entries than the shell saw, a link, a file. No copy or activation
+    /// touches it. Where `bin` holds the daemon's program, a plugins' folder on another file
+    /// system is named as an entry that is not SmithAgents' own (`StrayInBin`); a listing that
+    /// does not agree names nothing (`ForeignBin`).
     NotOurs,
 }
 

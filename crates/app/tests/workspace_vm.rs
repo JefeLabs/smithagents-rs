@@ -1362,9 +1362,13 @@ fn every_install_stop_has_its_sentence() {
             needed: 148_000_000,
         },
         RemoteError::ForeignBin,
+        RemoteError::StrayInBin {
+            names: vec!["logged-entry".into()],
+            count: 1,
+        },
     ] {
         let log = e.to_string();
-        for word in ["/path", "plugins", "linux", "x86_64"] {
+        for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
             assert!(!log.contains(word), "{word} in {log}");
         }
     }
@@ -1406,6 +1410,13 @@ fn a_stray_entry_in_the_daemons_bin_is_named_and_left_for_the_owner() {
     assert_eq!(
         text(stray(&["a", "b", "c"], 3)),
         "The daemon's bin folder on build box also holds \"a\", \"b\" and \"c\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+    // A count below the names (an error built by hand: the library's is
+    // never) is the names': two names are never "it".
+    assert_eq!(
+        text(stray(&["a", "b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\" and \"b\", which are not \
          SmithAgents' own. Remove them there, then try again."
     );
 }
