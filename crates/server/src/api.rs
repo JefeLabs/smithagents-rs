@@ -451,6 +451,8 @@ fn install_error(e: InstallError) -> ApiError {
             "install_failed",
             "mise did not finish within 10 minutes".to_owned(),
         ),
+        // Its sentence names the flag, never the file.
+        e @ InstallError::Overridden { .. } => (S::CONFLICT, "command_overridden", e.to_string()),
     };
     ApiError::new(status, code, clean_message(&message))
 }

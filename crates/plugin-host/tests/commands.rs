@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smithagents_plugin_host::{
-    secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandState, InstallError,
-    MissingReason, ProviderAnswer, Secret, SecretSource, StaticSecrets, MISE_INSTALL_URL,
+    secret_from_argv, CommandFinder, CommandOverride, CommandRun, CommandRunError, CommandState,
+    InstallError, MissingReason, OverrideTo, ProviderAnswer, Secret, SecretSource, StaticSecrets,
+    MISE_INSTALL_URL,
 };
 use smithagents_plugin_protocol::{CommandDecl, PluginId};
 use tempfile::TempDir;
@@ -1558,5 +1559,198 @@ async fn a_provider_s_command_has_no_input_to_wait_on() {
     assert_eq!(
         provider(&finder(&commands), "vault", work.path()).await,
         "Err(Failed { status: Some(9) })"
+    );
+}
+
+// ---------------------------------------------------------------- overrides
+
+fn at(path: &Path) -> CommandOverride {
+    CommandOverride {
+        flag: "--gh-bin".into(),
+        to: OverrideTo::Path(path.to_owned()),
+    }
+}
+
+#[test]
+fn an_overridden_file_is_run_as_given_and_nothing_is_looked_up() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(dir.path(), "gh", "exit 0"); // in the folders: never used
+    let given = script(elsewhere.path(), "my-gh", "exit 0");
+    let f = |p: &Path| finder(&dir).with_override("gh", at(p));
+    assert_eq!(f(&given).find("gh"), Some(given.clone()));
+    assert_eq!(
+        f(&given).overridden("gh").map(|o| o.flag.as_str()),
+        Some("--gh-bin")
+    );
+    set_mode(&given, 0o777);
+    assert_eq!(
+        f(&given).find("gh"),
+        Some(given.clone()),
+        "no check of who can write it"
+    );
+    set_mode(&given, 0o644);
+    assert_eq!(f(&given).find("gh"), None, "not executable");
+    let link = elsewhere.path().join("link");
+    std::os::unix::fs::symlink(&given, &link).unwrap();
+    set_mode(&given, 0o755);
+    assert_eq!(
+        f(&link).find("gh"),
+        Some(link.clone()),
+        "a link is followed"
+    );
+    let missing = elsewhere.path().join("nothing-here");
+    assert_eq!(
+        f(&missing).find("gh"),
+        None,
+        "never the folders' gh instead"
+    );
+    assert_eq!(f(elsewhere.path()).find("gh"), None, "a folder is no file");
+    // Other commands are looked up as before.
+    script(dir.path(), "jq", "exit 0");
+    assert_eq!(f(&missing).find("jq"), Some(dir.path().join("jq")));
+}
+
+#[test]
+fn an_overriding_name_is_looked_up_in_place_of_the_command_s() {
+    let dir = TempDir::new().unwrap();
+    script(dir.path(), "gh", "exit 0");
+    let dev = script(dir.path(), "gh-dev", "exit 0");
+    let named = |n: &str| {
+        finder(&dir).with_override(
+            "gh",
+            CommandOverride {
+                flag: "--gh-bin".into(),
+                to: OverrideTo::Name(n.into()),
+            },
+        )
+    };
+    assert_eq!(named("gh-dev").find("gh"), Some(dev));
+    assert_eq!(named("Gh Dev").find("gh"), None);
+    assert_eq!(named("../gh").find("gh"), None);
+}
+
+#[tokio::test]
+async fn a_version_check_is_given_the_caller_s_variables_and_never_a_smithagents_one() {
+    let dir = TempDir::new().unwrap();
+    // `--version` writes the two variables a test names, then the version.
+    script(
+        dir.path(),
+        "agy",
+        "printf '%s %s\\n' \"${T3_FIXED-unset}\" \"${SMITHAGENTS_T3-unset}\" > \"$(dirname \"$0\")/seen\"; echo 1.5.18",
+    );
+    let d = decl("agy", Some("1.5.18"), &[]);
+    let seen = || fs::read_to_string(dir.path().join("seen")).unwrap();
+    assert_eq!(
+        finder(&dir)
+            .check_with(&d, &[("T3_FIXED", "true"), ("SMITHAGENTS_T3", "x")])
+            .await,
+        CommandState::Ready {
+            path: dir.path().join("agy"),
+            version: Some(semver::Version::new(1, 5, 18))
+        }
+    );
+    assert_eq!(seen(), "true unset\n");
+    finder(&dir).check(&d).await;
+    assert_eq!(seen(), "unset unset\n", "check gives none");
+}
+
+#[tokio::test]
+async fn an_overridden_command_is_never_installed() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fake_mise(dir.path(), "exit 0");
+    let f = finder(&dir).with_override("gh", at(&elsewhere.path().join("gh")));
+    assert_eq!(
+        f.install_with(&decl("gh", None, &[("mise", "gh")]), &[])
+            .await,
+        Err(InstallError::Overridden {
+            flag: "--gh-bin".into()
+        })
+    );
+    assert_eq!(
+        f.install(&decl("gh", None, &[("brew", "gh")])).await,
+        Err(InstallError::NoMiseSpec),
+        "no mise package is said first"
+    );
+    assert_eq!(mise_args(dir.path()), None, "mise never ran");
+    let e = InstallError::Overridden {
+        flag: "--gh-bin".into(),
+    };
+    assert_eq!(
+        e.to_string(),
+        "this daemon was started with --gh-bin, so it runs that file; an install would not change what runs"
+    );
+}
+
+#[tokio::test]
+async fn the_check_after_an_install_is_given_the_caller_s_variables_and_mise_none() {
+    let dir = TempDir::new().unwrap();
+    let seen = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+    script(
+        dir.path(),
+        "gh",
+        "printf '%s\\n' \"${T3_AFTER-unset}\" > \"$(dirname \"$0\")/gh.seen\"; echo gh version 2.41.0",
+    );
+    fake_mise(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"${{T3_AFTER-unset}}\" > '{}/mise.seen'",
+            dir.path().display()
+        ),
+    );
+    let state = finder(&dir)
+        .install_with(
+            &decl("gh", Some("2.40.0"), &[("mise", "gh")]),
+            &[("T3_AFTER", "1")],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(state, CommandState::Ready { .. }), "{state:?}");
+    assert_eq!(seen("mise.seen"), "unset\n", "mise gets none of it");
+    assert_eq!(seen("gh.seen"), "1\n", "the check after it does");
+}
+
+#[test]
+fn a_link_a_flag_gives_is_judged_by_what_it_points_to() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(dir.path(), "gh", "exit 0"); // in the folders: never used
+    let plain = elsewhere.path().join("plain");
+    fs::write(&plain, "#!/bin/sh\n").unwrap();
+    set_mode(&plain, 0o644);
+    fs::create_dir(elsewhere.path().join("folder")).unwrap();
+    for (target, why) in [
+        ("nothing-here", "a link to nothing"),
+        ("plain", "a link to a file without an execute bit"),
+        ("folder", "a link to a folder"),
+    ] {
+        let link = elsewhere.path().join(format!("to-{target}"));
+        std::os::unix::fs::symlink(elsewhere.path().join(target), &link).unwrap();
+        let f = finder(&dir).with_override("gh", at(&link));
+        assert_eq!(f.find("gh"), None, "{why}");
+    }
+}
+
+#[test]
+fn an_overriding_name_is_a_bare_name_held_to_the_trust_rule() {
+    let dir = TempDir::new().unwrap();
+    script(dir.path(), "gh", "exit 0");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    script(&dir.path().join("sub"), "gh", "exit 0");
+    let open = script(dir.path(), "gh-open", "exit 0");
+    set_mode(&open, 0o777);
+    let named = |n: &str| {
+        finder(&dir).with_override(
+            "gh",
+            CommandOverride {
+                flag: "--gh-bin".into(),
+                to: OverrideTo::Name(n.into()),
+            },
+        )
+    };
+    assert_eq!(named("sub/gh").find("gh"), None, "a path is no name");
+    assert_eq!(named("gh-open").find("gh"), None, "writable by others");
+    assert_eq!(
+        named("nothing-here").find("gh"),
+        None,
+        "never the folders' gh instead"
     );
 }

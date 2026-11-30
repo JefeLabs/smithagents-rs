@@ -20,7 +20,8 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    icon_version, CommandFinder, LinkedRuntime, PluginRuntime, StaticSecrets,
+    icon_version, CommandFinder, CommandOverride, LinkedRuntime, OverrideTo, PluginRuntime,
+    StaticSecrets,
 };
 use smithagents_plugin_protocol::{
     HostApi, Item, Manifest, Plugin, PluginError, SyncPage, SyncRequest,
@@ -986,6 +987,38 @@ async fn install_refusals_say_why() {
         "{third}"
     );
     assert_eq!(item_count(&third), 0);
+}
+
+#[tokio::test]
+async fn an_install_is_refused_while_a_flag_gives_the_command_s_file() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let over = CommandOverride {
+        flag: "--gh-bin".into(),
+        to: OverrideTo::Path("/path/to/gh".into()),
+    };
+    let fx = app(
+        |_gate| {
+            vec![builtin(
+                manifest("needs-gh", &command("gh")),
+                Arc::new(Fixture),
+            )]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]).with_override("gh", over),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "command_overridden");
+    assert_eq!(
+        body["message"],
+        "this daemon was started with --gh-bin, so it runs that file; an install would not change what runs"
+    );
+    assert!(!body.to_string().contains("/path/to/gh"), "{body}");
+    assert_eq!(mise_log(dir.path(), "gh"), "", "mise never ran");
 }
 
 #[tokio::test]
