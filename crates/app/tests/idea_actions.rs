@@ -221,7 +221,7 @@ fn changed(intent: &Intent, change: impl FnOnce(&mut Intent)) -> Intent {
 /// `intent` as the daemon has it with this pull request (or "Not done").
 fn with_pr(intent: &Intent, url: &str) -> Intent {
     changed(intent, |i| {
-        let idea = i.origin.as_mut().unwrap().idea.as_mut().unwrap();
+        let idea = i.feedback_origin_mut().unwrap().idea.as_mut().unwrap();
         idea.pr_url = Some(url.to_owned());
     })
 }
@@ -501,8 +501,7 @@ fn only_a_github_pull_request_address_is_shown_and_opened(cx: &mut TestAppContex
 fn the_not_done_line_is_repeated(cx: &mut TestAppContext) {
     let mut resolved = idea_intent(IntentState::Resolved, Some(PR_URL));
     resolved
-        .origin
-        .as_mut()
+        .feedback_origin_mut()
         .unwrap()
         .idea
         .as_mut()

@@ -11,16 +11,17 @@ use futures::stream::BoxStream;
 use serde_json::{json, Value};
 use smithagents_core::agent::{AddSourceControl, Agent, Repo, Role};
 use smithagents_core::event::EventKind;
-use smithagents_core::feedback::FeedbackOrigin;
+use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput,
-    SeedSource, VersionAuthor,
+    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption,
+    ReviewAction, SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
 };
+use smithagents_core::plugin::RecordRef;
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
@@ -1478,6 +1479,125 @@ async fn a_pass_that_could_not_start_says_what_is_missing() {
 }
 
 #[tokio::test]
+async fn a_program_too_old_for_polish_says_to_update_it() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.h.script(vec![Err(HarnessError::ProgramTooOld {
+        program: "Claude Code",
+        needs: "2.1.259",
+        option: "--restricted",
+    })]);
+    let i = f.text_intent(&repo).await;
+    let failed = f.wait(i.id, is_failed).await;
+    let sentence = "polish pass 1 could not run: Claude Code is older than this version of SmithAgents needs (2.1.259 or later) and must be updated";
+    assert_eq!(failure(&failed), (1, sentence.to_owned()));
+    assert_user_readable(sentence);
+    assert!(!sentence.contains("retry") && !sentence.contains("unknown option"));
+    // The pass was not tried again in any other way.
+    assert_eq!(f.h.calls().len(), 1);
+}
+
+// A program that is not older than the minimum, or whose version cannot be
+// read, and refuses an option lacks it: updating may not help, so the
+// sentence names the option and says neither "update" nor "retry".
+#[tokio::test]
+async fn a_program_that_lacks_an_option_says_which() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.h.script(vec![Err(HarnessError::ProgramLacksOption {
+        program: "Claude Code",
+        option: "--permission-prompts",
+    })]);
+    let i = f.text_intent(&repo).await;
+    let failed = f.wait(i.id, is_failed).await;
+    let sentence = "polish pass 1 could not run: this version of Claude Code lacks an option SmithAgents needs (--permission-prompts)";
+    assert_eq!(failure(&failed), (1, sentence.to_owned()));
+    assert_user_readable(sentence);
+    assert!(!sentence.contains("retry") && !sentence.contains("update"));
+    assert_eq!(f.h.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn every_intents_polish_runs_in_its_repositorys_folder() {
+    // Whatever made the intent, both passes and a retried one run in the
+    // folder its repository was added with, with source control or without:
+    // never an agent's worktree, not even the one a chat seed comes from.
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let plain = f.plain_repo("folder").await;
+    let agent = f.agent(&repo).await;
+    assert_ne!(agent.worktree_path, repo.path);
+    f.store
+        .append_message(agent.id, Role::User, "add a cache")
+        .await
+        .unwrap();
+    let chat = CreateIntentRequest {
+        kind: None,
+        repo_id: None,
+        seed: SeedInput::Chat {
+            agent_id: agent.id,
+            from_seq: None,
+            to_seq: None,
+        },
+    };
+    let feedback = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "feedback/x".into(),
+        commit: "0".repeat(40),
+        idea: None,
+    };
+    let idea = FeedbackOrigin {
+        branch: "idea/x".into(),
+        idea: Some(IdeaPackage {
+            explainer: true,
+            diagrams: false,
+            demo_video: false,
+            pr_url: None,
+            not_done: None,
+            implementation_intent_id: None,
+            pr_commit: None,
+            pr_pushed: false,
+        }),
+        ..feedback.clone()
+    };
+    let cases = [
+        ("typed", &repo, text_request(&repo), None),
+        ("typed, plain folder", &plain, text_request(&plain), None),
+        ("chat", &repo, chat, None),
+        (
+            "feedback",
+            &repo,
+            text_request(&repo),
+            Some(feedback.into()),
+        ),
+        ("idea", &repo, text_request(&repo), Some(idea.into())),
+        ("ticket", &repo, text_request(&repo), Some(record_origin())),
+    ];
+    for (what, repo, request, origin) in cases {
+        let before = f.h.calls().len();
+        f.h.script(vec![
+            pass1("T", 0),
+            Err(HarnessError::Timeout),
+            Err(HarnessError::Timeout),
+        ]);
+        let extras = CreateExtras {
+            origin,
+            ..CreateExtras::default()
+        };
+        let i = f.svc.create_with(request, extras).await.unwrap();
+        assert_eq!(i.repo_id, repo.id, "{what}");
+        assert_eq!(failure(&f.wait(i.id, is_failed).await).0, 2, "{what}");
+        f.svc.retry_polish(i.id).await.unwrap();
+        assert_eq!(failure(&f.wait(i.id, is_failed).await).0, 2, "{what}");
+        let calls = f.h.calls();
+        assert_eq!(calls.len(), before + 3, "{what}");
+        for call in &calls[before..] {
+            assert_eq!(call.cwd, repo.path, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn panic_inside_the_harness_fails_and_retry_succeeds() {
     let logs = logs();
     let f = real_fx().await;
@@ -1850,6 +1970,43 @@ async fn pass_two_sees_same_repo_candidates_and_skip_marker() {
     let refs: Vec<_> = r.content.depends_on.iter().map(|d| d.intent_ref).collect();
     assert_eq!(refs, [Some(gamma.id)]);
     assert_eq!(r.content.depends_on[0].status, ItemStatus::Pending);
+}
+
+// The id pass 2 proposes is the model's text, and a model that read a
+// stranger's ticket writes what that ticket asks: it is logged on one line,
+// cut, so a line break in it cannot start a log line of its own.
+#[tokio::test]
+async fn a_dropped_dependency_is_logged_on_one_line() {
+    let logs = logs();
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let given = format!("not-an-id\nFORGED-c0ffee {}", "q".repeat(100));
+    f.h.script(vec![
+        pass1("Target", 0),
+        Ok(json!({
+            "preconditions": [],
+            "acceptance_criteria": [],
+            "stories": [],
+            "depends_on": [{"intent_id": given, "reason": "it must land first"}],
+        })),
+    ]);
+    let t = f.text_intent(&repo).await;
+    let reviewed = f.wait_phase(t.id, Phase::Review).await;
+    assert!(reviewed.content.depends_on.is_empty());
+
+    let lines = logs.lines_with(&[
+        &format!("intent_id={}", t.id),
+        "dropped a proposed dependency: invalid intent id",
+    ]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let candidate = format!("candidate=not-an-id FORGED-c0ffee {}…", "q".repeat(39));
+    assert!(lines[0].contains(&candidate), "{}", lines[0]);
+    let text = logs.text();
+    assert!(
+        !text.lines().any(|l| l.starts_with("FORGED-c0ffee")),
+        "a line of the log begins with the candidate's second line"
+    );
+    assert!(!text.contains(&"q".repeat(40)), "the candidate is not cut");
 }
 
 #[tokio::test]
@@ -2747,7 +2904,7 @@ impl Fx {
         &self,
         repo: &Repo,
         base_branch: Option<&str>,
-        origin: Option<FeedbackOrigin>,
+        origin: Option<IntentOrigin>,
     ) -> Intent {
         self.h.script(vec![pass1("Fix the zoom", 0), pass2(&[])]);
         let extras = CreateExtras {
@@ -2825,7 +2982,7 @@ async fn send_starts_the_agent_from_the_base_branch() {
         idea: None,
     };
     let x = f
-        .complete_intent(&repo, Some("feedback/x"), Some(origin))
+        .complete_intent(&repo, Some("feedback/x"), Some(origin.into()))
         .await;
 
     let sent = f.svc.send(x.id).await.unwrap();
@@ -3244,12 +3401,15 @@ async fn a_fixed_dependency_keeps_the_intent_in_its_repository() {
 
     // With an origin as well, the fixed dependency is the reason given.
     let mut with_origin = before.clone();
-    with_origin.origin = Some(FeedbackOrigin {
-        folder: "docs/issues/x".into(),
-        branch: "feedback/x".into(),
-        commit: "0".repeat(40),
-        idea: None,
-    });
+    with_origin.origin = Some(
+        FeedbackOrigin {
+            folder: "docs/issues/x".into(),
+            branch: "feedback/x".into(),
+            commit: "0".repeat(40),
+            idea: None,
+        }
+        .into(),
+    );
     f.store.save_intent(&with_origin).await.unwrap();
     let err = f.svc.update(i.id, move_it()).await.unwrap_err();
     assert_eq!(err.code(), "fixed_dependency");
@@ -3372,7 +3532,7 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
         commit: "0".repeat(40),
         idea: None,
     };
-    for (base_branch, origin) in [(Some("feedback/x"), None), (None, Some(origin))] {
+    for (base_branch, origin) in [(Some("feedback/x"), None), (None, Some(origin.into()))] {
         let x = f.complete_intent(&repo, base_branch, origin).await;
 
         let err = f.svc.send(x.id).await.unwrap_err();
@@ -3418,6 +3578,137 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
         compose(&x, &[], true).first_message
     );
     assert!(!repo.path.join(".git").exists());
+}
+
+/// The origin of an intent made from a GitHub issue.
+fn record_origin() -> IntentOrigin {
+    IntentOrigin::Record(RecordRef {
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        id: "github.com/octo/alpha#7".into(),
+    })
+}
+
+#[tokio::test]
+async fn an_idea_packages_update_is_stored() {
+    let f = fx().await;
+    let repo = f.repo("r1").await;
+    let package = IdeaPackage {
+        explainer: true,
+        diagrams: false,
+        demo_video: false,
+        pr_url: None,
+        not_done: None,
+        implementation_intent_id: None,
+        pr_commit: None,
+        pr_pushed: false,
+    };
+    let origin = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "idea/x".into(),
+        commit: "0".repeat(40),
+        idea: Some(package.clone()),
+    };
+    let extras = CreateExtras {
+        base_branch: Some("idea/x".into()),
+        origin: Some(origin.into()),
+        ..CreateExtras::default()
+    };
+    let i = f
+        .svc
+        .create_with(text_request(&repo), extras)
+        .await
+        .unwrap();
+    f.finish_polish(i.id, IntentState::Draft).await;
+    const PR: &str = "https://github.com/octo/alpha/pull/9";
+
+    let answer = f
+        .svc
+        .update_idea(i.id, |p| p.pr_url = Some(PR.into()))
+        .await
+        .unwrap();
+
+    // The store keeps an origin it cannot read; one it is given is stored.
+    let stored = f.store.get_intent(i.id).await.unwrap().unwrap();
+    assert_eq!(stored, answer);
+    assert_eq!(
+        stored.feedback_origin().unwrap().idea,
+        Some(IdeaPackage {
+            pr_url: Some(PR.into()),
+            ..package
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_intent_from_a_record_is_not_a_feedback_intent() {
+    let feedback: IntentOrigin = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "feedback/x".into(),
+        commit: "0".repeat(40),
+        idea: None,
+    }
+    .into();
+
+    // A draft from a record moves to another repository; one Feedback made
+    // stays with its files.
+    let f = fx().await;
+    let repo = f.repo("r1").await;
+    let other = f.repo("r2").await;
+    let mut drafts = Vec::new();
+    for origin in [record_origin(), feedback.clone()] {
+        let extras = CreateExtras {
+            origin: Some(origin.clone()),
+            ..CreateExtras::default()
+        };
+        let i = f
+            .svc
+            .create_with(text_request(&repo), extras)
+            .await
+            .unwrap();
+        assert_eq!(i.origin, Some(origin));
+        f.finish_polish(i.id, IntentState::Draft).await;
+        drafts.push(i.id);
+    }
+    let move_it = || Patch {
+        repo_id: Some(other.id),
+        ..Patch::default()
+    };
+
+    let moved = f.svc.update(drafts[0], move_it()).await.unwrap();
+
+    assert_eq!(moved.repo_id, other.id);
+    assert_eq!(moved.origin, Some(record_origin()));
+    let err = f.svc.update(drafts[1], move_it()).await.unwrap_err();
+    assert_eq!(err.code(), "evidence_in_repo");
+    assert_eq!(f.svc.get(drafts[1]).await.unwrap().repo_id, repo.id);
+
+    // On a plain repository one Feedback made needs source control, and one
+    // from a record starts in place.
+    let f = real_fx().await;
+    let repo = f.plain_repo("folder").await;
+    let y = f.complete_intent(&repo, None, Some(feedback)).await;
+    let err = f.svc.send(y.id).await.unwrap_err();
+    assert!(matches!(err, IntentError::NeedsSourceControl), "{err:?}");
+    let x = f.complete_intent(&repo, None, Some(record_origin())).await;
+
+    let sent = f.svc.send(x.id).await.unwrap();
+
+    assert_eq!(sent.state, IntentState::Sent);
+    assert_eq!(sent.last_start_error, None);
+    assert_eq!(sent.origin, Some(record_origin()));
+    let agent = f
+        .store
+        .get_agent(sent.agent_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent.branch, None);
+    assert_eq!(agent.worktree_path, repo.path);
+    assert_eq!(
+        f.first_message(&agent).await,
+        compose(&x, &[], true).first_message
+    );
 }
 
 #[tokio::test]

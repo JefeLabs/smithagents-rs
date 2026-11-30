@@ -623,6 +623,67 @@ async fn three_pages_read_back_in_order_across_two_list_pages() {
 }
 
 #[tokio::test]
+async fn a_record_is_read_by_its_exact_address_only() {
+    let store = Store::open_in_memory().await.unwrap();
+    for (plugin, resource, id) in [
+        ("p", "issue", "a/b"),
+        ("q", "issue", "a/b"),
+        ("p", "other", "c"),
+    ] {
+        let title = format!("{plugin} {resource} {id}");
+        store
+            .apply_page(
+                plugin,
+                resource,
+                "run1",
+                &page(vec![item(id, &title, Some(AT))], &[], None),
+                time(AT),
+                None,
+                false,
+                &untyped_manifest(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let got = store.get_item("p", "issue", "a/b").await.unwrap().unwrap();
+    assert_eq!(
+        (got.id.as_str(), got.title.as_str(), got.url.as_deref()),
+        ("a/b", "p issue a/b", Some("https://example.com/a/b"))
+    );
+    assert_eq!(got.fields, json!({"n": "a/b"}));
+    assert_eq!((got.updated_at, got.synced_at), (Some(time(AT)), time(AT)));
+    // Another plugin's record of the same id is its own.
+    let theirs = store.get_item("q", "issue", "a/b").await.unwrap().unwrap();
+    assert_eq!(theirs.title, "q issue a/b");
+
+    // Nothing else is ever read: the three are compared whole, byte for
+    // byte, never as a pattern or a path.
+    for (plugin, resource, id) in [
+        ("p", "other", "a/b"),
+        ("p", "issue", "c"),
+        ("p", "issue", "A/B"),
+        ("p", "issue", "a%2Fb"),
+        ("p", "issue", "a/b\0"),
+        ("p", "issue", "a/b "),
+        ("p", "issue", "%"),
+        ("p", "issue", "_/b"),
+        ("p", "issue", "a/%"),
+        ("p", "issue", "../q/issue/a/b"),
+        ("p", "issue", "a/b' OR '1'='1"),
+        ("p", "%", "a/b"),
+        ("%", "issue", "a/b"),
+        ("p", "issue", ""),
+    ] {
+        assert_eq!(
+            store.get_item(plugin, resource, id).await.unwrap(),
+            None,
+            "{plugin} {resource} {id:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_page_stores_its_listing_with_its_cursor() {
     let store = Store::open_in_memory().await.unwrap();
     let listing = |s: SyncState| (s.cursor, s.listing_id, s.listing_from_start);

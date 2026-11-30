@@ -76,8 +76,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use smithagents_core::agent::{AgentState, Repo};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
+use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+use smithagents_core::intent::IntentOrigin;
 use smithagents_core::intent::{
     slugify, AgentDefaults, Answer, AnswerInput, Content, CreateIntentRequest, Intent,
     IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Patch, Phase,
@@ -162,8 +163,9 @@ pub enum IntentError {
     DependencyCycle,
     #[error("dependency is in a different repository")]
     DependencyCrossRepo,
-    /// The intent has an origin: the files it was made from are on a branch
-    /// of its repository, so it cannot move to another one (HTTP 409).
+    /// The intent has a feedback origin: the files it was made from are on
+    /// a branch of its repository, so it cannot move to another one (HTTP
+    /// 409).
     #[error("This intent's evidence is in its repository, so the repository cannot be changed.")]
     EvidenceInRepo,
     /// The intent has a fixed dependency, which must stay in its repository
@@ -280,8 +282,9 @@ impl IntentError {
 pub struct CreateExtras {
     /// The branch the intent's agent starts from.
     pub base_branch: Option<String>,
-    /// Where a Submit-made intent's files are.
-    pub origin: Option<FeedbackOrigin>,
+    /// Where the intent came from: where a Submit-made intent's files are,
+    /// or the plugin's record it was made from.
+    pub origin: Option<IntentOrigin>,
     /// Acceptance criteria, in order (an idea package's).
     pub fixed_criteria: Vec<String>,
     /// An intent of the same repository this one depends on (an
@@ -720,7 +723,7 @@ impl IntentService {
         // Its agent starts from a branch of this repository that holds its
         // files: in another repository that branch is not there, or is not
         // the same.
-        if new_repo.is_some() && intent.origin.is_some() {
+        if new_repo.is_some() && intent.feedback_origin().is_some() {
             return Err(IntentError::EvidenceInRepo);
         }
         if title.is_none()
@@ -1292,7 +1295,7 @@ impl IntentService {
     /// id>`) from the intent's base branch (else the repository's default
     /// branch). On a plain repository it works in the folder itself, on no
     /// branch, and no git runs; an intent there that names a base branch or
-    /// has an origin is `NeedsSourceControl`, before anything is made.
+    /// has a feedback origin is `NeedsSourceControl`, before anything is made.
     /// An agent whose first message is refused is closed again.
     ///
     /// The agent's environment is resolved once, after the plain-folder
@@ -1309,7 +1312,7 @@ impl IntentService {
             .await?
             .ok_or(IntentError::RepoNotFound)?;
         let in_place = repo.is_plain();
-        if in_place && (intent.base_branch.is_some() || intent.origin.is_some()) {
+        if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
         let env = self.inner.agents.agent_env().await?;
@@ -1412,6 +1415,7 @@ impl IntentService {
         for target in targets {
             if let Some(t) = self.inner.store.get_intent(target).await? {
                 deps.push(DepSummary {
+                    from_record: t.record_origin().is_some(),
                     slug: t.slug,
                     title: t.content.title,
                     current_behavior: t.content.current_behavior,
@@ -1475,8 +1479,7 @@ impl IntentService {
         let _reservation = self.reserve(id).await;
         let mut intent = self.get(id).await?;
         let idea = intent
-            .origin
-            .as_mut()
+            .feedback_origin_mut()
             .and_then(|origin| origin.idea.as_mut())
             .ok_or_else(|| IntentError::Invalid("this intent is not an idea package".into()))?;
         change(idea);
@@ -1700,8 +1703,11 @@ impl IntentService {
         let mut polished = intent.content.clone();
         let report = apply_pass2(&mut polished, &raw, &ctx)?;
         for (given, why) in &report.dropped_dependencies {
-            // What the model gave, masked already: logged without a mark.
-            let given = masker.mask_for_log(given);
+            // What the model gave, masked first (a cut could split a value),
+            // then one cleaned line of at most 64 characters: the model may
+            // have written what a stranger's ticket asked for, line breaks
+            // included. `why` is the daemon's own words.
+            let given = smithagents_core::text::line(&masker.mask_for_log(given), 64);
             tracing::debug!(intent_id = %id, candidate = %given, "dropped a proposed dependency: {why}");
         }
 
@@ -2161,6 +2167,16 @@ impl PassFailure {
             }
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
                 format!("polish pass {pass} got unreadable output from the model; retry")
+            }
+            PassFailure::Harness(HarnessError::ProgramTooOld { program, needs, .. }) => format!(
+                "polish pass {pass} could not run: {program} is older than this version of \
+                 SmithAgents needs ({needs} or later) and must be updated"
+            ),
+            PassFailure::Harness(HarnessError::ProgramLacksOption { program, option }) => {
+                format!(
+                    "polish pass {pass} could not run: this version of {program} lacks an \
+                     option SmithAgents needs ({option})"
+                )
             }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")

@@ -318,6 +318,18 @@ pub struct ResourceItem {
     pub synced_at: DateTime<Utc>,
 }
 
+/// A record of a plugin, by its address.
+///
+/// The three members are a plugin's text, and this type neither bounds nor
+/// cleans them: they are checked where they enter the daemon and shown
+/// only through [`crate::text::line`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordRef {
+    pub plugin_id: String,
+    pub resource: String,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemsPage {
     pub items: Vec<ResourceItem>,

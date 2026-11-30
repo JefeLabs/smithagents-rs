@@ -5,8 +5,10 @@
 //! generic icon. The cache's own test is pure; the shell's is headless
 //! (`#[gpui_kit::test]`): no real window, no daemon. Last, a scan of the
 //! app's sources keeps any later change from handing bytes to the SVG
-//! parser, and one of the files this plan added keeps them to one opener of
-//! a link, with no image and no program.
+//! parser, and one of the files this plan added or changed keeps them to
+//! one opener of a link, with no image and no program. The app's own
+//! catalog is read through the daemon's check of an icon file, as the guide
+//! says it passes.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -18,13 +20,17 @@ use std::rc::Rc;
 
 use common::tools::{github_status, github_tools, FakeTools, ToolCall};
 use common::ui::open_shell_options;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::Root;
+use gpui_kit::AssetSource as _;
 use gpui_kit::{Entity, TestAppContext, WindowHandle};
+use smithagents_app::assets::AppAssets;
 use smithagents_app::link::ToolCommands;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tool_icons::{IconCache, ToolIcon};
+use smithagents_core::icon::{check_svg, IconError};
 use smithagents_core::plugin::{IconRef, ToolInfo};
 
 /// An icon file as a plugin ships it.
@@ -208,19 +214,23 @@ fn names_one_of(line: &str, names: &[&str]) -> bool {
     names.iter().any(|name| code.contains(name))
 }
 
-/// The files this plan added to the app, which show what plugins supply:
-/// their tools, records and details.
-const PLAN_FILES: [&str; 12] = [
+/// The files this plan added or changed in the app that show what plugins
+/// supply: their tools, records and details.
+const PLAN_FILES: [&str; 16] = [
     "detail_vm.rs",
     "filters_vm.rs",
     "link/tools.rs",
     "plugins_model.rs",
+    "record_actions_vm.rs",
+    "shell.rs",
     "table_vm.rs",
     "tool_icons.rs",
     "tools_vm.rs",
     "views/bottom_pane.rs",
     "views/filter_bar.rs",
+    "views/rail.rs",
     "views/record_pane.rs",
+    "views/record_pane/actions.rs",
     "views/tool_table.rs",
     "views/tool_view.rs",
 ];
@@ -277,6 +287,9 @@ fn what_plugins_supply_opens_one_link_and_draws_no_image() {
     // reaches the system only through the record pane's one opener, behind
     // `detail_link`, and nothing in these files draws an image or runs a
     // program. A change here is meant to be made on purpose.
+    for file in ["views/rail.rs", "shell.rs"] {
+        assert!(PLAN_FILES.contains(&file), "{file} is scanned");
+    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut opens = Vec::new();
     let mut found = Vec::new();
@@ -349,4 +362,45 @@ fn the_scan_sees_each_way_of_writing_one_and_skips_comments() {
     ] {
         assert!(!is_refused(line), "{line}");
     }
+}
+
+/// The kit's own icons that give their size with a unit (`width="24px"`),
+/// which the daemon's check of an icon file refuses.
+const KITS_REFUSED: [&str; 5] = [
+    "resize-corner",
+    "window-close",
+    "window-maximize",
+    "window-minimize",
+    "window-restore",
+];
+
+#[test]
+fn every_catalog_icon_passes_the_daemons_check_but_the_kits_five() {
+    // The guide's sentence on the app's catalog. Only the app's own icons
+    // are read, through the daemon's check (an XML reader in core), never
+    // GPUI's SVG parser.
+    let paths = AppAssets.list("icons/").unwrap();
+    assert_eq!(paths.len(), IconName::ALL.len(), "the whole catalog");
+    let mut refused = Vec::new();
+    for path in &paths {
+        let bytes = AppAssets
+            .load(path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} is not served"));
+        if let Err(why) = check_svg(&bytes) {
+            let name = path
+                .strip_prefix("icons/")
+                .and_then(|name| name.strip_suffix(".svg"))
+                .unwrap_or(path);
+            refused.push((name.to_owned(), why));
+        }
+    }
+    let names: Vec<&str> = refused.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, KITS_REFUSED, "refused: {refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|(_, why)| matches!(why, IconError::Proportions)),
+        "each for its size: {refused:?}"
+    );
 }

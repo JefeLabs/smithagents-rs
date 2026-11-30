@@ -10,6 +10,7 @@ pub mod center;
 pub mod feedback;
 pub mod filter_bar;
 pub mod intents;
+pub(crate) mod question;
 pub mod rail;
 pub mod record_pane;
 pub mod settings;

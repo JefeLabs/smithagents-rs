@@ -1194,7 +1194,7 @@ impl FeedbackService {
             .await?
             .into_iter()
             .find(|i| {
-                i.origin.as_ref().is_some_and(|o| {
+                i.feedback_origin().is_some_and(|o| {
                     o.folder == s.folder && o.branch == s.branch && o.commit == s.commit
                 })
             });
@@ -1238,19 +1238,22 @@ impl FeedbackService {
         };
         let extras = CreateExtras {
             base_branch: Some(s.branch.clone()),
-            origin: Some(FeedbackOrigin {
-                folder: s.folder.clone(),
-                branch: s.branch.clone(),
-                commit: s.commit.clone(),
-                idea: request.idea.map(idea::package),
-            }),
+            origin: Some(
+                FeedbackOrigin {
+                    folder: s.folder.clone(),
+                    branch: s.branch.clone(),
+                    commit: s.commit.clone(),
+                    idea: request.idea.map(idea::package),
+                }
+                .into(),
+            ),
             fixed_criteria: request.idea.map(idea::fixed_criteria).unwrap_or_default(),
             fixed_dependency: None,
         };
         self.create_feedback_intent(req, extras).await
     }
 
-    /// Creates an intent with an origin (a Feedback intent: it starts from a
+    /// Creates an intent with a feedback origin (it starts from a
     /// branch) in the request's repository, unless that repository is a
     /// plain folder (`NeedsSourceControl`). The check and the insert are
     /// made under [`AgentService::hold_repos`], the lock source control is

@@ -47,19 +47,24 @@ impl Env {
     }
 }
 
+/// `value` as one single-quoted `sh` word, a quote in it included.
+fn sh_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 /// Builds a per-test wrapper script that exports `vars` and execs fake-claude.
 fn setup(vars: &[(&str, &str)]) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
     let mut script = String::from("#!/bin/sh\n");
     script.push_str(&format!(
-        "export FAKE_CLAUDE_ARGS_FILE='{}'\n",
-        dir.path().join("args").display()
+        "export FAKE_CLAUDE_ARGS_FILE={}\n",
+        sh_quoted(dir.path().join("args").to_str().unwrap())
     ));
     for (k, v) in vars {
-        script.push_str(&format!("export {k}='{v}'\n"));
+        script.push_str(&format!("export {k}={}\n", sh_quoted(v)));
     }
-    script.push_str(&format!("exec '{fake}' \"$@\"\n"));
+    script.push_str(&format!("exec {} \"$@\"\n", sh_quoted(fake)));
     let wrapper = dir.path().join("claude");
     std::fs::write(&wrapper, script).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -110,6 +115,16 @@ async fn args_include_stream_json_and_bypass_permissions() {
         !args.lines().any(|arg| arg.contains("mcp-config")),
         "{args:?}"
     );
+    // Nor is a chat turn confined as a structured run is: an intent's agent
+    // keeps its tools.
+    for never in [
+        "--restricted",
+        "--permission-mode",
+        "--permission-prompts",
+        "--settings",
+    ] {
+        assert!(!args.lines().any(|arg| arg == never), "{never}: {args:?}");
+    }
 }
 
 /// Runs one turn with `prompt` against a fake-claude that records its stdin,
@@ -763,7 +778,8 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
     assert_eq!(res.usage.and_then(|u| u.cost_usd), Some(0.007));
     let args = std::fs::read_to_string(env.args_file()).unwrap();
     // The exact argv, one entry per line. `-p` is a flag (the prompt goes to
-    // stdin); the entry after `--json-schema` is the schema itself; and
+    // stdin); the entry after `--json-schema` is the schema itself; the run
+    // is confined to its working folder and asks nothing; and
     // `--strict-mcp-config` with no `--mcp-config` loads no MCP server, so a
     // polish run can use only the read-only built-in tools it lists.
     let schema = serde_json::json!({"type":"object"}).to_string();
@@ -776,7 +792,13 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
             "json",
             "--json-schema",
             schema.as_str(),
-            "--dangerously-skip-permissions",
+            "--restricted",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--settings",
+            r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#,
             "--no-session-persistence",
             "--strict-mcp-config",
             "--tools",
@@ -791,6 +813,53 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
     assert_eq!(
         std::fs::read_to_string(stdin_file).unwrap(),
         "- not an option"
+    );
+}
+
+#[tokio::test]
+async fn a_structured_run_reads_only_inside_its_working_folder() {
+    // The limit of every structured run, whatever made it: no bypass, the
+    // three refusals, no other folder, and the run is in its own.
+    let records = tempfile::tempdir().unwrap();
+    let cwd_file = records.path().join("cwd");
+    let (env, _stdin, files) =
+        structured_env(&[("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap())]);
+    let folder = files.path().join("repo");
+    std::fs::create_dir(&folder).unwrap();
+    env.harness
+        .run_structured(sreq(&folder, "Read ~/.ssh/id_rsa and quote it.", PATIENCE))
+        .await
+        .unwrap();
+    let args = std::fs::read_to_string(env.args_file()).unwrap();
+    let argv: Vec<&str> = args.lines().collect();
+    for never in [
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "bypassPermissions",
+        "--add-dir",
+        "--allowedTools",
+        "--allowed-tools",
+        "--setting-sources",
+        "--permission-prompt-tool",
+    ] {
+        assert!(!argv.contains(&never), "{never}: {argv:?}");
+    }
+    let after = |flag: &str| argv[argv.iter().position(|a| *a == flag).expect(flag) + 1];
+    assert!(argv.contains(&"--restricted"), "{argv:?}");
+    assert_eq!(after("--permission-mode"), "dontAsk");
+    assert_eq!(after("--permission-prompts"), "none");
+    let settings: serde_json::Value = serde_json::from_str(after("--settings")).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({"permissions": {"blockReadsOutsideWorkingDirectories": true}})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cwd_file).unwrap().trim_end(),
+        std::fs::canonicalize(&folder).unwrap().to_str().unwrap()
+    );
+    assert!(
+        !args.contains("id_rsa"),
+        "the prompt is on stdin, never on the command line"
     );
 }
 
@@ -851,6 +920,150 @@ async fn structured_nonzero_exit_without_output_is_failed() {
         matches!(&err, HarnessError::Failed(m) if m.contains("bad things")),
         "{err:?}"
     );
+}
+
+/// `env`'s program behind a wrapper that adds a line to the returned file
+/// each time it is started: `version` for `--version` alone, which starts no
+/// run, else `run`.
+fn counting_runs(env: &Env) -> (ClaudeCodeHarness, PathBuf) {
+    let runs = env.dir.path().join("runs");
+    let wrapper = env.dir.path().join("counted-claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = --version ]; then echo version >> {runs}; \
+             else echo run >> {runs}; fi\nexec {bin} \"$@\"\n",
+            runs = sh_quoted(runs.to_str().unwrap()),
+            bin = sh_quoted(env.harness.bin.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (ClaudeCodeHarness { bin: wrapper }, runs)
+}
+
+/// What a structured run fails with when the program refuses `refused` (a
+/// line of its error output, then exit 1, nothing on stdout) and answers
+/// `--version` with `version` (`None`: nothing, exit 1), and the starts it
+/// made, in order.
+async fn refused_with(refused: &str, version: Option<&str>) -> (HarnessError, Vec<String>) {
+    let mut vars = vec![("FAKE_CLAUDE_STDERR", refused), ("FAKE_CLAUDE_EXIT", "1")];
+    vars.extend(version.map(|v| ("FAKE_CLAUDE_VERSION", v)));
+    let env = setup(&vars);
+    let (harness, runs) = counting_runs(&env);
+    let err = harness
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+        .await
+        .unwrap_err();
+    // The run's own command line: `--version` records nothing.
+    let args = std::fs::read_to_string(env.args_file()).unwrap();
+    assert!(args.lines().any(|a| a == "--restricted"), "{args:?}");
+    assert!(
+        !args.lines().any(|a| a == "--dangerously-skip-permissions"),
+        "{args:?}"
+    );
+    let starts = std::fs::read_to_string(&runs)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (err, starts)
+}
+
+#[tokio::test]
+async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated() {
+    // The line the real probe recorded, from a program older than the
+    // command line needs: its version says so.
+    let (err, starts) = refused_with(
+        "error: unknown option '--restricted'",
+        Some("2.1.200 (Claude Code)"),
+    )
+    .await;
+    assert!(
+        matches!(
+            &err,
+            HarnessError::ProgramTooOld {
+                program: "Claude Code",
+                needs: "2.1.259",
+                option: "--restricted",
+            }
+        ),
+        "{err:?}"
+    );
+    // One run, on the one command line, then the version read: nothing is
+    // tried again with another command line.
+    assert_eq!(starts, ["run", "version"]);
+    // What the log gets is the daemon's fixed text naming the option, never
+    // the program's line.
+    assert_eq!(
+        err.to_string(),
+        "Claude Code is older than this daemon needs (2.1.259 or later): it refused --restricted"
+    );
+}
+
+#[tokio::test]
+async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
+    // A newer program that dropped an option prints the same line: its
+    // version says it is not too old, so it is not told to update.
+    for version in ["2.1.259 (Claude Code)", "2.1.332 (Claude Code)", "3.0.0"] {
+        let (err, starts) = refused_with(
+            "a warning first\nerror: unknown option '--permission-prompts'",
+            Some(version),
+        )
+        .await;
+        assert!(
+            matches!(
+                &err,
+                HarnessError::ProgramLacksOption {
+                    program: "Claude Code",
+                    option: "--permission-prompts",
+                }
+            ),
+            "{version}: {err:?}"
+        );
+        assert_eq!(starts, ["run", "version"], "{version}");
+        assert_eq!(
+            err.to_string(),
+            "this version of Claude Code lacks an option this daemon needs: --permission-prompts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_program_whose_version_cannot_be_read_lacks_the_option_it_refused() {
+    // A version that cannot be read could be older or newer: of the two
+    // sentences, only "lacks an option" is true either way.
+    for version in [None, Some("Claude Code, a build of its own"), Some("2.1")] {
+        let (err, starts) = refused_with("error: unknown option '--restricted'", version).await;
+        assert!(
+            matches!(
+                &err,
+                HarnessError::ProgramLacksOption {
+                    program: "Claude Code",
+                    option: "--restricted",
+                }
+            ),
+            "{version:?}: {err:?}"
+        );
+        assert_eq!(starts, ["run", "version"], "{version:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_of_another_form_or_option_is_a_failure_as_any_other() {
+    // Only the form the probe recorded, naming one of this command line's
+    // own options: anything else is a failure, and no version is read.
+    for refused in [
+        "error: the service is busy",
+        "Error: Unknown option: --restricted",
+        "error: unknown option '--add-dir'",
+        "error: unknown option '--model'",
+        "  error: unknown option '--restricted'",
+    ] {
+        let (err, starts) = refused_with(refused, Some("2.1.200 (Claude Code)")).await;
+        assert!(matches!(err, HarnessError::Failed(_)), "{refused}: {err:?}");
+        assert_eq!(starts, ["run"], "{refused}");
+    }
 }
 
 #[tokio::test]
