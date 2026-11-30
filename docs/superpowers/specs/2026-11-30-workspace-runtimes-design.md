@@ -274,10 +274,11 @@ daemon's by nature (its connection, limits, plugins, machine) stays with it.
 | Never said of it | runs on, is on, is at, moves to; "local", "remote", "SSH"; "its daemon", "its token", "its machine" | any word but "runtime" (the glossary retired the earlier one); a daemon is never called a runtime |
 
 The **daemon** is the program on a runtime, and is named through it: "the
-daemon on build box". It manages that runtime's agents, and nothing else
-does **[owner, 2026-11-30]**: the app is a client of each daemon, and holds
-and decides nothing of an agent's work (D16, D37, D38). A Workspace's
-runtime is one machine or container as
+daemon on build box". It manages that runtime's agents **[owner,
+2026-11-30]**, and nothing else does (the coordinator's reading of the same
+sentence, which this design follows): the app is a client of each daemon,
+and holds and decides nothing of an agent's work (D16, D37, D38). A
+Workspace's runtime is one machine or container as
 that Workspace uses it, with a daemon and a folder of its own there. The
 same machine can be a runtime of two Workspaces: each has its own daemon and
 folder there, and its own limits, as two Workspaces that both use this
