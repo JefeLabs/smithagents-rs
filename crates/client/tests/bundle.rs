@@ -95,6 +95,8 @@ fn refusal(err: &BundleError) -> (&'static str, &Path, &Path) {
         BundleError::NotAFile { folder, file } => ("NotAFile", folder, file),
         BundleError::TooLong { folder, file } => ("TooLong", folder, file),
         BundleError::Io { folder, file, .. } => ("Io", folder, file),
+        BundleError::BadName { folder, file } => ("BadName", folder, file),
+        BundleError::TooLarge { folder, file } => ("TooLarge", folder, file),
         BundleError::NoBundle { .. } => panic!("not a refusal: {err:?}"),
     }
 }
@@ -477,27 +479,27 @@ fn a_hard_link_is_sent_as_the_file_it_is() {
 #[test]
 fn a_name_that_is_not_plain_text_is_refused() {
     let scratch = TempDir::new().unwrap();
-    for (i, name) in [
-        "line\nbreak.so",
-        "tab\there",
-        "esc\u{1b}[31m",
-        "\u{202e}os.txt",
-        "zero\u{200b}width",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // Each name, and how the error carries it: as shown text, never its own
+    // characters.
+    let names = [
+        ("line\nbreak.so", "line break.so"),
+        ("tab\there", "tab here"),
+        ("esc\u{1b}[31m", "esc [31m"),
+        ("\u{202e}os.txt", " os.txt"),
+        ("zero\u{200b}width", "zero width"),
+    ];
+    for (i, (name, shown)) in names.into_iter().enumerate() {
         let b = scratch.path().join(format!("b{i}"));
         bundle_in(&b);
         put(&b.join("plugins/a").join(name), b"x", 0o644);
         let err = Bundle::read(&b).unwrap_err();
-        let file = Path::new("plugins/a").join(name);
+        let file = PathBuf::from(format!("plugins/a/{shown}"));
         assert_eq!(
             refusal(&err),
-            ("TooLong", b.as_path(), file.as_path()),
+            ("BadName", b.as_path(), file.as_path()),
             "{name:?}"
         );
-        assert!(!err.to_string().contains(&*scratch.path().to_string_lossy()));
+        names_no_path(&err, scratch.path());
         // A folder of such a name is refused before anything in it is read
         // (a link there would be NotAFile).
         let c = scratch.path().join(format!("c{i}"));
@@ -505,22 +507,43 @@ fn a_name_that_is_not_plain_text_is_refused() {
         fs::create_dir(c.join("plugins").join(name)).unwrap();
         symlink("nothing", c.join("plugins").join(name).join("link")).unwrap();
         let err = Bundle::read(&c).unwrap_err();
-        let file = Path::new("plugins").join(name);
+        let file = PathBuf::from(format!("plugins/{shown}"));
         assert_eq!(
             refusal(&err),
-            ("TooLong", c.as_path(), file.as_path()),
+            ("BadName", c.as_path(), file.as_path()),
             "{name:?}"
         );
     }
+
+    // A long one is carried in 128 characters at most.
+    let b = scratch.path().join("long");
+    bundle_in(&b);
+    put(
+        &b.join("plugins/a").join(format!("{}\n", "x".repeat(150))),
+        b"x",
+        0o644,
+    );
+    let err = Bundle::read(&b).unwrap_err();
+    let (kind, _, file) = refusal(&err);
+    let file = file.to_str().unwrap();
+    assert_eq!(kind, "BadName");
+    assert_eq!(file.chars().count(), 128, "{file}");
+    assert!(
+        file.starts_with("plugins/a/xxx") && file.ends_with('…'),
+        "{file}"
+    );
+
     // A name that is not UTF-8, where the file system can hold one (macOS's
-    // cannot: the name rule's own test in bundle.rs covers it there).
+    // cannot: bundle.rs's own tests cover it there).
     let b = scratch.path().join("not-utf8");
     bundle_in(&b);
     let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff.so");
     if fs::write(b.join("plugins/a").join(name), b"x").is_ok() {
         let err = Bundle::read(&b).unwrap_err();
-        let file = Path::new("plugins/a").join(name);
-        assert_eq!(refusal(&err), ("TooLong", b.as_path(), file.as_path()));
+        assert_eq!(
+            refusal(&err),
+            ("BadName", b.as_path(), Path::new("plugins/a/\u{fffd}.so"))
+        );
     }
 }
 
@@ -608,13 +631,39 @@ fn a_file_ustar_cannot_size_is_refused_and_a_bundle_has_no_limit_of_its_own() {
     let err = Bundle::read(&b).unwrap_err();
     assert_eq!(
         refusal(&err),
-        ("Io", b.as_path(), Path::new("plugins/a/second.bin"))
+        ("TooLarge", b.as_path(), Path::new("plugins/a/second.bin"))
     );
-    let BundleError::Io { source, .. } = &err else {
-        unreachable!()
-    };
-    assert_eq!(source.kind(), std::io::ErrorKind::FileTooLarge);
     names_no_path(&err, scratch.path());
+}
+
+#[test]
+fn the_bundles_own_folder_may_be_a_link() {
+    let scratch = TempDir::new().unwrap();
+    // The owner points the daemons folder's entry at a build's output.
+    let built = scratch.path().join("build-output");
+    bundle_in(&built);
+    let d = scratch.path().join("daemons");
+    fs::create_dir(&d).unwrap();
+    symlink(&built, d.join("linux-x86_64")).unwrap();
+    let roots = BundleRoots {
+        own: None,
+        daemons_dir: d.clone(),
+    };
+
+    let bundle = roots.find("linux", "x86_64").unwrap();
+
+    assert_eq!(bundle.folder, d.join("linux-x86_64"));
+    assert_eq!(bundle.files, Bundle::read(&built).unwrap().files);
+    let out = stream(&bundle);
+    assert_eq!(out, stream(&Bundle::read(&built).unwrap()));
+    // What is inside it is still refused through a link.
+    symlink(scratch.path(), built.join("plugins/up")).unwrap();
+    let err = roots.find("linux", "x86_64").unwrap_err();
+    let in_link = d.join("linux-x86_64");
+    assert_eq!(
+        refusal(&err),
+        ("NotAFile", in_link.as_path(), Path::new("plugins/up"))
+    );
 }
 
 #[test]

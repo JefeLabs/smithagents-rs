@@ -11,6 +11,14 @@
 //!
 //! The other machine's `uname` names the kind of machine, so its words name a
 //! folder here only when they are plain ([`BundleRoots::find`]).
+//!
+//! Only the format's limits apply. A file of 8 GiB or more is refused
+//! ([`BundleError::TooLarge`]): ustar's size field holds eleven octal
+//! digits. A whole bundle has no limit of its own (the free space on the
+//! other machine is checked before a copy). The depth is bounded by the name
+//! ustar can hold: a folder whose own name is already too long
+//! ([`BundleError::TooLong`]) is not walked into, so no folder walked is
+//! more than 124 below `plugins/` (each takes two bytes at least).
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -26,6 +34,10 @@ const PLUGINS: &str = "plugins";
 
 /// The longest word of a kind of machine (an `os` or an `arch`).
 const KIND_WORD_MAX: usize = 32;
+
+/// The most characters of a name that is not plain text an error carries,
+/// as shown text.
+const SHOWN_NAME_MAX: usize = 128;
 
 /// The largest file ustar's size field holds: eleven octal digits. The `tar`
 /// crate writes GNU's binary number above it, which is not ustar.
@@ -153,11 +165,10 @@ impl Bundle {
     /// Nothing else in `folder` is taken (the app's own folder holds the app
     /// too). A bundle without `plugins/` is its smithagentsd alone. A link, a
     /// pipe, a socket or a device is [`BundleError::NotAFile`]; a name that
-    /// is not plain text or that ustar cannot hold is [`BundleError::TooLong`],
-    /// and a folder of such a name is not walked into; a file ustar cannot
-    /// give the size of (8 GiB or more) is [`BundleError::Io`] with
-    /// [`io::ErrorKind::FileTooLarge`]. `folder` itself is the owner's to
-    /// name, and may be reached through a link.
+    /// is not plain text is [`BundleError::BadName`], one that ustar cannot
+    /// hold [`BundleError::TooLong`], and a folder of either is not walked
+    /// into; a file of 8 GiB or more is [`BundleError::TooLarge`]. `folder`
+    /// itself is the owner's to name, and may be reached through a link.
     pub fn read(folder: &Path) -> Result<Bundle, BundleError> {
         let mut reader = Reader {
             folder,
@@ -191,7 +202,9 @@ impl Bundle {
 
 /// Why a bundle could not be found or read. The `Display` of each names no
 /// path (the app's sentence names the folder; a log line never holds a path
-/// of the owner's home).
+/// of the owner's home). A `file` whose name is not plain text is carried as
+/// shown text only: converted lossily, as [`text::line`] makes it, at most
+/// 128 characters; never its own bytes.
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
     /// No smithagentsd for that kind of machine; where it would go, when its names can name a folder.
@@ -201,10 +214,8 @@ pub enum BundleError {
     /// file nor a folder.
     #[error("a file of the bundle is a symbolic link or a special file")]
     NotAFile { folder: PathBuf, file: PathBuf },
-    /// In the bundle `folder`, `file` has a name ustar cannot hold: too long,
-    /// or not plain text (not UTF-8, or with a hidden character such as a
-    /// line break). `file` is the name as it is on disk.
-    #[error("a file of the bundle has a name that cannot be copied")]
+    /// In the bundle `folder`, `file` has a name ustar cannot hold.
+    #[error("a file of the bundle has a name too long to copy")]
     TooLong { folder: PathBuf, file: PathBuf },
     /// In the bundle `folder`, `file` could not be read.
     #[error("a file of the bundle could not be read: {source}")]
@@ -213,6 +224,15 @@ pub enum BundleError {
         file: PathBuf,
         source: io::Error,
     },
+    /// In the bundle `folder`, `file` has a name that is not plain text: not
+    /// UTF-8, or with a hidden character ([`text::hidden`]: a control
+    /// character, a line break, a reordering mark).
+    #[error("a file of the bundle has a name that is not plain text")]
+    BadName { folder: PathBuf, file: PathBuf },
+    /// In the bundle `folder`, `file` is 8 GiB or more, which ustar's size
+    /// field cannot hold.
+    #[error("a file of the bundle is too large to copy")]
+    TooLarge { folder: PathBuf, file: PathBuf },
 }
 
 /// The walk of one bundle's folder.
@@ -239,7 +259,7 @@ impl Reader<'_> {
         for name in names {
             let path = dir.join(&name);
             if !plain_name(&name) {
-                return Err(self.too_long(&path));
+                return Err(self.bad_name(&path));
             }
             let meta = self.look(&path)?;
             self.entry(&path, &meta)?;
@@ -274,7 +294,7 @@ impl Reader<'_> {
         }
         let size = if dir { 0 } else { meta.len() };
         if size > MAX_FILE_SIZE {
-            return Err(self.io(path, too_large()));
+            return Err(self.too_large(path));
         }
         self.files.push(BundleFile {
             path: path.to_path_buf(),
@@ -288,31 +308,54 @@ impl Reader<'_> {
     fn not_a_file(&self, file: &Path) -> BundleError {
         BundleError::NotAFile {
             folder: self.folder.to_path_buf(),
-            file: file.to_path_buf(),
+            file: carried(file),
         }
     }
 
     fn too_long(&self, file: &Path) -> BundleError {
         BundleError::TooLong {
             folder: self.folder.to_path_buf(),
-            file: file.to_path_buf(),
+            file: carried(file),
         }
     }
 
     fn io(&self, file: &Path, source: io::Error) -> BundleError {
         BundleError::Io {
             folder: self.folder.to_path_buf(),
-            file: file.to_path_buf(),
+            file: carried(file),
             source,
+        }
+    }
+
+    fn bad_name(&self, file: &Path) -> BundleError {
+        BundleError::BadName {
+            folder: self.folder.to_path_buf(),
+            file: carried(file),
+        }
+    }
+
+    fn too_large(&self, file: &Path) -> BundleError {
+        BundleError::TooLarge {
+            folder: self.folder.to_path_buf(),
+            file: carried(file),
         }
     }
 }
 
-fn too_large() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::FileTooLarge,
-        "8 GiB or more, which a tar header cannot hold",
-    )
+/// `file` (relative to the bundle) as an error carries it: as it is when
+/// each part is a plain name, else as shown text only, converted lossily,
+/// cleaned and bounded by [`text::line`]. Names are checked before anything
+/// else is done with them, so only [`BundleError::BadName`] meets one that
+/// is not plain.
+fn carried(file: &Path) -> PathBuf {
+    if file
+        .components()
+        .all(|part| matches!(part, Component::Normal(name) if plain_name(name)))
+    {
+        file.to_path_buf()
+    } else {
+        PathBuf::from(text::line(&file.to_string_lossy(), SHOWN_NAME_MAX))
+    }
 }
 
 /// Whether a name of a file or a folder is plain text: UTF-8, with no
@@ -591,6 +634,28 @@ mod tests {
         assert!(tar_name(Path::new(OsStr::from_bytes(b"plugins/\xff")), false).is_none());
         assert!(plain_name(OsStr::new("lib.so")));
         assert!(plain_name(OsStr::new("ünïcode.toml")));
+    }
+
+    /// A name that is not UTF-8 is carried as shown text, never its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_plain_is_carried_as_shown_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let reader = Reader {
+            folder: Path::new("/path/to/bundle"),
+            files: Vec::new(),
+        };
+        let raw = Path::new(OsStr::from_bytes(b"plugins/\xff\n\x1b[31m.so"));
+        let BundleError::BadName { file, .. } = reader.bad_name(raw) else {
+            unreachable!()
+        };
+        assert_eq!(file, Path::new("plugins/\u{fffd} [31m.so"));
+        assert!(file.to_str().is_some());
+        // A plain path is carried as it is.
+        let BundleError::NotAFile { file, .. } = reader.not_a_file(Path::new("plugins/a b")) else {
+            unreachable!()
+        };
+        assert_eq!(file, Path::new("plugins/a b"));
     }
 
     #[test]
