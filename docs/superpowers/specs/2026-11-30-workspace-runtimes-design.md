@@ -11,7 +11,10 @@ Legend: **[owner]** = the owner's own words, with their date. **[direction]**
 confirmed by the owner. **[built]** = as the code on `main` has it (commit
 d741a90). **[designer]** = the designer's decision, not the owner's words:
 each one is numbered (D1, D2, …), has its reason and its cost if wrong, and
-is listed again at the end for the owner to verify.
+is listed again at the end for the owner to verify. **[ruling]** = the
+coordinator's ruling after the builder check: on 2026-11-30 a builder read
+this design to plan from it and named six things it would have had to
+guess; the coordinator ruled on each (D46 to D51).
 
 ## Intent
 
@@ -113,7 +116,9 @@ runtimes to use their own assigned sign-ins.
   **[owner]**.
 - Each runtime keeps its own limits, sign-ins, secrets, queue and settings.
   Nothing the owner said is per daemon is shared or added up.
-- No change to the daemon, to the wire or to the database.
+- No change to what a daemon does, to the wire or to the database. The
+  first plan rewords a few of the daemon's sentences (D49), and nothing else
+  of it changes.
 - The install over SSH, the runtime providers, the sign-in service and the
   agent programs each have a stated place to plug in.
 
@@ -224,7 +229,7 @@ runtimes to use their own assigned sign-ins.
 
 | | What it is | Gives | Costs |
 |---|---|---|---|
-| A. Peers, put together in the app | Each runtime's daemon is whole and knows only itself: its repositories, agents, queue, intents, limits, sign-ins. The app keeps the list of a Workspace's runtimes, connects to each, shows their lists as one, and sends each command to the runtime of its row. | Everything the owner asked for on 2026-11-29 and -30. No change to the daemon or the wire. Every runtime keeps working with the app closed. | Nothing spans runtimes: no Workspace-wide queue, no "any runtime", no dependency across runtimes. The owner chooses where work goes. Another client has its own grouping. |
+| A. Peers, put together in the app | Each runtime's daemon is whole and knows only itself: its repositories, agents, queue, intents, limits, sign-ins. The app keeps the list of a Workspace's runtimes, connects to each, shows their lists as one, and sends each command to the runtime of its row. | Everything the owner asked for on 2026-11-29 and -30. No change to what a daemon does or to the wire. Every runtime keeps working with the app closed. | Nothing spans runtimes: no Workspace-wide queue, no "any runtime", no dependency across runtimes. The owner chooses where work goes. Another client has its own grouping. |
 | B. A home runtime and workers | One daemon owns the Workspace's intents, dependencies and routines and hands work to worker daemons that only run agents. | One queue for the Workspace; work spread without the owner choosing. | A protocol between daemons; a daemon that holds or is handed another daemon's token (the daemon persists no credential today); a daemon that knows the grouping; the same repository identified on several machines, which needs a host (A3); the Workspace stops handing out work when the home cannot be reached. |
 | C. One runtime shown at a time | The selector switches the one shell between runtimes, as the card switches Workspaces today. One link. | Small: the model and the file, and a second level of switching. | No list of the whole Workspace; a runtime that is not shown has no live state; rows cannot be marked with a runtime because only one is ever on screen. |
 
@@ -340,6 +345,18 @@ function today):
 | Edit form's refusal: "Where a Workspace runs cannot be changed." | "A runtime cannot be changed from this computer to another machine, or back." |
 | "This version of SmithAgents cannot read this Workspace." | "This version of SmithAgents cannot read this runtime." |
 | card's name for assistive technology: "Workspace <name>, <line>, connected" | "Workspace <name>, connected"; the runtime's line keeps its own: "Runtime: <shown name>, connected" |
+| a refused repository: "That folder overlaps another repository of this Workspace, or SmithAgents' own folder." | "That folder overlaps another repository of this runtime, or SmithAgents' own folder." (the daemon's own sentence for it is in D49) |
+
+The install over SSH adds sentences on its own branch, which the first plan
+cannot reword because they are not on `main`. Those known today, each
+**reworded when the install plan meets `main`** (D47):
+
+| On the install plan's branch | When it meets `main` |
+|---|---|
+| "Copying the daemon to <name> failed: <last line>"; "The daemon on <name> did not stop."; "tar is not installed on <name>. SmithAgents needs it to copy the daemon."; "Only <size> free on <name>; the daemon needs <size>." | the same sentences; `<name>` is the runtime's shown name |
+| "The folder of this Workspace on <name> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there." | "The daemon's folder on <runtime> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there." |
+| the check's lines "Port <port> is this Workspace's daemon's." and "… Upgrade… on the Workspace's banner replaces it, after asking." | "Port <port> is this runtime's daemon's."; "… Upgrade… on this runtime's row replaces it, after asking." |
+| every title and question built on `<name>` ("Installing on <name>", "Upgrade the daemon on <name>?", "Daemon log of <name>") | the same, with the runtime's shown name |
 
 Unchanged: "Workspaces", "New Workspace", "Create Workspace", "Open", "Back
 to it", "Open another Workspace first.", "This computer", "Another machine,
@@ -347,17 +364,49 @@ over SSH", the SSH fields' labels and refusals, "Needs a newer SmithAgents"
 (now a runtime's line), "This Workspace is built in and cannot be removed.",
 the three sentences about the list's file.
 
-A test keeps the vocabulary: it reads every file under `crates/app/src` and
-every guide in `docs/*.md` (not `docs/superpowers/`, which is history) and
-fails on any of these, whatever the case: "Where it runs", "Workspace on
-another machine", "Workspace on this computer", "Workspaces on this
-computer", "Workspace runs", "Workspace is on", "remote Workspace", "local
-Workspace", "SSH Workspace", "Workspace's daemon", "Workspace's token",
-"Workspace's machine".
+A test keeps the vocabulary. It reads every file under `crates/app/src` and
+`crates/client/src` and every guide in `docs/*.md` (not `docs/superpowers/`,
+which is history) and fails on any of these, whatever the case: "Where it
+runs", "Workspace on another machine", "Workspace on this computer",
+"Workspaces on this computer", "Workspace runs", "Workspace is on", "remote
+Workspace", "local Workspace", "SSH Workspace", "Workspace's daemon",
+"Workspace's token", "Workspace's machine", and, for the install's
+sentences (D47), "this Workspace on" and "Workspace's banner". It reads the
+daemon's own code too, by a stricter rule (D49).
 
 Why: the owner saw three places; a sweep by hand finds the next three, a
 test finds the one after. Cost if wrong: a phrase on the list that is true
 somewhere has to be reworded there.
+
+**D49 [ruling]. The daemon's own sentences count, and a daemon speaks of
+itself.** A daemon knows nothing of a Workspace, so no sentence it writes
+may name one. The first plan rewords them: the text only, no behaviour, no
+code of an error, nothing on the wire. The rewordings and the test's rule
+are **[designer]**:
+
+| The daemon says today | From the first plan on |
+|---|---|
+| "A Workspace's agents are given at most 64 variables." (`secrets/agent_env.rs`) | "This daemon's agents are given at most 64 variables." |
+| "Agents of every Workspace started from the same environment can read the variable this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a provider." (`secrets/agent_env.rs`, and the test that pins it in `secrets/mod.rs`) | "Agents of every daemon started from the same environment can read the variable this points at. …" |
+| "the folder overlaps another repository of this Workspace, or the daemon's home" (`service.rs`) | "the folder overlaps another repository of this daemon, or the daemon's home" |
+
+- Two comments in `crates/server/src` name a Workspace too (`service.rs`,
+  `bin/smithagentsd.rs`); they are reworded with the sentences, and the
+  guide's quotations of the three (`docs/plugins.md`) follow them.
+- The vocabulary test reads `crates/server/src` and `crates/core/src` and
+  fails there on the word "Workspace" itself, in any case, other than in
+  "Cargo workspace". Today that is the six lines above; `crates/core/src`
+  has none.
+- `PROTOCOL` does not change: a sentence is not something the other side
+  relies on, and the app shows its own text for an error's code where it has
+  one.
+
+Why the stricter rule: in the daemon no use of the word can be true. Cost
+if wrong (the coordinator's): a wider diff in the first plan, in files two
+unmerged branches also touch. And (the designer's): a branch that adds a
+sentence to the daemon naming a Workspace fails the full check when it
+meets `main`, and rewords it then; the sign-in design's sentences ("This
+Workspace's own sign-in folder …") are among them.
 
 **D4 [designer]. The built-in Workspace of a new home is named "Main", and
 the open Workspace can be renamed.** Today a list that starts over names the
@@ -365,8 +414,10 @@ built-in entry "Local", which reads as a place, and stops being true the day
 a runtime on another machine is added to it. A name the file already holds is the
 owner's and is never changed by the app. Today the open Workspace cannot be
 edited, so an owner with one Workspace cannot rename it; a name is a label,
-so "Rename…" works on the open Workspace too, and the shell shows the new
-name at once.
+so "Rename…" works on the open Workspace too, and the new name shows at once
+wherever the name is a label (the card, the page). A sentence about a
+connection keeps the name its link was started with until that link is
+started again (D48).
 
 Why: without both, the one Workspace most owners have keeps a name that
 contradicts the page it is listed on. Cost if wrong: one constant, and one
@@ -389,10 +440,11 @@ set the whole file aside. Cost if wrong: a Workspace cannot be kept as an
 empty shell to fill later, and its last runtime cannot be removed (D35).
 
 **D7 [designer]. A runtime has an id of its own.** A UUID in lower case with
-hyphens, made when the runtime is added, unique in the file. A first runtime
-that carries no id has its Workspace's id (`local` for the built-in one).
-The id keys the app's own state for that runtime and the rows of the lists;
-it is never a folder's name and never sent to a daemon.
+hyphens, made when the runtime is added, unique across the whole file. A
+first runtime that carries no id has its Workspace's id (`local` for the
+built-in one). The id keys the app's own state for that runtime and the rows
+of the lists; it is never a folder's name and never sent to a daemon. What
+the reader does with an id that repeats or cannot be used is D50.
 
 Why: today's entries have no such id, and giving them one must not need a
 write at launch; the Workspace's id is already unique and already theirs.
@@ -487,17 +539,81 @@ plan the app can stop connecting to it, D29.)
 nothing about runtimes sets the file aside.** A runtime whose `kind` this
 version does not know is kept exactly as read, listed under its Workspace as
 "Needs a newer SmithAgents", never connected and never edited; one of a kind
-it knows with a value it refuses (or, in `more_runtimes`, without a usable
-id) reads "This version of SmithAgents cannot read this runtime." The
-Workspace still opens with its other runtimes. A Workspace none of whose
-runtimes this version can use has no "Open". A `more_runtimes` that is not a
-list is kept as read and not used. The file is set aside only for the
-reasons it is set aside today.
+it knows with a value it refuses, or with an id it cannot use (D50), reads
+"This version of SmithAgents cannot read this runtime." The Workspace still
+opens with its other runtimes. A Workspace none of whose runtimes this
+version can use has no "Open". A `more_runtimes` that is not a list is kept
+as read and not used. The file is set aside only for the reasons it is set
+aside today.
 
 Why: a newer build, or a provider's plugin (B2), will write kinds this
 build does not know, and the owner's other runtimes must not be lost for
 it. Cost if wrong: a file damaged by hand shows odd rows instead of being
-set aside whole; the log names each by its place and id, never by a value.
+set aside whole; the log names each by its Workspace's id and its place,
+never by a value.
+
+**D50 [ruling]. A runtime id is unique across the whole file; an item whose
+id repeats or cannot be used is kept exactly as read and never used; and
+nothing about a runtime sets the file aside.** The coordinator's
+constraints: the id keys the per-runtime state, so it is unique in the
+whole file; an item whose id repeats, equals a Workspace's id that is not
+its own, is `local`, or cannot be read is kept as read, listed with one
+fixed sentence, never connected, and never loses a byte when the file is
+written; and the type that holds such an item does not need a usable id.
+The rules inside them are **[designer]**. They are the first task of the
+first plan, and what the frozen older reader's tests cover.
+
+The file's own rules run first, unchanged: only they set a file aside, and
+they still require every entry's `runtime` to have a `kind` in text. Then,
+for each Workspace in the file's order, its `runtime` first and then the
+items of `more_runtimes` in their order:
+
+1. **Every Workspace's id is reserved** for that Workspace's own first
+   runtime, wherever its entry stands in the file. The app gives it to no
+   other: a runtime added later, or one that takes the first place when the
+   first is removed, has a UUID of its own, so once the runtime that had the
+   Workspace's id is gone, no runtime has it again.
+2. **The built-in Workspace's first runtime has the id `local`** and can
+   always be used. Its `runtime.id` is not read, and a `name` or a `connect`
+   there that is not of rule 5's shapes is read as absent; each such key is
+   kept and written back like any key the app does not know. So no edit of
+   the file by hand can leave the app with nothing to open at launch.
+3. **Another Workspace's first runtime.** No `id`, or `null`: its
+   Workspace's id. A text equal to its own Workspace's id: that id. A text
+   that is a UUID in lower case with hyphens, not reserved by rule 1 and not
+   taken by an earlier runtime: that id. Anything else cannot be used.
+4. **An item of `more_runtimes`** must be an object whose `id` is a text
+   that is a UUID in lower case with hyphens, not reserved by rule 1 (so not
+   its own Workspace's id either) and not taken by an earlier runtime.
+   Anything else cannot be used: no `id`, one that is not text, another
+   spelling of a UUID, `local`, any Workspace's id, an id seen earlier.
+5. **`name` and `connect`.** `name` is absent, `null` or a text; a text is
+   shown cleaned as a Workspace's name is (one line, 60 characters), and
+   when nothing of it is left the default shows. `connect` is absent,
+   `true` or `false`. Any other value: the item cannot be used.
+6. **Then the kind**, as D10 says: one this version does not know is kept
+   ("Needs a newer SmithAgents"); a known one with a value it refuses is
+   kept (the fixed sentence).
+7. **What takes an id.** A runtime that passes rules 2 to 5 takes its id,
+   also when rule 6 then keeps it for its kind, so that a newer app finds
+   its state where it left it. An item that fails rules 3 to 5 takes none.
+
+An item that cannot be used is kept exactly as read and written back so, in
+its place. It is listed under its Workspace as "This version of SmithAgents
+cannot read this runtime.", by its `name` when that is a text and else as
+"Runtime 2" (its place, counted from 1). It is never connected, never
+edited, never handed to `ssh`; "Remove…" takes it out, found by its place.
+The limit of D14 is a limit on adding: a file that holds more is read whole.
+
+Why these rules: an id used twice would give two runtimes one state and one
+row key, so one of them must lose it; the first in the file's order keeps
+it, so that the answer depends on the file alone. A first runtime with a bad
+id does not fall back to its Workspace's id, because that id's state belongs
+to the runtime that had it (D51). Cost if wrong (the coordinator's): a
+runtime a
+hand edit broke is shown and not used, where a lenient reader would have
+used it. And (the designer's): rule 2 means the built-in Workspace's first
+runtime can never be given another id, which D9 already implies.
 
 **D11 [designer]. A daemon belongs to one Workspace.** The app refuses to
 add a runtime that names the same place and folder as a runtime anywhere in
@@ -554,9 +670,11 @@ pub struct Workspace { pub id: WorkspaceId, pub name: String,
                        pub runtimes: Vec<RuntimeEntry> }   // never empty, in the file's order
 pub enum RuntimeEntry {
     Known(Runtime),
-    Newer { id: RuntimeId, name: String, raw: Value },      // a kind this version does not know
-    Unreadable { id: RuntimeId, name: String, raw: Value }, // a value this version refuses
+    /// Kept exactly as read and written back so (D10, D50). It needs no usable id: it is
+    /// found by its place. `id` is the one it took by D50's rule 7, if any.
+    Kept { why: Kept, id: Option<RuntimeId>, name: Option<String>, raw: Value },
 }
+pub enum Kept { NewerKind, Unreadable }                      // which of the two lines it shows
 pub struct Runtime { pub id: RuntimeId, pub name: Option<String>,
                      pub connect: bool, pub place: Place }
 pub enum Place { ThisComputer, Ssh(SshRuntime) }             // today's `Runtime`, renamed
@@ -644,12 +762,46 @@ later is an addition.
 **D20 [designer]. The app's small state stays per Workspace and gains what
 is per runtime.** `app-state.json` in the Workspace's folder gains
 `shown_runtime` (a runtime's id, or `"all"`) and `runtimes`, an object keyed
-by runtime id holding `last_repo_id` and `bottom_tool`. Today's top-level
-`last_repo_id` and `bottom_tool` are read as the first runtime's when it has
-no entry of its own; each field still loads on its own, as built.
+by runtime id holding `last_repo_id` and `bottom_tool`. Whose the two
+top-level values of today's file are is D51; each field still loads on its
+own, as built.
 
 Why: both values name things of one daemon. Cost if wrong: a remembered
 choice is lost once.
+
+**D51 [ruling]. The values `app-state.json` holds today belong to the
+runtime whose id is its Workspace's id**, not to "the first runtime", which
+changes when the first is removed: the runtime that takes its place has an
+id of its own (D35), and must not inherit a repository's id and a tool
+remembered for another daemon. It is the one place where D7's default id
+decides something. Whether the new app keeps writing those keys was left to
+the designer **[designer]**: it does.
+
+- The top-level `last_repo_id` and `bottom_tool` **are** that runtime's
+  values and stay so: the new app reads them and writes them there, and
+  nowhere else. `runtimes` holds the values of every other runtime, keyed by
+  its id. So each value has one place, as each runtime has in the list
+  (D8), and an older app and a new one use the same two keys for the same
+  runtime.
+- When no runtime of the Workspace has the Workspace's id any more, the two
+  top-level keys are read for nobody and written back as they are.
+- **What an older app does.** It reads the top-level keys for the runtime
+  it opens, the one in `runtime`: the right runtime unless the first was
+  removed, and then at worst a repository's id that names nothing there and
+  is ignored, as built. But its save writes only the keys it knows
+  (`AppStateStore::save` serialises its own fields), so **an older app that
+  saves this file drops `shown_runtime` and `runtimes`**: which runtime was
+  shown last, and what was remembered for the other runtimes, are forgotten.
+  Nothing else is lost, and the list of runtimes is not in this file.
+- From the second plan the new app's store keeps every key it does not
+  know when it saves, so that the next addition survives the builds from
+  then on.
+
+Why keep writing them: an older app goes on working with the values of the
+runtime it most likely opens, and there is no copy that can disagree. Cost
+if wrong (the coordinator's): none seen. And (the designer's): the
+per-runtime values sit in two shapes, two keys at the top for one runtime
+and an object for the rest, for as long as an older app may open the file.
 
 ### 4. The shell
 
@@ -956,22 +1108,50 @@ that is connected. Cost if wrong: one condition.
 reached reconnects that runtime alone; a runtime never changes kind.**
 
 - "Rename…" (a Workspace) and the "Runtime name" of "Edit…" work on the open
-  Workspace and on a connected runtime: a name is a label.
+  Workspace and on a connected runtime: a name is a label. Where the new
+  name shows, and when, is D48.
 - "Edit…" of a runtime shows its kind as a line ("Runtime: Another machine,
   over SSH") and the SSH fields. From the third plan, saving a changed field
-  stops and starts that runtime's link and nothing else. In the first two
-  plans, where one runtime is connected, the SSH fields of the runtime the
-  shell shows can be changed only while its link has stopped, as the
-  install over SSH already allows for "port in use"; otherwise they are
-  disabled under "Open another Workspace first." (first plan) or "Show
-  another runtime of this Workspace first, or open another Workspace."
-  (second plan). A runtime the shell does not show is edited freely.
+  stops and starts that runtime's link and nothing else. Before it, the SSH
+  fields of the runtime the shell is connected to cannot be changed (D46). A
+  runtime the shell does not show is edited freely.
 - A change of destination or folder points the entry at another daemon: the
   rows shown are then that daemon's. Nothing is carried over, as today.
 
 Why: each rule is the narrowest that keeps the screen true to what is
 connected. Cost if wrong: an edit that should have asked first restarts a
 link; no daemon and no agent is touched by it.
+
+**D46 [ruling]. In the first plan the SSH fields of the open Workspace's
+runtime stay disabled, under "Open another Workspace first.", as built.**
+An earlier text of D34 said they could be changed once that runtime's link
+had stopped, "as the install over SSH already allows". Nothing on `main`
+allows it: `edit_workspace` refuses the open Workspace, `open_workspace`
+returns at once for it, and a stopped link waits until its Workspace is
+opened again, so nothing could start the link after such an edit. The
+exception (edit while the link has stopped) and the restart in place come
+with the install plan's Tasks 9 and 10, which are built after the first
+plan, and with the third plan, which restarts one link by itself. In the
+second plan the sentence for the runtime the shell shows is "Show another
+runtime of this Workspace first, or open another Workspace."; the exception
+applies there once the install plan has brought it.
+
+Cost if wrong: until then a runtime on another machine whose link has
+stopped is edited by opening another Workspace first, as today.
+
+**D48 [ruling]. A rename reaches a sentence when that runtime's link is
+next started.** The first plan gives a link its runtime's shown name when
+the link starts, and makes every sentence about that connection with that
+name: the banner's headline, the link's failures (they are made on the
+link's thread and kept as text), the popover's reasons for a port-forward,
+"Repository path on <runtime>". None of them is made again from the current
+name. A rename shows at once only where the name is a label: the
+Workspace's name on its card, the runtime's line, the rows of the page. The
+third plan, where the shell holds each runtime's entry beside its link, is
+where a rename reaches a running link.
+
+Cost if wrong: an old name can show in a banner or a failure until the
+Workspace is next opened.
 
 **D35 [designer]. Removing a runtime takes it out of this app's list and
 does nothing else; the last runtime cannot be removed.** It asks first:
@@ -1092,8 +1272,13 @@ question, because an upgrade cuts off working agents.
 **D42 [designer]. The install over SSH becomes "add a runtime on another
 machine".** Its machine side (the plan's Tasks 1 to 7: the test helpers, the
 link's pace, bundles, the start outside the session, copy, activate, stop
-and the log, the machine check, the steps) speaks of a machine, a `Remote`
-and an `SshRuntime`, and can be built unchanged. Its screens change frame:
+and the log, the machine check, the steps) works on a machine, a `Remote`
+and an `SshRuntime`, and what it does is built unchanged. Its sentences are
+not all free of the wrong frame, as an earlier text of this decision
+claimed: Tasks 5 and 7 add eight sentences to `remote_failure_text`, five of
+them built on the name the link is given, and one of the five says "this
+Workspace on <name>" (D47 and section 1's second table). Its screens change
+frame:
 
 - **Task 8, "Check the machine".** The thing checked is a runtime.
   `CheckTarget::Listed(WorkspaceId)` names a Workspace and one of its
@@ -1122,7 +1307,8 @@ and an `SshRuntime`, and can be built unchanged. Its screens change frame:
 - **Task 10, the banner's buttons.** A button acts on the one runtime the
   banner is about: `ShellEvent::BannerAction` carries, or the root resolves,
   that runtime. "Edit…" opens that runtime's Edit form; the plan's one
-  exception to "the open Workspace cannot be edited" becomes D34's rule. The
+  exception to "the open Workspace cannot be edited" (a runtime whose link
+  has stopped) is that task's to bring, with the restart after it (D46). The
   two "port" sentences end "for this runtime." Unchanged:
   `LinkErrorKind::PortInUse` and `NotAnswering`, which failure offers which
   button.
@@ -1133,15 +1319,34 @@ and an `SshRuntime`, and can be built unchanged. Its screens change frame:
 - **Task 12, the guide.** The chapter is "A runtime on another machine";
   section 1's table is its vocabulary.
 
-The order that costs least: this design's first plan merges before those
-screens are built, so they are built on a Workspace that has `runtimes` and
-on rows that are runtimes. If they are built first, they take the words
-above and treat "the Workspace's runtime" as its first one; the first plan
-then moves each item to the runtime's row.
+Why: what the machine side does never depends on a Workspace, so only its
+sentences and the screens carry the wrong frame. Cost if wrong: Tasks 8 to
+11 are touched once more; on the machine side, sentences only.
 
-Why: the machine side never names a Workspace, so only the screens carry the
-wrong frame. Cost if wrong: Tasks 8 to 11 are touched once more; nothing on
-the machine side is.
+**D47 [ruling]. The order of the branches, and who rewords the install's
+sentences.**
+
+- **The first plan starts from `main`** once the small fix
+  (`fix/workspace-wording`) and the plugin tools' second plan have merged.
+- **The install plan goes on building its machine-side tasks (5 to 7) on its
+  own branch**, with the sentences its plan gives them, the wrong ones
+  included: the first plan cannot reword what is not on `main`.
+- **Its Tasks 8 to 12 are planned again after the first plan has merged and
+  `main` has been merged into the install plan's branch.** That merge
+  resolves `workspace_vm.rs` and `link.rs` (both plans change
+  `remote_failure_text` and the name a link is given) with section 1's two
+  tables: the first for what is on `main`, the second for the install's own
+  sentences. The screens are then built on a Workspace that has `runtimes`,
+  as this decision's list above says.
+- **So that nothing slips:** the vocabulary test of the first plan holds the
+  phrases those sentences use ("this Workspace on", "Workspace's banner",
+  and "Workspace's daemon" from before), so the install plan's branch fails
+  the full check after that merge until each is reworded; and section 1's
+  second table has a row for each install sentence known today.
+
+Cost if wrong: the install plan's branch carries sentences known to be
+wrong until it meets `main`. If it merged first after all, the first plan
+would reword them from the same table.
 
 **D43 [designer]. A runtime provider creates a runtime.** What a provider
 makes ends as an SSH destination (the roadmap's rule), so it lands as one
@@ -1186,22 +1391,36 @@ launches the app or opens the real app home.
   today's `parse_list` and `list_file` into the test tree, frozen. For a
   table of lists (several runtimes, a named first runtime, a runtime of an
   unknown kind, a removed first runtime, a runtime the app does not connect
-  to) the tests assert: the frozen reader accepts what the new store wrote
-  and sets nothing aside; and after the frozen writer saves it, with a
+  to, and each case of D50: an id twice in one Workspace, an item with its
+  own Workspace's id, with another Workspace's id, with `local`, without an
+  id, with an id that is not text, a `name` or a `connect` of another
+  shape) the tests assert: the frozen reader accepts what the new store
+  wrote and sets nothing aside; after the frozen writer saves it, with a
   Workspace renamed and a first runtime edited, the new reader finds every
-  runtime, name and id.
+  runtime, name and id; and every item that cannot be used is in the file
+  after each of those writes exactly as it was read.
 - **Several daemons.** The client's tests already build the real
   `smithagentsd` with the stand-in agent program; a test starts two or
   three, each in a temporary home, as the runtimes of one Workspace. For
   another machine: `fake-ssh` and a scripted `Remote`, as built.
 - **The shell**, headless (`#[gpui_kit::test]`), with the seams it has:
   injected commands, connection info and link failures, now per runtime.
-- **The words**: the vocabulary test of D3.
+- **The words**: the vocabulary test of D3, with the daemon's rule (D49).
 
 Worth a test, because easy to miss:
 
 - Today's file, read and saved with nothing changed, is what today's app
   writes, byte for byte.
+- The built-in Workspace opens whatever its `runtime` holds for `id`, `name`
+  and `connect`.
+- Two runtimes never end with one id, whichever order their Workspaces
+  stand in.
+- After a first runtime is removed, the runtime that takes its place is not
+  given the repository and the tool remembered at the top of
+  `app-state.json` (D51).
+- A runtime renamed while its link has stopped on a failure: its line shows
+  the new name, and the failure's sentence the name the link was started
+  with (D48).
 - Launching writes nothing, also when the file has runtimes without ids.
 - The entry `local` written by the app always has `runtime.kind` `local`,
   and no menu offers to remove its first runtime.
@@ -1225,14 +1444,18 @@ Worth a test, because easy to miss:
 
 ## Compatibility
 
-- **`PROTOCOL` does not change** and there is no database migration: a
-  daemon is not touched by any of the four plans.
+- **`PROTOCOL` does not change** and there is no database migration. Of a
+  daemon the four plans change three sentences and two comments, in the
+  first plan (D49), and nothing it does.
 - **The list's file** keeps `version` 1. A file from today's app is read as
   it is and written back unchanged until the owner changes the list. An
   older app opens each Workspace with its first runtime and keeps the rest
   (D8).
-- **`app-state.json`** gains keys; an older app ignores them and a new app
-  reads the old ones (D20).
+- **`app-state.json`** gains keys from the second plan. A new app reads and
+  writes the old ones where they are; an older app does not read the new
+  ones and drops them when it saves the file, which loses the runtime shown
+  last and what was remembered for the other runtimes, and nothing else
+  (D20, D51).
 - **Nothing on disk moves.** Every daemon's folder stays where it is (D13).
 - **Names.** A stored name is never changed; a list that starts over names
   the built-in Workspace "Main" (D4). A runtime on another machine is shown
@@ -1246,16 +1469,21 @@ Worth a test, because easy to miss:
 
 Four, in this order. Each leaves working software.
 
-1. **The words, the model and the file** (about 9 tasks). The app says the
-   truth, with one runtime per Workspace. The list's model and file (D6 to
-   D10; `more_runtimes` is read, kept and listed, with "Not used: this
+1. **The words, the model and the file** (about 10 tasks). The app says the
+   truth, with one runtime per Workspace. It starts from `main` once the
+   small fix and the plugin tools' second plan have merged (D47). Its first
+   task is the list's model and file with the reader's rules (D6 to D10,
+   D50; `more_runtimes` is read, kept and listed, with "Not used: this
    version of SmithAgents uses a Workspace's first runtime only."; the
-   frozen older reader); runtime names and the built-in name (D2, D4); the
-   link, the banner and every failure name the runtime (D3); the page's
-   cards with a runtime's own row and menu (D45); the forms (New with the
-   runtime's group, Rename, a runtime's Edit); renaming the open Workspace;
-   the card's two elements and the popover's connection and version lines;
-   the remaining texts and the vocabulary test; the guides
+   frozen older reader). Then: runtime names and the built-in name (D2, D4);
+   the link is given its runtime's shown name when it starts, and the
+   banner and every failure are made with it (D3, D48); the daemon's three
+   sentences (D49); the page's cards with a runtime's own row and menu
+   (D45); the forms (New with the runtime's group, Rename, a runtime's Edit,
+   whose SSH fields stay disabled on the open Workspace, D46); renaming the
+   open Workspace; the card's two elements and the popover's connection and
+   version lines; the remaining texts and the vocabulary test over the
+   app, the client, the daemon and the guides; the guides
    (`docs/workspaces.md` rewritten in section 1's words, the mentions in
    `docs/limits.md` and `docs/plugins.md`, the glossary's sentence that a
    Workspace has exactly one runtime "until" this part). After it: nothing
@@ -1266,7 +1494,8 @@ Four, in this order. Each leaves working software.
    runtime; the Runtime selector as a line or a menu, without live rows,
    which switches the shown runtime by building the shell again, as a
    switch of Workspaces does (so chat tabs close on it, in this plan only);
-   the choice and the per-runtime values in `app-state.json` (D20); the
+   the choice and the per-runtime values in `app-state.json`, with whose
+   the older values are and what is written for an older app (D20, D51); the
    guide. After it: one Workspace can use this computer and other machines,
    each with its own limits and sign-ins, one at a time.
 3. **Every active runtime connected at once** (about 10 tasks). A session
@@ -1287,8 +1516,9 @@ Four, in this order. Each leaves working software.
    the banner for several (D31); the dimmed rows and the refusals (D39); the
    guide. After it: the design is built.
 
-The install over SSH's screens (its Tasks 8 to 12) are built after the first
-plan (D42). The plans of A2, E1, A1's fourth and D2's second that draw in
+The install over SSH's screens (its Tasks 8 to 12) are planned again and
+built after the first plan has merged and `main` has been merged into that
+plan's branch (D42, D47). The plans of A2, E1, A1's fourth and D2's second that draw in
 the shell follow D25 and D44 when they are written.
 
 ## Left to the builder
@@ -1330,7 +1560,8 @@ Made by the first plan unless said:
   button and popover follow D44.
 - `docs/workspaces.md`, `docs/limits.md`, `docs/plugins.md`: section 1.
 - `docs/superpowers/plans/2026-11-28-install-over-ssh.md` (on its branch):
-  D42.
+  D42 and D47, when its Tasks 8 to 12 are planned again.
+- `docs/plugins.md`: its quotations of the daemon's three sentences (D49).
 
 ## Decisions that are the designer's, not the owner's words (to verify)
 
@@ -1405,7 +1636,44 @@ Made by the first plan unless said:
 45. D45 (its details; that a Workspace's card lists its runtimes is the
     owner's): one row per runtime on the Workspaces page, each with a menu
     of its own beside the Workspace's.
-46. The split into four plans.
+46. D49 (its details; that the daemon's sentences count is the
+    coordinator's ruling): the three rewordings; in the daemon's code the
+    word "Workspace" is never used at all; the vocabulary test also reads
+    the client's code.
+47. D50 (its rules; the constraints are the coordinator's ruling): which
+    runtime keeps an id that repeats; the built-in Workspace's first runtime
+    is always usable; the shapes of `name` and `connect`; a kept item is
+    shown by its name or its place.
+48. D51 (its write rule; whose the older values are is the coordinator's
+    ruling): the new app keeps writing the two top-level keys, as the values
+    of the runtime whose id is the Workspace's; from the second plan its
+    store keeps keys it does not know.
+49. The split into four plans.
+
+## The coordinator's rulings after the builder check
+
+On 2026-11-30 a builder read this design to plan from it and named six
+things it would have had to guess. None was the owner's to answer; the
+coordinator ruled on each, and each is a numbered decision above, with its
+cost if wrong.
+
+1. D46: in the first plan the SSH fields of the open Workspace's runtime
+   stay disabled, as built; the exception and the restart in place come with
+   the install plan's Tasks 9 and 10 and with the third plan.
+2. D47: the first plan starts from `main` after the small fix and the plugin
+   tools' second plan; the install plan builds its machine side on its own
+   branch, and its sentences are reworded when its Tasks 8 to 12 are planned
+   again after it meets `main`; the vocabulary test and a table of texts
+   make sure none slips.
+3. D48: a rename reaches a sentence when that runtime's link is next
+   started; the third plan is where it reaches a running link.
+4. D49: the daemon's own sentences count; a daemon speaks of itself; three
+   sentences are reworded in the first plan, text only.
+5. D50: a runtime id is unique across the whole file; an item whose id
+   repeats or cannot be used is kept exactly as read and never used; nothing
+   about a runtime sets the file aside.
+6. D51: the values `app-state.json` holds today belong to the runtime whose
+   id is its Workspace's id.
 
 ## Questions for the owner
 
