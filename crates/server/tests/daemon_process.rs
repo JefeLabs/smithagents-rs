@@ -149,11 +149,13 @@ impl Daemon {
 impl Drop for Daemon {
     /// Kills and reaps the daemon, then fails if it looked an agent program
     /// up because no flag gave its file, or if its log is there and cannot
-    /// be read (skipped while the thread panics).
+    /// be read (skipped while the thread panics), or if it began to install
+    /// mise.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         smithagents_test_support::no_program_looked_up(&self.log);
+        smithagents_test_support::no_mise_installed(&self.log);
     }
 }
 

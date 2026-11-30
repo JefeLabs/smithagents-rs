@@ -322,6 +322,14 @@ impl PluginStatus {
 pub const AGENT_COMMAND_LOOKED_UP: &str =
     "an agent provider's command is looked up: no flag gives its file";
 
+/// What a daemon logs, at `info`, when it begins to install mise from mise's
+/// own published release into its user's home (no mise was found and a person
+/// asked for an install). No test's daemon may: every test home that owns a
+/// daemon's log fails when it is dropped if this is there, whatever its test
+/// opted out of.
+pub const MISE_INSTALL_STARTED: &str =
+    "mise is not installed, so the daemon installs its published release for its own user";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
     pub id: String,

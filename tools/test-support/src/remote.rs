@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::daemon::{no_program_looked_up, stop_a_starting_daemon, stop_daemon};
+use crate::daemon::{no_mise_installed, no_program_looked_up, stop_a_starting_daemon, stop_daemon};
 use crate::{claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, shell_script};
 
 /// HTTPS on 127.0.0.1 at `port` (0: the system picks it).
@@ -458,6 +458,8 @@ impl FakeRemote {
 
     /// This remote's test means to exercise the look-up of an agent program:
     /// its drop does not check the daemons' logs for AGENT_COMMAND_LOOKED_UP.
+    /// It still checks them for MISE_INSTALL_STARTED, which no test may opt
+    /// out of ([`no_mise_installed`]).
     pub fn allow_program_lookup(&self) {
         self.lookup_allowed.store(true, Ordering::SeqCst);
     }
@@ -607,6 +609,9 @@ impl Drop for FakeRemote {
             for home in &homes {
                 no_program_looked_up(&home.join("run").join("daemon.log"));
             }
+        }
+        for home in &homes {
+            no_mise_installed(&home.join("run").join("daemon.log"));
         }
     }
 }

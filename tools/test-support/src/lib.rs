@@ -10,7 +10,8 @@
 //! the daemon, and not published. A unit test inside `crates/client/src`
 //! would see a second copy of the client's types. Each crate's
 //! `tests/common` re-exports what its tests use from here. The server's
-//! integration tests are a third user, of [`no_program_looked_up`] alone.
+//! integration tests are a third user, of [`no_program_looked_up`] and
+//! [`no_mise_installed`] alone.
 
 mod daemon;
 mod logs;
@@ -24,8 +25,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 pub use daemon::{
-    local_daemon, no_program_looked_up, pid_alive, runs_the_daemon_of, stop_a_starting_daemon,
-    stop_daemon, wait_until_ended, TestHome, READY_PATIENCE,
+    local_daemon, no_mise_installed, no_program_looked_up, pid_alive, runs_the_daemon_of,
+    stop_a_starting_daemon, stop_daemon, wait_until_ended, TestHome, READY_PATIENCE,
 };
 pub use logs::{log_capture, Captured};
 pub use remote::{
