@@ -11,31 +11,75 @@
 //! [`RemoteHome`], [`parse_address`], [`Script`], [`ShellWord`]). A
 //! [`Remote`] is what the app does there: [`Remote::check`] what the machine
 //! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
-//! [`SshRemote`] does it with [`CHECK_SCRIPT`] and [`START_SCRIPT`].
+//! [`Remote::copy`] a [`Bundle`] there, [`Remote::activate`] the copy,
+//! [`Remote::stop`] the daemon and read the end of its [`Remote::log`]
+//! ([`DaemonLog`]); and [`Remote::check_machine`], what the machine, the
+//! tools on it and a connection of its own say ([`MachineCheck`]).
+//! [`SshRemote`] does it with [`CHECK_SCRIPT`], [`START_SCRIPT`],
+//! [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`], [`LOG_SCRIPT`],
+//! [`MACHINE_SCRIPT`], [`TOOLS_SCRIPT`] and [`OWN_CONNECTION_SCRIPT`].
+//! [`run_install`] puts these in order for an install, an upgrade, a
+//! reinstall or a restart ([`InstallKind`]), telling each [`Step`] as it
+//! goes ([`InstallEvent`]), after the check of the machine says nothing
+//! stops it ([`install_stops`]).
 //!
 //! A [`Connector`] puts these together every time the link connects: it
 //! checks, starts the daemon if it must, and points its relay at HTTPS or
 //! at a port-forward ([`PathInUse`]), giving a [`Client`](crate::Client) on
 //! the relay ([`Connected`]).
 
+/// The name of the daemon's program at a bundle's top level, and in the
+/// `bin` it is put in there. With `plugins_name!`, all that top level can
+/// hold: the one list that the bundle's reader ([`Bundle::read`] takes
+/// nothing else), the stream it is sent as ([`write_tar`]: every entry is
+/// one of them or under `plugins/`, which the copy counts) and the scripts'
+/// test of a folder that is SmithAgents' own (`ours!` in `scripts.rs`) all
+/// read.
+macro_rules! daemon_name {
+    () => {
+        "smithagentsd"
+    };
+}
+
+/// The name of the folder of the daemon's built-in plugins at a bundle's
+/// top level (see `daemon_name!`).
+macro_rules! plugins_name {
+    () => {
+        "plugins"
+    };
+}
+
+mod bundle;
 mod check;
 mod config;
 mod connect;
 mod error;
+mod install;
+mod machine;
 mod ops;
 mod pin;
 mod relay;
 mod scripts;
 mod ssh;
 
+pub use bundle::{
+    megabytes, tar_len, write_tar, Bundle, BundleError, BundleFile, BundleRoots, OwnDaemon,
+};
 pub use check::{parse_check, version_order, CheckReport, DaemonFound, VersionOrder};
 pub use config::{
     parse_address, Destination, HttpsListen, InvalidRemote, RemoteConfig, RemoteHome,
 };
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
-pub use ops::{Remote, SshRemote};
+pub use install::{install_stops, run_install, InstallEvent, InstallKind, Step, StepNote};
+pub use machine::{
+    parse_machine, parse_tools, BinFolder, Machine, MachineCheck, Tool, ToolFound, Tools,
+};
+pub use ops::{DaemonLog, Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
-pub use scripts::{CHECK_SCRIPT, START_SCRIPT};
+pub use scripts::{
+    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
+    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+};
 pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

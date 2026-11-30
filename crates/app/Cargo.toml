@@ -50,6 +50,8 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 # Captures log output to check that no token is ever logged.
 tracing-subscriber.workspace = true
+# The helpers this crate's and the client's integration tests share.
+smithagents-test-support = { path = "../../tools/test-support" }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }

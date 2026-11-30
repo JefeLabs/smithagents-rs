@@ -174,7 +174,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
         "9.9.9-hostile\nsmithagentsd 9.9.9 protocol 99",
     ] {
         let port = health_says(version, 4242).await;
-        let remote = ScriptedRemote::new(scripted_config(None));
+        let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![running(&DaemonInfo {
             pid: 4242,
             port,

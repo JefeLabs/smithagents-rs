@@ -34,6 +34,7 @@ use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, Value
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
+use smithagents_core::text;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -63,6 +64,10 @@ const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
 const ANSWER_TOO_LARGE: &str = "answer_too_large";
 /// Its message: a fixed sentence, never what the answer held.
 const ANSWER_TOO_LARGE_TEXT: &str = "the daemon's answer is larger than 32 MiB";
+/// The most characters of a remote daemon's error message the client keeps.
+const MAX_ERROR_MESSAGE_CHARS: usize = 500;
+/// The longest error code of a remote daemon's the client keeps.
+const MAX_ERROR_CODE_CHARS: usize = 64;
 
 /// `GET /v1/health`.
 ///
@@ -105,6 +110,8 @@ pub enum ClientError {
     /// A non-2xx answer. `code` and `message` come from the daemon's
     /// `{"error", "message"}` body; when the body is not one (some errors are
     /// plain text), `code` is `http_<status>` and `message` is the raw body.
+    /// From a daemon on another machine both are bounded first (see
+    /// [`Client::from_another_machine`]).
     #[error("daemon answered {status} {code}: {message}")]
     Api {
         status: u16,
@@ -118,6 +125,10 @@ pub enum ClientError {
     /// sent.
     #[error("could not open {} to upload: {source}", path.display())]
     File { path: PathBuf, source: io::Error },
+    /// tungstenite refused the events handshake's answer for its size or its pieces
+    /// (`tungstenite::Error::AttackAttempt`): a text of the client's own, none of the library's.
+    #[error("event stream failed: the daemon's answer to the event stream's handshake is too large to read")]
+    EventsHandshakeTooLarge,
 }
 
 impl ClientError {
@@ -164,6 +175,9 @@ pub struct Client {
     http: reqwest::Client,
     port: u16,
     token: DaemonToken,
+    /// Its daemon runs on another machine: its error answers are bounded
+    /// ([`Client::from_another_machine`]).
+    another_machine: bool,
 }
 
 impl fmt::Debug for Client {
@@ -195,6 +209,22 @@ impl Client {
             http,
             port: info.port,
             token: info.token.clone(),
+            another_machine: false,
+        }
+    }
+
+    /// For a daemon on another machine: every `ClientError::Api` it makes has its message as
+    /// `text::line(message, MAX_ERROR_MESSAGE_CHARS)`, and its code only when it is 1 to 64
+    /// of `a-z 0-9 _`, else `http_<status>`. `is_too_large` still reads the client's own code.
+    ///
+    /// That machine's text then reaches no sentence, view or log line with
+    /// a control character, a line break or a character that reorders or
+    /// hides the words around it, nor longer than that bound. A client of a
+    /// daemon on this computer keeps the daemon's texts as they are.
+    pub fn from_another_machine(self) -> Client {
+        Client {
+            another_machine: true,
+            ..self
         }
     }
 
@@ -812,7 +842,7 @@ impl Client {
             .await?
             .ok_or_else(too_large)?;
         if !status.is_success() {
-            return Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)));
+            return Err(self.error_answer(status.as_u16(), &String::from_utf8_lossy(&body)));
         }
         Ok((body, version))
     }
@@ -975,10 +1005,14 @@ impl Client {
             Ok(Err(tungstenite::Error::Http(response))) => {
                 // The body is whatever arrived with the response head.
                 let body = response.body().as_deref().unwrap_or_default();
-                return Err(api_error(
-                    response.status().as_u16(),
-                    &String::from_utf8_lossy(body),
-                ));
+                return Err(
+                    self.error_answer(response.status().as_u16(), &String::from_utf8_lossy(body))
+                );
+            }
+            // An answer head over the library's bound (64 KiB), or in too
+            // many pieces: the library's own text says "Attack attempt".
+            Ok(Err(tungstenite::Error::AttackAttempt)) => {
+                return Err(ClientError::EventsHandshakeTooLarge)
             }
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
@@ -1015,7 +1049,18 @@ impl Client {
         }
         // As the HTTP library reads a text without a charset: lossy UTF-8.
         let body = answer_body(response).await?;
-        Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)))
+        Err(self.error_answer(status.as_u16(), &String::from_utf8_lossy(&body)))
+    }
+
+    /// [`api_error`] of an error answer, bounded ([`bounded`]) when the
+    /// daemon runs on another machine.
+    fn error_answer(&self, status: u16, body: &str) -> ClientError {
+        let error = api_error(status, body);
+        if self.another_machine {
+            bounded(error)
+        } else {
+            error
+        }
     }
 }
 
@@ -1101,6 +1146,38 @@ fn api_error(status: u16, body: &str) -> ClientError {
             message: body.to_owned(),
         },
     }
+}
+
+/// `error` as the client keeps a remote daemon's: a `ClientError::Api`'s
+/// message as one line of at most [`MAX_ERROR_MESSAGE_CHARS`]
+/// ([`text::line`]), and its code only when it is a plain one
+/// ([`is_plain_code`]), else `http_<status>`. The client's own errors are
+/// such already.
+fn bounded(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Api {
+            status,
+            code,
+            message,
+        } => ClientError::Api {
+            status,
+            code: if is_plain_code(&code) {
+                code
+            } else {
+                format!("http_{status}")
+            },
+            message: text::line(&message, MAX_ERROR_MESSAGE_CHARS),
+        },
+        other => other,
+    }
+}
+
+/// 1 to [`MAX_ERROR_CODE_CHARS`] of `a-z 0-9 _`, as the daemon's codes are.
+fn is_plain_code(code: &str) -> bool {
+    (1..=MAX_ERROR_CODE_CHARS).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
 /// The `kind.type` of an undecodable event when it is one this version does
