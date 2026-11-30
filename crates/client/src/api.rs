@@ -722,6 +722,7 @@ impl Client {
     /// take minutes. Fails with code `not_allowed` (an installed plugin),
     /// `command_not_found`, `install_in_progress` (another install runs: one at
     /// a time), `no_installer` (the command has no mise package),
+    /// `command_overridden` (a daemon flag gives the command),
     /// `mise_missing` (the message names mise's install page) or
     /// `install_failed`.
     pub async fn install_plugin_command(

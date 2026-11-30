@@ -254,7 +254,8 @@ pub struct PluginStatus {
     #[serde(default)]
     pub views: Vec<ViewInfo>,
     /// What loaded but is not honoured, and why: words of the vocabulary
-    /// the daemon does not know, then icon files that were refused.
+    /// the daemon does not know, then icon files that were refused, then
+    /// why an agent provider provides no agent program.
     #[serde(default)]
     pub not_honoured: Vec<String>,
     /// The categories its manifest declares, in this order: `context`
