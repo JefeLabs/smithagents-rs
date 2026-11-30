@@ -2012,7 +2012,10 @@ HTTPS through the host.
   `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy` and
   `codex` only where a flag gives them, and, given no `--claude-bin` (or
   its default, `claude`), runs no `claude` for an agent's turn or a polish
-  pass either; the repository's tests set it.
+  pass either; the repository's tests set it. A daemon started with
+  `SMITHAGENTS_NO_MISE_INSTALL` set to `1` never installs mise and never
+  looks `mise` up, so an install that needs mise answers `mise_missing`
+  and runs nothing; the repository's tests set it too.
 - **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
   command is not run to check it. An agent provider's command is run with

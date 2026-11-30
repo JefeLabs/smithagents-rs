@@ -330,6 +330,61 @@ pub const AGENT_COMMAND_LOOKED_UP: &str =
 pub const MISE_INSTALL_STARTED: &str =
     "mise is not installed, so the daemon installs its published release for its own user";
 
+/// One thing an install installs, as the install route names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallItem {
+    /// `mise`, `Node.js`, or the command's label.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Where it goes, as a person reads it (`~/.local/bin/mise`); mise's only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What `mise use --global` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+}
+
+impl InstallItem {
+    /// mise itself: its version and where it goes.
+    pub fn mise(version: &str, place: &str) -> InstallItem {
+        InstallItem {
+            name: "mise".to_owned(),
+            version: Some(version.to_owned()),
+            place: Some(place.to_owned()),
+            spec: None,
+        }
+    }
+
+    /// Node.js, by the spec mise is given.
+    pub fn node(spec: &str) -> InstallItem {
+        InstallItem {
+            name: "Node.js".to_owned(),
+            version: None,
+            place: None,
+            spec: Some(spec.to_owned()),
+        }
+    }
+
+    /// A plugin's command, by its label and the spec mise is given.
+    pub fn command(label: &str, spec: &str) -> InstallItem {
+        InstallItem {
+            name: label.to_owned(),
+            version: None,
+            place: None,
+            spec: Some(spec.to_owned()),
+        }
+    }
+
+    /// As a sentence names it: `mise 2026.11.9`, `Node.js`, the label.
+    pub fn said(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{} {version}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
     pub id: String,
@@ -378,6 +433,36 @@ mod tests {
         let json = r#"{"kind":"needs_setup","commands":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
         assert_eq!(serde_json::to_string(&state).unwrap(), json);
         assert_eq!(serde_json::from_str::<PluginState>(json).unwrap(), state);
+    }
+
+    #[test]
+    fn an_install_item_says_only_what_it_has() {
+        let json = |i: &InstallItem| serde_json::to_value(i).unwrap();
+        let mise = InstallItem::mise("2026.11.9", "~/.local/bin/mise");
+        let node = InstallItem::node("node@lts");
+        let browser = InstallItem::command("agent-browser", "npm:agent-browser");
+        assert_eq!(
+            json(&mise),
+            serde_json::json!({"name": "mise", "version": "2026.11.9", "place": "~/.local/bin/mise"})
+        );
+        assert_eq!(
+            json(&node),
+            serde_json::json!({"name": "Node.js", "spec": "node@lts"})
+        );
+        assert_eq!(
+            json(&browser),
+            serde_json::json!({"name": "agent-browser", "spec": "npm:agent-browser"})
+        );
+        assert_eq!(
+            [mise.said(), node.said(), browser.said()],
+            ["mise 2026.11.9", "Node.js", "agent-browser"]
+        );
+        for item in [mise, node, browser] {
+            assert_eq!(
+                serde_json::from_value::<InstallItem>(json(&item)).unwrap(),
+                item
+            );
+        }
     }
 
     /// A status as a daemon built before tools, views and typed fields sent

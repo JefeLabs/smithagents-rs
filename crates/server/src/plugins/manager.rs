@@ -45,7 +45,7 @@ use smithagents_core::plugin::{
 };
 use smithagents_plugin_host::{
     CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
-    InstallError, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
+    InstallError, MiseInstaller, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
     CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, Role, Shape,
@@ -86,6 +86,10 @@ pub struct ManagerConfig {
     pub http: HttpPolicy,
     /// Where built-in plugins' command-line programs are looked for.
     pub commands: CommandFinder,
+    /// What an install of a command installs when `commands` finds no mise.
+    /// The default, [`MiseInstaller::none`], installs no mise anywhere: the
+    /// daemon gives the published one for its own home.
+    pub mise: MiseInstaller,
 }
 
 impl Default for ManagerConfig {
@@ -97,6 +101,7 @@ impl Default for ManagerConfig {
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
             commands: agents::default_finder(),
+            mise: MiseInstaller::none(),
         }
     }
 }
@@ -334,6 +339,8 @@ struct Inner {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     /// The agent providers honoured, in load order; fixed after `start`.
     agents: Vec<AgentProvider>,
+    /// What an install installs when no mise is found ([`ManagerConfig::mise`]).
+    mise: MiseInstaller,
 }
 
 impl Drop for Inner {
@@ -687,6 +694,7 @@ impl PluginManager {
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
             agents,
+            mise: cfg.mise,
         });
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
@@ -908,7 +916,8 @@ impl PluginManager {
     /// the plugin is renewed as by enabling. Asking is the approval: nothing
     /// is installed otherwise. One install at a time in the whole daemon
     /// (`mise use --global` edits one global file). Refused for an installed
-    /// plugin.
+    /// plugin. When no mise is found, the manager's installer
+    /// ([`ManagerConfig::mise`]) installs it first.
     pub async fn install_command(
         &self,
         id: &str,
@@ -917,6 +926,12 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         commands::install(&self.inner, plugin, command).await?;
         Ok(self.inner.publish_status(plugin).await)
+    }
+
+    /// Whether an install runs now (the manager's `installing` flag): the
+    /// daemon's idle monitor counts it as activity.
+    pub fn installing(&self) -> bool {
+        self.inner.installing.load(Ordering::SeqCst)
     }
 
     /// A fresh check of the command `command` that the built-in plugin `id`

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
-use smithagents_plugin_host::{CommandFinder, CommandOverride, WasmEngine};
+use smithagents_plugin_host::{CommandFinder, CommandOverride, MiseInstaller, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
@@ -321,6 +321,11 @@ async fn run(
         tracing::info!("{line}");
     }
     let commands = program_finder(&opts, no_lookup.as_deref());
+    // Read once, for both: under the switch the daemon installs no mise and
+    // looks none of this computer's up.
+    let no_mise_install = std::env::var_os(NO_MISE_INSTALL);
+    let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
+    let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
     let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
         TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness { bin }),
         TurnProgram::NoneByTheGuard => Arc::new(NoProgramHarness),
@@ -351,7 +356,7 @@ async fn run(
     // Connected before anything can start an agent or a polish pass, as the
     // limits monitor is: every turn, start and pass asks it for the agent's
     // environment, and the scheduler's first pass may start a queued intent.
-    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands).await?;
+    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
     service.set_agent_env(Arc::new(secrets.clone()));
     let intents = IntentService::new(
         store.clone(),
@@ -420,13 +425,17 @@ async fn run(
     // A submission whose client went away still runs: the daemon stopping
     // under it would leave a commit without its record. An intent a limit
     // holds waits for the hold to end, often by the clock alone: a daemon
-    // that went away would start it only when next started.
+    // that went away would start it only when next started. An install, of
+    // up to 30 minutes, asked for by a script with no app connected, would
+    // be dropped in its middle.
     let running_submissions = state.feedback.clone();
+    let installs = plugins.clone();
     let idle = opts.idle_exit.then(|| {
         IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
             service.running_agent_count()
                 + running_submissions.running_submissions()
                 + limits.waiting()
+                + usize::from(installs.installing())
         })
     });
     // With `--no-idle-exit` only a signal stops the daemon.
@@ -513,6 +522,48 @@ fn guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(GUARD_NOTICE)
 }
 
+/// Set to exactly `1` (unset, empty or any other value leaves it off), the
+/// daemon never installs mise: its installer is `MiseInstaller::none()`,
+/// and its finder never looks `mise` up ([`guard_mise_lookup`]), so an
+/// install that needs mise answers `mise_missing` and runs nothing of this
+/// computer. The repository's `.cargo/config.toml` sets it for every
+/// program cargo runs. It only takes installing away: no variable says
+/// where mise comes from.
+const NO_MISE_INSTALL: &str = "SMITHAGENTS_NO_MISE_INSTALL";
+
+/// Whether `value`, the value of [`NO_MISE_INSTALL`], takes installing mise
+/// away: when it is exactly `1`.
+fn no_mise_install(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// The home of the user the daemon runs as: `HOME`, when it is set, not
+/// empty and absolute.
+fn user_home(home: Option<OsString>) -> Option<PathBuf> {
+    home.map(PathBuf::from).filter(|home| home.is_absolute())
+}
+
+/// `MiseInstaller::none()` when `no_install`, the value of
+/// [`NO_MISE_INSTALL`], is exactly `1`; else
+/// `MiseInstaller::published(user_home(home))`.
+fn mise_installer(no_install: Option<OsString>, home: Option<OsString>) -> MiseInstaller {
+    if no_mise_install(no_install.as_deref()) {
+        return MiseInstaller::none();
+    }
+    MiseInstaller::published(user_home(home))
+}
+
+/// `finder`, with `mise` never looked up ([`CommandFinder::never_looked_up`],
+/// as the program guard does for the agent programs) when `no_install`, the
+/// value of [`NO_MISE_INSTALL`], is exactly `1`; else `finder` as it is.
+fn guard_mise_lookup(finder: CommandFinder, no_install: Option<&OsStr>) -> CommandFinder {
+    if no_mise_install(no_install) {
+        finder.never_looked_up("mise")
+    } else {
+        finder
+    }
+}
+
 /// Finds the plugins, builds a runtime for each and starts the manager with
 /// the secrets service, made from the same plugins. The plugins compiled
 /// into the daemon come first ([`embedded_first`]): discovery already
@@ -521,12 +572,15 @@ fn guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
 /// stays listed with its failure; one that is rejected is only logged. Logs
 /// name directories and fixed reasons, never a manifest's text or a setting.
 /// `secrets.toml` is not read here. `commands` finds every plugin's commands,
-/// with the flags' overrides ([`program_finder`]).
+/// with the flags' overrides ([`program_finder`]). `mise` is what an install
+/// installs when `commands` finds no mise ([`mise_installer`]): the
+/// published release for the daemon's own home, or none.
 async fn start_plugins(
     paths: &Paths,
     store: &Store,
     bus: &EventBus,
     commands: CommandFinder,
+    mise: MiseInstaller,
 ) -> Result<(PluginManager, SecretsService), Box<dyn Error>> {
     let (found, rejected) = discover(builtin_plugins_dir().as_deref(), &paths.plugins_dir());
     for r in &rejected {
@@ -556,6 +610,7 @@ async fn start_plugins(
     // reads and runs nothing until a secret is asked for.
     let cfg = ManagerConfig {
         commands,
+        mise,
         ..ManagerConfig::default()
     };
     let secrets = SecretsService::new(paths, &plugins, cfg.commands.clone(), bus.clone());
@@ -990,5 +1045,47 @@ mod tests {
         );
         assert!(GUARD_NOTICE.starts_with(NO_PROGRAM_LOOKUP));
         assert!(!GUARD_NOTICE.contains('/'), "no path");
+    }
+
+    #[test]
+    fn mise_goes_into_the_home_of_the_user_the_daemon_runs_as() {
+        assert_eq!(
+            user_home(Some("/path/to/home".into())),
+            Some(PathBuf::from("/path/to/home"))
+        );
+        assert_eq!(user_home(Some("".into())), None);
+        assert_eq!(user_home(Some("relative/home".into())), None);
+        assert_eq!(user_home(None), None);
+    }
+
+    #[test]
+    fn the_variable_takes_installing_mise_away_only_when_it_is_1() {
+        let home = || Some(OsString::from("/path/to/home"));
+        let published = MiseInstaller::published(Some("/path/to/home".into()));
+        // Unset, `0`, empty and any other value leave installing on, and
+        // mise is looked up.
+        for value in [None, Some("0"), Some(""), Some("true")] {
+            let i = mise_installer(value.map(OsString::from), home());
+            assert_eq!(
+                (i.release(), i.destination(), i.url()),
+                (
+                    published.release(),
+                    Some(PathBuf::from("/path/to/home/.local/bin/mise")),
+                    published.url()
+                ),
+                "{value:?}"
+            );
+            let finder = guard_mise_lookup(CommandFinder::new(Vec::new()), value.map(OsStr::new));
+            assert!(finder.looks_up("mise"), "{value:?}");
+        }
+        let off = mise_installer(Some("1".into()), home());
+        assert_eq!(
+            (off.release(), off.destination(), off.url()),
+            (None, None, None)
+        );
+        let finder = guard_mise_lookup(CommandFinder::new(Vec::new()), Some(OsStr::new("1")));
+        assert!(!finder.looks_up("mise"));
+        assert!(finder.looks_up("gh"), "only mise");
+        assert_eq!(NO_MISE_INSTALL, "SMITHAGENTS_NO_MISE_INSTALL");
     }
 }

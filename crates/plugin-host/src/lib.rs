@@ -19,8 +19,8 @@ mod wasm;
 
 pub use commands::{
     check_command, find_command, install_command, CommandFinder, CommandOverride, CommandRun,
-    CommandRunError, CommandState, InstallError, MissingReason, OverrideTo, ProviderAnswer,
-    MISE_INSTALL_URL,
+    CommandRunError, CommandState, InstallError, Installed, MissingReason, OverrideTo,
+    ProviderAnswer, MISE_INSTALL_URL,
 };
 pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;

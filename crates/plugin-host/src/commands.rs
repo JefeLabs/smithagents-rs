@@ -1,7 +1,8 @@
 //! Command-line programs a built-in plugin depends on: finding them, checking
-//! their version, installing one through mise when the user asks, running
-//! one for the daemon's own code (with the secrets its declaration names),
-//! and running a secrets provider's.
+//! their version, installing one through mise when the user asks (mise
+//! itself first, when none is found and SmithAgents has one for this kind
+//! of machine), running one for the daemon's own code (with the secrets its
+//! declaration names), and running a secrets provider's.
 //!
 //! The daemon runs these programs; a plugin never does. Each is found by its
 //! bare name in a fixed list of absolute directories (never through a shell,
@@ -16,14 +17,16 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use smithagents_core::plugin::InstallItem;
 use smithagents_plugin_protocol::CommandDecl;
 
+use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
     run_command, Discard, FirstLine, OneLine, RunError, Secret, Stdout, COMMAND_TIMEOUT,
 };
 
-/// Where mise's own installation is explained. The daemon never installs
-/// mise itself.
+/// Where mise's own installation is explained: the page `mise_missing`
+/// points to on a kind of machine SmithAgents has no mise for.
 pub const MISE_INSTALL_URL: &str = "https://mise.jdx.dev";
 /// The longest `mise use` may run.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -68,7 +71,13 @@ pub enum InstallError {
     /// The declaration has no valid `install.mise` spec.
     #[error("the command has no mise package to install")]
     NoMiseSpec,
-    #[error("mise is not installed (see {install_url})")]
+    /// No mise was found, and the installer has no release for this build's
+    /// kind of machine.
+    #[error(
+        "mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); see {install_url}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )]
     MiseMissing { install_url: String },
     /// `status` is mise's exit code; `None` when it could not be started or
     /// was ended by a signal.
@@ -81,6 +90,17 @@ pub enum InstallError {
     /// what runs. Names the flag, never the file.
     #[error("this daemon was started with {flag}, so it runs that file; an install would not change what runs")]
     Overridden { flag: String },
+    /// No mise was found and it could not be installed: nothing was
+    /// installed.
+    #[error("{0}")]
+    MiseInstall(MiseInstallError),
+    /// `error` came after this install installed `installed` (mise,
+    /// Node.js), which stay installed.
+    #[error("{error}. Installed before it failed: {}.", said(.installed))]
+    AfterInstalling {
+        installed: Vec<InstallItem>,
+        error: Box<InstallError>,
+    },
 }
 
 fn exit_text(status: &Option<i32>) -> String {
@@ -88,6 +108,37 @@ fn exit_text(status: &Option<i32>) -> String {
         Some(code) => format!("exit status {code}"),
         None => "no exit status".to_string(),
     }
+}
+
+/// `error` as it is when nothing was installed before it; else
+/// `AfterInstalling`, naming what stays installed.
+fn after_installing(installed: Vec<InstallItem>, error: InstallError) -> InstallError {
+    if installed.is_empty() {
+        error
+    } else {
+        InstallError::AfterInstalling {
+            installed,
+            error: Box::new(error),
+        }
+    }
+}
+
+/// Each item as a sentence names it, joined by `, `.
+fn said(items: &[InstallItem]) -> String {
+    items
+        .iter()
+        .map(InstallItem::said)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What an install did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The command's state, checked again after it.
+    pub state: CommandState,
+    /// What it installed, in order: mise, Node.js, the command.
+    pub installed: Vec<InstallItem>,
 }
 
 /// One run of a command by [`CommandFinder::run`],
@@ -413,11 +464,34 @@ impl CommandFinder {
     /// [`InstallError::NoMiseSpec`], before mise is looked for) when an
     /// override names the command; `env` reaches only the check after the
     /// install (as [`Self::check_with`] gives it), never mise.
+    /// [`Self::install_all`] with [`MiseInstaller::none`], which installs no
+    /// mise (a missing one is `MiseMissing`), and its `state` only.
     pub async fn install_with(
         &self,
         decl: &CommandDecl,
         env: &[(&str, &str)],
     ) -> Result<CommandState, InstallError> {
+        self.install_all(decl, env, &MiseInstaller::none())
+            .await
+            .map(|done| done.state)
+    }
+
+    /// Installs `decl`: `NoMiseSpec`, then `Overridden`, as
+    /// [`Self::install_with`] refuses; then mise when `find("mise")` finds
+    /// none, with `mise` (`MiseMissing` when it has no release for this
+    /// machine, `MiseInstall` when it fails; on `MiseInstall(Write(NotOurs))`
+    /// it looks mise up again and goes on with the one it now finds,
+    /// installing nothing, else answers that error); then `mise use --global
+    /// <spec>` with the found or installed mise (10 minutes, output
+    /// discarded, no variable of `env`); then `check_with(decl, env)`. A
+    /// failure after mise was installed is `AfterInstalling`: mise stays.
+    /// Run only when a person asks.
+    pub async fn install_all(
+        &self,
+        decl: &CommandDecl,
+        env: &[(&str, &str)],
+        mise: &MiseInstaller,
+    ) -> Result<Installed, InstallError> {
         let spec = decl
             .install
             .get("mise")
@@ -428,12 +502,39 @@ impl CommandFinder {
                 flag: over.flag.clone(),
             });
         }
-        let mise = self.find("mise").ok_or_else(|| InstallError::MiseMissing {
-            install_url: MISE_INSTALL_URL.to_string(),
-        })?;
+        let mut installed = Vec::new();
+        let program = match self.find("mise") {
+            Some(found) => found,
+            None => match mise.install().await {
+                Ok(placed) => {
+                    installed.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
+                    placed
+                }
+                Err(MiseInstallError::NoRelease) => {
+                    return Err(InstallError::MiseMissing {
+                        install_url: MISE_INSTALL_URL.to_string(),
+                    })
+                }
+                // Something named mise was there, or appeared before the
+                // link: another daemon of the same user may have placed
+                // its own verified mise meanwhile.
+                Err(e @ MiseInstallError::Write(WriteReason::NotOurs)) => {
+                    self.find("mise").ok_or(InstallError::MiseInstall(e))?
+                }
+                Err(e) => return Err(InstallError::MiseInstall(e)),
+            },
+        };
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        match run_command(command_at(&mise, &args), &[], &[], INSTALL_TIMEOUT, Discard).await {
-            Ok(()) => Ok(self.check_with(decl, env).await),
+        let used = match run_command(
+            command_at(&program, &args),
+            &[],
+            &[],
+            INSTALL_TIMEOUT,
+            Discard,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
             Err(RunError::Status(status)) => Err(InstallError::Failed {
                 status: status.code(),
             }),
@@ -445,7 +546,15 @@ impl CommandFinder {
             Err(RunError::Timeout) => Err(InstallError::Timeout),
             // Its output is not read.
             Err(RunError::TooMuchOutput) => Err(InstallError::Failed { status: None }),
+        };
+        if let Err(error) = used {
+            return Err(after_installing(installed, error));
         }
+        installed.push(InstallItem::command(&decl.label, spec));
+        Ok(Installed {
+            state: self.check_with(decl, env).await,
+            installed,
+        })
     }
 
     /// Runs `<name> <args>` in `run.cwd` (absolute; see [`CommandRun`]) as

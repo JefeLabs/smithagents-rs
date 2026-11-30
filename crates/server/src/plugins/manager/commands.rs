@@ -258,9 +258,10 @@ pub(super) async fn install(
         Installing::begin(&inner.installing).ok_or(ManagerError::InstallInProgress)?;
     tracing::info!(plugin = %plugin.id, command = %decl.name, "an install of a command-line program was asked for");
     note_lookup(inner, plugin, decl);
+    // What it installed is not answered yet: the plugin's status is.
     if let Err(e) = inner
         .commands
-        .install_with(decl, &fixed_env(&plugin.manifest, decl))
+        .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
         // The error carries an exit status at most, never mise's output.

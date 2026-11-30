@@ -570,9 +570,10 @@ fn warm(path: &Path) {
     assert!(warmed.success(), "{}: {warmed:?}", path.display());
 }
 
-/// The wrapper of the built daemon: it exports fake-claude's fixture and
-/// the program guard, `SMITHAGENTS_NO_PROGRAM_LOOKUP=1` (fake-ssh clears the
-/// environment, so cargo's `[env]` does not reach the daemon), and
+/// The wrapper of the built daemon: it exports fake-claude's fixture, the
+/// program guard, `SMITHAGENTS_NO_PROGRAM_LOOKUP=1`, and the switch that
+/// takes installing mise away, `SMITHAGENTS_NO_MISE_INSTALL=1` (fake-ssh
+/// clears the environment, so cargo's `[env]` does not reach the daemon), and
 /// execs the built daemon with `--claude-bin <fake-claude>`, `--agy-bin` and
 /// `--codex-bin` at `no-agy` and `no-codex` beside it, which nothing makes
 /// (nothing may be made in a `bin`), and its own arguments; for each run but
@@ -598,6 +599,7 @@ fn wrapper_text(fixture: &Path, daemon: &Path, claude: &Path) -> String {
          echo launched >> \"$r.launches\";; esac\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
          SMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n\
+         SMITHAGENTS_NO_MISE_INSTALL=1\nexport SMITHAGENTS_NO_MISE_INSTALL\n\
          exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
          --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
         quoted(fixture),
@@ -1057,6 +1059,14 @@ mod tests {
         let exec = text.find("\nexec ").expect("the wrapper execs the daemon");
         assert!(
             text.find("export SMITHAGENTS_NO_PROGRAM_LOOKUP").unwrap() < exec,
+            "{text}"
+        );
+        assert!(
+            text.contains("\nSMITHAGENTS_NO_MISE_INSTALL=1\nexport SMITHAGENTS_NO_MISE_INSTALL\n"),
+            "{text}"
+        );
+        assert!(
+            text.find("export SMITHAGENTS_NO_MISE_INSTALL").unwrap() < exec,
             "{text}"
         );
         for flag in ["--claude-bin", "--agy-bin", "--codex-bin"] {

@@ -2744,3 +2744,88 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
     );
     assert!(daemon.exited().is_none(), "log:\n{log}");
 }
+
+#[test]
+fn every_test_has_installing_mise_taken_away() {
+    assert_eq!(
+        std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL").as_deref(),
+        Some(OsStr::new("1")),
+        "`.cargo/config.toml`'s [env] sets SMITHAGENTS_NO_MISE_INSTALL to 1 for every test, so \
+         no daemon a test starts can install mise into this computer's home"
+    );
+}
+
+// Under the switch a daemon never installs mise and never looks this
+// computer's own mise up: an install of the feedback plugin's `gh` (its
+// manifest's mise spec is `gh`, and no flag gives its file) answers
+// `mise_missing`. A stand-in named `mise`, first on the daemon's `PATH`
+// (then only `/usr/bin` and `/bin`), only writes a marker: were the look-up
+// not taken away, it would run there, never this computer's own mise. The
+// daemon's `HOME` is a folder that is not there: were installing not taken
+// away, the install would stop at the home, before any request or write.
+#[tokio::test]
+async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
+    use smithagents_core::plugin::MISE_INSTALL_STARTED;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("mise.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let mise = bin.join("mise");
+    std::fs::write(&mise, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let no_home = tmp.path().join("no-user-home");
+    let (no_agy, no_codex) = (tmp.path().join("no-agy"), tmp.path().join("no-codex"));
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &[
+            "--agy-bin",
+            no_agy.to_str().unwrap(),
+            "--codex-bin",
+            no_codex.to_str().unwrap(),
+        ],
+        None,
+        &[
+            ("SMITHAGENTS_NO_MISE_INSTALL", Some(OsStr::new("1"))),
+            ("PATH", Some(path.as_os_str())),
+            ("HOME", Some(no_home.as_os_str())),
+        ],
+    );
+    let client = smithagents_client::Client::new(&daemon.wait_for_lockfile(&home).await);
+
+    match client.install_plugin_command("feedback", "gh").await {
+        Err(ClientError::Api {
+            status: 409,
+            code,
+            message,
+        }) => {
+            assert_eq!(code, "mise_missing");
+            assert_eq!(
+                message,
+                format!(
+                    "mise is not installed, and SmithAgents has no mise for this kind of machine \
+                     ({} {}); install it from https://mise.jdx.dev, then try again",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )
+            );
+        }
+        other => panic!("{other:?}; log:\n{}", daemon.log_text()),
+    }
+    let log = daemon.log_text();
+    assert!(!marker.exists(), "the stand-in named mise ran; log:\n{log}");
+    assert!(!log.contains(MISE_INSTALL_STARTED), "{log}");
+    assert!(!no_home.exists(), "nothing was written for a home");
+    assert!(daemon.exited().is_none(), "log:\n{log}");
+}

@@ -5184,3 +5184,14 @@ fn the_daemon_s_own_plugins_give_their_commands_no_secret() {
         }
     }
 }
+
+// A test that gives the manager no installer can never download mise or
+// write it anywhere: the default installs none.
+#[test]
+fn the_default_config_installs_no_mise_anywhere() {
+    let mise = ManagerConfig::default().mise;
+    assert_eq!(
+        (mise.release(), mise.destination(), mise.url()),
+        (None, None, None)
+    );
+}

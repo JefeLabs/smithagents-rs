@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
+use smithagents_plugin_host::{build_target, MiseInstaller, MiseRelease, MISE_VERSION};
 use smithagents_plugin_host::{
     icon_version, CommandFinder, CommandOverride, LinkedRuntime, OverrideTo, PluginRuntime,
     StaticSecrets,
@@ -804,6 +805,117 @@ fn mise_log(dir: &Path, spec: &str) -> String {
     std::fs::read_to_string(dir.join(format!("mise-{spec}.log"))).unwrap_or_default()
 }
 
+/// What a stand-in for mise's release host answers to every request.
+enum MiseReply {
+    /// 200 with these bytes.
+    File(Vec<u8>),
+    /// This status, with no body.
+    Status(u16),
+    /// No answer: the connection is held open.
+    Stall,
+}
+
+/// A loopback stand-in for mise's release host, written by hand (as the
+/// plugin host's tests do), and the count of requests it saw. It runs until
+/// the test's runtime ends.
+async fn mise_host(reply: MiseReply) -> (u16, Arc<AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let out = match &reply {
+                MiseReply::File(bytes) => [
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    )
+                    .as_bytes(),
+                    bytes,
+                ]
+                .concat(),
+                MiseReply::Status(code) => format!(
+                    "HTTP/1.1 {code} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                MiseReply::Stall => {
+                    held.push(stream);
+                    continue;
+                }
+            };
+            let _ = stream.write_all(&out).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (port, requests)
+}
+
+/// The mise the stand-in serves: `--version` prints MISE_VERSION; any other
+/// run is `fake_mise(dir)`'s. Nothing named mise is left in `dir`, so the
+/// manager's lookup finds none.
+fn served_mise(dir: &Path) -> Vec<u8> {
+    fake_mise(dir);
+    let path = dir.join("mise");
+    let script = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let proof =
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {MISE_VERSION}; exit 0; fi\n");
+    script.replacen("#!/bin/sh\n", &proof, 1).into_bytes()
+}
+
+/// The test's release of `bytes`, for this build's machine.
+fn release_of(bytes: &[u8]) -> MiseRelease {
+    use sha2::{Digest, Sha256};
+    let sha256: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    MiseRelease {
+        target: build_target().leak(),
+        file: "mise-test",
+        size: bytes.len() as u64,
+        sha256: sha256.leak(),
+    }
+}
+
+/// `command_app`'s plugins, with a finder of `dir` and the installer
+/// `MiseInstaller::loopback(port, vec![release_of(bytes)], home)`.
+async fn mise_app(dir: &Path, port: u16, bytes: &[u8], home: &Path) -> Fx {
+    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+    app(
+        |_gate| {
+            vec![
+                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
+                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
+                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
+                builtin(manifest("hinted", hinted), Arc::new(Fixture)),
+                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
+            ]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.to_path_buf()]),
+            mise: MiseInstaller::loopback(port, vec![release_of(bytes)], home.to_path_buf()),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+}
+
 /// Built-in plugins each needing one command, a built-in one with install hints
 /// but no mise spec, and an installed one declaring a command.
 async fn command_app(dir: &Path) -> Fx {
@@ -959,6 +1071,7 @@ async fn install_refusals_say_why() {
             .contains("https://mise.jdx.dev"),
         "{body}"
     );
+    assert_eq!(body["message"], format!("mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); install it from https://mise.jdx.dev, then try again", std::env::consts::OS, std::env::consts::ARCH));
     let (status, body) = fx.post(&install("hinted", "jq")).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "no_installer");
     let (status, body) = fx.post(&install("third", "gh")).await;
@@ -1155,6 +1268,130 @@ async fn a_plugin_list_whose_caller_gives_up_keeps_its_answer() {
         "the command ran once"
     );
     assert_eq!(runs.lines().count(), 1, "{runs}");
+}
+
+// --------------------------------------------------- mise when it is missing
+//
+// The manager's installer is a loopback one ([`mise_app`]): it downloads
+// from the test's own stand-in into the test's temporary home.
+
+/// Waits until the stand-in saw `n` requests.
+async fn requests_reach(requests: &AtomicUsize, n: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while requests.load(std::sync::atomic::Ordering::SeqCst) < n {
+        assert!(Instant::now() < deadline, "the stand-in saw no request");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn without_mise_an_install_installs_it_first() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(home.path().join(".local/bin/mise").is_file());
+}
+
+#[tokio::test]
+async fn a_mise_that_cannot_be_installed_answers_mise_install_failed() {
+    for (reply, message) in [
+        (
+            MiseReply::Status(404),
+            "mise 2026.11.9 could not be downloaded (HTTP status 404); nothing was installed",
+        ),
+        (
+            MiseReply::File(b"#!/bin/sh\necho other\n".to_vec()),
+            "the mise 2026.11.9 that was downloaded is not the file mise published (its SHA-256 differs), so it was deleted; nothing was installed",
+        ),
+    ] {
+        let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let bytes = served_mise(dir.path());
+        let (port, _) = mise_host(reply).await;
+        let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+        let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+        assert_error(status, &body, StatusCode::BAD_GATEWAY, "mise_install_failed");
+        assert_eq!(body["message"], message);
+        assert!(!home.path().join(".local/bin/mise").exists());
+        assert_eq!(mise_log(dir.path(), "gh"), "", "nothing ran");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_after_mise_was_installed_says_that_mise_stays() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, _) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    // The served mise exits 3 for `fail`.
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
+
+    assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
+    assert_eq!(
+        body["message"],
+        "mise failed with exit status 3. Installed before it failed: mise 2026.11.9."
+    );
+    assert!(home.path().join(".local/bin/mise").is_file());
+}
+
+#[tokio::test]
+async fn a_second_install_is_refused_while_mise_downloads() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::Stall).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+    assert!(!fx.state.plugins.installing(), "nothing installs yet");
+
+    let first = tokio::spawn(
+        router(fx.state.clone())
+            .oneshot(install_request("/v1/plugins/needs-gh/commands/gh/install")),
+    );
+    requests_reach(&requests, 1).await;
+
+    assert!(
+        fx.state.plugins.installing(),
+        "an install runs: the idle monitor counts it"
+    );
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
+    assert_eq!(mise_log(dir.path(), "fail"), "", "a second mise ran");
+    first.abort();
+}
+
+#[tokio::test]
+async fn listing_checking_and_syncing_download_nothing_and_write_nothing() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.get("/v1/plugins").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = fx.get("/v1/plugins/needs-gh").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let _ = fx.post("/v1/plugins/needs-gh/resources/items/sync").await;
+    let (status, body) = fx.post("/v1/plugins/needs-gh/enable").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let _ = fx.post("/v1/plugins/needs-gh/resources/items/sync").await;
+    fx.until("needs-gh", "needs setup", |p| {
+        p["state"]["kind"] == "needs_setup"
+    })
+    .await;
+    let state = fx.state.plugins.command_state("needs-gh", "gh").await;
+    assert!(state.is_ok(), "{state:?}");
+
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!home.path().join(".local").exists());
 }
 
 // ------------------------------------------------------ what a plugin declares

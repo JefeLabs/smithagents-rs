@@ -426,18 +426,29 @@ impl From<ManagerError> for ApiError {
 /// The answer to an install mise did not complete. Messages carry mise's
 /// exit status at most, never its output.
 fn install_error(e: InstallError) -> ApiError {
+    use smithagents_core::plugin::InstallItem;
+    use smithagents_plugin_host::{MiseInstallError, MISE_INSTALL_URL};
     use StatusCode as S;
+    // No mise, and none for this kind of machine.
+    let mise_missing = |install_url: &str| {
+        (
+            S::CONFLICT,
+            "mise_missing",
+            format!(
+                "mise is not installed, and SmithAgents has no mise for this kind of machine \
+                 ({} {}); install it from {install_url}, then try again",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        )
+    };
     let (status, code, message) = match e {
         InstallError::NoMiseSpec => (
             S::BAD_REQUEST,
             "no_installer",
             "the command has no mise package to install; see its install hints".to_owned(),
         ),
-        InstallError::MiseMissing { install_url } => (
-            S::CONFLICT,
-            "mise_missing",
-            format!("mise is not installed; install it from {install_url}, then try again"),
-        ),
+        InstallError::MiseMissing { install_url } => mise_missing(&install_url),
         InstallError::Failed { status: Some(code) } => (
             S::BAD_GATEWAY,
             "install_failed",
@@ -455,6 +466,23 @@ fn install_error(e: InstallError) -> ApiError {
         ),
         // Its sentence names the flag, never the file.
         e @ InstallError::Overridden { .. } => (S::CONFLICT, "command_overridden", e.to_string()),
+        // Never answered by the plugin host, which says `MiseMissing`.
+        InstallError::MiseInstall(MiseInstallError::NoRelease) => mise_missing(MISE_INSTALL_URL),
+        // A fixed sentence: nothing the server sent or mise printed, no path
+        // but `~/.local/bin`.
+        InstallError::MiseInstall(e) => (S::BAD_GATEWAY, "mise_install_failed", e.to_string()),
+        // The failure's own status and code; its message names what stays
+        // installed.
+        InstallError::AfterInstalling { installed, error } => {
+            let failed = install_error(*error);
+            let items: Vec<String> = installed.iter().map(InstallItem::said).collect();
+            let message = format!(
+                "{}. Installed before it failed: {}.",
+                failed.message,
+                items.join(", ")
+            );
+            return ApiError::new(failed.status, failed.code, clean_message(&message));
+        }
     };
     ApiError::new(status, code, clean_message(&message))
 }
