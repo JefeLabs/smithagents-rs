@@ -83,6 +83,9 @@ const REMOTE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// daemon on another machine: see [`LinkConfig::refused_backoff_min`].
 const REFUSED_BACKOFF_MIN: Duration = Duration::from_secs(30);
 const REFUSED_BACKOFF_MAX: Duration = Duration::from_secs(600);
+/// How long a session of a link to a daemon on another machine stays
+/// connected before it resets the backoff: see [`LinkConfig::steady`].
+const REMOTE_STEADY: Duration = Duration::from_secs(30);
 
 /// Where the daemon is, and how the link connects to it.
 #[derive(Debug, Clone)]
@@ -91,7 +94,8 @@ pub struct LinkConfig {
     pub daemon: DaemonPlace,
     /// The daemon version this app expects.
     pub version: String,
-    /// First reconnect delay; doubles per failed attempt.
+    /// First reconnect delay; doubles per failed attempt, and per session
+    /// shorter than `steady`.
     pub backoff_min: Duration,
     /// Longest reconnect delay.
     pub backoff_max: Duration,
@@ -104,6 +108,10 @@ pub struct LinkConfig {
     /// `backoff_max`.
     pub refused_backoff_min: Duration,
     pub refused_backoff_max: Duration,
+    /// A session connected for less than this does not reset the backoff: the next wait goes
+    /// on doubling, as after a failed connect. 30 s for a remote link (`LinkConfig::remote`);
+    /// zero for a local one (`LinkConfig::new`), which always resets, as on `main`.
+    pub steady: Duration,
     /// How long health, the lists and the subscription may take together
     /// before the daemon counts as unreachable.
     pub snapshot_timeout: Duration,
@@ -169,9 +177,9 @@ impl fmt::Debug for DaemonPlace {
 }
 
 impl LinkConfig {
-    /// A daemon on this computer. Defaults: backoff from 0.5 s to 10 s, the
-    /// limits status read again 5 s after connecting and then every 15 s, no
-    /// extra daemon arguments.
+    /// A daemon on this computer. Defaults: backoff from 0.5 s to 10 s,
+    /// reset by every session that connected, the limits status read again
+    /// 5 s after connecting and then every 15 s, no extra daemon arguments.
     pub fn new(home: PathBuf, daemon_bin: PathBuf, version: String) -> Self {
         let daemon = DaemonPlace::Local {
             home,
@@ -185,13 +193,16 @@ impl LinkConfig {
     /// the Workspace's name, for the sentences. The defaults of
     /// [`LinkConfig::new`], but the backoff goes from 0.5 s to 30 s: a
     /// reconnect costs one SSH call (the check) on a port-forward, and none
-    /// over pinned HTTPS while the same daemon answers. An events stream
-    /// silent for 45 s counts as dropped, and a daemon still starting is
-    /// asked again for up to 60 s.
+    /// over pinned HTTPS while the same daemon answers. Only a session that
+    /// stayed connected for 30 s resets it: a daemon that drops each stream
+    /// soon after the connect is asked again more slowly each time. An
+    /// events stream silent for 45 s counts as dropped, and a daemon still
+    /// starting is asked again for up to 60 s.
     pub fn remote(remote: Arc<dyn Remote>, workspace: String, version: String) -> Self {
         let daemon = DaemonPlace::Remote { remote, workspace };
         Self {
             backoff_max: REMOTE_BACKOFF_MAX,
+            steady: REMOTE_STEADY,
             ..Self::with_defaults(daemon, version)
         }
     }
@@ -204,6 +215,7 @@ impl LinkConfig {
             backoff_max: Duration::from_secs(10),
             refused_backoff_min: REFUSED_BACKOFF_MIN,
             refused_backoff_max: REFUSED_BACKOFF_MAX,
+            steady: Duration::ZERO,
             snapshot_timeout: Duration::from_secs(10),
             limits_first: LIMITS_FIRST_READ,
             limits_interval: LIMITS_READ_EVERY,
@@ -1019,15 +1031,19 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
         Err(failure) => return stopped(failure, &shared, &tx, announced).await,
     };
     loop {
-        let mut reached = false;
-        let exit = session(&config, &mut source, &shared, &tx, &mut reached).await;
+        let mut connected_at = None;
+        let exit = session(&config, &mut source, &shared, &tx, &mut connected_at).await;
         // At once, before any wait: until the next connect has finished, the
         // relay carries nothing to a port-forward.
         source.pause();
         *lock(&shared.connected) = None;
-        if reached {
+        if let Some(at) = connected_at {
             announced = false;
-            delay = backoff_min;
+            // A session that ended soon after its connect leaves the wait
+            // doubling, as a failed connect does.
+            if at.elapsed() >= config.steady {
+                delay = backoff_min;
+            }
             refused_delay = refused_min;
         }
         let mut wait = None;
@@ -1318,15 +1334,15 @@ async fn reach_local(
 }
 
 /// One connection: snapshot, subscribe, forward events until it breaks.
-/// Sets `reached` once `Connected` was sent.
+/// Sets `connected_at` to when `Connected` was sent.
 async fn session(
     config: &LinkConfig,
     source: &mut Source,
     shared: &Shared,
     tx: &mpsc::Sender<Action>,
-    reached: &mut bool,
+    connected_at: &mut Option<Instant>,
 ) -> Exit {
-    match connect_and_forward(config, source, shared, tx, reached).await {
+    match connect_and_forward(config, source, shared, tx, connected_at).await {
         Ok(()) => Exit::StreamEnded,
         Err(exit) => exit,
     }
@@ -1337,7 +1353,7 @@ async fn connect_and_forward(
     source: &mut Source,
     shared: &Shared,
     tx: &mpsc::Sender<Action>,
-    reached: &mut bool,
+    connected_at: &mut Option<Instant>,
 ) -> Result<(), Exit> {
     let Reached {
         client,
@@ -1420,7 +1436,7 @@ async fn connect_and_forward(
     });
     *lock(&shared.last_error) = None;
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
-    *reached = true;
+    *connected_at = Some(Instant::now());
 
     let read_limits = || {
         let (client, lost) = (client.clone(), lost.clone());
@@ -1584,6 +1600,31 @@ mod tests {
         );
         assert_eq!(next_delay(Duration::from_secs(6), max), max);
         assert_eq!(next_delay(Duration::MAX, max), max);
+    }
+
+    /// A local link's every session resets the backoff, as on `main`; a
+    /// remote link's only after 30 s connected.
+    #[test]
+    fn a_local_link_always_resets_its_backoff() {
+        use smithagents_client::remote::{Destination, RemoteConfig, RemoteHome, SshRemote};
+
+        let local = LinkConfig::new(
+            "/path/to/home".into(),
+            "/path/to/smithagentsd".into(),
+            "0.1.0".into(),
+        );
+        assert_eq!(local.steady, Duration::ZERO);
+        // An SshRemote runs nothing until it is asked.
+        let remote = Arc::new(SshRemote::new(RemoteConfig {
+            ssh_program: "/path/to/no-ssh".into(),
+            destination: Destination::parse("dev@build.example").unwrap(),
+            ssh_port: None,
+            home: RemoteHome::parse("~/.smithagents").unwrap(),
+            https: None,
+            https_address: None,
+        }));
+        let remote = LinkConfig::remote(remote, "build box".into(), "0.1.0".into());
+        assert_eq!(remote.steady, Duration::from_secs(30));
     }
 
     #[test]

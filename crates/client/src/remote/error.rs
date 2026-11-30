@@ -96,23 +96,29 @@ impl RemoteError {
         )
     }
 
-    /// An [`RemoteError::SshFailed`] whose line begins, after any
-    /// `<word>: ` lead, with one of [`HOST_KEY_FAILURES`].
+    /// An [`RemoteError::SshFailed`] or [`RemoteError::ForwardFailed`]
+    /// whose line begins, after any `<word>: ` lead, with one of
+    /// [`HOST_KEY_FAILURES`].
     pub fn host_key_failure(&self) -> bool {
         self.ssh_message()
             .is_some_and(|m| HOST_KEY_FAILURES.iter().any(|text| m.starts_with(text)))
     }
 
-    /// An [`RemoteError::SshFailed`] whose line begins, after any
-    /// `<word>: ` lead, with [`PERMISSION_FAILURE`].
+    /// An [`RemoteError::SshFailed`] or [`RemoteError::ForwardFailed`]
+    /// whose line begins, after any `<word>: ` lead, with
+    /// [`PERMISSION_FAILURE`].
     pub fn permission_failure(&self) -> bool {
         self.ssh_message()
             .is_some_and(|m| m.starts_with(PERMISSION_FAILURE))
     }
 
+    /// The message of the last line `ssh` printed: of a call, or of the
+    /// port-forward, which signs in on a connection of its own.
     fn ssh_message(&self) -> Option<&str> {
         match self {
-            Self::SshFailed { last_line } => Some(message(last_line)),
+            Self::SshFailed { last_line } | Self::ForwardFailed { last_line } => {
+                Some(message(last_line))
+            }
             _ => None,
         }
     }
@@ -184,11 +190,28 @@ mod tests {
             let e = failed(line);
             assert!(!e.host_key_failure() && !e.permission_failure(), "{line}");
         }
-        // Only an SSH failure is either.
-        let forward = RemoteError::ForwardFailed {
-            last_line: "Host key verification failed.".into(),
+    }
+
+    /// The port-forward signs in on a connection of its own: a key refused
+    /// there, or a host key not known, is read as on any other SSH call. Its
+    /// own failures are neither.
+    #[test]
+    fn a_refused_port_forward_is_read_as_a_refused_call() {
+        let forward = |line: &str| RemoteError::ForwardFailed {
+            last_line: line.into(),
         };
-        assert!(!forward.host_key_failure() && !forward.permission_failure());
+        assert!(forward("dev@build.example: Permission denied (publickey).").permission_failure());
+        assert!(forward("Host key verification failed.").host_key_failure());
+        for line in [
+            "Could not request local forwarding.",
+            "the port-forward's socket was answered by another user's program",
+            "the temporary folder cannot be trusted: another user owns it or can write in it",
+        ] {
+            assert!(
+                !forward(line).permission_failure() && !forward(line).host_key_failure(),
+                "{line}"
+            );
+        }
     }
 
     #[test]

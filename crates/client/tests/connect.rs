@@ -1025,6 +1025,11 @@ impl HealthServer {
         *self.answer.lock().unwrap() = None;
     }
 
+    /// From now on, every request is answered `status` with `body`.
+    fn answers(&self, status: u16, body: &str) {
+        *self.answer.lock().unwrap() = Some((status, body.to_owned()));
+    }
+
     /// A lockfile of a daemon of `pid` at this server, without HTTPS.
     fn lockfile(&self, pid: u32) -> DaemonInfo {
         DaemonInfo {
@@ -1195,6 +1200,98 @@ async fn a_health_version_that_is_not_a_version_reaches_no_error() {
             }
         }
     }
+}
+
+/// The status, code and message of `answer`'s `ClientError::Api`; anything
+/// else fails the test, its text cut short.
+fn api_parts<T>(answer: Result<T, ClientError>) -> (u16, String, String) {
+    match answer {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => (status, code, message),
+        Err(other) => panic!(
+            "not an error answer: {}",
+            other.to_string().chars().take(200).collect::<String>()
+        ),
+        Ok(_) => panic!("not refused"),
+    }
+}
+
+/// A remote daemon's error answer is another machine's text, which the app
+/// shows and logs: through the Connector's client its message is one line
+/// with no control or hidden character, of at most 500 characters, and its
+/// code is kept only when it is 1 to 64 of `a-z 0-9 _`. An ordinary one
+/// reads as it is. A client of a daemon on this computer keeps every body as
+/// on `main`.
+#[tokio::test]
+async fn a_remote_daemons_error_body_is_one_bounded_line() {
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let remote = forward_remote(&server.lockfile(4242));
+    let mut c = connector(&remote).await;
+    let connected = connect(&mut c).await.unwrap();
+
+    let message = format!(
+        "\u{1b}[31mred\u{202e}txet\nsecond line {}",
+        "x".repeat(1024 * 1024)
+    );
+    let hostile = serde_json::json!({ "error": "x\u{1b}[31m", "message": message }).to_string();
+    let plain = r#"{"error":"repo_overlaps","message":"That folder overlaps another repository of this Workspace."}"#;
+    let overlaps = (
+        409,
+        "repo_overlaps".to_owned(),
+        "That folder overlaps another repository of this Workspace.".to_owned(),
+    );
+
+    server.answers(409, &hostile);
+    let answer = within("the request", connected.client.list_repos()).await;
+    let shown = answer.as_ref().err().map(ToString::to_string);
+    let (status, code, kept) = api_parts(answer);
+    // What a failure prints of a text: its start.
+    let start = |text: &str| text.chars().take(200).collect::<String>();
+    assert_eq!(
+        (status, code.as_str(), kept.chars().count()),
+        (409, "http_409", 500),
+        "{:?}",
+        start(&kept)
+    );
+    // Control characters, a line break among them, are hidden ones.
+    assert!(
+        !kept.chars().any(smithagents_core::text::hidden) && !kept.contains('\n'),
+        "{:?}",
+        start(&kept)
+    );
+    assert_eq!(
+        kept,
+        format!("[31mred txet second line {}…", "x".repeat(474))
+    );
+    let shown = shown.unwrap();
+    assert!(
+        !shown.chars().any(smithagents_core::text::hidden)
+            && shown.starts_with("daemon answered 409 http_409: [31mred txet"),
+        "{:?}",
+        start(&shown)
+    );
+
+    server.answers(409, plain);
+    let answer = within("the request", connected.client.list_repos()).await;
+    assert_eq!(api_parts(answer), overlaps);
+
+    // A daemon on this computer: as on main.
+    let local = Client::new(&server.lockfile(4242));
+    server.answers(409, &hostile);
+    let (status, code, kept) = api_parts(within("the request", local.list_repos()).await);
+    assert_eq!((status, code.as_str()), (409, "x\u{1b}[31m"));
+    assert!(
+        kept == message,
+        "the message was changed: {} characters",
+        kept.chars().count()
+    );
+    server.answers(409, plain);
+    let answer = within("the request", local.list_repos()).await;
+    assert_eq!(api_parts(answer), overlaps);
 }
 
 /// A remote whose checks wait at a gate: each is let through by one

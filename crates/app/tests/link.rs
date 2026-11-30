@@ -1016,6 +1016,68 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
     }
 }
 
+/// When each check of `remote` was asked, in order.
+fn check_times(remote: &ScriptedRemote) -> Vec<Instant> {
+    remote
+        .asked_at()
+        .into_iter()
+        .filter(|(what, _)| *what == Asked::Check)
+        .map(|(_, at)| at)
+        .collect()
+}
+
+/// The waits between the checks of `remote` so far.
+fn check_gaps(remote: &ScriptedRemote) -> Vec<Duration> {
+    check_times(remote)
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .collect()
+}
+
+/// The port-forward signs in on an SSH connection of its own: a key refused
+/// there needs the owner as one refused on the check does, and is asked
+/// again as slowly, with a sentence that names the forward's own test.
+#[tokio::test]
+async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
+    let home = TestHome::new();
+    let info = local_daemon(&home).await;
+    assert!(info.tls.is_none(), "the daemon serves HTTPS");
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
+    remote.answer_checks(vec![running(&info)]);
+    let line = "dev@build.example: Permission denied (publickey).";
+    remote.forward_as(Forwards::Fails(RemoteError::ForwardFailed {
+        last_line: line.into(),
+    }));
+    let ms = Duration::from_millis;
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(10));
+    (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
+    let (link, _rx) = DaemonLink::start(cfg);
+    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
+    let gaps = check_gaps(&remote);
+    assert!(gaps[0] >= ms(150), "{gaps:?}");
+    assert!(gaps[1] >= ms(300), "{gaps:?}");
+    assert!(gaps[2] >= ms(300), "{gaps:?}");
+    let sentence = format!(
+        "The SSH port-forward to dev@build.example failed: {line} The port-forward signs in on a \
+         connection of its own: check that \"ssh -o ControlMaster=no -o ControlPath=none \
+         dev@build.example true\" works in a terminal without asking anything."
+    );
+    let failure = link.last_failure();
+    assert_eq!(
+        failure,
+        Some(LinkFailure::Other {
+            message: sentence.clone(),
+            kind: LinkErrorKind::Unreachable
+        })
+    );
+    assert_eq!(
+        banner_text("build box", &Connection::Reconnecting, failure.as_ref()),
+        Some(format!("Reconnecting to build box…\n{sentence}"))
+    );
+    drop_promptly(link).await;
+}
+
 /// [`remote_config`] on a scripted remote.
 fn scripted_link(remote: &Arc<ScriptedRemote>) -> LinkConfig {
     remote_config(Arc::clone(remote) as Arc<dyn Remote>)
@@ -1800,6 +1862,72 @@ async fn the_link_pauses_the_forward_the_moment_its_events_stream_ends() {
     );
     drop_promptly(link).await;
     assert_eq!(remote.open_forwards(), 0, "the forward went with the link");
+}
+
+/// A remote link whose session ends soon after its connect (a daemon that
+/// drops each events stream at once) waits longer each time, as after a
+/// failed connect; a session that stayed connected for `steady` resets the
+/// wait.
+#[tokio::test]
+async fn a_session_that_ends_at_once_waits_longer_each_time() {
+    let ms = Duration::from_millis;
+    let (_home, switch, remote, lockfile) = behind_a_switch().await;
+    switch.end_each_events_socket();
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(2));
+    cfg.steady = Duration::from_secs(3600);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
+    let gaps = check_gaps(&remote);
+    // Each of the first three sessions connected before it ended: the waits
+    // are not those of failed connects.
+    let mut connected = 0;
+    while let Ok(action) = rx.try_recv() {
+        connected += usize::from(action == Action::ConnectionChanged(Connection::Connected));
+    }
+    assert!(connected >= 3, "{connected} sessions connected");
+    assert!(gaps[0] >= ms(100), "{gaps:?}");
+    assert!(gaps[1] >= ms(200), "{gaps:?}");
+    assert!(gaps[2] >= ms(400), "{gaps:?}");
+    drop_promptly(link).await;
+
+    // A second link, steady after 300 ms. Three checks that fail first
+    // double its wait to 800 ms; then a session of more than 300 ms ends,
+    // and the next wait is back to 100 ms.
+    switch.carry();
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
+    let timed_out = || Err(RemoteError::SshTimedOut);
+    remote.answer_checks(vec![
+        timed_out(),
+        timed_out(),
+        timed_out(),
+        running(&lockfile),
+    ]);
+    let mut cfg = scripted_link(&remote);
+    (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(2));
+    cfg.steady = ms(300);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    let gaps = check_gaps(&remote);
+    assert!(gaps[2] >= ms(400), "{gaps:?}");
+    tokio::time::sleep(ms(400)).await;
+    let ended = Instant::now();
+    switch.take_over();
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+    switch.carry();
+    until_true("the check after the session", || {
+        remote.times(Asked::Check) >= 5
+    })
+    .await;
+    let wait = check_times(&remote)[4] - ended;
+    assert!(wait >= ms(100) && wait < ms(800), "{wait:?}");
+    drop_promptly(link).await;
 }
 
 #[tokio::test]

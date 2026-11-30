@@ -773,9 +773,9 @@ fn daemon_text(error: &LinkError) -> String {
     match error {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => "The daemon link has stopped".to_owned(),
-        LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
-            DAEMON_UNREACHABLE_TEXT.to_owned()
-        }
+        LinkError::Client(
+            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+        ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {
             let line = one_line(message);

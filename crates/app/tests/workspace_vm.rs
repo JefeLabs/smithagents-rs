@@ -625,11 +625,38 @@ fn every_remote_failure_has_its_sentence() {
         "The SSH port-forward to dev@build.example failed: channel 0: open failed"
     );
     assert_eq!(
+        t(RemoteError::ForwardFailed {
+            last_line: "Host key verification failed.".into()
+        }),
+        "The SSH port-forward to dev@build.example failed: Host key verification failed. Run \
+         \"ssh dev@build.example\" once in a terminal to accept that machine's host key."
+    );
+    assert_eq!(
         t(RemoteError::BadAnswer(
             "the start printed no exit code or no log".into()
         )),
         "dev@build.example answered, but SmithAgents could not read the answer: the start \
          printed no exit code or no log"
+    );
+}
+
+/// The port-forward signs in on a connection of its own (no shared
+/// connection): its sentence names the command that tests exactly that.
+#[test]
+fn a_refused_port_forward_says_what_to_try() {
+    let text = remote_failure_text(
+        "build box",
+        "dev@build.example",
+        &RemoteError::ForwardFailed {
+            last_line: "dev@build.example: Permission denied (publickey).".into(),
+        },
+    );
+    assert_eq!(
+        text,
+        "The SSH port-forward to dev@build.example failed: dev@build.example: Permission denied \
+         (publickey). The port-forward signs in on a connection of its own: check that \"ssh -o \
+         ControlMaster=no -o ControlPath=none dev@build.example true\" works in a terminal \
+         without asking anything."
     );
 }
 

@@ -809,9 +809,9 @@ pub fn repo_error_text(error: &LinkError) -> String {
             Some(text) => text.to_owned(),
             None => daemon_message_text(message),
         },
-        LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
-            DAEMON_UNREACHABLE_TEXT.to_owned()
-        }
+        LinkError::Client(
+            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+        ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
     }
 }

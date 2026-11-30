@@ -27,6 +27,8 @@ pub use smithagents_test_support::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Carry,
+    /// Carry, but end an events socket once its upgrade is through.
+    EndEvents,
     CloseNew,
     TakenOver,
 }
@@ -51,6 +53,9 @@ const EVENTS_REQUEST: &[u8] = b"GET /v1/events";
 /// - [`Switch::close_new`]: each new connection is closed as soon as it is
 ///   accepted, and the connections carried end, but the events socket's,
 ///   which goes on.
+/// - [`Switch::end_each_events_socket`]: a daemon that drops each events
+///   stream at once. Every new connection is carried, and an events socket
+///   ends as soon as its upgrade's answer has passed.
 /// - [`Switch::carry`]: carried again.
 ///
 /// It counts the connections it was given while not carrying, and all it
@@ -79,8 +84,9 @@ impl Switch {
                 all.fetch_add(1, Ordering::SeqCst);
                 let mode = *now.lock().unwrap();
                 match mode {
-                    Mode::Carry => {
-                        tokio::spawn(carry_switched(local, to, ending.subscribe()));
+                    Mode::Carry | Mode::EndEvents => {
+                        let end_events = mode == Mode::EndEvents;
+                        tokio::spawn(carry_switched(local, to, ending.subscribe(), end_events));
                     }
                     Mode::CloseNew => {
                         count.fetch_add(1, Ordering::SeqCst);
@@ -123,6 +129,12 @@ impl Switch {
         self.ends.send_replace(Ends::default());
     }
 
+    /// Carries every connection, and ends each events socket as soon as its upgrade is through.
+    pub fn end_each_events_socket(&self) {
+        *self.mode.lock().unwrap() = Mode::EndEvents;
+        self.ends.send_replace(Ends::default());
+    }
+
     /// The connections it was given while not carrying.
     pub fn refused(&self) -> usize {
         self.refused.load(Ordering::SeqCst)
@@ -135,8 +147,14 @@ impl Switch {
 }
 
 /// One connection a [`Switch`] carries to `127.0.0.1:to`, until `ends` says
-/// it is to end. Its first bytes say whether it is the events socket.
-async fn carry_switched(mut local: TcpStream, to: u16, mut ends: watch::Receiver<Ends>) {
+/// it is to end, or, with `end_events`, until the upgrade of an events
+/// socket is through. Its first bytes say whether it is the events socket.
+async fn carry_switched(
+    mut local: TcpStream,
+    to: u16,
+    mut ends: watch::Receiver<Ends>,
+    end_events: bool,
+) {
     let mut first = Vec::new();
     let mut buf = [0u8; 1024];
     while first.len() < EVENTS_REQUEST.len() {
@@ -152,6 +170,9 @@ async fn carry_switched(mut local: TcpStream, to: u16, mut ends: watch::Receiver
     if upstream.write_all(&first).await.is_err() {
         return;
     }
+    if events && end_events {
+        return carry_the_upgrade(local, upstream).await;
+    }
     let ended = async {
         loop {
             if ends.changed().await.is_err() {
@@ -166,6 +187,30 @@ async fn carry_switched(mut local: TcpStream, to: u16, mut ends: watch::Receiver
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut local, &mut upstream) => {}
         () = ended => {}
+    }
+}
+
+/// Carries the rest of an events socket's request to `upstream`, and its
+/// answer back up to the end of its head (the upgrade's `101`, or a
+/// refusal); then both connections end.
+async fn carry_the_upgrade(local: TcpStream, upstream: TcpStream) {
+    let (mut local_read, mut local_write) = local.into_split();
+    let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    let request = tokio::io::copy(&mut local_read, &mut upstream_write);
+    let answer = async {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match upstream_read.read(&mut buf).await {
+                Ok(n @ 1..) => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let _ = local_write.write_all(&head).await;
+    };
+    tokio::select! {
+        _ = request => {}
+        () = answer => {}
     }
 }
 

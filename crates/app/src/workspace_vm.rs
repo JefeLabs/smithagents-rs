@@ -700,7 +700,20 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             format!("The daemon on {workspace} is not answering.")
         }
         RemoteError::ForwardFailed { last_line } => {
-            format!("The SSH port-forward to {destination} failed: {last_line}")
+            let mut text = format!("The SSH port-forward to {destination} failed: {last_line}");
+            if error.host_key_failure() {
+                text.push_str(&format!(
+                    " Run \"ssh {destination}\" once in a terminal to accept that machine's host key."
+                ));
+            }
+            if error.permission_failure() {
+                text.push_str(&format!(
+                    " The port-forward signs in on a connection of its own: check that \"ssh -o \
+                     ControlMaster=no -o ControlPath=none {destination} true\" works in a terminal \
+                     without asking anything."
+                ));
+            }
+            text
         }
         RemoteError::BadAnswer(what) => {
             format!("{destination} answered, but SmithAgents could not read the answer: {what}")
