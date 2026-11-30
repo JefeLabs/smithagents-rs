@@ -26,9 +26,9 @@
 //! - otherwise the command, the words after the destination joined with
 //!   spaces as `ssh` joins them, runs as `/bin/sh -c <command>` in the folder
 //!   the file `home` names, with the environment cleared, then `HOME` (that
-//!   folder), `SHELL` (the file `shell`, default `/bin/sh`),
-//!   `PATH=/usr/bin:/bin` and `LC_ALL=C`: nothing of this machine's
-//!   environment reaches it. Stdin, stdout and stderr pass through (a copy's
+//!   folder), `SHELL` (the file `shell`, default `/bin/sh`), `PATH` (the
+//!   file `path`, default `/usr/bin:/bin`) and `LC_ALL=C`: nothing of this
+//!   machine's environment reaches it. Stdin, stdout and stderr pass through (a copy's
 //!   stream reaches the command as it was written), and the call's exit
 //!   code is the command's. `fail` exits before it reads its standard input
 //!   and `hang` never reads it, so a writer meets a broken pipe, or stalls
@@ -494,6 +494,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
     };
     let home = read("home")?.ok_or("there is no file home in FAKE_SSH_DIR")?;
     let shell = read("shell")?.unwrap_or_else(|| "/bin/sh".to_owned());
+    let path = read("path")?.unwrap_or_else(|| "/usr/bin:/bin".to_owned());
     let status = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -501,7 +502,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
         .env_clear()
         .env("HOME", &home)
         .env("SHELL", &shell)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", &path)
         .env("LC_ALL", "C")
         .status()
         .map_err(|e| format!("cannot run /bin/sh in {home}: {e}"))?;

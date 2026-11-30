@@ -47,13 +47,25 @@ const MACHINE_LIMIT: Duration = Duration::from_secs(30);
 /// A tool's line is read up to the status line the script prints once
 /// that tool's bounded call ended, never to the end of its output: a
 /// process the tool started that still holds its output open costs the
-/// call nothing more, and the other tools are read all the same. Such a
-/// process stays on that machine where the bound ends one process alone
-/// (busybox's `timeout`); coreutils' `timeout` and the `perl` watch end
-/// it with the tool. Where the machine has neither a usable `timeout` nor
-/// `perl`, a `--version` has no limit of its own: one that never ends
-/// there makes this call fail at its 45 s, and the check keeps the
-/// machine's and the daemon's lines.
+/// call nothing more, and the other tools are read all the same.
+///
+/// When a bound fires, coreutils' `timeout` and the `perl` watch signal the
+/// tool's whole process group, and busybox's `timeout` (Alpine's, and the
+/// one a busybox `sh` runs) signals the tool's own process alone. Under any
+/// bound, a process the tool started can stay on that machine: a child left
+/// by a tool that ended by itself within its bound (no bound fires then), a
+/// child that left the tool's process group (`setsid`), and, under
+/// coreutils' `timeout`, a child that ignores SIGTERM when the tool itself
+/// died of it (it sends no SIGKILL to the group once its own child is
+/// reaped); under busybox's `timeout`, any child still there when it fires.
+/// On a machine with no bound (neither a usable `timeout` nor a usable
+/// `perl`), a tool that never ends stays, with its children and the
+/// tools' script's own shells, `dd` and reader, since ending `ssh` on this
+/// side does not end them: the call's limit on this side is all that ends
+/// the wait.
+///
+/// There, a `--version` that never ends makes this call fail at its 45 s,
+/// and the check keeps the machine's and the daemon's lines.
 const TOOLS_LIMIT: Duration = Duration::from_secs(45);
 /// How long the check of a connection of its own gets, `ssh` included: a
 /// new connection (`ConnectTimeout=10`) and its sign-in, which shares

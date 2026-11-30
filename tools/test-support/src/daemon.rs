@@ -167,6 +167,47 @@ pub fn pid_alive(pid: u32) -> bool {
     !matches!(test_kill_process(pid), Err(Errno::SRCH))
 }
 
+/// Waits up to `within` for the process `pid` to have ended, looking every
+/// 20 ms: gone, or a zombie (it ended, and waits for its parent, or launchd,
+/// or init, to reap it, which for an orphan is a moment later on Linux). A
+/// zombie's state is `Z`: on Linux the field after the command's closing
+/// parenthesis in `/proc/<pid>/stat`; on macOS, which has no `/proc`, the
+/// first letter of `ps -o stat= -p <pid>`. Err: still running then, with
+/// what `ps` says of it.
+pub fn wait_until_ended(pid: u32, within: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + within;
+    loop {
+        if !pid_alive(pid) || zombie(pid) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let ps = Command::new("/bin/ps")
+                .args(["-o", "pid,ppid,stat,command", "-p", &pid.to_string()])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            return Err(ps);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the process `pid` is a zombie (see [`wait_until_ended`]).
+fn zombie(pid: u32) -> bool {
+    let state = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest.trim_start().to_owned())
+            .unwrap_or_default(),
+        Err(_) => Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default(),
+    };
+    state.starts_with('Z')
+}
+
 /// The lockfile of a daemon started on this computer in `home`, with
 /// fake-claude, asked again while it is still starting, for up to 60 s. The
 /// home stops it on drop.

@@ -8,8 +8,9 @@
 //! to start fast. Nothing here prints a start's or a check's standard
 //! output, which holds the daemon's token.
 //!
-//! The fake remote's `PATH` is `/usr/bin:/bin`, where this machine has no
-//! `busctl` and no `systemd-run`. On a Linux machine with systemd where the
+//! The fake remote's `PATH` is the shared tools folder of the support
+//! crate (git's stand-in alone), then `/usr/bin:/bin`, where this machine
+//! has no `busctl` and no `systemd-run`. On a Linux machine with systemd where the
 //! test user lingers, a start here would ask that machine's real `busctl` (a
 //! read) through its real `timeout`, and its real `systemd-run --user` probe
 //! would fail: `fake-ssh` clears the environment, so there is no
@@ -17,9 +18,10 @@
 //! own bus by. The start then goes on as before, which is harmless.
 //!
 //! The tools "Check the machine" looks for are the fake remote's stand-ins
-//! in its `remote-bin`, first on its login shell's `PATH`; a tool a test
-//! leaves out is looked up in `/usr/bin` and `/bin` too, where the support
-//! crate makes sure no agent program or `mise` is. Each `--version` there
+//! in its `remote-bin`, first on its login shell's `PATH`, and git's in
+//! the shared tools folder; a tool a test leaves out is looked up in
+//! `/usr/bin` and `/bin` too, where the support crate makes sure no agent
+//! program or `mise` is. Each `--version` there
 //! is bounded by this machine's own programs: the real `perl` watch on
 //! macOS (no `timeout`), the real `timeout` on Linux, each of which ends
 //! the tool's whole process group.
@@ -528,7 +530,7 @@ async fn a_login_shell_that_fails_leaves_the_scripts_own_path() {
     // Without HTTPS, too: no --listen.
     let remote = SshRemote::new(fake.config(None));
     let info = start_patiently(&remote, &fake, &home).await;
-    assert_eq!(fake.started_path(&home), "/usr/bin:/bin");
+    assert_eq!(fake.started_path(&home), fake.command_path());
     assert_eq!(
         fake.started_args(&home),
         ["--home", text(&home), "--no-idle-exit"]
@@ -911,6 +913,26 @@ async fn a_fake_remote_has_gits_stand_in_from_the_start() {
     assert_eq!(git.version_line.as_deref(), Some(stand_in_line(Tool::Git)));
 }
 
+/// A login shell that prints no `PATH` leaves the tools' check the
+/// script's own: under `fake-ssh` that has git's stand-in before the system
+/// folders too, so this machine's own git is not run that way either.
+#[tokio::test]
+async fn a_login_shell_that_prints_nothing_never_reaches_this_machines_git() {
+    let fake = FakeRemote::new();
+    let silent = shell_script(&fake.scratch().join("silent-sh"), "exit 1");
+    fake.ssh().login_shell(&silent);
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    let tools = check.tools.unwrap();
+    let git = tools.get(Tool::Git).unwrap();
+    for system in ["/usr/bin/", "/bin/"] {
+        assert!(!git.path.starts_with(system), "{git:?}");
+    }
+    assert_eq!(git.version_line.as_deref(), Some(stand_in_line(Tool::Git)));
+}
+
 #[tokio::test]
 async fn the_tools_are_found_on_the_login_shells_path_only() {
     let fake = FakeRemote::new();
@@ -981,9 +1003,16 @@ async fn a_program_that_never_answers_its_version_costs_five_seconds() {
         );
     }
     // The bound ended the wrapper and its child together.
+    // (An orphan is reaped a moment later on Linux.)
     for file in [&pid_file, &child_file] {
-        let pid = std::fs::read_to_string(file).unwrap();
-        assert!(!pid_alive(pid.trim().parse().unwrap()), "{file:?} is left");
+        let pid = std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        if let Err(ps) = common::wait_until_ended(pid, Duration::from_secs(10)) {
+            panic!("{file:?} is left:\n{ps}");
+        }
     }
 }
 

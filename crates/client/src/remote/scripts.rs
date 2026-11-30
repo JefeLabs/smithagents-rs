@@ -411,22 +411,32 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
 /// (or as soon as the group is empty), so a process it started is ended
 /// with it, and so is one that ignores SIGTERM. The program is `perl`'s
 /// own process, `exec`'d after a watcher was forked: its exit status is
-/// the program's (143 or 137 when the bound ended it, 271 under ksh93),
-/// and the watcher closes the three descriptors it was given, so it holds
-/// no output open. The watcher reads the program's pid (`getppid`) before
-/// `perl` may `exec`, through a pipe whose end `perl` waits on. It looks
-/// every 0.1 s, and ends as soon as the program has. The text travels
-/// inside the script's double quotes, so it has no `$` (an array slice
-/// `@t[0]` stands for an element), no single quote, no backslash and no
-/// `!`.
+/// the program's (143 when SIGTERM ended it, 137 when SIGKILL did; 271
+/// and 265 under ksh93), and the watcher closes the three descriptors it
+/// was given, so it holds no output open.
+///
+/// The watcher signals only the program's group. It reads the program's
+/// pid (`getppid`) while `perl` waits on a pipe for it, and goes on only
+/// once `perl` has written a token on a second pipe just before its
+/// `exec`: a `perl` killed from outside before then leaves the watcher a
+/// closed pipe and no token, and it ends (its `getppid` would then name
+/// init, or a subreaper, whose group it must never signal). Every 0.1 s,
+/// and once more before it signals, it ends as soon as its parent is no
+/// longer that pid: the program has ended, so its pid may be another's by
+/// then. The text travels inside the script's double quotes, so it has no
+/// `$` (an array slice `@t[0]` stands for an element), no single quote, no
+/// backslash and no `!`.
 macro_rules! perl_watch {
     () => {
-        "@n = splice @ARGV, 0, 1; pipe RD, WR; @w = fork; exit 126 if grep { not defined } @w; \
-         if (@w[0]) { close WR; @x = <RD>; close RD; setpgrp; exec @ARGV; exit 127 } \
-         @t = getppid; close RD; close WR; close STDIN; close STDOUT; close STDERR; \
-         for (1 .. 10 * @n[0]) { exit unless kill 0, @t; select undef, undef, undef, 0.1 } \
-         kill -15, @t; for (1 .. 10) { exit unless kill 0, -@t[0]; select undef, undef, undef, 0.1 } \
-         kill -9, @t"
+        "@n = splice @ARGV, 0, 1; pipe RD, WR; pipe OK, GO; @w = fork; \
+         exit 126 if grep { not defined } @w; \
+         if (@w[0]) { close WR; close OK; @x = <RD>; close RD; setpgrp; print GO 1; close GO; \
+         exec @ARGV; exit 127 } \
+         @t = getppid; close RD; close WR; close GO; @g = <OK>; close OK; exit unless @g; \
+         close STDIN; close STDOUT; close STDERR; \
+         for (1 .. 10 * @n[0]) { exit unless getppid == @t[0]; select undef, undef, undef, 0.1 } \
+         exit unless getppid == @t[0]; kill -15, @t; \
+         for (1 .. 10) { exit unless kill 0, -@t[0]; select undef, undef, undef, 0.1 } kill -9, @t"
     };
 }
 
@@ -451,12 +461,22 @@ macro_rules! perl_watch {
 /// usable `perl` is found (`command -v perl`, and `perl -e "exit 0"`
 /// succeeds), through the `perl` watch (`perl_watch!`: the same bound, on
 /// the program's whole process group); else with no bound of its own, and
-/// the call's limit on this side is its bound. coreutils' `timeout` and
-/// the `perl` watch end what the program started with it. busybox's
-/// `timeout` (Alpine's, and the one a busybox `sh` runs) ends the
-/// program's own process alone: a process that program started, when it
-/// is still there after the bound, stays on that machine, as one does
-/// where there is no bound and the program itself ended.
+/// the call's limit on this side is its bound.
+///
+/// When a bound fires, coreutils' `timeout` and the `perl` watch signal the
+/// tool's whole process group, and busybox's `timeout` (Alpine's, and the
+/// one a busybox `sh` runs) signals the tool's own process alone. Under any
+/// bound, a process the tool started can stay on that machine: a child left
+/// by a tool that ended by itself within its bound (no bound fires then), a
+/// child that left the tool's process group (`setsid`), and, under
+/// coreutils' `timeout`, a child that ignores SIGTERM when the tool itself
+/// died of it (it sends no SIGKILL to the group once its own child is
+/// reaped); under busybox's `timeout`, any child still there when it fires.
+/// On a machine with no bound (neither a usable `timeout` nor a usable
+/// `perl`), a tool that never ends stays, with its children and the
+/// tools' script's own shells, `dd` and reader, since ending `ssh` on this
+/// side does not end them: the call's limit on this side is all that ends
+/// the wait.
 ///
 /// What a program prints is read through `dd bs=1 count=4096` (its first
 /// 4 KiB at most) by a `read` loop that stops at the status line the
@@ -466,15 +486,17 @@ macro_rules! perl_watch {
 /// started that still holds the output open costs nothing more. After the
 /// status line the script writes 4 KiB of spaces, so `dd` comes to its
 /// count, or to a reader that has gone, and ends. Only status 0 counts: a
-/// program ended by its bound (124 or 137 from `timeout`, 143 or 137 from
-/// the `perl` watch, 271 under ksh93) printed no version, whatever it
-/// printed first, and a status line not among the first 4 KiB (a program
-/// that printed more) is no version either. A line the program printed
-/// that begins as the status line ends the reading too, as the status
-/// line itself would (it is believed only when it reads `0`, as the
-/// program's own status could). A `case` pattern is never used inside the
-/// command substitution: bash 3.2 ends the substitution at its `)`. It
-/// writes nothing.
+/// program ended by its bound (124 or 137 from coreutils' `timeout`, 143
+/// from busybox's, 143 or 137 from the `perl` watch; 271 and 265 under
+/// ksh93) printed no version, whatever it printed first, and a status line
+/// not among the first 4 KiB (a program that printed more) is no version
+/// either. A line the program printed that begins as the status line ends
+/// the reading too, as the status line itself would. Two cases read as a
+/// version although a bound ended the tool: a tool that prints a line
+/// `smithagents_exit=0` itself, and, under the `perl` watch or busybox's
+/// `timeout`, a program that handles SIGTERM by exiting 0. A `case`
+/// pattern is never used inside the command substitution: bash 3.2 ends
+/// the substitution at its `)`. It writes nothing.
 pub const TOOLS_SCRIPT: Script = checked(concat!(
     newline!(),
     login_path!(),
@@ -1072,6 +1094,12 @@ mod tests {
         /// each run and look for the hung process afterwards, so the bound
         /// they see is a real one.
         fn bound_stand_in(&self, name: &str, usage: &str, ends: Ends, as_timeout: bool) {
+            assert!(
+                Path::new("/bin/bash").exists(),
+                "the stand-in {name} needs /bin/bash, and this machine has none: it gives its \
+                 command and its watcher process groups of their own with bash's `set -m`, which \
+                 dash cannot do without a terminal"
+            );
             let ended = quoted(self.path(&format!("{name}.ended")));
             let pids = quoted(self.path(&format!("{name}.pids")));
             let target = match ends {
@@ -1146,13 +1174,16 @@ mod tests {
 
         /// A `perl` that takes exactly what the tools' check asks of one:
         /// `-e "exit 0"` (exit 0), and `-e "<perl_watch!()>" <n>
-        /// <command…>`, which it runs as that program does: the command in
-        /// a process group of its own, and after a real `<n>` s SIGTERM to
-        /// the group, then SIGKILL 1 s later ([`Machine::bound_stand_in`];
-        /// a stand-in in `sh` cannot prove a group is ended:
-        /// `the_perl_watch_ends_a_real_tools_whole_group` runs the real
-        /// program). It exits the command's status. Anything else is
-        /// refused (exit 2).
+        /// <command…>`, which it runs much as that program does: the
+        /// command in a process group of its own, and after a real `<n>` s
+        /// SIGTERM to the group, then SIGKILL 1 s later
+        /// ([`Machine::bound_stand_in`]). It exits the command's status.
+        /// Where it differs from the real watch: once the command's own
+        /// process has ended, it sends the group no SIGKILL (the real watch
+        /// sends one after up to 1 s when the group is not empty yet), and
+        /// it takes no handshake. A stand-in in `sh` cannot prove a group is
+        /// ended: `the_perl_watch_ends_a_real_tools_whole_group` runs the
+        /// real program. Anything else is refused (exit 2).
         fn perl_stand_in(&self) {
             let usage = format!(
                 "if [ $# = 2 ] && [ \"$1\" = -e ] && [ \"$2\" = \"exit 0\" ]; then exit 0; fi\n\
@@ -1292,13 +1323,14 @@ mod tests {
 
         /// The process `hung.child` names, which a bound that ends one
         /// process leaves behind, is ended by the test itself, and gone
-        /// within 10 s (launchd or init reaps it).
+        /// within 10 s ([`running`]: launchd or init reaps it).
         fn end_the_child(&self) {
             let pid = std::fs::read_to_string(self.path("hung.child")).unwrap();
-            let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            let pid = pid.trim();
+            let raw = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+            let _ = rustix::process::kill_process(raw, rustix::process::Signal::KILL);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while rustix::process::test_kill_process(pid).is_ok() {
+            while running(pid) {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the child is still there"
@@ -1352,10 +1384,10 @@ mod tests {
             );
         }
 
-        /// The pids still there of the processes that wrote `hung.pid` and
-        /// `hung.child` and of every process the stand-in `timeout` wrote to
-        /// `timeout.pids` and the stand-in `perl` to `perl.pids` (`kill -0`,
-        /// which sends nothing).
+        /// The pids still running ([`running`]) of the processes that wrote
+        /// `hung.pid` and `hung.child` and of every process the stand-in
+        /// `timeout` wrote to `timeout.pids` and the stand-in `perl` to
+        /// `perl.pids`.
         fn left_running(&self) -> Vec<String> {
             let text = |name: &str| std::fs::read_to_string(self.path(name)).unwrap_or_default();
             let (hung, child) = (text("hung.pid"), text("hung.child"));
@@ -1364,29 +1396,40 @@ mod tests {
                 .chain(child.lines())
                 .chain(started.lines())
                 .chain(watched.lines())
-                .filter(|line| {
-                    let pid = rustix::process::Pid::from_raw(line.trim().parse().unwrap());
-                    rustix::process::test_kill_process(pid.unwrap()).is_ok()
-                })
+                .filter(|line| running(line))
                 .map(str::to_owned)
                 .collect()
         }
 
-        /// [`Machine::left_running`] is empty; else it fails with what `ps`
-        /// says of each process left.
-        fn assert_nothing_left(&self, what: &str) {
-            let left = self.left_running();
-            if left.is_empty() {
-                return;
+        /// [`Machine::left_running`] is `expected`, looked at again every
+        /// 20 ms for up to 10 s: a process a bound ended, or whose parent
+        /// it ended, is an orphan until launchd or init reaps it, which is a
+        /// moment later on Linux. Else it fails with what `ps` says of each
+        /// process left.
+        fn assert_left(&self, expected: &[String], what: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let left = self.left_running();
+                if left == expected {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let ps = Command::new("/bin/ps")
+                        .args(["-o", "pid,ppid,stat,command", "-p", &left.join(",")])
+                        .output()
+                        .unwrap();
+                    panic!(
+                        "{what}: left running: {left:?}, not {expected:?}\n{}",
+                        String::from_utf8_lossy(&ps.stdout)
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let ps = Command::new("/bin/ps")
-                .args(["-o", "pid,ppid,stat,command", "-p", &left.join(",")])
-                .output()
-                .unwrap();
-            panic!(
-                "{what}: left running: {left:?}\n{}",
-                String::from_utf8_lossy(&ps.stdout)
-            );
+        }
+
+        /// [`Machine::assert_left`] with nothing left.
+        fn assert_nothing_left(&self, what: &str) {
+            self.assert_left(&[], what);
         }
 
         /// The pid `systemd-run` last ran a command in, if it ran one.
@@ -1953,6 +1996,33 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// Whether the process `pid` still runs: it is there (`kill -0`, which
+    /// sends nothing) and is no zombie, a process that has ended and waits
+    /// for its parent (or launchd, or init) to reap it. A zombie's state is
+    /// `Z`: on Linux the field after the command's closing parenthesis in
+    /// `/proc/<pid>/stat`; on macOS, which has no `/proc`, the first letter
+    /// of `ps -o stat= -p <pid>`.
+    fn running(pid: &str) -> bool {
+        if !alive(pid) {
+            return false;
+        }
+        let pid = pid.trim();
+        let state = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().to_owned())
+                .unwrap_or_default(),
+            Err(_) => {
+                let ps = Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", pid])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&ps.stdout).trim().to_owned()
+            }
+        };
+        !state.starts_with('Z')
     }
 
     /// Whether the process `pid` is there (`kill -0`, which sends nothing):
@@ -2742,7 +2812,7 @@ mod tests {
                         }
                         // Neither the hung process nor the stand-in timeout,
                         // its watcher or their sleeps outlived the start.
-                        assert_eq!(m.left_running(), Vec::<String>::new(), "{what}");
+                        m.assert_nothing_left(&what);
                     }
                 });
             }
@@ -3759,7 +3829,7 @@ mod tests {
                         "{shell}"
                     );
                     assert!(m.path("hung.pid").exists(), "{shell}");
-                    assert_eq!(m.left_running(), Vec::<String>::new(), "{shell}");
+                    m.assert_nothing_left(shell);
                     assert!(!part.exists(), "{shell}");
                 });
             }
@@ -4247,7 +4317,7 @@ mod tests {
             let what = format!("{shell} through a timeout that ends one process");
             bounded_tools(&m, &what, BOUND);
             let child = std::fs::read_to_string(m.path("hung.child")).unwrap();
-            assert_eq!(m.left_running(), [child], "{what}");
+            m.assert_left(&[child], &what);
             m.end_the_child();
             m.assert_nothing_left(&what);
         }
@@ -4289,7 +4359,7 @@ mod tests {
             assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
             assert_eq!(m.calls("perl"), ["-e exit 0"], "{what}");
             let child = std::fs::read_to_string(m.path("hung.child")).unwrap();
-            assert_eq!(m.left_running(), [child], "{what}");
+            m.assert_left(&[child], &what);
             m.end_the_child();
             m.assert_nothing_left(&what);
         }

@@ -22,8 +22,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 pub use daemon::{
-    local_daemon, pid_alive, runs_the_daemon_of, stop_a_starting_daemon, stop_daemon, TestHome,
-    READY_PATIENCE,
+    local_daemon, pid_alive, runs_the_daemon_of, stop_a_starting_daemon, stop_daemon,
+    wait_until_ended, TestHome, READY_PATIENCE,
 };
 pub use logs::{log_capture, Captured};
 pub use remote::{

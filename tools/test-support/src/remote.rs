@@ -164,6 +164,12 @@ impl FakeSsh {
     pub fn login_shell(&self, program: &Path) {
         std::fs::write(self.dir.join("shell"), program.to_str().unwrap()).unwrap();
     }
+
+    /// The `PATH` a command runs with there from now on (by default
+    /// `/usr/bin:/bin`).
+    pub fn command_path(&self, path: &str) {
+        std::fs::write(self.dir.join("path"), path).unwrap();
+    }
 }
 
 /// A fake remote machine with a daemon put there by hand: a [`FakeSsh`]
@@ -174,8 +180,10 @@ impl FakeSsh {
 /// one per line, its `PATH` to `smithagentsd.path`, and a line to
 /// `smithagentsd.launches`.
 ///
-/// Its login shell (`SHELL` there, reading no profile) gives its commands
-/// the `PATH` [`FakeRemote::login_path`] names, by default
+/// Its commands run with `PATH` [`FakeRemote::command_path`]
+/// (`<shared tools>:/usr/bin:/bin`), and its login shell (`SHELL` there,
+/// reading no profile) gives its commands the `PATH`
+/// [`FakeRemote::login_path`] names, by default
 /// `<scratch>/remote-bin:<shared tools>:/usr/bin:/bin`: the tools the
 /// machine's check looks for are stand-ins a test puts in `remote-bin`
 /// ([`FakeRemote::with_tools`]), the shared tools folder holds git's
@@ -237,7 +245,18 @@ impl FakeRemote {
             Path::new("/bin"),
         ]);
         remote.ssh.login_shell(&shared.join("login-sh"));
+        // A script's own PATH, which the start and the tools' check fall
+        // back on when the login shell prints none, has git's stand-in
+        // before the system folders too.
+        remote.ssh.command_path(&remote.command_path());
         remote
+    }
+
+    /// The `PATH` a command runs with on this fake remote, the script's
+    /// own: `<shared tools>:/usr/bin:/bin` ([`shared_stand_ins`]).
+    pub fn command_path(&self) -> String {
+        let tools = shared_stand_ins().join("tools");
+        format!("{}:/usr/bin:/bin", tools.to_str().unwrap())
     }
 
     /// `<scratch>/remote-bin`, first on the fake remote's login `PATH` by
