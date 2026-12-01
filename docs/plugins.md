@@ -944,7 +944,8 @@ open = proposed, running, or conflict that awaits a decision
   A plugin's own calls (a sync, a plan's and a completion's reads) are
   given their answers as they came.
 - **Syncs asked for.** After any run that handed a request to the service,
-  whatever its ending, a sync of the run's resource is asked for; after
+  or whose command started, whatever its ending, a sync of the run's
+  resource is asked for; after a plugin's completion makes a run
   `done`, also of each resource the outcome's `sync` names that the plugin
   declares (no more entries are read than it declares resources). Each
   runs next, or right after a sync of it already running; a plugin held
@@ -2533,11 +2534,17 @@ process group of its own.
   group, and a line over its bound refuse the run before anything runs
   (`{row.area} has no value`, `the command's arguments are over 256 KiB
   together; nothing was run`, `the command's directory is over 4096 bytes;
-  nothing was run`).
+  nothing was run`). Only a leading ASCII hyphen, a NUL and a line break
+  are refused in a value: a command that reads another leading character
+  as the start of an option (another dash, or a response file's `@`) must
+  be declared to take the value after a `--` argument (`args = ["finish",
+  "--", "{row.area}"]`), since a binding cannot join a value to its option.
 - **Where and how long.** It runs in its `cwd` when that is an absolute
   path, else in the folder the plugin manager is given as the daemon's home
   (`/` when it is given none), for at most its `timeout_secs`, after which
   its whole process group is killed (`the command did not finish in time`).
+  A folder that is not there, or is not a folder, is `failed`, `the command
+  could not be started`, and nothing runs.
 - **What is shown and approved** is the command line: the command's name,
   each argument as one line of at most 512 characters, the directory as one
   of at most 1024, and `hidden_characters` when showing changed any. Its
@@ -2550,26 +2557,43 @@ process group of its own.
   line is made again from the record read again, and a line that differs
   makes the run a `conflict` on the new line with its new digest, with
   nothing run. What runs is the line that was approved, as it was stored.
-- **Before it runs**, the command is checked as a sync's commands are (not
-  installed or too old: `failed`, `needs <label> (<name>): <why>`), and the
-  secrets its `env` names are resolved (one that does not resolve:
-  `failed`, `the command's secret <key> did not resolve`, never the secrets
-  service's sentence).
+- **Nothing was run.** Where a run of requests says `nothing was sent`, a
+  command's run says `nothing was run`, its first clause the same: `the
+  plugin was turned off before the run started; nothing was run`, `the
+  plugin stopped before the run started; nothing was run`, `the record is
+  no longer stored; nothing was run`, `the daemon could not read the
+  record; nothing was run`, `the plan changed since it was approved;
+  nothing was run: approve the new plan or cancel`, `the daemon could not
+  keep this run (<member> over its bound); nothing was run` and `the daemon
+  could not keep this plan; nothing was run`; and, turned off or stopped
+  while its secrets resolved, `the plugin was turned off or stopped before
+  the command ran; nothing was run`.
+- **Before it runs**, the command is checked afresh, not from the last
+  check a sync or a status read keeps for a minute (every command the
+  plugin declares is checked, and the result kept); not installed or too
+  old is `failed`, `needs <label> (<name>): <why>`. Then the secrets its
+  `env` names are resolved (one that does not resolve: `failed`, `the
+  command's secret <key> did not resolve`, never the secrets service's
+  sentence).
 - **How it ended.** Exit 0 is `done`, a code `refused_exit` lists is
-  `refused`, and any other exit or a signal is `failed` (`the command failed
+  `refused` (`the command refused (exit status 2)` when it gave no
+  message), and any other exit or a signal is `failed` (`the command failed
   (exit status 1)`). At most 256 KiB of its output is read: more is
   `failed`, `the command printed more than 256 KiB`, and its process group
   is killed. With `output = "json"`, output that is one JSON document
   holding a string `message` gives that message, as one line of at most
   1 KiB: the outcome's message when done, the error when refused or failed.
-  After `done`, a sync of the run's resource is asked for: the command may
-  have changed what it lists.
+  Once the command started, whatever its ending (done, refused, failed, a
+  time-out or too much output), a sync of the run's resource is asked for,
+  since it may have changed what the plugin lists; never when it did not
+  start (its check, a secret, a folder that is not there).
 - **Secrets and the log.** Each secret value the command was given, of 8
   bytes or more, is replaced by `[secret]` in its output, and again in the
-  message made from it (where a JSON writer may have escaped it), so a
-  command that prints its token does not put it in a run, an event or the
-  log. Nothing of a run's arguments, its directory or its output is logged:
-  the daemon's lines name the run's id, plugin, action and state.
+  message made from it (where a JSON writer may have escaped it, and once
+  its white space is collapsed, before it is cut to 1 KiB), so a command
+  that prints its token does not put it in a run, an event or the log.
+  Nothing of a run's arguments, its directory or its output is logged: the
+  daemon's lines name the run's id, plugin, action and state.
 - **Installed plugins** cannot have such an action: discovery refuses one
   whose action is bound to a command (`an installed plugin's action cannot
   be fulfilled by a command`).
@@ -3471,7 +3495,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
 | Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
-| Records of one run request of a `selection` action (nothing carries out a run yet) | 1 to 50 |
+| Records of one run request of a `selection` action | 1 to 50 |
 | Values of an `enum` input; one value or label | 64; 128 characters |
 | A `text` input; a `tags` input; a `link` input | 65,536 bytes; 50 tags, each at most 128 characters; 4 KiB |
 | An action's inputs together, as compact JSON | 256 KiB |
@@ -3507,8 +3531,8 @@ Be aware before relying on these; they do not exist today.
   later.
 - Actions: the routes that start, approve and cancel a run, and the app's
   screens for them; ending what was in flight when the daemon restarts,
-  and a proposal after 24 hours ([actions](#actions)). A plugin's own calls only read; only the daemon's
-  send of an approved plan writes.
+  and a proposal after 24 hours ([actions](#actions)). A plugin's own
+  calls only read; only the daemon's send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

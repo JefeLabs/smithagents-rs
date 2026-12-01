@@ -733,6 +733,7 @@ fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
     let Some(member) = record.over_bound() else {
         return record;
     };
+    let error = NothingDone::OverBound(member).sentence(record.plan.as_ref());
     let run = &mut record.run;
     tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, member, "an action run is over a bound of what is stored, so it failed");
     record.plan = None;
@@ -741,11 +742,76 @@ fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
     if member == "history" {
         run.history.clear();
     }
-    let error = clean_message(&format!(
-        "the daemon could not keep this run ({member} over its bound); nothing was sent"
-    ));
     end(run, RunState::Failed, Some(error), at);
     record
+}
+
+/// Why a run ended, or awaits a decision, with nothing done: the first
+/// clause of its sentence. [`Self::sentence`] ends it by the kind of the
+/// run's plan, the one place that is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NothingDone {
+    /// The plugin was turned off by the time the run's place came.
+    TurnedOff,
+    /// The plugin cannot run any more, for another reason than being
+    /// turned off (stopped by a failure, no longer loaded or allowed), by
+    /// the time the run's place came.
+    Stopped,
+    /// The record the run is on is gone.
+    RecordGone,
+    /// The record could not be read, which the daemon needs before it
+    /// plans again or runs.
+    RecordUnreadable,
+    /// A conflict found when the plan is asked for again: it awaits a
+    /// decision on the new plan.
+    PlanChanged,
+    /// The plugin was turned off or stopped after the run started, before
+    /// its first request was handed over or its command ran.
+    OffBeforeStart,
+    /// A member over a bound of what is stored ([`within_bounds`]).
+    OverBound(&'static str),
+    /// A plan the daemon could not write down as JSON.
+    Unrecordable,
+}
+
+impl NothingDone {
+    /// The sentence for a run whose plan is `plan`: ending `nothing was
+    /// run` for a command line, `nothing was sent` for requests (or no
+    /// plan), its first clause the same either way but before a command
+    /// would have run.
+    fn sentence(self, plan: Option<&PlanToSend>) -> String {
+        let command = matches!(plan, Some(PlanToSend::Command { .. }));
+        let nothing = if command {
+            "nothing was run"
+        } else {
+            "nothing was sent"
+        };
+        match self {
+            NothingDone::TurnedOff => {
+                format!("the plugin was turned off before the run started; {nothing}")
+            }
+            NothingDone::Stopped => {
+                format!("the plugin stopped before the run started; {nothing}")
+            }
+            NothingDone::RecordGone => format!("the record is no longer stored; {nothing}"),
+            NothingDone::RecordUnreadable => {
+                format!("the daemon could not read the record; {nothing}")
+            }
+            NothingDone::PlanChanged => format!(
+                "the plan changed since it was approved; {nothing}: approve the new plan or cancel"
+            ),
+            NothingDone::OffBeforeStart if command => {
+                format!("the plugin was turned off or stopped before the command ran; {nothing}")
+            }
+            NothingDone::OffBeforeStart => {
+                format!("the plugin was turned off or stopped before anything was sent; {nothing}")
+            }
+            NothingDone::OverBound(member) => clean_message(&format!(
+                "the daemon could not keep this run ({member} over its bound); {nothing}"
+            )),
+            NothingDone::Unrecordable => format!("the daemon could not keep this plan; {nothing}"),
+        }
+    }
 }
 
 /// Ends `run` in `state` at `at`, with `error` and no decision awaited.
@@ -971,6 +1037,111 @@ mod tests {
 
     fn steps_of(run: &ActionRun) -> Vec<StepKind> {
         run.history.iter().map(|s| s.kind).collect()
+    }
+
+    #[test]
+    fn a_command_runs_sentences_say_nothing_was_run_and_requests_still_sent() {
+        let command = PlanToSend::Command {
+            program: "work".into(),
+            args: vec!["finish".into()],
+            cwd: "/path/to/project".into(),
+        };
+        let (_, requests) = shown_and_sent();
+        let cases = [
+            (
+                NothingDone::TurnedOff,
+                "the plugin was turned off before the run started; nothing was run",
+                "the plugin was turned off before the run started; nothing was sent",
+            ),
+            (
+                NothingDone::Stopped,
+                "the plugin stopped before the run started; nothing was run",
+                "the plugin stopped before the run started; nothing was sent",
+            ),
+            (
+                NothingDone::RecordGone,
+                "the record is no longer stored; nothing was run",
+                "the record is no longer stored; nothing was sent",
+            ),
+            (
+                NothingDone::RecordUnreadable,
+                "the daemon could not read the record; nothing was run",
+                "the daemon could not read the record; nothing was sent",
+            ),
+            (
+                NothingDone::PlanChanged,
+                "the plan changed since it was approved; nothing was run: approve the new plan or cancel",
+                "the plan changed since it was approved; nothing was sent: approve the new plan or cancel",
+            ),
+            (
+                NothingDone::OffBeforeStart,
+                "the plugin was turned off or stopped before the command ran; nothing was run",
+                "the plugin was turned off or stopped before anything was sent; nothing was sent",
+            ),
+            (
+                NothingDone::OverBound("arguments"),
+                "the daemon could not keep this run (arguments over its bound); nothing was run",
+                "the daemon could not keep this run (arguments over its bound); nothing was sent",
+            ),
+            (
+                NothingDone::Unrecordable,
+                "the daemon could not keep this plan; nothing was run",
+                "the daemon could not keep this plan; nothing was sent",
+            ),
+        ];
+        for (why, run, sent) in cases {
+            assert_eq!(why.sentence(Some(&command)), run, "{why:?}");
+            assert_eq!(why.sentence(Some(&requests)), sent, "{why:?}");
+            assert_eq!(why.sentence(None), sent, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_run_over_a_bound_says_nothing_was_run() {
+        let (decl, item, inputs) = (note(), item(), json!({}));
+        let shown = RunPlan::Command {
+            program: "work".into(),
+            args: vec!["a".repeat(513)],
+            cwd: "/path/to/project".into(),
+            hidden_characters: false,
+        };
+        let send = PlanToSend::Command {
+            program: "work".into(),
+            args: vec!["a".repeat(513)],
+            cwd: "/path/to/project".into(),
+        };
+        let record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
+        let at = "2026-11-30T09:02:00Z".parse().unwrap();
+        let kept = within_bounds(record, at);
+        assert_eq!(
+            (kept.run.state, kept.run.error.as_deref()),
+            (
+                RunState::Failed,
+                Some("the daemon could not keep this run (arguments over its bound); nothing was run")
+            )
+        );
+        // A plan that cannot be written down as JSON: a folder whose name
+        // is not UTF-8.
+        let unwritable = PlanToSend::Command {
+            program: "work".into(),
+            args: Vec::new(),
+            cwd: std::path::PathBuf::from(
+                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![b'/', 0xff]),
+            ),
+        };
+        let shown = RunPlan::Command {
+            program: "work".into(),
+            args: Vec::new(),
+            cwd: "/\u{fffd}".into(),
+            hidden_characters: true,
+        };
+        let Planned::Failed(error) = plan::planned(shown, unwritable) else {
+            panic!("a plan that cannot be written down was kept")
+        };
+        assert_eq!(
+            error,
+            "the daemon could not keep this plan; nothing was run"
+        );
     }
 
     #[test]

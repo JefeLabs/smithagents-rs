@@ -750,6 +750,22 @@ struct Secrets {
     panics: AtomicBool,
     /// While set, no secret has a value.
     missing: AtomicBool,
+    /// While true, each `get` waits, counted in `held_gets`.
+    holding: tokio::sync::watch::Sender<bool>,
+    held_gets: AtomicUsize,
+}
+
+impl Secrets {
+    fn new(values: HashMap<(String, String), String>) -> Secrets {
+        Secrets {
+            values,
+            forgotten: AtomicUsize::new(0),
+            panics: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
+            holding: tokio::sync::watch::channel(false).0,
+            held_gets: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -759,6 +775,12 @@ impl SecretSource for Secrets {
             !self.panics.load(Ordering::SeqCst),
             "the test's secret source panics"
         );
+        let mut holding = self.holding.subscribe();
+        if *holding.borrow() {
+            self.held_gets.fetch_add(1, Ordering::SeqCst);
+            // The sender lives as long as the source.
+            let _ = holding.wait_for(|held| !held).await;
+        }
         if self.missing.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -789,8 +811,8 @@ impl Setup {
     fn new(plugins: &[Spec], http_timeout: Duration) -> Setup {
         Setup {
             counting: Arc::new(Counting::new()),
-            secrets: Arc::new(Secrets {
-                values: plugins
+            secrets: Arc::new(Secrets::new(
+                plugins
                     .iter()
                     .flat_map(|(id, _)| {
                         [
@@ -802,10 +824,7 @@ impl Setup {
                         .map(|(key, value)| ((id.to_string(), key.to_string()), value.to_string()))
                     })
                     .collect(),
-                forgotten: AtomicUsize::new(0),
-                panics: AtomicBool::new(false),
-                missing: AtomicBool::new(false),
-            }),
+            )),
             now: Arc::new(Mutex::new(
                 "2026-11-30T09:00:00Z".parse::<DateTime<Utc>>().unwrap(),
             )),
@@ -3503,10 +3522,11 @@ const WORK_TOKEN: &str = "w0rk/5ecret-action-value";
 
 /// A built-in plugin `work` at contract 1 (a command binding needs no
 /// contract 2): the command `work`, given the secret `token` as
-/// `WORK_TOKEN`; the resource `effort`; and three actions bound to the
+/// `WORK_TOKEN`; the resource `effort`; and four actions bound to the
 /// command: Task 1's `finish` (local, row), `promote` (remote, row:
-/// `promote {row.area}`) and `repeat` (local, row: its input `note` five
-/// times).
+/// `promote {row.area}`), `repeat` (local, row: its input `note` five
+/// times) and `brief` (local, row: `brief --area {row.area}`, for at most
+/// one second).
 const WORK: &str = r#"
 id = "work"
 name = "Work"
@@ -3577,19 +3597,37 @@ inputs = [{ key = "note", label = "Note", type = "text", required = true }]
 [actions.command]
 name = "work"
 args = ["{input.note}", "{input.note}", "{input.note}", "{input.note}", "{input.note}"]
+
+[[actions]]
+id = "brief"
+label = "Brief"
+effect = "local"
+applies_to = { resource = "effort", scope = "row" }
+
+[actions.command]
+name = "work"
+args = ["brief", "--area", "{row.area}"]
+timeout_secs = 1
 "#;
 
 /// The stand-in `work`, a script the test writes: it writes its arguments,
 /// one per line, and its working directory to files of `{out}`, then, by
-/// its third argument: `refuse` prints a refusal and exits 2; `fail` exits
-/// 1; `signal` is killed; `loud` prints a message with a terminal escape
-/// and a line break; `leak` prints its secret, and `escaped` prints it
-/// with each `/` escaped as JSON may; anything else prints `finished <it>`.
+/// its third argument: `refuse` prints a refusal and exits 2, and
+/// `refuse-quietly` exits 2 printing nothing; `fail` exits 1; `signal` is
+/// killed; `hold` waits until `{out}/release` is there; `slow` sleeps 5
+/// seconds; `flood` prints 256 KiB and one byte; `loud` prints a message
+/// with a terminal escape and a line break; `leak` prints its secret, and
+/// `escaped` prints it with each `/` escaped as JSON may; anything else
+/// prints `finished <it>`.
 const WORK_COMMAND: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > '{out}/args'
 pwd -P > '{out}/cwd'
 case "$3" in
 refuse) printf '%s' '{"code":"busy","message":"the area is busy"}'; exit 2 ;;
+refuse-quietly) exit 2 ;;
+hold) while [ ! -e '{out}/release' ]; do sleep 0.05; done ;;
+slow) sleep 5 ;;
+flood) head -c 262145 /dev/zero | tr '\0' x ;;
 fail) exit 1 ;;
 signal) kill -9 $$ ;;
 loud) printf '%s' '{"message":"\u001b[31mdone\u001b[0m\nline two"}' ;;
@@ -3599,15 +3637,20 @@ escaped) printf '{"message":"token %s"}' "$(printf '%s' "$WORK_TOKEN" | sed 's#/
 esac
 "#;
 
-/// The `work` plugin's code: it syncs the records the test gives it.
+/// The `work` plugin's code: it syncs the records the test gives it, and
+/// while `slow` is set takes 2 seconds, past its call's time limit.
 struct Efforts {
     records: Mutex<Vec<Item>>,
     syncs: AtomicUsize,
+    slow: AtomicBool,
 }
 
 impl Plugin for Efforts {
     fn sync(&self, _host: &dyn HostApi, _req: SyncRequest) -> Result<SyncPage, PluginError> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
+        if self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(2));
+        }
         Ok(SyncPage {
             upserts: self.records.lock().unwrap().clone(),
             deletes: Vec::new(),
@@ -3661,20 +3704,17 @@ async fn work_on(store: Store) -> Work {
     let efforts = Arc::new(Efforts {
         records: Mutex::new(Vec::new()),
         syncs: AtomicUsize::new(0),
+        slow: AtomicBool::new(false),
     });
-    let secrets = Arc::new(Secrets {
-        values: HashMap::from([(
-            ("work".to_owned(), "token".to_owned()),
-            WORK_TOKEN.to_owned(),
-        )]),
-        forgotten: AtomicUsize::new(0),
-        panics: AtomicBool::new(false),
-        missing: AtomicBool::new(false),
-    });
+    let secrets = Arc::new(Secrets::new(HashMap::from([(
+        ("work".to_owned(), "token".to_owned()),
+        WORK_TOKEN.to_owned(),
+    )])));
     let bus = EventBus::new(4096);
     let events = Mutex::new(bus.subscribe(None).unwrap().live);
+    // A call of one second at most: a slow sync stops the plugin.
     let runtime: Arc<dyn PluginRuntime> =
-        Arc::new(LinkedRuntime::new(efforts.clone(), Duration::from_secs(60)));
+        Arc::new(LinkedRuntime::new(efforts.clone(), Duration::from_secs(1)));
     let loaded = vec![LoadedPlugin {
         manifest: Manifest::parse(WORK).unwrap(),
         origin: Origin::Builtin,
@@ -3954,15 +3994,19 @@ async fn the_exit_code_decides_the_state() {
     let w = work().await;
     let project = w.project();
     w.records(
-        ["refuse", "fail", "signal"]
+        ["refuse", "refuse-quietly", "fail", "signal"]
             .iter()
             .map(|area| effort(area, area, None, &project))
             .collect(),
     )
     .await;
-    let syncs = w.syncs();
     for (area, state, error) in [
         ("refuse", RunState::Refused, "the area is busy"),
+        (
+            "refuse-quietly",
+            RunState::Refused,
+            "the command refused (exit status 2)",
+        ),
         (
             "fail",
             RunState::Failed,
@@ -3974,6 +4018,8 @@ async fn the_exit_code_decides_the_state() {
             "the command failed (no exit status)",
         ),
     ] {
+        w.manager.run_due().await;
+        let syncs = w.syncs();
         let ended = w.carried("finish", area, json!({})).await;
         assert_eq!(
             (ended.state, ended.error.as_deref(), ended.outcome),
@@ -3981,10 +4027,11 @@ async fn the_exit_code_decides_the_state() {
             "{area}"
         );
         assert!(w.args().is_some(), "{area}: it ran");
+        // It started, so whatever its ending a sync was asked for.
+        w.manager.run_due().await;
+        assert_eq!(w.syncs(), syncs + 1, "{area}");
     }
-    // Only a run that is done asks for a sync; each record is free again.
-    w.manager.run_due().await;
-    assert_eq!(w.syncs(), syncs);
+    // Each record is free again.
     assert_eq!(
         w.carried("finish", "refuse", json!({})).await.state,
         RunState::Refused
@@ -4044,7 +4091,7 @@ async fn a_changed_record_changes_the_command_line_and_runs_nothing() {
         (
             RunState::Conflict,
             true,
-            Some("the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+            Some("the plan changed since it was approved; nothing was run: approve the new plan or cancel")
         )
     );
     assert_eq!(conflict.plan, Some(line("gamma")));
@@ -4205,4 +4252,234 @@ async fn what_the_command_prints_of_its_secret_reaches_no_run_event_status_or_lo
     for unlogged in ["unlogged-area-r8", project.as_str()] {
         assert!(!log.contains(unlogged), "{unlogged} is in the log");
     }
+}
+
+impl Work {
+    /// Until each of `runs` is `running`; at most 10 seconds.
+    async fn until_running(&self, runs: &[ActionRun]) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut running = 0;
+            for run in runs {
+                if self.read(run).await.state == RunState::Running {
+                    running += 1;
+                }
+            }
+            if running == runs.len() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{running} of {} running",
+                runs.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Four runs of `finish` that hold their plugin's four places until
+    /// [`Self::release`], and a fifth on `target` that waits for a place.
+    async fn four_held_and(&self, target: &str) -> (Vec<ActionRun>, ActionRun) {
+        let mut held = Vec::new();
+        for n in 1..=4 {
+            held.push(self.start("finish", &format!("hold-{n}"), json!({})).await);
+        }
+        self.until_running(&held).await;
+        let waiting = self.start("finish", target, json!({})).await;
+        assert_eq!(
+            (waiting.state, waiting.approved_at.is_some()),
+            (RunState::Proposed, true),
+            "approved, waiting for a place"
+        );
+        (held, waiting)
+    }
+
+    /// The four held runs go on to their end, and then the fifth gets its
+    /// place: every run settled.
+    async fn release(&self, held: &[ActionRun]) {
+        let release = self.folder("out").join("release");
+        std::fs::write(&release, b"").unwrap();
+        self.manager.settle_runs().await;
+        std::fs::remove_file(&release).unwrap();
+        for run in held {
+            assert_eq!(self.read(run).await.state, RunState::Done);
+        }
+    }
+}
+
+/// `work`'s four records that hold their places, and `effort-5`.
+fn held_records(project: &str) -> Vec<Item> {
+    let mut records: Vec<Item> = (1..=4)
+        .map(|n| effort(&format!("hold-{n}"), "hold", None, project))
+        .collect();
+    records.push(effort("effort-5", "alpha", None, project));
+    records
+}
+
+#[tokio::test]
+async fn what_changed_while_a_command_run_waited_for_a_place_runs_nothing() {
+    let w = work().await;
+    let project = w.project();
+    w.records(held_records(&project)).await;
+
+    // The plugin turned off while the fifth waited.
+    let (held, waiting) = w.four_held_and("effort-5").await;
+    w.manager.set_enabled("work", false).await.unwrap();
+    w.release(&held).await;
+    let ended = w.read(&waiting).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Cancelled,
+            Some("the plugin was turned off before the run started; nothing was run")
+        )
+    );
+    w.manager.set_enabled("work", true).await.unwrap();
+
+    // Its record no longer stored when the fifth, a local run, got its
+    // place.
+    let (held, waiting) = w.four_held_and("effort-5").await;
+    let mut records = held_records(&project);
+    records.pop();
+    w.records(records).await;
+    w.release(&held).await;
+    let ended = w.read(&waiting).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Failed,
+            Some("the record is no longer stored; nothing was run")
+        )
+    );
+
+    // The plugin stopped, by a sync past its call's time limit, while the
+    // fifth waited.
+    w.records(held_records(&project)).await;
+    let (held, waiting) = w.four_held_and("effort-5").await;
+    w.efforts.slow.store(true, Ordering::SeqCst);
+    w.records(held_records(&project)).await;
+    assert!(matches!(
+        w.manager.get("work").await.unwrap().state,
+        PluginState::Failed { .. }
+    ));
+    w.release(&held).await;
+    let ended = w.read(&waiting).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Cancelled,
+            Some("the plugin stopped before the run started; nothing was run")
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_turned_off_while_the_commands_secret_resolved_runs_nothing() {
+    let w = work().await;
+    w.records(vec![effort("effort-1", "alpha", None, &w.project())])
+        .await;
+    w.manager.run_due().await;
+    let syncs = w.syncs();
+    w.secrets.holding.send_replace(true);
+    let run = w.start("finish", "effort-1", json!({})).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while w.secrets.held_gets.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no secret asked for"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    w.manager.set_enabled("work", false).await.unwrap();
+    w.secrets.holding.send_replace(false);
+    w.manager.settle_runs().await;
+    let ended = w.read(&run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Failed,
+            Some("the plugin was turned off or stopped before the command ran; nothing was run")
+        )
+    );
+    assert_eq!(w.args(), None, "the command ran");
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs, "nothing ran, so no sync");
+}
+
+#[tokio::test]
+async fn the_actions_time_limit_and_the_output_bound_reach_the_command_and_a_sync_follows() {
+    let w = work().await;
+    let project = w.project();
+    w.records(vec![
+        effort("slow", "slow", None, &project),
+        effort("flood", "flood", None, &project),
+    ])
+    .await;
+    // `brief` may take one second; the stand-in would take five.
+    w.manager.run_due().await;
+    let syncs = w.syncs();
+    let started = std::time::Instant::now();
+    let ended = w.carried("brief", "slow", json!({})).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (RunState::Failed, Some("the command did not finish in time"))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs + 1, "it started: a sync was asked for");
+
+    // More than 256 KiB of output.
+    let syncs = w.syncs();
+    let ended = w.carried("finish", "flood", json!({})).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Failed,
+            Some("the command printed more than 256 KiB")
+        )
+    );
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs + 1, "it started: a sync was asked for");
+}
+
+#[tokio::test]
+async fn a_command_that_did_not_start_asks_for_no_sync() {
+    let w = work().await;
+    let nowhere = w.folder("nowhere").display().to_string();
+    w.records(vec![
+        effort("effort-1", "alpha", None, &w.project()),
+        effort("nowhere", "alpha", None, &nowhere),
+    ])
+    .await;
+    w.manager.run_due().await;
+    let syncs = w.syncs();
+    // A folder that is not there: it could not be started.
+    let ended = w.carried("finish", "nowhere", json!({})).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (RunState::Failed, Some("the command could not be started"))
+    );
+    assert_eq!(w.args(), None);
+    // A secret that does not resolve.
+    w.secrets.missing.store(true, Ordering::SeqCst);
+    let ended = w.carried("finish", "effort-1", json!({})).await;
+    w.secrets.missing.store(false, Ordering::SeqCst);
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("the command's secret token did not resolve")
+    );
+    // The command gone from its folder.
+    std::fs::remove_file(w.folder("commands").join("work")).unwrap();
+    let ended = w.carried("finish", "effort-1", json!({})).await;
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("needs Work (work): not installed")
+    );
+    assert_eq!(w.args(), None);
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs, "nothing started, so no sync");
 }

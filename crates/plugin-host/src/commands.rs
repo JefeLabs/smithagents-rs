@@ -151,7 +151,10 @@ pub enum CommandRunError {
     OutputLost,
     #[error("the command did not finish in time")]
     Timeout,
-    /// It printed more than 64 KiB.
+    /// It printed more than the host reads of it: 64 KiB, or 256 KiB for
+    /// an action's command ([`CommandFinder::run_action`]), of which
+    /// nothing is kept. Its sentence names 64 KiB, every other run's bound:
+    /// the caller of `run_action` words its own.
     #[error("the command printed more than 64 KiB")]
     TooMuchOutput,
     /// `status` is its exit code; `None` when it was ended by a signal.

@@ -35,29 +35,11 @@ use smithagents_plugin_protocol::{
 
 use super::command::{self, Ended};
 use super::plan::{self, could_not_be_sent, Planned};
-use super::{end, hold_plan, step, within_bounds};
+use super::{end, hold_plan, step, within_bounds, NothingDone};
 use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
 use crate::plugins::settings;
 use crate::store::{PlanToSend, RunRecord, StoreError};
 
-/// A conflict found when the plan is asked for again.
-const PLAN_CHANGED: &str =
-    "the plan changed since it was approved; nothing was sent: approve the new plan or cancel";
-/// The record the run is on is gone.
-const RECORD_GONE: &str = "the record is no longer stored; nothing was sent";
-/// The plugin was turned off by the time the run's place came.
-const TURNED_OFF: &str = "the plugin was turned off before the run started; nothing was sent";
-/// The plugin cannot run any more, for another reason than being turned
-/// off (stopped by a failure, no longer loaded or allowed), by the time the
-/// run's place came.
-const STOPPED: &str = "the plugin stopped before the run started; nothing was sent";
-/// The plugin was turned off or stopped after the run started, before its
-/// first request was handed over.
-const OFF_BEFORE_SENDING: &str =
-    "the plugin was turned off or stopped before anything was sent; nothing was sent";
-/// The record could not be read, which the daemon needs before it plans
-/// again.
-const RECORD_UNREADABLE: &str = "the daemon could not read the record; nothing was sent";
 /// An approved run that holds no plan of requests: none the daemon makes.
 const NO_PLAN: &str = "the daemon holds no plan to send for this run; nothing was sent";
 
@@ -141,8 +123,9 @@ async fn carry(inner: &Inner, id: ActionRunId) {
 /// Reads the run again under `transitions`, its place taken, and makes it
 /// `running` (saved and announced): `None` when it is to go no further. A
 /// run cancelled meanwhile stops as it is; one whose plugin was turned off
-/// is `cancelled` with [`TURNED_OFF`], and one whose plugin can no longer
-/// run for another reason with [`STOPPED`]. While the daemon shuts down it
+/// is `cancelled` with [`NothingDone::TurnedOff`], and one whose plugin can
+/// no longer run for another reason with [`NothingDone::Stopped`], each
+/// ended by its plan's kind. While the daemon shuts down it
 /// is left approved, for the next start to end with its own sentence. A run
 /// whose `running` cannot be saved is left approved and holds its record:
 /// it can be cancelled.
@@ -171,11 +154,16 @@ async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunR
             return None;
         }
         let turned_off = plugin.is_some_and(|plugin| !plugin.live().enabled);
-        let error = if turned_off { TURNED_OFF } else { STOPPED };
+        let why = if turned_off {
+            NothingDone::TurnedOff
+        } else {
+            NothingDone::Stopped
+        };
+        let error = why.sentence(record.plan.as_ref());
         end(
             &mut record.run,
             RunState::Cancelled,
-            Some(error.to_owned()),
+            Some(error),
             inner.now(),
         );
         // Should the save fail, the stored run is approved, which a restart
@@ -237,7 +225,10 @@ impl Run<'_> {
         };
         let target = match self.target().await {
             Ok(target) => target,
-            Err(error) => return self.end(RunState::Failed, error.to_owned()).await,
+            Err(why) => {
+                let error = why.sentence(self.record.plan.as_ref());
+                return self.end(RunState::Failed, error).await;
+            }
         };
         let stored = plugin.live().settings.clone();
         let settings = match settings::effective(&plugin.manifest, &stored) {
@@ -282,9 +273,8 @@ impl Run<'_> {
         // The plugin asked about once more, while nothing has left: turned
         // off or stopped during the second plan, nothing is sent.
         if !inner.usable(plugin) {
-            return self
-                .end(RunState::Failed, OFF_BEFORE_SENDING.to_owned())
-                .await;
+            let error = NothingDone::OffBeforeStart.sentence(self.record.plan.as_ref());
+            return self.end(RunState::Failed, error).await;
         }
 
         // The approved requests, in order, on the daemon's own send.
@@ -362,8 +352,8 @@ impl Run<'_> {
     }
 
     /// The record the run is on, read again; none for a run on no record.
-    /// Gone or unreadable is the sentence the run fails with.
-    async fn target(&self) -> Result<Option<ResourceItem>, &'static str> {
+    /// Gone or unreadable is why the run fails.
+    async fn target(&self) -> Result<Option<ResourceItem>, NothingDone> {
         let run = &self.record.run;
         let (Some(target), Some(resource)) = (&run.target, &run.resource) else {
             return Ok(None);
@@ -375,10 +365,10 @@ impl Run<'_> {
             .await
         {
             Ok(Some(item)) => Ok(Some(item)),
-            Ok(None) => Err(RECORD_GONE),
+            Ok(None) => Err(NothingDone::RecordGone),
             Err(e) => {
                 tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, "the record of an action run could not be read: {e}");
-                Err(RECORD_UNREADABLE)
+                Err(NothingDone::RecordUnreadable)
             }
         }
     }
@@ -402,24 +392,21 @@ impl Run<'_> {
 
     /// The plan asked for again does not send the same: the run holds the
     /// new plan, as it is shown and as it would be sent, with its new
-    /// digest, its approval cleared, and awaits a decision on it. It keeps
-    /// its record. The new plan is kept as a start keeps one
+    /// digest, its approval cleared, and awaits a decision on it; its
+    /// sentence is ended by the kind of the plan it was approved with. It
+    /// keeps its record. The new plan is kept as a start keeps one
     /// ([`within_bounds`]): a member over a bound of what is stored fails
     /// the run with the over-bound sentence, and its record is given back.
     async fn conflict(self, send: PlanToSend, shown: RunPlan, digest: String) {
         let inner = self.inner;
         let _one_change = inner.actions.transitions.lock().await;
         let mut record = self.record;
+        let error = NothingDone::PlanChanged.sentence(record.plan.as_ref());
         hold_plan(&mut record, shown, send, digest);
         record.run.approved_by = None;
         record.run.approved_at = None;
         let at = inner.now();
-        end(
-            &mut record.run,
-            RunState::Conflict,
-            Some(PLAN_CHANGED.to_owned()),
-            at,
-        );
+        end(&mut record.run, RunState::Conflict, Some(error), at);
         record.run.awaits_decision = true;
         let record = within_bounds(record, at);
         let saved = save_and_announce(inner, &record).await;
@@ -450,9 +437,11 @@ impl Run<'_> {
     /// run a conflict on the new one, as a plan that changed does: nothing
     /// runs. Then the command is checked and its secrets resolved
     /// ([`command::prepare`]), the plugin is asked about once more, and the
-    /// approved line, as it was stored, runs ([`command::run`]).
+    /// approved line, as it was stored, runs ([`command::run`]). Once the
+    /// command started, whatever its ending, a sync of the run's resource
+    /// is asked for; never when it did not start.
     async fn carry_command(
-        self,
+        mut self,
         decl: &ActionDecl,
         target: Option<&ResourceItem>,
         settings: &Value,
@@ -495,23 +484,29 @@ impl Run<'_> {
         // Resolving secrets can take a while: turned off or stopped
         // meanwhile, nothing runs.
         if !inner.usable(plugin) {
-            return self
-                .end(RunState::Failed, OFF_BEFORE_SENDING.to_owned())
-                .await;
+            let error = NothingDone::OffBeforeStart.sentence(self.record.plan.as_ref());
+            return self.end(RunState::Failed, error).await;
         }
-        match command::run(inner, decl, binding, &args, &cwd, &secrets).await {
-            Ended::Done(message) => self.done_by_command(message).await,
-            Ended::Refused(error) => self.end(RunState::Refused, error).await,
-            Ended::Failed(error) => self.end(RunState::Failed, error).await,
-        }
-    }
-
-    /// Done by its command: the message its output gave kept, and a sync
-    /// asked for of the run's resource, which the command may have changed.
-    async fn done_by_command(mut self, message: Option<String>) {
-        self.record.run.outcome = Some(RunOutcome { message, url: None });
+        // A command that started may have changed what the plugin lists,
+        // whatever its ending: a sync of the run's resource is asked for.
         let resource: Vec<String> = self.record.run.resource.iter().cloned().collect();
-        self.finish(RunState::Done, None, &resource).await;
+        match command::run(inner, decl, binding, &args, &cwd, &secrets).await {
+            Ended::Done(message) => {
+                self.record.run.outcome = Some(RunOutcome { message, url: None });
+                self.finish(RunState::Done, None, &resource).await;
+            }
+            Ended::Refused(error) => {
+                self.finish(RunState::Refused, Some(error), &resource).await;
+            }
+            Ended::Failed {
+                error,
+                started: true,
+            } => self.finish(RunState::Failed, Some(error), &resource).await,
+            Ended::Failed {
+                error,
+                started: false,
+            } => self.end(RunState::Failed, error).await,
+        }
     }
 
     /// Ends the run in `state` with `error`.
@@ -520,9 +515,9 @@ impl Run<'_> {
     }
 
     /// Ends the run in `state` with `error`, saves and announces it, and
-    /// gives its record back; then, when a request was handed to the
-    /// service, asks for a sync of the run's resource and of each of
-    /// `also` the plugin declares. A save that fails is logged, nothing is
+    /// gives its record back; then asks for a sync of each of `also` the
+    /// plugin declares, and, when a request was handed to the service, of
+    /// the run's resource. A save that fails is logged, nothing is
     /// announced, and the record is given back all the same: the stored run
     /// is `running`, which a restart ends.
     async fn finish(mut self, state: RunState, error: Option<String>, also: &[String]) {

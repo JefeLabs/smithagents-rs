@@ -21,7 +21,7 @@ use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{
     mask_secrets, ActionOutput, CommandRun, CommandRunError, Secret, Unresolved,
 };
-use smithagents_plugin_protocol::text::line;
+use smithagents_plugin_protocol::text::{line, MAX_READ_CHARS};
 use smithagents_plugin_protocol::{ActionCommand, CommandDecl, CommandOutput};
 
 use super::plan::{self, Planned};
@@ -113,7 +113,10 @@ pub(super) enum Ended {
     Done(Option<String>),
     /// It exited with a code its binding's `refused_exit` lists.
     Refused(String),
-    Failed(String),
+    /// Any other end; `started` says whether the command started (it may
+    /// then have changed something), or never did (not found, or it could
+    /// not be started, as in a folder that is not there).
+    Failed { error: String, started: bool },
 }
 
 /// The command `program` that an approved line names, and the secrets its
@@ -149,12 +152,14 @@ pub(super) async fn prepare<'a>(
 /// every command is run (no shell, stdin closed, stderr discarded, no
 /// `SMITHAGENTS_*` variable, its process group killed on a timeout or past
 /// 256 KiB of output), and judges how it ended: exit 0 is done; a code
-/// `refused_exit` lists is refused; any other exit, or a signal, is failed
+/// `refused_exit` lists is refused (`the command refused (exit status
+/// <n>)`); any other exit, or a signal, is failed
 /// (`CommandRunError::Failed`'s sentence). With `output = "json"`, the
 /// output's message ([`message_of`]) is the outcome's message when done,
 /// and the error when refused or failed. More than 256 KiB of output is
 /// `the command printed more than 256 KiB`; any other error its own
-/// sentence.
+/// sentence, the command not started only when it was not found or could
+/// not be started.
 pub(super) async fn run(
     inner: &Inner,
     decl: &CommandDecl,
@@ -171,8 +176,14 @@ pub(super) async fn run(
     };
     match inner.commands.run_action(&decl.name, run, secrets).await {
         Ok(output) => judged(binding, &output, secrets),
-        Err(CommandRunError::TooMuchOutput) => Ended::Failed(TOO_MUCH_OUTPUT.to_owned()),
-        Err(e) => Ended::Failed(clean_message(&e.to_string())),
+        Err(CommandRunError::TooMuchOutput) => Ended::Failed {
+            error: TOO_MUCH_OUTPUT.to_owned(),
+            started: true,
+        },
+        Err(e) => Ended::Failed {
+            started: !matches!(e, CommandRunError::NotFound | CommandRunError::NotStarted),
+            error: clean_message(&e.to_string()),
+        },
     }
 }
 
@@ -183,31 +194,33 @@ fn judged(binding: &ActionCommand, output: &ActionOutput, secrets: &[(String, Se
     } else {
         None
     };
-    let failed = || {
-        CommandRunError::Failed {
-            status: output.status,
-        }
-        .to_string()
-    };
     match output.status {
         Some(0) => Ended::Done(message),
-        Some(code) if binding.refused_exit.contains(&code) => {
-            Ended::Refused(message.unwrap_or_else(failed))
-        }
-        _ => Ended::Failed(message.unwrap_or_else(failed)),
+        Some(code) if binding.refused_exit.contains(&code) => Ended::Refused(
+            message.unwrap_or_else(|| format!("the command refused (exit status {code})")),
+        ),
+        status => Ended::Failed {
+            error: message.unwrap_or_else(|| CommandRunError::Failed { status }.to_string()),
+            started: true,
+        },
     }
 }
 
 /// The string `message` of the one JSON document `stdout` is, as one clean
 /// line ([`clean_message`]); `None` when it is not one JSON document, has
-/// no string `message`, or that is blank. Each of `secrets` is masked in
-/// the message as it was read, before it is cut (the host masked the
-/// output's bytes already, but a JSON writer may have escaped a secret
-/// there, as `\/` for `/`), and again once it is one line.
+/// no string `message`, or that is blank. Each of `secrets` is masked in it
+/// (the host masked the output's bytes already, but a JSON writer may have
+/// escaped a secret there, as `\/` for `/`): as it was read, then once its
+/// white space and hidden characters are collapsed as a line's, with no
+/// cut (`line` reads at most [`MAX_READ_CHARS`] characters), so that a
+/// secret printed with a tab for its blank is masked whole before the cut
+/// to 1 KiB could leave its head; and once more after the cut.
 fn message_of(stdout: &[u8], secrets: &[(String, Secret)]) -> Option<String> {
     let document: Value = serde_json::from_slice(stdout).ok()?;
     let read = document.get("message")?.as_str()?;
     let masked = mask_secrets(read.as_bytes(), secrets);
+    let collapsed = line(&String::from_utf8_lossy(&masked), MAX_READ_CHARS);
+    let masked = mask_secrets(collapsed.as_bytes(), secrets);
     let cleaned = clean_message(&String::from_utf8_lossy(&masked));
     let masked = mask_secrets(cleaned.as_bytes(), secrets);
     let message = String::from_utf8_lossy(&masked).into_owned();
@@ -240,6 +253,21 @@ mod tests {
         let long = format!(r#"{{"message":"{}w0rk/5ecret value"}}"#, "a".repeat(1015));
         let cut = message(&long).unwrap();
         assert!(cut.len() <= 1024 && !cut.contains("w0rk"), "{cut}");
+        // So too a secret holding a blank, printed with a tab for it, that
+        // straddles the cut: collapsed and masked whole before the cut, no
+        // head of it is left.
+        for before in [1005, 1010, 1015, 1020] {
+            let long = format!(
+                r#"{{"message":"{}w0rk/5ecret\tvalue and more"}}"#,
+                "a".repeat(before)
+            );
+            let cut = message(&long).unwrap();
+            assert!(cut.len() <= 1024, "{before}");
+            assert!(
+                !cut.contains("w0rk") && !cut.contains("w0"),
+                "{before}: {cut}"
+            );
+        }
         // No message.
         for none in [
             "",

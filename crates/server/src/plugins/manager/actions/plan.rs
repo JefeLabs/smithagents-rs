@@ -21,15 +21,12 @@ use smithagents_plugin_protocol::{
 
 use super::super::run::stopped_by;
 use super::super::{clean_message, Inner, Managed, ManagerError};
-use super::command;
+use super::{command, NothingDone};
 use crate::plugins::settings;
 use crate::store::PlanToSend;
 
 /// A body is shown as at most its first 8 KiB.
 const MAX_SHOWN_BODY_BYTES: usize = 8 * 1024;
-
-/// Why a plan the daemon could not write down as JSON fails its run.
-const UNRECORDABLE: &str = "the daemon could not keep this plan; nothing was sent";
 
 const ONE_RECORD: &str = "this action applies to one record";
 const SELECTION: &str = "this action applies to 1 to 50 records";
@@ -306,8 +303,8 @@ pub(super) fn could_not_be_sent(n: usize, m: usize, reason: &HttpError) -> Strin
 
 /// A plan to propose: `shown` and `send` with their [`digest`], computed
 /// here, once, from exactly the two; or, should either not be written as
-/// JSON, a run that fails with a fixed sentence, so that no two plans ever
-/// share a digest for being unwritable.
+/// JSON, a run that fails with a fixed sentence (ended by `send`'s kind),
+/// so that no two plans ever share a digest for being unwritable.
 pub(super) fn planned(shown: RunPlan, send: PlanToSend) -> Planned {
     match digest(&shown, &send) {
         Some(digest) => Planned::Plan {
@@ -315,7 +312,7 @@ pub(super) fn planned(shown: RunPlan, send: PlanToSend) -> Planned {
             shown,
             digest,
         },
-        None => Planned::Failed(UNRECORDABLE.to_owned()),
+        None => Planned::Failed(NothingDone::Unrecordable.sentence(Some(&send))),
     }
 }
 
