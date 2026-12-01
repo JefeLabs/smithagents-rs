@@ -8,7 +8,10 @@
 //!   once, and only then does each open run hold its record again.
 //! - The sweep ([`sweep`]), at start and once a minute on tokio's clock
 //!   ([`start_sweeping`]), judged by the manager's wall clock: a run that
-//!   has awaited a decision for 24 hours is `cancelled`.
+//!   has awaited a decision for 24 hours is `cancelled` ([`expire`]). An
+//!   approval judges the run it approves by the same rule ([`expired`]),
+//!   so a run is never approved after its 24 hours, whether or not the
+//!   sweep has come to it.
 //! - A shutdown stops the sweep ([`stop_sweeping`]) and waits, within its
 //!   grace, for the runs that are `running` ([`wait_for_running`]); one
 //!   still running then is left so in the store, for the next start to
@@ -32,7 +35,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::{end, stopped_while_it_ran, NothingDone};
 use crate::plugins::manager::{Inner, ManagerError};
-use crate::store::PlanToSend;
+use crate::store::{PlanToSend, RunRecord};
 
 /// How often the sweep runs after the daemon's start, on tokio's clock.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -163,19 +166,30 @@ pub(in crate::plugins::manager) async fn sweep(inner: &Inner) {
         if !expired(&record.run, inner.now()) {
             continue;
         }
-        let error = NothingDone::NotApprovedInTime.sentence(record.plan.as_ref());
-        if let Err(e) = inner.cancel_with(&mut record, Some(error)).await {
-            let run = &record.run;
-            tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run that awaited a decision for 24 hours could not be saved as cancelled: {e}");
-        }
+        expire(inner, &mut record).await;
+    }
+}
+
+/// Cancels `record`'s run, which has awaited a decision for 24 hours
+/// ([`expired`]): `not approved within 24 hours; nothing was sent` (`…;
+/// nothing was run` for a command line), its record given back, saved and
+/// announced. The caller holds `transitions` and has judged the run, read
+/// under it, expired. A run that cannot be saved is logged and left as it
+/// is stored.
+pub(super) async fn expire(inner: &Inner, record: &mut RunRecord) {
+    let error = NothingDone::NotApprovedInTime.sentence(record.plan.as_ref());
+    if let Err(e) = inner.cancel_with(record, Some(error)).await {
+        let run = &record.run;
+        tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run that awaited a decision for 24 hours could not be saved as cancelled: {e}");
     }
 }
 
 /// Whether `run` has awaited a decision for 24 hours at `now`: it awaits
 /// one ([`ActionRun::approvable`]) and its wait began 24 hours before `now`
 /// or earlier ([`waiting_since`]). A wait that would have begun after
-/// `now`, as a wall clock set back makes it, has not lasted at all.
-fn expired(run: &ActionRun, now: DateTime<Utc>) -> bool {
+/// `now`, as a wall clock set back makes it, has not lasted at all. The
+/// sweep and an approval both judge by it.
+pub(super) fn expired(run: &ActionRun, now: DateTime<Utc>) -> bool {
     run.approvable()
         && now.signed_duration_since(waiting_since(run)) >= TimeDelta::seconds(DECISION_WAIT_SECS)
 }
@@ -257,8 +271,8 @@ pub(in crate::plugins::manager) async fn stop_sweeping(inner: &Inner) {
 
 /// Waits until no run holds one of its plugin's places, or until `until`:
 /// a run still `running` then is left so in the store, for the next start
-/// to fail, and goes no further than the daemon's runtime lets it. A run
-/// approved and waiting for a place is not waited for: once the manager
+/// to fail, and goes no further than the daemon's async runtime lets it. A
+/// run approved and waiting for a place is not waited for: once the manager
 /// stops, its place no longer starts it, and the next start cancels it.
 pub(in crate::plugins::manager) async fn wait_for_running(inner: &Inner, until: Instant) {
     let mut running = inner.actions.running.subscribe();

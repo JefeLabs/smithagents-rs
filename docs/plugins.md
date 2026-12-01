@@ -981,9 +981,11 @@ open = proposed, running, or conflict that awaits a decision
   has waited 24 hours, counted from its proposal, or for a conflict from
   the moment it became one: `not approved within 24 hours; nothing was
   sent` (`…; nothing was run` for a command), and its record is free. The
-  daemon looks at its start and then once a minute. A run approved a
-  moment before is left as it is, and so is a run approved and waiting
-  for a place, however long it waits.
+  daemon looks at its start and then once a minute; an approval that
+  comes after the 24 hours is refused (`not_approvable`) whether or not
+  that look has come to the run, which is cancelled there with the same
+  sentence. A run approved a moment before is left as it is, and so is a
+  run approved and waiting for a place, however long it waits.
 - **When the daemon stops.** The daemon does not exit for idleness while
   a run is approved and has not ended, but a signal still stops it.
   Stopping, it starts no run that waits for a place, and waits up to 5

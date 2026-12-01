@@ -256,8 +256,8 @@ pub(crate) enum RunError {
 /// exit 0 is an answer).
 ///
 /// A run dropped before the program was reaped (its caller gone, or the
-/// daemon's runtime shut down under it) kills the whole group too, where
-/// `kill_on_drop` alone would kill only the program itself.
+/// daemon's async runtime shut down under it) kills the whole group too,
+/// where `kill_on_drop` alone would kill only the program itself.
 ///
 /// It stays in the daemon's session, so it keeps the daemon's controlling
 /// terminal when the daemon has one (leaving the session needs `setsid` in

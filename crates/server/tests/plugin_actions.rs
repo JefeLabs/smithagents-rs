@@ -288,6 +288,8 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 /// `Auth`.
 struct Counting {
     syncs: AtomicUsize,
+    /// The resource of each sync, in the order they were asked for.
+    synced: Mutex<Vec<String>>,
     /// Plans asked for, and plans that ended (answered, failed or panicked).
     plans: AtomicUsize,
     plans_ended: AtomicUsize,
@@ -312,6 +314,7 @@ impl Counting {
     fn new() -> Counting {
         Counting {
             syncs: AtomicUsize::new(0),
+            synced: Mutex::new(Vec::new()),
             plans: AtomicUsize::new(0),
             plans_ended: AtomicUsize::new(0),
             planning: AtomicUsize::new(0),
@@ -408,6 +411,7 @@ impl Counting {
 impl Plugin for Counting {
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
+        self.synced.lock().unwrap().push(req.resource.clone());
         if self.syncs_refused.load(Ordering::SeqCst) {
             return Err(PluginError::Auth {
                 message: "the token was rejected".into(),
@@ -1008,6 +1012,11 @@ impl Fx {
 
     fn syncs(&self) -> usize {
         self.setup.counting.syncs.load(Ordering::SeqCst)
+    }
+
+    /// The resource of each sync so far, in order.
+    fn synced(&self) -> Vec<String> {
+        self.setup.counting.synced.lock().unwrap().clone()
     }
 
     /// Moves the manager's wall clock on by `secs`.
@@ -5673,6 +5682,84 @@ async fn a_run_awaiting_a_decision_for_24_hours_is_cancelled() {
 }
 
 #[tokio::test]
+async fn an_approval_after_24_hours_is_refused_and_expires_the_run_without_a_sweep() {
+    let fx = fixture().await;
+    // Two proposals a second apart; no sweep is called below, and the
+    // sweep's task first runs a minute of tokio's clock after the start.
+    let late = fx.run_of("note", "item-1").await;
+    fx.advance(1);
+    let in_time = fx.run_of("note", "item-2").await;
+    fx.events();
+    let at = fx.advance(24 * 3600 - 1);
+    // The first has awaited a decision for 24 hours: its approval is
+    // refused, and it is expired right there, as the sweep would.
+    assert!(matches!(
+        fx.approve(&late).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    let gone = read(&fx, &late).await;
+    assert_eq!(
+        (
+            gone.state,
+            gone.error.as_deref(),
+            gone.awaits_decision,
+            gone.approved_at
+        ),
+        (RunState::Cancelled, Some(NOT_APPROVED), false, None)
+    );
+    assert_eq!(
+        gone.history.last(),
+        Some(&RunStep {
+            kind: StepKind::Cancelled,
+            at
+        })
+    );
+    assert_eq!(
+        fx.announced()
+            .iter()
+            .map(|r| (r.id, r.state, r.inputs.is_none()))
+            .collect::<Vec<_>>(),
+        [(late.id, RunState::Cancelled, true)]
+    );
+    // Its record is free again.
+    let again = fx
+        .start("note", &["item-1"], json!({"text": "again"}))
+        .await
+        .expect("its record is free again");
+    fx.manager.cancel_batch(again.id).await.unwrap();
+    // The second, a second short of its 24 hours, is approved and sent.
+    fx.approve(&in_time).await.unwrap();
+    fx.manager.settle_runs().await;
+    assert_eq!(read(&fx, &in_time).await.state, RunState::Done);
+    assert_eq!(fx.server.posts().len(), 1, "only the run in time was sent");
+
+    // A batch's approval naming a run past its 24 hours approves none of
+    // those it names, and that run is expired.
+    let batch = fx
+        .start("note", &["item-3", "item-4"], json!({"text": "n"}))
+        .await
+        .unwrap();
+    fx.advance(24 * 3600);
+    assert!(matches!(
+        fx.manager
+            .approve_batch(batch.id, &approvals(&batch.runs))
+            .await,
+        Err(ManagerError::NotApprovable)
+    ));
+    let after = fx.runs_of(batch.id).await;
+    assert!(
+        after.iter().all(|run| run.approved_at.is_none()),
+        "{after:?}"
+    );
+    let named_first = on(&after, "item-3");
+    assert_eq!(
+        (named_first.state, named_first.error.as_deref()),
+        (RunState::Cancelled, Some(NOT_APPROVED))
+    );
+    assert_eq!(fx.server.posts().len(), 1, "nothing more was sent");
+}
+
+#[tokio::test]
 async fn only_a_run_that_awaits_a_decision_expires_a_conflict_from_when_it_became_one() {
     let fx = fixture().await;
     // A conflict: proposed now, approved ten hours later, and found changed
@@ -5687,8 +5774,8 @@ async fn only_a_run_that_awaits_a_decision_expires_a_conflict_from_when_it_becam
         (became.state, became.awaits_decision),
         (RunState::Conflict, true)
     );
-    // A day after its proposal, a second short of a day after it became a
-    // conflict: left.
+    // 34 hours after its proposal, a second short of a day after it became
+    // a conflict: left.
     fx.advance(24 * 3600 - 1);
     fx.manager.expire_runs_now().await;
     assert_eq!(read(&fx, &conflict).await.state, RunState::Conflict);
@@ -5769,6 +5856,9 @@ async fn an_approval_and_the_sweep_at_the_same_moment_do_one_or_the_other() {
     for target in ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"] {
         let run = fx.run_of("note", target).await;
         fx.advance(24 * 3600);
+        fx.events();
+        // An approval judges the 24 hours as the sweep does, so whichever
+        // comes first expires the run, and the other finds it ended.
         let (approval, ()) = tokio::join!(fx.approve(&run), fx.manager.expire_runs_now());
         fx.manager.settle_runs().await;
         let after = read(&fx, &run).await;
@@ -5777,10 +5867,18 @@ async fn an_approval_and_the_sweep_at_the_same_moment_do_one_or_the_other() {
                 approved += 1;
                 assert_eq!((after.state, after.error), (RunState::Done, None));
             }
-            Err(ManagerError::NotApprovable) => assert_eq!(
-                (after.state, after.error.as_deref()),
-                (RunState::Cancelled, Some(NOT_APPROVED))
-            ),
+            Err(ManagerError::NotApprovable) => {
+                assert_eq!(
+                    (after.state, after.error.as_deref()),
+                    (RunState::Cancelled, Some(NOT_APPROVED))
+                );
+                let cancelled = fx
+                    .announced()
+                    .iter()
+                    .filter(|r| r.id == run.id && r.state == RunState::Cancelled)
+                    .count();
+                assert_eq!(cancelled, 1, "expired once");
+            }
             Err(e) => panic!("{e:?}"),
         }
     }
@@ -5876,7 +5974,7 @@ async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
     ];
     let ids: Vec<ActionRunId> = records.iter().map(|record| record.run.id).collect();
     fx.store.insert_action_runs(&records).await.unwrap();
-    let syncs = fx.syncs();
+    let syncs = fx.synced().len();
     fx.events();
     fx.restart().await;
 
@@ -5954,7 +6052,7 @@ async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
     // Only the run that had handed a request over asked for a sync of its
     // resource: `items` syncs once, `notes` not at all.
     fx.manager.run_due().await;
-    assert_eq!(fx.syncs(), syncs + 1);
+    assert_eq!(fx.synced()[syncs..], ["items"]);
 
     // No claim was made for a run the start ended: their records are free
     // at once. The one awaiting a decision still holds its record, and a
@@ -5979,6 +6077,32 @@ async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
         ));
     }
     assert!(fx.server.posts().is_empty(), "nothing was sent again");
+}
+
+#[tokio::test]
+async fn a_restart_leaves_a_conflict_awaiting_a_decision_as_it_was_holding_its_record() {
+    let mut fx = fixture().await;
+    let conflict = fx.run_of("checked-note", "item-6").await;
+    fx.server.answer("GET", "/note", 200, "a newer version");
+    fx.approve(&conflict).await.unwrap();
+    fx.manager.settle_runs().await;
+    let before = read(&fx, &conflict).await;
+    assert_eq!(
+        (before.state, before.awaits_decision),
+        (RunState::Conflict, true)
+    );
+    fx.events();
+    fx.restart().await;
+    // Left as it was, and not announced.
+    assert_eq!(read(&fx, &conflict).await, before);
+    assert!(fx.announced().is_empty(), "nothing changed");
+    // Its claim was made again: a second start on its record is refused.
+    assert!(matches!(
+        fx.start("checked-note", &["item-6"], json!({"text": "again"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
+    assert!(fx.server.posts().is_empty(), "nothing was sent");
 }
 
 #[tokio::test]
@@ -6143,7 +6267,7 @@ async fn a_run_still_running_when_the_grace_ends_is_left_so_and_failed_at_the_ne
     );
     // The next start, as a daemon's would be: failed, and never sent again.
     // (The cut-off run's task still waits for its answer here, as it would
-    // in a daemon until its runtime went.)
+    // in a daemon until its async runtime went.)
     fx.manager = start(&fx.store, &fx.bus, &fx.setup).await;
     let ended = read(&fx, &run).await;
     assert_eq!(
@@ -6202,7 +6326,7 @@ async fn lingering(w: &Work) -> Vec<i32> {
 }
 
 /// The daemon's life around a command that would outlast it: its shutdown
-/// waits for the run within its grace, then leaves it `running`; its
+/// waits for the run within its grace, then leaves it `running`; its async
 /// runtime goes as the daemon's `main` lets it go, and the command's whole
 /// process group with it, the child it started included; the next start
 /// fails the run, saying the command may have run part way, and runs
@@ -6212,7 +6336,7 @@ fn a_command_cut_off_by_the_daemons_stop_leaves_no_process_and_fails_at_the_next
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("daemon.db");
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (root, id, guard) = runtime.block_on(async {
+    let (root, id, mut guard) = runtime.block_on(async {
         let w = work_on(Store::open(&db).await.unwrap()).await;
         w.records(vec![effort("effort-1", "linger", None, &w.project())])
             .await;
@@ -6242,6 +6366,9 @@ fn a_command_cut_off_by_the_daemons_stop_leaves_no_process_and_fails_at_the_next
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Gone: their pids may be another process's from now on, so a failure
+    // below signals nothing.
+    guard.0.clear();
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {

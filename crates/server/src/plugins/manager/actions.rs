@@ -319,9 +319,11 @@ impl PluginManager {
     ///
     /// Refused, in this order, with nothing approved: no such run
     /// (`UnknownRun`); a run that does not await a decision
-    /// (`NotApprovable`, [`ActionRun::approvable`]); a digest that is
-    /// missing or is not the run's plan's (`PlanChanged`); its plugin not
-    /// usable as for a sync (`Disabled`). The approval is recorded, saved
+    /// (`NotApprovable`, [`ActionRun::approvable`]); a run that has awaited
+    /// one for 24 hours, which is cancelled there as the sweep would cancel
+    /// it (`NotApprovable`, [`life::expired`]); a digest that is missing or
+    /// is not the run's plan's (`PlanChanged`); its plugin not usable as
+    /// for a sync (`Disabled`). The approval is recorded, saved
     /// and announced, and the answer is the run as it then is: `proposed`,
     /// approved, waiting for a place, a conflict approved again included.
     ///
@@ -341,7 +343,9 @@ impl PluginManager {
                 .action_run(run)
                 .await?
                 .ok_or(ManagerError::UnknownRun)?;
-            inner.may_approve(&record, plan_digest.as_deref())?;
+            inner
+                .may_approve(&mut record, plan_digest.as_deref())
+                .await?;
             record_approval(&mut record.run, inner.now());
             inner.store.save_action_run(&record).await?;
             carry_approved(&inner, &record.run);
@@ -393,7 +397,9 @@ impl PluginManager {
                 if chosen[..k].contains(&i) {
                     return Err(ManagerError::NotApprovable);
                 }
-                inner.may_approve(&records[i], Some(&approval.plan_digest))?;
+                inner
+                    .may_approve(&mut records[i], Some(&approval.plan_digest))
+                    .await?;
             }
             let now = inner.now();
             for &i in &chosen {
@@ -607,17 +613,26 @@ impl Inner {
     }
 
     /// Whether `record`'s run may be approved naming `plan_digest`, in this
-    /// order: it awaits a decision (`NotApprovable`), the digest is its
-    /// plan's (`PlanChanged`), and its plugin is usable (`Disabled`).
-    fn may_approve(
+    /// order: it awaits a decision (`NotApprovable`), it has not awaited
+    /// one for 24 hours by the manager's wall clock (`NotApprovable`), the
+    /// digest is its plan's (`PlanChanged`), and its plugin is usable
+    /// (`Disabled`). A run that has awaited a decision for 24 hours is
+    /// expired here, as the sweep would expire it ([`life::expire`]),
+    /// whether or not the sweep has come to it. The caller holds
+    /// `transitions` and read `record` under it.
+    async fn may_approve(
         &self,
-        record: &RunRecord,
+        record: &mut RunRecord,
         plan_digest: Option<&str>,
     ) -> Result<(), ManagerError> {
-        let run = &record.run;
-        if !run.approvable() {
+        if !record.run.approvable() {
             return Err(ManagerError::NotApprovable);
         }
+        if life::expired(&record.run, self.now()) {
+            life::expire(self, record).await;
+            return Err(ManagerError::NotApprovable);
+        }
+        let run = &record.run;
         if !names_the_plan(plan_digest, run.plan_digest.as_deref()) {
             return Err(ManagerError::PlanChanged);
         }

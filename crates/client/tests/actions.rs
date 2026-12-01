@@ -367,15 +367,20 @@ async fn the_daemon_stays_up_while_a_run_runs() {
         "a running run keeps the daemon up; daemon log:\n{}",
         log()
     );
+    // A client on the events stream again, so that the daemon does not go
+    // idle between the run's end and this test's reading of it.
+    let events = client.events(None).await.unwrap();
     let ended = until_ended(&client, slow.id).await;
     assert_eq!(
         (ended.state, ended.requests_sent),
         (RunState::Failed, 0),
         "{ended:?}"
     );
-    // Then, idle, it exits: its lockfile is gone.
+    drop(events);
+    // Then, idle, it exits: its lockfile is gone, which only "not found"
+    // says.
     let deadline = Instant::now() + PATIENCE;
-    while read_lockfile(home.path()).ok().flatten().is_some() {
+    while !matches!(read_lockfile(home.path()), Ok(None)) {
         assert!(
             Instant::now() < deadline,
             "the daemon did not exit once idle; daemon log:\n{}",
