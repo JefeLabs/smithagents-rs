@@ -19,6 +19,7 @@ pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
 pub mod filters_vm;
+pub mod install_vm;
 pub mod intent_vm;
 pub mod layout_store;
 pub mod limits_vm;

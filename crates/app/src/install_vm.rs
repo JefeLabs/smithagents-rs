@@ -1,0 +1,664 @@
+//! What an install, an upgrade, a reinstall or a restart of the daemon on a
+//! runtime on another machine says: the question a person answers before
+//! anything is changed there ([`confirm_texts`]), the steps the run shows
+//! while it runs ([`StepsVm`]), and what each ending says the run left
+//! ([`StepsVm::end`]).
+//!
+//! These are what a person says yes to and what they are told afterwards,
+//! so each is true of what
+//! [`run_install`](smithagents_client::remote::run_install) then does or
+//! did:
+//! - a question names what will be changed and where: Install's says where
+//!   the daemon is put and that it starts there; Upgrade's, Reinstall's and
+//!   Restart's that the daemon there stops and that agents working there are
+//!   cut off. No [`QuestionContext`] makes a question say less than the run
+//!   can do: where its fields contradict each other, it says the stronger
+//!   thing;
+//! - every ending says what the run left, and no more than is known;
+//! - Cancel is offered only while "Copy the daemon" runs, and
+//!   [`CANCELLED_TEXT`] is said only of a copy the cancel ended.
+//!
+//! A sentence the app already has is called from where it lives
+//! ([`remote_failure_text`], [`machine_text`], [`check_warnings`],
+//! [`elapsed_text`], [`size_text`], [`UPGRADE_HINT`], [`EDIT_ON_OPEN_TEXT`],
+//! [`CONNECTED_TEXT`]), never copied.
+//!
+//! Pure: no window, no thread and no reading of a clock (each instant is
+//! passed in), of the environment or of a file but the folder of this
+//! computer's bundles, which [`check_warnings`] reads through the context's
+//! [`BundleRoots`]. Nothing here logs: a text can hold the runtime's name,
+//! its destination, its folder as typed, a tool's version line and ssh's
+//! last line, which the app's log never holds.
+
+use std::time::Instant;
+
+use smithagents_client::remote::{
+    BundleRoots, DaemonFound, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError,
+    Step, StepNote,
+};
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
+use smithagents_core::text;
+
+use crate::check_vm::{
+    check_warnings, elapsed_text, machine_text, CHECK_LABEL, EDIT_ON_OPEN_TEXT, SSH_STEP,
+    UPGRADE_HINT,
+};
+use crate::workspace_vm::{remote_failure_text, size_text, CONNECTED_TEXT};
+use crate::workspaces::{DataPathChoice, SshRuntime};
+
+pub const COPY_STEP: &str = "Copy the daemon";
+pub const START_STEP: &str = "Start the daemon";
+pub const CONNECT_STEP: &str = "Connect";
+pub const UPGRADE_LABEL: &str = "Upgrade…";
+pub const RESTART_LABEL: &str = "Restart daemon…";
+pub const REINSTALL_LABEL: &str = "Reinstall daemon…";
+pub const TRY_AGAIN_LABEL: &str = "Try again";
+pub const CLOSE_LABEL: &str = "Close";
+/// The Copy row's text when a cancel ended the copy (W1).
+pub const CANCELLED_TEXT: &str = "Cancelled.";
+/// Over the run items of an app process that does not hold the app home's
+/// lock (S21).
+pub const RUNS_ELSEWHERE_TEXT: &str = "SmithAgents is already open on this computer. Install, \
+                                       upgrade, reinstall and restart in the window opened first.";
+/// The Copy row's done text when this app's daemon was there already.
+pub const ALREADY_INSTALLED_TEXT: &str = "Already installed";
+/// The Connect row's text when the shell it followed went (S20).
+pub const NOT_FOLLOWED_TEXT: &str = "Not followed: another Workspace was opened.";
+
+/// What follows "The daemon on <name> did not stop." (S11).
+const STOP_BY_HAND_TEXT: &str =
+    " To stop it by hand on that machine, see \"Switching and quitting\" in the Workspaces guide.";
+/// The most characters of ssh's last line, as the client keeps them.
+const LAST_LINE_CHARS: usize = 256;
+
+/// How a step stands. A running step's time is from `since`, an instant of
+/// GPUI's clock the caller passed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepState {
+    Pending,
+    Running {
+        text: Option<String>,
+        since: Instant,
+    },
+    Done(Option<String>),
+    Failed(String),
+}
+
+/// One row of the steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRowVm {
+    pub label: &'static str,
+    pub state: StepState,
+}
+
+/// The steps of a run, as shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepsVm {
+    pub title: String,
+    pub rows: Vec<StepRowVm>,
+    /// The check's Warning lines ([`check_warnings`]), and that the daemon
+    /// there did not answer.
+    pub warnings: Vec<String>,
+    /// Said once under the rows: the sign-in note after a first install.
+    pub note: Option<String>,
+    /// What the run left, once it has ended. None while it runs, after a
+    /// run that ended well, and after a start that copied and stopped
+    /// nothing.
+    pub ending: Option<String>,
+    pub try_again: bool,
+    /// Offered while "Copy the daemon" runs, never else.
+    pub cancel: bool,
+    pub ended: bool,
+    /// Whether the check found the daemon's program file there (this app's,
+    /// another version's, or one that cannot be used); None until the check
+    /// is done. An activation that failed puts a daemon back only where
+    /// there was one.
+    program_there: Option<bool>,
+    /// Whether "Copy the daemon" copied: the start is then the activation.
+    copied: bool,
+}
+
+/// What the steps' texts need: the runtime's shown name and values, whether it is the open
+/// Workspace's (S28), the bundles, the version.
+#[derive(Debug, Clone)]
+pub struct StepsContext {
+    pub name: String,
+    pub ssh: SshRuntime,
+    pub open: bool,
+    pub bundles: BundleRoots,
+    pub expected: DaemonVersion,
+}
+
+/// How the reconnected runtime stands, for the "Connect" row; `Left` when the shell it
+/// followed went (a switch, S20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectState {
+    Waiting(Option<String>),
+    Connected(Option<PathInUse>),
+    Stopped(String),
+    Left,
+}
+
+/// What a question says beyond its kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionContext {
+    /// The run before ended with DidNotAnswer (B3): the second question.
+    pub unanswered: bool,
+    /// The run will hold the open Workspace's link: that Workspace's shown name (W9).
+    pub holds_open: Option<String>,
+    /// The last check of this runtime, at its place as it is now (its
+    /// destination, SSH port and folder), found no program file there and
+    /// nothing running (S5): the root's record of it, which every other
+    /// ending of a check of it takes away (a program file or a daemon
+    /// running found there, a failure, no answer). Never set for a daemon
+    /// that runs. With `unanswered` (a daemon that
+    /// did not answer runs), it changes nothing.
+    pub none_there: bool,
+}
+
+/// `kind`'s steps (`InstallKind::steps`), then "Connect" when `connect`; all pending.
+pub fn steps_vm(kind: InstallKind, name: &str, connect: bool) -> StepsVm {
+    let mut rows: Vec<StepRowVm> = kind
+        .steps()
+        .iter()
+        .map(|step| StepRowVm {
+            label: step_label(*step),
+            state: StepState::Pending,
+        })
+        .collect();
+    if connect {
+        rows.push(StepRowVm {
+            label: CONNECT_STEP,
+            state: StepState::Pending,
+        });
+    }
+    StepsVm {
+        title: steps_title(kind, name),
+        rows,
+        warnings: Vec::new(),
+        note: None,
+        ending: None,
+        try_again: false,
+        cancel: false,
+        ended: false,
+        program_there: None,
+        copied: false,
+    }
+}
+
+/// "Installing on build box", "Upgrading the daemon on build box", …
+pub fn steps_title(kind: InstallKind, name: &str) -> String {
+    match kind {
+        InstallKind::Install => format!("Installing on {name}"),
+        InstallKind::Upgrade => format!("Upgrading the daemon on {name}"),
+        InstallKind::Reinstall => format!("Reinstalling the daemon on {name}"),
+        InstallKind::Restart => format!("Restarting the daemon on {name}"),
+    }
+}
+
+/// A step's row label.
+fn step_label(step: Step) -> &'static str {
+    match step {
+        Step::Ssh => SSH_STEP,
+        Step::Check => CHECK_LABEL,
+        Step::Copy => COPY_STEP,
+        Step::Start => START_STEP,
+    }
+}
+
+impl StepsVm {
+    /// One event; Check's done text is machine_text and its warnings join `warnings`; Progress is
+    /// "31 of 48 MB"; a Failed step's text is `step_failure_text`; `cancel` follows Copy.
+    ///
+    /// `Unanswered` adds its one line to `warnings`, once. A step this
+    /// run's rows do not have changes nothing.
+    pub fn apply(&mut self, context: &StepsContext, event: &InstallEvent, now: Instant) {
+        match event {
+            InstallEvent::Running(step) => {
+                self.set(
+                    *step,
+                    StepState::Running {
+                        text: None,
+                        since: now,
+                    },
+                );
+                self.cancel = *step == Step::Copy && self.state_mut(Step::Copy).is_some();
+            }
+            InstallEvent::Progress { done, total } => {
+                if let Some(StepState::Running { text, .. }) = self.state_mut(Step::Copy) {
+                    *text = Some(copy_progress_text(*done, *total));
+                }
+            }
+            InstallEvent::Done(step, note) => {
+                let text = match note {
+                    StepNote::None | StepNote::Started(_) => None,
+                    StepNote::Machine(check) => {
+                        self.program_there =
+                            Some(!matches!(check.check.daemon, DaemonFound::Missing));
+                        self.warnings.extend(check_warnings(
+                            &context.name,
+                            &context.ssh,
+                            context.open,
+                            check,
+                            &context.bundles,
+                            &context.expected,
+                        ));
+                        Some(machine_text(check))
+                    }
+                    StepNote::Copied { bytes } => {
+                        self.copied = true;
+                        Some(size_text(*bytes))
+                    }
+                    StepNote::AlreadyInstalled => Some(ALREADY_INSTALLED_TEXT.to_owned()),
+                };
+                self.set(*step, StepState::Done(text));
+                if *step == Step::Copy {
+                    self.cancel = false;
+                }
+            }
+            InstallEvent::Failed(step, error) => {
+                self.set(*step, StepState::Failed(step_failure_text(context, error)));
+                self.cancel = false;
+            }
+            InstallEvent::Unanswered => {
+                let line = format!(
+                    "The daemon on {} is running and did not answer, so its version is not known.",
+                    context.name
+                );
+                if !self.warnings.contains(&line) {
+                    self.warnings.push(line);
+                }
+            }
+        }
+    }
+
+    /// The run's end: `ended`; `try_again` for an Err but DidNotAnswer (whose second question the
+    /// root asks); `ending` per "Names and texts", the start's by W2; with `cancelled` and an
+    /// `Err((Step::Copy, _))` the Copy row reads CANCELLED_TEXT and the ending is the cancel's (W1).
+    ///
+    /// The failed step's row is set again from `result`, so the steps say
+    /// it even if its event was not told. `cancelled` is the caller's word
+    /// that a cancel ended the copy while it ran; a stop before the copy
+    /// (nothing was sent, so no copy ran for a cancel to end) keeps its own
+    /// texts all the same. At "Start the daemon":
+    /// - `DidNotStop`: nothing was replaced, and that daemon still runs;
+    /// - `CopyFailed` (the activation could not put the new daemon in
+    ///   place): the daemon that was there is back, where the check found
+    ///   its program file there; where it found none, there was none to put
+    ///   back, and what runs there now is not known;
+    /// - `DidNotStart` or `PortInUse`: after a copy, the new daemon is in
+    ///   place and not running; of a restart, the daemon was stopped and did
+    ///   not start again; of a start that copied and stopped nothing (an
+    ///   upgrade's restart of an older program reads as one: the steps do not
+    ///   tell its stop apart), none;
+    /// - anything else, SSH's own failure and an answer that could not be
+    ///   read among them: what runs there now is not known.
+    pub fn end(
+        &mut self,
+        context: &StepsContext,
+        kind: InstallKind,
+        result: &Result<DaemonInfo, (Step, RemoteError)>,
+        cancelled: bool,
+    ) {
+        self.ended = true;
+        self.cancel = false;
+        let Err((step, error)) = result else {
+            self.try_again = false;
+            self.ending = None;
+            return;
+        };
+        let name = context.name.as_str();
+        self.try_again = !matches!(error, RemoteError::DidNotAnswer);
+        if cancelled && *step == Step::Copy && !stops_before_the_copy(error) {
+            self.set(Step::Copy, StepState::Failed(CANCELLED_TEXT.to_owned()));
+            self.ending = Some(format!("The copy was cancelled. {}", copy_left_text(name)));
+            return;
+        }
+        self.set(*step, StepState::Failed(step_failure_text(context, error)));
+        self.ending = match step {
+            Step::Ssh | Step::Check => Some(nothing_changed_text(name)),
+            Step::Copy if stops_before_the_copy(error) => Some(nothing_changed_text(name)),
+            Step::Copy => Some(copy_left_text(name)),
+            Step::Start => self.start_ending(name, kind, error),
+        };
+    }
+
+    /// What a failed "Start the daemon" left (W2); see [`StepsVm::end`].
+    fn start_ending(&self, name: &str, kind: InstallKind, error: &RemoteError) -> Option<String> {
+        match error {
+            RemoteError::DidNotStop => Some(format!(
+                "Nothing was replaced on {name}: the daemon there did not stop, and still runs."
+            )),
+            RemoteError::CopyFailed { .. } if self.program_there == Some(true) => Some(format!(
+                "The new daemon could not be put in place on {name}; the daemon that was there is \
+                 back in its place."
+            )),
+            RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } if self.copied => Some(
+                format!("The new daemon is in place on {name}, and is not running."),
+            ),
+            RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. }
+                if kind == InstallKind::Restart =>
+            {
+                Some(format!(
+                    "The daemon on {name} was stopped and did not start again."
+                ))
+            }
+            RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } => None,
+            _ => Some(format!(
+                "What runs on {name} now is not known. Check the machine, on this runtime's row, \
+                 says what is there."
+            )),
+        }
+    }
+
+    /// The "Connect" row (no-op without one): waiting is running, its time
+    /// from the first wait; connected is done with [`connect_step_text`];
+    /// stopped is failed with its text; left is done with
+    /// [`NOT_FOLLOWED_TEXT`]. Each state takes the place of the one before.
+    pub fn connect(&mut self, state: ConnectState, now: Instant) {
+        let Some(row) = self.rows.iter_mut().find(|row| row.label == CONNECT_STEP) else {
+            return;
+        };
+        row.state = match state {
+            ConnectState::Waiting(text) => {
+                let since = match row.state {
+                    StepState::Running { since, .. } => since,
+                    _ => now,
+                };
+                StepState::Running { text, since }
+            }
+            ConnectState::Connected(path) => {
+                StepState::Done(Some(connect_step_text(path.as_ref())))
+            }
+            ConnectState::Stopped(text) => StepState::Failed(text),
+            ConnectState::Left => StepState::Done(Some(NOT_FOLLOWED_TEXT.to_owned())),
+        };
+    }
+
+    /// Once, after an install whose check found Claude Code.
+    pub fn finished_install(&mut self, destination: &str, claude_found: bool) {
+        if claude_found && self.note.is_none() {
+            self.note = Some(install_sign_in_note(destination));
+        }
+    }
+
+    /// Row `n`'s text at `now`: its state's text, and while it runs " · <time passed>".
+    ///
+    /// The time passed alone while it runs with no text; 0 s when `now` is
+    /// before it began; empty for a pending row, a row done with no text and
+    /// a row there is not.
+    pub fn row_text(&self, n: usize, now: Instant) -> String {
+        match self.rows.get(n).map(|row| &row.state) {
+            None | Some(StepState::Pending) | Some(StepState::Done(None)) => String::new(),
+            Some(StepState::Running { text, since }) => {
+                let passed = elapsed_text(now.saturating_duration_since(*since));
+                match text {
+                    Some(text) => format!("{text} · {passed}"),
+                    None => passed,
+                }
+            }
+            Some(StepState::Done(Some(text))) | Some(StepState::Failed(text)) => text.clone(),
+        }
+    }
+
+    /// "<label>: pending|running|done|failed[, <row_text>]".
+    ///
+    /// Empty for a row there is not.
+    pub fn row_label(&self, n: usize, now: Instant) -> String {
+        let Some(row) = self.rows.get(n) else {
+            return String::new();
+        };
+        let state = match row.state {
+            StepState::Pending => "pending",
+            StepState::Running { .. } => "running",
+            StepState::Done(_) => "done",
+            StepState::Failed(_) => "failed",
+        };
+        match self.row_text(n, now) {
+            text if text.is_empty() => format!("{}: {state}", row.label),
+            text => format!("{}: {state}, {text}", row.label),
+        }
+    }
+
+    fn state_mut(&mut self, step: Step) -> Option<&mut StepState> {
+        let label = step_label(step);
+        self.rows
+            .iter_mut()
+            .find(|row| row.label == label)
+            .map(|row| &mut row.state)
+    }
+
+    fn set(&mut self, step: Step, state: StepState) {
+        if let Some(row) = self.state_mut(step) {
+            *row = state;
+        }
+    }
+}
+
+/// A stop the check found before a byte was copied: the copy never ran.
+fn stops_before_the_copy(error: &RemoteError) -> bool {
+    matches!(
+        error,
+        RemoteError::NoTar
+            | RemoteError::NotWritable
+            | RemoteError::ForeignBin
+            | RemoteError::StrayInBin { .. }
+            | RemoteError::NoBundle { .. }
+            | RemoteError::BadBundle { .. }
+            | RemoteError::NoRoom { .. }
+            | RemoteError::CannotTellMounts
+    )
+}
+
+fn nothing_changed_text(name: &str) -> String {
+    format!("Nothing was changed on {name}.")
+}
+
+fn copy_left_text(name: &str) -> String {
+    format!(
+        "Nothing was stopped or replaced on {name}. A part of the copy may be left in the daemon's \
+         folder there; the next copy removes it."
+    )
+}
+
+/// remote_failure_text, then for DidNotStop the S11 sentence, for Older UPGRADE_HINT, and for a
+/// "with Edit…" sentence on the open runtime EDIT_ON_OPEN_TEXT.
+///
+/// The sentences that send the owner to the runtime's SSH fields are
+/// `ForeignBin`'s, `NotWritable`'s, `PortInUse`'s, `CannotTellMounts`'s
+/// (as the check's lines do) and that of a start that could not listen
+/// (`DidNotStart` saying "could not listen"), whose clause follows its
+/// sentence, before the daemon's line; never `StrayInBin`'s, whose advice is
+/// to remove the entries there. ssh's last line is read once more as one
+/// line of at most 256 characters (`text::line`), so a row holds no hidden
+/// character and no line break of it, whatever built the error.
+pub fn step_failure_text(context: &StepsContext, error: &RemoteError) -> String {
+    let name = context.name.as_str();
+    let destination = context.ssh.destination.as_str();
+    let error = cleaned(error);
+    let said = remote_failure_text(name, destination, &error);
+    let edit = if context.open { EDIT_ON_OPEN_TEXT } else { "" };
+    match &error {
+        RemoteError::DidNotStop => format!("{said}{STOP_BY_HAND_TEXT}"),
+        RemoteError::Older { .. } => format!("{said}{UPGRADE_HINT}"),
+        RemoteError::ForeignBin
+        | RemoteError::NotWritable
+        | RemoteError::PortInUse { .. }
+        | RemoteError::CannotTellMounts => format!("{said}{edit}"),
+        RemoteError::DidNotStart { .. } if context.open => {
+            // The sentence of a start that failed otherwise, its daemon's
+            // line left out: any other first line is "could not listen".
+            let plain = remote_failure_text(
+                name,
+                destination,
+                &RemoteError::DidNotStart {
+                    exit: None,
+                    log: Vec::new(),
+                },
+            );
+            match said.split_once('\n') {
+                Some((sentence, line)) if sentence != plain => {
+                    format!("{sentence}{EDIT_ON_OPEN_TEXT}\n{line}")
+                }
+                _ => said,
+            }
+        }
+        _ => said,
+    }
+}
+
+/// `error` with ssh's last line, and the copy's, read once more as one line
+/// of at most 256 characters. Every other variant is as it is.
+fn cleaned(error: &RemoteError) -> RemoteError {
+    match error {
+        RemoteError::SshFailed { last_line } => RemoteError::SshFailed {
+            last_line: text::line(last_line, LAST_LINE_CHARS),
+        },
+        RemoteError::ForwardFailed { last_line } => RemoteError::ForwardFailed {
+            last_line: text::line(last_line, LAST_LINE_CHARS),
+        },
+        RemoteError::CopyFailed { last_line } => RemoteError::CopyFailed {
+            last_line: text::line(last_line, LAST_LINE_CHARS),
+        },
+        other => other.clone(),
+    }
+}
+
+/// "Connect"'s done text for the path the reconnected link took: `None`
+/// (not said) [`CONNECTED_TEXT`]; "HTTPS, port 7443"; "SSH port-forward:
+/// port 7443 cannot be reached from this computer" when the HTTPS port
+/// could not be reached; "SSH port-forward" for any other reason, which the
+/// runtime's popover says. No host is said.
+pub fn connect_step_text(path: Option<&PathInUse>) -> String {
+    match path {
+        None => CONNECTED_TEXT.to_owned(),
+        Some(PathInUse::Https { port, .. }) => format!("HTTPS, port {port}"),
+        Some(PathInUse::PortForward(ForwardReason::Unreachable { port, .. })) => {
+            format!("SSH port-forward: port {port} cannot be reached from this computer")
+        }
+        Some(PathInUse::PortForward(_)) => "SSH port-forward".to_owned(),
+    }
+}
+
+/// "31 of 48 MB": the total as [`size_text`] says it, and the part copied
+/// in the same unit, rounded down, so it reads the total only once all of
+/// it is there and never more.
+pub fn copy_progress_text(done: u64, total: u64) -> String {
+    let total_text = size_text(total);
+    let unit = if total_text.ends_with(" GB") {
+        1_000_000_000
+    } else {
+        1_000_000
+    };
+    format!("{} of {total_text}", done.min(total) / unit)
+}
+
+/// title, text, confirm button: "Names and texts", with S5, S8, B3 and W9 by `context`.
+///
+/// Install's text says where the daemon is put and that it starts there
+/// (and, with HTTPS, where it listens and that it keeps running);
+/// Upgrade's and Reinstall's that the daemon there stops and the agents
+/// working there are cut off, or Install's where the last check of that
+/// place found no daemon (S5), unless the daemon did not answer: one that
+/// did not answer runs, and the stronger text is said. Restart's is its
+/// own. The second question (B3) begins with the daemon's not answering;
+/// a run that holds the open Workspace's link ends with what happens to
+/// this window (W9). `<folder>` and `<destination>` are the runtime's as
+/// typed.
+pub fn confirm_texts(
+    kind: InstallKind,
+    name: &str,
+    ssh: &SshRuntime,
+    context: &QuestionContext,
+) -> (String, String, &'static str) {
+    let (title, button) = match kind {
+        InstallKind::Install => (format!("Install the daemon on {name}?"), "Install"),
+        InstallKind::Upgrade => (format!("Upgrade the daemon on {name}?"), "Upgrade"),
+        InstallKind::Reinstall => (format!("Reinstall the daemon on {name}?"), "Reinstall"),
+        InstallKind::Restart => (format!("Restart the daemon on {name}?"), "Restart"),
+    };
+    let nothing_runs = context.none_there && !context.unanswered;
+    let what = match kind {
+        InstallKind::Install => install_text(ssh),
+        InstallKind::Upgrade | InstallKind::Reinstall if nothing_runs => install_text(ssh),
+        InstallKind::Upgrade | InstallKind::Reinstall => format!(
+            "The daemon there stops while it is replaced. Agents working on {name} are cut off \
+             mid-turn and show as dead until they get their next message."
+        ),
+        InstallKind::Restart => format!(
+            "The daemon there stops and starts again. Agents working on {name} are cut off \
+             mid-turn and show as dead until they get their next message."
+        ),
+    };
+    let mut text = String::new();
+    if context.unanswered {
+        text.push_str(&remote_failure_text(
+            name,
+            ssh.destination.as_str(),
+            &RemoteError::DidNotAnswer,
+        ));
+        text.push(' ');
+    }
+    text.push_str(&what);
+    if let Some(workspace) = &context.holds_open {
+        text.push_str(&format!(
+            " This window's chat tabs of {workspace} close, and this app connects to the daemon \
+             there again when the steps end."
+        ));
+    }
+    (title, text, button)
+}
+
+/// Install's text (S8): with HTTPS, where the daemon listens and that it
+/// keeps running.
+fn install_text(ssh: &SshRuntime) -> String {
+    let mut text = format!(
+        "SmithAgents puts its daemon in {} on {}, unless this app's is there already, and starts \
+         it there.",
+        ssh.home.as_str(),
+        ssh.destination.as_str()
+    );
+    if ssh.data_path == DataPathChoice::Auto {
+        let port = ssh.https_port;
+        if ssh.https_listen.is_unspecified() {
+            text.push_str(&format!(
+                " It listens on port {port} on every address there and keeps running after this \
+                 app quits."
+            ));
+        } else {
+            text.push_str(&format!(
+                " It listens on port {port} at {} there and keeps running after this app quits.",
+                ssh.https_listen
+            ));
+        }
+    }
+    text
+}
+
+/// The open runtime's banner headline while a run holds its link.
+pub fn held_text(title: &str) -> String {
+    format!("{title}: this app connects to the daemon there again when the steps end.")
+}
+
+/// After a first install, once, when Claude Code was found there.
+pub fn install_sign_in_note(destination: &str) -> String {
+    format!(
+        "SmithAgents does not check that Claude Code is signed in. To sign in: ssh {destination}, \
+         then run claude."
+    )
+}
+
+/// "Try again: Installing on build box".
+pub fn try_again_label(title: &str) -> String {
+    format!("{TRY_AGAIN_LABEL}: {title}")
+}
+
+/// "Cancel the copy to build box".
+pub fn cancel_copy_label(name: &str) -> String {
+    format!("Cancel the copy to {name}")
+}
+
+/// "Close: Installing on build box".
+pub fn close_label(title: &str) -> String {
+    format!("{CLOSE_LABEL}: {title}")
+}
