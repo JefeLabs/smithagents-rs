@@ -158,10 +158,14 @@ pub struct QuestionContext {
     /// nothing running (S5): the root's record of it, which every other
     /// ending of a check of it takes away (a program file or a daemon
     /// running found there, a failure, no answer). Never set for a daemon
-    /// that runs. With `unanswered` or `runs_now` (a daemon runs), it
-    /// changes nothing. The run a question that took Install's text for
-    /// this was answered with is asked with `Asked::nothing_runs` ([`asked`]),
-    /// so that it stops at the check if a daemon runs there after all.
+    /// that runs. With it, neither an Upgrade's question nor a Reinstall's
+    /// says that a daemon stops ([`confirm_texts`]): an Upgrade's takes
+    /// Install's text, and a Reinstall's its own sentence, that its daemon
+    /// is put there "in place of any that is there". With `unanswered` or
+    /// `runs_now` (a daemon runs), it changes nothing. The run such a
+    /// question was answered with is asked with `Asked::nothing_runs`
+    /// ([`asked`]), so that it stops at the check if a daemon runs there
+    /// after all.
     pub none_there: bool,
 }
 
