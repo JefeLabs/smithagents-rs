@@ -13,7 +13,9 @@
 //! kind of run; a copy that fails leaves the running daemon running; and
 //! each step is told once as running and once as ended, in order, nothing
 //! after a failure; a daemon that runs there and did not answer, in a run
-//! that goes on, is told once, right before the check is done.
+//! that goes on, is told once, right before the check is done; and a run
+//! whose question said that nothing ran there stops nothing when a daemon
+//! does.
 
 mod common;
 
@@ -119,9 +121,19 @@ fn sent<F: Future + Send>(future: F) -> F {
     future
 }
 
+/// What the owner was asked: `unanswered`, and whether the question said
+/// that nothing runs there.
+fn asked(unanswered: Unanswered, nothing_runs: bool) -> smithagents_client::remote::Asked {
+    smithagents_client::remote::Asked {
+        unanswered,
+        nothing_runs,
+    }
+}
+
 /// `run_install` of `kind` on `remote` for this build, with every event it
 /// told, in order: a daemon running there that does not answer is not
-/// stopped ([`Unanswered::Refuse`]).
+/// stopped ([`Unanswered::Refuse`]), and the question did not say that
+/// nothing runs there.
 async fn run(
     remote: &dyn Remote,
     kind: InstallKind,
@@ -138,13 +150,23 @@ async fn run_with(
     bundles: &BundleRoots,
     unanswered: Unanswered,
 ) -> (Result<DaemonInfo, (Step, RemoteError)>, Vec<InstallEvent>) {
+    run_asked(remote, kind, bundles, asked(unanswered, false)).await
+}
+
+/// [`run`], with all the owner was asked.
+async fn run_asked(
+    remote: &dyn Remote,
+    kind: InstallKind,
+    bundles: &BundleRoots,
+    asked: smithagents_client::remote::Asked,
+) -> (Result<DaemonInfo, (Step, RemoteError)>, Vec<InstallEvent>) {
     let events = Mutex::new(Vec::new());
     let answer = sent(run_install(
         remote,
         kind,
         bundles,
         &this(),
-        unanswered,
+        asked,
         &|event| events.lock().unwrap().push(event),
     ))
     .await;
@@ -1286,6 +1308,76 @@ async fn a_run_that_goes_on_past_a_daemon_that_did_not_answer_says_so() {
     }
 }
 
+/// A run whose question said that nothing runs there (an upgrade or a
+/// reinstall asked with Install's text, after a check that found no daemon)
+/// stops at the check when a daemon runs there, for every kind, whatever
+/// its program file and whatever it would answer: it is asked nothing, and
+/// nothing is copied, stopped or started. Where nothing runs, the run is
+/// the one it would have been.
+#[tokio::test]
+async fn a_run_asked_as_if_nothing_ran_there_stops_nothing_when_a_daemon_does() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    for kind in [Install, Upgrade, Reinstall, Restart] {
+        for daemon in [
+            DaemonFound::Missing,
+            DaemonFound::Unusable,
+            DaemonFound::Found(older()),
+            DaemonFound::Found(this()),
+        ] {
+            for unanswered in [Unanswered::Refuse, Unanswered::Proceed] {
+                for answer in [
+                    Ok(this()),
+                    Ok(older()),
+                    Ok(newer()),
+                    Err(RemoteError::NotAnswering { in_a_row: 1 }),
+                ] {
+                    let what = format!("{kind:?} {daemon:?} {unanswered:?} {answer:?}");
+                    let remote = remote_with(machine_check(daemon.clone(), Some(info(4242))));
+                    remote.answer_running(vec![answer]);
+                    let (ran, events) =
+                        run_asked(&*remote, kind, &bundles, asked(unanswered, true)).await;
+                    assert_eq!(ran, Err((Check, RemoteError::RunsThere)), "{what}");
+                    assert_eq!(
+                        events.last(),
+                        Some(&Failed(Check, RemoteError::RunsThere)),
+                        "{what}"
+                    );
+                    assert_eq!(remote.asked(), [Asked::CheckMachine], "{what}");
+                    assert_eq!(unanswered_told(&events), 0, "{what}");
+                    assert_told_in_order(&events, kind);
+                }
+            }
+        }
+    }
+
+    // Nothing runs there: the same run, events and calls as when the
+    // question did not say so.
+    for (kind, daemon) in [
+        (Install, DaemonFound::Missing),
+        (Upgrade, DaemonFound::Missing),
+        (Upgrade, DaemonFound::Found(older())),
+        (Reinstall, DaemonFound::Found(this())),
+        (Restart, DaemonFound::Found(this())),
+        (Restart, DaemonFound::Missing),
+    ] {
+        let what = format!("{kind:?} {daemon:?}");
+        let said_nothing = remote_with(machine_check(daemon.clone(), None));
+        let before = run_asked(
+            &*said_nothing,
+            kind,
+            &bundles,
+            asked(Unanswered::Refuse, false),
+        )
+        .await;
+        let said_none = remote_with(machine_check(daemon.clone(), None));
+        let after = run_asked(&*said_none, kind, &bundles, asked(Unanswered::Refuse, true)).await;
+        assert_eq!(after, before, "{what}");
+        assert_eq!(said_none.asked(), said_nothing.asked(), "{what}");
+        assert!(!said_none.asked().contains(&Asked::AskRunning), "{what}");
+        assert_told_in_order(&after.1, kind);
+    }
+}
+
 /// The question is asked only of a daemon that runs, and only when the
 /// check does not stop the run first.
 #[tokio::test]
@@ -1340,7 +1432,7 @@ async fn ssh_is_done_once_the_machine_answered() {
                 Install,
                 &bundles,
                 &this(),
-                Unanswered::Refuse,
+                asked(Unanswered::Refuse, false),
                 &|event| events.lock().unwrap().push(event),
             )
             .await

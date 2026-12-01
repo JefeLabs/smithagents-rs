@@ -348,6 +348,7 @@ pub fn logged_remote_error(error: &RemoteError) -> &'static str {
         }
         RemoteError::DidNotAnswer => "the daemon there did not answer",
         RemoteError::NoLocalRelay => "the relay on this computer could not be opened",
+        RemoteError::RunsThere => "a daemon runs there",
     }
 }
 

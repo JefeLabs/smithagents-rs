@@ -141,12 +141,13 @@ fn every_variant() -> Vec<RemoteError> {
         RemoteError::RunsWithoutProgram,
         RemoteError::DidNotAnswer,
         RemoteError::NoLocalRelay,
+        RemoteError::RunsThere,
     ]
 }
 
 /// How many variants `RemoteError` has: the last arm of `kind` plus one, so
 /// whoever adds an arm sees this.
-const VARIANTS: usize = 27;
+const VARIANTS: usize = 28;
 
 /// The variant's place in the enum: a match with no catch-all, so that a
 /// variant added later does not compile here until it is built above.
@@ -179,6 +180,7 @@ fn kind(error: &RemoteError) -> usize {
         RemoteError::RunsWithoutProgram => 24,
         RemoteError::DidNotAnswer => 25,
         RemoteError::NoLocalRelay => 26,
+        RemoteError::RunsThere => 27,
     }
 }
 

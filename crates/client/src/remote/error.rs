@@ -145,6 +145,11 @@ pub enum RemoteError {
     /// names no port and no path.
     #[error("the relay on this computer could not be opened")]
     NoLocalRelay,
+    /// A daemon runs there, and the owner's question said that nothing ran there
+    /// ([`super::Asked::nothing_runs`]): the run ended at the check, before that daemon was
+    /// asked anything and before anything was copied or stopped. Not retried.
+    #[error("a daemon runs there")]
+    RunsThere,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -363,6 +368,7 @@ mod tests {
             RemoteError::RunsWithoutProgram,
             RemoteError::DidNotAnswer,
             RemoteError::NoLocalRelay,
+            RemoteError::RunsThere,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -416,6 +422,7 @@ mod tests {
             RemoteError::RunsWithoutProgram,
             RemoteError::DidNotAnswer,
             RemoteError::NoLocalRelay,
+            RemoteError::RunsThere,
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

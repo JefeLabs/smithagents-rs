@@ -1417,6 +1417,7 @@ fn every_install_stop_has_its_sentence() {
         },
         RemoteError::CannotTellMounts,
         RemoteError::NoLocalRelay,
+        RemoteError::RunsThere,
     ] {
         let log = e.to_string();
         for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
@@ -1426,8 +1427,9 @@ fn every_install_stop_has_its_sentence() {
 }
 
 /// An install that finds a daemon running whose program is missing or
-/// cannot be used, and a daemon that does not answer what it is: each is
-/// said of the runtime by its name.
+/// cannot be used, a daemon that does not answer what it is, and a daemon
+/// running where the question said none ran: each is said of the runtime
+/// by its name.
 #[test]
 fn an_install_that_finds_a_daemon_running_says_how_to_replace_it() {
     assert_eq!(
@@ -1442,6 +1444,10 @@ fn an_install_that_finds_a_daemon_running_says_how_to_replace_it() {
     assert_eq!(
         remote_failure_text("build box", "dev@build.example", &RemoteError::DidNotAnswer),
         "The daemon on build box did not answer, so its version is not known."
+    );
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::RunsThere),
+        "A SmithAgents daemon is running on build box now."
     );
 }
 

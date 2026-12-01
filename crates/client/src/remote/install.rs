@@ -7,6 +7,9 @@
 //!   passed: the machine is checked first ([`Remote::check_machine`], which
 //!   changes nothing), and what would stop the run is asked of that check
 //!   before anything is copied;
+//! - a run whose question said that nothing runs there ([`Asked`]) stops
+//!   at the check when a daemon runs there, before that daemon is asked
+//!   anything or anything is stopped: no question said it would stop;
 //! - a daemon that runs there is asked what it is
 //!   ([`Remote::ask_running`]) before anything could stop it: one that
 //!   answers newer is never stopped, an install stops none, and one that
@@ -66,6 +69,17 @@ pub enum Unanswered {
     Refuse,
     /// It goes on: the owner said yes to a question that said it did not answer.
     Proceed,
+}
+
+/// What the owner was asked before this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asked {
+    /// What the run does with a daemon that runs there and does not answer.
+    pub unanswered: Unanswered,
+    /// The question said that nothing runs there, so nothing would be
+    /// stopped: a daemon found running there ends the run at the check
+    /// with `RunsThere`.
+    pub nothing_runs: bool,
 }
 
 /// The client's steps; the app adds "Connect" and "Add the repository".
@@ -167,14 +181,20 @@ pub fn install_stops(
 /// that fails `Ssh`, any other `Check`. Then the first of [`install_stops`]
 /// fails its step (`Check`, or `Copy`).
 ///
+/// Before those, when the owner's question said that nothing runs there
+/// (`asked.nothing_runs`) and the check finds a daemon running there (its
+/// lockfile), `Check` fails with `RunsThere`, for every kind: that daemon
+/// is asked nothing, and nothing is copied or stopped. With
+/// `nothing_runs` false, nothing of this applies.
+///
 /// When nothing of those stops the run and a daemon runs there (the
 /// check's lockfile), it is asked what it is ([`Remote::ask_running`],
 /// once) before `Check` is done. A failure of the question other than
 /// `NotAnswering` (SSH's own, the forward's, an answer that could not be
 /// read, `NoLocalRelay`) fails `Check` as itself, for every kind and
-/// whatever `unanswered` says: the daemon was never asked. Otherwise its
-/// answer (`asked`; it "did not answer" for `NotAnswering`) decides, in
-/// this order:
+/// whatever `asked.unanswered` says: the daemon was never asked. Otherwise
+/// its answer (in the rules below, `asked`; it "did not answer" for
+/// `NotAnswering`) decides, in this order:
 /// 1. `asked` newer than `expected`: `Check` fails with `Newer`, for every
 ///    kind, whatever the program file there is;
 /// 2. an install that copies (the file there is missing or cannot be
@@ -217,7 +237,7 @@ pub async fn run_install(
     kind: InstallKind,
     bundles: &BundleRoots,
     expected: &DaemonVersion,
-    unanswered: Unanswered,
+    asked: Asked,
     events: &(dyn Fn(InstallEvent) + Send + Sync),
 ) -> Result<DaemonInfo, (Step, RemoteError)> {
     events(InstallEvent::Running(Step::Ssh));
@@ -240,6 +260,11 @@ pub async fn run_install(
         }
     };
     connected();
+    // The question said that nothing runs there, and something does: no
+    // question said it would stop.
+    if asked.nothing_runs && check.check.running.is_some() {
+        return failed(events, Step::Check, RemoteError::RunsThere);
+    }
     let copy = match plan(&check, kind, bundles, expected) {
         Plan::Stopped {
             first: (Step::Check, error),
@@ -260,6 +285,7 @@ pub async fn run_install(
         Plan::Clear(copy) => copy,
     };
     let mut restart = kind == InstallKind::Restart;
+    let unanswered = asked.unanswered;
     if let Some(info) = &check.check.running {
         let asked = match remote.ask_running(info).await {
             Ok(version) => Some(version),

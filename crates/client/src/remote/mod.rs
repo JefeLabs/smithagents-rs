@@ -73,7 +73,7 @@ pub use config::{
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
 pub use install::{
-    install_stops, run_install, InstallEvent, InstallKind, Step, StepNote, Unanswered,
+    install_stops, run_install, Asked, InstallEvent, InstallKind, Step, StepNote, Unanswered,
 };
 pub use machine::{
     parse_machine, parse_tools, BinFolder, BinOthers, Machine, MachineCheck, Tool, ToolFound, Tools,

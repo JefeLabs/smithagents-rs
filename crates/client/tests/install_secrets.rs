@@ -24,7 +24,8 @@ mod common;
 use std::sync::Mutex;
 
 use smithagents_client::remote::{
-    run_install, BundleRoots, InstallEvent, InstallKind, Remote, RemoteError, SshRemote, Unanswered,
+    run_install, Asked, BundleRoots, InstallEvent, InstallKind, Remote, RemoteError, SshRemote,
+    Unanswered,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -65,7 +66,10 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
         InstallKind::Restart,
         &bundles,
         &DaemonVersion::this_build(),
-        Unanswered::Refuse,
+        Asked {
+            unanswered: Unanswered::Refuse,
+            nothing_runs: false,
+        },
         &tell,
     )
     .await
