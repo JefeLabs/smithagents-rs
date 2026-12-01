@@ -2029,7 +2029,16 @@ HTTPS through the host.
   (`could not read its version`), except for the command an agent
   provider's binding names: its plugin stays `ready`, because a program's
   version line can change without notice, and that must never stop every
-  agent.
+  agent. Every `--version` that checking or installing a plugin's command
+  runs (a command's; `node`'s, when an `npm:` spec is installed or
+  planned; and a placed mise's, under **Installing**) is given
+  `MISE_NOT_FOUND_AUTO_INSTALL=false`, `MISE_DISABLE_UPDATE_WARNING=1` and
+  `MISE_STATE_DIR=/dev/null/mise`, over any variable of the same name: a
+  command found through mise's shims is mise itself, and a shim whose
+  pinned version is not installed would otherwise begin to install it when
+  it is only asked its version. With the three, mise installs nothing,
+  writes nothing and asks the network for nothing. An install's own
+  `mise use` is not given them.
 - **State.** When a command is missing or too old, the plugin's state is
   `needs_setup`, naming the command, why, its `install_url` and `install`
   hints. Nothing runs until it is fixed. A manual sync checks again.
@@ -2037,9 +2046,75 @@ HTTPS through the host.
   `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use --global
   <spec>` for the command's `install.mise` entry (this installs the command
   and adds it to the user's global mise configuration, so it is on the user's
-  `PATH` as well). mise is never installed by the daemon; if it is missing the
-  answer is `mise_missing` with the page to install it from. One install runs
-  at a time, for at most 10 minutes. Only built-in plugins' commands can be
+  `PATH` as well). When the daemon finds no mise (the lookup above), the
+  same install installs mise first, for the daemon's user on this runtime:
+  one fixed version (`2026.11.9`), the release file for the daemon's own
+  kind of machine (macOS on Apple silicon or Intel; Linux on x86-64 or
+  ARM64, mise's static builds), downloaded over HTTPS from mise's GitHub
+  releases with no credential and no proxy into a
+  `.mise-<16 hex digits>.part` file in `~/.local/bin` (mode 0600), checked
+  against the SHA-256 mise published for it before it may run, then named
+  `~/.local/bin/mise` (mode 0755), where mise's own installer puts it, in
+  the home that `HOME` names, which the daemon's user must own, and proved
+  by its `--version` (run as every check is, see **Version**), whose first
+  version must be `2026.11.9`. The `.part` file is removed however the
+  install ends: only a daemon killed during an install of mise, or a file
+  system that refuses the removal, can leave one such hidden file in that
+  folder (mode 0600, or 0755 once its SHA-256 matched), and it is safe to
+  delete, since the daemon never lists or cleans the folder. The install
+  never asks for more rights than that user has, never runs a script,
+  never replaces anything already named `mise` there (one that appears
+  during the download included: the install then goes on with it when the
+  lookup accepts it), and reads or changes nothing else in `~/.local/bin`;
+  `~/.local` and `~/.local/bin` are made, mode 0755, only when they are
+  missing, and a folder already there is left as it is. Before it
+  downloads anything it refuses, with `mise_install_failed` and `mise could
+  not be written to ~/.local/bin (REASON); nothing was installed`: a `HOME`
+  that is not set, empty or relative, or that names something other than a
+  folder the daemon's user owns (`the daemon has no home folder`); anything
+  already named `mise` in `~/.local/bin` that the lookup does not accept,
+  whatever it is (`a file named mise is there that the daemon does not
+  run`); a home, `~/.local` or `~/.local/bin` that every user can write, or
+  a `~/.local` or `~/.local/bin` that a user other than the daemon's user
+  or root owns (`other users can write the home folder`, `other users can
+  write ~/.local` or `other users can write ~/.local/bin`, naming which); a
+  `~/.local` or `~/.local/bin` that is not a folder (`a file system
+  error`); and a folder it must write in that the daemon's user may not
+  write, or a read-only file system (`permission denied`). Writing can
+  still fail during the install (`no space left`, for a full disk or a
+  quota). The download checks GitHub's certificate against the system's
+  own certificates, so a machine or container without them cannot download
+  mise (`the connection failed`). A placed mise that does not prove itself
+  answers one of three: `mise 2026.11.9 was written to ~/.local/bin but
+  does not run on this runtime, so it was removed; nothing was installed`;
+  `mise 2026.11.9 was written to ~/.local/bin, but the file there now is
+  not the one SmithAgents placed, so it was left as it is; nothing was
+  installed`; or `mise 2026.11.9 was written to ~/.local/bin but does not
+  run on this runtime, and it could not be removed; remove
+  ~/.local/bin/mise before installing again`. Then, for an `npm:` spec
+  (the feedback plugin's `agent-browser`), when the lookup finds no `node`
+  of 18 or newer (one whose version cannot be read does not count),
+  `mise use --global node@lts` runs before the command's spec, so that the
+  program can run: mise installs an npm package without Node.js, but the
+  program it installs runs on `node`, which mise's shims supply once
+  Node.js is in the global configuration. On a Linux machine without glibc
+  (Alpine and other musl-only systems) mise runs, its Linux builds being
+  static, but the Node.js that `node@lts` installs may not, and then
+  neither does a program from an `npm:` package. The order is always mise,
+  Node.js, the command; mise and Node.js stay installed if a later step
+  fails. `mise_missing` answers only when no mise is found and SmithAgents
+  has no mise for this kind of machine, or on a daemon started with
+  `SMITHAGENTS_NO_MISE_INSTALL` set to `1` (see **Lookup**), which neither
+  looks mise up nor installs it: the variable can only take installing
+  away, never say where mise comes from. One install runs at a time:
+  mise's download for at most 10 minutes and the size of its release file,
+  Node.js's install and the command's for at most 10 minutes each, so one
+  install can take up to 30 minutes, plus its version checks (10 seconds
+  each), and the daemon does not stop for being idle while it runs. The
+  pinned mise is raised only by a reviewed change of `MISE_VERSION` and
+  `MISE_RELEASES` (`crates/plugin-host/src/mise.rs`), copied from mise's
+  release page; nothing is fetched at run time to decide what is trusted.
+  Only built-in plugins' commands can be
   installed. While a daemon flag gives the command `claude`, `agy` or
   `codex` (its file, or another name), whichever plugin declares it, its
   install is refused with `command_overridden` before mise is looked for:
@@ -2057,6 +2132,43 @@ HTTPS through the host.
   An installed plugin that declares `[provides.agent]` does not load at all:
   `plugin.toml is not valid here: an installed plugin cannot provide agent
   programs until approving a third party's commands is built`.
+
+**What an install installs, named before and after.**
+`GET /v1/plugins/{id}/commands/{name}/install` answers what a `POST` would
+install now, in order, each item only when it would be installed (the
+command's own always is): where no mise is found,
+`{"will_install": [{"name": "mise", "version": "2026.11.9", "place":
+"~/.local/bin/mise"}, {"name": "Claude Code", "spec": "claude"}]}` for
+Claude Code; and for `agent-browser` where no `node` of 18 or newer is
+found, `{"name": "Node.js", "spec": "node@lts"}` before
+`{"name": "agent-browser", "spec": "npm:agent-browser"}`. It installs
+nothing and runs no program but `node --version` (for an `npm:` spec,
+when a `node` is found); it makes no folder, writes nothing and sets no
+mode. It answers the `POST`'s refusals that come before anything is
+installed (`plugin_not_found`, `not_allowed`, `command_not_found`,
+`no_installer`, `command_overridden`, `mise_missing`) and, where mise
+would be installed, everything the `POST` would refuse before it asks the
+network (the list under **Installing**, each a 502 `mise_install_failed`
+with the `POST`'s sentence; whether the daemon's user may write a folder
+is asked of the system, without writing). No space left, a quota and what
+a sandbox refuses are known only to the install. It takes no lock, so it
+never answers `install_in_progress`: a `POST` after it still can, and
+what the `POST` installs is decided again when it runs. A caller that
+gives up does not cancel its `node --version`, which ends at its own 10
+seconds. The `POST` answers
+`{"plugin": <the plugin's status>, "installed": [...]}`, its items in the
+same shape: `installed` names what mise installed, and whether the
+command itself now runs is the plugin's status in the same answer
+(checked again after `mise use`). The install did not make the command
+usable when that status is `needs_setup` and names the command; any other
+status that is not `ready` (such as a plugin that is turned off, or one
+that waits for a sign-in or a setting) says why the plugin does not run
+although the command was installed. A failure's message names what was
+installed before it (`… Installed before it failed: mise 2026.11.9.`).
+The `POST` may take up to 30 minutes, plus its version checks; a client
+that loses the answer has not seen the install fail: it goes on in the
+daemon, a `POST` meanwhile answers `install_in_progress`, and the
+plugin's status tells the outcome.
 
 **Commands the daemon's own code runs.** A built-in plugin whose behaviour is
 daemon code (today the [feedback plugin](#the-feedback-plugin)) has its
@@ -2214,7 +2326,10 @@ agent's environment uses (see [the agent's
 environment](#the-agents-environment), under [secrets](#secrets)), held
 equal by a test. An Install through the route
 (`POST /v1/plugins/claude-code/commands/claude/install`, and the same for
-`agy` and `codex`) runs `mise use --global claude` (or `agy`, or `codex`).
+`agy` and `codex`) installs mise first when the daemon finds none (see
+[commands](#commands)), then runs `mise use --global claude` (or `agy`, or
+`codex`): mise's own name for the program, a native program that needs no
+Node.js. The route's `GET` names beforehand what it would install.
 Running an agent with agy or Codex, and choosing an agent's program, are
 planned.
 
@@ -2335,7 +2450,8 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/plugins/{id}/resources/{kind}/sync` | Queues a run of one resource now. |
 | `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=&sort=&filter=&parent=` | One page of stored items, as `{"items": [...], "next": <token or null>}` (below). |
 | `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
-| `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
+| `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above), and mise first, and Node.js for an `npm:` spec, when they are missing; its answer is `{"plugin": <the plugin's status>, "installed": [...]}`. |
+| `GET /v1/plugins/{id}/commands/{name}/install` | What a `POST` would install now, in order: `{"will_install": [...]}` (see [commands](#commands)); installs nothing and writes nothing; refuses what the `POST` would refuse before it asks the network. |
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 | `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
 | `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the daemon's machine, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
@@ -2406,11 +2522,26 @@ whose stored state could not be read), `sync_in_progress` (409, that
 resource is syncing now), `plugin_not_ready` (409, a sync of an enabled
 plugin that cannot run now: settings missing or invalid, `failed`,
 `load_failed`, or commands that need approval; the message says why),
-`install_in_progress` (409), `mise_missing` (409), `command_overridden`
+`install_in_progress` (409), `mise_missing` (409, no mise was found and
+SmithAgents has no mise for this kind of machine, the message naming the
+kind of machine and mise's install page; or the daemon was started with
+`SMITHAGENTS_NO_MISE_INSTALL=1`, which neither looks mise up nor installs
+it, the message that switch's sentence under **Lookup** in
+[commands](#commands)), `mise_install_failed` (502, mise could not be
+downloaded, did not match its SHA-256, could not be written to
+`~/.local/bin`, or was written there but did not prove that it runs; each
+message a fixed sentence that quotes nothing the server sent or mise
+printed and ends `nothing was installed`, except the one that asks to
+remove `~/.local/bin/mise`; the `GET` answers it too, for what the `POST`
+would refuse before it asks the network), `command_overridden`
 (409, a daemon flag gives the command's file or another name: `this daemon
 was started with FLAG, so it runs that file; an install would not change
 what runs`); `install_failed` (502,
-mise failed or timed out); `command_failed` (502, a command-line program the
+mise failed or timed out, or could not install Node.js first: `mise could
+not install Node.js (exit status N), so LABEL was not installed`, with
+`no exit status` or `it did not finish within 10 minutes` in its
+parentheses when it has none or timed out);
+`command_failed` (502, a command-line program the
 daemon ran for a built-in plugin failed; a fixed sentence with an exit status
 at most); `internal` (500; also a listing that the daemon's own checks
 allowed and its store refused, which is a fault of the daemon, logged as
@@ -2960,6 +3091,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: a push | 120 seconds |
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
+| An install: mise's download; Node.js's install; the command's install | 10 minutes and at most the size of mise's release file; 10 minutes; 10 minutes |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
 binary megabytes, as in this table.
