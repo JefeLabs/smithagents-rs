@@ -11,9 +11,12 @@
 //! - a question names what will be changed and where: Install's says where
 //!   the daemon is put and that it starts there; Upgrade's, Reinstall's and
 //!   Restart's that the daemon there stops and that agents working there are
-//!   cut off. No [`QuestionContext`] makes a question say less than the run
-//!   can do: where its fields contradict each other, it says the stronger
-//!   thing;
+//!   cut off; and every one what every start does (where the daemon listens,
+//!   and that it keeps running after this app quits). No
+//!   [`QuestionContext`] makes a question say less than the run can do:
+//!   where its fields contradict each other, it says the stronger thing,
+//!   and a run asked as if nothing ran there stops nothing when something
+//!   does (the library's [`Asked`](smithagents_client::remote::Asked));
 //! - every ending says what the run left, and no more than is known;
 //! - Cancel is offered only while "Copy the daemon" runs, and
 //!   [`CANCELLED_TEXT`] is said only of a copy the cancel ended.
@@ -33,14 +36,12 @@
 use std::time::Instant;
 
 use smithagents_client::remote::{
-    BundleRoots, DaemonFound, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError,
-    Step, StepNote,
+    BundleRoots, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError, Step, StepNote,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
-use smithagents_core::text;
 
 use crate::check_vm::{
-    check_warnings, elapsed_text, machine_text, CHECK_LABEL, EDIT_ON_OPEN_TEXT, SSH_STEP,
+    check_warnings, cleaned, elapsed_text, machine_text, CHECK_LABEL, EDIT_ON_OPEN_TEXT, SSH_STEP,
     UPGRADE_HINT,
 };
 use crate::workspace_vm::{remote_failure_text, size_text, CONNECTED_TEXT};
@@ -68,8 +69,6 @@ pub const NOT_FOLLOWED_TEXT: &str = "Not followed: another Workspace was opened.
 /// What follows "The daemon on <name> did not stop." (S11).
 const STOP_BY_HAND_TEXT: &str =
     " To stop it by hand on that machine, see \"Switching and quitting\" in the Workspaces guide.";
-/// The most characters of ssh's last line, as the client keeps them.
-const LAST_LINE_CHARS: usize = 256;
 
 /// How a step stands. A running step's time is from `since`, an instant of
 /// GPUI's clock the caller passed in.
@@ -109,11 +108,12 @@ pub struct StepsVm {
     /// Offered while "Copy the daemon" runs, never else.
     pub cancel: bool,
     pub ended: bool,
-    /// Whether the check found the daemon's program file there (this app's,
-    /// another version's, or one that cannot be used); None until the check
-    /// is done. An activation that failed puts a daemon back only where
-    /// there was one.
-    program_there: Option<bool>,
+    /// Whether a daemon was running there at the check (its lockfile): only
+    /// then can a start have stopped one.
+    ran_at_check: bool,
+    /// Whether the run told that the daemon there did not answer: it then
+    /// went on without stopping it, but for a restart and an activation.
+    unanswered: bool,
     /// Whether "Copy the daemon" copied: the start is then the activation.
     copied: bool,
 }
@@ -144,6 +144,11 @@ pub enum ConnectState {
 pub struct QuestionContext {
     /// The run before ended with DidNotAnswer (B3): the second question.
     pub unanswered: bool,
+    /// The run before ended with RunsThere: a daemon runs there although
+    /// the question before said none did. The question says so first, and
+    /// says the kind's own text that the daemon there stops, whatever
+    /// `none_there` says.
+    pub runs_now: bool,
     /// The run will hold the open Workspace's link: that Workspace's shown name (W9).
     pub holds_open: Option<String>,
     /// The last check of this runtime, at its place as it is now (its
@@ -151,8 +156,10 @@ pub struct QuestionContext {
     /// nothing running (S5): the root's record of it, which every other
     /// ending of a check of it takes away (a program file or a daemon
     /// running found there, a failure, no answer). Never set for a daemon
-    /// that runs. With `unanswered` (a daemon that
-    /// did not answer runs), it changes nothing.
+    /// that runs. With `unanswered` or `runs_now` (a daemon runs), it
+    /// changes nothing. The root runs a question that took Install's text
+    /// for this with `Asked::nothing_runs`, so that the run stops at the
+    /// check if a daemon runs there after all.
     pub none_there: bool,
 }
 
@@ -181,7 +188,8 @@ pub fn steps_vm(kind: InstallKind, name: &str, connect: bool) -> StepsVm {
         try_again: false,
         cancel: false,
         ended: false,
-        program_there: None,
+        ran_at_check: false,
+        unanswered: false,
         copied: false,
     }
 }
@@ -233,8 +241,7 @@ impl StepsVm {
                 let text = match note {
                     StepNote::None | StepNote::Started(_) => None,
                     StepNote::Machine(check) => {
-                        self.program_there =
-                            Some(!matches!(check.check.daemon, DaemonFound::Missing));
+                        self.ran_at_check = check.check.running.is_some();
                         self.warnings.extend(check_warnings(
                             &context.name,
                             &context.ssh,
@@ -261,6 +268,7 @@ impl StepsVm {
                 self.cancel = false;
             }
             InstallEvent::Unanswered => {
+                self.unanswered = true;
                 let line = format!(
                     "The daemon on {} is running and did not answer, so its version is not known.",
                     context.name
@@ -276,21 +284,22 @@ impl StepsVm {
     /// root asks); `ending` per "Names and texts", the start's by W2; with `cancelled` and an
     /// `Err((Step::Copy, _))` the Copy row reads CANCELLED_TEXT and the ending is the cancel's (W1).
     ///
-    /// The failed step's row is set again from `result`, so the steps say
-    /// it even if its event was not told. `cancelled` is the caller's word
-    /// that a cancel ended the copy while it ran; a stop before the copy
-    /// (nothing was sent, so no copy ran for a cancel to end) keeps its own
-    /// texts all the same. At "Start the daemon":
+    /// `RunsThere`, like `DidNotAnswer`, has no `try_again`: the root asks
+    /// its question again. The failed step's row is set again from
+    /// `result`, so the steps say it even if its event was not told.
+    /// `cancelled` is the caller's word that a cancel ended the copy while
+    /// it ran; a stop before the copy (nothing was sent, so no copy ran for
+    /// a cancel to end) keeps its own texts all the same. At "Start the
+    /// daemon", by whether a daemon was running there at the check:
     /// - `DidNotStop`: nothing was replaced, and that daemon still runs;
     /// - `CopyFailed` (the activation could not put the new daemon in
-    ///   place): the daemon that was there is back, where the check found
-    ///   its program file there; where it found none, there was none to put
-    ///   back, and what runs there now is not known;
+    ///   place): with a daemon that ran, it was stopped, and whether it runs
+    ///   again is not known; with none, what runs there now is not known;
     /// - `DidNotStart` or `PortInUse`: after a copy, the new daemon is in
-    ///   place and not running; of a restart, the daemon was stopped and did
-    ///   not start again; of a start that copied and stopped nothing (an
-    ///   upgrade's restart of an older program reads as one: the steps do not
-    ///   tell its stop apart), none;
+    ///   place and not running; of a restart, and of an upgrade that copied
+    ///   nothing and restarted the older daemon that answered (a daemon ran,
+    ///   and none went unanswered), the daemon was stopped and did not start
+    ///   again; where none ran, or of a start that stopped nothing, none;
     /// - anything else, SSH's own failure and an answer that could not be
     ///   read among them: what runs there now is not known.
     pub fn end(
@@ -308,7 +317,7 @@ impl StepsVm {
             return;
         };
         let name = context.name.as_str();
-        self.try_again = !matches!(error, RemoteError::DidNotAnswer);
+        self.try_again = !matches!(error, RemoteError::DidNotAnswer | RemoteError::RunsThere);
         if cancelled && *step == Step::Copy && !stops_before_the_copy(error) {
             self.set(Step::Copy, StepState::Failed(CANCELLED_TEXT.to_owned()));
             self.ending = Some(format!("The copy was cancelled. {}", copy_left_text(name)));
@@ -323,31 +332,42 @@ impl StepsVm {
         };
     }
 
-    /// What a failed "Start the daemon" left (W2); see [`StepsVm::end`].
+    /// What a failed "Start the daemon" left (W2, as the coordinator
+    /// narrowed it); see [`StepsVm::end`].
     fn start_ending(&self, name: &str, kind: InstallKind, error: &RemoteError) -> Option<String> {
+        let not_known = || {
+            format!(
+                "What runs on {name} now is not known. Check the machine, on this runtime's row, \
+                 says what is there."
+            )
+        };
+        // The start stopped the daemon that ran there: a restart does, and
+        // so does an upgrade that copied nothing beside an older daemon
+        // that answered (a plain start stops nothing).
+        let stopped_one = self.ran_at_check
+            && match kind {
+                InstallKind::Restart => true,
+                InstallKind::Upgrade => !self.copied && !self.unanswered,
+                InstallKind::Install | InstallKind::Reinstall => false,
+            };
         match error {
             RemoteError::DidNotStop => Some(format!(
                 "Nothing was replaced on {name}: the daemon there did not stop, and still runs."
             )),
-            RemoteError::CopyFailed { .. } if self.program_there == Some(true) => Some(format!(
-                "The new daemon could not be put in place on {name}; the daemon that was there is \
-                 back in its place."
+            RemoteError::CopyFailed { .. } if self.ran_at_check => Some(format!(
+                "The new daemon could not be put in place on {name}. The daemon that ran there was \
+                 stopped, and whether it runs again is not known. Check the machine, on this \
+                 runtime's row, says what is there."
             )),
+            RemoteError::CopyFailed { .. } => Some(not_known()),
             RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } if self.copied => Some(
                 format!("The new daemon is in place on {name}, and is not running."),
             ),
-            RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. }
-                if kind == InstallKind::Restart =>
-            {
-                Some(format!(
-                    "The daemon on {name} was stopped and did not start again."
-                ))
-            }
+            RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } if stopped_one => Some(
+                format!("The daemon on {name} was stopped and did not start again."),
+            ),
             RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } => None,
-            _ => Some(format!(
-                "What runs on {name} now is not known. Check the machine, on this runtime's row, \
-                 says what is there."
-            )),
+            _ => Some(not_known()),
         }
     }
 
@@ -457,7 +477,7 @@ fn nothing_changed_text(name: &str) -> String {
 fn copy_left_text(name: &str) -> String {
     format!(
         "Nothing was stopped or replaced on {name}. A part of the copy may be left in the daemon's \
-         folder there; the next copy removes it."
+         folder there; the next copy tries to remove it first."
     )
 }
 
@@ -469,9 +489,9 @@ fn copy_left_text(name: &str) -> String {
 /// (as the check's lines do) and that of a start that could not listen
 /// (`DidNotStart` saying "could not listen"), whose clause follows its
 /// sentence, before the daemon's line; never `StrayInBin`'s, whose advice is
-/// to remove the entries there. ssh's last line is read once more as one
-/// line of at most 256 characters (`text::line`), so a row holds no hidden
-/// character and no line break of it, whatever built the error.
+/// to remove the entries there. ssh's last line and the copy's are read
+/// once more ([`cleaned`], as the check's lines are), so a row holds no
+/// hidden character and no line break of them, whatever built the error.
 pub fn step_failure_text(context: &StepsContext, error: &RemoteError) -> String {
     let name = context.name.as_str();
     let destination = context.ssh.destination.as_str();
@@ -507,23 +527,6 @@ pub fn step_failure_text(context: &StepsContext, error: &RemoteError) -> String 
     }
 }
 
-/// `error` with ssh's last line, and the copy's, read once more as one line
-/// of at most 256 characters. Every other variant is as it is.
-fn cleaned(error: &RemoteError) -> RemoteError {
-    match error {
-        RemoteError::SshFailed { last_line } => RemoteError::SshFailed {
-            last_line: text::line(last_line, LAST_LINE_CHARS),
-        },
-        RemoteError::ForwardFailed { last_line } => RemoteError::ForwardFailed {
-            last_line: text::line(last_line, LAST_LINE_CHARS),
-        },
-        RemoteError::CopyFailed { last_line } => RemoteError::CopyFailed {
-            last_line: text::line(last_line, LAST_LINE_CHARS),
-        },
-        other => other.clone(),
-    }
-}
-
 /// "Connect"'s done text for the path the reconnected link took: `None`
 /// (not said) [`CONNECTED_TEXT`]; "HTTPS, port 7443"; "SSH port-forward:
 /// port 7443 cannot be reached from this computer" when the HTTPS port
@@ -541,8 +544,7 @@ pub fn connect_step_text(path: Option<&PathInUse>) -> String {
 }
 
 /// "31 of 48 MB": the total as [`size_text`] says it, and the part copied
-/// in the same unit, rounded down, so it reads the total only once all of
-/// it is there and never more.
+/// in the same unit, rounded down, so it never reads above the total.
 pub fn copy_progress_text(done: u64, total: u64) -> String {
     let total_text = size_text(total);
     let unit = if total_text.ends_with(" GB") {
@@ -555,16 +557,23 @@ pub fn copy_progress_text(done: u64, total: u64) -> String {
 
 /// title, text, confirm button: "Names and texts", with S5, S8, B3 and W9 by `context`.
 ///
-/// Install's text says where the daemon is put and that it starts there
-/// (and, with HTTPS, where it listens and that it keeps running);
-/// Upgrade's and Reinstall's that the daemon there stops and the agents
-/// working there are cut off, or Install's where the last check of that
-/// place found no daemon (S5), unless the daemon did not answer: one that
-/// did not answer runs, and the stronger text is said. Restart's is its
-/// own. The second question (B3) begins with the daemon's not answering;
-/// a run that holds the open Workspace's link ends with what happens to
-/// this window (W9). `<folder>` and `<destination>` are the runtime's as
-/// typed.
+/// The text, in this order:
+/// - with `runs_now`, that a daemon is running there now (the sentence of
+///   `RunsThere`), then with `unanswered` that it did not answer (B3);
+/// - the kind's own: Install's says where the daemon is put and that it
+///   starts there; Upgrade's and Reinstall's that the daemon there stops
+///   and the agents working there are cut off, or Install's where the last
+///   check of that place found no daemon (S5), unless a daemon is said to
+///   run (`unanswered`, `runs_now`): the stronger text is then said.
+///   Restart's is its own;
+/// - what every start does, whatever the kind (every start, activation and
+///   restart passes the same options): with HTTPS, where the daemon
+///   listens and that it keeps running after this app quits; with the SSH
+///   port-forward only, that it keeps running;
+/// - for a run that holds the open Workspace's link, what happens to this
+///   window (W9).
+///
+/// `<folder>` and `<destination>` are the runtime's as typed.
 pub fn confirm_texts(
     kind: InstallKind,
     name: &str,
@@ -577,7 +586,8 @@ pub fn confirm_texts(
         InstallKind::Reinstall => (format!("Reinstall the daemon on {name}?"), "Reinstall"),
         InstallKind::Restart => (format!("Restart the daemon on {name}?"), "Restart"),
     };
-    let nothing_runs = context.none_there && !context.unanswered;
+    let destination = ssh.destination.as_str();
+    let nothing_runs = context.none_there && !context.unanswered && !context.runs_now;
     let what = match kind {
         InstallKind::Install => install_text(ssh),
         InstallKind::Upgrade | InstallKind::Reinstall if nothing_runs => install_text(ssh),
@@ -591,15 +601,24 @@ pub fn confirm_texts(
         ),
     };
     let mut text = String::new();
+    if context.runs_now {
+        text.push_str(&remote_failure_text(
+            name,
+            destination,
+            &RemoteError::RunsThere,
+        ));
+        text.push(' ');
+    }
     if context.unanswered {
         text.push_str(&remote_failure_text(
             name,
-            ssh.destination.as_str(),
+            destination,
             &RemoteError::DidNotAnswer,
         ));
         text.push(' ');
     }
     text.push_str(&what);
+    text.push_str(&keeps_running_text(ssh));
     if let Some(workspace) = &context.holds_open {
         text.push_str(&format!(
             " This window's chat tabs of {workspace} close, and this app connects to the daemon \
@@ -609,30 +628,33 @@ pub fn confirm_texts(
     (title, text, button)
 }
 
-/// Install's text (S8): with HTTPS, where the daemon listens and that it
-/// keeps running.
+/// Install's own text: where the daemon is put, and that it starts there.
 fn install_text(ssh: &SshRuntime) -> String {
-    let mut text = format!(
+    format!(
         "SmithAgents puts its daemon in {} on {}, unless this app's is there already, and starts \
          it there.",
         ssh.home.as_str(),
         ssh.destination.as_str()
-    );
-    if ssh.data_path == DataPathChoice::Auto {
-        let port = ssh.https_port;
-        if ssh.https_listen.is_unspecified() {
-            text.push_str(&format!(
-                " It listens on port {port} on every address there and keeps running after this \
-                 app quits."
-            ));
-        } else {
-            text.push_str(&format!(
-                " It listens on port {port} at {} there and keeps running after this app quits.",
-                ssh.https_listen
-            ));
-        }
+    )
+}
+
+/// What every start does (S8, given to every question): with HTTPS, where
+/// the daemon listens (every address for 0.0.0.0 and ::, else the address)
+/// and that it keeps running after this app quits; with the SSH
+/// port-forward only, that it keeps running.
+fn keeps_running_text(ssh: &SshRuntime) -> String {
+    let port = ssh.https_port;
+    match ssh.data_path {
+        DataPathChoice::Auto if ssh.https_listen.is_unspecified() => format!(
+            " It listens on port {port} on every address there and keeps running after this app \
+             quits."
+        ),
+        DataPathChoice::Auto => format!(
+            " It listens on port {port} at {} there and keeps running after this app quits.",
+            ssh.https_listen
+        ),
+        DataPathChoice::PortForward => " It keeps running after this app quits.".to_owned(),
     }
-    text
 }
 
 /// The open runtime's banner headline while a run holds its link.

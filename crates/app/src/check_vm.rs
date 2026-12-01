@@ -307,17 +307,20 @@ fn line(severity: Severity, text: String) -> CheckLineVm {
     CheckLineVm { severity, text }
 }
 
-/// `error` with ssh's last line read once more as one line of at most 256
-/// characters (`text::line`): each hidden character and line break is
-/// white space, and each run of white space one space, so what a line
-/// quotes of it holds neither, whatever built the error. Every other
-/// variant is as it is.
-fn cleaned(error: &RemoteError) -> RemoteError {
+/// `error` with ssh's last line, and the copy's, read once more as one line
+/// of at most 256 characters (`text::line`): each hidden character and
+/// line break is white space, and each run of white space one space, so
+/// what a line or a step's row quotes of it holds neither, whatever built
+/// the error. Every other variant is as it is.
+pub(crate) fn cleaned(error: &RemoteError) -> RemoteError {
     match error {
         RemoteError::SshFailed { last_line } => RemoteError::SshFailed {
             last_line: text::line(last_line, LAST_LINE_CHARS),
         },
         RemoteError::ForwardFailed { last_line } => RemoteError::ForwardFailed {
+            last_line: text::line(last_line, LAST_LINE_CHARS),
+        },
+        RemoteError::CopyFailed { last_line } => RemoteError::CopyFailed {
             last_line: text::line(last_line, LAST_LINE_CHARS),
         },
         other => other.clone(),

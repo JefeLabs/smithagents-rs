@@ -41,7 +41,8 @@ const NAME: &str = "build box";
 
 const NOTHING_CHANGED: &str = "Nothing was changed on build box.";
 const COPY_LEFT: &str = "Nothing was stopped or replaced on build box. A part of the copy may be \
-                         left in the daemon's folder there; the next copy removes it.";
+                         left in the daemon's folder there; the next copy tries to remove it \
+                         first.";
 const NOT_KNOWN: &str = "What runs on build box now is not known. Check the machine, on this \
                          runtime's row, says what is there.";
 
@@ -364,7 +365,7 @@ fn the_connect_row_says_the_path_taken() {
 fn the_copys_progress_never_reads_above_its_total() {
     assert_eq!(copy_progress_text(31_000_000, 48_000_000), "31 of 48 MB");
     assert_eq!(copy_progress_text(0, 48_000_000), "0 of 48 MB");
-    // Rounded down: the total is read only once it is all there.
+    // Rounded down, and never above the total.
     assert_eq!(copy_progress_text(47_999_999, 48_000_000), "47 of 48 MB");
     assert_eq!(copy_progress_text(48_000_000, 48_000_000), "48 of 48 MB");
     assert_eq!(copy_progress_text(60_000_000, 48_000_000), "48 of 48 MB");
@@ -375,6 +376,13 @@ fn the_copys_progress_never_reads_above_its_total() {
     );
 }
 
+/// What every start does, said by every question: with HTTPS (the
+/// defaults, every address).
+const LISTENS: &str =
+    " It listens on port 7443 on every address there and keeps running after this app quits.";
+/// With the SSH port-forward only.
+const KEEPS_RUNNING: &str = " It keeps running after this app quits.";
+
 #[test]
 fn the_questions_read_as_the_designs_and_the_rulings_say() {
     let ssh = ssh();
@@ -384,7 +392,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Upgrade the daemon on build box?".into(),
             "The daemon there stops while it is replaced. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message."
+             mid-turn and show as dead until they get their next message. It listens on port 7443 \
+             on every address there and keeps running after this app quits."
                 .into(),
             "Upgrade"
         )
@@ -405,7 +414,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Reinstall the daemon on build box?".into(),
             "The daemon there stops while it is replaced. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message."
+             mid-turn and show as dead until they get their next message. It listens on port 7443 \
+             on every address there and keeps running after this app quits."
                 .into(),
             "Reinstall"
         )
@@ -415,22 +425,30 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Restart the daemon on build box?".into(),
             "The daemon there stops and starts again. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message."
+             mid-turn and show as dead until they get their next message. It listens on port 7443 \
+             on every address there and keeps running after this app quits."
                 .into(),
             "Restart"
         )
     );
 
-    // The port-forward: Install's text without the second sentence.
+    // The port-forward: every question says the daemon keeps running, and
+    // names no port.
     let mut forward = ssh.clone();
     forward.data_path = DataPathChoice::PortForward;
     assert_eq!(
         confirm_texts(InstallKind::Install, "build box", &forward, &none).1,
         "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless this app's is \
-         there already, and starts it there."
+         there already, and starts it there. It keeps running after this app quits."
     );
-    // Another listen address names it; :: is every address too; the folder
-    // is the one typed.
+    assert_eq!(
+        confirm_texts(InstallKind::Restart, "build box", &forward, &none).1,
+        "The daemon there stops and starts again. Agents working on build box are cut off \
+         mid-turn and show as dead until they get their next message. It keeps running after \
+         this app quits."
+    );
+    // Another listen address names it, for every kind; :: is every address
+    // too; the folder is the one typed.
     let mut at = ssh.clone();
     at.https_listen = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     at.https_port = 9443;
@@ -440,6 +458,11 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
          there already, and starts it there. It listens on port 9443 at 192.0.2.10 there and \
          keeps running after this app quits."
     );
+    assert!(confirm_texts(InstallKind::Upgrade, "build box", &at, &none)
+        .1
+        .ends_with(
+            " It listens on port 9443 at 192.0.2.10 there and keeps running after this app quits."
+        ));
     let mut every = ssh.clone();
     every.https_listen = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
     every.home = smithagents_client::remote::RemoteHome::parse("/path/to/daemon").unwrap();
@@ -456,27 +479,29 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         none_there: true,
         ..none.clone()
     };
-    let install_text = confirm_texts(InstallKind::Install, "build box", &ssh, &none).1;
-    assert_eq!(
-        confirm_texts(InstallKind::Upgrade, "build box", &ssh, &none_there),
-        (
-            "Upgrade the daemon on build box?".into(),
-            install_text.clone(),
-            "Upgrade"
-        )
-    );
-    assert_eq!(
-        confirm_texts(InstallKind::Reinstall, "build box", &ssh, &none_there),
-        (
-            "Reinstall the daemon on build box?".into(),
-            install_text,
-            "Reinstall"
-        )
-    );
-    assert_eq!(
-        confirm_texts(InstallKind::Restart, "build box", &ssh, &none_there),
-        confirm_texts(InstallKind::Restart, "build box", &ssh, &none)
-    );
+    for connection in [&ssh, &forward] {
+        let install_text = confirm_texts(InstallKind::Install, "build box", connection, &none).1;
+        assert_eq!(
+            confirm_texts(InstallKind::Upgrade, "build box", connection, &none_there),
+            (
+                "Upgrade the daemon on build box?".into(),
+                install_text.clone(),
+                "Upgrade"
+            )
+        );
+        assert_eq!(
+            confirm_texts(InstallKind::Reinstall, "build box", connection, &none_there),
+            (
+                "Reinstall the daemon on build box?".into(),
+                install_text,
+                "Reinstall"
+            )
+        );
+        assert_eq!(
+            confirm_texts(InstallKind::Restart, "build box", connection, &none_there),
+            confirm_texts(InstallKind::Restart, "build box", connection, &none)
+        );
+    }
 
     // B3: the second question.
     let silent = QuestionContext {
@@ -487,7 +512,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         confirm_texts(InstallKind::Reinstall, "build box", &ssh, &silent).1,
         "The daemon on build box did not answer, so its version is not known. The daemon there \
          stops while it is replaced. Agents working on build box are cut off mid-turn and show as \
-         dead until they get their next message."
+         dead until they get their next message. It listens on port 7443 on every address there \
+         and keeps running after this app quits."
     );
     assert!(
         confirm_texts(InstallKind::Reinstall, "build box", &ssh, &silent)
@@ -495,99 +521,154 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
             .starts_with(&said(&RemoteError::DidNotAnswer))
     );
 
+    // After a run that found a daemon running where the question said none
+    // ran: it says so first, and that the daemon stops, whatever the record.
+    let runs_now = QuestionContext {
+        runs_now: true,
+        none_there: true,
+        ..none.clone()
+    };
+    assert_eq!(
+        confirm_texts(InstallKind::Upgrade, "build box", &ssh, &runs_now),
+        (
+            "Upgrade the daemon on build box?".into(),
+            "A SmithAgents daemon is running on build box now. The daemon there stops while it is \
+             replaced. Agents working on build box are cut off mid-turn and show as dead until \
+             they get their next message. It listens on port 7443 on every address there and \
+             keeps running after this app quits."
+                .into(),
+            "Upgrade"
+        )
+    );
+    assert!(
+        confirm_texts(InstallKind::Reinstall, "build box", &ssh, &runs_now)
+            .1
+            .starts_with(&format!("{} ", said(&RemoteError::RunsThere)))
+    );
+
     // W9: the run holds the open Workspace's link.
     let held = QuestionContext {
         holds_open: Some("Studio".into()),
         ..none
     };
-    assert!(confirm_texts(InstallKind::Restart, "build box", &ssh, &held)
-        .1
-        .ends_with(
-            " This window's chat tabs of Studio close, and this app connects to the daemon there \
-             again when the steps end."
-        ));
+    assert!(
+        confirm_texts(InstallKind::Restart, "build box", &ssh, &held)
+            .1
+            .ends_with(
+                " It listens on port 7443 on every address there and keeps running after this app \
+             quits. This window's chat tabs of Studio close, and this app connects to the daemon \
+             there again when the steps end."
+            )
+    );
 }
 
-/// Every question, for every context a caller can build, names what the
-/// run can change and where: the daemon put there and started, or the
-/// daemon there stopped and the agents working there cut off; that it did
-/// not answer; what happens to this window. Where `none_there` and
-/// `unanswered` contradict each other, the question says the stronger
-/// thing: a daemon that did not answer runs, and it stops.
+/// Every question, for every context a caller can build and both
+/// connections, names what the run can change and where: the daemon put
+/// there and started, or the daemon there stopped and the agents working
+/// there cut off; what every start does; that a daemon runs now, or did
+/// not answer; what happens to this window. Where `none_there` contradicts
+/// `unanswered` or `runs_now`, the question says the stronger thing: a
+/// daemon runs there, and it stops.
 #[test]
 fn no_question_says_less_than_the_run_can_do() {
-    let ssh = ssh();
+    let mut forward = ssh();
+    forward.data_path = DataPathChoice::PortForward;
     let install =
         "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless this \
-                   app's is there already, and starts it there. It listens on port 7443 on every \
-                   address there and keeps running after this app quits.";
-    let replaced =
-        "The daemon there stops while it is replaced. Agents working on build box are cut \
-                    off mid-turn and show as dead until they get their next message.";
+                   app's is there already, and starts it there.";
+    let replaced = "The daemon there stops while it is replaced. Agents working on build box are \
+                    cut off mid-turn and show as dead until they get their next message.";
     let restarted = "The daemon there stops and starts again. Agents working on build box are cut \
                      off mid-turn and show as dead until they get their next message.";
+    let running = format!("{} ", said(&RemoteError::RunsThere));
     let silent = format!("{} ", said(&RemoteError::DidNotAnswer));
     let window = " This window's chat tabs of Studio close, and this app connects to the daemon \
                   there again when the steps end.";
-    for (kind, title, button) in [
-        (Install, "Install the daemon on build box?", "Install"),
-        (Upgrade, "Upgrade the daemon on build box?", "Upgrade"),
-        (Reinstall, "Reinstall the daemon on build box?", "Reinstall"),
-        (Restart, "Restart the daemon on build box?", "Restart"),
-    ] {
-        for unanswered in [false, true] {
-            for holds_open in [None, Some("Studio".to_owned())] {
-                for none_there in [false, true] {
-                    let what = format!("{kind:?} {unanswered} {holds_open:?} {none_there}");
-                    let context = QuestionContext {
-                        unanswered,
-                        holds_open: holds_open.clone(),
-                        none_there,
-                    };
-                    let (said_title, text, said_button) = confirm_texts(kind, NAME, &ssh, &context);
-                    assert_eq!(said_title, title, "{what}");
-                    assert_eq!(said_button, button, "{what}");
+    for (connection, start) in [(ssh(), LISTENS), (forward, KEEPS_RUNNING)] {
+        for (kind, title, button) in [
+            (Install, "Install the daemon on build box?", "Install"),
+            (Upgrade, "Upgrade the daemon on build box?", "Upgrade"),
+            (Reinstall, "Reinstall the daemon on build box?", "Reinstall"),
+            (Restart, "Restart the daemon on build box?", "Restart"),
+        ] {
+            for runs_now in [false, true] {
+                for unanswered in [false, true] {
+                    for holds_open in [None, Some("Studio".to_owned())] {
+                        for none_there in [false, true] {
+                            let what = format!(
+                                "{start} {kind:?} {runs_now} {unanswered} {holds_open:?} \
+                                 {none_there}"
+                            );
+                            let context = QuestionContext {
+                                unanswered,
+                                runs_now,
+                                holds_open: holds_open.clone(),
+                                none_there,
+                            };
+                            let (said_title, text, said_button) =
+                                confirm_texts(kind, NAME, &connection, &context);
+                            assert_eq!(said_title, title, "{what}");
+                            assert_eq!(said_button, button, "{what}");
 
-                    let mut rest = text.as_str();
-                    if unanswered {
-                        rest = rest
-                            .strip_prefix(silent.as_str())
-                            .unwrap_or_else(|| panic!("{what}: {text}"));
-                    } else {
-                        assert!(!text.contains("did not answer"), "{what}: {text}");
-                    }
-                    if holds_open.is_some() {
-                        rest = rest
-                            .strip_suffix(window)
-                            .unwrap_or_else(|| panic!("{what}: {text}"));
-                    } else {
-                        assert!(!text.contains("chat tabs"), "{what}: {text}");
-                    }
-                    // Nothing runs there only where the last check found
-                    // none and nothing since said that one runs.
-                    let stops = match kind {
-                        Install => false,
-                        Upgrade | Reinstall => !none_there || unanswered,
-                        Restart => true,
-                    };
-                    let expected = match kind {
-                        Restart => restarted,
-                        _ if stops => replaced,
-                        _ => install,
-                    };
-                    assert_eq!(rest, expected, "{what}");
-                    if stops {
-                        assert!(rest.contains("The daemon there stops"), "{what}");
-                        assert!(
-                            rest.contains("Agents working on build box are cut off mid-turn"),
-                            "{what}"
-                        );
-                    } else {
-                        assert!(
-                            rest.contains("puts its daemon in ~/.smithagents on dev@build.example"),
-                            "{what}"
-                        );
-                        assert!(rest.contains("and starts it there"), "{what}");
+                            let mut rest = text.as_str();
+                            if runs_now {
+                                rest = rest
+                                    .strip_prefix(running.as_str())
+                                    .unwrap_or_else(|| panic!("{what}: {text}"));
+                            } else {
+                                assert!(!text.contains("is running on"), "{what}: {text}");
+                            }
+                            if unanswered {
+                                rest = rest
+                                    .strip_prefix(silent.as_str())
+                                    .unwrap_or_else(|| panic!("{what}: {text}"));
+                            } else {
+                                assert!(!text.contains("did not answer"), "{what}: {text}");
+                            }
+                            if holds_open.is_some() {
+                                rest = rest
+                                    .strip_suffix(window)
+                                    .unwrap_or_else(|| panic!("{what}: {text}"));
+                            } else {
+                                assert!(!text.contains("chat tabs"), "{what}: {text}");
+                            }
+                            // Every start: where it listens, and that it
+                            // keeps running.
+                            rest = rest
+                                .strip_suffix(start)
+                                .unwrap_or_else(|| panic!("{what}: {text}"));
+                            // Nothing runs there only where the last check
+                            // found none and nothing since said that one
+                            // runs.
+                            let stops = match kind {
+                                Install => false,
+                                Upgrade | Reinstall => !none_there || unanswered || runs_now,
+                                Restart => true,
+                            };
+                            let expected = match kind {
+                                Restart => restarted,
+                                _ if stops => replaced,
+                                _ => install,
+                            };
+                            assert_eq!(rest, expected, "{what}");
+                            if stops {
+                                assert!(rest.contains("The daemon there stops"), "{what}");
+                                assert!(
+                                    rest.contains(
+                                        "Agents working on build box are cut off mid-turn"
+                                    ),
+                                    "{what}"
+                                );
+                            } else {
+                                assert!(
+                                    rest.contains(
+                                        "puts its daemon in ~/.smithagents on dev@build.example"
+                                    ),
+                                    "{what}"
+                                );
+                                assert!(rest.contains("and starts it there"), "{what}");
+                            }
+                        }
                     }
                 }
             }
@@ -708,15 +789,16 @@ fn a_failed_step_says_why_and_what_the_run_left() {
         },
         RemoteError::BadAnswer("the health answer could not be read".into()),
         RemoteError::DidNotAnswer,
+        RemoteError::RunsThere,
     ] {
         for kind in [Install, Upgrade, Reinstall, Restart] {
             let vm = at_the_check(&closed, kind, error.clone());
             assert_eq!(vm.rows[1].state, failed(&said(&error)), "{error:?}");
             assert_eq!(vm.ending.as_deref(), Some(NOTHING_CHANGED), "{error:?}");
-            // The root asks its second question after this one.
+            // The root asks its question again after these two.
             assert_eq!(
                 vm.try_again,
-                error != RemoteError::DidNotAnswer,
+                !matches!(error, RemoteError::DidNotAnswer | RemoteError::RunsThere),
                 "{error:?}"
             );
             assert!(vm.ended, "{error:?}");
@@ -728,6 +810,16 @@ fn a_failed_step_says_why_and_what_the_run_left() {
         "Check the machine: failed, The daemon on build box did not answer, so its version is not \
          known."
     );
+    let vm = at_the_check(&closed, Upgrade, RemoteError::RunsThere);
+    assert_eq!(
+        vm.row_label(1, t),
+        "Check the machine: failed, A SmithAgents daemon is running on build box now."
+    );
+    assert_eq!(
+        vm.ending.as_deref(),
+        Some("Nothing was changed on build box.")
+    );
+    assert!(!vm.try_again);
     let ssh_failed = RemoteError::SshFailed {
         last_line: "Connection refused".into(),
     };
@@ -857,36 +949,58 @@ fn a_failed_step_says_why_and_what_the_run_left() {
     }
 }
 
+/// How the check found the daemon there running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    /// Nothing ran there.
+    No,
+    /// A daemon ran there, and answered what it is.
+    Answered,
+    /// A daemon ran there and did not answer, and the run went on.
+    Silent,
+}
+
 #[test]
 fn a_failed_start_says_what_the_run_left() {
     let with = bundles();
     let context = context(false, &with);
     let t = Instant::now();
-    // A run of `kind` whose check found `daemon`, its copy done with `copy`
-    // (none for a restart), whose start fails with `error`, ended.
-    let at_the_start =
-        |kind: InstallKind, daemon: DaemonFound, copy: Option<StepNote>, error: RemoteError| {
-            let mut events = checked(machine_check(daemon, Some(info())));
-            if let Some(note) = copy {
-                events.extend([Running(Copy), Done(Copy, note)]);
-            }
-            events.extend([Running(Start), Failed(Start, error.clone())]);
-            let mut vm = told(kind, &context, &events, t);
-            vm.end(&context, kind, &Err((Start, error)), false);
-            assert!(vm.ended && vm.try_again && !vm.cancel);
-            vm
-        };
+    // A run of `kind` whose check found `daemon` and a daemon running as
+    // `ran` says, its copy done with `copy` (none for a restart), whose
+    // start fails with `error`, ended.
+    let at_the_start = |kind: InstallKind,
+                        daemon: DaemonFound,
+                        ran: Ran,
+                        copy: Option<StepNote>,
+                        error: RemoteError| {
+        let running = (ran != Ran::No).then(info);
+        let mut events = checked(machine_check(daemon, running));
+        if ran == Ran::Silent {
+            events.insert(3, InstallEvent::Unanswered);
+        }
+        if let Some(note) = copy {
+            events.extend([Running(Copy), Done(Copy, note)]);
+        }
+        events.extend([Running(Start), Failed(Start, error.clone())]);
+        let mut vm = told(kind, &context, &events, t);
+        vm.end(&context, kind, &Err((Start, error)), false);
+        assert!(vm.ended && vm.try_again && !vm.cancel);
+        vm
+    };
     let copied = || Some(StepNote::Copied { bytes: 48_000_000 });
+    let nothing_copied = || Some(StepNote::AlreadyInstalled);
     let did_not_start = || RemoteError::DidNotStart {
         exit: Some(1),
         log: vec!["boom".into()],
     };
+    const STOPPED: &str = "The daemon on build box was stopped and did not start again.";
 
     // The daemon there did not stop: nothing was replaced, and it says how
     // to stop it by hand.
     let vm = at_the_start(
         Upgrade,
         DaemonFound::Found(older()),
+        Ran::Answered,
         copied(),
         RemoteError::DidNotStop,
     );
@@ -912,6 +1026,7 @@ fn a_failed_start_says_what_the_run_left() {
     let vm = at_the_start(
         Restart,
         DaemonFound::Found(this()),
+        Ran::Answered,
         None,
         RemoteError::DidNotStop,
     );
@@ -920,71 +1035,111 @@ fn a_failed_start_says_what_the_run_left() {
         Some("Nothing was replaced on build box: the daemon there did not stop, and still runs.")
     );
 
-    // The new daemon could not be put in place: the one that was there is
-    // back. Where the check found no program file, there was none to put
-    // back: what runs there is not known.
+    // The new daemon could not be put in place. A daemon that ran there was
+    // stopped, and whether it runs again is not known; where none ran, what
+    // runs there now is not known.
     let not_in_place = RemoteError::CopyFailed {
         last_line: "the new daemon could not be put in place".into(),
     };
-    let vm = at_the_start(
-        Upgrade,
-        DaemonFound::Found(older()),
-        copied(),
-        not_in_place.clone(),
-    );
-    assert_eq!(
-        vm.ending.as_deref(),
-        Some(
-            "The new daemon could not be put in place on build box; the daemon that was there is \
-             back in its place."
-        )
-    );
-    assert_eq!(*row(&vm, START_STEP), failed(&said(&not_in_place)));
-    let vm = at_the_start(
-        Reinstall,
-        DaemonFound::Unusable,
-        copied(),
-        not_in_place.clone(),
-    );
-    assert_eq!(
-        vm.ending.as_deref(),
-        Some(
-            "The new daemon could not be put in place on build box; the daemon that was there is \
-             back in its place."
-        )
-    );
-    for kind in [Install, Upgrade, Reinstall] {
-        let vm = at_the_start(kind, DaemonFound::Missing, copied(), not_in_place.clone());
+    for (kind, daemon, ran) in [
+        (Upgrade, DaemonFound::Found(older()), Ran::Answered),
+        (Reinstall, DaemonFound::Found(this()), Ran::Answered),
+        (Reinstall, DaemonFound::Unusable, Ran::Silent),
+        (Upgrade, DaemonFound::Missing, Ran::Silent),
+    ] {
+        let vm = at_the_start(kind, daemon, ran, copied(), not_in_place.clone());
+        assert_eq!(
+            vm.ending.as_deref(),
+            Some(
+                "The new daemon could not be put in place on build box. The daemon that ran \
+                 there was stopped, and whether it runs again is not known. Check the machine, on \
+                 this runtime's row, says what is there."
+            ),
+            "{kind:?} {ran:?}"
+        );
+        assert_eq!(*row(&vm, START_STEP), failed(&said(&not_in_place)));
+    }
+    for (kind, daemon) in [
+        (Install, DaemonFound::Missing),
+        (Upgrade, DaemonFound::Missing),
+        (Upgrade, DaemonFound::Found(older())),
+        (Reinstall, DaemonFound::Found(this())),
+        (Reinstall, DaemonFound::Unusable),
+    ] {
+        let vm = at_the_start(kind, daemon, Ran::No, copied(), not_in_place.clone());
         assert_eq!(vm.ending.as_deref(), Some(NOT_KNOWN), "{kind:?}");
     }
 
-    // After a copy, a start that failed: the new daemon is there, stopped.
     for error in [did_not_start(), RemoteError::PortInUse { port: 7443 }] {
+        // After a copy, a start that failed: the new daemon is there,
+        // stopped.
         for kind in [Install, Upgrade, Reinstall] {
-            let vm = at_the_start(kind, DaemonFound::Found(older()), copied(), error.clone());
-            assert_eq!(
-                vm.ending.as_deref(),
-                Some("The new daemon is in place on build box, and is not running."),
-                "{kind:?} {error:?}"
-            );
-            assert_eq!(*row(&vm, START_STEP), failed(&said(&error)));
+            for ran in [Ran::No, Ran::Answered] {
+                let vm = at_the_start(
+                    kind,
+                    DaemonFound::Found(older()),
+                    ran,
+                    copied(),
+                    error.clone(),
+                );
+                assert_eq!(
+                    vm.ending.as_deref(),
+                    Some("The new daemon is in place on build box, and is not running."),
+                    "{kind:?} {ran:?} {error:?}"
+                );
+                assert_eq!(*row(&vm, START_STEP), failed(&said(&error)));
+            }
         }
-        // A restart's: stopped, and not started again.
-        let vm = at_the_start(Restart, DaemonFound::Found(this()), None, error.clone());
-        assert_eq!(
-            vm.ending.as_deref(),
-            Some("The daemon on build box was stopped and did not start again."),
-            "{error:?}"
+        // A restart: the daemon that ran was stopped, and did not start
+        // again; where none ran, nothing was stopped.
+        for ran in [Ran::Answered, Ran::Silent] {
+            let vm = at_the_start(
+                Restart,
+                DaemonFound::Found(this()),
+                ran,
+                None,
+                error.clone(),
+            );
+            assert_eq!(vm.ending.as_deref(), Some(STOPPED), "{ran:?} {error:?}");
+        }
+        let vm = at_the_start(
+            Restart,
+            DaemonFound::Found(this()),
+            Ran::No,
+            None,
+            error.clone(),
         );
-        // A start that copied and stopped nothing: its own sentence only.
-        for kind in [Install, Upgrade] {
+        assert_eq!(vm.ending, None, "{error:?}");
+        assert_eq!(*row(&vm, START_STEP), failed(&said(&error)));
+        // An upgrade that copied nothing beside a daemon that answered (an
+        // older one, which it stopped to start this app's): stopped, and
+        // not started again.
+        let vm = at_the_start(
+            Upgrade,
+            DaemonFound::Found(this()),
+            Ran::Answered,
+            nothing_copied(),
+            error.clone(),
+        );
+        assert_eq!(vm.ending.as_deref(), Some(STOPPED), "{error:?}");
+        // A start that stopped nothing: its own sentence only. Nothing ran;
+        // or an install, which stops none; or a daemon that did not answer,
+        // which an upgrade that copies nothing does not stop.
+        for (kind, ran) in [
+            (Install, Ran::No),
+            (Install, Ran::Answered),
+            (Install, Ran::Silent),
+            (Upgrade, Ran::No),
+            (Upgrade, Ran::Silent),
+        ] {
             let vm = at_the_start(
                 kind,
                 DaemonFound::Found(this()),
-                Some(StepNote::AlreadyInstalled),
+                ran,
+                nothing_copied(),
                 error.clone(),
             );
-            assert_eq!(vm.ending, None, "{kind:?} {error:?}");
+            assert_eq!(vm.ending, None, "{kind:?} {ran:?} {error:?}");
             assert_eq!(*row(&vm, START_STEP), failed(&said(&error)));
         }
     }
@@ -999,22 +1154,29 @@ fn a_failed_start_says_what_the_run_left() {
         },
         RemoteError::BadAnswer("the start printed no lockfile".into()),
     ] {
-        let vm = at_the_start(
-            Upgrade,
-            DaemonFound::Found(older()),
-            copied(),
-            error.clone(),
-        );
-        assert_eq!(vm.ending.as_deref(), Some(NOT_KNOWN), "{error:?}");
-        let vm = at_the_start(Restart, DaemonFound::Found(this()), None, error.clone());
-        assert_eq!(vm.ending.as_deref(), Some(NOT_KNOWN), "{error:?}");
-        let vm = at_the_start(
-            Install,
-            DaemonFound::Found(this()),
-            Some(StepNote::AlreadyInstalled),
-            error.clone(),
-        );
-        assert_eq!(vm.ending.as_deref(), Some(NOT_KNOWN), "{error:?}");
+        for (kind, daemon, ran, copy) in [
+            (
+                Upgrade,
+                DaemonFound::Found(older()),
+                Ran::Answered,
+                copied(),
+            ),
+            (Restart, DaemonFound::Found(this()), Ran::Answered, None),
+            (Restart, DaemonFound::Found(this()), Ran::No, None),
+            (
+                Install,
+                DaemonFound::Found(this()),
+                Ran::No,
+                nothing_copied(),
+            ),
+        ] {
+            let vm = at_the_start(kind, daemon, ran, copy, error.clone());
+            assert_eq!(
+                vm.ending.as_deref(),
+                Some(NOT_KNOWN),
+                "{kind:?} {ran:?} {error:?}"
+            );
+        }
     }
 }
 
@@ -1059,7 +1221,8 @@ fn a_cancel_is_said_only_for_a_copy_it_ended() {
         vm.ending.as_deref(),
         Some(
             "The copy was cancelled. Nothing was stopped or replaced on build box. A part of the \
-             copy may be left in the daemon's folder there; the next copy removes it."
+             copy may be left in the daemon's folder there; the next copy tries to remove it \
+             first."
         )
     );
     assert!(!vm.cancel && vm.ended && vm.try_again);
