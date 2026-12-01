@@ -1118,10 +1118,15 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
         // than names, `"a", "b", "c", "d", "e" and 2 more`; with no name,
         // `1 entry` or `<count> entries`. The number of the verb and the
         // pronoun is the count's, and the count is never below the names
-        // (the library's never is; an error built by hand may be).
+        // (the library's never is; an error built by hand may be). Inside
+        // the quotes a `"` is written `\"` and a backslash `\\`, so one name
+        // never reads as two.
         RemoteError::StrayInBin { names, count } => {
             let count = (*count).max(names.len() as u64);
-            let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+            let quoted: Vec<String> = names
+                .iter()
+                .map(|name| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
             let rest = count - names.len() as u64;
             let entries = match quoted.split_last() {
                 None if count == 1 => "1 entry".to_owned(),

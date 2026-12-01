@@ -731,6 +731,21 @@ fn the_own_connection_line_blocks_only_a_runtime_that_always_forwards() {
             "A connection of its own to dev@build.example, as the SSH port-forward makes, did not sign in: no answer in time. Check that \"ssh -o ControlMaster=no -o ControlPath=none dev@build.example true\" works in a terminal without asking anything."
         );
     }
+    // Signed in, but did not answer as expected: said so, never "did not
+    // sign in", with the row's severity.
+    let signed_in = "A connection of its own to dev@build.example, as the SSH port-forward makes, signed in but did not answer as expected. Check that \"ssh -o ControlMaster=no -o ControlPath=none dev@build.example true\" works in a terminal without printing or asking anything.";
+    check.own_connection = Err(RemoteError::BadAnswer("no marker line".into()));
+    let sections = sections_of(&check, false, &with);
+    assert_eq!(sections[0].lines[1], line(Severity::Warning, signed_in));
+    let sections = check_sections(
+        "build box",
+        &forward,
+        false,
+        &Ok(check.clone()),
+        &with.roots,
+        &this(),
+    );
+    assert_eq!(sections[0].lines[1], line(Severity::Blocker, signed_in));
 }
 
 #[test]
@@ -898,7 +913,7 @@ fn the_logout_lines_say_no_more_than_was_read() {
     };
     // Not set to end them: Fine.
     let fine = logout(Some(false), None, None, true, "linux");
-    assert_eq!(fine, [line(Severity::Fine, "This machine does not end a user's processes at logout: the daemon started inside the SSH session is still running after that session ends.")]);
+    assert_eq!(fine, [line(Severity::Fine, "This machine is not set to end users' processes at logout: the daemon started inside the SSH session keeps running after that session ends, unless that machine names your user in a list of users to end (\"KillOnlyUsers\"), which SmithAgents does not read.")]);
     // Set to, lingering, the manager answers: Fine.
     let fine = logout(Some(true), Some(true), Some(true), true, "linux");
     assert_eq!(fine, [line(Severity::Fine, "This machine is set to end users' processes at logout. Lingering is on, so SmithAgents starts the daemon outside the SSH session where \"systemd-run --user\" works there, and it keeps running after the session ends. SmithAgents does not read whether that setting leaves your user out.")]);
@@ -910,8 +925,7 @@ fn the_logout_lines_say_no_more_than_was_read() {
     // Set to, the user does not linger, or that was not read: Warning with the way out.
     for lingers in [Some(false), None] {
         let warning = logout(Some(true), lingers, None, true, "linux");
-        assert_eq!(warning.len(), 1);
-        assert_eq!(warning[0].severity, Severity::Warning);
+        assert_eq!(warning, [line(Severity::Warning, "This machine is set to end users' processes at logout, so the daemon may stop when the SSH session that started it closes; the next connect starts it again. To keep it running, run \"loginctl enable-linger\" there once, as that user: on most machines it needs no administrator; where it is refused, an administrator has to run it. From the next start, SmithAgents then starts the daemon outside the SSH session where \"systemd-run --user\" works there. SmithAgents never runs it and never changes that setting itself. SmithAgents does not read whether that setting leaves your user out.")]);
         for needle in [
             "loginctl enable-linger",
             "on most machines it needs no administrator",
@@ -1149,6 +1163,21 @@ fn what_the_machine_said_is_shown_clean() {
         title: "machine text",
         lines: vec![line(Severity::Fine, &machine_text(&checked))],
     }]);
+    // A version line with no version word in it is shown whole, as it was
+    // cleaned.
+    let whole_line = "git from source\u{202e}\rinjected\u{2028}words";
+    let mut whole = machine_check(DaemonFound::Missing, None);
+    whole.tools = Ok(parse_tools(&tools_answer(whole_line)).unwrap());
+    let sections = sections_of(&whole, false, &with);
+    assert_clean(&sections);
+    assert_eq!(
+        lines(&sections, TOOLS_SECTION)[0],
+        line(Severity::Fine, "git git from source injected words")
+    );
+    assert_eq!(
+        machine_text(&whole),
+        "Linux x86_64 · git git from source injected words"
+    );
     // The kind: hidden characters and a line break in os and arch.
     let mut odd = machine_check(DaemonFound::Missing, None);
     odd.check.os = "free\u{202e}bsd\r".into();

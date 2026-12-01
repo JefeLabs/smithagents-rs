@@ -15,9 +15,12 @@
 //! stops nothing.
 //!
 //! Pure: no window, no thread and no reading of a clock (the running text
-//! takes both instants), of the environment or of a file but the one the
-//! library's own question reads, the folder of this computer's bundles
-//! (`BundleRoots::find`, which `install_stops` also reads). Nothing here
+//! takes both instants), of the environment or of a file but the folder of
+//! this computer's bundles (`BundleRoots::find`), which one pass reads twice:
+//! once in the library's own question ([`install_stops`]), and once more for
+//! the line of the machine's kind ("This app has a daemon for it.").
+//! [`check_warnings`] makes the whole pass again. So a screen computes the
+//! sections once, when the check ends, and never as it draws. Nothing here
 //! logs: a line can hold the runtime's name, its destination, its folder as
 //! typed, a tool's version line and ssh's last line, which the app's log
 //! never holds.
@@ -220,10 +223,19 @@ pub fn elapsed_text(passed: Duration) -> String {
     }
 }
 
-/// The line for a connection of its own that did not sign in: ssh's last
-/// line, or "no answer in time" where there is none (a timeout, or a failure
-/// that printed nothing).
+/// The line for a connection of its own that failed. One that signed in and
+/// did not answer as expected ([`RemoteError::BadAnswer`]) says so; any other
+/// did not sign in: ssh's last line, or "no answer in time" where there is
+/// none (a timeout, or a failure that printed nothing).
 pub fn own_connection_text(destination: &str, error: &RemoteError) -> String {
+    if let RemoteError::BadAnswer(_) = error {
+        return format!(
+            "A connection of its own to {destination}, as the SSH port-forward makes, signed in \
+             but did not answer as expected. Check that \"ssh -o ControlMaster=no -o \
+             ControlPath=none {destination} true\" works in a terminal without printing or \
+             asking anything."
+        );
+    }
     let why = match cleaned(error) {
         RemoteError::SshFailed { last_line } if !last_line.is_empty() => last_line,
         _ => "no answer in time".to_owned(),
@@ -282,9 +294,11 @@ fn line(severity: Severity, text: String) -> CheckLineVm {
     CheckLineVm { severity, text }
 }
 
-/// `error` with ssh's last line cleaned and bounded once more, as the client
-/// did: no hidden character and no line break in what a line quotes of it.
-/// Every other variant is as it is.
+/// `error` with ssh's last line read once more as one line of at most 256
+/// characters (`text::line`): each hidden character and line break is
+/// white space, and each run of white space one space, so what a line
+/// quotes of it holds neither, whatever built the error. Every other
+/// variant is as it is.
 fn cleaned(error: &RemoteError) -> RemoteError {
     match error {
         RemoteError::SshFailed { last_line } => RemoteError::SshFailed {
@@ -491,8 +505,10 @@ fn logout_line(machine: &Machine, os: &str) -> Option<CheckLineVm> {
     match machine.ends_processes_at_logout {
         Some(false) => Some(line(
             Severity::Fine,
-            "This machine does not end a user's processes at logout: the daemon started inside \
-             the SSH session is still running after that session ends."
+            "This machine is not set to end users' processes at logout: the daemon started \
+             inside the SSH session keeps running after that session ends, unless that machine \
+             names your user in a list of users to end (\"KillOnlyUsers\"), which SmithAgents \
+             does not read."
                 .to_owned(),
         )),
         Some(true) => match (machine.lingers, machine.user_manager) {
@@ -514,7 +530,11 @@ fn logout_line(machine: &Machine, os: &str) -> Option<CheckLineVm> {
                      connect starts it again. {LEAVES_OUT}"
                 ),
             )),
-            // Lingering, and whether the manager answers was not read.
+            // Lingering, and whether the manager answers was not read. The
+            // machine's script never answers so: where it read the setting
+            // and the user lingers, it always reads whether the manager
+            // answers. Only a check built by hand comes here, and no
+            // sentence of the table would be true of it.
             (Some(true), None) => None,
             (Some(false) | None, _) => Some(line(
                 Severity::Warning,
@@ -626,23 +646,23 @@ fn smithagents_lines(c: &Lines, expected: &DaemonVersion) -> Vec<CheckLineVm> {
                     }
                 ),
             ),
-            VersionOrder::Older => line(
-                Severity::Blocker,
-                format!(
-                    "{} An install stops here;{UPGRADE_HINT}",
-                    c.said(&RemoteError::Older {
-                        running: version.clone(),
-                        needed: expected.clone()
-                    })
-                ),
-            ),
-            VersionOrder::Newer => line(
-                Severity::Blocker,
-                c.said(&RemoteError::Newer {
+            VersionOrder::Older => {
+                let older = RemoteError::Older {
                     running: version.clone(),
                     needed: expected.clone(),
-                }),
-            ),
+                };
+                line(
+                    c.weight(&older),
+                    format!("{} An install stops here;{UPGRADE_HINT}", c.said(&older)),
+                )
+            }
+            VersionOrder::Newer => {
+                let newer = RemoteError::Newer {
+                    running: version.clone(),
+                    needed: expected.clone(),
+                };
+                line(c.weight(&newer), c.said(&newer))
+            }
         }),
     }
     // The daemon's HTTPS port, where there is one.

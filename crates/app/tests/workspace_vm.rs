@@ -1456,6 +1456,18 @@ fn a_stray_entry_in_the_daemons_bin_is_named_and_left_for_the_owner() {
         "The daemon's bin folder on build box also holds \"a\" and \"b\", which are not \
          SmithAgents' own. Remove them there, then try again."
     );
+    // One name that holds a quote, a comma and a backslash never reads as
+    // two: inside the quotes a `"` is `\"` and a backslash `\\`.
+    assert_eq!(
+        text(stray(&["a\", \"b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\\\", \\\"b\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a\\\"b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\\\\\\\"b\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
 }
 
 #[test]
