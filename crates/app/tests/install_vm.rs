@@ -15,7 +15,7 @@ use smithagents_app::check_vm::{
     EDIT_ON_OPEN_TEXT, SSH_STEP, UPGRADE_HINT,
 };
 use smithagents_app::install_vm::{
-    cancel_copy_label, close_label, confirm_texts, connect_step_text, copy_progress_text,
+    asked, cancel_copy_label, close_label, confirm_texts, connect_step_text, copy_progress_text,
     held_text, install_sign_in_note, step_failure_text, steps_title, steps_vm, try_again_label,
     ConnectState, QuestionContext, StepRowVm, StepState, StepsContext, StepsVm,
     ALREADY_INSTALLED_TEXT, CANCELLED_TEXT, CLOSE_LABEL, CONNECT_STEP, COPY_STEP,
@@ -26,7 +26,7 @@ use smithagents_app::workspace_vm::{remote_failure_text, size_text, CONNECTED_TE
 use smithagents_app::workspaces::{DataPathChoice, SshRuntime};
 use smithagents_client::remote::{
     BundleRoots, DaemonFound, Destination, ForwardReason, InstallEvent, InstallKind, MachineCheck,
-    PathInUse, RemoteError, Step, StepNote, Tools,
+    PathInUse, RemoteError, Step, StepNote, Tools, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_core::text;
@@ -378,10 +378,15 @@ fn the_copys_progress_never_reads_above_its_total() {
 
 /// What every start does, said by every question: with HTTPS (the
 /// defaults, every address).
-const LISTENS: &str =
-    " It listens on port 7443 on every address there and keeps running after this app quits.";
+const LISTENS: &str = " The daemon listens on port 7443 on every address there and keeps running \
+                       after this app quits.";
 /// With the SSH port-forward only.
-const KEEPS_RUNNING: &str = " It keeps running after this app quits.";
+const KEEPS_RUNNING: &str = " The daemon keeps running after this app quits.";
+/// A Reinstall's text where the last check found no daemon there: it
+/// always copies, so it replaces any program file there.
+const REINSTALL_NOTHING_RUNS: &str = "SmithAgents puts its daemon in ~/.smithagents on \
+                                      dev@build.example, in place of any that is there, and \
+                                      starts it there.";
 
 #[test]
 fn the_questions_read_as_the_designs_and_the_rulings_say() {
@@ -392,8 +397,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Upgrade the daemon on build box?".into(),
             "The daemon there stops while it is replaced. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message. It listens on port 7443 \
-             on every address there and keeps running after this app quits."
+             mid-turn and show as dead until they get their next message. The daemon listens on \
+             port 7443 on every address there and keeps running after this app quits."
                 .into(),
             "Upgrade"
         )
@@ -403,8 +408,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Install the daemon on build box?".into(),
             "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless this \
-             app's is there already, and starts it there. It listens on port 7443 on every \
-             address there and keeps running after this app quits."
+             app's is there already, and starts it there. The daemon listens on port 7443 on \
+             every address there and keeps running after this app quits."
                 .into(),
             "Install"
         )
@@ -414,8 +419,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Reinstall the daemon on build box?".into(),
             "The daemon there stops while it is replaced. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message. It listens on port 7443 \
-             on every address there and keeps running after this app quits."
+             mid-turn and show as dead until they get their next message. The daemon listens on \
+             port 7443 on every address there and keeps running after this app quits."
                 .into(),
             "Reinstall"
         )
@@ -425,8 +430,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         (
             "Restart the daemon on build box?".into(),
             "The daemon there stops and starts again. Agents working on build box are cut off \
-             mid-turn and show as dead until they get their next message. It listens on port 7443 \
-             on every address there and keeps running after this app quits."
+             mid-turn and show as dead until they get their next message. The daemon listens on \
+             port 7443 on every address there and keeps running after this app quits."
                 .into(),
             "Restart"
         )
@@ -439,13 +444,13 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
     assert_eq!(
         confirm_texts(InstallKind::Install, "build box", &forward, &none).1,
         "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless this app's is \
-         there already, and starts it there. It keeps running after this app quits."
+         there already, and starts it there. The daemon keeps running after this app quits."
     );
     assert_eq!(
         confirm_texts(InstallKind::Restart, "build box", &forward, &none).1,
         "The daemon there stops and starts again. Agents working on build box are cut off \
-         mid-turn and show as dead until they get their next message. It keeps running after \
-         this app quits."
+         mid-turn and show as dead until they get their next message. The daemon keeps running \
+         after this app quits."
     );
     // Another listen address names it, for every kind; :: is every address
     // too; the folder is the one typed.
@@ -455,13 +460,14 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
     assert_eq!(
         confirm_texts(InstallKind::Install, "build box", &at, &none).1,
         "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless this app's is \
-         there already, and starts it there. It listens on port 9443 at 192.0.2.10 there and \
-         keeps running after this app quits."
+         there already, and starts it there. The daemon listens on port 9443 at 192.0.2.10 there \
+         and keeps running after this app quits."
     );
     assert!(confirm_texts(InstallKind::Upgrade, "build box", &at, &none)
         .1
         .ends_with(
-            " It listens on port 9443 at 192.0.2.10 there and keeps running after this app quits."
+            " The daemon listens on port 9443 at 192.0.2.10 there and keeps running after this \
+             app quits."
         ));
     let mut every = ssh.clone();
     every.https_listen = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
@@ -469,23 +475,25 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
     assert_eq!(
         confirm_texts(InstallKind::Install, "build box", &every, &none).1,
         "SmithAgents puts its daemon in /path/to/daemon on dev@build.example, unless this app's \
-         is there already, and starts it there. It listens on port 7443 on every address there \
-         and keeps running after this app quits."
+         is there already, and starts it there. The daemon listens on port 7443 on every address \
+         there and keeps running after this app quits."
     );
 
     // S5: where the last check of that place found no daemon, Upgrade's and
-    // Reinstall's titles and buttons, Install's text. Restart's is its own.
+    // Reinstall's titles and buttons, and the text that says nothing stops:
+    // Install's for an Upgrade; for a Reinstall, which always copies, that
+    // its daemon is put there in place of any. Restart's is its own.
     let none_there = QuestionContext {
         none_there: true,
         ..none.clone()
     };
-    for connection in [&ssh, &forward] {
+    for (connection, start) in [(&ssh, LISTENS), (&forward, KEEPS_RUNNING)] {
         let install_text = confirm_texts(InstallKind::Install, "build box", connection, &none).1;
         assert_eq!(
             confirm_texts(InstallKind::Upgrade, "build box", connection, &none_there),
             (
                 "Upgrade the daemon on build box?".into(),
-                install_text.clone(),
+                install_text,
                 "Upgrade"
             )
         );
@@ -493,7 +501,7 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
             confirm_texts(InstallKind::Reinstall, "build box", connection, &none_there),
             (
                 "Reinstall the daemon on build box?".into(),
-                install_text,
+                format!("{REINSTALL_NOTHING_RUNS}{start}"),
                 "Reinstall"
             )
         );
@@ -502,6 +510,14 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
             confirm_texts(InstallKind::Restart, "build box", connection, &none)
         );
     }
+    let mut folder = ssh.clone();
+    folder.home = smithagents_client::remote::RemoteHome::parse("/path/to/daemon").unwrap();
+    assert_eq!(
+        confirm_texts(InstallKind::Reinstall, "build box", &folder, &none_there).1,
+        "SmithAgents puts its daemon in /path/to/daemon on dev@build.example, in place of any that \
+         is there, and starts it there. The daemon listens on port 7443 on every address there \
+         and keeps running after this app quits."
+    );
 
     // B3: the second question.
     let silent = QuestionContext {
@@ -512,8 +528,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         confirm_texts(InstallKind::Reinstall, "build box", &ssh, &silent).1,
         "The daemon on build box did not answer, so its version is not known. The daemon there \
          stops while it is replaced. Agents working on build box are cut off mid-turn and show as \
-         dead until they get their next message. It listens on port 7443 on every address there \
-         and keeps running after this app quits."
+         dead until they get their next message. The daemon listens on port 7443 on every address \
+         there and keeps running after this app quits."
     );
     assert!(
         confirm_texts(InstallKind::Reinstall, "build box", &ssh, &silent)
@@ -534,8 +550,8 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
             "Upgrade the daemon on build box?".into(),
             "A SmithAgents daemon is running on build box now. The daemon there stops while it is \
              replaced. Agents working on build box are cut off mid-turn and show as dead until \
-             they get their next message. It listens on port 7443 on every address there and \
-             keeps running after this app quits."
+             they get their next message. The daemon listens on port 7443 on every address there \
+             and keeps running after this app quits."
                 .into(),
             "Upgrade"
         )
@@ -551,15 +567,13 @@ fn the_questions_read_as_the_designs_and_the_rulings_say() {
         holds_open: Some("Studio".into()),
         ..none
     };
-    assert!(
-        confirm_texts(InstallKind::Restart, "build box", &ssh, &held)
-            .1
-            .ends_with(
-                " It listens on port 7443 on every address there and keeps running after this app \
-             quits. This window's chat tabs of Studio close, and this app connects to the daemon \
-             there again when the steps end."
-            )
-    );
+    assert!(confirm_texts(InstallKind::Restart, "build box", &ssh, &held)
+        .1
+        .ends_with(
+            " The daemon listens on port 7443 on every address there and keeps running after this \
+             app quits. This window's chat tabs of Studio close, and this app connects to the \
+             daemon there again when the steps end."
+        ));
 }
 
 /// Every question, for every context a caller can build and both
@@ -648,6 +662,7 @@ fn no_question_says_less_than_the_run_can_do() {
                             let expected = match kind {
                                 Restart => restarted,
                                 _ if stops => replaced,
+                                Reinstall => REINSTALL_NOTHING_RUNS,
                                 _ => install,
                             };
                             assert_eq!(rest, expected, "{what}");
@@ -1035,11 +1050,16 @@ fn a_failed_start_says_what_the_run_left() {
         Some("Nothing was replaced on build box: the daemon there did not stop, and still runs.")
     );
 
-    // The new daemon could not be put in place. A daemon that ran there was
-    // stopped, and whether it runs again is not known; where none ran, what
+    // The new daemon could not be put in place. A daemon that ran there may
+    // have been stopped (an activation that refuses a folder does so before
+    // its stop), and whether it runs now is not known; where none ran, what
     // runs there now is not known.
     let not_in_place = RemoteError::CopyFailed {
         last_line: "the new daemon could not be put in place".into(),
+    };
+    let refused_before_its_stop = RemoteError::CopyFailed {
+        last_line: "the folder bin there is not a SmithAgents daemon's, and was left as it is"
+            .into(),
     };
     for (kind, daemon, ran) in [
         (Upgrade, DaemonFound::Found(older()), Ran::Answered),
@@ -1047,17 +1067,19 @@ fn a_failed_start_says_what_the_run_left() {
         (Reinstall, DaemonFound::Unusable, Ran::Silent),
         (Upgrade, DaemonFound::Missing, Ran::Silent),
     ] {
-        let vm = at_the_start(kind, daemon, ran, copied(), not_in_place.clone());
-        assert_eq!(
-            vm.ending.as_deref(),
-            Some(
-                "The new daemon could not be put in place on build box. The daemon that ran \
-                 there was stopped, and whether it runs again is not known. Check the machine, on \
-                 this runtime's row, says what is there."
-            ),
-            "{kind:?} {ran:?}"
-        );
-        assert_eq!(*row(&vm, START_STEP), failed(&said(&not_in_place)));
+        for error in [not_in_place.clone(), refused_before_its_stop.clone()] {
+            let vm = at_the_start(kind, daemon.clone(), ran, copied(), error.clone());
+            assert_eq!(
+                vm.ending.as_deref(),
+                Some(
+                    "The new daemon could not be put in place on build box. The daemon that ran \
+                     there may have been stopped, and whether it runs now is not known. Check the \
+                     machine, on this runtime's row, says what is there."
+                ),
+                "{kind:?} {ran:?} {error:?}"
+            );
+            assert_eq!(*row(&vm, START_STEP), failed(&said(&error)));
+        }
     }
     for (kind, daemon) in [
         (Install, DaemonFound::Missing),
@@ -1176,6 +1198,63 @@ fn a_failed_start_says_what_the_run_left() {
                 Some(NOT_KNOWN),
                 "{kind:?} {ran:?} {error:?}"
             );
+        }
+    }
+}
+
+/// What the run is asked with comes from the same place as the question's
+/// text: `nothing_runs` exactly where the question said nothing runs there
+/// (it does not say the daemon stops) and the kind could stop one (an
+/// Upgrade or a Reinstall); every other question of a kind that can stop
+/// one says it stops. `Proceed` exactly where the question said the daemon
+/// did not answer.
+#[test]
+fn a_run_is_asked_with_what_its_question_said() {
+    let mut forward = ssh();
+    forward.data_path = DataPathChoice::PortForward;
+    for connection in [ssh(), forward] {
+        for kind in [Install, Upgrade, Reinstall, Restart] {
+            for unanswered in [false, true] {
+                for runs_now in [false, true] {
+                    for none_there in [false, true] {
+                        for holds_open in [None, Some("Studio".to_owned())] {
+                            let context = QuestionContext {
+                                unanswered,
+                                runs_now,
+                                holds_open,
+                                none_there,
+                            };
+                            let what = format!("{kind:?} {context:?}");
+                            let (_, text, _) = confirm_texts(kind, NAME, &connection, &context);
+                            let said_to = asked(kind, &context);
+                            let can_stop = matches!(kind, Upgrade | Reinstall);
+                            let says_it_stops = text.contains("The daemon there stops");
+                            assert_eq!(
+                                said_to.nothing_runs,
+                                can_stop && !says_it_stops,
+                                "{what}: {text}"
+                            );
+                            assert_eq!(
+                                said_to.nothing_runs,
+                                can_stop && none_there && !unanswered && !runs_now,
+                                "{what}"
+                            );
+                            if !said_to.nothing_runs && kind != Install {
+                                assert!(text.contains("stops"), "{what}: {text}");
+                            }
+                            assert_eq!(
+                                said_to.unanswered,
+                                if unanswered {
+                                    Unanswered::Proceed
+                                } else {
+                                    Unanswered::Refuse
+                                },
+                                "{what}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

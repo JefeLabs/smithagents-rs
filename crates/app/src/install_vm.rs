@@ -36,7 +36,8 @@
 use std::time::Instant;
 
 use smithagents_client::remote::{
-    BundleRoots, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError, Step, StepNote,
+    Asked, BundleRoots, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError, Step,
+    StepNote, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 
@@ -145,9 +146,10 @@ pub struct QuestionContext {
     /// The run before ended with DidNotAnswer (B3): the second question.
     pub unanswered: bool,
     /// The run before ended with RunsThere: a daemon runs there although
-    /// the question before said none did. The question says so first, and
-    /// says the kind's own text that the daemon there stops, whatever
-    /// `none_there` says.
+    /// the question before said none did. The question says so first;
+    /// then Upgrade's and Reinstall's say their own text, that the daemon
+    /// there stops, whatever `none_there` says, Restart's its own, and an
+    /// Install's keeps Install's text (an Install never stops a daemon).
     pub runs_now: bool,
     /// The run will hold the open Workspace's link: that Workspace's shown name (W9).
     pub holds_open: Option<String>,
@@ -157,9 +159,9 @@ pub struct QuestionContext {
     /// ending of a check of it takes away (a program file or a daemon
     /// running found there, a failure, no answer). Never set for a daemon
     /// that runs. With `unanswered` or `runs_now` (a daemon runs), it
-    /// changes nothing. The root runs a question that took Install's text
-    /// for this with `Asked::nothing_runs`, so that the run stops at the
-    /// check if a daemon runs there after all.
+    /// changes nothing. The run a question that took Install's text for
+    /// this was answered with is asked with `Asked::nothing_runs` ([`asked`]),
+    /// so that it stops at the check if a daemon runs there after all.
     pub none_there: bool,
 }
 
@@ -280,21 +282,23 @@ impl StepsVm {
         }
     }
 
-    /// The run's end: `ended`; `try_again` for an Err but DidNotAnswer (whose second question the
-    /// root asks); `ending` per "Names and texts", the start's by W2; with `cancelled` and an
+    /// The run's end: `ended`; `try_again` for an Err but DidNotAnswer and RunsThere (after
+    /// each, the root asks its question again: the second question, or the one that says a daemon
+    /// runs there now); `ending` per "Names and texts", the start's by W2; with `cancelled` and an
     /// `Err((Step::Copy, _))` the Copy row reads CANCELLED_TEXT and the ending is the cancel's (W1).
     ///
-    /// `RunsThere`, like `DidNotAnswer`, has no `try_again`: the root asks
-    /// its question again. The failed step's row is set again from
-    /// `result`, so the steps say it even if its event was not told.
-    /// `cancelled` is the caller's word that a cancel ended the copy while
-    /// it ran; a stop before the copy (nothing was sent, so no copy ran for
-    /// a cancel to end) keeps its own texts all the same. At "Start the
-    /// daemon", by whether a daemon was running there at the check:
+    /// The failed step's row is set again from `result`, so the steps say it
+    /// even if its event was not told. `cancelled` is the caller's word that
+    /// a cancel ended the copy while it ran; a stop before the copy (nothing
+    /// was sent, so no copy ran for a cancel to end) keeps its own texts all
+    /// the same. At "Start the daemon", by whether a daemon was running
+    /// there at the check:
     /// - `DidNotStop`: nothing was replaced, and that daemon still runs;
     /// - `CopyFailed` (the activation could not put the new daemon in
-    ///   place): with a daemon that ran, it was stopped, and whether it runs
-    ///   again is not known; with none, what runs there now is not known;
+    ///   place): with a daemon that ran, it may have been stopped (an
+    ///   activation that refuses a folder does so before its stop, and the
+    ///   error does not tell which), and whether it runs now is not known;
+    ///   with none, what runs there now is not known;
     /// - `DidNotStart` or `PortInUse`: after a copy, the new daemon is in
     ///   place and not running; of a restart, and of an upgrade that copied
     ///   nothing and restarted the older daemon that answered (a daemon ran,
@@ -355,9 +359,9 @@ impl StepsVm {
                 "Nothing was replaced on {name}: the daemon there did not stop, and still runs."
             )),
             RemoteError::CopyFailed { .. } if self.ran_at_check => Some(format!(
-                "The new daemon could not be put in place on {name}. The daemon that ran there was \
-                 stopped, and whether it runs again is not known. Check the machine, on this \
-                 runtime's row, says what is there."
+                "The new daemon could not be put in place on {name}. The daemon that ran there may \
+                 have been stopped, and whether it runs now is not known. Check the machine, on \
+                 this runtime's row, says what is there."
             )),
             RemoteError::CopyFailed { .. } => Some(not_known()),
             RemoteError::DidNotStart { .. } | RemoteError::PortInUse { .. } if self.copied => Some(
@@ -562,10 +566,12 @@ pub fn copy_progress_text(done: u64, total: u64) -> String {
 ///   `RunsThere`), then with `unanswered` that it did not answer (B3);
 /// - the kind's own: Install's says where the daemon is put and that it
 ///   starts there; Upgrade's and Reinstall's that the daemon there stops
-///   and the agents working there are cut off, or Install's where the last
-///   check of that place found no daemon (S5), unless a daemon is said to
-///   run (`unanswered`, `runs_now`): the stronger text is then said.
-///   Restart's is its own;
+///   and the agents working there are cut off, or where the last check of
+///   that place found no daemon (S5), unless a daemon is said to run
+///   (`unanswered`, `runs_now`), the text that says nothing stops:
+///   Install's for an Upgrade, and for a Reinstall, which always copies,
+///   that its daemon is put there in place of any that is there. Restart's
+///   is its own;
 /// - what every start does, whatever the kind (every start, activation and
 ///   restart passes the same options): with HTTPS, where the daemon
 ///   listens and that it keeps running after this app quits; with the SSH
@@ -587,10 +593,15 @@ pub fn confirm_texts(
         InstallKind::Restart => (format!("Restart the daemon on {name}?"), "Restart"),
     };
     let destination = ssh.destination.as_str();
-    let nothing_runs = context.none_there && !context.unanswered && !context.runs_now;
+    let says_nothing_runs = says_nothing_runs(kind, context);
     let what = match kind {
         InstallKind::Install => install_text(ssh),
-        InstallKind::Upgrade | InstallKind::Reinstall if nothing_runs => install_text(ssh),
+        InstallKind::Upgrade if says_nothing_runs => install_text(ssh),
+        InstallKind::Reinstall if says_nothing_runs => format!(
+            "SmithAgents puts its daemon in {} on {destination}, in place of any that is there, and \
+             starts it there.",
+            ssh.home.as_str()
+        ),
         InstallKind::Upgrade | InstallKind::Reinstall => format!(
             "The daemon there stops while it is replaced. Agents working on {name} are cut off \
              mid-turn and show as dead until they get their next message."
@@ -628,6 +639,39 @@ pub fn confirm_texts(
     (title, text, button)
 }
 
+/// Whether `kind`'s question, in `context`, takes the text that says
+/// nothing runs there in place of its own, which says the daemon there
+/// stops (S5): an Upgrade's or a Reinstall's, where the last check of that
+/// place found no daemon and nothing since said that one runs. Never an
+/// Install's, which never stops a daemon, nor a Restart's. [`confirm_texts`]
+/// and [`asked`] both read it, so what a run is asked with is what its
+/// question said.
+fn says_nothing_runs(kind: InstallKind, context: &QuestionContext) -> bool {
+    matches!(kind, InstallKind::Upgrade | InstallKind::Reinstall)
+        && context.none_there
+        && !context.unanswered
+        && !context.runs_now
+}
+
+/// What the run the question of `kind` in `context` confirmed is asked
+/// with (`run_install`'s `asked`): `nothing_runs` exactly where the
+/// question said nothing runs there (an Upgrade's or a Reinstall's that
+/// does not say the daemon stops, [`confirm_texts`]), so that the run stops
+/// at the check with `RunsThere` if a daemon runs there after all; `Proceed`
+/// exactly where the question said the daemon did not answer
+/// (`context.unanswered`), else `Refuse`. The next task passes this value
+/// and no other.
+pub fn asked(kind: InstallKind, context: &QuestionContext) -> Asked {
+    Asked {
+        unanswered: if context.unanswered {
+            Unanswered::Proceed
+        } else {
+            Unanswered::Refuse
+        },
+        nothing_runs: says_nothing_runs(kind, context),
+    }
+}
+
 /// Install's own text: where the daemon is put, and that it starts there.
 fn install_text(ssh: &SshRuntime) -> String {
     format!(
@@ -646,14 +690,15 @@ fn keeps_running_text(ssh: &SshRuntime) -> String {
     let port = ssh.https_port;
     match ssh.data_path {
         DataPathChoice::Auto if ssh.https_listen.is_unspecified() => format!(
-            " It listens on port {port} on every address there and keeps running after this app \
-             quits."
+            " The daemon listens on port {port} on every address there and keeps running after \
+             this app quits."
         ),
         DataPathChoice::Auto => format!(
-            " It listens on port {port} at {} there and keeps running after this app quits.",
+            " The daemon listens on port {port} at {} there and keeps running after this app \
+             quits.",
             ssh.https_listen
         ),
-        DataPathChoice::PortForward => " It keeps running after this app quits.".to_owned(),
+        DataPathChoice::PortForward => " The daemon keeps running after this app quits.".to_owned(),
     }
 }
 
