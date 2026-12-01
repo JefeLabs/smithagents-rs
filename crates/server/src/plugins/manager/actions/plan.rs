@@ -285,12 +285,7 @@ fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
             .and_then(|to| credential_within_bound(request).map(|()| to))
         {
             Ok(to) => requests.push(shown_request(request, to)),
-            Err(e) => {
-                return Planned::Failed(clean_message(&format!(
-                    "request {} of {m} could not be sent: {e}",
-                    n + 1
-                )))
-            }
+            Err(e) => return Planned::Failed(could_not_be_sent(n + 1, m, &e)),
         }
     }
     let shown = RunPlan::Requests {
@@ -303,6 +298,12 @@ fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
         requests,
     };
     planned(shown, PlanToSend::Requests { plan })
+}
+
+/// Request `n` of `m` is refused before anything left, with the host's
+/// `reason`: at a plan, as the send would refuse it, or at the send itself.
+pub(super) fn could_not_be_sent(n: usize, m: usize, reason: &HttpError) -> String {
+    clean_message(&format!("request {n} of {m} could not be sent: {reason}"))
 }
 
 /// A plan to propose: `shown` and `send` with their [`digest`], computed

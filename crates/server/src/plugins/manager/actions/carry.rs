@@ -20,17 +20,18 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use smithagents_core::action::{RunOutcome, RunPlan, RunState, StepKind};
+use smithagents_core::action::{RunOutcome, RunPlan, RunState, StepKind, MAX_MESSAGE_BYTES};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::ActionRunId;
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose};
+use smithagents_plugin_protocol::text::ELLIPSIS;
 use smithagents_plugin_protocol::{
     ActionOutcome, ActionRequest, HttpError, HttpResponse, PluginError,
 };
 
-use super::plan::{self, Planned};
-use super::{end, hold_plan, step, ActionsState};
+use super::plan::{self, could_not_be_sent, Planned};
+use super::{end, hold_plan, step, within_bounds};
 use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
 use crate::plugins::settings;
 use crate::store::{PlanToSend, RunRecord, StoreError};
@@ -40,32 +41,59 @@ const PLAN_CHANGED: &str =
     "the plan changed since it was approved; nothing was sent: approve the new plan or cancel";
 /// The record the run is on is gone.
 const RECORD_GONE: &str = "the record is no longer stored; nothing was sent";
-/// The plugin cannot run any more when the run's place comes.
+/// The plugin was turned off by the time the run's place came.
 const TURNED_OFF: &str = "the plugin was turned off before the run started; nothing was sent";
+/// The plugin cannot run any more, for another reason than being turned
+/// off (stopped by a failure, no longer loaded or allowed), by the time the
+/// run's place came.
+const STOPPED: &str = "the plugin stopped before the run started; nothing was sent";
+/// The plugin was turned off or stopped after the run started, before its
+/// first request was handed over.
+const OFF_BEFORE_SENDING: &str =
+    "the plugin was turned off or stopped before anything was sent; nothing was sent";
 /// The record could not be read, which the daemon needs before it plans
 /// again.
 const RECORD_UNREADABLE: &str = "the daemon could not read the record; nothing was sent";
 /// An approved run that holds no plan of requests: none the daemon makes.
 const NO_PLAN: &str = "the daemon holds no plan to send for this run; nothing was sent";
 
-/// Lowers the busy count once, when dropped: [`carry_out`] holds one for
-/// the whole of a run's carrying-out, so the count falls once whatever ends
-/// it, a panic included.
-struct Busy<'a>(&'a ActionsState);
+/// One run counted busy: it raises the count as it is made, and lowers it
+/// once as it drops, whatever ends the run, a panic included, or a task
+/// dropped before it first ran.
+pub(super) struct Busy(Arc<Inner>);
 
-impl Drop for Busy<'_> {
-    fn drop(&mut self) {
-        self.0.busy.send_modify(|n| *n = n.saturating_sub(1));
+impl Busy {
+    fn raised(inner: Arc<Inner>) -> Busy {
+        inner.actions.busy.send_modify(|n| *n += 1);
+        Busy(inner)
     }
 }
 
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0
+            .actions
+            .busy
+            .send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Counts `run`, approved and saved, busy, and carries it out on a task of
+/// its own ([`carry_out`]). The count's guard is made here and moved into
+/// the task, so that even a task dropped before it first runs lowers it.
+pub(super) fn carry_out_detached(inner: &Arc<Inner>, run: ActionRunId) {
+    let busy = Busy::raised(Arc::clone(inner));
+    tokio::spawn(carry_out(Arc::clone(inner), run, busy));
+}
+
 /// Carries out the approved run `run`, as the module says. It alone gives
-/// back the place the run takes and lowers the busy count its approval
-/// raised, each once, whatever ended the run: an ending, a cancel while it
-/// waited, a store that failed, or a panic (logged by the run's id only;
-/// the run is then left as it was last stored, which a restart ends).
-pub(super) async fn carry_out(inner: Arc<Inner>, run: ActionRunId) {
-    let _busy = Busy(&inner.actions);
+/// back the place the run takes, and `busy`, held to its end, lowers the
+/// count its approval raised, each once, whatever ended the run: an ending,
+/// a cancel while it waited, a store that failed, or a panic (logged by the
+/// run's id only; the run is then left as it was last stored, which a
+/// restart ends).
+pub(super) async fn carry_out(inner: Arc<Inner>, run: ActionRunId, busy: Busy) {
+    let _busy = busy;
     if AssertUnwindSafe(carry(&inner, run))
         .catch_unwind()
         .await
@@ -108,11 +136,12 @@ async fn carry(inner: &Inner, id: ActionRunId) {
 
 /// Reads the run again under `transitions`, its place taken, and makes it
 /// `running` (saved and announced): `None` when it is to go no further. A
-/// run cancelled meanwhile stops as it is; one whose plugin can no longer
-/// run is `cancelled`. While the daemon shuts down it is left approved, for
-/// the next start to end with its own sentence. A run whose `running`
-/// cannot be saved is left approved and holds its record: it can be
-/// cancelled.
+/// run cancelled meanwhile stops as it is; one whose plugin was turned off
+/// is `cancelled` with [`TURNED_OFF`], and one whose plugin can no longer
+/// run for another reason with [`STOPPED`]. While the daemon shuts down it
+/// is left approved, for the next start to end with its own sentence. A run
+/// whose `running` cannot be saved is left approved and holds its record:
+/// it can be cancelled.
 async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunRecord)> {
     let _one_change = inner.actions.transitions.lock().await;
     let mut record = match inner.store.action_run(id).await {
@@ -132,10 +161,12 @@ async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunR
     }
     let plugin = inner.plugins.get(&record.run.plugin_id);
     let Some(plugin) = plugin.filter(|plugin| inner.usable(plugin)) else {
+        let turned_off = plugin.is_some_and(|plugin| !plugin.live().enabled);
+        let error = if turned_off { TURNED_OFF } else { STOPPED };
         end(
             &mut record.run,
             RunState::Cancelled,
-            Some(TURNED_OFF.to_owned()),
+            Some(error.to_owned()),
             inner.now(),
         );
         // Should the save fail, the stored run is approved, which a restart
@@ -234,6 +265,14 @@ impl Run<'_> {
             return self.conflict(send, shown, digest).await;
         }
 
+        // The plugin asked about once more, while nothing has left: turned
+        // off or stopped during the second plan, nothing is sent.
+        if !inner.usable(plugin) {
+            return self
+                .end(RunState::Failed, OFF_BEFORE_SENDING.to_owned())
+                .await;
+        }
+
         // The approved requests, in order, on the daemon's own send.
         let handle = loaded.services.begin_send();
         let m = approved.requests.len();
@@ -242,7 +281,7 @@ impl Run<'_> {
         for (i, request) in approved.requests.iter().enumerate() {
             let n = i + 1;
             if !self.note_sending(n).await {
-                return self.end(RunState::Failed, not_recorded(n, m)).await;
+                return self.end(RunState::Failed, not_saved(n, m)).await;
             }
             match handle.http(request.clone()).await {
                 Ok(answer) => match answer.status {
@@ -269,7 +308,9 @@ impl Run<'_> {
             }
         }
 
-        // The plugin reads the answers: what came of the run.
+        // The plugin reads the answers: what came of the run. Whatever its
+        // call ends in but an outcome, the run says that the service was
+        // handed requests.
         let call = loaded.services.begin_call(CallPurpose::Complete);
         let req = ActionRequest {
             action: decl.id.clone(),
@@ -282,6 +323,7 @@ impl Run<'_> {
             .runtime
             .complete_action(call, req, approved, responses)
             .await;
+        let sent = self.record.run.requests_sent;
         match (completed, refusal) {
             (Ok(outcome), None) => self.done(&outcome).await,
             (Ok(_), Some((status, n))) => {
@@ -289,14 +331,17 @@ impl Run<'_> {
                     .await;
             }
             (Err(CallError::Plugin(PluginError::Refused { message })), _) => {
-                self.end(RunState::Refused, clean_message(&message)).await;
+                let error = after_sending(&message, sent, m);
+                self.end(RunState::Refused, error).await;
             }
             (Err(CallError::Plugin(PluginError::Conflict { message })), _) => {
                 // Final: something was sent.
-                self.end(RunState::Conflict, clean_message(&message)).await;
+                let error = after_sending(&message, sent, m);
+                self.end(RunState::Conflict, error).await;
             }
             (Err(e), _) => {
                 let error = plan::failed_call(inner, plugin, loaded.runtime.mode(), &e).await;
+                let error = after_sending(&error, sent, m);
                 self.end(RunState::Failed, error).await;
             }
         }
@@ -344,23 +389,29 @@ impl Run<'_> {
     /// The plan asked for again does not send the same: the run holds the
     /// new plan, as it is shown and as it would be sent, with its new
     /// digest, its approval cleared, and awaits a decision on it. It keeps
-    /// its record.
-    async fn conflict(mut self, send: PlanToSend, shown: RunPlan, digest: String) {
+    /// its record. The new plan is kept as a start keeps one
+    /// ([`within_bounds`]): a member over a bound of what is stored fails
+    /// the run with the over-bound sentence, and its record is given back.
+    async fn conflict(self, send: PlanToSend, shown: RunPlan, digest: String) {
         let inner = self.inner;
         let _one_change = inner.actions.transitions.lock().await;
-        let record = &mut self.record;
-        hold_plan(record, shown, send, digest);
+        let mut record = self.record;
+        hold_plan(&mut record, shown, send, digest);
         record.run.approved_by = None;
         record.run.approved_at = None;
+        let at = inner.now();
         end(
             &mut record.run,
             RunState::Conflict,
             Some(PLAN_CHANGED.to_owned()),
-            inner.now(),
+            at,
         );
         record.run.awaits_decision = true;
-        if !save_and_announce(inner, record).await {
-            // Stored as `running`, which a restart ends: nothing holds it.
+        let record = within_bounds(record, at);
+        let saved = save_and_announce(inner, &record).await;
+        if !saved || !record.run.is_open() {
+            // Not stored (it is `running`, which a restart ends), or ended:
+            // nothing holds its record.
             inner.actions.release(&record.run);
         }
     }
@@ -372,7 +423,7 @@ impl Run<'_> {
         let message = clean_message(&outcome.message);
         self.record.run.outcome = Some(RunOutcome {
             message: (!message.is_empty()).then_some(message),
-            url: outcome.web_url().map(str::to_owned),
+            url: outcome.kept_url(),
         });
         let declared = self.plugin.manifest.resources.len();
         let named: Vec<String> = outcome.sync.iter().take(declared).cloned().collect();
@@ -414,17 +465,11 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Request `n` of `m` was refused before anything left, with the host's
-/// `reason`.
-fn could_not_be_sent(n: usize, m: usize, reason: &HttpError) -> String {
-    clean_message(&format!("request {n} of {m} could not be sent: {reason}"))
-}
-
-/// Request `n` of `m` was not sent: the daemon could not record that it
-/// would be.
-fn not_recorded(n: usize, m: usize) -> String {
+/// Request `n` of `m` was not sent: the daemon could not save the run
+/// before sending it.
+fn not_saved(n: usize, m: usize) -> String {
     clean_message(&format!(
-        "request {n} of {m} could not be sent: the daemon could not record it"
+        "request {n} of {m} could not be sent: the daemon could not save the run before sending it"
     ))
 }
 
@@ -452,9 +497,40 @@ fn service_answered(status: u16, n: usize, m: usize) -> String {
     ))
 }
 
+/// `error`, what a completion ended in after `sent` of the plan's `m`
+/// requests had been handed to the service, followed by that: `; its
+/// request had been handed to the service` for a plan of one request, else
+/// `; <sent> of <m> requests had been handed to the service`. The error is
+/// cut first, so that the whole is one line within a run's bound with what
+/// was sent always kept. Nothing is added when nothing was sent.
+fn after_sending(error: &str, sent: u32, m: usize) -> String {
+    let error = clean_message(error);
+    if sent == 0 {
+        return error;
+    }
+    let said = if m == 1 {
+        "; its request had been handed to the service".to_owned()
+    } else {
+        format!("; {sent} of {m} requests had been handed to the service")
+    };
+    let room = MAX_MESSAGE_BYTES - said.len();
+    let error = if error.len() <= room {
+        error
+    } else {
+        let mut end = room - ELLIPSIS.len_utf8();
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut cut = error[..end].trim_end().to_owned();
+        cut.push(ELLIPSIS);
+        cut
+    };
+    clean_message(&format!("{error}{said}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
+    use smithagents_plugin_protocol::text::hidden;
 
     use super::*;
 
@@ -482,7 +558,7 @@ mod tests {
             ),
         ];
         for sentence in &sentences {
-            assert!(sentence.len() <= 1024, "{}", sentence.len());
+            assert!(sentence.len() <= MAX_MESSAGE_BYTES, "{}", sentence.len());
             assert!(sentence.ends_with(ELLIPSIS), "{sentence}");
             assert!(!sentence.chars().any(hidden), "{sentence:?}");
         }
@@ -517,8 +593,44 @@ mod tests {
             "the service answered 404 to request 1 of 3"
         );
         assert_eq!(
-            not_recorded(1, 2),
-            "request 1 of 2 could not be sent: the daemon could not record it"
+            not_saved(1, 2),
+            "request 1 of 2 could not be sent: the daemon could not save the run before sending it"
         );
+    }
+
+    #[test]
+    fn a_completion_that_fails_after_sending_says_what_was_sent() {
+        assert_eq!(
+            after_sending("the plugin call timed out", 1, 1),
+            "the plugin call timed out; its request had been handed to the service"
+        );
+        assert_eq!(
+            after_sending("the fixture refuses", 2, 3),
+            "the fixture refuses; 2 of 3 requests had been handed to the service"
+        );
+        assert_eq!(after_sending("nothing\u{200b}went", 0, 2), "nothing went");
+        // The longest a plugin can say: its words are cut, what was sent
+        // is kept whole.
+        let long = "refused\u{202e} é\u{200b}\n".repeat(80_000);
+        for (sent, m, said) in [
+            (
+                1,
+                1,
+                "; its request had been handed to the service".to_owned(),
+            ),
+            (
+                10,
+                10,
+                "; 10 of 10 requests had been handed to the service".to_owned(),
+            ),
+        ] {
+            let error = after_sending(&long, sent, m);
+            assert!(error.len() <= MAX_MESSAGE_BYTES, "{}", error.len());
+            assert!(error.ends_with(&said), "{error}");
+            assert!(error.starts_with("refused é refused é"), "{error}");
+            let first = &error[..error.len() - said.len()];
+            assert!(first.ends_with(ELLIPSIS), "{first}");
+            assert!(!error.chars().any(hidden), "{error:?}");
+        }
     }
 }

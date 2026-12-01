@@ -598,6 +598,27 @@ fn an_outcomes_url_is_given_only_as_a_bounded_web_address() {
 }
 
 #[test]
+fn an_outcomes_url_is_kept_as_a_parser_writes_it() {
+    // A direction-changing and a zero-width character in the path and the
+    // query: percent-encoded, never raw.
+    let kept = outcome(Some("https://a.example/a\u{202e}b?q=\u{200b}x"))
+        .kept_url()
+        .unwrap();
+    assert_eq!(kept, "https://a.example/a%E2%80%AEb?q=%E2%80%8Bx");
+    assert_eq!(
+        outcome(Some("https://github.com/o/r/issues/7")).kept_url(),
+        Some("https://github.com/o/r/issues/7".into())
+    );
+    // Whatever `web_url` refuses, and one longer than 4 KiB once encoded.
+    assert_eq!(outcome(Some("javascript:alert(1)")).kept_url(), None);
+    assert_eq!(outcome(None).kept_url(), None);
+    let base = "https://a.example/";
+    let encoded_long = format!("{base}{}", "\u{200b}".repeat((4096 - base.len()) / 3));
+    assert!(outcome(Some(&encoded_long)).web_url().is_some());
+    assert_eq!(outcome(Some(&encoded_long)).kept_url(), None);
+}
+
+#[test]
 fn a_plugin_error_from_an_action_reads_as_its_kind() {
     assert_eq!(
         PluginError::Refused {

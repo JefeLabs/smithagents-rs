@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use smithagents_core::action::{
     command_line_bytes, ActionRun, PlannedRequest, RunFilter, RunPlan, RunState,
     MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES, MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS,
-    MAX_TARGET_ID_BYTES,
+    MAX_MESSAGE_BYTES, MAX_TARGET_ID_BYTES,
 };
 use smithagents_core::ids::ActionRunId;
 use smithagents_plugin_protocol::{
@@ -54,8 +54,6 @@ const MAX_ARGS: usize = 64;
 const MAX_ARG_CHARS: usize = 512;
 /// The directory shown as one line of at most this many characters.
 const MAX_CWD_CHARS: usize = 1024;
-/// A run's error and an outcome's message, as the manager cuts a message.
-const MAX_MESSAGE_BYTES: usize = 1024;
 /// A run's history: its first step and its last 63.
 const MAX_HISTORY: usize = 64;
 /// The inputs as compact JSON.

@@ -848,13 +848,19 @@ open = proposed, running, or conflict that awaits a decision
   approved. A run of the batch it does not name is never approved, a
   conflict included. Of two approvals of one run at once, one wins and the
   other is refused as not awaiting a decision. An approved run stays
-  `proposed`, with `approved_by` and `approved_at`, until a place is free.
+  `proposed`, with `approved_by` and `approved_at`, until a place is free;
+  so does a conflict approved again, its error cleared. Until a later
+  build ends what a restart interrupted, an approved run that a restart
+  left behind stays as it is until it is cancelled.
 - **Four places.** At most four runs of one plugin are carried out at
   once; the others wait, first come first served, and can still be
   cancelled. When a run's place comes, a run cancelled meanwhile goes no
-  further, and one whose plugin was turned off or cannot run any more is
-  `cancelled` (`the plugin was turned off before the run started; nothing
-  was sent`). Else it is `running`.
+  further; one whose plugin was turned off is `cancelled` (`the plugin was
+  turned off before the run started; nothing was sent`), and one whose
+  plugin cannot run any more for another reason (stopped by a failure, no
+  longer loaded or allowed) is `cancelled` too (`the plugin stopped before
+  the run started; nothing was sent`). One whose place comes as the daemon
+  shuts down is left approved. Else it is `running`.
 - **The plan again.** The run's record is read again (gone: `failed`, `the
   record is no longer stored; nothing was sent`), and the plugin plans the
   run again with the settings as they are now, checked as the first plan
@@ -869,7 +875,9 @@ open = proposed, running, or conflict that awaits a decision
   cleared, nothing is sent, and its error says so (`the plan changed since
   it was approved; nothing was sent: approve the new plan or cancel`).
   Approve it with the new digest, or cancel it: the old digest approves
-  nothing.
+  nothing. Last, while nothing has left, the plugin is asked about once
+  more: turned off or stopped meanwhile, the run is `failed` (`the plugin
+  was turned off or stopped before anything was sent; nothing was sent`).
 - **What is sent is what was approved.** When the plan asked for again
   sends the same, the daemon sends the requests of the plan that was
   approved, as it was stored, byte for byte, in order, on its own send (the
@@ -878,8 +886,8 @@ open = proposed, running, or conflict that awaits a decision
   answer that is not 2xx. `requests_sent` counts the requests handed to the
   service, answered or not: it is saved before each request is handed
   over, and a request whose count cannot be saved is not sent (`request
-  <n> of <m> could not be sent: the daemon could not record it`). A
-  request can end the sending three more ways:
+  <n> of <m> could not be sent: the daemon could not save the run before
+  sending it`). A request can end the sending three more ways:
   - `request <n> of <m> could not be sent: <the host's reason>`: the host
     refused it before anything left, such as a secret with no value
     (`secret missing: token`); it is not counted.
@@ -889,22 +897,29 @@ open = proposed, running, or conflict that awaits a decision
     done it: look before you start the action again.
   - `the service answered request <n> of <m> with a redirect (<status>),
     which is not followed; <n - 1> before it had been handed to the
-    service`: the request was not done where it was sent.
+    service`: the request was not done where it was sent, and those before
+    it were. Look before you start the action again; so too after a
+    refusal at a request after the first.
 - **The outcome.** Once every request was answered 2xx, or at the first
   4xx or 5xx, the plugin's `complete_action` reads the answers so far
   (reading only, as in a sync). After every answer was 2xx, its outcome
   makes the run `done`, with its message (one line of at most 1 KiB, none
-  when blank) and its `url` when `ActionOutcome::web_url` gives one; after
+  when blank) and its `url` when `ActionOutcome::web_url` gives one, kept
+  as a URL parser writes it out (percent-encoded, so no hidden or
+  direction-changing character is kept raw, and at most 4 KiB so); after
   a 4xx or 5xx, it makes the run `failed`, `the service answered <status>
   to request <n> of <m>`. Either way `Refused` makes the run `refused` with
   its message, and `Conflict` a `conflict` that is final: something was
   sent, so it awaits no decision and holds no record. `Auth` fails it and
   makes the daemon forget the plugin's cached secrets; a timeout or a
   crash fails it and stops the plugin as a sync's would; any other error
-  fails it with its text. Every error and message is one line of at most
-  1 KiB. What a service answered reaches the run only as the plugin's
-  completion words it: the daemon's own sentences name a status, never an
-  answer's body. And before anything is given an answer to the send, the
+  fails it with its text. Whatever the completion ends in but an outcome,
+  its error then says what was sent: `; its request had been handed to the
+  service` for a plan of one request, else `; <k> of <m> requests had been
+  handed to the service`, never cut (the words before it are). Every error
+  and message is one line of at most 1 KiB. What a service answered
+  reaches the run only as the plugin's completion words it: the daemon's
+  own sentences name a status, never an answer's body. And before anything is given an answer to the send, the
   host replaces in its body and in each of its headers' values what it
   added for the credential with `[secret]`: the header's whole value, the
   token or the base64 alone without `Bearer` or `Basic`, and each secret's
@@ -912,13 +927,16 @@ open = proposed, running, or conflict that awaits a decision
   cannot put it in a run, an event or the log, even through a completion
   that quotes the answer. A shorter value is masked only inside the whole
   header value, and a value the service gives back transformed (in another
-  encoding, or a part of it) is not recognised. A plugin's own calls (a
-  sync, a plan, a completion) are given their answers as they came.
+  encoding, a part of it, or the token in base64) is not recognised. A
+  plugin's own calls (a sync, a plan's and a completion's reads) are
+  given their answers as they came.
 - **Syncs asked for.** After any run that handed a request to the service,
   whatever its ending, a sync of the run's resource is asked for; after
   `done`, also of each resource the outcome's `sync` names that the plugin
   declares (no more entries are read than it declares resources). Each
-  runs next, or right after a sync of it already running.
+  runs next, or right after a sync of it already running; a plugin held
+  for sign-in, settings or setup, or stopped, is asked for none, and shows
+  the change at its next sync.
 - **Log lines.** What a plugin logs during an action's calls is the
   plugin's, cleaned and bounded as every plugin log line is (2 KiB a line,
   100 lines a call). The daemon's own lines about a run name its id,
@@ -1305,7 +1323,8 @@ manifest, setting or environment variable relaxes them.
   `198.18.0.0/15` is allowed on purpose: fake-IP DNS proxies such as Clash and
   Surge answer from that range, and refusing it would break users behind them.
 - During a sync only `GET` and `HEAD` are allowed, and a request body is
-  refused. (Writes are not built yet.)
+  refused. (Only the daemon's send of an approved plan writes:
+  [actions](#actions).)
 - A plugin may not set `Authorization`, `Cookie`, `Host`, `Proxy-*`,
   `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`,
   `Upgrade` or `Keep-Alive`, nor, during a sync, a method-override header
@@ -3414,9 +3433,11 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- Actions: a plugin's writes, with proposals, approval, conflict detection
-  and audit. During a sync a plugin can only read, and `POST` and friends
-  are refused.
+- Actions: the routes that start, approve and cancel a run, and the app's
+  screens for them; carrying out an action bound to a command; ending what
+  was in flight when the daemon restarts, and a proposal after 24 hours
+  ([actions](#actions)). A plugin's own calls only read; only the daemon's
+  send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

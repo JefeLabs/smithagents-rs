@@ -650,4 +650,13 @@ impl ActionOutcome {
             .as_deref()
             .filter(|url| url.len() <= MAX_URL_BYTES && is_web_url(url))
     }
+
+    /// [`Self::web_url`] as a URL parser writes it out: percent-encoded, so
+    /// that no hidden or direction-changing character is kept raw, and at
+    /// most 4 KiB written so. `None` when `web_url` gives none, or when the
+    /// written-out URL is longer.
+    pub fn kept_url(&self) -> Option<String> {
+        let parsed = url::Url::parse(self.web_url()?).ok()?;
+        Some(String::from(parsed)).filter(|url| url.len() <= MAX_URL_BYTES)
+    }
 }

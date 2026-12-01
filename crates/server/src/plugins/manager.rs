@@ -495,6 +495,8 @@ struct ResourceLive {
     sync: SyncState,
     due: Instant,
     /// Asked for by `sync_now`: runs next, even while the plugin needs auth.
+    /// Also asked for by an action's run that handed requests to the
+    /// service ([`Inner::request_sync`]), only while the plugin is not held.
     forced: bool,
 }
 
@@ -1413,12 +1415,22 @@ impl Inner {
 
     /// Asks for a sync of `kind`, a resource `plugin` declares (any other
     /// kind is left), and wakes the scheduler: it runs next, as `sync_now`'s
-    /// does, and while it syncs already, again once that sync ends. Unlike
-    /// `sync_now` it refuses nothing and forgets nothing: what changed the
-    /// records is what asks.
+    /// does, and while it syncs already, again once that sync ends. It
+    /// forgets nothing, so it asks only where `sync_now` would sync without
+    /// forgetting anything: a plugin that can run, enabled, not held for
+    /// sign-in, settings or setup, nor stopped, and the manager not shutting
+    /// down. A held plugin shows the change at its next sync, its own or
+    /// the owner's.
     fn request_sync(&self, plugin: &Managed, kind: &str) {
-        if let Some(r) = plugin.live().resource_mut(kind) {
-            r.forced = true;
+        {
+            let mut live = plugin.live();
+            let held = live.settings_error.is_some() || live.problem.is_some();
+            if !plugin.can_run() || !live.enabled || held || self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(r) = live.resource_mut(kind) {
+                r.forced = true;
+            }
         }
         self.wake.notify_one();
     }

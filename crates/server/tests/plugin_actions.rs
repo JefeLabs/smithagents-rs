@@ -21,6 +21,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::FutureExt;
 use serde_json::{json, Value};
 use smithagents_core::action::{
     ActionBatch, ActionRun, Actor, Credential, RequestBody, RunApproval, RunFilter, RunPlan,
@@ -36,7 +37,7 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
 use smithagents_plugin_protocol::{
     ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Item, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    Item, LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::ApiError;
 use smithagents_server::events::EventBus;
@@ -51,6 +52,11 @@ use tokio::sync::broadcast;
 
 /// The value of the fixture's secret `token`: never in a plan.
 const TOKEN: &str = "s3cr3t-action-value";
+/// The values of the fixture's other secrets, for `Basic` and a named
+/// header: never in a plan either.
+const USER: &str = "u5er-action-value";
+const PASSWORD: &str = "pa55-action-value";
+const API_KEY: &str = "k3y-action-value";
 
 // ---------------------------------------------------------------- the server
 
@@ -68,8 +74,9 @@ struct Seen {
 enum Answer {
     /// This status and body.
     Text(u16, String),
-    /// This status, and the request's own `Authorization` value as the
-    /// body: a service that echoes the credential it was sent.
+    /// This status, and the credential the request carried (its
+    /// `Authorization`, else its `X-Api-Key`) in the body, `you sent <it>`,
+    /// and in the header `x-echo`: a service that echoes what it was sent.
     EchoAuthorization(u16),
 }
 
@@ -178,6 +185,13 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         .headers
         .get(axum::http::header::AUTHORIZATION)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    // The credential, whichever header carries it.
+    let credential = authorization.clone().or_else(|| {
+        parts
+            .headers
+            .get("x-api-key")
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+    });
     shared.seen.lock().unwrap().push(Seen {
         method: method.clone(),
         path: path.clone(),
@@ -194,11 +208,15 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         Some(Answer::Text(status, body)) => {
             (StatusCode::from_u16(status).unwrap(), body).into_response()
         }
-        Some(Answer::EchoAuthorization(status)) => (
-            StatusCode::from_u16(status).unwrap(),
-            format!("you sent {}", authorization.unwrap_or_default()),
-        )
-            .into_response(),
+        Some(Answer::EchoAuthorization(status)) => {
+            let credential = credential.unwrap_or_default();
+            (
+                StatusCode::from_u16(status).unwrap(),
+                [("x-echo", credential.clone())],
+                format!("you sent {credential}"),
+            )
+                .into_response()
+        }
         None => (StatusCode::CREATED, "{}").into_response(),
     }
 }
@@ -214,7 +232,12 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 /// detail of 300 characters; `auth` answers `Auth`; `long-complete` plans
 /// a `POST` and its completion refuses with over a megabyte of text;
 /// `echo-note` plans a `POST` with the `token` and its completion copies
-/// the last answer's body into what it says.
+/// the last answer's body into what it says; `slow-complete`'s completion
+/// sleeps a second; `auth-later` answers `Auth` once the setting `refuse`
+/// is `auth`; `sync-note` and `linked-note` take the outcome's `sync` and
+/// `url` from their text; `echo` puts an echoed credential where its text
+/// says ([`echo_parts`]). While `syncs_refused` is set, every sync answers
+/// `Auth`.
 struct Counting {
     syncs: AtomicUsize,
     /// Plans asked for, and plans that ended (answered, failed or panicked).
@@ -223,6 +246,8 @@ struct Counting {
     /// Plans being made now, and the most at any moment.
     planning: AtomicUsize,
     most_planning: AtomicUsize,
+    /// While set, every sync answers `Auth`.
+    syncs_refused: AtomicBool,
 }
 
 /// Counts a plan's call out when it ends, however it ends.
@@ -243,6 +268,7 @@ impl Counting {
             plans_ended: AtomicUsize::new(0),
             planning: AtomicUsize::new(0),
             most_planning: AtomicUsize::new(0),
+            syncs_refused: AtomicBool::new(false),
         }
     }
 
@@ -288,6 +314,29 @@ impl Counting {
             "auth" => Err(PluginError::Auth {
                 message: "the token was rejected".into(),
             }),
+            "auth-later" if req.settings["refuse"] == "auth" => Err(PluginError::Auth {
+                message: "the token was rejected".into(),
+            }),
+            "auth-later" | "slow-complete" | "sync-note" | "linked-note" => {
+                Ok(one_post("Note it".into(), Vec::new(), url))
+            }
+            "echo" => {
+                let mut plan = one_post("Note it with a credential".into(), Vec::new(), url);
+                plan.requests[0].auth = Some(match echo_parts(&req).0.as_str() {
+                    "basic" => Auth::Basic {
+                        user_secret: "user".into(),
+                        password_secret: "password".into(),
+                    },
+                    "header" => Auth::Header {
+                        name: "X-Api-Key".into(),
+                        secret: "api-key".into(),
+                    },
+                    _ => Auth::Bearer {
+                        secret: "token".into(),
+                    },
+                });
+                Ok(plan)
+            }
             "long-refusal" => Err(PluginError::Refused {
                 message: long_text(),
             }),
@@ -311,6 +360,11 @@ impl Counting {
 impl Plugin for Counting {
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
+        if self.syncs_refused.load(Ordering::SeqCst) {
+            return Err(PluginError::Auth {
+                message: "the token was rejected".into(),
+            });
+        }
         if req.resource == "notes" {
             return Ok(SyncPage {
                 upserts: vec![Item {
@@ -371,9 +425,76 @@ impl Plugin for Counting {
                     })
                 }
             }
+            "slow-complete" => {
+                std::thread::sleep(Duration::from_millis(1000));
+                Ok(ActionOutcome {
+                    message: "late".into(),
+                    url: None,
+                    sync: Vec::new(),
+                })
+            }
+            // Its text is the kinds to sync, by commas, or the outcome's
+            // address.
+            "sync-note" | "linked-note" => {
+                let text = req.inputs["text"].as_str().unwrap_or_default();
+                let linked = req.action == "linked-note";
+                Ok(ActionOutcome {
+                    message: "noted".into(),
+                    url: linked.then(|| text.to_owned()),
+                    sync: if linked {
+                        Vec::new()
+                    } else {
+                        text.split(',').map(str::to_owned).collect()
+                    },
+                })
+            }
+            // What the service echoed, from the body or the `x-echo` header
+            // of the last answer, logged and put where `into` says.
+            "echo" => {
+                let (_, from, into) = echo_parts(&req);
+                let last = responses.last().expect("an answer");
+                let echoed = match from.as_str() {
+                    "header" => last.header("x-echo").unwrap_or_default().to_owned(),
+                    _ => String::from_utf8_lossy(&last.body).into_owned(),
+                };
+                let said = format!("said {echoed}");
+                host.log(LogLevel::Info, &said);
+                let outcome = |message: String, url: Option<String>| {
+                    Ok(ActionOutcome {
+                        message,
+                        url,
+                        sync: Vec::new(),
+                    })
+                };
+                match into.as_str() {
+                    "url" => outcome(
+                        "linked".into(),
+                        Some(format!(
+                            "https://fixture.invalid/said?{}",
+                            echoed.replace(' ', "+")
+                        )),
+                    ),
+                    "refuse" => Err(PluginError::Refused { message: said }),
+                    "conflict" => Err(PluginError::Conflict { message: said }),
+                    "other" => Err(PluginError::Other { message: said }),
+                    "crash" => panic!("{said}"),
+                    _ => outcome(said, None),
+                }
+            }
             _ => Fixture.complete_action(host, req, plan, responses),
         }
     }
+}
+
+/// An `echo` run's text, `<auth>,<from>,<into>`: the credential its request
+/// names (`bearer`, `basic` or `header`), where its completion reads the
+/// echo (`body` or `header`), and where it puts it (`message`, `url`,
+/// `refuse`, `conflict`, `other` or `crash`).
+fn echo_parts(req: &ActionRequest) -> (String, String, String) {
+    let text = req.inputs["text"].as_str().unwrap_or_default();
+    let mut parts = text.split(',').map(str::to_owned);
+    let mut next = || parts.next().unwrap_or_default();
+    (next(), next(), next())
 }
 
 /// Over a megabyte: words, hidden and direction-changing characters, and
@@ -400,6 +521,21 @@ hosts = ["fixture.invalid"]
 [[secrets]]
 key = "token"
 label = "Token"
+hosts = ["fixture.invalid"]
+
+[[secrets]]
+key = "user"
+label = "User"
+hosts = ["fixture.invalid"]
+
+[[secrets]]
+key = "password"
+label = "Password"
+hosts = ["fixture.invalid"]
+
+[[secrets]]
+key = "api-key"
+label = "API key"
 hosts = ["fixture.invalid"]
 
 [[settings]]
@@ -451,6 +587,11 @@ inputs = [{text}]
         "auth",
         "long-complete",
         "echo-note",
+        "slow-complete",
+        "auth-later",
+        "sync-note",
+        "linked-note",
+        "echo",
     ] {
         toml.push_str(&format!(
             "\n[[actions]]\nid = \"{action}\"\nlabel = \"Do {action}\"\neffect = \"remote\"\n\
@@ -561,13 +702,17 @@ type Spec = (&'static str, Duration);
 
 const FIXTURE: Spec = ("fixture", Duration::from_secs(60));
 
-/// The secrets the fixture's plugins resolve: `token` of each is [`TOKEN`].
-/// It counts how often it is told to forget a plugin's cached values, and
-/// panics on a `get` while `panics` is set.
+/// The secrets the fixture's plugins resolve: `token` of each is [`TOKEN`],
+/// `user`, `password` and `api-key` [`USER`], [`PASSWORD`] and [`API_KEY`].
+/// It counts how often it is told to forget a plugin's cached values,
+/// panics on a `get` while `panics` is set, and has none while `missing`
+/// is.
 struct Secrets {
     values: HashMap<(String, String), String>,
     forgotten: AtomicUsize,
     panics: AtomicBool,
+    /// While set, no secret has a value.
+    missing: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -577,6 +722,9 @@ impl SecretSource for Secrets {
             !self.panics.load(Ordering::SeqCst),
             "the test's secret source panics"
         );
+        if self.missing.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let found = self.values.get(&(plugin.to_string(), key.to_string()));
         Ok(found.map(|value| Secret::new(value.clone())))
     }
@@ -607,10 +755,19 @@ impl Setup {
             secrets: Arc::new(Secrets {
                 values: plugins
                     .iter()
-                    .map(|(id, _)| ((id.to_string(), "token".to_string()), TOKEN.to_string()))
+                    .flat_map(|(id, _)| {
+                        [
+                            ("token", TOKEN),
+                            ("user", USER),
+                            ("password", PASSWORD),
+                            ("api-key", API_KEY),
+                        ]
+                        .map(|(key, value)| ((id.to_string(), key.to_string()), value.to_string()))
+                    })
                     .collect(),
                 forgotten: AtomicUsize::new(0),
                 panics: AtomicBool::new(false),
+                missing: AtomicBool::new(false),
             }),
             now: Arc::new(Mutex::new(
                 "2026-11-30T09:00:00Z".parse::<DateTime<Utc>>().unwrap(),
@@ -2351,7 +2508,7 @@ async fn each_way_a_carried_out_run_can_end() {
         ),
         (
             RunState::Conflict,
-            Some("the fixture saw a conflict"),
+            Some("the fixture saw a conflict; its request had been handed to the service"),
             1,
             false
         )
@@ -2636,7 +2793,7 @@ async fn no_secret_reaches_an_answer_an_event_the_log_or_the_store() {
         (refused.state, refused.error.as_deref()),
         (
             RunState::Refused,
-            Some("the service said: you sent [secret]")
+            Some("the service said: you sent [secret]; its request had been handed to the service")
         )
     );
     fx.server
@@ -2707,7 +2864,13 @@ async fn a_completions_long_refusal_is_one_bounded_line() {
     let error = ended.error.unwrap();
     assert!(error.starts_with("refused é refused é"), "{error}");
     assert!(error.len() <= 1024, "{}", error.len());
-    assert!(error.ends_with(ELLIPSIS), "{error}");
+    // The plugin's words are cut; what was sent is kept whole.
+    let said = "; its request had been handed to the service";
+    assert!(error.ends_with(said), "{error}");
+    assert!(
+        error[..error.len() - said.len()].ends_with(ELLIPSIS),
+        "{error}"
+    );
     assert!(!error.chars().any(hidden), "{error:?}");
 }
 
@@ -2768,7 +2931,7 @@ async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
         (ended.state, ended.error.as_deref(), ended.requests_sent),
         (
             RunState::Failed,
-            Some("request 1 of 1 could not be sent: the daemon could not record it"),
+            Some("request 1 of 1 could not be sent: the daemon could not save the run before sending it"),
             0
         )
     );
@@ -2817,4 +2980,468 @@ async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
         .await
         .unwrap();
     conn.close().await.unwrap();
+}
+
+/// Until `run` is in `state`, read every 10 ms; at most 10 seconds.
+async fn until_state(fx: &Fx, run: &ActionRun, state: RunState) -> ActionRun {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = read(fx, run).await;
+        if now.state == state {
+            return now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}, never {state:?}",
+            now.state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A run of `action` of the plugin `fixture` on `target` with `text`,
+/// approved and carried out to its end.
+async fn carried_with(fx: &Fx, action: &str, target: &str, text: &str) -> ActionRun {
+    let run = fx
+        .start(action, &[target], json!({ "text": text }))
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    read(fx, &run).await
+}
+
+#[tokio::test]
+async fn a_completion_that_fails_after_the_send_says_its_request_was_sent() {
+    let slow = Duration::from_millis(200);
+    let fx = fixture_on(
+        Store::open_in_memory().await.unwrap(),
+        &[FIXTURE, ("slow", slow), ("slower", slow)],
+    )
+    .await;
+    // The completion times out after the service answered 201.
+    let run = fx
+        .start_on("slow", "slow-complete", &["item-1"], json!({"text": "n"}))
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("the plugin call timed out; its request had been handed to the service"),
+            1
+        )
+    );
+    assert_eq!(fx.server.posts().len(), 1);
+    // The plugin's own status says what stopped it, not the run's words.
+    assert_eq!(
+        fx.manager.get("slow").await.unwrap().state,
+        PluginState::Failed {
+            message: "the plugin call timed out; it will not run again until the daemon restarts"
+                .into()
+        }
+    );
+
+    // A second plan that times out, with nothing sent: no such words.
+    let settings = |ms: &str| json!({"url": fx.server.url("/note"), "ms": ms});
+    fx.manager
+        .set_settings("slower", settings("10"))
+        .await
+        .unwrap();
+    let run = fx
+        .start_on("slower", "slow-note", &["item-1"], json!({"text": "n"}))
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    assert_eq!(run.state, RunState::Proposed);
+    fx.manager
+        .set_settings("slower", settings("1000"))
+        .await
+        .unwrap();
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (RunState::Failed, Some("the plugin call timed out"), 0)
+    );
+    assert_eq!(fx.server.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_plugin_turned_off_during_the_second_plan_sends_nothing() {
+    let fx = fixture().await;
+    // `slow-note` plans for 300 ms, the second time too.
+    let run = fx.run_of("slow-note", "item-1").await;
+    fx.approve(&run).await.unwrap();
+    until_state(&fx, &run, RunState::Running).await;
+    fx.manager.set_enabled("fixture", false).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("the plugin was turned off or stopped before anything was sent; nothing was sent"),
+            0
+        )
+    );
+    assert!(fx.server.posts().is_empty());
+    fx.manager.set_enabled("fixture", true).await.unwrap();
+    assert!(
+        !matches!(
+            fx.start("slow-note", &["item-1"], json!({"text": "again"}))
+                .await,
+            Err(ManagerError::ActionInProgress)
+        ),
+        "released"
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
+    let fx = fixture_on(
+        Store::open_in_memory().await.unwrap(),
+        &[FIXTURE, ("slow", Duration::from_millis(200))],
+    )
+    .await;
+    let settings = |ms: &str| json!({"url": fx.server.url("/note"), "ms": ms});
+    fx.manager
+        .set_settings("slow", settings("10"))
+        .await
+        .unwrap();
+    fx.server.hold_posts();
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5"];
+    let batch = fx
+        .start_on("slow", "note", &ids, json!({"text": "n"}))
+        .await
+        .unwrap();
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.server.wait_for_posts(4).await;
+    // A plan that times out stops the plugin while the fifth waits.
+    fx.manager
+        .set_settings("slow", settings("1000"))
+        .await
+        .unwrap();
+    let stopper = fx
+        .start_on("slow", "slow-note", &["item-6"], json!({"text": "n"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopper.runs[0].error.as_deref(),
+        Some("the plugin call timed out")
+    );
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    let runs = fx.runs_of(batch.id).await;
+    let stopped: Vec<&ActionRun> = runs
+        .iter()
+        .filter(|r| r.state == RunState::Cancelled)
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(
+        (stopped[0].error.as_deref(), stopped[0].requests_sent),
+        (
+            Some("the plugin stopped before the run started; nothing was sent"),
+            0
+        )
+    );
+    assert_eq!(fx.server.posts().len(), 4);
+}
+
+#[tokio::test]
+async fn no_sync_is_forced_on_a_plugin_held_for_sign_in() {
+    let fx = fixture().await;
+    let run = fx.run_of("note", "item-1").await;
+    fx.server.hold_posts();
+    fx.approve(&run).await.unwrap();
+    fx.server.wait_for_posts(1).await;
+    // While it sends, a sync is told the credentials were refused.
+    fx.setup
+        .counting
+        .syncs_refused
+        .store(true, Ordering::SeqCst);
+    fx.manager.sync_now("fixture", "notes").await.unwrap();
+    fx.manager.run_due().await;
+    assert!(matches!(
+        fx.manager.get("fixture").await.unwrap().state,
+        PluginState::NeedsAuth { .. }
+    ));
+    let syncs = fx.syncs();
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    assert_eq!(read(&fx, &run).await.state, RunState::Done);
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs, "no sync of items was forced");
+}
+
+#[tokio::test]
+async fn the_send_counts_what_was_handed_over_each_way_it_ends() {
+    let fx = fixture().await;
+    // The secret has no value: refused before anything left, counted back
+    // to 0, and no sync asked for.
+    let run = fx.run_of("note", "item-1").await;
+    fx.setup.secrets.missing.store(true, Ordering::SeqCst);
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    fx.setup.secrets.missing.store(false, Ordering::SeqCst);
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("request 1 of 1 could not be sent: secret missing: token"),
+            0
+        )
+    );
+    assert!(fx.server.posts().is_empty());
+    let syncs = fx.syncs();
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs, "nothing was sent, so no sync");
+
+    // An answer over the size limit.
+    fx.server
+        .answer("POST", "/note", 200, &"x".repeat(5 * 1024 * 1024 + 1));
+    let ended = carried_with(&fx, "note", "item-2", "n").await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("request 1 of 1 got no answer (response too large); it may have reached the service"),
+            1
+        )
+    );
+
+    // A connection refused: nothing listens on the port.
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    fx.set_settings(json!({"url": format!("http://127.0.0.1:{closed}/note"), "ms": "300"}))
+        .await;
+    let ended = carried_with(&fx, "note", "item-3", "n").await;
+    let error = ended.error.unwrap();
+    assert_eq!((ended.state, ended.requests_sent), (RunState::Failed, 1));
+    assert!(
+        error.starts_with("request 1 of 1 got no answer (transport: "),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("); it may have reached the service"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_outcomes_address_is_kept_as_parsed_and_its_syncs_are_read_as_declared() {
+    let fx = fixture().await;
+    let ended = carried_with(
+        &fx,
+        "linked-note",
+        "item-1",
+        "https://fixture.invalid/a\u{202e}b?q=\u{200b}x",
+    )
+    .await;
+    assert_eq!(ended.state, RunState::Done);
+    assert_eq!(
+        ended.outcome.unwrap().url.as_deref(),
+        Some("https://fixture.invalid/a%E2%80%AEb?q=%E2%80%8Bx")
+    );
+    let ended = carried_with(&fx, "linked-note", "item-2", "javascript:alert(1)").await;
+    assert_eq!(
+        (ended.state, ended.outcome.unwrap().url),
+        (RunState::Done, None)
+    );
+
+    // The run's resource, `items`, and what the outcome names that the
+    // plugin declares, at most as many entries as it declares resources.
+    for (text, more) in [("notes", 2), ("nope", 1), ("nope,nope2,notes", 1)] {
+        fx.manager.run_due().await;
+        let syncs = fx.syncs();
+        let ended = carried_with(&fx, "sync-note", "item-3", text).await;
+        assert_eq!(ended.state, RunState::Done, "{text}");
+        fx.manager.run_due().await;
+        assert_eq!(fx.syncs(), syncs + more, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_plan_that_fails_ends_the_run_and_sends_nothing() {
+    let mut fx = fixture().await;
+    let auth = fx.run_of("auth-later", "item-1").await;
+    let unsettled = fx.run_of("note", "item-2").await;
+
+    // `Auth`: failed, the cached secrets forgotten, nothing sent, no sync.
+    fx.set_settings(json!({"url": fx.server.url("/note"), "ms": "300", "refuse": "auth"}))
+        .await;
+    fx.manager.run_due().await;
+    let forgotten = fx.setup.secrets.forgotten.load(Ordering::SeqCst);
+    let syncs = fx.syncs();
+    fx.approve(&auth).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &auth).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (RunState::Failed, Some("auth: the token was rejected"), 0)
+    );
+    assert_eq!(
+        fx.setup.secrets.forgotten.load(Ordering::SeqCst),
+        forgotten + 1
+    );
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs, "nothing was sent, so no sync");
+
+    // Settings that no longer validate, as a later manifest may find.
+    fx.store
+        .set_plugin_config(
+            "fixture",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"ms": "300"}),
+            },
+        )
+        .await
+        .unwrap();
+    fx.restart().await;
+    let PluginState::NeedsSettings { message } = fx.manager.get("fixture").await.unwrap().state
+    else {
+        panic!("the settings are not valid")
+    };
+    fx.approve(&unsettled).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &unsettled).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (RunState::Failed, Some(message.as_str()), 0)
+    );
+    assert!(fx.server.posts().is_empty());
+}
+
+#[tokio::test]
+async fn an_approval_whose_caller_gives_up_is_still_recorded_and_carried_out() {
+    let fx = fixture().await;
+    let run = fx.run_of("note", "item-1").await;
+    assert!(
+        fx.approve(&run).now_or_never().is_none(),
+        "the caller gave up at once"
+    );
+    until_state(&fx, &run, RunState::Done).await;
+    let batch = fx
+        .start("note", &["item-2"], json!({"text": "n"}))
+        .await
+        .unwrap();
+    assert!(fx
+        .manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .now_or_never()
+        .is_none());
+    until_state(&fx, &batch.runs[0], RunState::Done).await;
+    assert_eq!(fx.server.posts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_whose_place_comes_as_the_daemon_shuts_down_is_left_approved() {
+    let fx = fixture().await;
+    fx.server.hold_posts();
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5"];
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.server.wait_for_posts(4).await;
+    fx.manager.shutdown().await;
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    let runs = fx.runs_of(batch.id).await;
+    let left: Vec<&ActionRun> = runs
+        .iter()
+        .filter(|r| r.state == RunState::Proposed)
+        .collect();
+    assert_eq!(left.len(), 1, "for the next start to end");
+    assert!(left[0].approved_at.is_some() && left[0].error.is_none());
+    assert_eq!(fx.in_state(RunState::Done).await, 4);
+    assert_eq!(fx.server.posts().len(), 4);
+}
+
+#[tokio::test]
+async fn an_echoed_credential_reaches_no_run_event_status_or_log() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("daemon.db");
+    let fx = fixture_on(Store::open(&path).await.unwrap(), &[FIXTURE]).await;
+    fx.events();
+    let mut seen = Vec::new();
+    // A service that echoes the credential, in a body and a header, after
+    // a 2xx and after a 4xx; each credential; and a completion that puts
+    // the echo in each place it can.
+    for status in [201, 401] {
+        fx.server
+            .answer_with("POST", "/note", Answer::EchoAuthorization(status));
+        for auth in ["bearer", "basic", "header"] {
+            for from in ["body", "header"] {
+                for into in ["message", "url", "refuse", "conflict", "other", "crash"] {
+                    let text = format!("{auth},{from},{into}");
+                    let ended = carried_with(&fx, "echo", "item-1", &text).await;
+                    let outcome = ended.outcome.as_ref();
+                    let said = match (status, into) {
+                        (201, "message") => outcome.and_then(|o| o.message.clone()),
+                        (201, "url") => outcome.and_then(|o| o.url.clone()),
+                        (_, "refuse" | "conflict" | "other" | "crash") => ended.error.clone(),
+                        // After a 4xx an outcome is the daemon's sentence.
+                        _ => None,
+                    };
+                    if let Some(said) = said {
+                        assert!(said.contains("[secret]"), "{text} {status}: {said}");
+                    }
+                    seen.push(format!("{ended:?}"));
+                }
+            }
+        }
+    }
+    seen.push(format!("{:?}", fx.events()));
+    seen.push(format!(
+        "{:?} {:?}",
+        fx.manager.list().await,
+        fx.manager.catalog().await
+    ));
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let stored: Vec<String> = sqlx::query_scalar("SELECT run_json FROM action_runs")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(stored.len(), 72);
+    seen.extend(stored);
+    seen.push(logged());
+    // Each value the service was sent: the secrets, and the whole headers
+    // and their parts after `Bearer` or `Basic`.
+    let posts = fx.server.posts();
+    assert_eq!(posts.len(), 72);
+    let mut secrets: Vec<String> = [TOKEN, USER, PASSWORD, API_KEY].map(String::from).to_vec();
+    for (_, _, auth) in &posts {
+        let auth = auth.clone().unwrap_or_default();
+        if let Some((_, after)) = auth.split_once(' ') {
+            secrets.push(after.to_owned());
+        }
+        secrets.push(auth);
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    for text in &seen {
+        for secret in &secrets {
+            assert!(!text.contains(secret.as_str()), "{secret} in {text}");
+        }
+    }
 }

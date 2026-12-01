@@ -41,6 +41,10 @@ pub const MAX_TARGET_ID_BYTES: usize = 4096;
 /// names of up to 64 KiB.
 pub const MAX_CREDENTIAL_HEADER_BYTES: usize = 256;
 
+/// The most bytes of a run's error and of an outcome's message, each one
+/// line: the bound the daemon cuts a message to, and the store keeps.
+pub const MAX_MESSAGE_BYTES: usize = 1024;
+
 /// The size of a command line in bytes, as [`MAX_COMMAND_LINE_BYTES`]
 /// bounds it: the bytes of every argument summed, each whole. No separator
 /// between them is counted, and the program is not counted.

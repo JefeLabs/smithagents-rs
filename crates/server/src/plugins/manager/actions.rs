@@ -26,7 +26,6 @@ mod plan;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -68,8 +67,8 @@ pub(super) struct ActionsState {
     /// carried out at once, the others wait, first come first served.
     places: HashMap<String, Arc<Semaphore>>,
     /// Runs approved and not ended: waiting for a place or running. Raised
-    /// as a run is approved; lowered once by [`carry::carry_out`] alone,
-    /// whatever ends it.
+    /// as a run is approved, by a guard that lowers it once, whatever ends
+    /// the run ([`carry::carry_out_detached`]).
     busy: watch::Sender<usize>,
     /// One change of a stored run at a time.
     transitions: tokio::sync::Mutex<()>,
@@ -323,8 +322,9 @@ impl PluginManager {
     /// (`a run named is not of this batch`), `UnknownBatch` when no run is
     /// of `batch`; then each run named is checked as
     /// [`Self::approve_run`] checks one, in the order named (a run named
-    /// again is approved by then, so `NotApprovable`), and the first
-    /// refusal is the answer. A run of the batch not named is never
+    /// twice is refused at its second naming, `NotApprovable`, as an
+    /// approval of it would be after the first), and the first refusal is
+    /// the answer. A run of the batch not named is never
     /// approved, a conflict included. The approvals are saved together,
     /// announced and carried out in the order named; the answer is every
     /// run of the batch after, in the listing's order. It runs detached.
@@ -383,10 +383,23 @@ impl PluginManager {
     /// Until [`Self::busy_runs`] is 0: every run approved so far has ended,
     /// or stopped as it was.
     #[cfg(feature = "test-util")]
+    ///
+    /// # Panics
+    ///
+    /// After 30 seconds, naming how many are still busy, so that a run
+    /// that never ends fails a test rather than hangs it.
     pub async fn settle_runs(&self) {
         let mut busy = self.inner.actions.busy.subscribe();
-        // An error means the manager is gone, which `self` rules out.
-        let _ = busy.wait_for(|n| *n == 0).await;
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            busy.wait_for(|n| *n == 0),
+        )
+        .await;
+        assert!(
+            settled.is_ok(),
+            "{} action runs still busy after 30 seconds",
+            self.busy_runs()
+        );
     }
 }
 
@@ -417,13 +430,13 @@ fn record_approval(run: &mut ActionRun, at: DateTime<Utc>) {
     step(run, StepKind::Approved, at);
 }
 
-/// Announces `run`, approved and saved, counts it busy and carries it out
-/// on a task of its own. The caller holds `transitions`.
+/// Announces `run`, approved and saved, and carries it out on a task of its
+/// own, counted busy until it ends ([`carry::carry_out_detached`]). The
+/// caller holds `transitions`.
 fn carry_approved(inner: &Arc<Inner>, run: &ActionRun) {
     tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run was approved");
     inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
-    inner.actions.busy.send_modify(|n| *n += 1);
-    tokio::spawn(carry::carry_out(Arc::clone(inner), run.id));
+    carry::carry_out_detached(inner, run.id);
 }
 
 /// Runs `work` on a task of its own, given the manager, and answers what
@@ -563,11 +576,8 @@ impl Inner {
     /// allowed to run, enabled, not stopped, and the manager not shutting
     /// down.
     fn usable(&self, plugin: &Managed) -> bool {
-        let live = plugin.live();
-        plugin.can_run()
-            && live.enabled
-            && !live.is_failed()
-            && !self.stopping.load(Ordering::SeqCst)
+        // The same four conditions as for running its commands.
+        self.commands_usable(plugin).is_ok()
     }
 
     /// Ends `record`'s run as `cancelled`, saves it, gives its record back

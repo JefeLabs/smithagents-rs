@@ -558,13 +558,20 @@ impl SendHandle {
     /// - each secret's own value the credential used, when it is 8 bytes
     ///   or more (a shorter one is too likely to be ordinary text).
     ///
-    /// The status and the rest of the answer are left as they came. What it
-    /// does not do: a value shorter than 8 bytes is masked only inside the
-    /// whole header value; a value the service gives back transformed (in
-    /// another encoding, or only a part of it) is not recognised; and a
-    /// secret's value a plugin is given by another road is not this code's
-    /// concern. A plugin's own call ([`CallHandle::http`]) adds no mask to
-    /// its answers.
+    /// The body is masked whole, as the bytes read, after the last of them
+    /// came; the status and the rest of the answer are left as they came.
+    /// Every answer of the send is masked, a 4xx or 5xx as well as a 2xx, so
+    /// whatever reaches the plugin's completion is masked.
+    ///
+    /// What it leaves open:
+    /// - an echo the service encodes (percent-encoded, escaped in JSON, the
+    ///   token in base64) or gives only a part of is not recognised;
+    /// - a secret shorter than 8 bytes is masked only inside the whole
+    ///   header value, never on its own (a `Basic` user name can be);
+    /// - a plugin's own calls ([`CallHandle::http`]: a plan's and a
+    ///   completion's reads, as a sync's) add no mask to their answers;
+    /// - a secret's value a plugin is given by another road is not this
+    ///   code's concern.
     pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.0.send(req).await
     }
