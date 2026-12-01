@@ -35,7 +35,7 @@ use smithagents_plugin_protocol::{
 
 use super::command::{self, Ended};
 use super::plan::{self, could_not_be_sent, Planned};
-use super::{end, hold_plan, step, within_bounds, NothingDone};
+use super::{end, hold_plan, step, within_bounds, ActionsState, NothingDone};
 use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
 use crate::plugins::settings;
 use crate::store::{PlanToSend, RunRecord, StoreError};
@@ -61,6 +61,25 @@ impl Drop for Busy {
             .actions
             .busy
             .send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// One run that holds one of its plugin's places, counted as running from
+/// the moment it took the place, before it is asked whether the daemon
+/// stops, so that a shutdown begun meanwhile waits for it. It lowers the
+/// count once as it drops, whatever ends the run.
+struct Placed<'a>(&'a ActionsState);
+
+impl Placed<'_> {
+    fn raised(actions: &ActionsState) -> Placed<'_> {
+        actions.running.send_modify(|n| *n += 1);
+        Placed(actions)
+    }
+}
+
+impl Drop for Placed<'_> {
+    fn drop(&mut self) {
+        self.0.running.send_modify(|n| *n = n.saturating_sub(1));
     }
 }
 
@@ -108,6 +127,7 @@ async fn carry(inner: &Inner, id: ActionRunId) {
     let Ok(_place) = places.acquire_owned().await else {
         return;
     };
+    let _running = Placed::raised(&inner.actions);
     let Some((plugin, record)) = start_running(inner, id).await else {
         return;
     };

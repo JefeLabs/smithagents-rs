@@ -145,7 +145,8 @@ plugin built for it declares `contract = 2`. The two methods have default
 bodies, so a plugin of contract 1 builds and syncs as before. The host
 makes these calls in every mode ([host modes](#host-modes-and-discovery)),
 and the daemon plans, proposes, approves and carries out a run of such an
-action ([runs and approval](#actions)), but no route starts one yet.
+action ([runs and approval](#actions)), through the routes of
+[the API](#the-api).
 
 - `plan_action` gets an `ActionRequest`: `action` (the action's id),
   `resource` (the kind its target belongs to, when it has one), `target`
@@ -851,9 +852,9 @@ open = proposed, running, or conflict that awaits a decision
   conflict included. Of two approvals of one run at once, one wins and the
   other is refused as not awaiting a decision. An approved run stays
   `proposed`, with `approved_by` and `approved_at`, until a place is free;
-  so does a conflict approved again, its error cleared. Until a later
-  build ends what a restart interrupted, an approved run that a restart
-  left behind stays as it is until it is cancelled.
+  so does a conflict approved again, its error cleared. One the daemon
+  stopped before it ran is cancelled at its next start (*when the daemon
+  stops*, below).
 - **Four places.** At most four runs of one plugin are carried out at
   once; the others wait, first come first served, and can still be
   cancelled. When a run's place comes, a run cancelled meanwhile goes no
@@ -862,7 +863,8 @@ open = proposed, running, or conflict that awaits a decision
   plugin cannot run any more for another reason (stopped by a failure, no
   longer loaded or allowed) is `cancelled` too (`the plugin stopped before
   the run started; nothing was sent`). One whose place comes as the daemon
-  shuts down is left approved. Else it is `running`.
+  shuts down is left approved, for its next start to cancel. Else it is
+  `running`.
 - **The plan again.** The run's record is read again (gone: `failed`, `the
   record is no longer stored; nothing was sent`), and the plugin plans the
   run again with the settings as they are now, checked as the first plan
@@ -974,11 +976,37 @@ open = proposed, running, or conflict that awaits a decision
   gives. A listing is newest first, at most 200 runs a page, and a page
   can be short while runs remain: page on with `before` the last run
   returned until a page comes back empty.
+- **24 hours.** A run that awaits a decision (a proposal not yet
+  approved, or a conflict that holds a new plan) is `cancelled` once it
+  has waited 24 hours, counted from its proposal, or for a conflict from
+  the moment it became one: `not approved within 24 hours; nothing was
+  sent` (`…; nothing was run` for a command), and its record is free. The
+  daemon looks at its start and then once a minute. A run approved a
+  moment before is left as it is, and so is a run approved and waiting
+  for a place, however long it waits.
+- **When the daemon stops.** The daemon does not exit for idleness while
+  a run is approved and has not ended, but a signal still stops it.
+  Stopping, it starts no run that waits for a place, and waits up to 5
+  seconds for the runs that are `running`; one still running then is cut
+  off where it is, a command's whole process group with it. At its next
+  start, before anything else touches a run, each run it left is ended
+  and never carried out again: one that was `running` is `failed`, `the
+  daemon stopped while it ran`, its `requests_sent` then an upper bound (a
+  request counted may not have left); for a command, `the daemon stopped
+  while it ran; the command may have run part way`. One approved and not
+  started is `cancelled`, `the daemon stopped before it ran; nothing was
+  sent` (`…; nothing was run` for a command): an approval is for now, not
+  for whenever the daemon next starts. One that had started (a request
+  handed over, or its command) asks for a sync of its resource, so that
+  the first sync shows what it left. Nothing is sent or run again: look
+  before you start the action again. A run awaiting a decision is left as
+  it was, its 24 hours counted on.
 
 This build reads and checks the declaration, plans a run of an action its
 plugin's code fulfils or of one bound to a command, proposes it with its
 digest, approves it, carries it out and cancels it, through the routes
-of [the API](#the-api). It does not yet offer a run in the app
+of [the API](#the-api); a proposal is cancelled after 24 hours, and what a
+restart interrupted is ended. It does not yet offer a run in the app
 ([not built yet](#not-built-yet)).
 
 ## Icons
@@ -2493,7 +2521,8 @@ HTTPS through the host.
   stdin closed and stderr discarded, in a process group of their own that is
   killed on timeout or when the output is too long, and with every
   `SMITHAGENTS_*` variable removed from their environment (plugin secrets
-  among them).
+  among them). A command still running when the daemon stops, or when the
+  call that ran it is dropped, has its whole group killed too.
 - **Installed plugins.** `[[commands]]` and `from_command` are honoured for
   built-in plugins only. An installed plugin that declares a command shows
   `needs_setup`, because approving a third party's commands is not built yet.
@@ -3604,10 +3633,9 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- Actions: the app's screens that start, approve and cancel a run;
-  ending what was in flight when the daemon restarts, and a proposal
-  after 24 hours ([actions](#actions)). A plugin's own calls only read;
-  only the daemon's send of an approved plan writes.
+- Actions: the app's screens that start, approve and cancel a run
+  ([actions](#actions)). A plugin's own calls only read; only the
+  daemon's send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

@@ -22,9 +22,13 @@
 //! ([`detached`]), as a call into a plugin is never cancelled: a caller
 //! that gives up changes nothing, and never leaves a plugin's call, a
 //! claim or a stored run half done.
+//!
+//! What time and the daemon's own life do to runs, at its start, once a
+//! minute and when it stops, is [`life`]'s.
 
 mod carry;
 mod command;
+pub(super) mod life;
 mod plan;
 
 use std::collections::HashMap;
@@ -43,7 +47,8 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_protocol::text::line;
 use smithagents_plugin_protocol::{ActionDecl, Effect};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::task::JoinHandle;
 
 use self::plan::Planned;
 use super::{clean_message, Inner, Managed, ManagerError, PluginManager};
@@ -74,35 +79,54 @@ pub(super) struct ActionsState {
     /// as a run is approved, by a guard that lowers it once, whatever ends
     /// the run ([`carry::carry_out_detached`]).
     busy: watch::Sender<usize>,
+    /// Runs that hold one of their plugin's places: `running`, or a moment
+    /// from it or from stopping as they are. What a shutdown waits for
+    /// ([`life::wait_for_running`]); a run approved and waiting for a place
+    /// is not counted.
+    running: watch::Sender<usize>,
     /// One change of a stored run at a time.
     transitions: tokio::sync::Mutex<()>,
     /// The folder an action's command runs in when its binding gives no
     /// absolute one: the daemon's home, or `/`.
     home: PathBuf,
+    /// The sweep's task, once a minute ([`life::start_sweeping`]), until a
+    /// shutdown takes it.
+    sweeper: Mutex<Option<JoinHandle<()>>>,
+    /// Tells the sweep's task to end.
+    sweep_stop: Arc<Notify>,
 }
 
 impl ActionsState {
-    /// Four places for each of `plugins`, a claim for each of the `open`
-    /// runs the store holds, and `home` (`/` when none) for the commands.
+    /// Four places for each of `plugins`, and `home` (`/` when none) for
+    /// the commands. No record is held yet: the open runs' claims are made
+    /// only after the daemon's start has ended what the last daemon left
+    /// ([`life::start`]).
     pub(super) fn new<'a>(
         plugins: impl IntoIterator<Item = &'a String>,
-        open: &[RunRecord],
         home: Option<PathBuf>,
     ) -> ActionsState {
         ActionsState {
-            claims: Mutex::new(
-                open.iter()
-                    .map(|record| (claim_key(&record.run), record.run.id))
-                    .collect(),
-            ),
+            claims: Mutex::new(HashMap::new()),
             places: plugins
                 .into_iter()
                 .map(|id| (id.clone(), Arc::new(Semaphore::new(PLACES))))
                 .collect(),
             busy: watch::channel(0).0,
+            running: watch::channel(0).0,
             transitions: tokio::sync::Mutex::new(()),
             home: home.unwrap_or_else(|| PathBuf::from("/")),
+            sweeper: Mutex::new(None),
+            sweep_stop: Arc::new(Notify::new()),
         }
+    }
+
+    /// A claim for each of the `open` runs the store holds, as each held
+    /// its record before the daemon stopped.
+    fn hold(&self, open: &[RunRecord]) {
+        self.claims().extend(
+            open.iter()
+                .map(|record| (claim_key(&record.run), record.run.id)),
+        );
     }
 
     fn claims(&self) -> MutexGuard<'_, HashMap<ClaimKey, ActionRunId>> {
@@ -414,6 +438,18 @@ impl PluginManager {
             self.busy_runs()
         );
     }
+
+    /// The sweep, now, at the manager's wall clock: each run that has
+    /// awaited a decision for 24 hours is cancelled ([`life::sweep`]). It
+    /// runs detached, as a start does.
+    #[cfg(feature = "test-util")]
+    pub async fn expire_runs_now(&self) {
+        detached(
+            &self.inner,
+            |inner| async move { life::sweep(&inner).await },
+        )
+        .await;
+    }
 }
 
 /// A batch's approval that names no run.
@@ -604,7 +640,17 @@ impl Inner {
     /// cancellable. Whatever cancels a run, only carrying it out gives back
     /// a place it holds.
     async fn cancel(&self, record: &mut RunRecord) -> Result<(), ManagerError> {
-        end(&mut record.run, RunState::Cancelled, None, self.now());
+        self.cancel_with(record, None).await
+    }
+
+    /// [`Self::cancel`], with `error` as the run's error: why it was
+    /// cancelled when nobody asked for it.
+    async fn cancel_with(
+        &self,
+        record: &mut RunRecord,
+        error: Option<String>,
+    ) -> Result<(), ManagerError> {
+        end(&mut record.run, RunState::Cancelled, error, self.now());
         self.store.save_action_run(record).await?;
         let run = &record.run;
         self.actions.release(run);
@@ -772,6 +818,11 @@ enum NothingDone {
     OverBound(&'static str),
     /// A plan the daemon could not write down as JSON.
     Unrecordable,
+    /// Awaited a decision for 24 hours ([`life::sweep`]).
+    NotApprovedInTime,
+    /// Approved and not started when the daemon stopped, ended at its next
+    /// start ([`life::start`]).
+    DaemonStopped,
 }
 
 impl NothingDone {
@@ -810,7 +861,22 @@ impl NothingDone {
                 "the daemon could not keep this run ({member} over its bound); {nothing}"
             )),
             NothingDone::Unrecordable => format!("the daemon could not keep this plan; {nothing}"),
+            NothingDone::NotApprovedInTime => format!("not approved within 24 hours; {nothing}"),
+            NothingDone::DaemonStopped => format!("the daemon stopped before it ran; {nothing}"),
         }
+    }
+}
+
+/// The sentence of a run that was `running` when the daemon stopped, by the
+/// kind of its plan, as [`NothingDone::sentence`] decides it: for a command
+/// line, that the command may have run part way; for requests (or no
+/// plan), that the daemon stopped while it ran, its `requests_sent`, an
+/// upper bound, telling how far it went.
+fn stopped_while_it_ran(plan: Option<&PlanToSend>) -> &'static str {
+    if matches!(plan, Some(PlanToSend::Command { .. })) {
+        "the daemon stopped while it ran; the command may have run part way"
+    } else {
+        "the daemon stopped while it ran"
     }
 }
 
@@ -1088,12 +1154,36 @@ mod tests {
                 "the daemon could not keep this plan; nothing was run",
                 "the daemon could not keep this plan; nothing was sent",
             ),
+            (
+                NothingDone::NotApprovedInTime,
+                "not approved within 24 hours; nothing was run",
+                "not approved within 24 hours; nothing was sent",
+            ),
+            (
+                NothingDone::DaemonStopped,
+                "the daemon stopped before it ran; nothing was run",
+                "the daemon stopped before it ran; nothing was sent",
+            ),
         ];
         for (why, run, sent) in cases {
             assert_eq!(why.sentence(Some(&command)), run, "{why:?}");
             assert_eq!(why.sentence(Some(&requests)), sent, "{why:?}");
             assert_eq!(why.sentence(None), sent, "{why:?}");
         }
+        // A run the daemon stopped while it ran: a command may have run
+        // part way; requests say no more, `requests_sent` tells.
+        assert_eq!(
+            stopped_while_it_ran(Some(&command)),
+            "the daemon stopped while it ran; the command may have run part way"
+        );
+        assert_eq!(
+            stopped_while_it_ran(Some(&requests)),
+            "the daemon stopped while it ran"
+        );
+        assert_eq!(
+            stopped_while_it_ran(None),
+            "the daemon stopped while it ran"
+        );
     }
 
     #[test]

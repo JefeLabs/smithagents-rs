@@ -730,9 +730,7 @@ impl PluginManager {
             let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
             managed.insert(id, plugin);
         }
-        // Each open run holds its record again, as before the restart.
-        let actions =
-            actions::ActionsState::new(managed.keys(), &store.open_action_runs().await?, cfg.home);
+        let actions = actions::ActionsState::new(managed.keys(), cfg.home);
         let (active, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             store,
@@ -754,6 +752,12 @@ impl PluginManager {
             agents,
             actions,
         });
+        // Nothing else can change a run yet: the scheduler and the sweep's
+        // task start below, and no route has the manager before this
+        // returns. What the last daemon left in flight is ended, what
+        // awaited a decision for 24 hours is cancelled, and only then does
+        // each open run hold its record again, as before the restart.
+        actions::life::start(&inner).await?;
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
             Arc::clone(&inner.wake),
@@ -762,6 +766,7 @@ impl PluginManager {
             .scheduler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
+        actions::life::start_sweeping(&inner);
         Ok(PluginManager { inner })
     }
 
@@ -1250,6 +1255,11 @@ impl PluginManager {
     /// Stops scheduling and waits up to 5 s for runs in flight. A call still
     /// running after that is left to finish or time out on its own; its run
     /// fetches no further page.
+    ///
+    /// The runs of plugin actions: the sweep stops, and those that are
+    /// `running` are waited for within the same 5 s. One still running then
+    /// is left so in the store, for the next start to fail; one approved
+    /// and waiting for a place is not waited for, and is not started.
     pub async fn shutdown(&self) {
         let inner = &self.inner;
         inner.stopping.store(true, Ordering::SeqCst);
@@ -1266,6 +1276,9 @@ impl PluginManager {
                 tracing::error!("the plugin scheduler failed: {e}");
             }
         }
+        actions::life::stop_sweeping(inner).await;
+        // One grace for the syncs and the action runs, waited for together.
+        let grace_ends = Instant::now() + SHUTDOWN_GRACE;
         let mut idle = inner.active.subscribe();
         if tokio::time::timeout(SHUTDOWN_GRACE, idle.wait_for(|n| *n == 0))
             .await
@@ -1273,6 +1286,7 @@ impl PluginManager {
         {
             tracing::warn!("plugin syncs still running after 5 s are left to finish on their own");
         }
+        actions::life::wait_for_running(inner, grace_ends).await;
     }
 
     /// One scheduling pass, awaited until every run it started (and any it

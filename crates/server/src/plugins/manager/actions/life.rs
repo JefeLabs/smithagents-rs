@@ -1,0 +1,275 @@
+//! What time and the daemon's own life do to the runs of plugin actions.
+//!
+//! - At the daemon's start ([`start`]), before the scheduler or the
+//!   sweep's task starts and before any route can answer: every run the
+//!   last daemon left `running` is `failed`, and every run it left approved
+//!   and not started is `cancelled`, each saved and announced; nothing is
+//!   sent or run again, whatever a run says was sent. Then the sweep runs
+//!   once, and only then does each open run hold its record again.
+//! - The sweep ([`sweep`]), at start and once a minute on tokio's clock
+//!   ([`start_sweeping`]), judged by the manager's wall clock: a run that
+//!   has awaited a decision for 24 hours is `cancelled`.
+//! - A shutdown stops the sweep ([`stop_sweeping`]) and waits, within its
+//!   grace, for the runs that are `running` ([`wait_for_running`]); one
+//!   still running then is left so in the store, for the next start to
+//!   fail.
+//!
+//! Each change is a read-change-save under `transitions`, judged on the run
+//! as it is read under it, and held across nothing else. The daemon's lines
+//! name a run's id, plugin, action and state, and an event carries the run
+//! without its inputs.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::FutureExt;
+use smithagents_core::action::{ActionRun, RunState, StepKind};
+use smithagents_core::event::EventKind;
+use tokio::time::{Instant, MissedTickBehavior};
+
+use super::{end, stopped_while_it_ran, NothingDone};
+use crate::plugins::manager::{Inner, ManagerError};
+use crate::store::PlanToSend;
+
+/// How often the sweep runs after the daemon's start, on tokio's clock.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long a run may await a decision, in seconds of the wall clock,
+/// before the sweep cancels it.
+const DECISION_WAIT_SECS: i64 = 24 * 60 * 60;
+
+/// The daemon's start, as the module says: the runs the last daemon left
+/// in flight ended ([`recover`]), the sweep once, then a claim for each run
+/// still open. The manager calls it before it starts its scheduler and
+/// before it is handed to anything that could change a run.
+///
+/// # Errors
+///
+/// A store that cannot list the open runs, which fails the start. A run
+/// that cannot be read or saved is logged and left as it is stored.
+pub(in crate::plugins::manager) async fn start(inner: &Inner) -> Result<(), ManagerError> {
+    recover(inner).await?;
+    sweep(inner).await;
+    inner.actions.hold(&inner.store.open_action_runs().await?);
+    Ok(())
+}
+
+/// Ends each run the last daemon left in flight, never carrying it out: one
+/// `running` is `failed` ([`stopped_while_it_ran`], its `requests_sent` as
+/// stored, an upper bound), one approved and not started is `cancelled`
+/// (`the daemon stopped before it ran; nothing was sent`, or `…; nothing
+/// was run` for a command line). Each is saved and announced; one that had
+/// started (a command line, or requests of which one was handed over) asks
+/// for a sync of its resource, which the scheduler's first pass runs, a
+/// plugin that is held asked for none. A run that awaits a decision is left
+/// to the sweep.
+async fn recover(inner: &Inner) -> Result<(), ManagerError> {
+    for found in inner.store.open_action_runs().await? {
+        if !left_in_flight(&found.run) {
+            continue;
+        }
+        if let Some((plugin, kind)) = end_left(inner, &found.run).await {
+            if let Some(plugin) = inner.plugins.get(&plugin) {
+                inner.request_sync(plugin, &kind);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends `found`, read again under `transitions`, as [`recover`] says, and
+/// answers the plugin and the resource to sync when it had started. A run
+/// that cannot be read or saved is logged and left as it is stored.
+async fn end_left(inner: &Inner, found: &ActionRun) -> Option<(String, String)> {
+    let _one_change = inner.actions.transitions.lock().await;
+    let mut record = match inner.store.action_run(found.id).await {
+        Ok(Some(record)) if left_in_flight(&record.run) => record,
+        Ok(_) => return None,
+        Err(e) => {
+            tracing::error!(run_id = %found.id, plugin = %found.plugin_id, action = %found.action, state = found.state.name(), "an action run left in flight could not be read, so it was not ended: {e}");
+            return None;
+        }
+    };
+    let started = record.run.state == RunState::Running;
+    let (state, error) = if started {
+        let error = stopped_while_it_ran(record.plan.as_ref()).to_owned();
+        (RunState::Failed, error)
+    } else {
+        let error = NothingDone::DaemonStopped.sentence(record.plan.as_ref());
+        (RunState::Cancelled, error)
+    };
+    end(&mut record.run, state, Some(error), inner.now());
+    let run = &record.run;
+    if let Err(e) = inner.store.save_action_run(&record).await {
+        tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run left in flight could not be saved as ended: {e}");
+        return None;
+    }
+    tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run left in flight by the daemon's last stop was ended");
+    inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
+    let command = matches!(record.plan, Some(PlanToSend::Command { .. }));
+    let kind = run.resource.clone()?;
+    (started && (command || run.requests_sent > 0)).then(|| (run.plugin_id.clone(), kind))
+}
+
+/// A run the daemon was carrying out, or was to: `running`, or `proposed`
+/// with an approval.
+fn left_in_flight(run: &ActionRun) -> bool {
+    match run.state {
+        RunState::Running => true,
+        RunState::Proposed => run.approved_at.is_some(),
+        RunState::Done
+        | RunState::Refused
+        | RunState::Failed
+        | RunState::Conflict
+        | RunState::Cancelled => false,
+    }
+}
+
+/// Cancels each open run that has awaited a decision for 24 hours at the
+/// manager's wall clock ([`expired`]): `not approved within 24 hours;
+/// nothing was sent` (`…; nothing was run` for a command line), its record
+/// given back, saved and announced. Each is judged on the run read again
+/// under `transitions`, so a run approved, cancelled or ended a moment
+/// before is left. Once the manager begins to stop, no further run is
+/// cancelled. A run approved and waiting for a place, and a conflict that
+/// awaits no decision, are never expired.
+pub(in crate::plugins::manager) async fn sweep(inner: &Inner) {
+    let open = match inner.store.open_action_runs().await {
+        Ok(open) => open,
+        Err(e) => {
+            tracing::error!("the open action runs could not be read, so none was expired: {e}");
+            return;
+        }
+    };
+    for found in open {
+        if inner.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        if !expired(&found.run, inner.now()) {
+            continue;
+        }
+        let _one_change = inner.actions.transitions.lock().await;
+        let mut record = match inner.store.action_run(found.run.id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(e) => {
+                let run = &found.run;
+                tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run could not be read, so it was not expired: {e}");
+                continue;
+            }
+        };
+        if !expired(&record.run, inner.now()) {
+            continue;
+        }
+        let error = NothingDone::NotApprovedInTime.sentence(record.plan.as_ref());
+        if let Err(e) = inner.cancel_with(&mut record, Some(error)).await {
+            let run = &record.run;
+            tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run that awaited a decision for 24 hours could not be saved as cancelled: {e}");
+        }
+    }
+}
+
+/// Whether `run` has awaited a decision for 24 hours at `now`: it awaits
+/// one ([`ActionRun::approvable`]) and its wait began 24 hours before `now`
+/// or earlier ([`waiting_since`]). A wait that would have begun after
+/// `now`, as a wall clock set back makes it, has not lasted at all.
+fn expired(run: &ActionRun, now: DateTime<Utc>) -> bool {
+    run.approvable()
+        && now.signed_duration_since(waiting_since(run)) >= TimeDelta::seconds(DECISION_WAIT_SECS)
+}
+
+/// When `run`'s wait for a decision began: its proposal; for a conflict,
+/// the step that made it one, its last change when its history holds none.
+fn waiting_since(run: &ActionRun) -> DateTime<Utc> {
+    match run.state {
+        RunState::Conflict => run
+            .history
+            .iter()
+            .rev()
+            .find(|step| step.kind == StepKind::Conflict)
+            .map_or(run.updated_at, |step| step.at),
+        RunState::Proposed
+        | RunState::Running
+        | RunState::Done
+        | RunState::Refused
+        | RunState::Failed
+        | RunState::Cancelled => run.proposed_at,
+    }
+}
+
+/// Starts the sweep's task: [`sweep`] once a minute on tokio's clock, the
+/// first a minute from now, until [`stop_sweeping`], the manager stops or
+/// is gone. It holds the manager weakly between sweeps. A sweep that
+/// panics is logged, and the next runs a minute later.
+pub(in crate::plugins::manager) fn start_sweeping(inner: &Arc<Inner>) {
+    let manager = Arc::downgrade(inner);
+    let stop = Arc::clone(&inner.actions.sweep_stop);
+    let task = tokio::spawn(async move {
+        let mut every = tokio::time::interval_at(Instant::now() + SWEEP_EVERY, SWEEP_EVERY);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                () = stop.notified() => return,
+            }
+            let Some(inner) = manager.upgrade() else {
+                return;
+            };
+            if inner.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if AssertUnwindSafe(sweep(&inner))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                // A panic's text can hold anything a run held: never logged.
+                tracing::error!("a sweep of the action runs panicked; the next runs in a minute");
+            }
+        }
+    });
+    *inner
+        .actions
+        .sweeper
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(task);
+}
+
+/// Stops the sweep's task and waits for it to end: a cancellation it has
+/// begun is saved and announced, and none begins after it. The manager is
+/// stopping already, which the sweep reads before each run.
+pub(in crate::plugins::manager) async fn stop_sweeping(inner: &Inner) {
+    inner.actions.sweep_stop.notify_one();
+    let task = inner
+        .actions
+        .sweeper
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(task) = task {
+        if task.await.is_err() {
+            tracing::error!("the sweep of the action runs did not end as it should");
+        }
+    }
+}
+
+/// Waits until no run holds one of its plugin's places, or until `until`:
+/// a run still `running` then is left so in the store, for the next start
+/// to fail, and goes no further than the daemon's runtime lets it. A run
+/// approved and waiting for a place is not waited for: once the manager
+/// stops, its place no longer starts it, and the next start cancels it.
+pub(in crate::plugins::manager) async fn wait_for_running(inner: &Inner, until: Instant) {
+    let mut running = inner.actions.running.subscribe();
+    if tokio::time::timeout_at(until, running.wait_for(|n| *n == 0))
+        .await
+        .is_err()
+    {
+        let left = *inner.actions.running.borrow();
+        tracing::warn!(
+            running = left,
+            "action runs still running at the end of the shutdown's grace are left so; the next start fails them"
+        );
+    }
+}

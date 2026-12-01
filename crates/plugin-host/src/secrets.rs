@@ -255,6 +255,10 @@ pub(crate) enum RunError {
 /// it ended is judged by the mode ([`Stdout::ended`]: by default, only an
 /// exit 0 is an answer).
 ///
+/// A run dropped before the program was reaped (its caller gone, or the
+/// daemon's runtime shut down under it) kills the whole group too, where
+/// `kill_on_drop` alone would kill only the program itself.
+///
 /// It stays in the daemon's session, so it keeps the daemon's controlling
 /// terminal when the daemon has one (leaving the session needs `setsid` in
 /// the child, which only `unsafe` code or an unstable `std` call can ask for).
@@ -291,6 +295,9 @@ pub(crate) async fn run_command<S: Stdout>(
     // The group's id: the child's pid, which stays reserved until the child
     // is reaped, and nothing below reaps it before the group is killed.
     let group = child.id();
+    // Declared after the child, so that a run dropped half way kills the
+    // group before the child is dropped and its id can be given again.
+    let mut unreaped = KillGroupOnDrop(group);
     let run = async {
         let mut out = Vec::new();
         if let Some(pipe) = child.stdout.take() {
@@ -316,7 +323,19 @@ pub(crate) async fn run_command<S: Stdout>(
             return Err(RunError::Timeout);
         }
     };
+    // Reaped: what it left in its group is no longer this run's to stop.
+    unreaped.0 = None;
     S::ended(status, out)
+}
+
+/// Kills the process group led by the process it names as it drops, unless
+/// that was cleared first.
+struct KillGroupOnDrop(Option<u32>);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        kill_group(self.0.take());
+    }
 }
 
 /// Clears `cmd`'s environment, then sets, in this order, each layer over the

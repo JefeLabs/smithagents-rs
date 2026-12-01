@@ -9,6 +9,9 @@
 //! started with `SMITHAGENTS_SECRET_FIXTURE_WASM__TOKEN` empty, which counts
 //! as unset), so the send stops at it, before any connection. No command is
 //! run.
+//!
+//! And a daemon that would exit after 3 idle seconds stays up while a run
+//! runs, then exits once it has ended.
 
 mod common;
 
@@ -20,6 +23,7 @@ use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::action::{
     ActionRun, Credential, RunApproval, RunFilter, RunPlan, RunState, StartRunsRequest,
 };
+use smithagents_core::daemon::read_lockfile;
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_plugins_tool::pack_fixtures_once;
 
@@ -305,4 +309,78 @@ async fn a_wasm_plugins_action_is_proposed_approved_and_stopped_before_any_conne
         answered(&missing, 404, "action_run_not_found"),
         "{missing:?}"
     );
+}
+
+#[tokio::test]
+async fn the_daemon_stays_up_while_a_run_runs() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    fs::create_dir_all(home.path()).unwrap();
+    install_with_actions(home.path());
+    let mut args = vec!["--claude-bin".into(), fake_claude().into()];
+    args.extend(no_agy_or_codex(home.path()));
+    // After the helpers' own: idle for 3 s, the daemon exits.
+    args.extend(["--idle-timeout-secs".into(), "3".into()]);
+    let options = SpawnOptions {
+        args,
+        env: vec![("SMITHAGENTS_SECRET_FIXTURE_WASM__TOKEN".into(), "".into())],
+    };
+    let client = ensure_ready(&home, bin, &options).await;
+    // A client on the events stream holds the daemon up while this sets up.
+    let events = client.events(None).await.unwrap();
+    let log = || home.log();
+    // `slow-note`'s plan sleeps 6 s, the first and the one asked for again
+    // once the run is approved: that one while the run is `running`. Its
+    // address is never resolved: the send stops at the secret.
+    client
+        .set_plugin_settings(
+            "fixture-wasm",
+            &json!({"url": "https://fixture.invalid/note", "ms": "6000"}),
+        )
+        .await
+        .unwrap();
+    client
+        .set_plugin_enabled("fixture-wasm", true)
+        .await
+        .unwrap();
+    let slow = client
+        .start_action_runs("fixture-wasm", "slow-note", &on_items("slow"))
+        .await
+        .unwrap_or_else(|e| panic!("{e}; daemon log:\n{}", log()))
+        .runs
+        .remove(0);
+    assert_eq!(
+        (slow.state, slow.awaits_decision),
+        (RunState::Proposed, true),
+        "{slow:?}"
+    );
+    client
+        .approve_action_run(slow.id, slow.plan_digest.as_deref().unwrap())
+        .await
+        .unwrap();
+    drop(events);
+
+    // Past its idle time with no client connected, the run keeps it up.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert!(
+        client.health().await.is_ok(),
+        "a running run keeps the daemon up; daemon log:\n{}",
+        log()
+    );
+    let ended = until_ended(&client, slow.id).await;
+    assert_eq!(
+        (ended.state, ended.requests_sent),
+        (RunState::Failed, 0),
+        "{ended:?}"
+    );
+    // Then, idle, it exits: its lockfile is gone.
+    let deadline = Instant::now() + PATIENCE;
+    while read_lockfile(home.path()).ok().flatten().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not exit once idle; daemon log:\n{}",
+            log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

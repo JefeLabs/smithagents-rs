@@ -416,11 +416,14 @@ async fn run(
     // holds waits for the hold to end, often by the clock alone: a daemon
     // that went away would start it only when next started.
     let running_submissions = state.feedback.clone();
+    // An approved action run is carried out whether a client waits or not.
+    let running_actions = plugins.clone();
     let idle = opts.idle_exit.then(|| {
         IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
             service.running_agent_count()
                 + running_submissions.running_submissions()
                 + limits.waiting()
+                + running_actions.busy_runs()
         })
     });
     // With `--no-idle-exit` only a signal stops the daemon.
@@ -513,6 +516,7 @@ async fn start_plugins(
     // reads and runs nothing until a secret is asked for.
     let cfg = ManagerConfig {
         commands,
+        home: Some(paths.home.clone()),
         ..ManagerConfig::default()
     };
     let secrets = SecretsService::new(paths, &plugins, cfg.commands.clone(), bus.clone());
