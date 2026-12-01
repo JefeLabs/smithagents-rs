@@ -783,13 +783,18 @@ async fn install_plugin_command(
 /// refused as the install is before it installs anything (and as it is
 /// before it would download mise: 502 `mise_install_failed`, its sentence
 /// naming why mise could not be written). Installs, downloads and writes
-/// nothing, and takes no install lock. Not detached: it changes nothing a
-/// lost client would cut short.
+/// nothing, and takes no install lock. Detached, as the other routes that
+/// run checks are: a client that gives up during `node --version` must not
+/// cut the run short, which would kill `node` alone and leave what it
+/// started; the run ends at its own bound, with its process group.
 async fn plugin_install_plan(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<smithagents_core::plugin::InstallPlan>, ApiError> {
-    Ok(Json(s.plugins.install_plan(&id, &name).await?))
+    let plugins = s.plugins;
+    detached(async move { plugins.install_plan(&id, &name).await })
+        .await
+        .map(Json)
 }
 
 #[derive(Deserialize, Default)]

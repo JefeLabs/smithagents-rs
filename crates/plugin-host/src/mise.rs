@@ -380,23 +380,35 @@ impl MiseInstaller {
     /// something is there (`Write(OthersCanWrite(..))`, `Write(FileSystem)`
     /// for one that is not a folder), each as the install answers it. A
     /// folder that is not there passes: the install would make it, with mode
-    /// 0755, and the folders after it. Reads metadata only.
+    /// 0755, and the folders after it. Last, the folder the install would
+    /// write into first (the parent of the first one missing, or
+    /// `~/.local/bin`) must be one the daemon's user may write and search,
+    /// asked of the system with its effective rights (`faccessat` with
+    /// `AT_EACCESS`): else `Write(PermissionDenied)`, as the install answers a
+    /// folder it cannot write or a read-only mount. Reads metadata only.
+    ///
+    /// What only writing can tell is the install's alone: no space left, a
+    /// quota, what a sandbox refuses, and everything from the download on.
     pub fn check_destination(&self) -> Result<(), MiseInstallError> {
         let checked = || -> Result<(), Failure> {
             let home = self.first_checks()?;
             let local = home.join(".local");
+            let mut deepest = home.to_path_buf();
             for (dir, which) in [
                 (local.clone(), MiseFolder::Local),
                 (local.join("bin"), MiseFolder::Bin),
             ] {
+                // Not `metadata`: a folder that is not there is told from a
+                // dangling link, which the folder's rule answers.
                 match std::fs::symlink_metadata(&dir) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     // As the install's `make_folder` of it would fail.
                     Err(e) => return Err(Failure::io(&e, "folder")),
                     Ok(_) => check_folder(&dir, which)?,
                 }
+                deepest = dir;
             }
-            Ok(())
+            may_write_in(&deepest)
         };
         checked().map_err(|failure| failure.error)
     }
@@ -645,6 +657,29 @@ fn write_reason(e: &io::Error) -> WriteReason {
 fn own_home(home: &Path, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(home).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
+}
+
+/// Whether the daemon's user may make a name in `folder` (links followed):
+/// write and search it, by its effective user and group (`faccessat` with
+/// `AT_EACCESS`), as its `mkdir` or `.part` would need. A refusal is the
+/// error the write would answer: `PermissionDenied` for a folder it cannot
+/// write and for a read-only mount. Writes nothing.
+#[cfg(unix)]
+fn may_write_in(folder: &Path) -> Result<(), Failure> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+    accessat(
+        CWD,
+        folder,
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .map_err(|errno| Failure::io(&io::Error::from(errno), "write"))
+}
+
+/// No permission bits to ask here: the install answers.
+#[cfg(not(unix))]
+fn may_write_in(_: &Path) -> Result<(), Failure> {
+    Ok(())
 }
 
 /// One of `~/.local` and `~/.local/bin`: made with mode 0755 when missing,

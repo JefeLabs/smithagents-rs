@@ -2826,7 +2826,7 @@ async fn the_plan_names_what_an_install_would_install_and_installs_nothing() {
     let mise = MiseInstaller::loopback(stand.port, vec![release_of(b"unused")], home.path().into());
     // No mise in `dir`, and a node too old.
     fake_node(dir.path(), "v16.20.0");
-    let before = (tree(home.path()), mise_args(dir.path()));
+    let before = (listing(home.path()), mise_args(dir.path()));
 
     assert_eq!(
         finder(&dir).install_plan(&npm(), &mise).await.unwrap(),
@@ -2837,9 +2837,9 @@ async fn the_plan_names_what_an_install_would_install_and_installs_nothing() {
         ]
     );
     assert_eq!(
-        (tree(home.path()), mise_args(dir.path())),
+        (listing(home.path()), mise_args(dir.path())),
         before,
-        "the home's listing and mise's log are as they were"
+        "the home's listing, its modes and mise's log are as they were"
     );
 
     fake_mise(dir.path(), "exit 0");
@@ -2981,6 +2981,13 @@ async fn the_plan_refuses_as_the_post_would_where_the_daemon_has_no_home_folder(
     );
     assert!(stand.paths().is_empty());
     assert_eq!(tree(place.path()), ["home"]);
+    // The destination is asked before `node`: a refused one runs no node.
+    fake_node(dir.path(), "v16.20.0");
+    assert_eq!(
+        finder(&dir).install_plan(&npm(), &mise).await,
+        Err(no_home.clone())
+    );
+    assert!(!dir.path().join("node.log").exists(), "node ran");
 
     // With mise found, the home is not looked at: the plan is the command alone.
     fake_mise(dir.path(), "exit 0");
@@ -3088,7 +3095,7 @@ async fn the_plan_says_what_the_install_then_installs() {
         }
         let unchanged = || {
             (
-                tree(home.path()),
+                listing(home.path()),
                 mise_args(dir.path()),
                 fs::read_to_string(&log).ok(),
                 stand.paths(),
@@ -3137,13 +3144,15 @@ fn made_bin(home: &Path) -> PathBuf {
     bin
 }
 
-/// Gives the test's home (or the folder holding it) and its `~/.local`
-/// modes a test can remove again.
+/// Gives the test's home (or the folder holding it), its `~/.local` and its
+/// `~/.local/bin` modes a test can remove again.
 fn removable(place: &Path) {
     set_mode(place, 0o700);
     let local = place.join(".local");
-    if fs::symlink_metadata(&local).is_ok_and(|meta| meta.is_dir()) {
-        set_mode(&local, 0o755);
+    for folder in [local.clone(), local.join("bin")] {
+        if fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+            set_mode(&folder, 0o755);
+        }
     }
 }
 
@@ -3254,6 +3263,39 @@ async fn the_plan_refuses_as_the_install_does_before_it_asks_the_network() {
             },
             refused(WriteReason::PermissionDenied),
         ),
+        (
+            "a dangling link for ~/.local",
+            |home| {
+                std::os::unix::fs::symlink("/path/to/nothing", home.join(".local")).unwrap();
+                home.into()
+            },
+            refused(WriteReason::FileSystem),
+        ),
+        (
+            "a home no one can write, with no ~/.local",
+            |home| {
+                set_mode(home, 0o500);
+                home.into()
+            },
+            refused(WriteReason::PermissionDenied),
+        ),
+        (
+            "a ~/.local no one can write, with no bin",
+            |home| {
+                fs::create_dir(home.join(".local")).unwrap();
+                set_mode(&home.join(".local"), 0o555);
+                home.into()
+            },
+            refused(WriteReason::PermissionDenied),
+        ),
+        (
+            "a ~/.local/bin no one can write",
+            |home| {
+                set_mode(&made_bin(home), 0o555);
+                home.into()
+            },
+            refused(WriteReason::PermissionDenied),
+        ),
         ("no ~/.local", |home| home.into(), planned.clone()),
         (
             "a ~/.local without bin",
@@ -3261,12 +3303,30 @@ async fn the_plan_refuses_as_the_install_does_before_it_asks_the_network() {
                 fs::create_dir(home.join(".local")).unwrap();
                 home.into()
             },
+            planned.clone(),
+        ),
+        // The install's `make_folder` sets a mode only on a folder it made:
+        // the plan never sets one.
+        (
+            "a ~/.local and a ~/.local/bin at 0700",
+            |home| {
+                let bin = made_bin(home);
+                set_mode(&home.join(".local"), 0o700);
+                set_mode(&bin, 0o700);
+                home.into()
+            },
             planned,
         ),
     ];
+    // Root may search and write any folder: these refusals cannot be made.
+    let needs_rights = [
+        "a ~/.local no one can search",
+        "a home no one can write, with no ~/.local",
+        "a ~/.local no one can write, with no bin",
+        "a ~/.local/bin no one can write",
+    ];
     for (what, setup, want) in cases {
-        // Root searches any folder: its "permission denied" cannot be made.
-        if what == "a ~/.local no one can search" && rustix::process::geteuid().is_root() {
+        if needs_rights.contains(&what) && rustix::process::geteuid().is_root() {
             continue;
         }
         let (dir, place, work) = (

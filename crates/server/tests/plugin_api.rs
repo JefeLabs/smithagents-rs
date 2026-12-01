@@ -1673,10 +1673,25 @@ async fn get_of_the_install_route_refuses_as_the_post_does_where_mise_cannot_be_
             }),
             sentence("permission denied"),
         ),
+        (
+            "a home no one can write, with no ~/.local",
+            Box::new(move |home: &Path| mode(home, 0o500)),
+            sentence("permission denied"),
+        ),
+        (
+            "a ~/.local/bin no one can write",
+            Box::new(move |home: &Path| mode(&bin(home), 0o555)),
+            sentence("permission denied"),
+        ),
+    ];
+    // Root may search and write any folder: these refusals cannot be made.
+    let needs_rights = [
+        "a ~/.local no one can search",
+        "a home no one can write, with no ~/.local",
+        "a ~/.local/bin no one can write",
     ];
     for (what, setup, message) in cases {
-        // Root searches any folder: its "permission denied" cannot be made.
-        if what == "a ~/.local no one can search" && rustix::process::geteuid().is_root() {
+        if needs_rights.contains(&what) && rustix::process::geteuid().is_root() {
             continue;
         }
         let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -1691,8 +1706,11 @@ async fn get_of_the_install_route_refuses_as_the_post_does_where_mise_cannot_be_
         let post = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
         // Before any assertion, so that a failing one leaves nothing behind.
         mode(home.path(), 0o700);
-        if std::fs::symlink_metadata(home.path().join(".local")).is_ok_and(|meta| meta.is_dir()) {
-            mode(&home.path().join(".local"), 0o755);
+        let local = home.path().join(".local");
+        for folder in [local.clone(), local.join("bin")] {
+            if std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+                mode(&folder, 0o755);
+            }
         }
 
         assert_eq!(after, before, "{what}: the GET changed the home");
@@ -1762,6 +1780,68 @@ async fn get_of_the_install_route_under_the_switch_runs_no_node() {
     assert!(!dir.path().join("node.log").exists(), "node ran");
     assert_eq!(mise_log(dir.path(), "npm:example-cli"), "", "mise ran");
     assert_eq!(mise_log(dir.path(), "node@lts"), "", "mise ran");
+}
+
+// Detached, as the other routes that run checks: a GET whose caller gives up
+// during `node --version` still runs it to its own 10-second bound, where its
+// whole process group is killed, so a `node` that is a wrapper script leaves
+// no child behind. Not detached, the caller's drop would kill the script
+// alone, and its child would live on (here for 45 s, past the wait). The
+// test waits out the bound: about 10 s.
+#[tokio::test]
+async fn a_get_whose_caller_gives_up_still_ends_what_node_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fake_mise(dir.path());
+    // Starts a child, notes its process id, and waits for it.
+    let node = dir.path().join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nsleep 45 &\necho $! > '{}/child'\nwait\n",
+            marks.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let plan = Request::builder()
+        .uri("/v1/plugins/needs-npm/commands/example-cli/install")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let first = tokio::spawn(router(fx.state.clone()).oneshot(plan));
+    let noted = marks.path().join("child");
+    let deadline = Instant::now() + PATIENCE;
+    let child: i32 = loop {
+        let text = std::fs::read_to_string(&noted).unwrap_or_default();
+        if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "node never started its child");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // What hyper does to a handler whose client went away.
+    first.abort();
+    assert!(
+        first.await.unwrap_err().is_cancelled(),
+        "the GET ended first"
+    );
+
+    // The run reaches its bound and kills its group: the child with it.
+    reaped(child).await;
 }
 
 // The plan takes no install lock: while an install runs, it answers what the

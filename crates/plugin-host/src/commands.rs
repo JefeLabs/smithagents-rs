@@ -148,6 +148,14 @@ fn after_installing(installed: Vec<InstallItem>, error: InstallError) -> Install
     }
 }
 
+/// What an install answers when no mise was found and the installer has no
+/// release for this kind of machine; a plan answers it the same.
+fn mise_missing() -> InstallError {
+    InstallError::MiseMissing {
+        install_url: MISE_INSTALL_URL.to_string(),
+    }
+}
+
 /// Each item as a sentence names it, joined by `, `.
 fn said(items: &[InstallItem]) -> String {
     items
@@ -528,11 +536,7 @@ impl CommandFinder {
                     installed.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
                     placed
                 }
-                Err(MiseInstallError::NoRelease) => {
-                    return Err(InstallError::MiseMissing {
-                        install_url: MISE_INSTALL_URL.to_string(),
-                    })
-                }
+                Err(MiseInstallError::NoRelease) => return Err(mise_missing()),
                 // Something named mise was there, or appeared before the
                 // link: another daemon of the same user may have placed
                 // its own verified mise meanwhile.
@@ -544,7 +548,7 @@ impl CommandFinder {
         };
         // The program an `npm:` package installs runs on `node`, which
         // mise's shims supply once Node.js is in the global configuration.
-        if needs_node(spec) && !self.node_is_there().await {
+        if self.node_needed(spec).await {
             if let Err(failed) = mise_use(&program, NODE_SPEC, "node").await {
                 let label = decl.label.clone();
                 let error = match failed {
@@ -593,15 +597,13 @@ impl CommandFinder {
         if self.find("mise").is_none() {
             // The installer's own first step: no release, no install.
             if mise.release().is_none() {
-                return Err(InstallError::MiseMissing {
-                    install_url: MISE_INSTALL_URL.to_string(),
-                });
+                return Err(mise_missing());
             }
             mise.check_destination()
                 .map_err(InstallError::MiseInstall)?;
             plan.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
         }
-        if needs_node(spec) && !self.node_is_there().await {
+        if self.node_needed(spec).await {
             plan.push(InstallItem::node(NODE_SPEC));
         }
         plan.push(InstallItem::command(&decl.label, spec));
@@ -623,6 +625,14 @@ impl CommandFinder {
             });
         }
         Ok(spec)
+    }
+
+    /// Whether `spec` is an `npm:` package ([`needs_node`]) and Node.js is not
+    /// there ([`Self::node_is_there`]): the one rule by which an install
+    /// installs Node.js first, and a plan says it would. `node` is looked up
+    /// (and its version read) only for such a spec.
+    async fn node_needed(&self, spec: &str) -> bool {
+        needs_node(spec) && !self.node_is_there().await
     }
 
     /// Whether Node.js is there for a program an `npm:` spec installs: a

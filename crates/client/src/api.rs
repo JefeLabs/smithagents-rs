@@ -740,8 +740,11 @@ impl Client {
     /// `command_overridden`, `mise_missing`, and `mise_install_failed` when
     /// mise would be installed but could not be written to `~/.local/bin`:
     /// the daemon has no home folder, something named mise is there, other
-    /// users can write a folder on the way, or the file system refuses);
-    /// a daemon older than this route answers 405 (`http_405`).
+    /// users can write a folder on the way, the daemon's user may not write
+    /// the folder it would write into, or the file system refuses); a daemon
+    /// older than this route answers 405 (`http_405`). What only writing can
+    /// tell (no space left, a quota, what a sandbox refuses) and everything
+    /// from mise's download on, the install alone answers.
     pub async fn install_plan(
         &self,
         id: &str,
