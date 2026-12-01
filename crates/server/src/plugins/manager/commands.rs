@@ -75,7 +75,7 @@ pub(super) async fn missing_commands(inner: &Inner, plugin: &Managed) -> Vec<Mis
 /// last check was forgotten while this one ran. Each is checked with its
 /// [`fixed_env`]; the command an agent provider's binding names is not
 /// missing when its version cannot be read ([`is_agent_command`]).
-async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
+pub(super) async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
     let epoch = plugin.live().command_checks.epoch;
     let mut missing = Vec::new();
     for decl in &plugin.manifest.commands {

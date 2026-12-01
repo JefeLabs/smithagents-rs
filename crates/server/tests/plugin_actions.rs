@@ -9,9 +9,14 @@
 //! loopback server on 127.0.0.1 that records each one and can hold the
 //! writes. Its command finder searches only an empty scratch folder: no
 //! test finds a program of the machine.
+//!
+//! Actions fulfilled by a command are a built-in plugin `work`'s, whose
+//! finder searches only a scratch folder of its test, holding a stand-in
+//! `work` the test wrote: no other program is found or run.
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1404,7 +1409,7 @@ async fn auth_at_a_first_plan_forgets_the_plugins_cached_secrets() {
 }
 
 #[tokio::test]
-async fn an_action_bound_to_a_command_is_not_planned_by_the_plugins_code() {
+async fn an_action_bound_to_a_command_is_planned_as_its_command_line_without_the_plugin() {
     captured_log();
     let store = Store::open_in_memory().await.unwrap();
     let bus = EventBus::new(64);
@@ -1413,7 +1418,8 @@ async fn an_action_bound_to_a_command_is_not_planned_by_the_plugins_code() {
         Duration::from_secs(5),
     );
     let manager = start(&store, &bus, &setup).await;
-    // An address nothing listens on: nothing is planned or sent anyway.
+    // An address nothing listens on: nothing is planned by the plugin or
+    // sent anyway.
     manager
         .set_settings(COMMANDED, json!({"url": "http://127.0.0.1:9/note"}))
         .await
@@ -1429,18 +1435,26 @@ async fn an_action_bound_to_a_command_is_not_planned_by_the_plugins_code() {
         .unwrap()
         .runs
         .remove(0);
+    // Remote: it awaits a decision on the command line it shows, run in
+    // `/` by a manager given no home.
     assert_eq!(
-        (run.state, run.error.as_deref(), &run.plan),
-        (
-            RunState::Failed,
-            Some("this action runs a command, which this build does not carry out yet; nothing was run"),
-            &None
-        )
+        (run.state, run.awaits_decision, run.approved_at),
+        (RunState::Proposed, true, None)
     );
+    assert_eq!(
+        run.plan,
+        Some(RunPlan::Command {
+            program: "fixture-cmd".into(),
+            args: vec!["note".into()],
+            cwd: "/".into(),
+            hidden_characters: false,
+        })
+    );
+    assert_eq!(digest(&run).len(), 64);
     assert_eq!(
         setup.counting.plans.load(Ordering::SeqCst),
         0,
-        "never planned"
+        "never planned by the plugin"
     );
     manager.shutdown().await;
 }
@@ -3478,5 +3492,717 @@ async fn an_echoed_credential_reaches_no_run_event_status_or_log() {
         for secret in &secrets {
             assert!(!text.contains(secret.as_str()), "{secret} in {text}");
         }
+    }
+}
+
+// ---------------------------------------------------------------- a command
+
+/// The made-up value of `work`'s secret `token`, which its command is given
+/// as `WORK_TOKEN`. It holds a `/`, which a JSON writer may escape.
+const WORK_TOKEN: &str = "w0rk/5ecret-action-value";
+
+/// A built-in plugin `work` at contract 1 (a command binding needs no
+/// contract 2): the command `work`, given the secret `token` as
+/// `WORK_TOKEN`; the resource `effort`; and three actions bound to the
+/// command: Task 1's `finish` (local, row), `promote` (remote, row:
+/// `promote {row.area}`) and `repeat` (local, row: its input `note` five
+/// times).
+const WORK: &str = r#"
+id = "work"
+name = "Work"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[secrets]]
+key = "token"
+label = "Token"
+
+[[commands]]
+name = "work"
+label = "Work"
+env = { WORK_TOKEN = "token" }
+
+[[resources]]
+kind = "effort"
+label = "Efforts"
+interval_secs = 300
+
+[[resources.fields]]
+key = "area"
+label = "Area"
+type = "text"
+
+[[resources.fields]]
+key = "task"
+label = "Task"
+type = "text"
+
+[[resources.fields]]
+key = "project_root"
+label = "Project root"
+type = "text"
+
+[[actions]]
+id = "finish"
+label = "Finish"
+effect = "local"
+applies_to = { resource = "effort", scope = "row" }
+
+[actions.command]
+name = "work"
+args = ["finish", "--area", "{row.area}", ["--task", "{row.task}"], "--json"]
+cwd = "{row.project_root}"
+timeout_secs = 600
+refused_exit = [2]
+output = "json"
+
+[[actions]]
+id = "promote"
+label = "Promote"
+effect = "remote"
+applies_to = { resource = "effort", scope = "row" }
+
+[actions.command]
+name = "work"
+args = ["promote", "{row.area}"]
+
+[[actions]]
+id = "repeat"
+label = "Repeat"
+effect = "local"
+applies_to = { resource = "effort", scope = "row" }
+inputs = [{ key = "note", label = "Note", type = "text", required = true }]
+
+[actions.command]
+name = "work"
+args = ["{input.note}", "{input.note}", "{input.note}", "{input.note}", "{input.note}"]
+"#;
+
+/// The stand-in `work`, a script the test writes: it writes its arguments,
+/// one per line, and its working directory to files of `{out}`, then, by
+/// its third argument: `refuse` prints a refusal and exits 2; `fail` exits
+/// 1; `signal` is killed; `loud` prints a message with a terminal escape
+/// and a line break; `leak` prints its secret, and `escaped` prints it
+/// with each `/` escaped as JSON may; anything else prints `finished <it>`.
+const WORK_COMMAND: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > '{out}/args'
+pwd -P > '{out}/cwd'
+case "$3" in
+refuse) printf '%s' '{"code":"busy","message":"the area is busy"}'; exit 2 ;;
+fail) exit 1 ;;
+signal) kill -9 $$ ;;
+loud) printf '%s' '{"message":"\u001b[31mdone\u001b[0m\nline two"}' ;;
+leak) printf '{"message":"token %s"}' "$WORK_TOKEN" ;;
+escaped) printf '{"message":"token %s"}' "$(printf '%s' "$WORK_TOKEN" | sed 's#/#\\/#g')" ;;
+*) printf '{"message":"finished %s"}' "$3" ;;
+esac
+"#;
+
+/// The `work` plugin's code: it syncs the records the test gives it.
+struct Efforts {
+    records: Mutex<Vec<Item>>,
+    syncs: AtomicUsize,
+}
+
+impl Plugin for Efforts {
+    fn sync(&self, _host: &dyn HostApi, _req: SyncRequest) -> Result<SyncPage, PluginError> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        Ok(SyncPage {
+            upserts: self.records.lock().unwrap().clone(),
+            deletes: Vec::new(),
+            next_cursor: None,
+            done: true,
+            snapshot_complete: true,
+        })
+    }
+}
+
+/// A record of `effort`: its area, its task when given, and its project
+/// root.
+fn effort(id: &str, area: &str, task: Option<&str>, root: &str) -> Item {
+    let mut fields = json!({"area": area, "project_root": root});
+    if let Some(task) = task {
+        fields["task"] = json!(task);
+    }
+    Item {
+        id: id.into(),
+        title: format!("Effort {id}"),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// A manager of the plugin `work`, with a scratch folder: `commands` (the
+/// only folder its finder searches, where the stand-in `work` is), `out`
+/// (where the stand-in writes), `home` (the manager's home) and `project`
+/// (a record's project root).
+struct Work {
+    manager: PluginManager,
+    efforts: Arc<Efforts>,
+    secrets: Arc<Secrets>,
+    events: Mutex<broadcast::Receiver<Event>>,
+    root: TempDir,
+}
+
+async fn work_on(store: Store) -> Work {
+    captured_log();
+    let root = TempDir::new().unwrap();
+    for folder in ["commands", "out", "home", "project"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+    }
+    let out = root.path().join("out").display().to_string();
+    let command = root.path().join("commands").join("work");
+    std::fs::write(&command, WORK_COMMAND.replace("{out}", &out)).unwrap();
+    let executable = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+    std::fs::set_permissions(&command, executable).unwrap();
+    let efforts = Arc::new(Efforts {
+        records: Mutex::new(Vec::new()),
+        syncs: AtomicUsize::new(0),
+    });
+    let secrets = Arc::new(Secrets {
+        values: HashMap::from([(
+            ("work".to_owned(), "token".to_owned()),
+            WORK_TOKEN.to_owned(),
+        )]),
+        forgotten: AtomicUsize::new(0),
+        panics: AtomicBool::new(false),
+        missing: AtomicBool::new(false),
+    });
+    let bus = EventBus::new(4096);
+    let events = Mutex::new(bus.subscribe(None).unwrap().live);
+    let runtime: Arc<dyn PluginRuntime> =
+        Arc::new(LinkedRuntime::new(efforts.clone(), Duration::from_secs(60)));
+    let loaded = vec![LoadedPlugin {
+        manifest: Manifest::parse(WORK).unwrap(),
+        origin: Origin::Builtin,
+        runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    }];
+    let cfg = ManagerConfig {
+        commands: CommandFinder::new(vec![root.path().join("commands")]),
+        home: Some(root.path().join("home")),
+        ..ManagerConfig::default()
+    };
+    let manager = PluginManager::start(store, bus, secrets.clone(), loaded, cfg)
+        .await
+        .unwrap();
+    Work {
+        manager,
+        efforts,
+        secrets,
+        events,
+        root,
+    }
+}
+
+async fn work() -> Work {
+    work_on(Store::open_in_memory().await.unwrap()).await
+}
+
+impl Work {
+    /// The plugin's records become `records`, synced.
+    async fn records(&self, records: Vec<Item>) {
+        *self.efforts.records.lock().unwrap() = records;
+        loop {
+            match self.manager.sync_now("work", "effort").await {
+                Ok(()) => break,
+                // A sync runs already, perhaps of the records before.
+                Err(ManagerError::Busy) => self.manager.run_due().await,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        self.manager.run_due().await;
+    }
+
+    fn syncs(&self) -> usize {
+        self.efforts.syncs.load(Ordering::SeqCst)
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// The project folder, as a record names it.
+    fn project(&self) -> String {
+        self.folder("project").display().to_string()
+    }
+
+    /// The one run a start of `action` on `target` with `inputs` made.
+    async fn start(&self, action: &str, target: &str, inputs: Value) -> ActionRun {
+        let req = StartRunsRequest {
+            resource: None,
+            targets: vec![target.to_owned()],
+            inputs,
+        };
+        let mut batch = self.manager.start_runs("work", action, req).await.unwrap();
+        assert_eq!(batch.runs.len(), 1);
+        batch.runs.remove(0)
+    }
+
+    /// `action` on `target` started and carried out to its end.
+    async fn carried(&self, action: &str, target: &str, inputs: Value) -> ActionRun {
+        let run = self.start(action, target, inputs).await;
+        self.manager.settle_runs().await;
+        self.read(&run).await
+    }
+
+    async fn read(&self, run: &ActionRun) -> ActionRun {
+        self.manager.action_run(run.id).await.unwrap()
+    }
+
+    /// The arguments the stand-in was last run with, taken: `None` when it
+    /// has not run since the last call.
+    fn args(&self) -> Option<Vec<String>> {
+        let path = self.folder("out").join("args");
+        let text = std::fs::read_to_string(&path).ok()?;
+        std::fs::remove_file(&path).unwrap();
+        Some(text.lines().map(str::to_owned).collect())
+    }
+
+    /// The folder the stand-in last ran in, as the system names it.
+    fn cwd(&self) -> PathBuf {
+        let text = std::fs::read_to_string(self.folder("out").join("cwd")).unwrap();
+        PathBuf::from(text.trim_end())
+    }
+}
+
+/// `path` as the system names it, its links resolved.
+fn canonical(path: impl AsRef<std::path::Path>) -> PathBuf {
+    std::fs::canonicalize(path).unwrap()
+}
+
+#[tokio::test]
+async fn a_local_action_runs_at_once_with_each_value_one_whole_argument() {
+    let w = work().await;
+    let project = w.project();
+    w.records(vec![effort(
+        "effort-1",
+        "alpha beta",
+        Some("t-1"),
+        &project,
+    )])
+    .await;
+    let syncs = w.syncs();
+    let run = w.start("finish", "effort-1", json!({})).await;
+    // Pressing it is the decision: approved as it is proposed, and shown
+    // as the command line that runs.
+    assert_eq!(run.state, RunState::Proposed);
+    assert!(
+        run.approved_at.is_some() && !run.awaits_decision,
+        "pressing is the decision"
+    );
+    assert_eq!(
+        (run.approved_by, run.approved_at),
+        (Some(Actor::User), Some(run.proposed_at))
+    );
+    let line: Vec<String> = ["finish", "--area", "alpha beta", "--task", "t-1", "--json"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        run.plan,
+        Some(RunPlan::Command {
+            program: "work".into(),
+            args: line.clone(),
+            cwd: project.clone(),
+            hidden_characters: false,
+        })
+    );
+    w.manager.settle_runs().await;
+    let done = w.read(&run).await;
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(
+        done.outcome.as_ref().unwrap().message.as_deref(),
+        Some("finished alpha beta")
+    );
+    assert_eq!(
+        steps(&done),
+        [
+            StepKind::Proposed,
+            StepKind::Approved,
+            StepKind::Running,
+            StepKind::Done
+        ]
+    );
+    assert_eq!(w.args(), Some(line));
+    assert_eq!(w.cwd(), canonical(&project));
+    // A sync of `effort` was asked for, and the record is free again.
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs + 1);
+    let again = w.carried("finish", "effort-1", json!({})).await;
+    assert_eq!(again.state, RunState::Done);
+}
+
+#[tokio::test]
+async fn no_value_is_split_expanded_or_read_by_a_shell() {
+    let w = work().await;
+    let project = w.project();
+    let out = w.folder("out");
+    let touched = out.join("touched");
+    let touch = format!("touch '{}'", touched.display());
+    let values = [
+        "it's \"quoted\"".to_owned(),
+        format!("$({touch})"),
+        format!("`{touch}`"),
+        format!("a; {touch}"),
+        "*".to_owned(),
+        "two  spaces".to_owned(),
+        "--force".to_owned(),
+    ];
+    let records = values
+        .iter()
+        .enumerate()
+        .map(|(n, area)| effort(&format!("effort-{n}"), area, Some("t"), &project))
+        .collect();
+    w.records(records).await;
+    for (n, area) in values.iter().enumerate() {
+        let ended = w.carried("finish", &format!("effort-{n}"), json!({})).await;
+        if area.starts_with('-') {
+            // Refused before anything starts.
+            assert_eq!(
+                (ended.state, ended.error.as_deref(), &ended.plan),
+                (
+                    RunState::Failed,
+                    Some("{row.area} begins with \"-\", so it could be read as an option"),
+                    &None
+                ),
+                "{area}"
+            );
+            assert_eq!(w.args(), None, "{area}");
+            continue;
+        }
+        assert_eq!(ended.state, RunState::Done, "{area}");
+        // Exactly the value, one whole argument.
+        assert_eq!(
+            w.args(),
+            Some(
+                ["finish", "--area", area, "--task", "t", "--json"]
+                    .map(String::from)
+                    .to_vec()
+            ),
+            "{area}"
+        );
+        // Shown as one line: white space collapsed says so.
+        let Some(RunPlan::Command {
+            hidden_characters, ..
+        }) = ended.plan
+        else {
+            panic!("{area}: no command line")
+        };
+        assert_eq!(hidden_characters, area.contains("  "), "{area}");
+    }
+    assert!(!touched.exists(), "a value was run by a shell");
+}
+
+#[tokio::test]
+async fn a_group_without_a_value_is_left_out_and_a_relative_directory_is_the_home() {
+    let w = work().await;
+    w.records(vec![effort("effort-5", "gamma", None, "relative/dir")])
+        .await;
+    let ended = w.carried("finish", "effort-5", json!({})).await;
+    assert_eq!(ended.state, RunState::Done);
+    let Some(RunPlan::Command { cwd, .. }) = &ended.plan else {
+        panic!("no command line")
+    };
+    assert_eq!(*cwd, w.folder("home").display().to_string());
+    assert_eq!(
+        w.args(),
+        Some(
+            ["finish", "--area", "gamma", "--json"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    assert_eq!(w.cwd(), canonical(w.folder("home")));
+}
+
+#[tokio::test]
+async fn a_value_that_could_be_read_as_an_option_runs_nothing() {
+    let w = work().await;
+    let project = w.project();
+    let mut nameless = effort("effort-8", "", Some("t"), &project);
+    nameless.fields = json!({"task": "t", "project_root": project});
+    w.records(vec![
+        effort("effort-2", "-rf", Some("t-2"), &project),
+        effort("effort-6", "delta", Some("t-6"), "/path/to\nx"),
+        nameless,
+    ])
+    .await;
+    for (target, error) in [
+        (
+            "effort-2",
+            "{row.area} begins with \"-\", so it could be read as an option",
+        ),
+        ("effort-6", "{row.project_root} holds a NUL or a line break"),
+        ("effort-8", "{row.area} has no value"),
+    ] {
+        let ended = w.carried("finish", target, json!({})).await;
+        assert_eq!(
+            (ended.state, ended.error.as_deref(), &ended.plan),
+            (RunState::Failed, Some(error), &None),
+            "{target}"
+        );
+        assert_eq!(w.args(), None, "{target}: the command ran");
+    }
+}
+
+#[tokio::test]
+async fn the_exit_code_decides_the_state() {
+    let w = work().await;
+    let project = w.project();
+    w.records(
+        ["refuse", "fail", "signal"]
+            .iter()
+            .map(|area| effort(area, area, None, &project))
+            .collect(),
+    )
+    .await;
+    let syncs = w.syncs();
+    for (area, state, error) in [
+        ("refuse", RunState::Refused, "the area is busy"),
+        (
+            "fail",
+            RunState::Failed,
+            "the command failed (exit status 1)",
+        ),
+        (
+            "signal",
+            RunState::Failed,
+            "the command failed (no exit status)",
+        ),
+    ] {
+        let ended = w.carried("finish", area, json!({})).await;
+        assert_eq!(
+            (ended.state, ended.error.as_deref(), ended.outcome),
+            (state, Some(error), None),
+            "{area}"
+        );
+        assert!(w.args().is_some(), "{area}: it ran");
+    }
+    // Only a run that is done asks for a sync; each record is free again.
+    w.manager.run_due().await;
+    assert_eq!(w.syncs(), syncs);
+    assert_eq!(
+        w.carried("finish", "refuse", json!({})).await.state,
+        RunState::Refused
+    );
+}
+
+#[tokio::test]
+async fn a_commands_message_is_one_clean_line() {
+    let w = work().await;
+    w.records(vec![effort("loud", "loud", None, &w.project())])
+        .await;
+    let ended = w.carried("finish", "loud", json!({})).await;
+    assert_eq!(ended.state, RunState::Done);
+    let message = ended.outcome.unwrap().message.unwrap();
+    assert_eq!(message, "[31mdone [0m line two");
+    assert!(!message.chars().any(hidden) && message.len() <= 1024);
+}
+
+#[tokio::test]
+async fn a_changed_record_changes_the_command_line_and_runs_nothing() {
+    let w = work().await;
+    let project = w.project();
+    let home = w.folder("home").display().to_string();
+    w.records(vec![effort("effort-1", "alpha beta", None, &project)])
+        .await;
+    let run = w.start("promote", "effort-1", json!({})).await;
+    let line = |area: &str| RunPlan::Command {
+        program: "work".into(),
+        args: vec!["promote".into(), area.into()],
+        cwd: home.clone(),
+        hidden_characters: false,
+    };
+    // Remote: its command line is proposed and awaits a decision.
+    assert_eq!(
+        (run.state, run.awaits_decision, run.approved_at),
+        (RunState::Proposed, true, None)
+    );
+    assert_eq!(run.plan, Some(line("alpha beta")));
+    assert_eq!(w.args(), None, "nothing runs before an approval");
+
+    // The record changes before it is approved: the line is made again from
+    // the record read again, and nothing runs.
+    w.records(vec![effort("effort-1", "gamma", None, &project)])
+        .await;
+    w.manager
+        .approve_run(run.id, run.plan_digest.as_deref())
+        .await
+        .unwrap();
+    w.manager.settle_runs().await;
+    let conflict = w.read(&run).await;
+    assert_eq!(
+        (
+            conflict.state,
+            conflict.awaits_decision,
+            conflict.error.as_deref()
+        ),
+        (
+            RunState::Conflict,
+            true,
+            Some("the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+        )
+    );
+    assert_eq!(conflict.plan, Some(line("gamma")));
+    assert_ne!(conflict.plan_digest, run.plan_digest);
+    assert_eq!(w.args(), None, "the command ran");
+
+    // The old digest approves nothing; the new one runs the new line.
+    assert!(matches!(
+        w.manager
+            .approve_run(run.id, run.plan_digest.as_deref())
+            .await,
+        Err(ManagerError::PlanChanged)
+    ));
+    w.manager
+        .approve_run(run.id, conflict.plan_digest.as_deref())
+        .await
+        .unwrap();
+    w.manager.settle_runs().await;
+    let done = w.read(&run).await;
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(
+        w.args(),
+        Some(vec!["promote".to_owned(), "gamma".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn a_missing_command_fails_the_run_and_names_it() {
+    let w = work().await;
+    w.records(vec![effort("effort-1", "alpha", None, &w.project())])
+        .await;
+    // The stand-in gone from the only folder the finder searches.
+    std::fs::remove_file(w.folder("commands").join("work")).unwrap();
+    let ended = w.carried("finish", "effort-1", json!({})).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (RunState::Failed, Some("needs Work (work): not installed"))
+    );
+    assert_eq!(w.args(), None);
+}
+
+#[tokio::test]
+async fn a_command_line_over_its_bound_runs_nothing() {
+    let w = work().await;
+    let long_root = format!("/{}", "d".repeat(4096));
+    w.records(vec![
+        effort("effort-1", "alpha", None, &w.project()),
+        effort("effort-7", "alpha", None, &long_root),
+    ])
+    .await;
+    // Five arguments of 64 KiB: 320 KiB together.
+    let note = "x".repeat(64 * 1024);
+    let ended = w
+        .carried("repeat", "effort-1", json!({ "note": note }))
+        .await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), &ended.plan),
+        (
+            RunState::Failed,
+            Some("the command's arguments are over 256 KiB together; nothing was run"),
+            &None
+        )
+    );
+    // A directory of 4097 bytes.
+    let ended = w.carried("finish", "effort-7", json!({})).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), &ended.plan),
+        (
+            RunState::Failed,
+            Some("the command's directory is over 4096 bytes; nothing was run"),
+            &None
+        )
+    );
+    assert_eq!(w.args(), None);
+    // One argument of 64 KiB is within the bound.
+    let ended = w
+        .carried("repeat", "effort-1", json!({ "note": "short" }))
+        .await;
+    assert_eq!(ended.state, RunState::Done);
+    assert_eq!(w.args(), Some(vec!["short".to_owned(); 5]));
+}
+
+#[tokio::test]
+async fn what_the_command_prints_of_its_secret_reaches_no_run_event_status_or_log() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("daemon.db");
+    let w = work_on(Store::open(&path).await.unwrap()).await;
+    let project = w.project();
+    w.records(vec![
+        effort("leak", "leak", None, &project),
+        effort("escaped", "escaped", None, &project),
+        effort("quiet", "unlogged-area-r8", None, &project),
+    ])
+    .await;
+    let mut seen = Vec::new();
+    for target in ["leak", "escaped"] {
+        let ended = w.carried("finish", target, json!({})).await;
+        assert_eq!(ended.state, RunState::Done, "{target}");
+        assert_eq!(
+            ended.outcome.as_ref().unwrap().message.as_deref(),
+            Some("token [secret]"),
+            "{target}"
+        );
+        seen.push(format!("{ended:?}"));
+    }
+    let quiet = w.carried("finish", "quiet", json!({})).await;
+    assert_eq!(quiet.state, RunState::Done);
+
+    // A secret that does not resolve: named by its key, and nothing runs.
+    w.args();
+    w.secrets.missing.store(true, Ordering::SeqCst);
+    let ended = w.carried("finish", "leak", json!({})).await;
+    w.secrets.missing.store(false, Ordering::SeqCst);
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Failed,
+            Some("the command's secret token did not resolve")
+        )
+    );
+    assert_eq!(w.args(), None);
+
+    {
+        let mut events = w.events.lock().unwrap();
+        while let Ok(event) = events.try_recv() {
+            seen.push(format!("{:?}", event.kind));
+        }
+    }
+    seen.push(format!(
+        "{:?} {:?}",
+        w.manager.list().await,
+        w.manager.catalog().await
+    ));
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let stored: Vec<String> = sqlx::query_scalar("SELECT run_json FROM action_runs")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(stored.len(), 4);
+    seen.extend(stored);
+    let log = logged();
+    seen.push(log.clone());
+    for text in &seen {
+        for secret in [
+            WORK_TOKEN,
+            "w0rk\\/5ecret-action-value",
+            "5ecret-action-value",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    // The log names a run by its id, never its arguments, its folder or
+    // what the command printed.
+    assert!(log.contains(&quiet.id.to_string()), "the run is logged");
+    for unlogged in ["unlogged-area-r8", project.as_str()] {
+        assert!(!log.contains(unlogged), "{unlogged} is in the log");
     }
 }

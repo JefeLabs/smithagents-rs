@@ -743,11 +743,11 @@ output = "json"               # or "none", the default
   member is 1 to 512 characters with no
   [hidden character](#the-manifest); no group is empty.
 - **`timeout_secs`** is 1 to 1800 seconds. **`refused_exit`** lists the
-  exit codes, each 1 to 255 and once, that mean the action was refused.
-  Once a later build carries runs out, exit 0 will be done, a code listed
-  there refused, and any other code failed; with **`output = "json"`** the
-  command's output will be read as one JSON document, and its string
-  `message` shown.
+  exit codes, each 1 to 255 and once, that mean the action was refused:
+  exit 0 is done, a code listed there refused, and any other code failed;
+  with **`output = "json"`** the command's output is read as one JSON
+  document, and its string `message` shown (see
+  [an action's command](#commands)).
 
 **Refusals.** Each rule above is checked when the manifest is read, and a
 manifest that breaks one is refused, as every other broken rule is
@@ -807,9 +807,10 @@ open = proposed, running, or conflict that awaits a decision
   or crashed (dylib) stops the plugin until the daemon restarts, as a
   sync's would. A run whose first plan fails or is refused is never
   proposed: it holds no plan, and its record is free at once. An action
-  bound to a command is not planned by the plugin's code: until a later
-  build carries a command out, its run fails at once (`this action runs a
-  command, which this build does not carry out yet; nothing was run`).
+  bound to a command is not planned by the plugin's code: its plan is the
+  command line its binding makes, and the plugin is not called
+  ([an action's command](#commands)). A local action's run is proposed and
+  approved in the same moment, since pressing it is the decision.
 - **What a proposal shows.** The plan's summary and each detail, as one
   line of at most 200 characters. For each request: its method; its host,
   with its port when that is not the scheme's default; its path with its
@@ -973,9 +974,9 @@ open = proposed, running, or conflict that awaits a decision
   returned until a page comes back empty.
 
 This build reads and checks the declaration, plans a run of an action its
-plugin's code fulfils, proposes it with its digest, approves it, carries
-it out and cancels it. It does not yet carry out an action bound to a
-command, offer a run in the app, or reach runs by a route
+plugin's code fulfils or of one bound to a command, proposes it with its
+digest, approves it, carries it out and cancels it. It does not yet offer
+a run in the app, or reach runs by a route
 ([not built yet](#not-built-yet)).
 
 ## Icons
@@ -2517,6 +2518,61 @@ check is trusted for 60 seconds): a missing or too old one makes its state
 `needs_setup`, naming the command, with the install hints. For such a plugin
 this is advice and holds nothing back.
 
+**An action's command.** An action bound to a command (`[actions.command]`,
+see [actions](#actions)) runs one of its built-in plugin's `[[commands]]`,
+found and run as every command above is: by its bare name in the lookup's
+folders, never through a shell, with stdin closed, stderr discarded, no
+`SMITHAGENTS_*` variable and the secrets its `env` names as variables, in a
+process group of its own.
+
+- **The command line** is made from the record and the inputs, with no call
+  into the plugin. Each placeholder is one whole argument, never split,
+  joined or read by a shell. A value that begins with `-`, a value that
+  holds a NUL or a line break, a placeholder without a value outside a
+  group, and a line over its bound refuse the run before anything runs
+  (`{row.area} has no value`, `the command's arguments are over 256 KiB
+  together; nothing was run`, `the command's directory is over 4096 bytes;
+  nothing was run`).
+- **Where and how long.** It runs in its `cwd` when that is an absolute
+  path, else in the folder the plugin manager is given as the daemon's home
+  (`/` when it is given none), for at most its `timeout_secs`, after which
+  its whole process group is killed (`the command did not finish in time`).
+- **What is shown and approved** is the command line: the command's name,
+  each argument as one line of at most 512 characters, the directory as one
+  of at most 1024, and `hidden_characters` when showing changed any. Its
+  digest covers what is shown and the exact line that runs. A **local**
+  action's run is `proposed` and approved in the same moment (`approved_by`
+  and `approved_at` set, awaiting no decision), since pressing it is the
+  decision, and runs at once: until one of its plugin's four places frees,
+  it is answered `proposed` with `approved_at`. A **remote** one waits for
+  an approval of its command line, by its digest. When its place comes, its
+  line is made again from the record read again, and a line that differs
+  makes the run a `conflict` on the new line with its new digest, with
+  nothing run. What runs is the line that was approved, as it was stored.
+- **Before it runs**, the command is checked as a sync's commands are (not
+  installed or too old: `failed`, `needs <label> (<name>): <why>`), and the
+  secrets its `env` names are resolved (one that does not resolve:
+  `failed`, `the command's secret <key> did not resolve`, never the secrets
+  service's sentence).
+- **How it ended.** Exit 0 is `done`, a code `refused_exit` lists is
+  `refused`, and any other exit or a signal is `failed` (`the command failed
+  (exit status 1)`). At most 256 KiB of its output is read: more is
+  `failed`, `the command printed more than 256 KiB`, and its process group
+  is killed. With `output = "json"`, output that is one JSON document
+  holding a string `message` gives that message, as one line of at most
+  1 KiB: the outcome's message when done, the error when refused or failed.
+  After `done`, a sync of the run's resource is asked for: the command may
+  have changed what it lists.
+- **Secrets and the log.** Each secret value the command was given, of 8
+  bytes or more, is replaced by `[secret]` in its output, and again in the
+  message made from it (where a JSON writer may have escaped it), so a
+  command that prints its token does not put it in a run, an event or the
+  log. Nothing of a run's arguments, its directory or its output is logged:
+  the daemon's lines name the run's id, plugin, action and state.
+- **Installed plugins** cannot have such an action: discovery refuses one
+  whose action is bound to a command (`an installed plugin's action cannot
+  be fulfilled by a command`).
+
 ## Agent providers
 
 An agent provider is a built-in plugin that provides an agent program: the
@@ -3420,6 +3476,8 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | An action's inputs together, as compact JSON | 256 KiB |
 | An action's command: arguments (each member of a group counts as one); one word or group member; a literal `cwd` | 64; 1 to 512 characters; 1 to 1024 characters |
 | An action's command: `timeout_secs`; `refused_exit` codes | 1 to 1800 seconds (60 when left out); 1 to 255, each once |
+| An action's command line, as it runs: its arguments together; its directory | 256 KiB; 4096 bytes |
+| An action's command: its output read; an argument and the directory as shown | 256 KiB; 512 and 1024 characters |
 | Headers of each request of an action's plan | 32 |
 | Bytes of each planned request's headers, names and values together | 8 KiB |
 
@@ -3447,9 +3505,8 @@ Be aware before relying on these; they do not exist today.
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
 - Actions: the routes that start, approve and cancel a run, and the app's
-  screens for them; carrying out an action bound to a command; ending what
-  was in flight when the daemon restarts, and a proposal after 24 hours
-  ([actions](#actions)). A plugin's own calls only read; only the daemon's
+  screens for them; ending what was in flight when the daemon restarts,
+  and a proposal after 24 hours ([actions](#actions)). A plugin's own calls only read; only the daemon's
   send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.

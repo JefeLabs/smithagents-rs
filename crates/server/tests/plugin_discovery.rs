@@ -908,3 +908,24 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
         }))
     );
 }
+
+#[test]
+fn an_installed_plugin_whose_action_runs_a_command_is_refused() {
+    const ACTION: &str = "[[commands]]\nname = \"work\"\nlabel = \"Work\"\n\
+                          [[resources]]\nkind = \"effort\"\nlabel = \"Efforts\"\ninterval_secs = 300\n\
+                          [[actions]]\nid = \"finish\"\nlabel = \"Finish\"\neffect = \"local\"\n\
+                          applies_to = { resource = \"effort\", scope = \"row\" }\n\
+                          [actions.command]\nname = \"work\"\nargs = [\"finish\"]\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = plain_plugin(tmp.path(), "work", ACTION);
+    assert_eq!(
+        reason_for(tmp.path(), &dir),
+        "an installed plugin's action cannot be fulfilled by a command"
+    );
+    // A built-in one is found.
+    let builtin = tempfile::tempdir().unwrap();
+    plain_plugin(builtin.path(), "work", ACTION);
+    let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found[0].manifest().id.as_ref(), "work");
+}

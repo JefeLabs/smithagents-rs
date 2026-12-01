@@ -34,6 +34,7 @@ pub(crate) use status::{clean_message, clean_text};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -87,6 +88,9 @@ pub struct ManagerConfig {
     pub http: HttpPolicy,
     /// Where built-in plugins' command-line programs are looked for.
     pub commands: CommandFinder,
+    /// The daemon's home: the folder an action's command runs in when its
+    /// binding gives no absolute one. `None`: `/`.
+    pub home: Option<PathBuf>,
 }
 
 impl Default for ManagerConfig {
@@ -98,6 +102,7 @@ impl Default for ManagerConfig {
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
             commands: agents::default_finder(),
+            home: None,
         }
     }
 }
@@ -726,7 +731,8 @@ impl PluginManager {
             managed.insert(id, plugin);
         }
         // Each open run holds its record again, as before the restart.
-        let actions = actions::ActionsState::new(managed.keys(), &store.open_action_runs().await?);
+        let actions =
+            actions::ActionsState::new(managed.keys(), &store.open_action_runs().await?, cfg.home);
         let (active, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             store,

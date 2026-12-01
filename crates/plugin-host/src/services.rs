@@ -460,6 +460,15 @@ impl Masks {
     }
 }
 
+/// `text` with each of `secrets`' values that is 8 bytes or more replaced
+/// as the daemon's send masks an answer ([`SendHandle::http`]): every
+/// occurrence, overlapping ones included, and each run of bytes they cover
+/// together one `[secret]`; a shorter value is left as it is. For what a
+/// command given those secrets printed, before anything is made of it.
+pub fn mask_secrets(text: &[u8], secrets: &[(String, Secret)]) -> Vec<u8> {
+    Masks::of_values(secrets.iter().map(|(_, secret)| secret.expose().as_bytes())).masked(text)
+}
+
 /// A header value holding a secret. The error names the key, never the value.
 fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
     let mut value = HeaderValue::try_from(text)

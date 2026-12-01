@@ -159,6 +159,52 @@ pub enum CommandRunError {
     Failed { status: Option<i32> },
 }
 
+/// The most of an action's command's output the host reads.
+const MAX_ACTION_OUTPUT_BYTES: u64 = 256 * 1024;
+
+/// What an action's command left: its exit code (None: ended by a signal)
+/// and at most 256 KiB of its standard output. A non-zero exit is not an
+/// error here. Its `Debug` shows the code and the output's size, never the
+/// output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActionOutput {
+    pub status: Option<i32>,
+    pub stdout: Vec<u8>,
+}
+
+impl std::fmt::Debug for ActionOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionOutput")
+            .field("status", &self.status)
+            .field("stdout_bytes", &self.stdout.len())
+            .finish()
+    }
+}
+
+/// [`CommandFinder::run_action`]'s reading: the output whole, up to
+/// [`MAX_ACTION_OUTPUT_BYTES`], and every exit an answer.
+struct WholeOutput;
+
+impl Stdout for WholeOutput {
+    type Answer = ActionOutput;
+    const READ: bool = true;
+    const MAX_BYTES: u64 = MAX_ACTION_OUTPUT_BYTES;
+
+    fn answer(printed: Vec<u8>) -> ActionOutput {
+        ActionOutput {
+            status: Some(0),
+            stdout: printed,
+        }
+    }
+
+    fn ended(status: std::process::ExitStatus, printed: Vec<u8>) -> Result<ActionOutput, RunError> {
+        Ok(ActionOutput {
+            status: status.code(),
+            stdout: printed,
+        })
+    }
+}
+
 /// What a daemon flag says about one command. Its `Debug` prints no file
 /// (`Path(..)`), so a finder or a config that holds one can never log it.
 #[derive(Clone, PartialEq, Eq)]
@@ -560,6 +606,24 @@ impl CommandFinder {
             Ok(line) => Ok(line.map(Secret::new)),
             Err(e) => Err(run_error(e, Some(name))),
         }
+    }
+
+    /// As [`Self::run_with_secrets`] runs a command, but its output is kept
+    /// up to 256 KiB (more is `TooMuchOutput`, whose own sentence says
+    /// 64 KiB, and the group is killed) and every exit is an answer. Each of
+    /// `secrets`' values of 8 bytes or more that it printed is `[secret]` in
+    /// the output it answers ([`mask_secrets`](crate::mask_secrets)), so
+    /// what it printed of a secret it was given goes no further than this
+    /// call.
+    pub async fn run_action(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<ActionOutput, CommandRunError> {
+        let mut output = self.run_reading(name, run, secrets, WholeOutput).await?;
+        output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
+        Ok(output)
     }
 }
 

@@ -1,7 +1,9 @@
 //! Carrying out an approved run: one of its plugin's four places, the plan
 //! asked for again and compared with the approved one, the approved
 //! requests sent in order on the daemon's own send, the plugin's
-//! completion, and the syncs the run asks for.
+//! completion, and the syncs the run asks for. A run of an action bound to
+//! a command runs its approved command line instead, made again and
+//! compared first unless the action is local ([`Run::carry_command`]).
 //!
 //! What is sent is the stored plan to send, byte for byte, and only when
 //! the plan asked for again sends the same; never the second plan's own
@@ -20,6 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use serde_json::Value;
 use smithagents_core::action::{RunOutcome, RunPlan, RunState, StepKind, MAX_MESSAGE_BYTES};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::ActionRunId;
@@ -27,9 +30,10 @@ use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose};
 use smithagents_plugin_protocol::text::ELLIPSIS;
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionRequest, HttpError, HttpResponse, PluginError,
+    ActionDecl, ActionOutcome, ActionRequest, Effect, HttpError, HttpResponse, PluginError,
 };
 
+use super::command::{self, Ended};
 use super::plan::{self, could_not_be_sent, Planned};
 use super::{end, hold_plan, step, within_bounds};
 use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
@@ -240,6 +244,11 @@ impl Run<'_> {
             Ok(settings) => settings,
             Err(message) => return self.end(RunState::Failed, clean_message(&message)).await,
         };
+        if let Some(approved @ PlanToSend::Command { .. }) = self.record.plan.clone() {
+            return self
+                .carry_command(decl, target.as_ref(), &settings, approved)
+                .await;
+        }
         let Some(PlanToSend::Requests { plan: approved }) = self.record.plan.clone() else {
             return self.end(RunState::Failed, NO_PLAN.to_owned()).await;
         };
@@ -433,6 +442,76 @@ impl Run<'_> {
         let declared = self.plugin.manifest.resources.len();
         let named: Vec<String> = outcome.sync.iter().take(declared).cloned().collect();
         self.finish(RunState::Done, None, &named).await;
+    }
+
+    /// The run of an action bound to a command, its `approved` command
+    /// line stored. Unless the action is local, the line is made again from
+    /// the record read again (`target`), and a line that differs makes the
+    /// run a conflict on the new one, as a plan that changed does: nothing
+    /// runs. Then the command is checked and its secrets resolved
+    /// ([`command::prepare`]), the plugin is asked about once more, and the
+    /// approved line, as it was stored, runs ([`command::run`]).
+    async fn carry_command(
+        self,
+        decl: &ActionDecl,
+        target: Option<&ResourceItem>,
+        settings: &Value,
+        approved: PlanToSend,
+    ) {
+        let inner = self.inner;
+        let plugin = self.plugin;
+        if decl.effect != Effect::Local {
+            let resource = self.record.run.resource.clone();
+            let planned = plan::plan_target(
+                inner,
+                plugin,
+                decl,
+                resource.as_deref(),
+                target,
+                &self.record.inputs,
+                settings,
+            )
+            .await;
+            match planned {
+                Planned::Refused(error) => return self.end(RunState::Refused, error).await,
+                Planned::Failed(error) => return self.end(RunState::Failed, error).await,
+                Planned::Plan {
+                    send,
+                    shown,
+                    digest,
+                } if send != approved => return self.conflict(send, shown, digest).await,
+                Planned::Plan { .. } => {}
+            }
+        }
+        let (PlanToSend::Command { program, args, cwd }, Some(binding)) = (approved, &decl.command)
+        else {
+            let error = ManagerError::UnknownCommand.to_string();
+            return self.end(RunState::Failed, error).await;
+        };
+        let (decl, secrets) = match command::prepare(inner, plugin, &program).await {
+            Ok(prepared) => prepared,
+            Err(error) => return self.end(RunState::Failed, error).await,
+        };
+        // Resolving secrets can take a while: turned off or stopped
+        // meanwhile, nothing runs.
+        if !inner.usable(plugin) {
+            return self
+                .end(RunState::Failed, OFF_BEFORE_SENDING.to_owned())
+                .await;
+        }
+        match command::run(inner, decl, binding, &args, &cwd, &secrets).await {
+            Ended::Done(message) => self.done_by_command(message).await,
+            Ended::Refused(error) => self.end(RunState::Refused, error).await,
+            Ended::Failed(error) => self.end(RunState::Failed, error).await,
+        }
+    }
+
+    /// Done by its command: the message its output gave kept, and a sync
+    /// asked for of the run's resource, which the command may have changed.
+    async fn done_by_command(mut self, message: Option<String>) {
+        self.record.run.outcome = Some(RunOutcome { message, url: None });
+        let resource: Vec<String> = self.record.run.resource.iter().cloned().collect();
+        self.finish(RunState::Done, None, &resource).await;
     }
 
     /// Ends the run in `state` with `error`.

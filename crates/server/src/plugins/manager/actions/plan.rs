@@ -21,16 +21,13 @@ use smithagents_plugin_protocol::{
 
 use super::super::run::stopped_by;
 use super::super::{clean_message, Inner, Managed, ManagerError};
+use super::command;
 use crate::plugins::settings;
 use crate::store::PlanToSend;
 
 /// A body is shown as at most its first 8 KiB.
 const MAX_SHOWN_BODY_BYTES: usize = 8 * 1024;
 
-/// Why an action bound to a command fails, until this build carries a
-/// command out.
-const COMMAND_NOT_CARRIED_OUT: &str =
-    "this action runs a command, which this build does not carry out yet; nothing was run";
 /// Why a plan the daemon could not write down as JSON fails its run.
 const UNRECORDABLE: &str = "the daemon could not keep this plan; nothing was sent";
 
@@ -201,8 +198,9 @@ fn check_targets(
 /// would refuse fails the run. `Refused` from the plugin refuses the run;
 /// any other error fails it ([`failed_call`]).
 ///
-/// An action bound to a command is not the plugin code's to plan: it fails
-/// at once, and the plugin is not called.
+/// An action bound to a command is not the plugin code's to plan: its plan
+/// is the command line the binding makes ([`command::plan`]), and the
+/// plugin is not called.
 pub(super) async fn plan_target(
     inner: &Inner,
     plugin: &Managed,
@@ -212,8 +210,8 @@ pub(super) async fn plan_target(
     inputs: &Value,
     settings: &Value,
 ) -> Planned {
-    if !decl.fulfilled_by_code() {
-        return Planned::Failed(COMMAND_NOT_CARRIED_OUT.to_owned());
+    if let Some(binding) = &decl.command {
+        return command::plan(&inner.actions.home, binding, target, inputs);
     }
     let loaded = match &plugin.loaded {
         Ok(loaded) => loaded,

@@ -38,6 +38,10 @@ use super::embedded::embedded_ids;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger manifests are refused.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+/// Discovery's reason for an installed plugin one of whose actions is bound
+/// to a command: the daemon runs only a built-in plugin's commands.
+const INSTALLED_COMMAND_ACTION: &str =
+    "an installed plugin's action cannot be fulfilled by a command";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -317,6 +321,9 @@ fn check_dir(
     }
     if origin == Origin::Installed && manifest.provides.agent.is_some() {
         return Err(INSTALLED_AGENT_PROVIDER.into());
+    }
+    if origin == Origin::Installed && manifest.actions.iter().any(|a| a.command.is_some()) {
+        return Err(INSTALLED_COMMAND_ACTION.into());
     }
     let (entry_path, entry_id) = check_entry(dir, &manifest, origin)?;
     let (icons, notes) = load_icons(dir, &manifest);

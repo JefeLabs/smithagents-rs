@@ -2,7 +2,9 @@
 //! with the digest of what it shows and would send, stored and announced),
 //! reading them, approving one or several of a batch by naming those
 //! digests, carrying an approved run out ([`carry`]), and cancelling one
-//! that has not started.
+//! that has not started. An action is fulfilled by the plugin's code or by
+//! one of its commands ([`command`]); a local action's run, always a
+//! command's, is approved as it is proposed and carried out at once.
 //!
 //! Two guards keep runs from being changed twice at once, since the store
 //! decides nothing about that (its save is last-writer-wins):
@@ -22,10 +24,12 @@
 //! claim or a stored run half done.
 
 mod carry;
+mod command;
 mod plan;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -38,7 +42,7 @@ use smithagents_core::event::EventKind;
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_protocol::text::line;
-use smithagents_plugin_protocol::ActionDecl;
+use smithagents_plugin_protocol::{ActionDecl, Effect};
 use tokio::sync::{watch, Semaphore};
 
 use self::plan::Planned;
@@ -72,14 +76,18 @@ pub(super) struct ActionsState {
     busy: watch::Sender<usize>,
     /// One change of a stored run at a time.
     transitions: tokio::sync::Mutex<()>,
+    /// The folder an action's command runs in when its binding gives no
+    /// absolute one: the daemon's home, or `/`.
+    home: PathBuf,
 }
 
 impl ActionsState {
-    /// Four places for each of `plugins`, and a claim for each of the
-    /// `open` runs the store holds.
+    /// Four places for each of `plugins`, a claim for each of the `open`
+    /// runs the store holds, and `home` (`/` when none) for the commands.
     pub(super) fn new<'a>(
         plugins: impl IntoIterator<Item = &'a String>,
         open: &[RunRecord],
+        home: Option<PathBuf>,
     ) -> ActionsState {
         ActionsState {
             claims: Mutex::new(
@@ -93,6 +101,7 @@ impl ActionsState {
                 .collect(),
             busy: watch::channel(0).0,
             transitions: tokio::sync::Mutex::new(()),
+            home: home.unwrap_or_else(|| PathBuf::from("/")),
         }
     }
 
@@ -174,9 +183,13 @@ impl PluginManager {
     ///
     /// Then each target is planned, four at a time. A remote run with a plan
     /// is `proposed` and awaits a decision, with the plan as shown and its
-    /// digest; a first plan that fails is `refused` or `failed` at once, and
-    /// gives its record back. The runs are stored in one transaction, then
-    /// announced, an `action_run_updated` each. Nothing is sent.
+    /// digest; a local run with a plan (a command line) is `proposed` and
+    /// approved in the same moment, since pressing it is the decision; a
+    /// first plan that fails is `refused` or `failed` at once, and gives its
+    /// record back. The runs are stored in one transaction, then announced,
+    /// an `action_run_updated` each. Nothing is sent; each local run is
+    /// then carried out as an approved run is, once one of its plugin's four
+    /// places is free.
     ///
     /// It runs detached: a caller that gives up leaves the start to finish,
     /// its runs stored and its records held as if it had waited.
@@ -461,7 +474,7 @@ where
 impl Inner {
     /// [`PluginManager::start_runs`], on its own task.
     async fn start_runs(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         action: &str,
         req: StartRunsRequest,
@@ -545,6 +558,12 @@ impl Inner {
             inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
         }
         drop(claims);
+        // A local run, approved as it was proposed, goes on at once.
+        for record in &records {
+            if record.run.state == RunState::Proposed && record.run.approved_at.is_some() {
+                carry::carry_out_detached(inner, record.run.id);
+            }
+        }
         Ok(ActionBatch {
             id: batch,
             runs: records.into_iter().map(|record| record.run).collect(),
@@ -629,8 +648,9 @@ struct NewRun<'a> {
 }
 
 /// A new run, proposed by the user at `new.at`, as `planned` leaves it: a
-/// plan is held ([`hold_plan`]) and awaits a decision; a refusal or a
-/// failure ends the run at once, with no plan.
+/// plan is held ([`hold_plan`]) and awaits a decision, or, for a local
+/// action, is approved by the user in the same moment (pressing it is the
+/// decision); a refusal or a failure ends the run at once, with no plan.
 fn new_record(new: NewRun<'_>, planned: Planned) -> RunRecord {
     let NewRun {
         id,
@@ -682,6 +702,9 @@ fn new_record(new: NewRun<'_>, planned: Planned) -> RunRecord {
             hold_plan(&mut record, shown, send, digest);
             record.run.awaits_decision = true;
             step(&mut record.run, StepKind::Proposed, at);
+            if decl.effect == Effect::Local {
+                record_approval(&mut record.run, at);
+            }
         }
         Planned::Refused(error) => end(&mut record.run, RunState::Refused, Some(error), at),
         Planned::Failed(error) => end(&mut record.run, RunState::Failed, Some(error), at),
