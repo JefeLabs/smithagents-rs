@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::daemon::{no_program_looked_up, stop_a_starting_daemon, stop_daemon};
+use crate::daemon::{no_mise_installed, no_program_looked_up, stop_a_starting_daemon, stop_daemon};
 use crate::{claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, shell_script};
 
 /// HTTPS on 127.0.0.1 at `port` (0: the system picks it).
@@ -458,6 +458,8 @@ impl FakeRemote {
 
     /// This remote's test means to exercise the look-up of an agent program:
     /// its drop does not check the daemons' logs for AGENT_COMMAND_LOOKED_UP.
+    /// It still checks them for MISE_INSTALL_STARTED, which no test may opt
+    /// out of ([`no_mise_installed`]).
     pub fn allow_program_lookup(&self) {
         self.lookup_allowed.store(true, Ordering::SeqCst);
     }
@@ -568,7 +570,10 @@ fn warm(path: &Path) {
     assert!(warmed.success(), "{}: {warmed:?}", path.display());
 }
 
-/// The wrapper of the built daemon: it exports fake-claude's fixture and
+/// The wrapper of the built daemon: it exports fake-claude's fixture, the
+/// program guard, `SMITHAGENTS_NO_PROGRAM_LOOKUP=1`, and the switch that
+/// takes installing mise away, `SMITHAGENTS_NO_MISE_INSTALL=1` (fake-ssh
+/// clears the environment, so cargo's `[env]` does not reach the daemon), and
 /// execs the built daemon with `--claude-bin <fake-claude>`, `--agy-bin` and
 /// `--codex-bin` at `no-agy` and `no-codex` beside it, which nothing makes
 /// (nothing may be made in a `bin`), and its own arguments; for each run but
@@ -577,6 +582,12 @@ fn warm(path: &Path) {
 /// `<home>/bin/smithagentsd`), one per line, its `PATH` to
 /// `smithagentsd.path`, and a line to `smithagentsd.launches`.
 fn wrapper() -> String {
+    wrapper_text(&claude_fixture(), daemon_bin(), &fake_claude())
+}
+
+/// The text of [`wrapper`] for the given fixture, daemon and fake-claude
+/// paths, so a test can check it without building a daemon.
+fn wrapper_text(fixture: &Path, daemon: &Path, claude: &Path) -> String {
     let quoted = |path: &Path| {
         let text = path.to_str().unwrap();
         assert!(!text.contains('\''), "a path with a quote: {text}");
@@ -587,11 +598,13 @@ fn wrapper() -> String {
          printf \"%s\\n\" \"$@\" > \"$r.args\"; printf \"%s\" \"$PATH\" > \"$r.path\"; \
          echo launched >> \"$r.launches\";; esac\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
+         SMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n\
+         SMITHAGENTS_NO_MISE_INSTALL=1\nexport SMITHAGENTS_NO_MISE_INSTALL\n\
          exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
          --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
-        quoted(&claude_fixture()),
-        quoted(daemon_bin()),
-        quoted(&fake_claude()),
+        quoted(fixture),
+        quoted(daemon),
+        quoted(claude),
     )
 }
 
@@ -607,6 +620,9 @@ impl Drop for FakeRemote {
             for home in &homes {
                 no_program_looked_up(&home.join("run").join("daemon.log"));
             }
+        }
+        for home in &homes {
+            no_mise_installed(&home.join("run").join("daemon.log"));
         }
     }
 }
@@ -1021,4 +1037,40 @@ pub fn not_running() -> Result<CheckReport, RemoteError> {
         DaemonFound::Found(DaemonVersion::this_build()),
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wrapper_exports_the_program_guard_and_still_passes_the_three_flags() {
+        let text = wrapper_text(
+            Path::new("/path/to/fixture"),
+            Path::new("/path/to/smithagentsd"),
+            Path::new("/path/to/fake-claude"),
+        );
+        assert!(
+            text.contains(
+                "\nSMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n"
+            ),
+            "{text}"
+        );
+        let exec = text.find("\nexec ").expect("the wrapper execs the daemon");
+        assert!(
+            text.find("export SMITHAGENTS_NO_PROGRAM_LOOKUP").unwrap() < exec,
+            "{text}"
+        );
+        assert!(
+            text.contains("\nSMITHAGENTS_NO_MISE_INSTALL=1\nexport SMITHAGENTS_NO_MISE_INSTALL\n"),
+            "{text}"
+        );
+        assert!(
+            text.find("export SMITHAGENTS_NO_MISE_INSTALL").unwrap() < exec,
+            "{text}"
+        );
+        for flag in ["--claude-bin", "--agy-bin", "--codex-bin"] {
+            assert!(text[exec..].contains(flag), "{flag}: {text}");
+        }
+    }
 }

@@ -19,6 +19,8 @@ chrono.workspace = true
 # workspace entry stays TLS-free for the loopback-only client.
 reqwest = { workspace = true, features = ["rustls"] }
 semver.workspace = true
+rand.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 stabby.workspace = true
 thiserror.workspace = true
@@ -30,8 +32,9 @@ wasmtime-wasi-io.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Running commands: the effective user (who may own what is run) and killing a
-# command's process group when it times out.
-rustix = { workspace = true, features = ["process"] }
+# command's process group when it times out; a folder's mode set through a
+# handle that follows no link.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 smithagents-plugin-fixture = { path = "../../plugins/fixture" }

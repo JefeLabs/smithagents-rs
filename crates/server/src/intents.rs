@@ -2178,6 +2178,9 @@ impl PassFailure {
                      option SmithAgents needs ({option})"
                 )
             }
+            PassFailure::Harness(none @ HarnessError::NoAgentProgram) => {
+                format!("polish pass {pass} could not start: {none}")
+            }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
             }
@@ -2257,5 +2260,18 @@ mod tests {
             other.user_message(1),
             "polish pass 1 could not start; retry"
         );
+    }
+
+    #[test]
+    fn a_pass_of_a_daemon_that_runs_no_agent_program_says_why() {
+        let none = PassFailure::Harness(HarnessError::NoAgentProgram);
+        assert_eq!(
+            none.user_message(2),
+            "polish pass 2 could not start: Agents do not run here: this daemon was started \
+             with SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets \
+             that variable for everything cargo runs). Start it with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+        );
+        assert_eq!(none.logged(), none.to_string());
     }
 }

@@ -1,7 +1,8 @@
 //! Command-line programs a built-in plugin depends on: finding them, checking
-//! their version, installing one through mise when the user asks, running
-//! one for the daemon's own code (with the secrets its declaration names),
-//! and running a secrets provider's.
+//! their version, installing one through mise when the user asks (mise
+//! itself first, when none is found and SmithAgents has one for this kind
+//! of machine), running one for the daemon's own code (with the secrets its
+//! declaration names), and running a secrets provider's.
 //!
 //! The daemon runs these programs; a plugin never does. Each is found by its
 //! bare name in a fixed list of absolute directories (never through a shell,
@@ -16,17 +17,43 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use smithagents_core::plugin::InstallItem;
 use smithagents_plugin_protocol::CommandDecl;
 
+use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
-    run_command, Discard, FirstLine, OneLine, RunError, Secret, Stdout, COMMAND_TIMEOUT,
+    run_command, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
+    COMMAND_TIMEOUT,
 };
 
-/// Where mise's own installation is explained. The daemon never installs
-/// mise itself.
+/// Where mise's own installation is explained: the page `mise_missing`
+/// points to on a kind of machine SmithAgents has no mise for.
 pub const MISE_INSTALL_URL: &str = "https://mise.jdx.dev";
 /// The longest `mise use` may run.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// What every `--version` the host runs to check a command is given, over
+/// the caller's variables ([`version_line`]). A command found through
+/// mise's shims is mise itself, and a shim whose pinned version is not
+/// installed begins an install when it is run, also with `--version`,
+/// unless `MISE_NOT_FOUND_AUTO_INSTALL` is `false`. With these three, mise
+/// installs nothing, writes nothing (its state goes to a path that cannot
+/// exist) and asks the network nothing, and a shim still prints its
+/// program's version. The first, `MISE_NOT_FOUND_AUTO_INSTALL=false`, every
+/// program the host runs is given anyway ([`set_command_env`]), but an
+/// install's own `mise use`, which must install; the other two are a
+/// check's alone. An install's `mise use` is no check, and is given none of
+/// them.
+///
+/// [`set_command_env`]: crate::secrets::set_command_env
+pub(crate) const CHECK_ENV: [(&str, &str); 3] = [
+    ("MISE_NOT_FOUND_AUTO_INSTALL", "false"),
+    ("MISE_DISABLE_UPDATE_WARNING", "1"),
+    ("MISE_STATE_DIR", "/dev/null/mise"),
+];
+/// What mise is given to install Node.js, first, for an `npm:` spec.
+const NODE_SPEC: &str = "node@lts";
+/// The oldest `node` that counts as Node.js being there.
+const NODE_MIN: semver::Version = semver::Version::new(18, 0, 0);
 
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +95,13 @@ pub enum InstallError {
     /// The declaration has no valid `install.mise` spec.
     #[error("the command has no mise package to install")]
     NoMiseSpec,
-    #[error("mise is not installed (see {install_url})")]
+    /// No mise was found, and the installer has no release for this build's
+    /// kind of machine.
+    #[error(
+        "mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); see {install_url}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )]
     MiseMissing { install_url: String },
     /// `status` is mise's exit code; `None` when it could not be started or
     /// was ended by a signal.
@@ -81,6 +114,24 @@ pub enum InstallError {
     /// what runs. Names the flag, never the file.
     #[error("this daemon was started with {flag}, so it runs that file; an install would not change what runs")]
     Overridden { flag: String },
+    /// No mise was found and it could not be installed: nothing was
+    /// installed.
+    #[error("{0}")]
+    MiseInstall(MiseInstallError),
+    /// `error` came after this install installed `installed` (mise,
+    /// Node.js), which stay installed.
+    #[error("{error}. Installed before it failed: {}.", said(.installed))]
+    AfterInstalling {
+        installed: Vec<InstallItem>,
+        error: Box<InstallError>,
+    },
+    /// `mise use --global node@lts`, run first for an `npm:` spec, failed;
+    /// `label` is the command's, which was not installed.
+    #[error("mise could not install Node.js ({}), so {label} was not installed", exit_text(.status))]
+    NodeFailed { label: String, status: Option<i32> },
+    /// It did not finish within 10 minutes.
+    #[error("mise could not install Node.js (it did not finish within 10 minutes), so {label} was not installed")]
+    NodeTimeout { label: String },
 }
 
 fn exit_text(status: &Option<i32>) -> String {
@@ -88,6 +139,45 @@ fn exit_text(status: &Option<i32>) -> String {
         Some(code) => format!("exit status {code}"),
         None => "no exit status".to_string(),
     }
+}
+
+/// `error` as it is when nothing was installed before it; else
+/// `AfterInstalling`, naming what stays installed.
+fn after_installing(installed: Vec<InstallItem>, error: InstallError) -> InstallError {
+    if installed.is_empty() {
+        error
+    } else {
+        InstallError::AfterInstalling {
+            installed,
+            error: Box::new(error),
+        }
+    }
+}
+
+/// What an install answers when no mise was found and the installer has no
+/// release for this kind of machine; a plan answers it the same.
+fn mise_missing() -> InstallError {
+    InstallError::MiseMissing {
+        install_url: MISE_INSTALL_URL.to_string(),
+    }
+}
+
+/// Each item as a sentence names it, joined by `, `.
+fn said(items: &[InstallItem]) -> String {
+    items
+        .iter()
+        .map(InstallItem::said)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What an install did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The command's state, checked again after it.
+    pub state: CommandState,
+    /// What it installed, in order: mise, Node.js, the command.
+    pub installed: Vec<InstallItem>,
 }
 
 /// One run of a command by [`CommandFinder::run`],
@@ -111,7 +201,8 @@ pub struct CommandRun<'a> {
     /// not need a repository, prefer a neutral directory.
     pub cwd: &'a Path,
     /// What the daemon's code sets for this run: it wins over the daemon's
-    /// own variables and over the secrets a manifest's `env` names.
+    /// own variables and over the secrets a manifest's `env` names, but not
+    /// over the `MISE_NOT_FOUND_AUTO_INSTALL=false` every run is given last.
     pub env: &'a [(&'a str, &'a str)],
     pub timeout: Duration,
 }
@@ -364,6 +455,15 @@ impl CommandFinder {
     /// always). Every other name is passed as given, a reserved one (`PATH`,
     /// `HOME`, `LD_*`, `DYLD_*`) too, so a caller passes only variables the
     /// manifest's rule has already checked (an agent provider's `fixed_env`).
+    ///
+    /// A check never makes mise install: the command may be a mise shim,
+    /// which begins an install of its pinned version when that version is
+    /// missing, also when it is only asked for its version. So
+    /// `<command> --version` is also given `MISE_NOT_FOUND_AUTO_INSTALL=false`,
+    /// `MISE_DISABLE_UPDATE_WARNING=1` and `MISE_STATE_DIR=/dev/null/mise`
+    /// ([`CHECK_ENV`]), which a caller's variable of the same name does not
+    /// replace: mise then installs nothing, writes nothing and asks the
+    /// network nothing, and the shim still prints the version.
     pub async fn check_with(&self, decl: &CommandDecl, env: &[(&str, &str)]) -> CommandState {
         let Some(path) = self.find(&decl.name) else {
             return CommandState::Missing {
@@ -378,17 +478,7 @@ impl CommandFinder {
         };
         // Never given the command's secrets: its version is read without
         // them, with the caller's variables only.
-        let args = ["--version".to_string()];
-        let line = run_command(
-            command_at(&path, &args),
-            &[],
-            env,
-            COMMAND_TIMEOUT,
-            FirstLine,
-        )
-        .await
-        .ok()
-        .flatten();
+        let line = version_line(&path, env).await;
         match line.as_deref().and_then(first_version) {
             None => CommandState::UnknownVersion { path },
             Some(found) if found < *min => CommandState::TooOld { found },
@@ -401,7 +491,9 @@ impl CommandFinder {
 
     /// Runs `mise use --global <spec>` for the declaration's `install.mise`
     /// spec (installing the command and adding it to the user's global mise
-    /// configuration, so it is on the user's `PATH` too), then checks the
+    /// configuration: the command is then in mise's shims folder, which the
+    /// default finder searches, and on the user's `PATH` only where the user
+    /// activated mise or put that folder there), then checks the
     /// command again. mise's output is discarded; it may run for 10 minutes.
     /// Neither mise nor the check is given the command's secrets. Run only
     /// when the user asks for it. [`Self::install_with`] with no variables.
@@ -413,11 +505,124 @@ impl CommandFinder {
     /// [`InstallError::NoMiseSpec`], before mise is looked for) when an
     /// override names the command; `env` reaches only the check after the
     /// install (as [`Self::check_with`] gives it), never mise.
+    /// [`Self::install_all`] with [`MiseInstaller::none`], which installs no
+    /// mise (a missing one is `MiseMissing`), and its `state` only.
     pub async fn install_with(
         &self,
         decl: &CommandDecl,
         env: &[(&str, &str)],
     ) -> Result<CommandState, InstallError> {
+        self.install_all(decl, env, &MiseInstaller::none())
+            .await
+            .map(|done| done.state)
+    }
+
+    /// Installs `decl`: `NoMiseSpec`, then `Overridden`, as
+    /// [`Self::install_with`] refuses; then mise when `find("mise")` finds
+    /// none, with `mise` (`MiseMissing` when it has no release for this
+    /// machine, `MiseInstall` when it fails; on `MiseInstall(Write(NotOurs))`
+    /// it looks mise up again and goes on with the one it now finds,
+    /// installing nothing, else answers that error); then, for a spec that
+    /// is `npm:` and something after it, `mise use --global node@lts` unless
+    /// a `node` of 18.0.0 or newer is found (run as the next step is;
+    /// `NodeFailed`, `NodeTimeout`), so that the program can run; then `mise
+    /// use --global <spec>` with the found or installed mise (10 minutes,
+    /// output discarded, no variable of `env`); then `check_with(decl, env)`. A
+    /// failure after mise or Node.js was installed is `AfterInstalling`,
+    /// which names them: they stay. Run only when a person asks.
+    pub async fn install_all(
+        &self,
+        decl: &CommandDecl,
+        env: &[(&str, &str)],
+        mise: &MiseInstaller,
+    ) -> Result<Installed, InstallError> {
+        let spec = self.spec_to_install(decl)?;
+        let mut installed = Vec::new();
+        let program = match self.find("mise") {
+            Some(found) => found,
+            None => match mise.install().await {
+                Ok(placed) => {
+                    installed.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
+                    placed
+                }
+                Err(MiseInstallError::NoRelease) => return Err(mise_missing()),
+                // Something named mise was there, or appeared before the
+                // link: another daemon of the same user may have placed
+                // its own verified mise meanwhile.
+                Err(e @ MiseInstallError::Write(WriteReason::NotOurs)) => {
+                    self.find("mise").ok_or(InstallError::MiseInstall(e))?
+                }
+                Err(e) => return Err(InstallError::MiseInstall(e)),
+            },
+        };
+        // The program an `npm:` package installs runs on `node`, which
+        // mise's shims supply once Node.js is in the global configuration.
+        if self.node_needed(spec).await {
+            if let Err(failed) = mise_use(&program, NODE_SPEC, "node").await {
+                let label = decl.label.clone();
+                let error = match failed {
+                    UseFailed::Status(status) => InstallError::NodeFailed { label, status },
+                    UseFailed::Timeout => InstallError::NodeTimeout { label },
+                };
+                return Err(after_installing(installed, error));
+            }
+            installed.push(InstallItem::node(NODE_SPEC));
+        }
+        if let Err(failed) = mise_use(&program, spec, "command").await {
+            let error = match failed {
+                UseFailed::Status(status) => InstallError::Failed { status },
+                UseFailed::Timeout => InstallError::Timeout,
+            };
+            return Err(after_installing(installed, error));
+        }
+        installed.push(InstallItem::command(&decl.label, spec));
+        Ok(Installed {
+            state: self.check_with(decl, env).await,
+            installed,
+        })
+    }
+
+    /// What `install_all(decl, _, mise)` would install now, in order, with its
+    /// refusals before mise (`NoMiseSpec`, `Overridden`, `MiseMissing`) and,
+    /// where mise would be installed, the destination's
+    /// ([`MiseInstaller::check_destination`]: every refusal the install
+    /// would answer before it asks the network, `MiseInstall(Write(..))`):
+    /// mise when none is found, Node.js for an `npm:` spec when none new
+    /// enough is found, and always the command. Runs nothing but `node
+    /// --version`; reads the home's metadata; downloads and writes nothing.
+    ///
+    /// Each answer is the install's own decision, asked of the same lookups
+    /// now: [`Self::install_all`] asks them again when it runs, so another
+    /// install in between can change what it does. The install looks mise
+    /// up again after `Write(NotOurs)`; the plan's lookup came first, so for
+    /// it "none found, and something named mise is there" is that refusal.
+    pub async fn install_plan(
+        &self,
+        decl: &CommandDecl,
+        mise: &MiseInstaller,
+    ) -> Result<Vec<InstallItem>, InstallError> {
+        let spec = self.spec_to_install(decl)?;
+        let mut plan = Vec::new();
+        if self.find("mise").is_none() {
+            // The installer's own first step: no release, no install.
+            if mise.release().is_none() {
+                return Err(mise_missing());
+            }
+            mise.check_destination()
+                .map_err(InstallError::MiseInstall)?;
+            plan.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
+        }
+        if self.node_needed(spec).await {
+            plan.push(InstallItem::node(NODE_SPEC));
+        }
+        plan.push(InstallItem::command(&decl.label, spec));
+        Ok(plan)
+    }
+
+    /// The declaration's `install.mise` spec, refused as every install
+    /// refuses before it looks for mise: `NoMiseSpec` without a valid one,
+    /// then `Overridden` when a daemon flag gives the command.
+    fn spec_to_install<'a>(&self, decl: &'a CommandDecl) -> Result<&'a String, InstallError> {
         let spec = decl
             .install
             .get("mise")
@@ -428,24 +633,30 @@ impl CommandFinder {
                 flag: over.flag.clone(),
             });
         }
-        let mise = self.find("mise").ok_or_else(|| InstallError::MiseMissing {
-            install_url: MISE_INSTALL_URL.to_string(),
-        })?;
-        let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        match run_command(command_at(&mise, &args), &[], &[], INSTALL_TIMEOUT, Discard).await {
-            Ok(()) => Ok(self.check_with(decl, env).await),
-            Err(RunError::Status(status)) => Err(InstallError::Failed {
-                status: status.code(),
-            }),
-            Err(RunError::Spawn(e) | RunError::Lost(e)) => {
-                // The kind only: the system's message may name paths.
-                tracing::warn!(kind = ?e.kind(), "mise could not be started or followed");
-                Err(InstallError::Failed { status: None })
-            }
-            Err(RunError::Timeout) => Err(InstallError::Timeout),
-            // Its output is not read.
-            Err(RunError::TooMuchOutput) => Err(InstallError::Failed { status: None }),
-        }
+        Ok(spec)
+    }
+
+    /// Whether `spec` is an `npm:` package ([`needs_node`]) and Node.js is not
+    /// there ([`Self::node_is_there`]): the one rule by which an install
+    /// installs Node.js first, and a plan says it would. `node` is looked up
+    /// (and its version read) only for such a spec.
+    async fn node_needed(&self, spec: &str) -> bool {
+        needs_node(spec) && !self.node_is_there().await
+    }
+
+    /// Whether Node.js is there for a program an `npm:` spec installs: a
+    /// `node` the lookup finds whose first version, read as a check reads
+    /// one ([`version_line`], with none of the caller's variables), is at
+    /// least [`NODE_MIN`]. One whose version cannot be read is not there.
+    async fn node_is_there(&self) -> bool {
+        let Some(node) = self.find("node") else {
+            return false;
+        };
+        version_line(&node, &[])
+            .await
+            .as_deref()
+            .and_then(first_version)
+            .is_some_and(|found| found >= NODE_MIN)
     }
 
     /// Runs `<name> <args>` in `run.cwd` (absolute; see [`CommandRun`]) as
@@ -533,9 +744,16 @@ impl CommandFinder {
         // `secrets` is the declared layer and `run.env` the command's own:
         // `set_command_env` leaves out any `SMITHAGENTS_*` name in either, as
         // it does the daemon's.
-        run_command(cmd, secrets, run.env, run.timeout, stdout)
-            .await
-            .map_err(|e| run_error(e, Some(name)))
+        run_command(
+            cmd,
+            secrets,
+            run.env,
+            run.timeout,
+            stdout,
+            MiseInstalls::Never,
+        )
+        .await
+        .map_err(|e| run_error(e, Some(name)))
     }
 
     /// `<name> <args>` found as [`CommandFinder::find`] finds it (`NotFound`
@@ -554,6 +772,7 @@ impl CommandFinder {
             &[],
             COMMAND_TIMEOUT,
             FirstLine,
+            MiseInstalls::Never,
         )
         .await
         {
@@ -614,6 +833,75 @@ pub(crate) fn command_at(path: &Path, args: &[String]) -> tokio::process::Comman
     cmd
 }
 
+/// Whether `spec` is an npm package, whose program runs on `node`: `npm:`
+/// and something after it (`npm:` alone names no package).
+fn needs_node(spec: &str) -> bool {
+    spec.strip_prefix("npm:")
+        .is_some_and(|package| !package.is_empty())
+}
+
+/// Why [`mise_use`] did not install.
+enum UseFailed {
+    /// mise's exit code; `None` when it could not be started or followed,
+    /// was ended by a signal, or printed more than 64 KiB.
+    Status(Option<i32>),
+    /// It did not finish within 10 minutes.
+    Timeout,
+}
+
+/// `<mise> use --global <spec>`, the one place an install runs it: from `/`,
+/// for at most 10 minutes, its output discarded, given no variable (an
+/// install is no check, so not [`CHECK_ENV`] either) and, alone of every
+/// program the host runs, not `MISE_NOT_FOUND_AUTO_INSTALL=false`
+/// ([`MiseInstalls::Asked`]): a person asked for this install, which must
+/// install. A start or a follow that failed is logged with `step` (`node`
+/// or `command`) and the error's kind; each caller says what the failure
+/// means.
+async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), UseFailed> {
+    let args = ["use".to_string(), "--global".to_string(), spec.to_string()];
+    match run_command(
+        command_at(program, &args),
+        &[],
+        &[],
+        INSTALL_TIMEOUT,
+        Discard,
+        MiseInstalls::Asked,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(RunError::Status(status)) => Err(UseFailed::Status(status.code())),
+        Err(RunError::Spawn(e) | RunError::Lost(e)) => {
+            // The kind only: the system's message may name paths.
+            tracing::warn!(step = %step, kind = ?e.kind(), "mise could not be started or followed");
+            Err(UseFailed::Status(None))
+        }
+        Err(RunError::Timeout) => Err(UseFailed::Timeout),
+        // Its output is not read.
+        Err(RunError::TooMuchOutput) => Err(UseFailed::Status(None)),
+    }
+}
+
+/// `<path> --version` as every check runs it, the one place each goes
+/// through: from `/`, for at most 10 s, with no secret, given `env` and then
+/// [`CHECK_ENV`], which wins over a variable of `env` of the same name. The
+/// first line it printed, trimmed; `None` when it printed none or failed.
+async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
+    let args = ["--version".to_string()];
+    let own: Vec<(&str, &str)> = env.iter().copied().chain(CHECK_ENV).collect();
+    run_command(
+        command_at(path, &args),
+        &[],
+        &own,
+        COMMAND_TIMEOUT,
+        FirstLine,
+        MiseInstalls::Never,
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 // What the daemon runs must not be something another user could have put
 // there: a search directory others can write (or a group can, unless the
 // current user or root owns it) is skipped, and an executable must belong to
@@ -636,7 +924,7 @@ fn exe_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
@@ -666,6 +954,12 @@ fn is_trusted_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// Whether the lookup's folder rule accepts `dir` (links followed), for the
+/// installer of mise, which holds each folder on the way to mise to it.
+pub(crate) fn folder_is_trusted(dir: &Path) -> bool {
+    is_trusted_dir(dir)
+}
+
 /// An override's file: a regular file (links followed) with an execute bit,
 /// whoever owns it and whoever can write it, since the person who started
 /// the daemon chose it.
@@ -683,7 +977,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// The first word of `line` that is a semantic version, with an optional
 /// leading `v` and surrounding punctuation ignored: `gh version 2.41.0
 /// (2024-01-09)` gives 2.41.0.
-fn first_version(line: &str) -> Option<semver::Version> {
+pub(crate) fn first_version(line: &str) -> Option<semver::Version> {
     line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
         .map(|word| word.strip_prefix('v').unwrap_or(word))
         .find_map(|word| semver::Version::parse(word).ok())

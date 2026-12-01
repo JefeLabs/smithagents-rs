@@ -406,7 +406,11 @@ async fn installing_a_command_checks_again_at_once_and_leaves_no_problem_behind(
 
     // mise succeeds but puts nothing on the path: still missing...
     mise("exit 0");
-    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m
+        .install_command(FEEDBACK_PLUGIN_ID, "gh")
+        .await
+        .unwrap()
+        .plugin;
     assert_eq!(missing(&s.state), ["gh"]);
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
@@ -430,7 +434,11 @@ async fn installing_a_command_checks_again_at_once_and_leaves_no_problem_behind(
         "cp '{FAKE_GH}' '{0}'; chmod 755 '{0}'",
         gh.display()
     ));
-    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m
+        .install_command(FEEDBACK_PLUGIN_ID, "gh")
+        .await
+        .unwrap()
+        .plugin;
     assert_eq!(s.state, PluginState::Ready);
     assert_eq!(fake.calls(), Vec::<String>::new());
 }
@@ -512,7 +520,11 @@ async fn a_disabled_plugin_runs_and_reports_no_command() {
     ));
     assert_eq!(fake.calls(), Vec::<String>::new());
     // An install is the user's own request: it runs while disabled.
-    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m
+        .install_command(FEEDBACK_PLUGIN_ID, "gh")
+        .await
+        .unwrap()
+        .plugin;
     assert_eq!(s.state, PluginState::Disabled);
     assert_eq!(
         std::fs::read_to_string(&installs).unwrap(),

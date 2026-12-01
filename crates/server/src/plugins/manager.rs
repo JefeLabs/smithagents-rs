@@ -45,7 +45,7 @@ use smithagents_core::plugin::{
 };
 use smithagents_plugin_host::{
     CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
-    InstallError, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
+    InstallError, MiseInstaller, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
     CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, Role, Shape,
@@ -86,6 +86,10 @@ pub struct ManagerConfig {
     pub http: HttpPolicy,
     /// Where built-in plugins' command-line programs are looked for.
     pub commands: CommandFinder,
+    /// What an install of a command installs when `commands` finds no mise.
+    /// The default, [`MiseInstaller::none`], installs no mise anywhere: the
+    /// daemon gives the published one for its own home.
+    pub mise: MiseInstaller,
 }
 
 impl Default for ManagerConfig {
@@ -97,6 +101,7 @@ impl Default for ManagerConfig {
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
             commands: agents::default_finder(),
+            mise: MiseInstaller::none(),
         }
     }
 }
@@ -177,6 +182,12 @@ pub enum ManagerError {
     UnknownRecord,
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// An install found no mise with a finder that never looks `mise` up:
+    /// the daemon's under SMITHAGENTS_NO_MISE_INSTALL=1
+    /// ([`agents::guard_mise_lookup`]), whose installer installs none either.
+    /// Its text is [`agents::MISE_TAKEN_AWAY`].
+    #[error("{}", agents::MISE_TAKEN_AWAY)]
+    MiseTakenAway,
 }
 
 /// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
@@ -207,6 +218,7 @@ impl fmt::Debug for ManagerError {
             ManagerError::NotATicket => f.write_str("NotATicket"),
             ManagerError::UnknownRecord => f.write_str("UnknownRecord"),
             ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
+            ManagerError::MiseTakenAway => f.write_str("MiseTakenAway"),
         }
     }
 }
@@ -334,6 +346,8 @@ struct Inner {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     /// The agent providers honoured, in load order; fixed after `start`.
     agents: Vec<AgentProvider>,
+    /// What an install installs when no mise is found ([`ManagerConfig::mise`]).
+    mise: MiseInstaller,
 }
 
 impl Drop for Inner {
@@ -687,6 +701,7 @@ impl PluginManager {
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
             agents,
+            mise: cfg.mise,
         });
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
@@ -908,15 +923,46 @@ impl PluginManager {
     /// the plugin is renewed as by enabling. Asking is the approval: nothing
     /// is installed otherwise. One install at a time in the whole daemon
     /// (`mise use --global` edits one global file). Refused for an installed
-    /// plugin.
+    /// plugin. When no mise is found, the manager's installer
+    /// ([`ManagerConfig::mise`]) installs it first. Answers the plugin's
+    /// status after the install and what the install installed, in order
+    /// (mise, Node.js, the command): whether
+    /// the command itself now runs is the status's state. The install did
+    /// not make the command usable when that state is `needs_setup` and
+    /// names the command; any other state that is not `ready` (such as a
+    /// plugin that is turned off, or one that waits for a sign-in or a
+    /// setting) says why the plugin does not run although the command was
+    /// installed.
     pub async fn install_command(
         &self,
         id: &str,
         command: &str,
-    ) -> Result<PluginStatus, ManagerError> {
+    ) -> Result<smithagents_core::plugin::InstallAnswer, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        commands::install(&self.inner, plugin, command).await?;
-        Ok(self.inner.publish_status(plugin).await)
+        let installed = commands::install(&self.inner, plugin, command).await?;
+        let plugin = self.inner.publish_status(plugin).await;
+        Ok(smithagents_core::plugin::InstallAnswer { plugin, installed })
+    }
+
+    /// The plan of installing the built-in plugin `id`'s command `command`:
+    /// `UnknownPlugin`, `NotAllowed`, `UnknownCommand` as `install_command`
+    /// refuses, then the finder's refusals as `ManagerError::Install`. Takes no
+    /// install lock; each item's `name` cleaned as a label is. Under
+    /// SMITHAGENTS_NO_MISE_INSTALL=1 the refusal is the install's,
+    /// `MiseTakenAway`, before `node` is looked up.
+    pub async fn install_plan(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<smithagents_core::plugin::InstallPlan, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        commands::plan(&self.inner, plugin, command).await
+    }
+
+    /// Whether an install runs now (the manager's `installing` flag): the
+    /// daemon's idle monitor counts it as activity.
+    pub fn installing(&self) -> bool {
+        self.inner.installing.load(Ordering::SeqCst)
     }
 
     /// A fresh check of the command `command` that the built-in plugin `id`

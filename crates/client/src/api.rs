@@ -718,20 +718,71 @@ impl Client {
     }
 
     /// Installs one of a built-in plugin's command-line programs with mise and
-    /// returns the plugin's status after its commands are checked again. It may
-    /// take minutes. Fails with code `not_allowed` (an installed plugin),
-    /// `command_not_found`, `install_in_progress` (another install runs: one at
-    /// a time), `no_installer` (the command has no mise package),
-    /// `command_overridden` (a daemon flag gives the command),
-    /// `mise_missing` (the message names mise's install page) or
-    /// `install_failed`.
+    /// answers the plugin's status after its commands are checked again, with
+    /// what the install installed. `installed` names what the install
+    /// installed, in order (mise, Node.js, the command);
+    /// whether the command itself now runs is the plugin's status in the same
+    /// answer: the install did not make the command usable when that status
+    /// is `needs_setup` and names the command; any other status that is not
+    /// `ready` (such as a plugin that is turned off, or one that waits for a
+    /// sign-in or a setting) says why the plugin does not run although the
+    /// command was installed. It may take up to 30 minutes, plus its version
+    /// checks, and the client
+    /// sets no time limit: an `Http` error means the answer was lost, not
+    /// that the install failed. The install goes on in the daemon; a `POST`
+    /// meanwhile answers `install_in_progress`, and the plugin's status tells
+    /// the outcome. An older daemon's answer, the plugin's status alone, reads
+    /// as `installed: []`. Fails with code `not_allowed` (an installed
+    /// plugin), `command_not_found`, `install_in_progress` (another install
+    /// runs: one at a time), `no_installer` (the command has no mise
+    /// package), `command_overridden` (a daemon flag gives the command),
+    /// `mise_missing` (mise is not installed and this kind of machine has
+    /// none to install, or the daemon may not install it: the message says
+    /// which), `mise_install_failed` (mise could not be downloaded, did not
+    /// match its SHA-256, could not be written to `~/.local/bin`, or was
+    /// written there but did not prove that it runs: the message says which)
+    /// or `install_failed`.
     pub async fn install_plugin_command(
         &self,
         id: &str,
         name: &str,
-    ) -> Result<PluginStatus, ClientError> {
+    ) -> Result<smithagents_core::plugin::InstallAnswer, ClientError> {
+        use smithagents_core::plugin::InstallAnswer;
+        /// The two shapes of the answer, the newer first.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Answer {
+            Now(InstallAnswer),
+            Older(PluginStatus),
+        }
         let url = self.plugin_url(&[id, "commands", name, "install"], &[])?;
-        self.fetch(self.http.post(url)).await
+        Ok(match self.fetch(self.http.post(url)).await? {
+            Answer::Now(answer) => answer,
+            Answer::Older(plugin) => InstallAnswer {
+                plugin,
+                installed: Vec::new(),
+            },
+        })
+    }
+
+    /// What installing `id`'s command `name` would install now. Fails as the
+    /// install does before it installs anything (`plugin_not_found`,
+    /// `command_not_found`, `not_allowed`, `no_installer`,
+    /// `command_overridden`, `mise_missing`, and `mise_install_failed` when
+    /// mise would be installed but could not be written to `~/.local/bin`:
+    /// the daemon has no home folder, something named mise is there, other
+    /// users can write a folder on the way, the daemon's user may not write
+    /// the folder it would write into, or the file system refuses); a daemon
+    /// older than this route answers 405 (`http_405`). What only writing can
+    /// tell (no space left, a quota, what a sandbox refuses) and everything
+    /// from mise's download on, the install alone answers.
+    pub async fn install_plan(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<smithagents_core::plugin::InstallPlan, ClientError> {
+        let url = self.plugin_url(&[id, "commands", name, "install"], &[])?;
+        self.fetch(self.http.get(url)).await
     }
 
     /// One page of a resource's items, as `params` asks. Fails with code
