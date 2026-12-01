@@ -153,7 +153,7 @@ impl Unproved {
 
 /// Why mise was not installed. Each `Display` is a fixed sentence: it quotes
 /// nothing the server sent or mise printed, and names no path but
-/// `~/.local/bin` (and, to be removed, `~/.local/bin/mise`).
+/// `~/.local`, `~/.local/bin` and, to be removed, `~/.local/bin/mise`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MiseInstallError {
     /// This kind of machine has no row in the table. Never answered: the

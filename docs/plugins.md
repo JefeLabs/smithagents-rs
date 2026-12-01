@@ -1292,8 +1292,9 @@ fails:
    discarded, in a process group of its own that is stopped after
    `timeout_secs`. Its environment is the daemon's own without any
    `SMITHAGENTS_*` variable, as for every command the daemon runs, plus the
-   provider's own declared secrets: nothing resolved for the plugin that
-   asked is given to it.
+   provider's own declared secrets, and last
+   `MISE_NOT_FOUND_AUTO_INSTALL=false` (see [commands](#commands)):
+   nothing resolved for the plugin that asked is given to it.
 5. At most 64 KiB of what it prints is read. Output that is not UTF-8, or
    that holds a NUL, is refused whole
    (`NAME printed something that is not text`). Else it is split at each
@@ -1417,7 +1418,10 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 - The command's environment is built in layers: one snapshot of the
   daemon's environment, then its `env` secrets (which replace a daemon
   variable of the same name), then what the daemon's own code sets for the
-  run, which wins. Every `SMITHAGENTS_*` name is left out, whichever layer
+  run, which wins over both; last `MISE_NOT_FOUND_AUTO_INSTALL=false`,
+  which wins over all three, for every run but an install's own `mise use`
+  (see **Lookup** under [commands](#commands)). Every `SMITHAGENTS_*` name
+  is left out, whichever layer
   set it.
 - They are resolved by variable name, and none after the first that does
   not resolve: then the command is not run. The caller is told which
@@ -1998,9 +2002,11 @@ HTTPS through the host.
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. Symbolic links are followed (a
   Homebrew or mise command is a link); their target must pass. Every
-  program the daemon runs here (a plugin's command, for a check or a run;
-  a `secrets.toml` command; `node` and a placed mise, under
-  **Installing**), except an install's own `mise use`, is given
+  program the daemon runs here (the plugin host's: a plugin's command, for
+  a check or a run; a `secrets.toml` command; `node` and a placed mise,
+  under **Installing**; not an agent's turn, whose program is run as
+  `--claude-bin` gives it, see [agent providers](#agent-providers)),
+  except an install's own `mise use`, is given
   `MISE_NOT_FOUND_AUTO_INSTALL=false`, over any variable of the same name:
   a command found in mise's shims directory is mise itself, which would
   otherwise begin to install a pinned version that is missing whenever it
@@ -2043,9 +2049,9 @@ HTTPS through the host.
   `MISE_DISABLE_UPDATE_WARNING=1` and `MISE_STATE_DIR=/dev/null/mise` as
   well as the `MISE_NOT_FOUND_AUTO_INSTALL=false` that **Lookup** names,
   over any variable of the same name: a command found
-  through mise's shims is mise itself, which would otherwise write to its
-  own folders and ask the network for its releases when it is only asked
-  its version. With the three, mise installs nothing,
+  through mise's shims is mise itself, and mise asked its own version (a
+  placed mise's) would otherwise write to its own folders and ask the
+  network for its releases. With the three, mise installs nothing,
   writes nothing and asks the network for nothing. An install's own
   `mise use` is not given them.
 - **State.** When a command is missing or too old, the plugin's state is
@@ -2117,7 +2123,8 @@ HTTPS through the host.
   `mise use --global node@lts` builds Node.js from source, which fails
   within seconds without Python and a compiler (`mise could not install
   Node.js (exit status 1), so LABEL was not installed`) and, with them,
-  has the install's 10 minutes, far less than a build of Node.js takes; so
+  has the install's 10 minutes, usually far less than a build of Node.js
+  takes; so
   a program with an `npm:` hint is not installed on such a runtime
   (measured on Alpine 3.24, aarch64, with mise 2026.11.9, without Python
   or a compiler). The order is always mise,
@@ -2157,9 +2164,10 @@ HTTPS through the host.
   mise is found: the `GET` below says beforehand that mise would be
   installed, and nothing but an install asked for through the `POST` ever
   installs it (`SMITHAGENTS_NO_MISE_INSTALL=1` is for the repository's own
-  tests: it also stops the daemon from using a mise that is there). A home,
-  `~/.local` or `~/.local/bin` that its group can write is accepted when
-  the daemon's user or root owns it, and a member of that group could
+  tests: it also stops the daemon from using a mise that is there). A home
+  that its group can write is accepted when the daemon's user owns it, and
+  a `~/.local` or `~/.local/bin` that its group can write when the
+  daemon's user or root owns it, and a member of that group could
   swap what is in it between a check and a run; on macOS that group is
   usually `staff`, which every account of the Mac is in. A network that
   reaches the internet only through a proxy also answers `the connection

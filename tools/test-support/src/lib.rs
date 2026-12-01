@@ -55,10 +55,14 @@ pub(crate) fn target_dir() -> PathBuf {
 /// `CARGO_BIN_EXE_*` only exists for binaries of the package under test, and
 /// the daemon lives in `smithagents-server`, so the tests build it themselves.
 ///
-/// Every test daemon is started from this path, so it is where a test that
-/// would start one fails first unless `SMITHAGENTS_NO_MISE_INSTALL` is
-/// exactly `1` in the test process ([`mise_install_left_on`]): the daemon
-/// inherits it, and without it could install mise into this computer's home.
+/// The daemons the client's and the app's tests start come from this path,
+/// so it is where such a test fails first unless
+/// `SMITHAGENTS_NO_MISE_INSTALL` is exactly `1` in the test process
+/// ([`mise_install_left_on`]): the daemon inherits it, and without it could
+/// install mise into this computer's home. The server's own tests start
+/// theirs from `CARGO_BIN_EXE_smithagentsd` (`daemon_process.rs`,
+/// `plugin_e2e.rs`), where the presence test of `daemon_process.rs` holds
+/// the variable instead.
 pub fn daemon_bin() -> &'static Path {
     let switch = std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL");
     if let Some(refusal) = mise_install_left_on(switch.as_deref()) {

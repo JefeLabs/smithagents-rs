@@ -2274,8 +2274,9 @@ async fn an_install_s_mise_use_is_no_check_and_is_given_none_of_them() {
 // Not only a check: every program the host runs is given
 // `MISE_NOT_FOUND_AUTO_INSTALL=false`, over the run's own variables and
 // the declared ones, so that a command that is a mise shim never begins an
-// install on a run, a provider's run (a secrets provider's `gh auth token`
-// on a scheduled sync) or a secret's command. Only an install's own `mise
+// install on a run, a secrets provider's run or a secret's command (a
+// `from_command` secret's, as GitHub's `gh auth token` on a scheduled
+// sync). Only an install's own `mise
 // use` is not (`an_install_s_mise_use_is_no_check_and_is_given_none_of_them`,
 // `both_runs_of_mise_use_are_given_none_of_the_check_s_three`).
 #[tokio::test]
