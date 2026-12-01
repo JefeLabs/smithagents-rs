@@ -4099,7 +4099,7 @@ async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
     needs_setup(&status(&m, "needs-gh").await.state);
     env.drain();
 
-    let s = m.install_command("needs-gh", "gh").await.unwrap();
+    let s = m.install_command("needs-gh", "gh").await.unwrap().plugin;
 
     assert_eq!(s.state, PluginState::Ready);
     let log = std::fs::read_to_string(dir.path().join("mise.log")).unwrap();
@@ -4241,7 +4241,7 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
         ));
     }
     fake_mise(dir.path(), &installs_gh(dir.path()));
-    let s = m.install_command("also", "gh").await.unwrap();
+    let s = m.install_command("also", "gh").await.unwrap().plugin;
     assert_eq!(s.state, PluginState::Ready);
 }
 

@@ -92,3 +92,65 @@ async fn the_plan_is_read_and_an_older_daemon_without_the_get_says_405() {
         "{read:?}"
     );
 }
+
+/// The JSON of a plugin's status (`PLUGIN_JSON` of the tests in
+/// `crates/core/src/event.rs`, copied).
+const PLUGIN: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false,"shape":null,"fields":[]}],"icon":null,"tools":[],"views":[],"not_honoured":[],"provides":[]}"#;
+
+/// A 200 answer with this JSON body.
+fn json_answer(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn the_install_s_answer_is_read_from_a_newer_and_an_older_daemon() {
+    let newer =
+        format!(r#"{{"plugin":{PLUGIN},"installed":[{{"name":"Command gh","spec":"gh"}}]}}"#);
+    let (client, head) = serve(json_answer(&newer)).await;
+    let answer = tokio::time::timeout(PATIENCE, client.install_plugin_command("needs-gh", "gh"))
+        .await
+        .expect("the client answers")
+        .unwrap();
+    assert_eq!(
+        (answer.plugin.id.as_str(), answer.installed.as_slice()),
+        ("github", &[InstallItem::command("Command gh", "gh")][..])
+    );
+    let head = head.await.unwrap();
+    assert!(
+        head.starts_with("POST /v1/plugins/needs-gh/commands/gh/install HTTP/1.1\r\n"),
+        "{head}"
+    );
+
+    // The plugin's status alone, as a daemon before this plan answers.
+    let (client, _) = serve(json_answer(PLUGIN)).await;
+    let older = tokio::time::timeout(PATIENCE, client.install_plugin_command("needs-gh", "gh"))
+        .await
+        .expect("the client answers")
+        .unwrap();
+    assert_eq!(
+        (older.plugin.id.as_str(), older.installed.len()),
+        ("github", 0)
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_is_neither_shape_of_the_answer_is_an_error() {
+    for body in [
+        r#"{"installed":[]}"#,
+        r#"{"plugin":{"id":"github"},"installed":[]}"#,
+        "[]",
+    ] {
+        let (client, _) = serve(json_answer(body)).await;
+        let read = tokio::time::timeout(PATIENCE, client.install_plugin_command("needs-gh", "gh"))
+            .await
+            .expect("the client answers");
+        assert!(
+            matches!(read, Err(ClientError::Http(_))),
+            "{body}: {read:?}"
+        );
+    }
+}

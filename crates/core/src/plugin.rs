@@ -391,6 +391,17 @@ pub struct InstallPlan {
     pub will_install: Vec<InstallItem>,
 }
 
+/// `POST /v1/plugins/{id}/commands/{name}/install`: the plugin's status after
+/// the install, and what the install installed, in order. `installed` names
+/// what mise installed; whether the command now runs is `plugin`'s state
+/// (checked again after `mise use`), and an answer whose state is not
+/// `ready` is no success.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallAnswer {
+    pub plugin: PluginStatus,
+    pub installed: Vec<InstallItem>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
     pub id: String,

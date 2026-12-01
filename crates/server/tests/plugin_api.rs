@@ -1027,11 +1027,39 @@ async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready(
     let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["id"], "needs-gh");
-    assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(body["plugin"]["id"], "needs-gh");
+    assert_eq!(body["plugin"]["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([{"name": "Command gh", "spec": "gh"}])
+    );
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
     fx.until("needs-gh", "its six items", |p| item_count(p) == 6)
         .await;
+}
+
+#[tokio::test]
+async fn a_mise_that_exits_0_and_installs_nothing_leaves_an_answer_whose_status_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let mise = dir.path().join("mise");
+    std::fs::write(&mise, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fx = command_app(dir.path()).await;
+
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([{"name": "Command gh", "spec": "gh"}]),
+        "what mise installed"
+    );
+    assert_eq!(body["plugin"]["state"]["kind"], "needs_setup", "{body}");
+    assert_eq!(
+        body["plugin"]["state"]["commands"][0]["reason"], "not installed",
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -1299,7 +1327,13 @@ async fn without_mise_an_install_installs_it_first() {
     let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(body["plugin"]["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([
+        {"name": "mise", "version": "2026.11.9", "place": "~/.local/bin/mise"},
+        {"name": "Command gh", "spec": "gh"}])
+    );
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(home.path().join(".local/bin/mise").is_file());

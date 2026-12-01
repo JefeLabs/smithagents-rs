@@ -924,15 +924,19 @@ impl PluginManager {
     /// is installed otherwise. One install at a time in the whole daemon
     /// (`mise use --global` edits one global file). Refused for an installed
     /// plugin. When no mise is found, the manager's installer
-    /// ([`ManagerConfig::mise`]) installs it first.
+    /// ([`ManagerConfig::mise`]) installs it first. Answers the plugin's
+    /// status after the install and what mise installed, in order: whether
+    /// the command now runs is the status's state, and an answer whose state
+    /// is not `ready` is no success.
     pub async fn install_command(
         &self,
         id: &str,
         command: &str,
-    ) -> Result<PluginStatus, ManagerError> {
+    ) -> Result<smithagents_core::plugin::InstallAnswer, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        commands::install(&self.inner, plugin, command).await?;
-        Ok(self.inner.publish_status(plugin).await)
+        let installed = commands::install(&self.inner, plugin, command).await?;
+        let plugin = self.inner.publish_status(plugin).await;
+        Ok(smithagents_core::plugin::InstallAnswer { plugin, installed })
     }
 
     /// The plan of installing the built-in plugin `id`'s command `command`:

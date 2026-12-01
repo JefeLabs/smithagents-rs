@@ -678,9 +678,7 @@ fn may_write_in(folder: &Path) -> Result<(), Failure> {
         Access::WRITE_OK | Access::EXEC_OK,
         AtFlags::EACCESS,
     ) {
-        Err(errno) if access_refusal(errno) => {
-            Err(Failure::io(&io::Error::from(errno), "write"))
-        }
+        Err(errno) if access_refusal(errno) => Err(Failure::io(&io::Error::from(errno), "write")),
         _ => Ok(()),
     }
 }

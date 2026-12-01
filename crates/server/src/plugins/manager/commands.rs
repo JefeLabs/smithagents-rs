@@ -247,35 +247,46 @@ pub(super) fn builtin_command<'a>(
 /// problem is looked at again and everything is due now); otherwise it
 /// needs setup for what is still missing. A plugin without resources keeps
 /// no problem: its status checks its commands when it is read, so the install
-/// only forgets the last check.
+/// only forgets the last check. Answers what mise installed, in order, each
+/// item's name cleaned as a label is.
 pub(super) async fn install(
     inner: &Inner,
     plugin: &Managed,
     name: &str,
-) -> Result<(), ManagerError> {
+) -> Result<Vec<InstallItem>, ManagerError> {
     let decl = builtin_command(plugin, name)?;
     let _installing =
         Installing::begin(&inner.installing).ok_or(ManagerError::InstallInProgress)?;
     tracing::info!(plugin = %plugin.id, command = %decl.name, "an install of a command-line program was asked for");
     note_lookup(inner, plugin, decl);
-    // What it installed is not answered yet: the plugin's status is.
-    if let Err(e) = inner
+    // Whether the command now runs is the plugin's status, not this list.
+    let installed = match inner
         .commands
         .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
-        let e = refusal(inner, e);
-        // The error carries an exit status at most, never mise's output.
-        tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
-        return Err(e);
-    }
+        Ok(done) => done
+            .installed
+            .into_iter()
+            .map(|item| InstallItem {
+                name: clean_message(&item.name),
+                ..item
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            let e = refusal(inner, e);
+            // The error carries an exit status at most, never mise's output.
+            tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
+            return Err(e);
+        }
+    };
     // A check that began before the install must not store its answer.
     plugin.live().command_checks.forget();
     // Nor may a secrets provider's "not installed", remembered for its
     // references: a provider has no resources, and returns just below.
     inner.secrets.forget(&plugin.manifest.id);
     if plugin.manifest.resources.is_empty() {
-        return Ok(());
+        return Ok(installed);
     }
     let missing = check_now(inner, plugin).await;
     let renewed = {
@@ -301,7 +312,7 @@ pub(super) async fn install(
         inner.persist_all(plugin).await;
     }
     inner.wake.notify_one();
-    Ok(())
+    Ok(installed)
 }
 
 /// What the finder's refusal of an install, or of its plan, is to the
