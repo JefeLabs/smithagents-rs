@@ -234,7 +234,8 @@ pub struct WorkspacesPage {
     panel_focus: FocusHandle,
     /// The panel, scrolled into view as it is shown.
     panel_part: Part,
-    /// Why the last operation was refused, until the rows are given again.
+    /// Why the last operation was refused, until the rows are given again
+    /// or nothing runs any more.
     operation_error: Option<String>,
 }
 
@@ -433,7 +434,7 @@ impl WorkspacesPage {
     }
 
     /// A line above the cards: why the last operation was refused; it goes
-    /// with the next list.
+    /// with the next list, or once nothing runs any more.
     pub fn operation_failed(&mut self, text: String, cx: &mut Context<Self>) {
         self.operation_error = Some(text);
         cx.notify();

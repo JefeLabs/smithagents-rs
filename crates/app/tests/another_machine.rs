@@ -596,6 +596,7 @@ fn the_time_passed_is_drawn_each_second_from_the_start(cx: &mut TestAppContext) 
     cx.executor().advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
     assert_eq!(notified.get(), after);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
 }
 
 #[gpui_kit::test]
@@ -676,7 +677,7 @@ fn a_check_refused_is_said_above_the_cards_until_the_one_under_way_ends(cx: &mut
     release();
     until_checked(cx, window);
     assert!(!drawn(cx, window, OPERATION_ERROR_ID));
-    assert_eq!(scripted.times(Asked::CheckMachine), 1);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
 }
 
 #[gpui_kit::test]
@@ -711,6 +712,7 @@ fn whether_the_runtime_is_the_open_workspaces_is_read_when_the_check_ends(cx: &m
     );
     let lines = line_names(cx, window);
     assert!(lines.contains(&line), "{line} in {lines:?}");
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
 }
 
 #[gpui_kit::test]
