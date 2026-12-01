@@ -185,8 +185,9 @@ pub fn offline_shells_with_tools(
     (factory, folders, built)
 }
 
-/// A factory whose Remote answers every call SshMissing and runs nothing (its check of the
-/// machine never calls `connected`); bundles: `own` None, `daemons_dir` <scratch>/daemons.
+/// A factory whose Remote answers every call SshMissing and runs nothing
+/// (its check of the machine never calls `connected`); bundles: `own` None,
+/// `daemons_dir` <scratch>/daemons.
 pub fn no_remote(scratch: &Path) -> RemoteOptions {
     let ssh_program = scratch.join("no-ssh");
     let remotes: RemoteFactory = Box::new(move |ssh: &SshRuntime| {
@@ -203,9 +204,10 @@ pub fn no_remote(scratch: &Path) -> RemoteOptions {
     }
 }
 
-/// A factory giving `remote` for every runtime, recording the runtimes it was asked for; bundles
-/// `daemons_with_bundle(scratch)`. (A test names this alias `common::root::Asked` and
-/// test-support's enum `common::remote::Asked`, each by its path.)
+/// A factory giving `remote` for every runtime, recording the runtimes it
+/// was asked for; bundles `daemons_with_bundle(scratch)`. (A test names this
+/// alias `common::root::Asked` and test-support's enum
+/// `common::remote::Asked`, each by its path.)
 pub fn scripted_remote(
     scratch: &Path,
     remote: Arc<ScriptedRemote>,
@@ -223,8 +225,9 @@ pub fn scripted_remote(
     (options, asked)
 }
 
-/// <scratch>/daemons with a `linux-x86_64` bundle: a stand-in `smithagentsd` of 4 bytes and an
-/// empty `plugins/` (what `machine_check` reports needs it).
+/// <scratch>/daemons with a `linux-x86_64` bundle: a stand-in `smithagentsd`
+/// of 4 bytes and an empty `plugins/` (what `machine_check` reports needs
+/// it).
 pub fn daemons_with_bundle(scratch: &Path) -> BundleRoots {
     let daemons_dir = scratch.join("daemons");
     let bundle = daemons_dir.join("linux-x86_64");
@@ -236,7 +239,8 @@ pub fn daemons_with_bundle(scratch: &Path) -> BundleRoots {
     }
 }
 
-/// A [`Remote`] that answers every call [`RemoteError::SshMissing`] and runs nothing.
+/// A [`Remote`] that answers every call [`RemoteError::SshMissing`] and runs
+/// nothing.
 struct NoRemote {
     config: RemoteConfig,
 }

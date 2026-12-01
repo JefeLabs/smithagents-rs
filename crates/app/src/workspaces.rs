@@ -380,7 +380,8 @@ impl SshRuntime {
         }
     }
 
-    /// The same destination, SSH port and folder as typed: one daemon's place (D11 compares the same).
+    /// The same destination, SSH port and folder as typed: one daemon's
+    /// place (D11 compares the same).
     pub fn same_place_and_folder(&self, other: &SshRuntime) -> bool {
         self.destination == other.destination && self.port == other.port && self.home == other.home
     }

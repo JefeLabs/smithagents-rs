@@ -299,14 +299,15 @@ pub(crate) fn logged_client_error(error: &ClientError) -> String {
     }
 }
 
-/// A failure on the way to another machine as the app's log gives it: one fixed text per
-/// variant, never a field (ssh's last line can name a user and a host, an entry's name or a
-/// version a machine's own words): its `Display` where that holds no field ("the daemon there
-/// cannot be used", "the daemon is not answering", …), "ssh failed", "the SSH port-forward
-/// failed", "the answer could not be read", "the daemon there is older", "the daemon there is newer".
+/// A failure on the way to another machine as the app's log gives it: one
+/// fixed text per variant, never a field (ssh's last line can name a user and
+/// a host, an entry's name or a version a machine's own words): its `Display`
+/// where that holds no field ("the daemon there cannot be used", …), "ssh
+/// failed", "the SSH port-forward failed", "the answer could not be read",
+/// "the daemon there is older", "the daemon there is newer".
 ///
-/// Every variant is named, with no catch-all: a variant added later does not compile here until
-/// its text is decided.
+/// Every variant is named, with no catch-all: a variant added later does not
+/// compile here until its text is decided.
 pub fn logged_remote_error(error: &RemoteError) -> &'static str {
     match error {
         RemoteError::SshMissing => "the ssh program could not be started",

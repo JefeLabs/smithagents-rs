@@ -59,6 +59,12 @@ impl RemoteRunner {
     /// Runs `work` there; the answer, or None when the runner went first or
     /// the work panicked (so a run's end is always seen). The future is
     /// awaited on GPUI's foreground (it needs no Tokio runtime to be polled).
+    ///
+    /// Dropping the returned future does not cancel the work: it runs on to
+    /// its end or to the runner's drop. A work must never block the runner's
+    /// thread while it waits for the foreground (a bounded or rendezvous
+    /// channel to the page, say): the root joins that thread when the app
+    /// quits.
     pub fn run<T: Send + 'static>(
         &self,
         work: BoxFuture<'static, T>,

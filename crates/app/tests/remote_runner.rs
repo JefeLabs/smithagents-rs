@@ -144,6 +144,10 @@ fn every_variant() -> Vec<RemoteError> {
     ]
 }
 
+/// How many variants `RemoteError` has: the last arm of `kind` plus one, so
+/// whoever adds an arm sees this.
+const VARIANTS: usize = 27;
+
 /// The variant's place in the enum: a match with no catch-all, so that a
 /// variant added later does not compile here until it is built above.
 fn kind(error: &RemoteError) -> usize {
@@ -182,8 +186,8 @@ fn kind(error: &RemoteError) -> usize {
 fn a_remote_error_is_logged_by_its_kind_alone() {
     let errors = every_variant();
     let kinds: BTreeSet<usize> = errors.iter().map(kind).collect();
-    assert_eq!(kinds, (0..27).collect(), "every variant, once");
-    assert_eq!(errors.len(), 27);
+    assert_eq!(kinds, (0..VARIANTS).collect(), "every variant, once");
+    assert_eq!(errors.len(), VARIANTS);
     for error in &errors {
         let logged = logged_remote_error(error);
         assert!(!logged.contains("logged-"), "{logged}");
