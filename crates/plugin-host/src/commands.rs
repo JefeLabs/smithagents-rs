@@ -571,15 +571,18 @@ impl CommandFinder {
 
     /// What `install_all(decl, _, mise)` would install now, in order, with its
     /// refusals before mise (`NoMiseSpec`, `Overridden`, `MiseMissing`) and,
-    /// where mise would be installed, the home's (`mise.check_home()`, as
-    /// `MiseInstall(Write(NoHome))`): mise when none is found, Node.js for an
-    /// `npm:` spec when none new enough is found, and always the command.
-    /// Runs nothing but `node --version`; reads the home's metadata; downloads
-    /// and writes nothing.
+    /// where mise would be installed, the destination's
+    /// ([`MiseInstaller::check_destination`]: every refusal the install
+    /// would answer before it asks the network, `MiseInstall(Write(..))`):
+    /// mise when none is found, Node.js for an `npm:` spec when none new
+    /// enough is found, and always the command. Runs nothing but `node
+    /// --version`; reads the home's metadata; downloads and writes nothing.
     ///
     /// Each answer is the install's own decision, asked of the same lookups
     /// now: [`Self::install_all`] asks them again when it runs, so another
-    /// install in between can change what it does.
+    /// install in between can change what it does. The install looks mise
+    /// up again after `Write(NotOurs)`; the plan's lookup came first, so for
+    /// it "none found, and something named mise is there" is that refusal.
     pub async fn install_plan(
         &self,
         decl: &CommandDecl,
@@ -594,7 +597,8 @@ impl CommandFinder {
                     install_url: MISE_INSTALL_URL.to_string(),
                 });
             }
-            mise.check_home().map_err(InstallError::MiseInstall)?;
+            mise.check_destination()
+                .map_err(InstallError::MiseInstall)?;
             plan.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
         }
         if needs_node(spec) && !self.node_is_there().await {

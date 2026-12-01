@@ -738,8 +738,10 @@ impl Client {
     /// install does before it installs anything (`plugin_not_found`,
     /// `command_not_found`, `not_allowed`, `no_installer`,
     /// `command_overridden`, `mise_missing`, and `mise_install_failed` when
-    /// mise would be installed but the daemon has no home folder); a daemon
-    /// older than this route answers 405 (`http_405`).
+    /// mise would be installed but could not be written to `~/.local/bin`:
+    /// the daemon has no home folder, something named mise is there, other
+    /// users can write a folder on the way, or the file system refuses);
+    /// a daemon older than this route answers 405 (`http_405`).
     pub async fn install_plan(
         &self,
         id: &str,

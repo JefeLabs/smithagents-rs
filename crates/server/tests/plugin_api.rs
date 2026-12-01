@@ -1565,6 +1565,154 @@ async fn get_of_the_install_route_refuses_as_the_post_would_without_a_home_folde
     assert!(!place.path().join("home").exists());
 }
 
+/// `dir` and every name under it, each with its kind, its mode and a link's
+/// target (links not followed; a folder that cannot be read is not looked
+/// into): what a GET must leave as it was. A test's own folder only.
+fn listing(dir: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut names = vec![PathBuf::new()];
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                folders.push(path.clone());
+            }
+            names.push(path.strip_prefix(dir).unwrap().to_path_buf());
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(&name);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            format!(
+                "{} {:?} {:o} {:?}",
+                name.display(),
+                meta.file_type(),
+                meta.permissions().mode(),
+                std::fs::read_link(&path).ok()
+            )
+        })
+        .collect()
+}
+
+// Where mise would be installed but could not be written, the GET answers
+// the POST's own refusal (502 `mise_install_failed`, the same sentence)
+// before anything asks the network, and leaves the home as it was: its
+// listing and modes.
+#[tokio::test]
+async fn get_of_the_install_route_refuses_as_the_post_does_where_mise_cannot_be_written() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let bin = |home: &Path| {
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        bin
+    };
+    let sentence = |reason: &str| {
+        format!("mise could not be written to ~/.local/bin ({reason}); nothing was installed")
+    };
+    let not_ours = "a file named mise is there that the daemon does not run";
+    type Setup = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, Setup, String)> = vec![
+        (
+            "a file named mise",
+            Box::new(move |home: &Path| {
+                std::fs::write(bin(home).join("mise"), "#!/bin/sh\n").unwrap()
+            }),
+            sentence(not_ours),
+        ),
+        (
+            "a dangling link named mise",
+            Box::new(move |home: &Path| {
+                symlink("/path/to/nothing", bin(home).join("mise")).unwrap()
+            }),
+            sentence(not_ours),
+        ),
+        (
+            "a folder named mise",
+            Box::new(move |home: &Path| std::fs::create_dir(bin(home).join("mise")).unwrap()),
+            sentence(not_ours),
+        ),
+        (
+            "a home others can write",
+            Box::new(move |home: &Path| mode(home, 0o777)),
+            sentence("other users can write the home folder"),
+        ),
+        (
+            "a ~/.local others can write",
+            Box::new(move |home: &Path| {
+                bin(home);
+                mode(&home.join(".local"), 0o777)
+            }),
+            sentence("other users can write ~/.local"),
+        ),
+        (
+            "a ~/.local/bin others can write",
+            Box::new(move |home: &Path| mode(&bin(home), 0o777)),
+            sentence("other users can write ~/.local/bin"),
+        ),
+        (
+            "a ~/.local that is a file",
+            Box::new(|home: &Path| std::fs::write(home.join(".local"), "").unwrap()),
+            sentence("a file system error"),
+        ),
+        (
+            "a ~/.local no one can search",
+            Box::new(move |home: &Path| {
+                bin(home);
+                mode(&home.join(".local"), 0o000)
+            }),
+            sentence("permission denied"),
+        ),
+    ];
+    for (what, setup, message) in cases {
+        // Root searches any folder: its "permission denied" cannot be made.
+        if what == "a ~/.local no one can search" && rustix::process::geteuid().is_root() {
+            continue;
+        }
+        let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let bytes = served_mise(dir.path());
+        let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+        let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+        setup(home.path());
+        let before = listing(home.path());
+
+        let get = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+        let after = listing(home.path());
+        let post = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+        // Before any assertion, so that a failing one leaves nothing behind.
+        mode(home.path(), 0o700);
+        if std::fs::symlink_metadata(home.path().join(".local")).is_ok_and(|meta| meta.is_dir()) {
+            mode(&home.path().join(".local"), 0o755);
+        }
+
+        assert_eq!(after, before, "{what}: the GET changed the home");
+        assert_error(
+            get.0,
+            &get.1,
+            StatusCode::BAD_GATEWAY,
+            "mise_install_failed",
+        );
+        assert_eq!(get.1["message"], message, "{what}");
+        assert_eq!(get, post, "{what}: the GET and the POST differ");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{what}: the network was asked"
+        );
+        assert_eq!(mise_log(dir.path(), "gh"), "", "{what}: mise ran");
+    }
+}
+
 // The daemon's switch: a finder that never looks mise up, and no installer.
 // The plan answers what the POST answers, before `node` (usually a mise shim)
 // is looked up: a stand-in `node` in the folders is never run.

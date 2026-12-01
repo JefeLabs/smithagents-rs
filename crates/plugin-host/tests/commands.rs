@@ -2797,12 +2797,16 @@ async fn a_mise_use_that_cannot_start_is_logged_with_its_step() {
 // `node --version`, downloads nothing and writes nothing.
 
 /// Every name under `dir`, as a path relative to it, sorted; links are not
-/// followed. A test's own folder only.
+/// followed, and a folder that cannot be read is not looked into. A test's
+/// own folder only.
 fn tree(dir: &Path) -> Vec<String> {
     let mut names = Vec::new();
     let mut folders = vec![dir.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(&folder).unwrap() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries {
             let entry = entry.unwrap();
             let path = entry.path();
             names.push(path.strip_prefix(dir).unwrap().display().to_string());
@@ -3105,5 +3109,266 @@ async fn the_plan_says_what_the_install_then_installs() {
             .await
             .map(|done| done.installed);
         assert_eq!(done, want, "{situation:?}: the install");
+    }
+}
+
+/// `dir` itself and every name under it ([`tree`]), each with its kind, its
+/// mode and a link's target: what a plan must leave as it was.
+fn listing(dir: &Path) -> Vec<String> {
+    std::iter::once(String::new())
+        .chain(tree(dir))
+        .map(|name| {
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            format!(
+                "{name} {:?} {:o} {:?}",
+                meta.file_type(),
+                meta.permissions().mode(),
+                fs::read_link(&path).ok()
+            )
+        })
+        .collect()
+}
+
+/// `<home>/.local/bin`, made.
+fn made_bin(home: &Path) -> PathBuf {
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    bin
+}
+
+/// Gives the test's home (or the folder holding it) and its `~/.local`
+/// modes a test can remove again.
+fn removable(place: &Path) {
+    set_mode(place, 0o700);
+    let local = place.join(".local");
+    if fs::symlink_metadata(&local).is_ok_and(|meta| meta.is_dir()) {
+        set_mode(&local, 0o755);
+    }
+}
+
+// Where mise would be installed, the plan answers what the install would
+// answer before it asks the network, with the same refusal, and changes
+// nothing: no folder made, no mode changed, no request made. A home with no
+// `~/.local` at all, or no `~/.local/bin`, is planned as an install of mise.
+#[tokio::test]
+async fn the_plan_refuses_as_the_install_does_before_it_asks_the_network() {
+    use smithagents_plugin_host::{MiseFolder, WriteReason};
+    type Setup = fn(&Path) -> PathBuf;
+    type Planned = Result<Vec<InstallItem>, InstallError>;
+
+    let refused = |reason| Err(InstallError::MiseInstall(MiseInstallError::Write(reason)));
+    let planned = Ok(vec![
+        InstallItem::mise(MISE_VERSION, MISE_PLACE),
+        InstallItem::command("GitHub CLI", "gh"),
+    ]);
+    let cases: Vec<(&str, Setup, Planned)> = vec![
+        (
+            "no home",
+            |place| place.join("gone"),
+            refused(WriteReason::NoHome),
+        ),
+        (
+            "a file named mise",
+            |home| {
+                fs::write(made_bin(home).join("mise"), "#!/bin/sh\n").unwrap();
+                home.into()
+            },
+            refused(WriteReason::NotOurs),
+        ),
+        (
+            "a link named mise",
+            |home| {
+                fs::write(home.join("elsewhere"), "#!/bin/sh\n").unwrap();
+                std::os::unix::fs::symlink(home.join("elsewhere"), made_bin(home).join("mise"))
+                    .unwrap();
+                home.into()
+            },
+            refused(WriteReason::NotOurs),
+        ),
+        (
+            "a dangling link named mise",
+            |home| {
+                std::os::unix::fs::symlink("/path/to/nothing", made_bin(home).join("mise"))
+                    .unwrap();
+                home.into()
+            },
+            refused(WriteReason::NotOurs),
+        ),
+        (
+            "a folder named mise",
+            |home| {
+                fs::create_dir(made_bin(home).join("mise")).unwrap();
+                home.into()
+            },
+            refused(WriteReason::NotOurs),
+        ),
+        (
+            "a home others can write",
+            |home| {
+                set_mode(home, 0o777);
+                home.into()
+            },
+            refused(WriteReason::OthersCanWrite(MiseFolder::Home)),
+        ),
+        (
+            "a ~/.local others can write",
+            |home| {
+                made_bin(home);
+                set_mode(&home.join(".local"), 0o777);
+                home.into()
+            },
+            refused(WriteReason::OthersCanWrite(MiseFolder::Local)),
+        ),
+        (
+            "a ~/.local/bin others can write",
+            |home| {
+                set_mode(&made_bin(home), 0o777);
+                home.into()
+            },
+            refused(WriteReason::OthersCanWrite(MiseFolder::Bin)),
+        ),
+        (
+            "a ~/.local that is a file",
+            |home| {
+                fs::write(home.join(".local"), "").unwrap();
+                home.into()
+            },
+            refused(WriteReason::FileSystem),
+        ),
+        (
+            "a ~/.local/bin that is a dangling link",
+            |home| {
+                fs::create_dir(home.join(".local")).unwrap();
+                std::os::unix::fs::symlink("/path/to/nothing", home.join(".local/bin")).unwrap();
+                home.into()
+            },
+            refused(WriteReason::FileSystem),
+        ),
+        (
+            "a ~/.local no one can search",
+            |home| {
+                made_bin(home);
+                set_mode(&home.join(".local"), 0o000);
+                home.into()
+            },
+            refused(WriteReason::PermissionDenied),
+        ),
+        ("no ~/.local", |home| home.into(), planned.clone()),
+        (
+            "a ~/.local without bin",
+            |home| {
+                fs::create_dir(home.join(".local")).unwrap();
+                home.into()
+            },
+            planned,
+        ),
+    ];
+    for (what, setup, want) in cases {
+        // Root searches any folder: its "permission denied" cannot be made.
+        if what == "a ~/.local no one can search" && rustix::process::geteuid().is_root() {
+            continue;
+        }
+        let (dir, place, work) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let home = setup(place.path());
+        let bytes = served_mise(&work.path().join("mise.log"), MISE_VERSION, "exit 0");
+        let file = bytes.clone();
+        let stand = StandIn::start(move |_| Reply::File(file.clone())).await;
+        let mise = MiseInstaller::loopback(stand.port, vec![release_of(&bytes)], home);
+        let before = listing(place.path());
+
+        let plan = finder(&dir).install_plan(&gh(), &mise).await;
+        let (after, asked) = (listing(place.path()), stand.paths());
+        let done = finder(&dir)
+            .install_all(&gh(), &[], &mise)
+            .await
+            .map(|done| done.installed);
+        // Before any assertion, so that a failing one leaves nothing behind.
+        removable(place.path());
+
+        assert_eq!(after, before, "{what}: the plan changed nothing");
+        assert!(asked.is_empty(), "{what}: the plan asked the network");
+        assert_eq!(plan, want, "{what}: the plan");
+        assert_eq!(done, want, "{what}: the install");
+        if want.is_err() {
+            assert!(
+                stand.paths().is_empty(),
+                "{what}: the install asked the network"
+            );
+        }
+    }
+}
+
+// After "something named mise is there" the install looks mise up again and
+// goes on with a mise the lookup now finds; the plan looks mise up first.
+// The two agree when nothing is named mise, when a mise the lookup accepts is
+// there, and when a file the lookup refuses is.
+#[tokio::test]
+async fn the_plan_and_the_install_agree_on_what_is_named_mise() {
+    let command = InstallItem::command("GitHub CLI", "gh");
+    for (what, mode, want) in [
+        (
+            "nothing there",
+            None,
+            Ok(vec![
+                InstallItem::mise(MISE_VERSION, MISE_PLACE),
+                command.clone(),
+            ]),
+        ),
+        (
+            "a mise the lookup accepts",
+            Some(0o755),
+            Ok(vec![command.clone()]),
+        ),
+        (
+            "a file the lookup refuses",
+            Some(0o777),
+            Err(InstallError::MiseInstall(MiseInstallError::Write(
+                smithagents_plugin_host::WriteReason::NotOurs,
+            ))),
+        ),
+    ] {
+        let (dir, home, work) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let bin = home.path().join(".local/bin");
+        let theirs = work.path().join("theirs.log");
+        if let Some(mode) = mode {
+            let at = made_bin(home.path()).join("mise");
+            fs::write(
+                &at,
+                format!("#!/bin/sh\necho \"$*\" >> '{}'\n", theirs.display()),
+            )
+            .unwrap();
+            set_mode(&at, mode);
+        }
+        let both = CommandFinder::new(vec![dir.path().into(), bin]);
+        let (_stand, mise) = serving(
+            served_mise(&work.path().join("mise.log"), MISE_VERSION, "exit 0"),
+            home.path(),
+        )
+        .await;
+        let before = listing(home.path());
+
+        let plan = both.install_plan(&gh(), &mise).await;
+
+        assert_eq!(
+            listing(home.path()),
+            before,
+            "{what}: the plan changed nothing"
+        );
+        assert!(!theirs.exists(), "{what}: the plan ran a mise");
+        assert_eq!(plan, want, "{what}: the plan");
+        let done = both
+            .install_all(&gh(), &[], &mise)
+            .await
+            .map(|done| done.installed);
+        assert_eq!(done, want, "{what}: the install");
     }
 }

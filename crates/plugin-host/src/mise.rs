@@ -371,28 +371,73 @@ impl MiseInstaller {
         }
     }
 
-    /// The install's steps from the home on.
-    async fn place(&self, release: &MiseRelease) -> Result<PathBuf, Failure> {
+    /// What [`Self::install`] would answer before it asks the network, asked
+    /// without making or writing anything (no folder, no `.part`, no log
+    /// line): the same checks in the same order, by the same code. The
+    /// home's (`Write(NoHome)`); anything named `mise` at
+    /// `~/.local/bin/mise`, whatever it is (`Write(NotOurs)`); the folder's
+    /// rule for the home, then for `~/.local` and `~/.local/bin` when
+    /// something is there (`Write(OthersCanWrite(..))`, `Write(FileSystem)`
+    /// for one that is not a folder), each as the install answers it. A
+    /// folder that is not there passes: the install would make it, with mode
+    /// 0755, and the folders after it. Reads metadata only.
+    pub fn check_destination(&self) -> Result<(), MiseInstallError> {
+        let checked = || -> Result<(), Failure> {
+            let home = self.first_checks()?;
+            let local = home.join(".local");
+            for (dir, which) in [
+                (local.clone(), MiseFolder::Local),
+                (local.join("bin"), MiseFolder::Bin),
+            ] {
+                match std::fs::symlink_metadata(&dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    // As the install's `make_folder` of it would fail.
+                    Err(e) => return Err(Failure::io(&e, "folder")),
+                    Ok(_) => check_folder(&dir, which)?,
+                }
+            }
+            Ok(())
+        };
+        checked().map_err(|failure| failure.error)
+    }
+
+    /// The install's checks before it makes anything, which read only: the
+    /// home ([`Self::check_home`]), anything named `mise` at
+    /// `~/.local/bin/mise`, and the folder's rule for the home. The home,
+    /// when they pass.
+    fn first_checks(&self) -> Result<&Path, Failure> {
         let home = self.checked_home().ok_or(Failure::new(
             MiseInstallError::Write(WriteReason::NoHome),
             "home",
         ))?;
-        let local = home.join(".local");
-        let folder = local.join("bin");
-        let mise = folder.join("mise");
-        let not_ours = MiseInstallError::Write(WriteReason::NotOurs);
 
         // Anything named mise, whatever it is, is left exactly as it is.
         // Nothing in the folder is read but that one name.
-        match std::fs::symlink_metadata(&mise) {
+        match std::fs::symlink_metadata(home.join(".local").join("bin").join("mise")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(Failure::new(not_ours, "write")),
+            Ok(_) => {
+                return Err(Failure::new(
+                    MiseInstallError::Write(WriteReason::NotOurs),
+                    "write",
+                ))
+            }
             Err(e) => return Err(Failure::io(&e, "write")),
         }
 
         // Each folder on the way to mise, the home's own among them: another
         // user who could write one could swap what is in it.
         check_folder(home, MiseFolder::Home)?;
+        Ok(home)
+    }
+
+    /// The install's steps from the home on.
+    async fn place(&self, release: &MiseRelease) -> Result<PathBuf, Failure> {
+        let home = self.first_checks()?;
+        let local = home.join(".local");
+        let folder = local.join("bin");
+        let mise = folder.join("mise");
+        let not_ours = MiseInstallError::Write(WriteReason::NotOurs);
+
         for (dir, which) in [(&local, MiseFolder::Local), (&folder, MiseFolder::Bin)] {
             make_folder(dir).map_err(|e| Failure::io(&e, "folder"))?;
             check_folder(dir, which)?;

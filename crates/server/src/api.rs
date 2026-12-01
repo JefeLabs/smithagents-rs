@@ -780,10 +780,11 @@ async fn install_plugin_command(
 }
 
 /// What installing a built-in plugin's command would install now, in order,
-/// refused as the install is before it installs anything (the home's refusal
-/// too, 502 `mise_install_failed`). Installs, downloads and writes nothing,
-/// and takes no install lock. Not detached: it changes nothing a lost client
-/// would cut short.
+/// refused as the install is before it installs anything (and as it is
+/// before it would download mise: 502 `mise_install_failed`, its sentence
+/// naming why mise could not be written). Installs, downloads and writes
+/// nothing, and takes no install lock. Not detached: it changes nothing a
+/// lost client would cut short.
 async fn plugin_install_plan(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,
