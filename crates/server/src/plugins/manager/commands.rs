@@ -265,14 +265,7 @@ pub(super) async fn install(
         .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
-        Ok(done) => done
-            .installed
-            .into_iter()
-            .map(|item| InstallItem {
-                name: clean_message(&item.name),
-                ..item
-            })
-            .collect(),
+        Ok(done) => cleaned(done.installed),
         Err(e) => {
             let e = refusal(inner, e);
             // The error carries an exit status at most, never mise's output.
@@ -345,12 +338,18 @@ pub(super) async fn plan(
         .install_plan(decl, &inner.mise)
         .await
         .map_err(|e| refusal(inner, e))?;
-    let will_install = items
+    let will_install = cleaned(items);
+    Ok(InstallPlan { will_install })
+}
+
+/// `items`, each name cleaned as a label is: what an install answers and
+/// what its plan says, alike.
+fn cleaned(items: Vec<InstallItem>) -> Vec<InstallItem> {
+    items
         .into_iter()
         .map(|item| InstallItem {
             name: clean_message(&item.name),
             ..item
         })
-        .collect();
-    Ok(InstallPlan { will_install })
+        .collect()
 }

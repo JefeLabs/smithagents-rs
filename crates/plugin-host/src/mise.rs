@@ -23,13 +23,20 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(unix)]
 use crate::commands::effective_uid;
 use crate::commands::CHECK_ENV;
-use crate::commands::{command_at, first_version, is_trusted_dir};
+use crate::commands::{command_at, first_version, folder_is_trusted};
 use crate::http::USER_AGENT;
-use crate::secrets::{run_command, FirstLine, RunError, COMMAND_TIMEOUT};
+use crate::secrets::{run_command, FirstLine, MiseInstalls, RunError};
 
 /// The longest the download may take: the request, its redirects and the
 /// body.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The longest the proof's `mise --version` may run, where every other check
+/// has 10 s. The first run of a new program of 144 to 175 MB can take many
+/// seconds on macOS, which checks a new file on its first run, and a proof
+/// cut short removes a mise that works and says it does not run on this
+/// runtime. A mise that answers takes milliseconds, so the minute costs
+/// nothing then.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most redirects the download follows.
 const MAX_REDIRECTS: usize = 10;
 /// How long the proof waits before it is tried once more.
@@ -144,9 +151,9 @@ impl Unproved {
     }
 }
 
-/// Why mise was not installed. Each `Display` is a fixed sentence of the
-/// Global Constraints: nothing the server sent or mise printed, no path but
-/// `~/.local/bin`.
+/// Why mise was not installed. Each `Display` is a fixed sentence: it quotes
+/// nothing the server sent or mise printed, and names no path but
+/// `~/.local/bin` (and, to be removed, `~/.local/bin/mise`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MiseInstallError {
     /// This kind of machine has no row in the table. Never answered: the
@@ -294,9 +301,7 @@ impl MiseInstaller {
 
     /// `<home>/.local/bin/mise`; `None` without a home.
     pub fn destination(&self) -> Option<PathBuf> {
-        self.home
-            .as_ref()
-            .map(|home| home.join(".local").join("bin").join("mise"))
+        self.home.as_deref().map(mise_in)
     }
 
     /// `<base>/v<MISE_VERSION>/<file>` of this machine's release.
@@ -307,16 +312,10 @@ impl MiseInstaller {
     }
 
     /// The home's check, step 3 of [`Self::install`]: a home given, an
-    /// absolute path, a folder, owned by the daemon's effective user; else
-    /// `Write(NoHome)`. Reads metadata only.
-    pub fn check_home(&self) -> Result<(), MiseInstallError> {
-        match self.checked_home() {
-            Some(_) => Ok(()),
-            None => Err(MiseInstallError::Write(WriteReason::NoHome)),
-        }
-    }
-
-    /// The home, when [`Self::check_home`] passes.
+    /// absolute path, a folder, owned by the daemon's effective user. The
+    /// home when it passes; else `None`, which the install and
+    /// [`Self::check_destination`] answer `Write(NoHome)`. Reads metadata
+    /// only.
     fn checked_home(&self) -> Option<&Path> {
         // A relative one would be read against the daemon's working folder.
         let home = self.home.as_deref().filter(|home| home.is_absolute())?;
@@ -418,7 +417,7 @@ impl MiseInstaller {
     }
 
     /// The install's checks before it makes anything, which read only: the
-    /// home ([`Self::check_home`]), anything named `mise` at
+    /// home ([`Self::checked_home`]), anything named `mise` at
     /// `~/.local/bin/mise`, and the folder's rule for the home. The home,
     /// when they pass.
     fn first_checks(&self) -> Result<&Path, Failure> {
@@ -429,7 +428,7 @@ impl MiseInstaller {
 
         // Anything named mise, whatever it is, is left exactly as it is.
         // Nothing in the folder is read but that one name.
-        match std::fs::symlink_metadata(home.join(".local").join("bin").join("mise")) {
+        match std::fs::symlink_metadata(mise_in(home)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => {
                 return Err(Failure::new(
@@ -451,7 +450,7 @@ impl MiseInstaller {
         let home = self.first_checks()?;
         let local = home.join(".local");
         let folder = local.join("bin");
-        let mise = folder.join("mise");
+        let mise = mise_in(home);
         let not_ours = MiseInstallError::Write(WriteReason::NotOurs);
 
         for (dir, which) in [(&local, MiseFolder::Local), (&folder, MiseFolder::Bin)] {
@@ -490,7 +489,10 @@ impl MiseInstaller {
             part.placed();
         }
 
-        // What is run is the file that was verified, and only it is removed.
+        // What is run is the file that was verified, and only it is removed:
+        // each follows, by a moment, its check that the name is still that
+        // file, and in that moment the file could be swapped (the risk that
+        // remains, written below).
         #[cfg(unix)]
         let ours = || placed_is_ours(&mise, &part.id, effective_uid());
         #[cfg(not(unix))]
@@ -655,6 +657,12 @@ fn write_reason(e: &io::Error) -> WriteReason {
     }
 }
 
+/// `<home>/.local/bin/mise`: where mise goes in `home` ([`MISE_PLACE`]),
+/// built here alone.
+fn mise_in(home: &Path) -> PathBuf {
+    home.join(".local").join("bin").join("mise")
+}
+
 /// Whether `home` (links followed) is a folder `uid` owns: a daemon run as
 /// root under another user's `HOME` writes nothing into that user's home.
 #[cfg(unix)]
@@ -774,7 +782,7 @@ fn check_folder(folder: &Path, which: MiseFolder) -> Result<(), Failure> {
         let _ = meta;
         true
     };
-    if !owned || !is_trusted_dir(folder) {
+    if !owned || !folder_is_trusted(folder) {
         return Err(Failure::new(
             MiseInstallError::Write(WriteReason::OthersCanWrite(which)),
             "folder",
@@ -937,18 +945,19 @@ fn placed_is_ours(path: &Path, placed: &Placed) -> bool {
 /// `mise --version` of the placed file, with `MISE_DISABLE_UPDATE_WARNING=1`
 /// (so it neither asks the network for its releases nor prints update
 /// warnings) and the other variables every check gives ([`CHECK_ENV`]),
-/// its standard output's first line only: its first version must
-/// be `MISE_VERSION`. Else `Err`, with an I/O error's kind when it could not
-/// start or be followed. `ours` is asked again before it is tried once more
-/// ([`proved`]).
+/// for at most [`PROOF_TIMEOUT`], its standard output's first line only:
+/// its first version must be `MISE_VERSION`. Else `Err`, with an I/O error's
+/// kind when it could not start or be followed. `ours` is asked again
+/// before it is tried once more ([`proved`]).
 async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Unrun> {
     let run = || {
         run_command(
             command_at(mise, &["--version".to_string()]),
             &[],
             &CHECK_ENV,
-            COMMAND_TIMEOUT,
+            PROOF_TIMEOUT,
             FirstLine,
+            MiseInstalls::Never,
         )
     };
     proved(run, ours).await
@@ -1476,7 +1485,8 @@ mod tests {
         }
         let relative = relative.join(dir.path().strip_prefix("/").unwrap());
         assert!(relative.is_relative() && relative.is_dir());
-        let at = |home: &Path| MiseInstaller::loopback(1, Vec::new(), home.into()).check_home();
+        let at =
+            |home: &Path| MiseInstaller::loopback(1, Vec::new(), home.into()).check_destination();
         assert_eq!(at(dir.path()), Ok(()));
         assert_eq!(
             at(&relative),

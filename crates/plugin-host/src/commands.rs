@@ -22,7 +22,8 @@ use smithagents_plugin_protocol::CommandDecl;
 
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
-    run_command, Discard, FirstLine, OneLine, RunError, Secret, Stdout, COMMAND_TIMEOUT,
+    run_command, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
+    COMMAND_TIMEOUT,
 };
 
 /// Where mise's own installation is explained: the page `mise_missing`
@@ -37,8 +38,13 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// unless `MISE_NOT_FOUND_AUTO_INSTALL` is `false`. With these three, mise
 /// installs nothing, writes nothing (its state goes to a path that cannot
 /// exist) and asks the network nothing, and a shim still prints its
-/// program's version. An install's `mise use` is no check, and is not given
+/// program's version. The first, `MISE_NOT_FOUND_AUTO_INSTALL=false`, every
+/// program the host runs is given anyway ([`set_command_env`]), but an
+/// install's own `mise use`, which must install; the other two are a
+/// check's alone. An install's `mise use` is no check, and is given none of
 /// them.
+///
+/// [`set_command_env`]: crate::secrets::set_command_env
 pub(crate) const CHECK_ENV: [(&str, &str); 3] = [
     ("MISE_NOT_FOUND_AUTO_INSTALL", "false"),
     ("MISE_DISABLE_UPDATE_WARNING", "1"),
@@ -195,7 +201,8 @@ pub struct CommandRun<'a> {
     /// not need a repository, prefer a neutral directory.
     pub cwd: &'a Path,
     /// What the daemon's code sets for this run: it wins over the daemon's
-    /// own variables and over the secrets a manifest's `env` names.
+    /// own variables and over the secrets a manifest's `env` names, but not
+    /// over the `MISE_NOT_FOUND_AUTO_INSTALL=false` every run is given last.
     pub env: &'a [(&'a str, &'a str)],
     pub timeout: Duration,
 }
@@ -735,9 +742,16 @@ impl CommandFinder {
         // `secrets` is the declared layer and `run.env` the command's own:
         // `set_command_env` leaves out any `SMITHAGENTS_*` name in either, as
         // it does the daemon's.
-        run_command(cmd, secrets, run.env, run.timeout, stdout)
-            .await
-            .map_err(|e| run_error(e, Some(name)))
+        run_command(
+            cmd,
+            secrets,
+            run.env,
+            run.timeout,
+            stdout,
+            MiseInstalls::Never,
+        )
+        .await
+        .map_err(|e| run_error(e, Some(name)))
     }
 
     /// `<name> <args>` found as [`CommandFinder::find`] finds it (`NotFound`
@@ -756,6 +770,7 @@ impl CommandFinder {
             &[],
             COMMAND_TIMEOUT,
             FirstLine,
+            MiseInstalls::Never,
         )
         .await
         {
@@ -834,9 +849,12 @@ enum UseFailed {
 
 /// `<mise> use --global <spec>`, the one place an install runs it: from `/`,
 /// for at most 10 minutes, its output discarded, given no variable (an
-/// install is no check, so not [`CHECK_ENV`] either). A start or a follow
-/// that failed is logged with `step` (`node` or `command`) and the error's
-/// kind; each caller says what the failure means.
+/// install is no check, so not [`CHECK_ENV`] either) and, alone of every
+/// program the host runs, not `MISE_NOT_FOUND_AUTO_INSTALL=false`
+/// ([`MiseInstalls::Asked`]): a person asked for this install, which must
+/// install. A start or a follow that failed is logged with `step` (`node`
+/// or `command`) and the error's kind; each caller says what the failure
+/// means.
 async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), UseFailed> {
     let args = ["use".to_string(), "--global".to_string(), spec.to_string()];
     match run_command(
@@ -845,6 +863,7 @@ async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), 
         &[],
         INSTALL_TIMEOUT,
         Discard,
+        MiseInstalls::Asked,
     )
     .await
     {
@@ -874,6 +893,7 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
         &own,
         COMMAND_TIMEOUT,
         FirstLine,
+        MiseInstalls::Never,
     )
     .await
     .ok()
@@ -907,7 +927,7 @@ pub(crate) fn effective_uid() -> u32 {
 }
 
 #[cfg(unix)]
-pub(crate) fn is_trusted_dir(dir: &Path) -> bool {
+fn is_trusted_dir(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(dir)
         .is_ok_and(|meta| meta.is_dir() && dir_mode_ok(meta.mode(), meta.uid(), effective_uid()))
@@ -923,13 +943,19 @@ fn is_trusted_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn is_trusted_dir(dir: &Path) -> bool {
+fn is_trusted_dir(dir: &Path) -> bool {
     dir.is_dir()
 }
 
 #[cfg(not(unix))]
 fn is_trusted_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Whether the lookup's folder rule accepts `dir` (links followed), for the
+/// installer of mise, which holds each folder on the way to mise to it.
+pub(crate) fn folder_is_trusted(dir: &Path) -> bool {
+    is_trusted_dir(dir)
 }
 
 /// An override's file: a regular file (links followed) with an execute bit,

@@ -556,7 +556,7 @@ async fn a_home_that_is_not_there_is_no_home() {
             err.to_string(),
             "mise could not be written to ~/.local/bin (the daemon has no home folder); nothing was installed"
         );
-        assert_eq!(served.mise.check_home(), Err(err));
+        assert_eq!(served.mise.check_destination(), Err(err));
         assert_eq!(served.stand.paths(), Vec::<String>::new());
     }
     assert!(!not_there.exists());
@@ -911,4 +911,53 @@ async fn a_mise_that_does_not_run_and_cannot_be_removed_says_so() {
     assert_eq!(names_in(&folder), ["mise"]);
     assert!(logs.text().contains("proof=not_removed"), "{}", logs.text());
     drop(stand);
+}
+
+// The proof alone has a minute, where every other check has ten seconds: a
+// placed mise whose `--version` never answers is cut at sixty seconds of the
+// paused clock, then removed as one that does not run. The clock does not
+// move while a blocking task runs (tokio's documented rule): one holds it
+// still until the proof's run has written its mark, so neither the download
+// nor the run is cut by the clock before then, and the proof's limit, set
+// when the run started, is counted from there. The test does not wait the
+// minute.
+#[tokio::test(start_paused = true)]
+async fn the_proof_is_given_a_minute() {
+    let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let started = work.path().join("started");
+    // `exec`, so the process the limit kills is the one sleeping.
+    let bytes = format!("#!/bin/sh\n: > '{}'\nexec sleep 600\n", started.display()).into_bytes();
+    let file = bytes.clone();
+    let stand = StandIn::start(move |_| Reply::File(file.clone())).await;
+    let mise = MiseInstaller::loopback(stand.port, vec![release_of(&bytes)], home.path().into());
+    let mark = started.clone();
+    let hold = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !mark.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let real = Instant::now();
+    let began = tokio::time::Instant::now();
+
+    let err = mise.install().await.unwrap_err();
+
+    hold.await.unwrap();
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
+        "the paused clock advanced {waited:?}"
+    );
+    assert!(
+        real.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        real.elapsed()
+    );
+    assert!(started.exists(), "the proof never ran");
+    assert_eq!(err, MiseInstallError::Proof(Unproved::Removed));
+    assert_eq!(
+        err.to_string(),
+        "mise 2026.11.9 was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed"
+    );
+    assert_eq!(names_in(&bin(home.path())), Vec::<String>::new());
 }

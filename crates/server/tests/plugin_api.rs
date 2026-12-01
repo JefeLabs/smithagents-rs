@@ -897,20 +897,11 @@ fn release_of(bytes: &[u8]) -> MiseRelease {
     }
 }
 
-/// `command_app`'s plugins, with a finder of `dir` and the installer
+/// [`command_plugins`], with a finder of `dir` and the installer
 /// `MiseInstaller::loopback(port, vec![release_of(bytes)], home)`.
 async fn mise_app(dir: &Path, port: u16, bytes: &[u8], home: &Path) -> Fx {
-    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
     app(
-        |_gate| {
-            vec![
-                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
-                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
-                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
-                builtin(manifest("hinted", hinted), Arc::new(Fixture)),
-                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
-            ]
-        },
+        |_gate| command_plugins(),
         StaticSecrets(Default::default()),
         ManagerConfig {
             commands: CommandFinder::new(vec![dir.to_path_buf()]),
@@ -923,18 +914,21 @@ async fn mise_app(dir: &Path, port: u16, bytes: &[u8], home: &Path) -> Fx {
 
 /// Built-in plugins each needing one command, a built-in one with install hints
 /// but no mise spec, and an installed one declaring a command.
-async fn command_app(dir: &Path) -> Fx {
+fn command_plugins() -> Vec<LoadedPlugin> {
     let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+    vec![
+        builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
+        builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
+        builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
+        builtin(manifest("hinted", hinted), Arc::new(Fixture)),
+        loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
+    ]
+}
+
+/// [`command_plugins`], with a finder of `dir`.
+async fn command_app(dir: &Path) -> Fx {
     app(
-        |_gate| {
-            vec![
-                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
-                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
-                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
-                builtin(manifest("hinted", hinted), Arc::new(Fixture)),
-                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
-            ]
-        },
+        |_gate| command_plugins(),
         StaticSecrets(Default::default()),
         ManagerConfig {
             commands: CommandFinder::new(vec![dir.to_path_buf()]),

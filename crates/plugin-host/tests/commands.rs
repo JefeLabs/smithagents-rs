@@ -2271,6 +2271,71 @@ async fn an_install_s_mise_use_is_no_check_and_is_given_none_of_them() {
     );
 }
 
+// Not only a check: every program the host runs is given
+// `MISE_NOT_FOUND_AUTO_INSTALL=false`, over the run's own variables and
+// the declared ones, so that a command that is a mise shim never begins an
+// install on a run, a provider's run (a secrets provider's `gh auth token`
+// on a scheduled sync) or a secret's command. Only an install's own `mise
+// use` is not (`an_install_s_mise_use_is_no_check_and_is_given_none_of_them`,
+// `both_runs_of_mise_use_are_given_none_of_the_check_s_three`).
+#[tokio::test]
+async fn every_command_the_host_runs_is_told_mise_may_not_install() {
+    let (dir, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let seen = work.path().join("seen");
+    // Appends its first argument and the variable's value to `seen`.
+    let example = script(
+        dir.path(),
+        "example-cli",
+        &format!(
+            "printf '%s %s\\n' \"$1\" \"${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}\" >> '{}'\n\
+             echo example-value",
+            seen.display()
+        ),
+    );
+    let f = finder(&dir);
+    let declared = vec![(
+        "MISE_NOT_FOUND_AUTO_INSTALL".to_string(),
+        Secret::new("true"),
+    )];
+    let own = [("MISE_NOT_FOUND_AUTO_INSTALL", "true")];
+    let args = |word: &str| vec![word.to_string()];
+
+    let provider = args("provider");
+    f.run_provider(
+        "example-cli",
+        run_in(&provider, work.path(), &own),
+        &declared,
+    )
+    .await
+    .unwrap();
+    let secrets = args("secrets");
+    f.run_with_secrets(
+        "example-cli",
+        run_in(&secrets, work.path(), &own),
+        &declared,
+    )
+    .await
+    .unwrap();
+    let plain = args("run");
+    f.run("example-cli", run_in(&plain, work.path(), &[]))
+        .await
+        .unwrap();
+    let status = args("status");
+    f.run_status("example-cli", run_in(&status, work.path(), &own), &declared)
+        .await
+        .unwrap();
+    f.secret("example-cli", &args("secret")).await.unwrap();
+    secret_from_argv(&[example.display().to_string(), "argv".into()])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "provider false\nsecrets false\nrun false\nstatus false\nsecret false\nargv false\n",
+        "a caller's or a declared `true` does not win"
+    );
+}
+
 // ---------------------------------------------------------------- Node.js first for an npm: package
 
 /// A fake `node` that appends its arguments to `<dir>/node.log` and prints `prints`.

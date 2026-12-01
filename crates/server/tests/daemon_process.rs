@@ -2815,7 +2815,11 @@ fn every_cleared_environment_keeps_both_switches() {
     }
     let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
     let mut files = Vec::new();
-    for (group, parts) in [("crates", &["src", "tests"][..]), ("tools", &["src"][..])] {
+    for (group, parts) in [
+        ("crates", &["src", "tests"][..]),
+        ("tools", &["src", "tests"][..]),
+        ("plugins", &["src", "tests"][..]),
+    ] {
         for member in std::fs::read_dir(root.join(group)).unwrap() {
             let member = member.unwrap().path();
             for part in parts {
