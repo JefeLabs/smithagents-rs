@@ -86,6 +86,8 @@ struct Shared {
     answers: Mutex<HashMap<(String, String), Answer>>,
     /// While true, each `POST` is recorded and then held unanswered.
     holding: tokio::sync::watch::Sender<bool>,
+    /// While true, each `GET` is so: a plan that reads is held.
+    holding_reads: tokio::sync::watch::Sender<bool>,
 }
 
 /// A loopback server (axum on `127.0.0.1:0`) that records each request.
@@ -102,6 +104,7 @@ impl Server {
             seen: Mutex::new(Vec::new()),
             answers: Mutex::new(HashMap::new()),
             holding: tokio::sync::watch::channel(false).0,
+            holding_reads: tokio::sync::watch::channel(false).0,
         });
         let app = Router::new().fallback(answer).with_state(shared.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -160,6 +163,30 @@ impl Server {
         self.shared.holding.send_replace(false);
     }
 
+    /// From now on each `GET` is recorded and then held unanswered, until
+    /// [`Self::release_reads`].
+    fn hold_reads(&self) {
+        self.shared.holding_reads.send_replace(true);
+    }
+
+    fn release_reads(&self) {
+        self.shared.holding_reads.send_replace(false);
+    }
+
+    /// Until `n` `GET`s have come; at most 10 seconds.
+    async fn wait_for_reads(&self, n: usize) {
+        let reads = || self.methods().iter().filter(|m| *m == "GET").count();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while reads() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} of {n} GETs came",
+                reads()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Until `n` `POST`s have come; at most 10 seconds.
     async fn wait_for_posts(&self, n: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -198,8 +225,13 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
         body,
         authorization: authorization.clone(),
     });
-    if method == "POST" {
-        let mut holding = shared.holding.subscribe();
+    let hold = match method.as_str() {
+        "POST" => Some(&shared.holding),
+        "GET" => Some(&shared.holding_reads),
+        _ => None,
+    };
+    if let Some(hold) = hold {
+        let mut holding = hold.subscribe();
         // The sender lives as long as the server.
         let _ = holding.wait_for(|held| !held).await;
     }
@@ -3079,11 +3111,14 @@ async fn a_completion_that_fails_after_the_send_says_its_request_was_sent() {
 #[tokio::test]
 async fn a_plugin_turned_off_during_the_second_plan_sends_nothing() {
     let fx = fixture().await;
-    // `slow-note` plans for 300 ms, the second time too.
-    let run = fx.run_of("slow-note", "item-1").await;
+    // `checked-note` reads the service as it plans: its second plan is
+    // held there until the plugin is off.
+    let run = fx.run_of("checked-note", "item-1").await;
+    fx.server.hold_reads();
     fx.approve(&run).await.unwrap();
-    until_state(&fx, &run, RunState::Running).await;
+    fx.server.wait_for_reads(2).await;
     fx.manager.set_enabled("fixture", false).await.unwrap();
+    fx.server.release_reads();
     fx.manager.settle_runs().await;
     let ended = read(&fx, &run).await;
     assert_eq!(
@@ -3098,7 +3133,7 @@ async fn a_plugin_turned_off_during_the_second_plan_sends_nothing() {
     fx.manager.set_enabled("fixture", true).await.unwrap();
     assert!(
         !matches!(
-            fx.start("slow-note", &["item-1"], json!({"text": "again"}))
+            fx.start("checked-note", &["item-1"], json!({"text": "again"}))
                 .await,
             Err(ManagerError::ActionInProgress)
         ),

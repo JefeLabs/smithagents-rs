@@ -92,7 +92,7 @@ pub(super) fn carry_out_detached(inner: &Arc<Inner>, run: ActionRunId) {
 /// a cancel while it waited, a store that failed, or a panic (logged by the
 /// run's id only; the run is then left as it was last stored, which a
 /// restart ends).
-pub(super) async fn carry_out(inner: Arc<Inner>, run: ActionRunId, busy: Busy) {
+async fn carry_out(inner: Arc<Inner>, run: ActionRunId, busy: Busy) {
     let _busy = busy;
     if AssertUnwindSafe(carry(&inner, run))
         .catch_unwind()
@@ -161,6 +161,11 @@ async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunR
     }
     let plugin = inner.plugins.get(&record.run.plugin_id);
     let Some(plugin) = plugin.filter(|plugin| inner.usable(plugin)) else {
+        // Unusable because the daemon began to stop since it was asked
+        // above: left approved, as then.
+        if inner.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
         let turned_off = plugin.is_some_and(|plugin| !plugin.live().enabled);
         let error = if turned_off { TURNED_OFF } else { STOPPED };
         end(

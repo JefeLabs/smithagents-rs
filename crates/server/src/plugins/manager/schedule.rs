@@ -19,7 +19,7 @@ fn can_start(plugin: &Managed, live: &Live) -> bool {
 }
 
 /// Held plugins run only what `sync_now` asked for.
-fn held(live: &Live) -> bool {
+pub(super) fn held(live: &Live) -> bool {
     live.settings_error.is_some()
         || match &live.problem {
             None => false,

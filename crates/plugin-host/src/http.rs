@@ -184,12 +184,20 @@ fn dashed(name: &HeaderName) -> String {
     name.as_str().replace('_', "-")
 }
 
+/// `Accept-Encoding`, in either spelling ([`dashed`]): the daemon's send
+/// sets it itself (`identity`), so that an answer comes back as its masks
+/// can read it.
+fn accept_encoding(name: &HeaderName) -> bool {
+    dashed(name) == "accept-encoding"
+}
+
 /// The headers no request checked by `rules` may carry, as a plugin's
 /// header or as the one `auth` fills: a method override in every call,
 /// since it would make the method checked or shown not the one done; and in
-/// the daemon's send, a path override too.
+/// the daemon's send, a path override and an `Accept-Encoding` too.
 fn overrides(name: &HeaderName, rules: Rules) -> bool {
-    method_override(name) || (rules == Rules::Send && path_override(name))
+    method_override(name)
+        || (rules == Rules::Send && (path_override(name) || accept_encoding(name)))
 }
 
 /// Headers a plugin may not set itself: credentials (`Authorization`,

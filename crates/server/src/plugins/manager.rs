@@ -1424,7 +1424,7 @@ impl Inner {
     fn request_sync(&self, plugin: &Managed, kind: &str) {
         {
             let mut live = plugin.live();
-            let held = live.settings_error.is_some() || live.problem.is_some();
+            let held = schedule::held(&live);
             if !plugin.can_run() || !live.enabled || held || self.stopping.load(Ordering::SeqCst) {
                 return;
             }

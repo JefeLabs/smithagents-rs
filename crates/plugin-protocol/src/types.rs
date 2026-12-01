@@ -644,11 +644,16 @@ pub struct ActionOutcome {
 
 impl ActionOutcome {
     /// `url` when it is an absolute http or https address by `Item.url`'s
-    /// rule and at most 4 KiB.
+    /// rule, with no user name or password, and at most 4 KiB. A user name
+    /// makes an address read as one host and lead to another
+    /// (`https://good.example@other.example/` goes to `other.example`).
     pub fn web_url(&self) -> Option<&str> {
-        self.url
-            .as_deref()
-            .filter(|url| url.len() <= MAX_URL_BYTES && is_web_url(url))
+        self.url.as_deref().filter(|url| {
+            url.len() <= MAX_URL_BYTES
+                && is_web_url(url)
+                && url::Url::parse(url)
+                    .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
+        })
     }
 
     /// [`Self::web_url`] as a URL parser writes it out: percent-encoded, so

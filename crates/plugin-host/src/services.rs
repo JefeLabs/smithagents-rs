@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION};
 use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
     Auth, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
@@ -366,16 +366,19 @@ impl fmt::Debug for HostServices {
     }
 }
 
-/// The shortest value masked on its own in an answer to the daemon's send,
-/// in bytes: a shorter one is too likely to be ordinary text. The same
-/// number, for the same reason, as the daemon's masker of what an agent
-/// prints (`MIN_MASKED_BYTES` in the server's `secrets::mask`), which this
-/// crate cannot reach: the server depends on it, not it on the server.
+/// The shortest value masked in an answer to the daemon's send, in bytes,
+/// whatever it is (a named header's whole value included): a shorter one is
+/// too likely to be ordinary text, which masking would blank in the answer
+/// the plugin's completion reads. The same number, for the same reason, as
+/// the daemon's masker of what an agent prints (`MIN_MASKED_BYTES` in the
+/// server's `secrets::mask`), which this crate cannot reach: the server
+/// depends on it, not it on the server.
 const MIN_MASKED_BYTES: usize = 8;
 
 /// What the daemon's send replaces in an answer ([`SendHandle::http`]):
-/// the values the host added for the credential, longest first. It holds
-/// secret values, so it has no `Debug` and is never logged.
+/// the values the host added for the credential, each of
+/// [`MIN_MASKED_BYTES`] or more, once, longest first. It holds secret
+/// values, so it has no `Debug` and is never logged.
 #[derive(Default)]
 struct Masks(Vec<Vec<u8>>);
 
@@ -385,27 +388,30 @@ const MASK: &[u8] = b"[secret]";
 impl Masks {
     /// The masks of `header`, the credential's header as the host added it:
     /// its whole value; with `scheme` (`Bearer`, `Basic`), the value after
-    /// its first blank, at least [`MIN_MASKED_BYTES`]; and each of
-    /// `secrets` of at least [`MIN_MASKED_BYTES`].
+    /// its first blank; and each of `secrets`. Each only when it is
+    /// [`MIN_MASKED_BYTES`] or more ([`Self::of_values`]).
     fn of(header: &HeaderValue, scheme: bool, secrets: &[&Secret]) -> Masks {
         let whole = header.as_bytes();
         let after_scheme = scheme
             .then(|| whole.iter().position(|b| *b == b' '))
             .flatten()
-            .map(|blank| &whole[blank + 1..])
-            .filter(|rest| rest.len() >= MIN_MASKED_BYTES);
-        let own = secrets
-            .iter()
-            .map(|secret| secret.expose().as_bytes())
-            .filter(|value| value.len() >= MIN_MASKED_BYTES);
-        let mut masks: Vec<Vec<u8>> = std::iter::once(whole)
-            .chain(after_scheme)
-            .chain(own)
-            .filter(|value| !value.is_empty())
+            .map(|blank| &whole[blank + 1..]);
+        let own = secrets.iter().map(|secret| secret.expose().as_bytes());
+        Masks::of_values(std::iter::once(whole).chain(after_scheme).chain(own))
+    }
+
+    /// `values` that are [`MIN_MASKED_BYTES`] or more, each once, longest
+    /// first. Nothing shorter is masked on its own, so an empty value, which
+    /// would be found everywhere, is never searched for.
+    fn of_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Masks {
+        let mut masks: Vec<Vec<u8>> = values
+            .into_iter()
+            .filter(|value| value.len() >= MIN_MASKED_BYTES)
             .map(<[u8]>::to_vec)
             .collect();
-        // Longest first, so that a value inside another is not cut out of it.
-        masks.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        // Longest first, so that the first found where several begin is
+        // the one that covers the most; equal ones side by side, once.
+        masks.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         masks.dedup();
         Masks(masks)
     }
@@ -426,22 +432,28 @@ impl Masks {
         answer
     }
 
-    /// `bytes` read from the start: where a mask begins, the longest that
-    /// does is replaced and the reading goes on after it.
+    /// `bytes` with the union of every occurrence of every mask replaced:
+    /// each is found wherever it begins, inside another occurrence or
+    /// overlapping one included, and each run of bytes they cover together
+    /// becomes one `[secret]`. So no part of a value is left beside the
+    /// mark, however its occurrences overlap.
     fn masked(&self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(bytes.len());
-        let mut at = 0;
-        while at < bytes.len() {
+        // Where the bytes covered so far end; nothing at or after it is.
+        let mut end = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
             let rest = &bytes[at..];
+            // Longest first: the first that begins here covers the most.
             match self.0.iter().find(|mask| rest.starts_with(mask)) {
                 Some(mask) => {
-                    out.extend_from_slice(MASK);
-                    at += mask.len();
+                    // A run begins here, unless the byte before is covered.
+                    if at == 0 || at > end {
+                        out.extend_from_slice(MASK);
+                    }
+                    end = end.max(at + mask.len());
                 }
-                None => {
-                    out.push(bytes[at]);
-                    at += 1;
-                }
+                None if at >= end => out.push(byte),
+                None => {}
             }
         }
         out
@@ -505,7 +517,8 @@ impl Call {
     }
 
     /// The daemon's send ([`SendHandle::http`]): every step of
-    /// [`Self::http`], in its order, and then the answer masked
+    /// [`Self::http`], in its order, with `Accept-Encoding: identity`; and
+    /// then the answer without an encoded body ([`unencoded`]) and masked
     /// ([`Masks`]) before anything else is given it.
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let services = &*self.services;
@@ -532,10 +545,28 @@ impl Call {
             headers.insert(name, value);
             masks = added;
         }
+        // An answer the masks can read: a plan may not ask for another
+        // encoding (the send's rules refuse its own `Accept-Encoding`).
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let answer =
             http::send(&services.client, policy, method, target.url, headers, body).await?;
-        Ok(masks.applied(answer))
+        Ok(masks.applied(unencoded(answer)))
     }
+}
+
+/// `answer`, its body dropped when a `Content-Encoding` it has is anything
+/// but `identity` (in any case, white space around it aside): the masks
+/// cannot see inside an encoded body, so none is handed on. Its status and
+/// headers are kept.
+fn unencoded(mut answer: HttpResponse) -> HttpResponse {
+    let encoded = answer.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    if encoded {
+        answer.body = Vec::new();
+    }
+    answer
 }
 
 impl SendHandle {
@@ -546,28 +577,40 @@ impl SendHandle {
     ///
     /// The answer comes back with what the host added for the credential
     /// masked, so that nothing given the answer (the daemon, the plugin's
-    /// completion, a run's error or outcome, an event, the log) ever holds
-    /// it, whatever the service echoes: each exact occurrence, the longest
-    /// first, in the body (as bytes, UTF-8 or not) and in every header's
-    /// value, becomes `[secret]`, of
+    /// completion, and through it a run's error or outcome, an event, the
+    /// plugin's own status, the log) ever holds it, whatever the service
+    /// echoes. Every occurrence, overlapping ones included, in the body (as
+    /// bytes, UTF-8 or not) and in every header's value, is found, and each
+    /// run of bytes they cover together becomes one `[secret]`, of each of
+    /// these that is 8 bytes or more:
     ///
     /// - the whole value of the header the host added (`Bearer <token>`,
     ///   `Basic <base64>`, or a named header's value);
     /// - that value without its scheme word, for `Bearer` and `Basic` (the
-    ///   token alone, or the base64 alone), when it is 8 bytes or more;
-    /// - each secret's own value the credential used, when it is 8 bytes
-    ///   or more (a shorter one is too likely to be ordinary text).
+    ///   token alone, or the base64 alone);
+    /// - each secret's own value the credential used.
     ///
-    /// The body is masked whole, as the bytes read, after the last of them
-    /// came; the status and the rest of the answer are left as they came.
-    /// Every answer of the send is masked, a 4xx or 5xx as well as a 2xx, so
-    /// whatever reaches the plugin's completion is masked.
+    /// Nothing shorter than 8 bytes is masked on its own, a named header's
+    /// whole value included: so short a value is too likely to be ordinary
+    /// text, which masking would blank in the answer the completion reads.
+    ///
+    /// The host asks for an answer that is not encoded
+    /// (`Accept-Encoding: identity`, which a plan may not set itself), and
+    /// an answer whose `Content-Encoding` is anything but `identity` comes
+    /// back with no body, its headers masked and kept: the masks cannot see
+    /// inside an encoded body. The body is masked whole, as the bytes read,
+    /// after the last of them came; the status and the rest of the answer
+    /// are left as they came. Every answer of the send is masked, a 4xx or
+    /// 5xx as well as a 2xx, so whatever reaches the plugin's completion is
+    /// masked.
     ///
     /// What it leaves open:
-    /// - an echo the service encodes (percent-encoded, escaped in JSON, the
-    ///   token in base64) or gives only a part of is not recognised;
-    /// - a secret shorter than 8 bytes is masked only inside the whole
-    ///   header value, never on its own (a `Basic` user name can be);
+    /// - an echo the service transforms (percent-encoded, escaped in JSON,
+    ///   in another case, the token in base64) or gives only a part of is
+    ///   not recognised;
+    /// - a value shorter than 8 bytes is never masked on its own: a short
+    ///   token only inside `Bearer <token>`, and a named header's value of 7
+    ///   bytes or fewer not at all (a `Basic` user name can be short too);
     /// - a plugin's own calls ([`CallHandle::http`]: a plan's and a
     ///   completion's reads, as a sync's) add no mask to their answers;
     /// - a secret's value a plugin is given by another road is not this
@@ -694,6 +737,67 @@ mod tests {
             masks.masked(b"Bearer 7-bytes and 7-bytes"),
             b"[secret] and 7-bytes"
         );
+    }
+
+    #[test]
+    fn overlapping_occurrences_are_masked_whole() {
+        // A periodic token echoed overlapping itself: found at 0 and at 4,
+        // so all 15 bytes are covered, and none is left beside the mark.
+        let header = HeaderValue::from_static("Bearer 5ec-5ec-5ec");
+        let token = Secret::new("5ec-5ec-5ec");
+        let masks = Masks::of(&header, true, &[&token]);
+        assert_eq!(masks.masked(b"<5ec-5ec-5ec-5ec>"), b"<[secret]>");
+        // A user whose end is the password's beginning, echoed joined.
+        let (user, password) = (
+            Secret::new("usr-shared-tail"),
+            Secret::new("shared-tail-pw"),
+        );
+        let header = HeaderValue::from_static("Basic dXNyLXNoYXJlZC10YWlsOnNoYXJlZC10YWlsLXB3");
+        let masks = Masks::of(&header, true, &[&user, &password]);
+        assert_eq!(masks.masked(b"is usr-shared-tail-pw."), b"is [secret].");
+        // Two occurrences side by side are one run, and one mark; apart,
+        // one mark each.
+        assert_eq!(
+            masks.masked(b"usr-shared-tailusr-shared-tail usr-shared-tail"),
+            b"[secret] [secret]"
+        );
+    }
+
+    #[test]
+    fn nothing_shorter_than_8_bytes_is_masked_and_nothing_empty_is_searched_for() {
+        // A named header's value of 1 byte, and one that is empty: neither
+        // is a mask, so an answer holding them comes back as it was.
+        for value in ["1", ""] {
+            let header = HeaderValue::from_str(value).unwrap();
+            let secret = Secret::new(value);
+            let masks = Masks::of(&header, false, &[&secret]);
+            assert!(masks.0.is_empty(), "{value:?}");
+            assert_eq!(masks.masked(b"status 1 of 1"), b"status 1 of 1");
+        }
+        // Eight bytes is masked.
+        let header = HeaderValue::from_static("8-bytes!");
+        let masks = Masks::of(&header, false, &[&Secret::new("8-bytes!")]);
+        assert_eq!(masks.masked(b"a 8-bytes! b"), b"a [secret] b");
+    }
+
+    #[test]
+    fn an_encoded_answer_keeps_its_headers_and_no_body() {
+        let answer = |encoding: Option<&str>| HttpResponse {
+            status: 200,
+            headers: encoding
+                .map(|e| ("content-encoding".to_owned(), e.to_owned()))
+                .into_iter()
+                .collect(),
+            body: b"body".to_vec(),
+        };
+        for kept in [None, Some("identity"), Some(" Identity ")] {
+            assert_eq!(unencoded(answer(kept)).body, b"body", "{kept:?}");
+        }
+        for dropped in ["gzip", "br", "identity, gzip", ""] {
+            let given = unencoded(answer(Some(dropped)));
+            assert!(given.body.is_empty(), "{dropped:?}");
+            assert_eq!(given.header("content-encoding"), Some(dropped));
+        }
     }
 
     #[test]

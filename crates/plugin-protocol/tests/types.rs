@@ -592,8 +592,14 @@ fn an_outcomes_url_is_given_only_as_a_bounded_web_address() {
         "https://a.example/ b",
         "https://a.example/\n",
         too_long.as_str(),
+        // A user name or a password: it reads as one host and leads to
+        // another.
+        "https://good.example@other.example/",
+        "https://user:pa55@a.example/",
+        "https://:pa55@a.example/",
     ] {
         assert_eq!(outcome(Some(bad)).web_url(), None, "{bad}");
+        assert_eq!(outcome(Some(bad)).kept_url(), None, "{bad}");
     }
 }
 

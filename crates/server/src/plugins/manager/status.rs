@@ -2,7 +2,7 @@
 //! declares (tools, icons, views, typed fields, actions), in the wire types
 //! of `smithagents_core::plugin` and `smithagents_core::action`.
 
-use smithagents_core::action::{ActionInfo, AppliesToInfo, InputInfo};
+use smithagents_core::action::{ActionInfo, AppliesToInfo, InputInfo, MAX_MESSAGE_BYTES};
 use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, MissingCommand, PluginState, PluginStatus,
     ResourceStatus, RoleInfo, ShapeInfo, SortInfo, ToolInfo, ViewInfo, Vocabulary,
@@ -15,9 +15,6 @@ use smithagents_plugin_protocol::{
 
 use super::{commands, Inner, Live, Managed, Problem, ShownIcon, UNREADABLE_STATE};
 use crate::plugins::{settings, Origin};
-
-/// Messages shown to users are at most this long.
-const MAX_MESSAGE_BYTES: usize = 1024;
 
 /// Text from a plugin, a guest or an error, made fit for an API response, an
 /// event or a log: one [`line`], each hidden character

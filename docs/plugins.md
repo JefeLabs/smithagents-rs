@@ -170,8 +170,9 @@ action ([runs and approval](#actions)), but no route starts one yet.
 - `complete_action` gets the request, the plan and the answers to the
   plan's requests, in order. It answers an `ActionOutcome`: a `message`, a
   `url` that is shown only when it is an absolute `http` or `https` address
-  of at most 4 KiB (`ActionOutcome::web_url`), and `sync`, the resource
-  kinds the run changed.
+  of at most 4 KiB with no user name or password, which would make it read
+  as one host and lead to another (`ActionOutcome::web_url`), and `sync`,
+  the resource kinds the run changed.
 - During either call a plugin may only read, as during a sync: what
   changes anything is in the plan, for the daemon to send once approved.
 - Two errors are an action's: `Refused` (the service or the plugin will
@@ -919,16 +920,26 @@ open = proposed, running, or conflict that awaits a decision
   handed to the service`, never cut (the words before it are). Every error
   and message is one line of at most 1 KiB. What a service answered
   reaches the run only as the plugin's completion words it: the daemon's
-  own sentences name a status, never an answer's body. And before anything is given an answer to the send, the
-  host replaces in its body and in each of its headers' values what it
-  added for the credential with `[secret]`: the header's whole value, the
-  token or the base64 alone without `Bearer` or `Basic`, and each secret's
-  own value of 8 bytes or more. So a service that echoes the credential
-  cannot put it in a run, an event or the log, even through a completion
-  that quotes the answer. A shorter value is masked only inside the whole
-  header value, and a value the service gives back transformed (in another
-  encoding, a part of it, or the token in base64) is not recognised. A
-  plugin's own calls (a sync, a plan's and a completion's reads) are
+  own sentences name a status, never an answer's body. And before anything
+  is given an answer to the send, the host replaces in its body and in
+  each of its headers' values what it added for the credential with
+  `[secret]`: the header's whole value, the token or the base64 alone
+  without `Bearer` or `Basic`, and each secret's own value, each when it
+  is 8 bytes or more. Every occurrence is found, overlapping ones
+  included, and each run of bytes they cover together becomes one
+  `[secret]`. So a service that echoes the credential cannot put it in a
+  run, an event, the plugin's status or the log, even through a
+  completion that quotes the answer. Nothing shorter than 8 bytes is
+  masked on its own, a named header's whole value included (a short
+  token only inside `Bearer <token>`): so short a value is too likely to
+  be ordinary text, which masking would blank in the answer the
+  completion reads. The send asks for an answer that is not encoded
+  (`Accept-Encoding: identity`; a plan may not set that header itself),
+  and an answer whose `Content-Encoding` is anything but `identity` is
+  handed on with its headers and no body, since the host cannot see
+  inside it. A value the service gives back transformed (escaped, in
+  another case, a part of it, or the token in base64) is not recognised.
+  A plugin's own calls (a sync, a plan's and a completion's reads) are
   given their answers as they came.
 - **Syncs asked for.** After any run that handed a request to the service,
   whatever its ending, a sync of the run's resource is asked for; after
@@ -1327,9 +1338,9 @@ manifest, setting or environment variable relaxes them.
   [actions](#actions).)
 - A plugin may not set `Authorization`, `Cookie`, `Host`, `Proxy-*`,
   `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`,
-  `Upgrade` or `Keep-Alive`, nor, during a sync, a method-override header
-  (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`). The
-  credential header comes only from `auth`.
+  `Upgrade` or `Keep-Alive`, nor, in any call and in the daemon's send, a
+  method-override header (`X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`). The credential header comes only from `auth`.
 - No OS proxy settings, no cookie store.
 - At most 50 requests per call; 30 seconds per request; response bodies at
   most 5 MiB; request bodies at most 1 MiB.
@@ -1356,7 +1367,7 @@ request may do depends on the call it is made in:
 | A sync | `GET`, `HEAD` | none | the method overrides |
 | A plan (`plan_action`) | `GET`, `HEAD` | none | the method overrides |
 | A completion (`complete_action`) | `GET`, `HEAD` | none | the method overrides |
-| The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL` |
+| The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL`, `Accept-Encoding` |
 
 A plugin's own calls only read: what changes anything goes in a plan, and
 only the daemon sends a plan, once a person has approved it (no route
@@ -1367,10 +1378,12 @@ no call into a plugin takes it. The method overrides (`X-HTTP-Method-Override`,
 method checked and shown would not be the one done. `X-Original-URL` and
 `X-Rewrite-URL`, which make some servers act on another path than the
 URL's, are refused in the send, so that the path a person approves is the
-one acted on. Each is refused also spelled with `_` for `-`
-(`x_original_url`), which some servers read the same, as a plugin's header
-and as the header an `Auth::Header` fills, with the sentences the others
-have (`a plugin may not set the x-rewrite-url header`,
+one acted on. `Accept-Encoding` is refused in the send too: the send sets
+it itself, to `identity`, so that an answer comes back as the host can
+mask it ([actions](#actions)). Each is refused also spelled with `_` for
+`-` (`x_original_url`), which some servers read the same, as a plugin's
+header and as the header an `Auth::Header` fills, with the sentences the
+others have (`a plugin may not set the x-rewrite-url header`,
 `auth may not set the x-rewrite-url header`). Every other rule above holds
 in every call; the request budget (50) is per call, and so is the log's:
 what a plugin logs during an action's call is cleaned and bounded as a

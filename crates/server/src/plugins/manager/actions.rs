@@ -278,7 +278,7 @@ impl PluginManager {
 
     /// Approves `run`, naming `plan_digest`, the digest of the plan its
     /// approver was shown, and carries it out once one of its plugin's four
-    /// places is free ([`carry::carry_out`]).
+    /// places is free ([`carry::carry_out_detached`]).
     ///
     /// Refused, in this order, with nothing approved: no such run
     /// (`UnknownRun`); a run that does not await a decision
@@ -703,7 +703,9 @@ fn hold_plan(record: &mut RunRecord, shown: RunPlan, send: PlanToSend, digest: S
 /// `record`, or, when a member of it is over a bound of what is stored, the
 /// run failed with no plan and a sentence that names the member: a slip of
 /// the daemon's, which bounds every text as it makes a run, and so logged
-/// as an error, naming the member and no text of the run.
+/// as an error, naming the member and no text of the run. Its history is
+/// kept (a conflict's tells that it was approved and started), unless the
+/// history is the member over its bound.
 fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
     let Some(member) = record.over_bound() else {
         return record;
@@ -713,7 +715,9 @@ fn within_bounds(mut record: RunRecord, at: DateTime<Utc>) -> RunRecord {
     record.plan = None;
     run.plan = None;
     run.plan_digest = None;
-    run.history.clear();
+    if member == "history" {
+        run.history.clear();
+    }
     let error = clean_message(&format!(
         "the daemon could not keep this run ({member} over its bound); nothing was sent"
     ));
@@ -930,11 +934,57 @@ mod tests {
             Some("the daemon could not keep this run (summary over its bound); nothing was sent")
         );
         assert_eq!((&kept.run.plan, &kept.plan), (&None, &None));
+        assert_eq!(
+            steps_of(&kept.run),
+            [StepKind::Proposed, StepKind::Failed],
+            "its history kept"
+        );
         let store = Store::open_in_memory().await.unwrap();
         store
             .insert_action_runs(std::slice::from_ref(&kept))
             .await
             .unwrap();
+    }
+
+    fn steps_of(run: &ActionRun) -> Vec<StepKind> {
+        run.history.iter().map(|s| s.kind).collect()
+    }
+
+    #[test]
+    fn a_conflict_over_a_bound_keeps_its_history_and_only_a_history_over_its_own_is_cleared() {
+        let (decl, item, inputs) = (note(), item(), json!({"text": "hi"}));
+        let at: DateTime<Utc> = "2026-11-30T09:02:00Z".parse().unwrap();
+        // A run approved and started whose plan asked for again is over a
+        // bound, as the conflict path keeps one.
+        let (shown, send) = shown_and_sent();
+        let mut record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
+        record_approval(&mut record.run, at);
+        step(&mut record.run, StepKind::Running, at);
+        end(&mut record.run, RunState::Conflict, None, at);
+        let RunPlan::Requests { summary, .. } = record.run.plan.as_mut().unwrap() else {
+            unreachable!()
+        };
+        *summary = "s".repeat(MAX_LINE_CHARS + 1);
+        let kept = within_bounds(record, at);
+        assert_eq!(kept.run.state, RunState::Failed);
+        assert_eq!(
+            steps_of(&kept.run),
+            [
+                StepKind::Proposed,
+                StepKind::Approved,
+                StepKind::Running,
+                StepKind::Conflict,
+                StepKind::Failed
+            ]
+        );
+        // A history over its bound, which only a run made by hand can hold.
+        let (shown, send) = shown_and_sent();
+        let mut record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
+        record.run.history = vec![record.run.history[0].clone(); MAX_HISTORY + 1];
+        assert_eq!(record.over_bound(), Some("history"));
+        let kept = within_bounds(record, at);
+        assert_eq!(steps_of(&kept.run), [StepKind::Failed]);
+        assert_eq!(kept.over_bound(), None);
     }
 
     #[test]
