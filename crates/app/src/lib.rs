@@ -25,6 +25,7 @@ pub mod link;
 pub mod model;
 pub mod plugins_model;
 pub mod record_actions_vm;
+pub mod remote_runner;
 pub mod secrets_vm;
 pub mod settings;
 pub mod shell;
@@ -40,6 +41,7 @@ pub mod views;
 pub mod workspace_vm;
 pub mod workspaces;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,10 +52,10 @@ use gpui_kit::{
 };
 use smithagents_capture::XcapCapturer;
 use smithagents_center_host::CenterTabHost;
-use smithagents_client::remote::SshRemote;
+use smithagents_client::remote::{BundleRoots, Remote, SshRemote};
 
 use crate::app_lock::AppLock;
-use crate::app_root::{AppRoot, AppRootOptions, ShellFactory};
+use crate::app_root::{AppRoot, AppRootOptions, RemoteOptions, ShellFactory};
 use crate::app_state::AppStateStore;
 use crate::assets::AppAssets;
 use crate::feedback::draft::DraftStore;
@@ -64,10 +66,14 @@ use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
 use crate::workspace_vm::runtime_in_sentence;
-use crate::workspaces::{Place, Workspace};
+use crate::workspaces::{Place, SshRuntime, Workspace};
 
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
+
+/// The variable that names the folder of the daemon's bundles for other kinds
+/// of machine (`<os>-<arch>/` in it), in place of `<app home>/daemons`.
+pub const DAEMONS_DIR_ENV: &str = "SMITHAGENTS_DAEMONS_DIR";
 
 /// What the app runs with. `host-desktop` builds it from the process's
 /// environment; tests pass their own.
@@ -134,6 +140,26 @@ pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> S
     }
 }
 
+/// How the root reaches another machine. `remotes`:
+/// `SshRemote::new(ssh.remote_config(&app.ssh_program))`; `bundles`:
+/// `BundleRoots::for_app(&app.app_home, <daemon_bin canonicalised, as given
+/// when that fails>, daemons_dir_env)` (S14: a link to the daemon names the
+/// folder it is in). `run` passes `std::env::var_os(DAEMONS_DIR_ENV)`;
+/// nothing else reads it.
+pub fn remote_options(app: &AppConfig, daemons_dir_env: Option<OsString>) -> RemoteOptions {
+    let ssh_program = app.ssh_program.clone();
+    let daemon_bin = app
+        .daemon_bin
+        .canonicalize()
+        .unwrap_or_else(|_| app.daemon_bin.clone());
+    RemoteOptions {
+        remotes: Box::new(move |ssh: &SshRuntime| {
+            Arc::new(SshRemote::new(ssh.remote_config(&ssh_program))) as Arc<dyn Remote>
+        }),
+        bundles: BundleRoots::for_app(&app.app_home, &daemon_bin, daemons_dir_env),
+    }
+}
+
 /// Runs the app until it quits; never returns.
 ///
 /// `app` says where the app keeps its files (the list of Workspaces, and
@@ -166,6 +192,8 @@ pub fn run(
     // Held to the end of `run`, which is the end of the process.
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
+    // The one read of it.
+    let daemons_dir_env = std::env::var_os(DAEMONS_DIR_ENV);
     gpui_kit::application()
         // The whole icon catalog; an icon it does not have draws blank.
         .with_assets(AppAssets)
@@ -179,7 +207,9 @@ pub fn run(
             quit_on_termination_signals(cx);
             // The shell applies the saved theme as it opens, before the first
             // frame (the Kit's forced light default never paints).
-            if let Err(e) = open_main_window(app, list_read_only, Box::new(tab_host), cx) {
+            if let Err(e) =
+                open_main_window(app, list_read_only, daemons_dir_env, Box::new(tab_host), cx)
+            {
                 eprintln!("smithagents: cannot open the main window: {e:#}");
                 std::process::exit(1);
             }
@@ -195,6 +225,7 @@ pub fn run(
 fn open_main_window(
     app: AppConfig,
     list_read_only: bool,
+    daemons_dir_env: Option<OsString>,
     tab_host: TabHostFactory,
     cx: &mut App,
 ) -> gpui_kit::Result<()> {
@@ -222,6 +253,7 @@ fn open_main_window(
         ),
     };
     let options = main_window_options(Some(window_bounds), display_id);
+    let remote = remote_options(&app, daemons_dir_env);
     let shells: ShellFactory = Box::new(move |workspace, folder| {
         let mut options = shell_options(&app, workspace, folder);
         options.page_origin = Some(page_origin.clone());
@@ -241,6 +273,7 @@ fn open_main_window(
                     tab_host: Some(tab_host),
                     shells,
                     list_read_only,
+                    remote,
                 },
                 window,
                 cx,

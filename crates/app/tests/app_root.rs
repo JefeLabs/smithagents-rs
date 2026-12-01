@@ -28,8 +28,8 @@ use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
 use common::remote::{FakeRemote, READY_PATIENCE};
 use common::root::{
-    engine_on, offline_shells, offline_shells_asked, offline_shells_with_tools, open_root,
-    open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
+    engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_tools,
+    open_root, open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
 };
 use common::secrets::design_overview;
 use common::tools::{github_status, github_tools, item, page};
@@ -214,6 +214,7 @@ fn open(cx: &mut TestAppContext, home: &Path, agents: Vec<Agent>) -> Opened {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
     );
     frame(cx, window);
@@ -284,6 +285,7 @@ fn open_listed_with(cx: &mut TestAppContext, home: &Path, list_read_only: bool) 
             tab_host: Some(tab_host),
             shells,
             list_read_only,
+            remote: no_remote(home),
         },
     );
     frame(cx, window);
@@ -352,6 +354,7 @@ fn the_root_builds_the_engine_once_and_one_shell_on_it(cx: &mut TestAppContext) 
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&app_home),
         },
     );
     frame(cx, window);
@@ -455,6 +458,7 @@ fn an_engine_that_cannot_attach_is_said_in_the_status_bar(cx: &mut TestAppContex
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home.path()),
         },
     );
     assert_eq!(
@@ -523,6 +527,7 @@ fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells: missing_daemon_shells(&home),
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     assert_eq!(open_id(cx, &root), studio());
@@ -568,6 +573,7 @@ fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
@@ -595,6 +601,7 @@ fn a_last_opened_that_is_gone_opens_local(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
@@ -653,6 +660,7 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     assert_eq!(
@@ -745,6 +753,7 @@ fn switching_drops_the_first_shell_and_stops_its_link(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells: missing_daemon_shells(&home),
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -1036,6 +1045,7 @@ fn open_two_with_tools(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltTo
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
     );
     frame(cx, window);
@@ -1282,6 +1292,7 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -1340,6 +1351,7 @@ fn a_switch_takes_the_old_shells_pictures_out_of_the_atlas(cx: &mut TestAppConte
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -1401,6 +1413,7 @@ fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContex
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     // Tall enough for the whole Submit screen.
@@ -1531,6 +1544,7 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     // The list's file becomes a folder holding a file: no save can replace it.
@@ -2064,6 +2078,7 @@ fn open_on_an_intent_draft(
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
     );
     activate(cx, window);
@@ -2172,6 +2187,7 @@ fn the_page_does_not_open_over_the_annotator(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     activate(cx, window);
@@ -2814,6 +2830,7 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     activate(cx, window);
@@ -4354,6 +4371,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     let native = dark_native();
@@ -4476,6 +4494,7 @@ fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     activate(cx, window);
@@ -4953,6 +4972,7 @@ fn open_tall(
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
         (1200., 1600.),
     );
@@ -5029,6 +5049,7 @@ fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext)
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -5649,6 +5670,7 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -5808,6 +5830,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -5956,6 +5979,7 @@ fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppC
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (1200., 560.),
     );
@@ -6003,6 +6027,7 @@ fn the_forms_choices_take_the_arrow_keys(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (1200., 760.),
     );
@@ -6070,6 +6095,7 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (1200., 760.),
     );
@@ -6150,6 +6176,7 @@ fn open_ssh_form_at_the_apps_size(cx: &mut TestAppContext, home: &Path) -> Windo
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
         (1200., 760.),
     );
@@ -6378,6 +6405,7 @@ fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppCon
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -7306,6 +7334,7 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
     );
     frame(cx, window);
@@ -7476,6 +7505,7 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (
             f32::from(MIN_WINDOW_SIZE.width),
@@ -8506,6 +8536,7 @@ fn open_far_failing(
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home),
         },
         (1200., 1600.),
     );

@@ -1,0 +1,248 @@
+//! The runner of the page's operations over SSH, and the seams the page is
+//! built from: how a failure on the way to another machine is logged, and
+//! where the daemon's bundles are found. Plain tests: no window, no `ssh`,
+//! nothing reaches another machine.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+
+use futures::channel::oneshot;
+use futures::executor::block_on;
+use smithagents_app::link::logged_remote_error;
+use smithagents_app::remote_runner::RemoteRunner;
+use smithagents_app::{remote_options, AppConfig};
+use smithagents_client::remote::RemoteError;
+use smithagents_core::daemon::DaemonVersion;
+
+#[test]
+fn a_works_answer_comes_back() {
+    let runner = RemoteRunner::start();
+    assert_eq!(block_on(runner.run(Box::pin(async { 7 }))), Some(7));
+}
+
+#[test]
+fn a_work_that_panics_answers_none() {
+    let runner = RemoteRunner::start();
+    assert_eq!(
+        block_on(runner.run(Box::pin(async { panic!("boom") }))),
+        None::<u8>
+    );
+    assert_eq!(
+        block_on(runner.run(Box::pin(async { 7 }))),
+        Some(7),
+        "it runs on"
+    );
+}
+
+/// Sets its flag when it is dropped.
+struct Guard(Arc<AtomicBool>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+#[test]
+fn dropping_the_runner_ends_what_runs() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Guard(dropped.clone());
+    let (started, under_way) = oneshot::channel();
+    let runner = RemoteRunner::start();
+    let answer = runner.run(Box::pin(async move {
+        let _guard = guard;
+        let _ = started.send(());
+        std::future::pending::<u8>().await
+    }));
+    // The work is under way before the runner goes: what is cancelled is a
+    // work that runs, not one never polled.
+    block_on(under_way).expect("the work started");
+    assert!(!dropped.load(SeqCst));
+    drop(runner);
+    assert!(
+        dropped.load(SeqCst),
+        "its thread was joined: the guard went before drop returned"
+    );
+    assert_eq!(block_on(answer), None);
+}
+
+/// A line `ssh` prints, which names a user and a host.
+const SSH_LINE: &str = "dev@logged-host.example: Permission denied (publickey).";
+
+fn version() -> DaemonVersion {
+    DaemonVersion {
+        version: "9.9.9-logged-version".into(),
+        protocol: 99,
+    }
+}
+
+/// Every variant of `RemoteError`, each field holding "logged-" or a number.
+fn every_variant() -> Vec<RemoteError> {
+    vec![
+        RemoteError::SshMissing,
+        RemoteError::SshFailed {
+            last_line: SSH_LINE.into(),
+        },
+        RemoteError::SshTimedOut,
+        RemoteError::NoCheck,
+        RemoteError::NotInstalled,
+        RemoteError::Unusable,
+        RemoteError::Older {
+            running: version(),
+            needed: version(),
+        },
+        RemoteError::Newer {
+            running: version(),
+            needed: version(),
+        },
+        RemoteError::DidNotStart {
+            exit: Some(1),
+            log: vec![SSH_LINE.into()],
+        },
+        RemoteError::PortInUse { port: 7443 },
+        RemoteError::NotAnswering { in_a_row: 3 },
+        RemoteError::ForwardFailed {
+            last_line: SSH_LINE.into(),
+        },
+        RemoteError::BadAnswer(format!("logged-answer: {SSH_LINE}")),
+        RemoteError::CopyFailed {
+            last_line: "mkdir: /path/to/logged-folder: Permission denied".into(),
+        },
+        RemoteError::WrongBundle {
+            folder: "/path/to/logged-folder/linux-x86_64".into(),
+            got: Some("logged-version".into()),
+            needed: version(),
+        },
+        RemoteError::DidNotStop,
+        RemoteError::NoTar,
+        RemoteError::NoBundle {
+            os: "logged-os".into(),
+            arch: "logged-arch".into(),
+            folder: Some("/path/to/logged-folder/daemons".into()),
+        },
+        RemoteError::BadBundle {
+            path: "/path/to/logged-folder/linux-x86_64".into(),
+            reason: "plugins/logged-entry: is a link or a special file".into(),
+        },
+        RemoteError::NotWritable,
+        RemoteError::NoRoom {
+            free: 120_000_000,
+            needed: 148_000_000,
+        },
+        RemoteError::ForeignBin,
+        RemoteError::StrayInBin {
+            names: vec!["logged-entry".into(), ".logged-entry-2".into()],
+            count: 7,
+        },
+        RemoteError::CannotTellMounts,
+        RemoteError::RunsWithoutProgram,
+        RemoteError::DidNotAnswer,
+        RemoteError::NoLocalRelay,
+    ]
+}
+
+/// The variant's place in the enum: a match with no catch-all, so that a
+/// variant added later does not compile here until it is built above.
+fn kind(error: &RemoteError) -> usize {
+    match error {
+        RemoteError::SshMissing => 0,
+        RemoteError::SshFailed { .. } => 1,
+        RemoteError::SshTimedOut => 2,
+        RemoteError::NoCheck => 3,
+        RemoteError::NotInstalled => 4,
+        RemoteError::Unusable => 5,
+        RemoteError::Older { .. } => 6,
+        RemoteError::Newer { .. } => 7,
+        RemoteError::DidNotStart { .. } => 8,
+        RemoteError::PortInUse { .. } => 9,
+        RemoteError::NotAnswering { .. } => 10,
+        RemoteError::ForwardFailed { .. } => 11,
+        RemoteError::BadAnswer(_) => 12,
+        RemoteError::CopyFailed { .. } => 13,
+        RemoteError::WrongBundle { .. } => 14,
+        RemoteError::DidNotStop => 15,
+        RemoteError::NoTar => 16,
+        RemoteError::NoBundle { .. } => 17,
+        RemoteError::BadBundle { .. } => 18,
+        RemoteError::NotWritable => 19,
+        RemoteError::NoRoom { .. } => 20,
+        RemoteError::ForeignBin => 21,
+        RemoteError::StrayInBin { .. } => 22,
+        RemoteError::CannotTellMounts => 23,
+        RemoteError::RunsWithoutProgram => 24,
+        RemoteError::DidNotAnswer => 25,
+        RemoteError::NoLocalRelay => 26,
+    }
+}
+
+#[test]
+fn a_remote_error_is_logged_by_its_kind_alone() {
+    let errors = every_variant();
+    let kinds: BTreeSet<usize> = errors.iter().map(kind).collect();
+    assert_eq!(kinds, (0..27).collect(), "every variant, once");
+    assert_eq!(errors.len(), 27);
+    for error in &errors {
+        let logged = logged_remote_error(error);
+        assert!(!logged.contains("logged-"), "{logged}");
+        assert!(!logged.contains("7443"), "{logged}");
+        assert!(!logged.is_empty());
+        // Where its `Display` names no field (every field above holds
+        // "logged-" or a number), the line is that `Display`.
+        let display = error.to_string();
+        if !display.contains("logged-") && !display.contains(|c: char| c.is_ascii_digit()) {
+            assert_eq!(logged, display);
+        }
+    }
+    assert!(logged_remote_error(&RemoteError::Unusable).contains("cannot be used"));
+    assert!(
+        logged_remote_error(&RemoteError::NotAnswering { in_a_row: 3 }).contains("not answering")
+    );
+}
+
+/// An app whose home is `<scratch>/home` and whose daemon is `daemon_bin`.
+fn app_with_daemon_bin(scratch: &Path, daemon_bin: PathBuf) -> AppConfig {
+    AppConfig {
+        app_home: scratch.join("home"),
+        daemon_bin,
+        version: "0.0.0".into(),
+        ssh_program: scratch.join("no-ssh"),
+    }
+}
+
+#[test]
+fn the_bundles_name_the_folder_the_daemon_is_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path();
+    fs::create_dir_all(scratch.join("real")).unwrap();
+    fs::write(scratch.join("real/smithagentsd"), b"stub").unwrap();
+    fs::create_dir_all(scratch.join("bin")).unwrap();
+    std::os::unix::fs::symlink(
+        scratch.join("real/smithagentsd"),
+        scratch.join("bin/smithagentsd"),
+    )
+    .unwrap();
+
+    let app = app_with_daemon_bin(scratch, scratch.join("bin/smithagentsd"));
+    let options = remote_options(&app, None);
+    assert_eq!(
+        options.bundles.own.unwrap().folder,
+        scratch.join("real").canonicalize().unwrap()
+    );
+    assert_eq!(options.bundles.daemons_dir, app.app_home.join("daemons"));
+    assert_eq!(
+        remote_options(&app, Some("/path/to/daemons".into()))
+            .bundles
+            .daemons_dir,
+        PathBuf::from("/path/to/daemons")
+    );
+
+    // A daemon that is not there: its folder as given.
+    let missing = app_with_daemon_bin(scratch, scratch.join("missing/smithagentsd"));
+    assert_eq!(
+        remote_options(&missing, None).bundles.own.unwrap().folder,
+        scratch.join("missing")
+    );
+}

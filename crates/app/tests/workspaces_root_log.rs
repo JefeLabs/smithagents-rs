@@ -17,7 +17,7 @@ mod common;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
-use common::root::{offline_shells, open_root_sized, recording_engine};
+use common::root::{no_remote, offline_shells, open_root_sized, recording_engine};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, Entity, MouseButton, TestAppContext, WindowHandle};
@@ -169,6 +169,7 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (1200., 1600.),
     );

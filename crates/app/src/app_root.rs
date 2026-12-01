@@ -69,6 +69,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -78,10 +79,11 @@ use gpui_kit::{
     Subscription, WeakEntity, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
-use smithagents_client::remote::parse_address;
+use smithagents_client::remote::{parse_address, BundleRoots, Remote};
 
 use crate::engine::Engine;
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
+use crate::remote_runner::RemoteRunner;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
@@ -94,7 +96,7 @@ use crate::workspace_vm::{
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
-    RuntimeEntry, RuntimeId, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
     LIST_READ_ONLY_TEXT,
 };
 
@@ -152,6 +154,18 @@ pub fn init(cx: &mut App) {
 /// computer, that runtime's daemon home).
 pub type ShellFactory = Box<dyn FnMut(&Workspace, &Path) -> ShellOptions>;
 
+/// Builds the Remote of a runtime on another machine (or of the New form's values).
+pub type RemoteFactory = Box<dyn Fn(&SshRuntime) -> Arc<dyn Remote>>;
+
+/// How the root reaches another machine.
+pub struct RemoteOptions {
+    /// The [`Remote`] of each runtime on another machine; `run`'s is over the
+    /// system's `ssh` ([`crate::remote_options`]), tests bring their own.
+    pub remotes: RemoteFactory,
+    /// Where the daemon's bundles are found, for a copy to another machine.
+    pub bundles: BundleRoots,
+}
+
 /// How to build an [`AppRoot`].
 pub struct AppRootOptions {
     /// Where the app keeps its files: the list of Workspaces, and every
@@ -170,6 +184,8 @@ pub struct AppRootOptions {
     /// [`crate::app_lock`]): the list is read and shown as always but never
     /// saved, and the shells and the page say so.
     pub list_read_only: bool,
+    /// How the root reaches another machine.
+    pub remote: RemoteOptions,
 }
 
 /// The main window's root view: the engine, the list of Workspaces, the
@@ -203,6 +219,11 @@ pub struct AppRoot {
     /// The open shell's Workspace card, which the shell owns: a saved
     /// change to the open Workspace gives it the Workspace anew.
     card: WeakEntity<WorkspaceCard>,
+    /// How the root reaches another machine.
+    remote: RemoteOptions,
+    /// Where the page's operations over SSH run: started as the root is
+    /// built, dropped as it shuts down, which cancels what still runs there.
+    runner: Option<RemoteRunner>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,6 +239,7 @@ impl AppRoot {
             tab_host,
             mut shells,
             list_read_only,
+            remote,
         } = options;
         let host = match tab_host {
             Some(factory) => factory(cx),
@@ -314,6 +336,8 @@ impl AppRoot {
             launch_notice,
             open_id: workspace.id,
             card,
+            remote,
+            runner: Some(RemoteRunner::start()),
             _subscriptions: subscriptions,
         }
     }
@@ -339,6 +363,11 @@ impl AppRoot {
     /// The start page.
     pub fn page(&self) -> &Entity<WorkspacesPage> {
         &self.page
+    }
+
+    /// How the root reaches another machine.
+    pub fn remote(&self) -> &RemoteOptions {
+        &self.remote
     }
 
     /// Whether the start page is drawn over the shell.
@@ -909,11 +938,14 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// Shuts the shell down (its tabs close on the engine), then the engine;
+    /// Shuts the shell down (its tabs close on the engine), then the engine,
+    /// then drops the runner: what still runs there is cancelled (an `ssh`
+    /// under way is killed with its process group) and its thread joined;
     /// each happens once, whichever of quit and close comes first.
     fn shut_down(&mut self, cx: &mut App) {
         self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
+        drop(self.runner.take());
     }
 }
 

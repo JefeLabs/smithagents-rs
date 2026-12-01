@@ -1,19 +1,26 @@
 //! Helpers for the headless tests of the window's root view (`app_root`):
-//! opening the root in a test window, a recording web engine, and shells
-//! with no daemon link (with fake tool commands too).
+//! opening the root in a test window, a recording web engine, shells
+//! with no daemon link (with fake tool commands too), and how the root
+//! reaches another machine: never ([`no_remote`]), or through a scripted
+//! remote ([`scripted_remote`]).
 
 use std::cell::{Cell, RefCell};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::DateTime;
+use futures::future::BoxFuture;
 use gpui_kit::base::Root;
 use gpui_kit::{
     px, size, App, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
     WindowHandle, WindowOptions,
 };
 use raw_window_handle::HasWindowHandle;
-use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory};
+use smithagents_app::app_root::{
+    AppRoot, AppRootOptions, RemoteFactory, RemoteOptions, ShellFactory,
+};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::feedback::state::FeedbackOptions;
@@ -21,14 +28,20 @@ use smithagents_app::layout_store::LayoutStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, TabHostFactory};
 use smithagents_app::tabs::SharedHost;
-use smithagents_app::workspaces::Workspace;
+use smithagents_app::workspaces::{SshRuntime, Workspace};
 use smithagents_center_host::{
     CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, RecordingHost, TabId, TabSpec,
 };
+use smithagents_client::remote::{
+    Bundle, BundleRoots, CheckReport, DaemonLog, Forward, MachineCheck, Remote, RemoteConfig,
+    RemoteError, Route,
+};
 use smithagents_core::agent::Agent;
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use smithagents_theme::state::ThemeState;
 use smithagents_theme::tokens::Appearance;
 
+use super::remote::ScriptedRemote;
 use super::tools::FakeTools;
 use super::ui::{fake_connection, FakeAppearance};
 
@@ -170,6 +183,124 @@ pub fn offline_shells_with_tools(
         }
     });
     (factory, folders, built)
+}
+
+/// A factory whose Remote answers every call SshMissing and runs nothing (its check of the
+/// machine never calls `connected`); bundles: `own` None, `daemons_dir` <scratch>/daemons.
+pub fn no_remote(scratch: &Path) -> RemoteOptions {
+    let ssh_program = scratch.join("no-ssh");
+    let remotes: RemoteFactory = Box::new(move |ssh: &SshRuntime| {
+        Arc::new(NoRemote {
+            config: ssh.remote_config(&ssh_program),
+        }) as Arc<dyn Remote>
+    });
+    RemoteOptions {
+        remotes,
+        bundles: BundleRoots {
+            own: None,
+            daemons_dir: scratch.join("daemons"),
+        },
+    }
+}
+
+/// A factory giving `remote` for every runtime, recording the runtimes it was asked for; bundles
+/// `daemons_with_bundle(scratch)`. (A test names this alias `common::root::Asked` and
+/// test-support's enum `common::remote::Asked`, each by its path.)
+pub fn scripted_remote(
+    scratch: &Path,
+    remote: Arc<ScriptedRemote>,
+) -> (RemoteOptions, Asked<SshRuntime>) {
+    let asked: Asked<SshRuntime> = Rc::default();
+    let asked_for = asked.clone();
+    let remotes: RemoteFactory = Box::new(move |ssh: &SshRuntime| {
+        asked_for.borrow_mut().push(ssh.clone());
+        remote.clone() as Arc<dyn Remote>
+    });
+    let options = RemoteOptions {
+        remotes,
+        bundles: daemons_with_bundle(scratch),
+    };
+    (options, asked)
+}
+
+/// <scratch>/daemons with a `linux-x86_64` bundle: a stand-in `smithagentsd` of 4 bytes and an
+/// empty `plugins/` (what `machine_check` reports needs it).
+pub fn daemons_with_bundle(scratch: &Path) -> BundleRoots {
+    let daemons_dir = scratch.join("daemons");
+    let bundle = daemons_dir.join("linux-x86_64");
+    fs::create_dir_all(bundle.join("plugins")).unwrap();
+    fs::write(bundle.join("smithagentsd"), b"stub").unwrap();
+    BundleRoots {
+        own: None,
+        daemons_dir,
+    }
+}
+
+/// A [`Remote`] that answers every call [`RemoteError::SshMissing`] and runs nothing.
+struct NoRemote {
+    config: RemoteConfig,
+}
+
+/// SshMissing, at once.
+fn ssh_missing<'a, T: Send + 'a>() -> BoxFuture<'a, Result<T, RemoteError>> {
+    Box::pin(async { Err(RemoteError::SshMissing) })
+}
+
+impl Remote for NoRemote {
+    fn config(&self) -> &RemoteConfig {
+        &self.config
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn forward(&self, _remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn copy<'a>(
+        &'a self,
+        _bundle: &'a Bundle,
+        _expected: &'a DaemonVersion,
+        _progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<(), RemoteError>> {
+        ssh_missing()
+    }
+
+    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+        ssh_missing()
+    }
+
+    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn check_machine<'a>(
+        &'a self,
+        _connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
+        ssh_missing()
+    }
+
+    fn ask_running<'a>(
+        &'a self,
+        _info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        ssh_missing()
+    }
 }
 
 /// A web engine with no window to draw in: its `attach` fails with

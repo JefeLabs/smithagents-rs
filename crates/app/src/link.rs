@@ -299,6 +299,57 @@ pub(crate) fn logged_client_error(error: &ClientError) -> String {
     }
 }
 
+/// A failure on the way to another machine as the app's log gives it: one fixed text per
+/// variant, never a field (ssh's last line can name a user and a host, an entry's name or a
+/// version a machine's own words): its `Display` where that holds no field ("the daemon there
+/// cannot be used", "the daemon is not answering", …), "ssh failed", "the SSH port-forward
+/// failed", "the answer could not be read", "the daemon there is older", "the daemon there is newer".
+///
+/// Every variant is named, with no catch-all: a variant added later does not compile here until
+/// its text is decided.
+pub fn logged_remote_error(error: &RemoteError) -> &'static str {
+    match error {
+        RemoteError::SshMissing => "the ssh program could not be started",
+        RemoteError::SshFailed { .. } => "ssh failed",
+        RemoteError::SshTimedOut => "ssh did not answer in time",
+        RemoteError::NoCheck => "the check could not run on that machine",
+        RemoteError::NotInstalled => "the daemon is not installed there",
+        RemoteError::Unusable => "the daemon there cannot be used",
+        RemoteError::Older { .. } => "the daemon there is older",
+        RemoteError::Newer { .. } => "the daemon there is newer",
+        RemoteError::DidNotStart { .. } => "the daemon did not start",
+        RemoteError::PortInUse { .. } => "the daemon's port is already in use there",
+        RemoteError::NotAnswering { .. } => "the daemon is not answering",
+        RemoteError::ForwardFailed { .. } => "the SSH port-forward failed",
+        RemoteError::BadAnswer(_) => "the answer could not be read",
+        RemoteError::CopyFailed { .. } => "the daemon could not be copied there",
+        RemoteError::WrongBundle { .. } => "the daemon copied there is not the one this app needs",
+        RemoteError::DidNotStop => "the daemon there did not stop",
+        RemoteError::NoTar => "tar is not installed there",
+        RemoteError::NoBundle { .. } => {
+            "there is no daemon on this computer for that kind of machine"
+        }
+        RemoteError::BadBundle { .. } => "the daemon's bundle on this computer cannot be copied",
+        RemoteError::NotWritable => "the daemon's folder there cannot be written",
+        RemoteError::NoRoom { .. } => "not enough free space there",
+        RemoteError::ForeignBin => {
+            "the daemon's folder there has a bin folder that is not SmithAgents' own"
+        }
+        // Neither the names nor the count: an entry's name is a person's file name.
+        RemoteError::StrayInBin { .. } => {
+            "the daemon's bin folder there holds entries that are not SmithAgents' own"
+        }
+        RemoteError::CannotTellMounts => {
+            "what is mounted in the daemon's folder there cannot be told"
+        }
+        RemoteError::RunsWithoutProgram => {
+            "a daemon runs there whose program is missing or cannot be used"
+        }
+        RemoteError::DidNotAnswer => "the daemon there did not answer",
+        RemoteError::NoLocalRelay => "the relay on this computer could not be opened",
+    }
+}
+
 /// What kind of failure `last_error` describes, so the UI can react (for
 /// example offer a restart on a version mismatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

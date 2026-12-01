@@ -1296,6 +1296,31 @@ fn an_ssh_runtime_shows_only_what_is_public() {
     assert!(!shown.contains("inner"), "{shown}");
 }
 
+#[test]
+fn one_place_and_folder_is_the_destination_port_and_folder_as_typed() {
+    let a = SshRuntime::new(Destination::parse("dev@build.example").unwrap());
+    assert!(a.same_place_and_folder(&a.clone()));
+    // How the daemon there is reached is not where it is.
+    assert!(a.same_place_and_folder(&SshRuntime {
+        https_port: 7444,
+        data_path: DataPathChoice::PortForward,
+        https_listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        https_address: Some("inner.build.example".into()),
+        ..a.clone()
+    }));
+    assert!(!a.same_place_and_folder(&SshRuntime {
+        port: Some(2222),
+        ..a.clone()
+    }));
+    assert!(!a.same_place_and_folder(&SshRuntime {
+        home: RemoteHome::parse("~/other").unwrap(),
+        ..a.clone()
+    }));
+    assert!(!a.same_place_and_folder(&SshRuntime::new(
+        Destination::parse("dev@gpu.example").unwrap()
+    )));
+}
+
 /// Every file under `dir`, with its path.
 fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
