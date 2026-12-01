@@ -272,7 +272,7 @@ pub(super) async fn install(
                 name: clean_message(&item.name),
                 ..item
             })
-            .collect::<Vec<_>>(),
+            .collect(),
         Err(e) => {
             let e = refusal(inner, e);
             // The error carries an exit status at most, never mise's output.

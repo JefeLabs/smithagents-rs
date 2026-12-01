@@ -393,9 +393,12 @@ pub struct InstallPlan {
 
 /// `POST /v1/plugins/{id}/commands/{name}/install`: the plugin's status after
 /// the install, and what the install installed, in order. `installed` names
-/// what mise installed; whether the command now runs is `plugin`'s state
-/// (checked again after `mise use`), and an answer whose state is not
-/// `ready` is no success.
+/// what mise installed; whether the command itself now runs is `plugin`'s
+/// state (checked again after `mise use`): the install did not make the
+/// command usable when that state is `needs_setup` and names the command;
+/// any other state that is not `ready` (such as a plugin that is turned
+/// off, or one that waits for a sign-in or a setting) says why the plugin
+/// does not run although the command was installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstallAnswer {
     pub plugin: PluginStatus,

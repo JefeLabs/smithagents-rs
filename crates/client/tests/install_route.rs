@@ -1,8 +1,10 @@
-//! The install route's `GET`, what a `POST` would install, as the client
-//! reads it: from a loopback server the test runs in place of a daemon and
-//! writes HTTP to by hand, as `answer_limits.rs` does. A daemon older than
-//! the route answers its `GET` with 405. Nothing here starts a daemon or
-//! reaches beyond the loopback interface.
+//! The install route as the client reads it: its `GET`, what a `POST` would
+//! install, and its `POST`, the plugin's status and what was installed. Each
+//! answer comes from a loopback server the test runs in place of a daemon
+//! and writes HTTP to by hand, as `answer_limits.rs` does. A daemon older
+//! than the route answers its `GET` with 405, and its `POST` with the
+//! plugin's status alone; a body of neither shape is an error. Nothing here
+//! starts a daemon or reaches beyond the loopback interface.
 
 use std::time::Duration;
 

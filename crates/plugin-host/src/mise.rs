@@ -380,16 +380,16 @@ impl MiseInstaller {
     /// something is there (`Write(OthersCanWrite(..))`, `Write(FileSystem)`
     /// for one that is not a folder), each as the install answers it. A
     /// folder that is not there passes: the install would make it, with mode
-    /// 0755, and the folders after it. Last, the folder the install would
+    /// 0755, and the folders after it. Last, the system is asked, with the
+    /// daemon's user's effective rights (`faccessat` with `AT_EACCESS`),
+    /// whether that user may write and search the folder the install would
     /// write into first (the parent of the first one missing, or
-    /// `~/.local/bin`) must be one the daemon's user may write and search,
-    /// asked of the system with its effective rights (`faccessat` with
-    /// `AT_EACCESS`): else `Write(PermissionDenied)`, but only when the system
-    /// says the user may not (`EACCES`, `EROFS`); any other answer (a kernel
-    /// without the call, "not supported", "invalid", a sandbox's `EPERM`)
-    /// means it cannot be told, and passes: the plan may promise more than
-    /// the install delivers, never refuse what the install would do. Reads
-    /// metadata only.
+    /// `~/.local/bin`). It refuses (`Write(PermissionDenied)`) only when the
+    /// system says the user may not: `EACCES` or `EROFS`. Any other answer (a
+    /// kernel without the call, "not supported", "invalid", a sandbox's
+    /// `EPERM`) means it cannot be told, and passes: the plan may promise
+    /// more than the install delivers, never refuse what the install would
+    /// do. Reads metadata only.
     ///
     /// What only writing can tell is the install's alone: no space left, a
     /// quota, what a sandbox refuses, and everything from the download on.

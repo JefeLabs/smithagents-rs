@@ -720,21 +720,26 @@ impl Client {
     /// Installs one of a built-in plugin's command-line programs with mise and
     /// answers the plugin's status after its commands are checked again, with
     /// what mise installed, in order. `installed` names what mise installed;
-    /// whether the command now runs is the plugin's status in the same answer,
-    /// and when that is not `ready` the install did not make it usable. It may
-    /// take up to 30 minutes, and the client sets no time limit: an `Http`
-    /// error means the answer was lost, not that the install failed. The
-    /// install goes on in the daemon; a `POST` meanwhile answers
-    /// `install_in_progress`, and the plugin's status tells the outcome. An
-    /// older daemon's answer, the plugin's status alone, reads as
-    /// `installed: []`. Fails with code `not_allowed` (an installed plugin),
-    /// `command_not_found`, `install_in_progress` (another install runs: one
-    /// at a time), `no_installer` (the command has no mise package),
-    /// `command_overridden` (a daemon flag gives the command), `mise_missing`
-    /// (mise is not installed and this kind of machine has none to install,
-    /// or the daemon may not install it: the message says which),
-    /// `mise_install_failed` (mise could not be downloaded or written to
-    /// `~/.local/bin`) or `install_failed`.
+    /// whether the command itself now runs is the plugin's status in the same
+    /// answer: the install did not make the command usable when that status
+    /// is `needs_setup` and names the command; any other status that is not
+    /// `ready` (such as a plugin that is turned off, or one that waits for a
+    /// sign-in or a setting) says why the plugin does not run although the
+    /// command was installed. It may take up to 30 minutes, and the client
+    /// sets no time limit: an `Http` error means the answer was lost, not
+    /// that the install failed. The install goes on in the daemon; a `POST`
+    /// meanwhile answers `install_in_progress`, and the plugin's status tells
+    /// the outcome. An older daemon's answer, the plugin's status alone, reads
+    /// as `installed: []`. Fails with code `not_allowed` (an installed
+    /// plugin), `command_not_found`, `install_in_progress` (another install
+    /// runs: one at a time), `no_installer` (the command has no mise
+    /// package), `command_overridden` (a daemon flag gives the command),
+    /// `mise_missing` (mise is not installed and this kind of machine has
+    /// none to install, or the daemon may not install it: the message says
+    /// which), `mise_install_failed` (mise could not be downloaded, did not
+    /// match its SHA-256, could not be written to `~/.local/bin`, or was
+    /// written there but did not prove that it runs: the message says which)
+    /// or `install_failed`.
     pub async fn install_plugin_command(
         &self,
         id: &str,

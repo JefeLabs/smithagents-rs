@@ -926,8 +926,12 @@ impl PluginManager {
     /// plugin. When no mise is found, the manager's installer
     /// ([`ManagerConfig::mise`]) installs it first. Answers the plugin's
     /// status after the install and what mise installed, in order: whether
-    /// the command now runs is the status's state, and an answer whose state
-    /// is not `ready` is no success.
+    /// the command itself now runs is the status's state. The install did
+    /// not make the command usable when that state is `needs_setup` and
+    /// names the command; any other state that is not `ready` (such as a
+    /// plugin that is turned off, or one that waits for a sign-in or a
+    /// setting) says why the plugin does not run although the command was
+    /// installed.
     pub async fn install_command(
         &self,
         id: &str,
