@@ -384,8 +384,12 @@ impl MiseInstaller {
     /// write into first (the parent of the first one missing, or
     /// `~/.local/bin`) must be one the daemon's user may write and search,
     /// asked of the system with its effective rights (`faccessat` with
-    /// `AT_EACCESS`): else `Write(PermissionDenied)`, as the install answers a
-    /// folder it cannot write or a read-only mount. Reads metadata only.
+    /// `AT_EACCESS`): else `Write(PermissionDenied)`, but only when the system
+    /// says the user may not (`EACCES`, `EROFS`); any other answer (a kernel
+    /// without the call, "not supported", "invalid", a sandbox's `EPERM`)
+    /// means it cannot be told, and passes: the plan may promise more than
+    /// the install delivers, never refuse what the install would do. Reads
+    /// metadata only.
     ///
     /// What only writing can tell is the install's alone: no space left, a
     /// quota, what a sandbox refuses, and everything from the download on.
@@ -663,17 +667,30 @@ fn own_home(home: &Path, uid: u32) -> bool {
 /// write and search it, by its effective user and group (`faccessat` with
 /// `AT_EACCESS`), as its `mkdir` or `.part` would need. A refusal is the
 /// error the write would answer: `PermissionDenied` for a folder it cannot
-/// write and for a read-only mount. Writes nothing.
+/// write and for a read-only mount, and only when the system says the user
+/// may not ([`access_refusal`]). Writes nothing.
 #[cfg(unix)]
 fn may_write_in(folder: &Path) -> Result<(), Failure> {
     use rustix::fs::{accessat, Access, AtFlags, CWD};
-    accessat(
+    match accessat(
         CWD,
         folder,
         Access::WRITE_OK | Access::EXEC_OK,
         AtFlags::EACCESS,
-    )
-    .map_err(|errno| Failure::io(&io::Error::from(errno), "write"))
+    ) {
+        Err(errno) if access_refusal(errno) => {
+            Err(Failure::io(&io::Error::from(errno), "write"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the system's answer to the access question says the user may not:
+/// `EACCES` and `EROFS`. Every other error cannot be told, and passes.
+#[cfg(unix)]
+fn access_refusal(errno: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    errno == Errno::ACCESS || errno == Errno::ROFS
 }
 
 /// No permission bits to ask here: the install answers.
@@ -1181,6 +1198,24 @@ mod tests {
             (K::Other, WriteReason::FileSystem),
         ] {
             assert_eq!(write_reason(&Error::from(kind)), reason, "{kind:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_system_saying_the_user_may_not_refuses_a_folder() {
+        use rustix::io::Errno;
+        for errno in [Errno::ACCESS, Errno::ROFS] {
+            assert!(access_refusal(errno), "{errno:?}");
+        }
+        for errno in [
+            Errno::NOSYS,
+            Errno::PERM,
+            Errno::INVAL,
+            Errno::OPNOTSUPP,
+            Errno::NOTSUP,
+        ] {
+            assert!(!access_refusal(errno), "{errno:?}");
         }
     }
 

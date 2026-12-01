@@ -3327,6 +3327,7 @@ async fn the_plan_refuses_as_the_install_does_before_it_asks_the_network() {
     ];
     for (what, setup, want) in cases {
         if needs_rights.contains(&what) && rustix::process::geteuid().is_root() {
+            eprintln!("skipped, the tests run as root: {what}");
             continue;
         }
         let (dir, place, work) = (

@@ -1692,6 +1692,7 @@ async fn get_of_the_install_route_refuses_as_the_post_does_where_mise_cannot_be_
     ];
     for (what, setup, message) in cases {
         if needs_rights.contains(&what) && rustix::process::geteuid().is_root() {
+            eprintln!("skipped, the tests run as root: {what}");
             continue;
         }
         let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
