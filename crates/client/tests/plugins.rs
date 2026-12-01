@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use smithagents_client::{ClientError, PluginItemsParams, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
-use smithagents_core::plugin::{IconRef, PluginState, ValuesPage, AGENT_COMMAND_LOOKED_UP};
+use smithagents_core::plugin::{
+    IconRef, PluginState, ValuesPage, AGENT_COMMAND_LOOKED_UP, MISE_INSTALL_STARTED,
+};
 
 use common::{
     daemon_bin, ensure_ready, fake_claude, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG,
@@ -366,4 +368,26 @@ fn a_home_whose_daemon_looked_a_program_up_fails_when_dropped() {
     planted(&home);
     home.allow_program_lookup();
     drop(home); // opted out: no panic
+}
+
+#[test]
+fn a_home_whose_daemon_installed_mise_fails_when_dropped_whatever_it_opted_out_of() {
+    for opted_out in [false, true] {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.path().join("run")).unwrap();
+        let log = home.path().join("run").join("daemon.log");
+        std::fs::write(&log, format!("INFO x: {MISE_INSTALL_STARTED}\n")).unwrap();
+        if opted_out {
+            home.allow_program_lookup();
+        }
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(home)))
+            .expect_err("the drop fails");
+        let text = panic.downcast_ref::<String>().expect("a panic with text");
+        assert!(text.contains(MISE_INSTALL_STARTED), "{text}");
+        assert!(text.contains(&log.display().to_string()), "{text}");
+    }
+    assert_eq!(
+        MISE_INSTALL_STARTED,
+        "mise is not installed, so the daemon installs its published release for its own user"
+    );
 }

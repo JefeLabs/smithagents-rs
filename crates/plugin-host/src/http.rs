@@ -12,7 +12,7 @@ use smithagents_plugin_protocol::{HttpError, HttpMethod, HttpResponse};
 
 use crate::services::CallPurpose;
 
-const USER_AGENT: &str = concat!("smithagents/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("smithagents/", env!("CARGO_PKG_VERSION"));
 
 /// Limits and switches for plugin HTTP. It is built in code only, never read
 /// from a file or the environment.

@@ -6,9 +6,20 @@ plugins = "run -p smithagents-plugins-tool --"
 # and `cargo run`. With it, a daemon looks `claude`, `agy` and `codex` up
 # nowhere and finds each only where its flag (`--claude-bin`, `--agy-bin`,
 # `--codex-bin`) gives it, so a test's daemon that forgot a flag runs none
-# of the three to read its plugins. It does not change what an agent's turn
-# runs (`--claude-bin` as given) or what an install runs (mise). cargo keeps
-# a value that is already set: for one run that should find the programs,
-# start it with `SMITHAGENTS_NO_PROGRAM_LOOKUP=0 cargo run ...`.
+# of the three to read its plugins; one given no `--claude-bin` runs no
+# `claude` for an agent's turn or a polish pass either (each fails with a
+# sentence that names this variable), so the app run with `cargo run`
+# starts a daemon whose agents do not run until the variable is `0`. It
+# does not change what an install runs (mise).
+# SMITHAGENTS_NO_MISE_INSTALL, set here too, takes installing mise away from
+# every program cargo runs, the tests and the daemons they start among
+# them: such a daemon never installs mise and never looks this computer's
+# own mise up, so the app run with `cargo run` starts a daemon that cannot
+# install mise, and whose installs of a plugin's command answer that mise
+# is missing even where mise is installed, until the variable is `0`.
+# cargo keeps a value that is already set: for one run that should find
+# the programs and install them, start it with
+# `SMITHAGENTS_NO_MISE_INSTALL=0 SMITHAGENTS_NO_PROGRAM_LOOKUP=0 cargo run ...`.
 [env]
 SMITHAGENTS_NO_PROGRAM_LOOKUP = "1"
+SMITHAGENTS_NO_MISE_INSTALL = "1"
