@@ -66,6 +66,11 @@
 //! ([`AppRoot::show_page`]). The menu lists what the root's list holds as
 //! it opens. A switch takes the notifications of the shell it drops off
 //! the window.
+//!
+//! The page's operations over SSH run on the root's runner, one at a time
+//! ([`runs`]): "Check the machine" ([`AppRoot::run_check`]).
+
+mod runs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -224,6 +229,9 @@ pub struct AppRoot {
     /// Where the page's operations over SSH run: started as the root is
     /// built, dropped as it shuts down, which cancels what still runs there.
     runner: Option<RemoteRunner>,
+    /// The page's operation under way, and what the root keeps of the
+    /// operations that ended.
+    runs: runs::Runs,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -338,6 +346,7 @@ impl AppRoot {
             card,
             remote,
             runner: Some(RemoteRunner::start()),
+            runs: runs::Runs::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -473,7 +482,9 @@ impl AppRoot {
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
     /// form says, the page and the form staying. `Rename` and `EditRuntime`
     /// close their form once saved, else the form says why; `Remove` leaves the page
-    /// shown, which says why when it failed. This runs after the page's
+    /// shown, which says why when it failed. `Check` checks a machine
+    /// ([`AppRoot::run_check`]), the page saying why when it is refused;
+    /// `ClosePanel` takes the page's panel away. This runs after the page's
     /// update, never inside the shell's, so the switch may drop the shell.
     /// After a switch the new shell has the focus: what had it before was
     /// the old shell's.
@@ -529,6 +540,13 @@ impl AppRoot {
                         .update(cx, |page, cx| page.remove_failed(text, cx));
                 }
             }
+            PageEvent::Check(target) => {
+                if let Err(text) = self.run_check(target.clone(), window, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.operation_failed(text, cx));
+                }
+            }
+            PageEvent::ClosePanel => self.page.update(cx, |page, cx| page.close_panel(cx)),
         }
     }
 

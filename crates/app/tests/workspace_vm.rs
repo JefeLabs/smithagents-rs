@@ -111,20 +111,25 @@ fn menu(rename: bool, remove: Option<bool>, reason: Option<&'static str>) -> Wor
 
 /// The one runtime of a Workspace, which this version uses: shown as
 /// `shown`, its line `line`, and its menu's `Edit…` (enabled or not) under
-/// `reason`.
+/// `reason`, with the daemon's items when it is on another machine.
 fn in_use(
     shown: &str,
     line: &str,
     runtime: Runtime,
     (edit, reason): (bool, Option<&'static str>),
 ) -> RuntimeRowVm {
+    let daemon = matches!(runtime.place, Place::Ssh(_));
     RuntimeRowVm {
         index: 0,
         shown: shown.to_owned(),
         line: line.to_owned(),
         note: None,
         runtime: Some(runtime),
-        menu: Some(RuntimeMenuVm { edit, reason }),
+        menu: Some(RuntimeMenuVm {
+            edit,
+            reason,
+            daemon,
+        }),
         others: Vec::new(),
     }
 }
@@ -504,9 +509,14 @@ fn a_name_that_shows_as_nothing_shows_the_id() {
     );
 }
 
-/// A runtime's menu: `Edit…` (enabled or not) under `reason`.
-fn runtime_menu(edit: bool, reason: Option<&'static str>) -> Option<RuntimeMenuVm> {
-    Some(RuntimeMenuVm { edit, reason })
+/// A runtime's menu: `Edit…` (enabled or not) under `reason`, and the
+/// daemon's items when `daemon`.
+fn runtime_menu(edit: bool, reason: Option<&'static str>, daemon: bool) -> Option<RuntimeMenuVm> {
+    Some(RuntimeMenuVm {
+        edit,
+        reason,
+        daemon,
+    })
 }
 
 #[test]
@@ -556,9 +566,9 @@ fn the_workspace_menu_and_the_runtime_menu() {
     assert_eq!(
         runtime_menus,
         [
-            runtime_menu(true, None),
-            runtime_menu(true, None),
-            runtime_menu(true, None),
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, true),
             None,
         ]
     );
@@ -577,7 +587,10 @@ fn the_workspace_menu_and_the_runtime_menu() {
     let rows = workspace_rows(&list, &local_id, home);
     assert_eq!(
         (rows[0].runtimes[0].menu, rows[1].runtimes[0].menu),
-        (runtime_menu(true, None), runtime_menu(true, None))
+        (
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, false)
+        )
     );
 
     // What the buttons are called by assistive technology.
@@ -586,6 +599,37 @@ fn the_workspace_menu_and_the_runtime_menu() {
         runtime_menu_label("This computer", "Studio"),
         "This computer menu, a runtime of Studio"
     );
+}
+
+#[test]
+fn only_a_runtime_on_another_machine_has_the_daemons_items() {
+    // build box: one runtime on another machine; Studio: this computer,
+    // then one on another machine it does not use; a Workspace whose
+    // runtime this version cannot use.
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"},
+         "more_runtimes": [build_box_runtime()]},
+        {"id": BLANK, "name": "build box", "runtime": ssh_runtime("dev@build.example")},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
+    ]));
+    for open in [WorkspaceId::local(), id(BLANK)] {
+        let rows = workspace_rows(&list, &open, Path::new(HOME));
+        let menus: Vec<Vec<_>> = rows
+            .iter()
+            .map(|row| row.runtimes.iter().map(|runtime| runtime.menu).collect())
+            .collect();
+        assert_eq!(
+            menus,
+            [
+                vec![runtime_menu(true, None, false)],
+                vec![runtime_menu(true, None, false), None],
+                vec![runtime_menu(true, None, true)],
+                vec![None],
+            ],
+            "{open} open"
+        );
+    }
 }
 
 #[test]

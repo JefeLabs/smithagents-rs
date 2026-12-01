@@ -21,7 +21,17 @@
 //! there. Under them, `Runtimes` when there are two or more, then one row
 //! per runtime: its line, a note under it in words when this version does
 //! not use it or cannot, and, on the runtime this version uses, its menu,
-//! whose `Edit…` opens the runtime's Edit form.
+//! whose `Edit…` opens the runtime's Edit form. A runtime on another
+//! machine's menu also has, after a separator, `Check the machine`, which
+//! shows the check in the page's panel ([`check`]), above the cards and
+//! under the form.
+//!
+//! The page runs one operation at a time, which the root says
+//! ([`WorkspacesPage::set_busy`]): while one runs, the New form's `Check the
+//! machine`, the runtimes' `Check the machine` and the panel's `Check again`
+//! are disabled, the form and the menus saying why
+//! ([`ONE_OPERATION_TEXT`]). Why the root refused an operation shows above
+//! the cards ([`WorkspacesPage::operation_failed`]).
 //!
 //! The Tab key goes through a card in that order: `Open`, the Workspace's
 //! menu button, then the runtime's menu button.
@@ -31,6 +41,7 @@
 //! Workspace, the page with its New form, or the page.
 
 mod card;
+mod check;
 mod form;
 mod remove;
 
@@ -38,6 +49,9 @@ pub use card::{
     workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
     CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIME_INFO_ID,
     WORKSPACES_ITEM_ID,
+};
+pub use check::{
+    check_line_id, CHECK_AGAIN_ID, CHECK_ID, CHECK_RUNNING_ID, CHECK_TITLE_ID, PANEL_CLOSE_ID,
 };
 pub use form::{
     CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,
@@ -48,6 +62,7 @@ pub use form::{
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
+pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 
 use gpui_kit::assets::IconName;
@@ -62,13 +77,15 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 
+use crate::check_vm::{CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT};
 use crate::views::pane_heading;
 use crate::workspace_vm::{
     back_label, runtime_menu_label, workspace_menu_label, RuntimeRowVm, WorkspaceRowVm, EDIT_LABEL,
     NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
 };
 use crate::workspaces::{Place, RuntimeId, WorkspaceId};
-use form::WorkspaceForm;
+use check::Panel;
+use form::{Part, WorkspaceForm};
 use remove::confirm_remove;
 
 /// Key context of the page, for its key bindings (Escape closes it, see
@@ -103,6 +120,9 @@ pub const ROW_NOTE_ID: &str = "workspace-row-note";
 pub const RUNTIMES_CAPTION_ID: &str = "workspace-runtimes-caption";
 /// Element id of `New Workspace`, which opens the New form.
 pub const NEW_WORKSPACE_ID: &str = "new-workspace";
+/// Element id of why the last operation was refused, above the cards (a
+/// status; absent when there is nothing to say).
+pub const OPERATION_ERROR_ID: &str = "workspace-operation-error";
 
 /// Element id of Workspace `id`'s card.
 pub fn workspace_row_id(id: &WorkspaceId) -> ElementId {
@@ -163,6 +183,21 @@ pub enum PageEvent {
     },
     /// The question's `Remove`: Workspace `id` leaves the list.
     Remove(WorkspaceId),
+    /// The New form's `Check the machine` (its fields checked as Create's),
+    /// a row's, or `Check again`.
+    Check(CheckTarget),
+    /// A panel's `Close`: its operation has ended.
+    ClosePanel,
+}
+
+/// What the page disables things by: whether an operation runs, the
+/// Workspaces whose runtime a run holds, and whether another app process
+/// holds the app home, so that this one runs nothing that changes a machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Busy {
+    pub running: bool,
+    pub held: Vec<WorkspaceId>,
+    pub runs_elsewhere: bool,
 }
 
 /// The room kept around a part of the form scrolled into view.
@@ -191,11 +226,21 @@ pub struct WorkspacesPage {
     reveal_shown_form: bool,
     /// Why the last remove failed, until the rows are given again.
     remove_error: Option<String>,
+    /// What the root runs, as it last said.
+    busy: Busy,
+    /// A row's check, while it is shown.
+    panel: Option<Panel>,
+    /// The panel's own focus, which it takes as it is shown.
+    panel_focus: FocusHandle,
+    /// The panel, scrolled into view as it is shown.
+    panel_part: Part,
+    /// Why the last operation was refused, until the rows are given again.
+    operation_error: Option<String>,
 }
 
 impl WorkspacesPage {
     /// The page of the Workspaces; the root gives it its cards.
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -206,6 +251,11 @@ impl WorkspacesPage {
             form: None,
             reveal_shown_form: false,
             remove_error: None,
+            busy: Busy::default(),
+            panel: None,
+            panel_focus: cx.focus_handle(),
+            panel_part: Part::new(window, cx),
+            operation_error: None,
         }
     }
 
@@ -320,6 +370,120 @@ impl WorkspacesPage {
         cx.emit(PageEvent::Remove(id));
     }
 
+    /// What the root runs. Once nothing runs, what still showed a check
+    /// running goes (it ended without an answer: the runner went, or its
+    /// work failed): the New form's list, and the panel.
+    pub fn set_busy(&mut self, busy: Busy, cx: &mut Context<Self>) {
+        if !busy.running {
+            if let Some(form) = self.form.as_mut() {
+                form.check_ended();
+            }
+            let running = |panel: &Panel| matches!(panel.state, CheckState::Running { .. });
+            if self.panel.as_ref().is_some_and(running) {
+                tracing::debug!("a row's check ended without an answer");
+                self.panel = None;
+            }
+        }
+        self.busy = busy;
+        cx.notify();
+    }
+
+    /// The New form's list (no-op without a New form). Only a check that
+    /// form asked for is shown, and only until one of its fields changes:
+    /// what a check says of values no longer in the form is never shown.
+    pub fn show_form_check(&mut self, state: CheckState, cx: &mut Context<Self>) {
+        match self.form.as_mut().filter(|form| form.is_new()) {
+            Some(form) => {
+                if form.show_check(state) {
+                    cx.notify();
+                }
+            }
+            None => tracing::debug!("a check of the machine for a New form no longer open"),
+        }
+    }
+
+    /// A row's check, in the page's panel, above the cards; it takes the
+    /// place of another panel. Shown for another runtime than the panel was,
+    /// it is scrolled into view as it takes the focus.
+    pub fn show_check(
+        &mut self,
+        target: CheckTarget,
+        title: String,
+        state: CheckState,
+        cx: &mut Context<Self>,
+    ) {
+        let new = self
+            .panel
+            .as_ref()
+            .is_none_or(|panel| panel.target != target);
+        if new {
+            // As a form just shown is: the first part the focus enters.
+            self.reveal_shown_form = true;
+        }
+        // The title is `check_title` of that name.
+        let name = self.target_name(&target).unwrap_or_else(|| {
+            let prefix = format!("{CHECK_LABEL}: ");
+            title.strip_prefix(&prefix).unwrap_or(&title).to_owned()
+        });
+        self.panel = Some(Panel {
+            target,
+            title,
+            name,
+            state,
+        });
+        cx.notify();
+    }
+
+    /// The shown name of the runtime `target` is of: the New form's, or a
+    /// row's as the cards last given hold it.
+    fn target_name(&self, target: &CheckTarget) -> Option<String> {
+        match target {
+            CheckTarget::New { name, .. } => Some(name.clone()),
+            CheckTarget::Listed { workspace, runtime } => self
+                .rows
+                .iter()
+                .filter(|row| &row.id == workspace)
+                .flat_map(|row| &row.runtimes)
+                .find(|row| row.runtime.as_ref().is_some_and(|it| &it.id == runtime))
+                .map(|row| row.shown.clone()),
+        }
+    }
+
+    /// Takes the panel away. When the focus was in it, the root gives it to
+    /// the page (its focus-lost guard).
+    pub fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel.take().is_some() {
+            tracing::debug!("closing the start page's panel");
+            cx.notify();
+        }
+    }
+
+    /// A line above the cards: why the last operation was refused; it goes
+    /// with the next list.
+    pub fn operation_failed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.operation_error = Some(text);
+        cx.notify();
+    }
+
+    /// `Check the machine` of a row or the panel's `Check again`: the page
+    /// says [`PageEvent::Check`].
+    fn ask_check(&mut self, target: CheckTarget, cx: &mut Context<Self>) {
+        match &target {
+            CheckTarget::Listed { workspace, .. } => {
+                tracing::debug!(workspace = %workspace, "check a runtime's machine, from the start page")
+            }
+            CheckTarget::New { .. } => tracing::debug!("check the machine, from the New form"),
+        }
+        cx.emit(PageEvent::Check(target));
+    }
+
+    /// The panel takes the focus, when it is shown.
+    fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            self.panel_focus.focus(window, cx);
+        }
+    }
+
     /// Gives the focus to the open form's first field while a form is open,
     /// else to the page.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,11 +506,11 @@ impl WorkspacesPage {
     }
 
     /// The cards, and the open Workspace's name for its Back button. What
-    /// was said of a failed remove goes. A Rename form whose Workspace is
-    /// no longer listed goes, and so does an Edit form whose runtime is no
-    /// longer the one its Workspace uses (found by its id, never by its
-    /// place); one that stays checks its name against the other runtimes as
-    /// they are listed now.
+    /// was said of a failed remove or of a refused operation goes. A Rename
+    /// form whose Workspace is no longer listed goes, and so does an Edit
+    /// form whose runtime is no longer the one its Workspace uses (found by
+    /// its id, never by its place); one that stays checks its name against
+    /// the other runtimes as they are listed now.
     pub fn set_list(
         &mut self,
         rows: Vec<WorkspaceRowVm>,
@@ -362,6 +526,7 @@ impl WorkspacesPage {
         self.rows = rows;
         self.open_name = open_name;
         self.remove_error = None;
+        self.operation_error = None;
         cx.notify();
     }
 
@@ -493,9 +658,10 @@ impl WorkspacesPage {
         let note = runtime
             .note
             .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
+        let running = self.busy.running;
         let menu = runtime
             .menu
-            .map(|_| runtime_menu_button(row, runtime, foreground, cx));
+            .map(|_| runtime_menu_button(row, runtime, foreground, running, cx));
         h_flex()
             .id(runtime_row_id(&row.id, runtime.index))
             .test_support()
@@ -586,11 +752,13 @@ fn workspace_menu_items(
 }
 
 /// The button that opens the menu of `runtime`, of `row`'s Workspace, whose
-/// `Edit…` opens the runtime's Edit form after the menu has closed.
+/// `Edit…` opens the runtime's Edit form after the menu has closed;
+/// `running` whether an operation runs.
 fn runtime_menu_button(
     row: &WorkspaceRowVm,
     runtime: &RuntimeRowVm,
     foreground: Hsla,
+    running: bool,
     cx: &Context<WorkspacesPage>,
 ) -> impl IntoElement {
     let page = cx.entity().downgrade();
@@ -602,16 +770,21 @@ fn runtime_menu_button(
         .accessibility_label(runtime_menu_label(&runtime.shown, &row.name))
         // At the row's right end: the menu opens to the left.
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            runtime_menu_items(menu, &workspace, &runtime, &page)
+            runtime_menu_items(menu, &workspace, &runtime, running, &page)
         })
 }
 
 /// `runtime`'s menu: the line that says why its item is disabled, when it
-/// is, then `Edit…` as [`RuntimeRowVm::menu`] has it.
+/// is, then `Edit…` as [`RuntimeRowVm::menu`] has it. For a runtime on
+/// another machine, after a separator: while an operation runs (`running`)
+/// the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
+/// it, which shows the check in the panel and gives it the focus once the
+/// menu has closed.
 fn runtime_menu_items(
     mut menu: PopupMenu,
     workspace: &WorkspaceId,
     runtime: &RuntimeRowVm,
+    running: bool,
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
     let Some(items) = runtime.menu else {
@@ -620,8 +793,13 @@ fn runtime_menu_items(
     if let Some(reason) = items.reason {
         menu = menu.label(reason);
     }
+    let checked = runtime.runtime.as_ref().map(|it| CheckTarget::Listed {
+        workspace: workspace.clone(),
+        runtime: it.id.clone(),
+    });
     let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
-    menu.item(
+    let check_page = page.clone();
+    menu = menu.item(
         PopupMenuItem::new(EDIT_LABEL)
             .disabled(!items.edit)
             .on_click(move |_, window, cx| {
@@ -629,6 +807,28 @@ fn runtime_menu_items(
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
                         page.open_edit_runtime(&workspace, &runtime, window, cx)
+                    });
+                });
+            }),
+    );
+    let Some(target) = checked.filter(|_| items.daemon) else {
+        return menu;
+    };
+    menu = menu.separator();
+    if running {
+        menu = menu.label(ONE_OPERATION_TEXT);
+    }
+    menu.item(
+        PopupMenuItem::new(CHECK_LABEL)
+            .disabled(running)
+            .on_click(move |_, window, cx| {
+                let (page, target) = (check_page.clone(), target.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.ask_check(target, cx));
+                    // After the root has shown the panel, which the page's
+                    // event reaches first.
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
                     });
                 });
             }),
@@ -671,8 +871,24 @@ impl Render for WorkspacesPage {
                 .text_color(theme.danger)
                 .child(text)
         });
+        let operation_error = self.operation_error.clone().map(|text| {
+            div()
+                .id(OPERATION_ERROR_ID)
+                .role(Role::Status)
+                .test_support()
+                .aria_label(text.clone())
+                .text_sm()
+                .text_color(theme.danger)
+                .child(text)
+        });
         let rows: Vec<_> = self.rows.iter().map(|row| self.card(row, cx)).collect();
-        let form = self.form.as_ref().map(|form| form.render(cx));
+        let running = self.busy.running;
+        let form = self.form.as_ref().map(|form| form.render(running, cx));
+        let now = cx.background_executor().now();
+        let panel = self.panel.as_ref().map(|panel| {
+            self.panel_part
+                .wrap(panel.render(&self.panel_focus, running, now, cx))
+        });
         // The form takes the button's place while it is open.
         let new_workspace = self.form.is_none().then(|| {
             Button::new(NEW_WORKSPACE_ID)
@@ -734,7 +950,9 @@ impl Render for WorkspacesPage {
                     )
                     .children(notice)
                     .children(form)
+                    .children(panel)
                     .children(remove_error)
+                    .children(operation_error)
                     .child(
                         v_flex()
                             .id(LIST_ID)

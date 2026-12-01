@@ -477,6 +477,9 @@ pub struct RuntimeMenuVm {
     /// The line above the item, which says why it is disabled; set only
     /// when it is.
     pub reason: Option<&'static str>,
+    /// The install over SSH's items (a runtime on another machine): they
+    /// show after a separator.
+    pub daemon: bool,
 }
 
 /// One row of a Workspace's card: one of its runtimes.
@@ -606,6 +609,7 @@ fn runtime_row(
                 menu: in_use.then_some(RuntimeMenuVm {
                     edit: true,
                     reason: None,
+                    daemon: matches!(runtime.place, Place::Ssh(_)),
                 }),
                 shown,
                 others,

@@ -74,6 +74,7 @@ use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
+use smithagents_app::views::workspaces::CHECK_BUTTON_ID;
 use smithagents_app::views::workspaces::{
     runtime_menu_id, runtime_row_id, PageEvent, ROW_NOTE_ID, RUNTIMES_CAPTION_ID,
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID,
@@ -6124,6 +6125,7 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
         LISTEN_INPUT_ID,
         ADDRESS_INPUT_ID,
         CANCEL_FORM_ID,
+        CHECK_BUTTON_ID,
         CREATE_ID,
     ];
     for id in stops {

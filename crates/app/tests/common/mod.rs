@@ -5,11 +5,13 @@
 //! a runtime on another machine and [`tools`] for those of the plugins'
 //! tools.
 //! [`secrets`] has the daemon's secrets overviews, for the Secrets section's tests.
+//! [`page`] works the start page, for the tests of its operations on another machine.
 #![allow(dead_code)]
 
 pub mod feedback;
 pub mod feedback_submit;
 pub mod intents;
+pub mod page;
 pub mod remote;
 pub mod root;
 pub mod secrets;

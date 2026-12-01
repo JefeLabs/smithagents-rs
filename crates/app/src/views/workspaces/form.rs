@@ -7,7 +7,11 @@
 //!   one group: its `Runtime name` (blank, the default it would have in
 //!   grey), its `Runtime` (a choice: `This computer`, selected, or `Another
 //!   machine, over SSH`) and the SSH fields for the second; then `Create
-//!   Workspace` and `Cancel`.
+//!   Workspace` and `Cancel`. With the SSH fields, `Check the machine`
+//!   stands between them: it checks the runtime's fields as Create does,
+//!   then asks the root to check that machine, whose list shows under the
+//!   SSH fields until a field changes. It saves and makes nothing. While an
+//!   operation runs it is disabled, under [`ONE_OPERATION_TEXT`].
 //! - The Rename form of a Workspace: `Rename <name>`, its name filled in,
 //!   and `Save` and `Cancel`.
 //! - The Edit form of a runtime: `Edit <its shown name>`, its `Runtime name`
@@ -80,7 +84,7 @@ use gpui_kit::base::Radio;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, px, rems, transparent_black, App, AppContext as _, Bounds, Context, ElementId,
@@ -89,7 +93,11 @@ use gpui_kit::{
     Styled, Subscription, TestSupportExt as _, Window,
 };
 
+use super::check::check_list;
 use super::{PageEvent, WorkspacesPage};
+use crate::check_vm::{
+    check_button_label, CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT,
+};
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
@@ -185,6 +193,11 @@ pub const SSH_FIELDS_REASON_ID: &str = "workspace-ssh-fields-reason";
 /// Element id of the group of the SSH fields, with that line: on the open
 /// Workspace's runtime its description says why they are disabled.
 pub const SSH_FIELDS_ID: &str = "workspace-ssh-fields";
+/// Element id of the New form's `Check the machine`.
+pub const CHECK_BUTTON_ID: &str = "workspace-form-check";
+/// Element id of the line under the New form's buttons that says why
+/// `Check the machine` is disabled while an operation runs (absent else).
+pub const FORM_BUSY_ID: &str = "workspace-form-busy";
 
 /// Which form is open.
 enum FormKind {
@@ -240,8 +253,9 @@ struct Drawn(Rc<Cell<Option<Bounds<Pixels>>>>);
 /// another element of this window. Not for a mouse focus, which would move
 /// a half-hidden choice or button from under the pointer before the click
 /// ends (GPUI then drops the click), and not when the window becomes active
-/// again, which would undo where the person scrolled the page.
-struct Part {
+/// again, which would undo where the person scrolled the page. The page's
+/// panel is one too.
+pub(super) struct Part {
     /// Tracked on the part (never a Tab stop itself): the focus of the
     /// control inside is in it.
     focus: FocusHandle,
@@ -250,7 +264,7 @@ struct Part {
 }
 
 impl Part {
-    fn new(window: &mut Window, cx: &mut Context<WorkspacesPage>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<WorkspacesPage>) -> Self {
         let focus = cx.focus_handle();
         let drawn = Drawn::default();
         let at = drawn.clone();
@@ -269,7 +283,7 @@ impl Part {
 
     /// `content`, as this part: where it is drawn is kept, and the focus in
     /// it is seen.
-    fn wrap(&self, content: impl IntoElement) -> impl IntoElement {
+    pub(super) fn wrap(&self, content: impl IntoElement) -> impl IntoElement {
         let drawn = self.drawn.0.clone();
         div()
             .relative()
@@ -402,6 +416,12 @@ pub(super) struct WorkspaceForm {
     started: (u16, IpAddr, Option<String>),
     /// Why the last create or save failed.
     error: Option<String>,
+    /// The New form asked the root to check the machine its fields make,
+    /// and none of them has changed since: only then is what the root says
+    /// of it shown.
+    check_asked: bool,
+    /// What the check of the machine says, as the root last said it.
+    check: Option<CheckState>,
     /// The parts that hold a choice (with its text), and the buttons.
     where_local: Part,
     where_ssh: Part,
@@ -552,6 +572,8 @@ impl WorkspaceForm {
             ),
             started,
             error: None,
+            check_asked: false,
+            check: None,
             where_local: Part::new(window, cx),
             where_ssh: Part::new(window, cx),
             https_choice: Part::new(window, cx),
@@ -635,6 +657,64 @@ impl WorkspaceForm {
 
     pub(super) fn set_error(&mut self, text: String) {
         self.error = Some(text);
+    }
+
+    /// Shows `state` when this form asked for the check and nothing changed
+    /// since; whether it did.
+    pub(super) fn show_check(&mut self, state: CheckState) -> bool {
+        if self.check_asked {
+            self.check = Some(state);
+        }
+        self.check_asked
+    }
+
+    /// A field changed: the list goes, and what the check under way says
+    /// is not shown; whether there was one.
+    fn clear_check(&mut self) -> bool {
+        let had = self.check_asked || self.check.is_some();
+        self.check_asked = false;
+        self.check = None;
+        had
+    }
+
+    /// Nothing runs any more: a list still running goes, its check having
+    /// ended without an answer. A finished one stays.
+    pub(super) fn check_ended(&mut self) {
+        if !matches!(self.check, Some(CheckState::Done(_))) {
+            self.check_asked = false;
+            self.check = None;
+        }
+    }
+
+    /// What `Check the machine` checks, its fields checked as Create's
+    /// (the runtime's name and the SSH fields: the Workspace's name is not
+    /// the machine's): the runtime's shown name and its values. `None` when
+    /// one is refused, with every refusal under its field, or without the
+    /// SSH fields.
+    fn check_target(&mut self, cx: &App) -> Option<CheckTarget> {
+        let runtime_name = self.runtime_name.checked(validate_runtime_name, cx);
+        let place = self.place(cx);
+        let (name, Place::Ssh(runtime)) = (runtime_name?, place?) else {
+            return None;
+        };
+        let name = runtime_shown_name(&Runtime {
+            id: RuntimeId::random(),
+            name,
+            connect: true,
+            place: Place::Ssh(runtime.clone()),
+        });
+        Some(CheckTarget::New { name, runtime })
+    }
+
+    /// The runtime's name as typed, else the destination, for the name of
+    /// `Check the machine`.
+    fn check_name(&self, cx: &App) -> String {
+        let typed = shown_name(&self.runtime_name.input.read(cx).value());
+        if typed.is_empty() {
+            self.destination.input.read(cx).value().trim().to_owned()
+        } else {
+            typed
+        }
     }
 
     /// The runtime name's placeholder: the default the runtime would have
@@ -800,7 +880,8 @@ impl WorkspaceForm {
         Some(Place::Ssh(runtime))
     }
 
-    pub(super) fn render(&self, cx: &Context<WorkspacesPage>) -> impl IntoElement {
+    /// The form; `running` whether an operation runs.
+    pub(super) fn render(&self, running: bool, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let theme = cx.theme();
         let paint = Paint {
             foreground: theme.foreground,
@@ -863,6 +944,21 @@ impl WorkspaceForm {
                 })
                 .child(kind)
         });
+        // The New form's `Check the machine`, with the SSH fields, between
+        // `Cancel` and `Create Workspace`, and the line that says why it is
+        // disabled while an operation runs.
+        let checks = is_new && self.ssh;
+        let check_button = checks.then(|| {
+            Button::new(CHECK_BUTTON_ID)
+                .label(CHECK_LABEL)
+                .accessibility_label(check_button_label(&self.check_name(cx)))
+                .outline()
+                .small()
+                .disabled(running)
+                .on_click(cx.listener(|page, _, window, cx| page.check_form(window, cx)))
+        });
+        let busy =
+            (checks && running).then(|| status(FORM_BUSY_ID, ONE_OPERATION_TEXT, paint.muted));
         v_flex()
             .id(FORM_ID)
             .role(Role::Group)
@@ -900,6 +996,7 @@ impl WorkspaceForm {
                                             cx.listener(|page, _, _, cx| page.close_form(cx)),
                                         ),
                                 )
+                                .children(check_button)
                                 .child(
                                     Button::new(primary_id)
                                         .label(primary_label)
@@ -910,6 +1007,7 @@ impl WorkspaceForm {
                                         })),
                                 ),
                         )
+                        .children(busy)
                         .when_some(self.error.clone(), |this, text| {
                             this.child(status(FORM_ERROR_ID, text, paint.danger))
                         }),
@@ -1010,6 +1108,10 @@ impl WorkspaceForm {
                             paint,
                         )),
                 )
+            })
+            // What checking the machine says, under the fields.
+            .when_some(self.check.as_ref(), |this, state| {
+                this.child(check_list(state, cx.background_executor().now(), cx))
             })
     }
 
@@ -1114,11 +1216,42 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// A field's refusal goes once it changes. A change of the SSH
-    /// destination is the runtime name's new placeholder.
+    /// The New form's `Check the machine`: the runtime's fields are checked
+    /// as Create checks them; each refusal shows under its field, the first
+    /// one takes the focus, and nothing is asked. Else the page says
+    /// [`PageEvent::Check`], and the list shows what the root says of it.
+    pub(super) fn check_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut().filter(|form| form.is_new()) else {
+            return;
+        };
+        match form.check_target(cx) {
+            Some(target) => {
+                form.check_asked = true;
+                self.ask_check(target, cx);
+            }
+            None => {
+                tracing::debug!("a field of the form is refused");
+                let refused = form
+                    .first_refused()
+                    .map(|field| (field.input.clone(), field.part.drawn.0.get()));
+                if let Some((input, drawn)) = refused {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                    self.reveal(drawn, REFUSAL_ROOM, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A field's refusal goes once it changes, and so does the check's
+    /// list. A change of the SSH destination is the runtime name's new
+    /// placeholder.
     fn field_changed(&mut self, name: FieldName, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut() {
             if form.field_mut(name).error.take().is_some() {
+                cx.notify();
+            }
+            if form.clear_check() {
                 cx.notify();
             }
             if name == FieldName::Destination {
@@ -1128,18 +1261,26 @@ impl WorkspacesPage {
     }
 
     /// The New form's choice: on another machine (`ssh`), or on this
-    /// computer. The runtime name's placeholder follows it.
+    /// computer. The runtime name's placeholder follows it; the check's
+    /// list goes.
     fn choose_where(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut().filter(|form| form.is_new()) {
+            if form.ssh != ssh {
+                form.clear_check();
+            }
             form.ssh = ssh;
             form.show_runtime_default(window, cx);
             cx.notify();
         }
     }
 
-    /// The connection: HTTPS (`https`), or always the port-forward.
+    /// The connection: HTTPS (`https`), or always the port-forward. The
+    /// check's list goes.
     fn choose_connection(&mut self, https: bool, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut() {
+            if form.https != https {
+                form.clear_check();
+            }
             form.https = https;
             cx.notify();
         }
