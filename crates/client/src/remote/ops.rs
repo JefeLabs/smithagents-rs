@@ -187,8 +187,9 @@ pub trait Remote: Send + Sync + 'static {
     /// of its own, HTTPS pinned to `info`'s fingerprint where this runtime has HTTPS and the
     /// daemon listens, else an SSH port-forward to its loopback port. Its version and protocol,
     /// whatever they are. Err: it could not be reached, another pid answered, or no version
-    /// (`NotAnswering { in_a_row: 1 }`), or SSH's own failure. Changes nothing there; nothing of
-    /// it is kept or logged.
+    /// (`NotAnswering { in_a_row: 1 }`), or SSH's own failure, or `NoLocalRelay` (the relay for
+    /// it could not open on this computer). Changes nothing there; nothing of it is kept or
+    /// logged.
     fn ask_running<'a>(
         &'a self,
         info: &'a DaemonInfo,
@@ -420,20 +421,29 @@ impl Remote for SshRemote {
     /// ending, its future dropped half way included. The bounds are its
     /// path's (a route 10 s, a pinned connection 5 s and its handshake 10 s,
     /// a forward ready within 15 s) and one health request of 5 s, again over
-    /// a forward when HTTPS fails. A relay that cannot start is
-    /// `NotAnswering { in_a_row: 1 }`.
+    /// a forward when HTTPS fails. A relay that cannot start on this
+    /// computer is `NoLocalRelay` ([`relay_started`]): nothing was asked.
     fn ask_running<'a>(
         &'a self,
         info: &'a DaemonInfo,
     ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
         Box::pin(async move {
             let own: Arc<dyn Remote> = Arc::new(SshRemote::new(self.config.clone()));
-            let Ok(mut connector) = Connector::start(own, DaemonVersion::this_build()).await else {
-                return Err(RemoteError::NotAnswering { in_a_row: 1 });
-            };
+            let mut connector =
+                relay_started(Connector::start(own, DaemonVersion::this_build()).await)?;
             connector.ask(info).await
         })
     }
+}
+
+/// The question's [`Connector`], or `NoLocalRelay` when its relay could not
+/// start on this computer: a failure here, never one of the daemon there.
+/// The error's own text (a local socket's) is not kept; its kind is logged.
+fn relay_started(started: std::io::Result<Connector>) -> Result<Connector, RemoteError> {
+    started.map_err(|e| {
+        tracing::debug!(kind = ?e.kind(), "the relay for the question could not be opened");
+        RemoteError::NoLocalRelay
+    })
 }
 
 /// What [`COPY_SCRIPT`] printed, after any login script's noise: from
@@ -695,6 +705,20 @@ mod tests {
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
 
     use super::*;
+
+    /// A relay that cannot start on this computer is said as such, never as
+    /// a daemon there that did not answer.
+    #[test]
+    fn a_relay_that_cannot_open_here_is_no_local_relay() {
+        for kind in [
+            std::io::ErrorKind::AddrNotAvailable,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let started = relay_started(Err(std::io::Error::from(kind)));
+            assert_eq!(started.unwrap_err(), RemoteError::NoLocalRelay, "{kind:?}");
+        }
+    }
 
     fn daemon() -> DaemonInfo {
         DaemonInfo {

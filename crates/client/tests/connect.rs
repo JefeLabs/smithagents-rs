@@ -1792,6 +1792,7 @@ async fn a_running_daemon_is_asked_what_it_is_over_a_path_of_its_own() {
                 fake.ssh().hang_pid().unwrap(),
             )
             .await;
+            no_forward_left(&fake).await;
         }
     }
 }

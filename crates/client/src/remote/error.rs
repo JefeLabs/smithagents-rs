@@ -140,6 +140,11 @@ pub enum RemoteError {
     /// retried.
     #[error("the daemon there did not answer")]
     DidNotAnswer,
+    /// The relay that carries a question to the daemon there could not be opened on this
+    /// computer (its loopback listener): nothing was asked there. Not retried; the `Display`
+    /// names no port and no path.
+    #[error("the relay on this computer could not be opened")]
+    NoLocalRelay,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -357,6 +362,7 @@ mod tests {
             RemoteError::CannotTellMounts,
             RemoteError::RunsWithoutProgram,
             RemoteError::DidNotAnswer,
+            RemoteError::NoLocalRelay,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -409,6 +415,7 @@ mod tests {
             RemoteError::CannotTellMounts,
             RemoteError::RunsWithoutProgram,
             RemoteError::DidNotAnswer,
+            RemoteError::NoLocalRelay,
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

@@ -1151,6 +1151,7 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
         RemoteError::DidNotAnswer => {
             format!("The daemon on {runtime} did not answer, so its version is not known.")
         }
+        RemoteError::NoLocalRelay => "SmithAgents could not open its local relay.".to_owned(),
     }
 }
 

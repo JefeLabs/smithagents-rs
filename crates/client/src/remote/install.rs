@@ -165,8 +165,12 @@ pub fn install_stops(
 ///
 /// When nothing of those stops the run and a daemon runs there (the
 /// check's lockfile), it is asked what it is ([`Remote::ask_running`],
-/// once) before `Check` is done, and its answer, when it gave one
-/// (`asked`), decides, in this order:
+/// once) before `Check` is done. A failure of the question other than
+/// `NotAnswering` (SSH's own, the forward's, an answer that could not be
+/// read, `NoLocalRelay`) fails `Check` as itself, for every kind and
+/// whatever `unanswered` says: the daemon was never asked. Otherwise its
+/// answer (`asked`; it "did not answer" for `NotAnswering`) decides, in
+/// this order:
 /// 1. `asked` newer than `expected`: `Check` fails with `Newer`, for every
 ///    kind, whatever the program file there is;
 /// 2. an install that copies (the file there is missing or cannot be
@@ -249,7 +253,16 @@ pub async fn run_install(
     };
     let mut restart = kind == InstallKind::Restart;
     if let Some(info) = &check.check.running {
-        let asked = remote.ask_running(info).await.ok();
+        let asked = match remote.ask_running(info).await {
+            Ok(version) => Some(version),
+            // Only this is "did not answer": the daemon was reached, or
+            // its port was, and gave no answer of its own.
+            Err(RemoteError::NotAnswering { .. }) => None,
+            // SSH's own failure, the forward's, an answer that could not be
+            // read, a relay that could not open here: the daemon was never
+            // asked, so nothing is decided about it.
+            Err(error) => return failed(events, Step::Check, error),
+        };
         let copies = matches!(copy, Copying::Bundle(_));
         match after_the_question(kind, copies, asked, expected, unanswered) {
             Ok(GoOn::AsPlanned) => {}
@@ -328,8 +341,9 @@ enum GoOn {
 }
 
 /// The rules of [`run_install`] for a daemon that runs there, in their
-/// order: `asked` is its answer, None when it did not answer, and `copies`
-/// whether the run copies (and so activates).
+/// order: `asked` is its answer, None when it did not answer
+/// (`NotAnswering`, and nothing else), and `copies` whether the run copies
+/// (and so activates).
 fn after_the_question(
     kind: InstallKind,
     copies: bool,

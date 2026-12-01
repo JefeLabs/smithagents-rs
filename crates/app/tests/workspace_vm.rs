@@ -1372,6 +1372,7 @@ fn every_install_stop_has_its_sentence() {
             count: 1,
         },
         RemoteError::CannotTellMounts,
+        RemoteError::NoLocalRelay,
     ] {
         let log = e.to_string();
         for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
@@ -1397,6 +1398,16 @@ fn an_install_that_finds_a_daemon_running_says_how_to_replace_it() {
     assert_eq!(
         remote_failure_text("build box", "dev@build.example", &RemoteError::DidNotAnswer),
         "The daemon on build box did not answer, so its version is not known."
+    );
+}
+
+/// A relay this computer could not open is said of this computer: no name,
+/// no destination.
+#[test]
+fn a_relay_that_cannot_open_here_is_said_of_this_computer() {
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::NoLocalRelay),
+        "SmithAgents could not open its local relay."
     );
 }
 

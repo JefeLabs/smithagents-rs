@@ -765,7 +765,7 @@ impl ScriptedRemote {
 
     /// Until the returned function is called, every later call of `what`'s kind (any port for a
     /// Forward) waits, then answers as queued. It waits by awaiting, never by blocking a thread,
-    /// so a runtime that is dropped meanwhile ends it. A held check of the machine waits after
+    /// so a Tokio runtime that is dropped meanwhile ends it. A held check of the machine waits after
     /// `connected` was called; a held copy after its first half's progress was told. The
     /// function dropped without being called lets them through too.
     pub fn hold(&self, what: Asked) -> impl FnOnce() + Send + 'static {
