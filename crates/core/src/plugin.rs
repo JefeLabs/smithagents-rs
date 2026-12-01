@@ -385,6 +385,12 @@ impl InstallItem {
     }
 }
 
+/// `GET /v1/plugins/{id}/commands/{name}/install`: what a `POST` would install now, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallPlan {
+    pub will_install: Vec<InstallItem>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
     pub id: String,

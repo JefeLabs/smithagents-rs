@@ -2789,3 +2789,321 @@ async fn a_mise_use_that_cannot_start_is_logged_with_its_step() {
         );
     }
 }
+
+// ---------------------------------------------------------------- what an install would install
+//
+// The plan is asked of the same folders an install would search, and of an
+// installer whose stand-in would fail any download: it runs nothing but
+// `node --version`, downloads nothing and writes nothing.
+
+/// Every name under `dir`, as a path relative to it, sorted; links are not
+/// followed. A test's own folder only.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            names.push(path.strip_prefix(dir).unwrap().display().to_string());
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn the_plan_names_what_an_install_would_install_and_installs_nothing() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let stand = StandIn::start(|_| Reply::Status(500, "Internal Server Error")).await;
+    let mise = MiseInstaller::loopback(stand.port, vec![release_of(b"unused")], home.path().into());
+    // No mise in `dir`, and a node too old.
+    fake_node(dir.path(), "v16.20.0");
+    let before = (tree(home.path()), mise_args(dir.path()));
+
+    assert_eq!(
+        finder(&dir).install_plan(&npm(), &mise).await.unwrap(),
+        [
+            InstallItem::mise(MISE_VERSION, MISE_PLACE),
+            InstallItem::node("node@lts"),
+            InstallItem::command("GitHub CLI", "npm:example-cli")
+        ]
+    );
+    assert_eq!(
+        (tree(home.path()), mise_args(dir.path())),
+        before,
+        "the home's listing and mise's log are as they were"
+    );
+
+    fake_mise(dir.path(), "exit 0");
+    fake_node(dir.path(), "v22.11.0");
+    assert_eq!(
+        finder(&dir).install_plan(&npm(), &mise).await.unwrap(),
+        [InstallItem::command("GitHub CLI", "npm:example-cli")]
+    );
+    assert_eq!(
+        finder(&dir).install_plan(&gh(), &mise).await.unwrap(),
+        [InstallItem::command("GitHub CLI", "gh")]
+    );
+    assert_eq!(mise_args(dir.path()), None, "mise never ran");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("node.log")).unwrap(),
+        "--version\n--version\n",
+        "gh's plan ran no node"
+    );
+    assert!(stand.paths().is_empty());
+    assert!(!home.path().join(".local").exists());
+    assert_eq!(tree(home.path()), Vec::<String>::new());
+}
+
+// `node` is usually a mise shim: the plan reads its version as a check does.
+#[tokio::test]
+async fn the_plan_reads_node_s_version_as_a_check_reads_one() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    script(
+        dir.path(),
+        "node",
+        &format!(
+            "{}\necho v22.11.0",
+            writes_mise_variables(dir.path(), "node")
+        ),
+    );
+    let plan = finder(&dir)
+        .install_plan(&npm(), &MiseInstaller::none())
+        .await
+        .unwrap();
+    assert_eq!(
+        plan,
+        [InstallItem::command("GitHub CLI", "npm:example-cli")]
+    );
+    assert_eq!(
+        mise_variables_seen(dir.path(), "node"),
+        "false 1 /dev/null/mise\n"
+    );
+    assert_eq!(mise_args(dir.path()), None, "mise never ran");
+}
+
+#[tokio::test]
+async fn the_plan_refuses_as_the_install_does_in_the_same_order() {
+    // No mise; an installer with an empty table.
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let stand = StandIn::start(|_| Reply::Status(500, "Internal Server Error")).await;
+    let mise = MiseInstaller::loopback(stand.port, Vec::new(), home.path().into());
+    let over = CommandOverride {
+        flag: "--gh-bin".into(),
+        to: OverrideTo::Path("/path/to/gh".into()),
+    };
+    let unspecified = decl("gh", None, &[("brew", "gh")]);
+
+    assert_eq!(
+        finder(&dir).install_plan(&unspecified, &mise).await,
+        Err(InstallError::NoMiseSpec)
+    );
+    assert_eq!(
+        finder(&dir)
+            .with_override("gh", over.clone())
+            .install_plan(&gh(), &mise)
+            .await,
+        Err(InstallError::Overridden {
+            flag: "--gh-bin".into()
+        })
+    );
+    assert_eq!(
+        finder(&dir).install_plan(&gh(), &mise).await,
+        Err(InstallError::MiseMissing {
+            install_url: "https://mise.jdx.dev".into()
+        })
+    );
+    // In that order: no spec before the flag, the flag before mise.
+    assert_eq!(
+        finder(&dir)
+            .with_override("gh", over)
+            .install_plan(&unspecified, &mise)
+            .await,
+        Err(InstallError::NoMiseSpec)
+    );
+    assert!(stand.paths().is_empty());
+    assert_eq!(tree(home.path()), Vec::<String>::new());
+}
+
+// Under the daemon's switch the plan answers before `node` is looked up:
+// `node`, usually a mise shim, is never run.
+#[tokio::test]
+async fn without_mise_looked_up_the_plan_runs_no_node() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    fake_node(dir.path(), "v16.20.0");
+    assert_eq!(
+        finder(&dir)
+            .never_looked_up("mise")
+            .install_plan(&npm(), &MiseInstaller::none())
+            .await,
+        Err(InstallError::MiseMissing {
+            install_url: "https://mise.jdx.dev".into()
+        })
+    );
+    assert!(!dir.path().join("node.log").exists(), "node ran");
+    assert_eq!(mise_args(dir.path()), None, "mise ran");
+}
+
+#[tokio::test]
+async fn the_plan_refuses_as_the_post_would_where_the_daemon_has_no_home_folder() {
+    // No mise; an installer whose table has this machine's release and whose
+    // home is not there (then is a file).
+    let (dir, place) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let stand = StandIn::start(|_| Reply::Status(500, "Internal Server Error")).await;
+    let home = place.path().join("home");
+    let mise = MiseInstaller::loopback(stand.port, vec![release_of(b"unused")], home.clone());
+    let no_home = InstallError::MiseInstall(MiseInstallError::Write(
+        smithagents_plugin_host::WriteReason::NoHome,
+    ));
+
+    assert_eq!(
+        finder(&dir).install_plan(&gh(), &mise).await,
+        Err(no_home.clone())
+    );
+    fs::write(&home, "not a folder").unwrap();
+    assert_eq!(
+        finder(&dir).install_plan(&gh(), &mise).await,
+        Err(no_home.clone())
+    );
+    assert_eq!(
+        no_home.to_string(),
+        "mise could not be written to ~/.local/bin (the daemon has no home folder); nothing was installed"
+    );
+    assert!(stand.paths().is_empty());
+    assert_eq!(tree(place.path()), ["home"]);
+
+    // With mise found, the home is not looked at: the plan is the command alone.
+    fake_mise(dir.path(), "exit 0");
+    assert_eq!(
+        finder(&dir).install_plan(&gh(), &mise).await,
+        Ok(vec![InstallItem::command("GitHub CLI", "gh")])
+    );
+    assert_eq!(mise_args(dir.path()), None, "mise never ran");
+}
+
+/// What a test sets up before it asks for a plan and then for the install.
+#[derive(Debug, Clone, Copy)]
+enum Situation {
+    /// The command has no mise spec.
+    NoSpec,
+    /// A daemon flag gives the command's file.
+    Overridden,
+    /// No mise, and no release for this machine.
+    NoRelease,
+    /// No mise, and a home that is not there.
+    NoHome,
+    /// No mise, and no node.
+    NoMise,
+    /// mise, and a node too old.
+    OldNode,
+    /// mise, and a node new enough.
+    NewNode,
+}
+
+// The plan and the install, in the same situations, say the same: what the
+// plan says would be installed is what the install then installed, and a
+// plan's refusal is the install's.
+#[tokio::test]
+async fn the_plan_says_what_the_install_then_installs() {
+    use Situation::*;
+    let command = InstallItem::command("GitHub CLI", "npm:example-cli");
+    let node = InstallItem::node("node@lts");
+    let cases = [
+        (NoSpec, Err(InstallError::NoMiseSpec)),
+        (
+            Overridden,
+            Err(InstallError::Overridden {
+                flag: "--example-cli-bin".into(),
+            }),
+        ),
+        (
+            NoRelease,
+            Err(InstallError::MiseMissing {
+                install_url: "https://mise.jdx.dev".into(),
+            }),
+        ),
+        (
+            NoHome,
+            Err(InstallError::MiseInstall(MiseInstallError::Write(
+                smithagents_plugin_host::WriteReason::NoHome,
+            ))),
+        ),
+        (
+            NoMise,
+            Ok(vec![
+                InstallItem::mise(MISE_VERSION, MISE_PLACE),
+                node.clone(),
+                command.clone(),
+            ]),
+        ),
+        (OldNode, Ok(vec![node.clone(), command.clone()])),
+        (NewNode, Ok(vec![command.clone()])),
+    ];
+    for (situation, want) in cases {
+        let (dir, home, work) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let log = work.path().join("mise.log");
+        let (stand, mut mise) =
+            serving(served_mise(&log, MISE_VERSION, "exit 0"), home.path()).await;
+        let mut asked = npm();
+        let mut folders = finder(&dir);
+        match situation {
+            NoSpec => asked = decl("example-cli", None, &[("brew", "example-cli")]),
+            Overridden => {
+                folders = folders.with_override(
+                    "example-cli",
+                    CommandOverride {
+                        flag: "--example-cli-bin".into(),
+                        to: OverrideTo::Path("/path/to/example-cli".into()),
+                    },
+                )
+            }
+            NoRelease => mise = MiseInstaller::loopback(stand.port, Vec::new(), home.path().into()),
+            NoHome => {
+                let release = mise.release().into_iter().copied().collect();
+                mise = MiseInstaller::loopback(stand.port, release, home.path().join("gone"))
+            }
+            NoMise => {}
+            OldNode => {
+                fake_mise(dir.path(), "exit 0");
+                fake_node(dir.path(), "v16.20.0");
+            }
+            NewNode => {
+                fake_mise(dir.path(), "exit 0");
+                fake_node(dir.path(), "v22.11.0");
+            }
+        }
+        let unchanged = || {
+            (
+                tree(home.path()),
+                mise_args(dir.path()),
+                fs::read_to_string(&log).ok(),
+                stand.paths(),
+            )
+        };
+        let before = unchanged();
+
+        let plan = folders.install_plan(&asked, &mise).await;
+
+        assert_eq!(
+            unchanged(),
+            before,
+            "{situation:?}: the plan changed nothing"
+        );
+        assert_eq!(plan, want, "{situation:?}: the plan");
+        let done = folders
+            .install_all(&asked, &[], &mise)
+            .await
+            .map(|done| done.installed);
+        assert_eq!(done, want, "{situation:?}: the install");
+    }
+}

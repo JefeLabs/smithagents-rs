@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use smithagents_core::plugin::{MissingCommand, AGENT_COMMAND_LOOKED_UP};
+use smithagents_core::plugin::{InstallItem, InstallPlan, MissingCommand, AGENT_COMMAND_LOOKED_UP};
 use smithagents_plugin_host::{CommandState, InstallError, MissingReason};
 use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
 use tokio::time::Instant;
@@ -264,15 +264,7 @@ pub(super) async fn install(
         .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
-        // A finder that never looks mise up is the daemon's under
-        // SMITHAGENTS_NO_MISE_INSTALL=1: the answer says so, not that this
-        // kind of machine has no mise.
-        let e = match e {
-            InstallError::MiseMissing { .. } if !inner.commands.looks_up("mise") => {
-                ManagerError::MiseTakenAway
-            }
-            e => ManagerError::Install(e),
-        };
+        let e = refusal(inner, e);
         // The error carries an exit status at most, never mise's output.
         tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
         return Err(e);
@@ -310,4 +302,44 @@ pub(super) async fn install(
     }
     inner.wake.notify_one();
     Ok(())
+}
+
+/// What the finder's refusal of an install, or of its plan, is to the
+/// manager's caller.
+fn refusal(inner: &Inner, e: InstallError) -> ManagerError {
+    match e {
+        // A finder that never looks mise up is the daemon's under
+        // SMITHAGENTS_NO_MISE_INSTALL=1: the answer says so, not that this
+        // kind of machine has no mise.
+        InstallError::MiseMissing { .. } if !inner.commands.looks_up("mise") => {
+            ManagerError::MiseTakenAway
+        }
+        e => ManagerError::Install(e),
+    }
+}
+
+/// What installing the built-in plugin's command `name` would install now
+/// ([`smithagents_plugin_host::CommandFinder::install_plan`]), refused as
+/// [`install`] is before it installs anything. Takes no install lock, so
+/// during an install it answers what the lookups see then; logs nothing.
+/// Each item's name is cleaned as a label is.
+pub(super) async fn plan(
+    inner: &Inner,
+    plugin: &Managed,
+    name: &str,
+) -> Result<InstallPlan, ManagerError> {
+    let decl = builtin_command(plugin, name)?;
+    let items = inner
+        .commands
+        .install_plan(decl, &inner.mise)
+        .await
+        .map_err(|e| refusal(inner, e))?;
+    let will_install = items
+        .into_iter()
+        .map(|item| InstallItem {
+            name: clean_message(&item.name),
+            ..item
+        })
+        .collect();
+    Ok(InstallPlan { will_install })
 }

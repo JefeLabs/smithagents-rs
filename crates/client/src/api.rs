@@ -734,6 +734,21 @@ impl Client {
         self.fetch(self.http.post(url)).await
     }
 
+    /// What installing `id`'s command `name` would install now. Fails as the
+    /// install does before it installs anything (`plugin_not_found`,
+    /// `command_not_found`, `not_allowed`, `no_installer`,
+    /// `command_overridden`, `mise_missing`, and `mise_install_failed` when
+    /// mise would be installed but the daemon has no home folder); a daemon
+    /// older than this route answers 405 (`http_405`).
+    pub async fn install_plan(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<smithagents_core::plugin::InstallPlan, ClientError> {
+        let url = self.plugin_url(&[id, "commands", name, "install"], &[])?;
+        self.fetch(self.http.get(url)).await
+    }
+
     /// One page of a resource's items, as `params` asks. Fails with code
     /// `bad_cursor` for an `after` made for another query, `invalid_sort` or
     /// `invalid_filter` for a sort, filter or parent the resource's fields

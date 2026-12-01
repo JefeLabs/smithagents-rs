@@ -683,6 +683,7 @@ async fn every_plugin_route_needs_the_token() {
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
         (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
+        (Method::GET, "/v1/plugins/fixture/commands/gh/install"),
         (Method::GET, "/v1/tools"),
         (Method::GET, "/v1/catalog"),
         (Method::GET, "/v1/plugins/fixture/icon"),
@@ -1451,6 +1452,219 @@ async fn a_node_install_that_fails_answers_install_failed_naming_the_program() {
         "never the program's spec"
     );
     assert!(!fx.state.plugins.installing(), "the install ended");
+}
+
+// ------------------------------------------- what a POST would install, said by a GET
+
+#[tokio::test]
+async fn get_of_the_install_route_says_what_a_post_would_install() {
+    // No mise in `dir`; the installer's table has this machine's release.
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [
+            {"name": "mise", "version": "2026.11.9", "place": "~/.local/bin/mise"},
+            {"name": "Command gh", "spec": "gh"}]})
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!home.path().join(".local").exists());
+    assert_eq!(mise_log(dir.path(), "gh"), "");
+    assert!(!fx.state.plugins.installing(), "no install began");
+    let get = |id: &str, command: &str| format!("/v1/plugins/{id}/commands/{command}/install");
+    for (uri, want, code) in [
+        (get("hinted", "jq"), StatusCode::BAD_REQUEST, "no_installer"),
+        (get("third", "gh"), StatusCode::FORBIDDEN, "not_allowed"),
+        (get("nope", "gh"), StatusCode::NOT_FOUND, "plugin_not_found"),
+        (
+            get("needs-gh", "jq"),
+            StatusCode::NOT_FOUND,
+            "command_not_found",
+        ),
+    ] {
+        let (status, body) = fx.get(&uri).await;
+        assert_error(status, &body, want, code);
+    }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn get_of_the_install_route_refuses_an_override_and_a_machine_without_mise() {
+    // The default installer, MiseInstaller::none(), and no mise in `dir`.
+    let dir = TempDir::new().unwrap();
+    let fx = command_app(dir.path()).await;
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
+    assert_eq!(body["message"], format!("mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); install it from https://mise.jdx.dev, then try again", std::env::consts::OS, std::env::consts::ARCH));
+
+    // A flag gives the command's file.
+    fake_mise(dir.path());
+    let over = CommandOverride {
+        flag: "--gh-bin".into(),
+        to: OverrideTo::Path("/path/to/gh".into()),
+    };
+    let fx = app(
+        |_gate| {
+            vec![builtin(
+                manifest("needs-gh", &command("gh")),
+                Arc::new(Fixture),
+            )]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]).with_override("gh", over),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "command_overridden");
+    assert_eq!(
+        body["message"],
+        "this daemon was started with --gh-bin, so it runs that file; an install would not change what runs"
+    );
+    assert!(!body.to_string().contains("/path/to/gh"), "{body}");
+    assert_eq!(mise_log(dir.path(), "gh"), "", "mise never ran");
+}
+
+#[tokio::test]
+async fn get_of_the_install_route_refuses_as_the_post_would_without_a_home_folder() {
+    // No mise in `dir`; the installer's home is not there.
+    let (dir, place) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, &place.path().join("home")).await;
+
+    for method in [Method::GET, Method::POST] {
+        let (status, body) = fx
+            .call(
+                method.clone(),
+                "/v1/plugins/needs-gh/commands/gh/install",
+                None,
+            )
+            .await;
+        assert_error(
+            status,
+            &body,
+            StatusCode::BAD_GATEWAY,
+            "mise_install_failed",
+        );
+        assert_eq!(
+            body["message"],
+            "mise could not be written to ~/.local/bin (the daemon has no home folder); nothing was installed",
+            "{method}"
+        );
+    }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!place.path().join("home").exists());
+}
+
+// The daemon's switch: a finder that never looks mise up, and no installer.
+// The plan answers what the POST answers, before `node` (usually a mise shim)
+// is looked up: a stand-in `node` in the folders is never run.
+#[tokio::test]
+async fn get_of_the_install_route_under_the_switch_runs_no_node() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let node = dir.path().join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\necho ran >> '{}/node.log'\necho v16.20.0\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]).never_looked_up("mise"),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+
+    for method in [Method::GET, Method::POST] {
+        let (status, body) = fx
+            .call(
+                method.clone(),
+                "/v1/plugins/needs-npm/commands/example-cli/install",
+                None,
+            )
+            .await;
+        assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
+        assert_eq!(
+            body["message"],
+            smithagents_server::plugins::MISE_TAKEN_AWAY,
+            "{method}"
+        );
+    }
+    assert!(!dir.path().join("node.log").exists(), "node ran");
+    assert_eq!(mise_log(dir.path(), "npm:example-cli"), "", "mise ran");
+    assert_eq!(mise_log(dir.path(), "node@lts"), "", "mise ran");
+}
+
+// The plan takes no install lock: while an install runs, it answers what the
+// lookups see then.
+#[tokio::test]
+async fn get_of_the_install_route_answers_while_an_install_runs() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let fx = command_app(dir.path()).await;
+    let uri = "/v1/plugins/waiting/commands/slow/install";
+    let first = tokio::spawn(router(fx.state.clone()).oneshot(install_request(uri)));
+    file_appears(dir.path().join("started-slow")).await;
+    assert!(fx.state.plugins.installing());
+
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [{"name": "Command gh", "spec": "gh"}]})
+    );
+    assert_eq!(mise_log(dir.path(), "gh"), "", "mise ran for gh");
+
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let response = first.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+// Each item's name is cleaned as a label is.
+#[tokio::test]
+async fn the_plan_s_names_are_cleaned_as_labels_are() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let spaced = "[[commands]]\nname = \"example-cli\"\nlabel = \"  Example   CLI  \"\n\
+                  install = { mise = \"example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("spaced", spaced), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let (status, body) = fx
+        .get("/v1/plugins/spaced/commands/example-cli/install")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [{"name": "Example CLI", "spec": "example-cli"}]})
+    );
 }
 
 // ------------------------------------------------------ what a plugin declares

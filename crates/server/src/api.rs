@@ -178,7 +178,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/v1/plugins/{id}/commands/{name}/install",
-            post(install_plugin_command),
+            get(plugin_install_plan).post(install_plugin_command),
         )
         .route("/v1/secrets", get(get_secrets))
         .route("/v1/secrets/check", post(check_secrets))
@@ -777,6 +777,18 @@ async fn install_plugin_command(
     detached(async move { plugins.install_command(&id, &name).await })
         .await
         .map(Json)
+}
+
+/// What installing a built-in plugin's command would install now, in order,
+/// refused as the install is before it installs anything (the home's refusal
+/// too, 502 `mise_install_failed`). Installs, downloads and writes nothing,
+/// and takes no install lock. Not detached: it changes nothing a lost client
+/// would cut short.
+async fn plugin_install_plan(
+    State(s): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<smithagents_core::plugin::InstallPlan>, ApiError> {
+    Ok(Json(s.plugins.install_plan(&id, &name).await?))
 }
 
 #[derive(Deserialize, Default)]

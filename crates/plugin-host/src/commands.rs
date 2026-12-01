@@ -519,16 +519,7 @@ impl CommandFinder {
         env: &[(&str, &str)],
         mise: &MiseInstaller,
     ) -> Result<Installed, InstallError> {
-        let spec = decl
-            .install
-            .get("mise")
-            .filter(|spec| CommandDecl::is_valid_spec(spec))
-            .ok_or(InstallError::NoMiseSpec)?;
-        if let Some(over) = self.overridden(&decl.name) {
-            return Err(InstallError::Overridden {
-                flag: over.flag.clone(),
-            });
-        }
+        let spec = self.spec_to_install(decl)?;
         let mut installed = Vec::new();
         let program = match self.find("mise") {
             Some(found) => found,
@@ -576,6 +567,58 @@ impl CommandFinder {
             state: self.check_with(decl, env).await,
             installed,
         })
+    }
+
+    /// What `install_all(decl, _, mise)` would install now, in order, with its
+    /// refusals before mise (`NoMiseSpec`, `Overridden`, `MiseMissing`) and,
+    /// where mise would be installed, the home's (`mise.check_home()`, as
+    /// `MiseInstall(Write(NoHome))`): mise when none is found, Node.js for an
+    /// `npm:` spec when none new enough is found, and always the command.
+    /// Runs nothing but `node --version`; reads the home's metadata; downloads
+    /// and writes nothing.
+    ///
+    /// Each answer is the install's own decision, asked of the same lookups
+    /// now: [`Self::install_all`] asks them again when it runs, so another
+    /// install in between can change what it does.
+    pub async fn install_plan(
+        &self,
+        decl: &CommandDecl,
+        mise: &MiseInstaller,
+    ) -> Result<Vec<InstallItem>, InstallError> {
+        let spec = self.spec_to_install(decl)?;
+        let mut plan = Vec::new();
+        if self.find("mise").is_none() {
+            // The installer's own first step: no release, no install.
+            if mise.release().is_none() {
+                return Err(InstallError::MiseMissing {
+                    install_url: MISE_INSTALL_URL.to_string(),
+                });
+            }
+            mise.check_home().map_err(InstallError::MiseInstall)?;
+            plan.push(InstallItem::mise(MISE_VERSION, MISE_PLACE));
+        }
+        if needs_node(spec) && !self.node_is_there().await {
+            plan.push(InstallItem::node(NODE_SPEC));
+        }
+        plan.push(InstallItem::command(&decl.label, spec));
+        Ok(plan)
+    }
+
+    /// The declaration's `install.mise` spec, refused as every install
+    /// refuses before it looks for mise: `NoMiseSpec` without a valid one,
+    /// then `Overridden` when a daemon flag gives the command.
+    fn spec_to_install<'a>(&self, decl: &'a CommandDecl) -> Result<&'a String, InstallError> {
+        let spec = decl
+            .install
+            .get("mise")
+            .filter(|spec| CommandDecl::is_valid_spec(spec))
+            .ok_or(InstallError::NoMiseSpec)?;
+        if let Some(over) = self.overridden(&decl.name) {
+            return Err(InstallError::Overridden {
+                flag: over.flag.clone(),
+            });
+        }
+        Ok(spec)
     }
 
     /// Whether Node.js is there for a program an `npm:` spec installs: a

@@ -935,6 +935,21 @@ impl PluginManager {
         Ok(self.inner.publish_status(plugin).await)
     }
 
+    /// The plan of installing the built-in plugin `id`'s command `command`:
+    /// `UnknownPlugin`, `NotAllowed`, `UnknownCommand` as `install_command`
+    /// refuses, then the finder's refusals as `ManagerError::Install`. Takes no
+    /// install lock; each item's `name` cleaned as a label is. Under
+    /// SMITHAGENTS_NO_MISE_INSTALL=1 the refusal is the install's,
+    /// `MiseTakenAway`, before `node` is looked up.
+    pub async fn install_plan(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<smithagents_core::plugin::InstallPlan, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        commands::plan(&self.inner, plugin, command).await
+    }
+
     /// Whether an install runs now (the manager's `installing` flag): the
     /// daemon's idle monitor counts it as activity.
     pub fn installing(&self) -> bool {
