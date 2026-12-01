@@ -247,8 +247,8 @@ pub(super) fn builtin_command<'a>(
 /// problem is looked at again and everything is due now); otherwise it
 /// needs setup for what is still missing. A plugin without resources keeps
 /// no problem: its status checks its commands when it is read, so the install
-/// only forgets the last check. Answers what mise installed, in order, each
-/// item's name cleaned as a label is.
+/// only forgets the last check. Answers what the install installed, in order
+/// (mise, Node.js, the command), each item's name cleaned as a label is.
 pub(super) async fn install(
     inner: &Inner,
     plugin: &Managed,

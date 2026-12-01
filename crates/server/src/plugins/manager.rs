@@ -925,7 +925,8 @@ impl PluginManager {
     /// (`mise use --global` edits one global file). Refused for an installed
     /// plugin. When no mise is found, the manager's installer
     /// ([`ManagerConfig::mise`]) installs it first. Answers the plugin's
-    /// status after the install and what mise installed, in order: whether
+    /// status after the install and what the install installed, in order
+    /// (mise, Node.js, the command): whether
     /// the command itself now runs is the status's state. The install did
     /// not make the command usable when that state is `needs_setup` and
     /// names the command; any other state that is not `ready` (such as a

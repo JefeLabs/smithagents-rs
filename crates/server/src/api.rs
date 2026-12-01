@@ -769,8 +769,8 @@ async fn sync_plugin_resource(
 /// Installs a built-in plugin's command with mise: the request is the user's
 /// approval. Detached: an install that lost its client still finishes, and
 /// its result still updates the plugin. Answers the plugin's status after
-/// the install and what mise installed; whether the command runs is the
-/// status's state.
+/// the install and what the install installed, in order (mise, Node.js, the
+/// command); whether the command runs is the status's state.
 async fn install_plugin_command(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,

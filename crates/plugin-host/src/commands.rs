@@ -491,7 +491,9 @@ impl CommandFinder {
 
     /// Runs `mise use --global <spec>` for the declaration's `install.mise`
     /// spec (installing the command and adding it to the user's global mise
-    /// configuration, so it is on the user's `PATH` too), then checks the
+    /// configuration: the command is then in mise's shims folder, which the
+    /// default finder searches, and on the user's `PATH` only where the user
+    /// activated mise or put that folder there), then checks the
     /// command again. mise's output is discarded; it may run for 10 minutes.
     /// Neither mise nor the check is given the command's secrets. Run only
     /// when the user asks for it. [`Self::install_with`] with no variables.
