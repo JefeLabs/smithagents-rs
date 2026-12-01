@@ -924,17 +924,18 @@ open = proposed, running, or conflict that awaits a decision
   own sentences name a status, never an answer's body. And before anything
   is given an answer to the send, the host replaces in its body and in
   each of its headers' values what it added for the credential with
-  `[secret]`: the header's whole value, the token or the base64 alone
-  without `Bearer` or `Basic`, and each secret's own value, each when it
-  is 8 bytes or more. Every occurrence is found, overlapping ones
-  included, and each run of bytes they cover together becomes one
-  `[secret]`. So a service that echoes the credential cannot put it in a
-  run, an event, the plugin's status or the log, even through a
-  completion that quotes the answer. Nothing shorter than 8 bytes is
-  masked on its own, a named header's whole value included (a short
-  token only inside `Bearer <token>`): so short a value is too likely to
-  be ordinary text, which masking would blank in the answer the
-  completion reads. The send asks for an answer that is not encoded
+  `[secret]`: the header's whole value, at any length, since it is the
+  credential itself; and the token or the base64 alone without `Bearer`
+  or `Basic`, and each secret's own value, each when it is 8 bytes or
+  more. Every occurrence is found, overlapping ones included, and each run
+  of bytes they cover together becomes one `[secret]`. So a service that
+  echoes the credential cannot put it in a run, an event, the plugin's
+  status or the log, even through a completion that quotes the answer. A
+  part of the value or a secret on its own shorter than 8 bytes is not
+  masked (a short token only inside `Bearer <token>`): so short a text is
+  too likely to be ordinary. A named header whose value is very short
+  blanks that text wherever it occurs in the answer the completion reads.
+  The send asks for an answer that is not encoded
   (`Accept-Encoding: identity`; a plan may not set that header itself),
   and an answer whose `Content-Encoding` is anything but `identity` is
   handed on with its headers and no body, since the host cannot see

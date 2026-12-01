@@ -27,8 +27,9 @@ const PASSWORD: &str = "pw-5ecret-value-3";
 const API_KEY: &str = "key-5ecret-value-4";
 /// Seven bytes: too short to be masked on its own.
 const SHORT: &str = "7-bytes";
-/// One byte: a named header's value of it is not masked at all.
-const ONE: &str = "1";
+/// Three bytes: masked as a named header's whole value, and inside
+/// `Bearer xyz`, never alone.
+const TINY: &str = "xyz";
 /// No header can carry it: it holds a line break.
 const NOT_A_HEADER: &str = "bad-5ecret\nvalue";
 
@@ -66,8 +67,13 @@ label = "API key"
 hosts = ["fixture.invalid"]
 
 [[secrets]]
-key = "one"
-label = "One byte"
+key = "tiny"
+label = "Three bytes"
+hosts = ["fixture.invalid"]
+
+[[secrets]]
+key = "empty"
+label = "Empty"
 hosts = ["fixture.invalid"]
 
 [[secrets]]
@@ -84,7 +90,8 @@ fn services() -> Arc<HostServices> {
         ("user", USER),
         ("password", PASSWORD),
         ("api-key", API_KEY),
-        ("one", ONE),
+        ("tiny", TINY),
+        ("empty", ""),
         ("bad", NOT_A_HEADER),
     ]
     .into_iter()
@@ -266,21 +273,38 @@ async fn the_send_masks_what_the_host_added_in_the_body_and_the_headers() {
     assert_eq!(answer.body, body("[secret]", SHORT, USER, PASSWORD));
     assert_eq!(echoes(&answer), (Some("[secret]"), Some(SHORT)));
 
-    // A named header of one byte: nothing under 8 bytes is masked, its
-    // whole value included, so the answer holding it comes back as sent.
+    // A named header of three bytes: its whole value is the credential,
+    // masked at any length, in the body and in a header of the answer.
+    let named = |secret: &str| Auth::Header {
+        name: "X-Api-Key".into(),
+        secret: secret.into(),
+    };
+    let answer = send.http(post(port, "/echo", named("tiny"))).await.unwrap();
+    assert_eq!(answer.body, body("[secret]", "[secret]", USER, PASSWORD));
+    assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
+
+    // A token of three bytes: the whole `Bearer xyz` is masked, the bare
+    // token alone is not.
     let answer = send
         .http(post(
             port,
             "/echo",
-            Auth::Header {
-                name: "X-Api-Key".into(),
-                secret: "one".into(),
+            Auth::Bearer {
+                secret: "tiny".into(),
             },
         ))
         .await
         .unwrap();
-    assert_eq!(answer.body, body(ONE, ONE, USER, PASSWORD));
-    assert_eq!(echoes(&answer), (Some(ONE), Some(ONE)));
+    assert_eq!(answer.body, body("[secret]", TINY, USER, PASSWORD));
+    assert_eq!(echoes(&answer), (Some("[secret]"), Some(TINY)));
+
+    // An empty named header masks nothing, and the answer comes back.
+    let answer = send
+        .http(post(port, "/echo", named("empty")))
+        .await
+        .unwrap();
+    assert_eq!(answer.body, body("", "", USER, PASSWORD));
+    assert_eq!(echoes(&answer), (Some(""), Some("")));
 }
 
 #[tokio::test]

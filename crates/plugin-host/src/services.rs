@@ -366,19 +366,21 @@ impl fmt::Debug for HostServices {
     }
 }
 
-/// The shortest value masked in an answer to the daemon's send, in bytes,
-/// whatever it is (a named header's whole value included): a shorter one is
-/// too likely to be ordinary text, which masking would blank in the answer
-/// the plugin's completion reads. The same number, for the same reason, as
-/// the daemon's masker of what an agent prints (`MIN_MASKED_BYTES` in the
-/// server's `secrets::mask`), which this crate cannot reach: the server
-/// depends on it, not it on the server.
+/// The shortest part of a credential masked on its own in an answer to the
+/// daemon's send, in bytes: the value after the header's scheme word, and
+/// each secret's own value. A shorter one is too likely to be ordinary
+/// text, which masking would blank in the answer the plugin's completion
+/// reads. The header's whole value is the credential itself and is masked
+/// at any length. The same number, for the same reason, as the daemon's
+/// masker of what an agent prints (`MIN_MASKED_BYTES` in the server's
+/// `secrets::mask`), which this crate cannot reach: the server depends on
+/// it, not it on the server.
 const MIN_MASKED_BYTES: usize = 8;
 
 /// What the daemon's send replaces in an answer ([`SendHandle::http`]):
-/// the values the host added for the credential, each of
-/// [`MIN_MASKED_BYTES`] or more, once, longest first. It holds secret
-/// values, so it has no `Debug` and is never logged.
+/// the values the host added for the credential, each once, longest first,
+/// never an empty one. It holds secret values, so it has no `Debug` and is
+/// never logged.
 #[derive(Default)]
 struct Masks(Vec<Vec<u8>>);
 
@@ -387,9 +389,9 @@ const MASK: &[u8] = b"[secret]";
 
 impl Masks {
     /// The masks of `header`, the credential's header as the host added it:
-    /// its whole value; with `scheme` (`Bearer`, `Basic`), the value after
-    /// its first blank; and each of `secrets`. Each only when it is
-    /// [`MIN_MASKED_BYTES`] or more ([`Self::of_values`]).
+    /// its whole value, at any length but empty; and, each only when it is
+    /// [`MIN_MASKED_BYTES`] or more, the value after its first blank with
+    /// `scheme` (`Bearer`, `Basic`) and each of `secrets`.
     fn of(header: &HeaderValue, scheme: bool, secrets: &[&Secret]) -> Masks {
         let whole = header.as_bytes();
         let after_scheme = scheme
@@ -397,16 +399,29 @@ impl Masks {
             .flatten()
             .map(|blank| &whole[blank + 1..]);
         let own = secrets.iter().map(|secret| secret.expose().as_bytes());
-        Masks::of_values(std::iter::once(whole).chain(after_scheme).chain(own))
+        let parts = after_scheme
+            .into_iter()
+            .chain(own)
+            .filter(|part| part.len() >= MIN_MASKED_BYTES);
+        Masks::sorted(std::iter::once(whole).chain(parts))
     }
 
-    /// `values` that are [`MIN_MASKED_BYTES`] or more, each once, longest
-    /// first. Nothing shorter is masked on its own, so an empty value, which
-    /// would be found everywhere, is never searched for.
+    /// `values` that are [`MIN_MASKED_BYTES`] or more ([`Self::sorted`]):
+    /// secrets on their own, of which nothing shorter is masked.
     fn of_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Masks {
+        Masks::sorted(
+            values
+                .into_iter()
+                .filter(|value| value.len() >= MIN_MASKED_BYTES),
+        )
+    }
+
+    /// `values`, each once, longest first. An empty value, which would be
+    /// found everywhere, is never searched for.
+    fn sorted<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Masks {
         let mut masks: Vec<Vec<u8>> = values
             .into_iter()
-            .filter(|value| value.len() >= MIN_MASKED_BYTES)
+            .filter(|value| !value.is_empty())
             .map(<[u8]>::to_vec)
             .collect();
         // Longest first, so that the first found where several begin is
@@ -591,17 +606,21 @@ impl SendHandle {
     /// echoes. Every occurrence, overlapping ones included, in the body (as
     /// bytes, UTF-8 or not) and in every header's value, is found, and each
     /// run of bytes they cover together becomes one `[secret]`, of each of
-    /// these that is 8 bytes or more:
+    /// these:
     ///
     /// - the whole value of the header the host added (`Bearer <token>`,
-    ///   `Basic <base64>`, or a named header's value);
+    ///   `Basic <base64>`, or a named header's value), at any length but
+    ///   empty: it is the credential itself;
     /// - that value without its scheme word, for `Bearer` and `Basic` (the
-    ///   token alone, or the base64 alone);
-    /// - each secret's own value the credential used.
+    ///   token alone, or the base64 alone), when it is 8 bytes or more;
+    /// - each secret's own value the credential used, when it is 8 bytes or
+    ///   more.
     ///
-    /// Nothing shorter than 8 bytes is masked on its own, a named header's
-    /// whole value included: so short a value is too likely to be ordinary
-    /// text, which masking would blank in the answer the completion reads.
+    /// A part of the value, or a secret on its own, is masked only from 8
+    /// bytes: shorter, it is too likely to be ordinary text. The whole value
+    /// is masked at any length, so a named header whose value is very short
+    /// blanks that text wherever it occurs in the answer the completion
+    /// reads.
     ///
     /// The host asks for an answer that is not encoded
     /// (`Accept-Encoding: identity`, which a plan may not set itself), and
@@ -617,9 +636,9 @@ impl SendHandle {
     /// - an echo the service transforms (percent-encoded, escaped in JSON,
     ///   in another case, the token in base64) or gives only a part of is
     ///   not recognised;
-    /// - a value shorter than 8 bytes is never masked on its own: a short
-    ///   token only inside `Bearer <token>`, and a named header's value of 7
-    ///   bytes or fewer not at all (a `Basic` user name can be short too);
+    /// - a part of the value or a secret shorter than 8 bytes is not masked
+    ///   on its own: a short token only inside `Bearer <token>` (a `Basic`
+    ///   user name or password can be short too);
     /// - a plugin's own calls ([`CallHandle::http`]: a plan's and a
     ///   completion's reads, as a sync's) add no mask to their answers;
     /// - a secret's value a plugin is given by another road is not this
@@ -773,20 +792,34 @@ mod tests {
     }
 
     #[test]
-    fn nothing_shorter_than_8_bytes_is_masked_and_nothing_empty_is_searched_for() {
-        // A named header's value of 1 byte, and one that is empty: neither
-        // is a mask, so an answer holding them comes back as it was.
-        for value in ["1", ""] {
-            let header = HeaderValue::from_str(value).unwrap();
-            let secret = Secret::new(value);
-            let masks = Masks::of(&header, false, &[&secret]);
-            assert!(masks.0.is_empty(), "{value:?}");
-            assert_eq!(masks.masked(b"status 1 of 1"), b"status 1 of 1");
-        }
-        // Eight bytes is masked.
-        let header = HeaderValue::from_static("8-bytes!");
-        let masks = Masks::of(&header, false, &[&Secret::new("8-bytes!")]);
-        assert_eq!(masks.masked(b"a 8-bytes! b"), b"a [secret] b");
+    fn the_whole_value_at_any_length_and_nothing_empty_is_searched_for() {
+        // A named header's whole value is the credential: masked at any
+        // length, a short one wherever it occurs.
+        let header = HeaderValue::from_static("xyz");
+        let masks = Masks::of(&header, false, &[&Secret::new("xyz")]);
+        assert_eq!(
+            masks.masked(b"key xyz, again xyz."),
+            b"key [secret], again [secret]."
+        );
+        // An empty value is no mask: the answer comes back as it was, and
+        // the reading ends.
+        let header = HeaderValue::from_static("");
+        let masks = Masks::of(&header, false, &[&Secret::new("")]);
+        assert!(masks.0.is_empty());
+        assert_eq!(masks.masked(b"status 1 of 1"), b"status 1 of 1");
+        // A part, or a secret on its own, only from 8 bytes: a token of 3
+        // bytes is masked inside `Bearer xyz`, not alone.
+        let header = HeaderValue::from_static("Bearer xyz");
+        let masks = Masks::of(&header, true, &[&Secret::new("xyz")]);
+        assert_eq!(masks.masked(b"Bearer xyz and xyz"), b"[secret] and xyz");
+        // Of the secrets a command printed, also only from 8 bytes.
+        let given = |value: &str| vec![("NAME".to_owned(), Secret::new(value))];
+        assert_eq!(mask_secrets(b"a xyz b", &given("xyz")), b"a xyz b");
+        assert_eq!(
+            mask_secrets(b"a 8-bytes! b", &given("8-bytes!")),
+            b"a [secret] b"
+        );
+        assert_eq!(mask_secrets(b"a b", &given("")), b"a b");
     }
 
     #[test]
