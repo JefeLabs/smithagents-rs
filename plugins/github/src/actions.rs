@@ -1,0 +1,336 @@
+//! The plugin's two actions (contract 2), both remote: `comment`, on an
+//! issue or a pull request, and `set_state`, which closes or reopens an
+//! issue.
+//!
+//! The plugin only plans them and reads GitHub's answer: each plan holds
+//! one write to `https://api.github.com`, which the daemon sends once the
+//! owner has approved the plan, as the account of the GitHub sign-in in use
+//! then. `set_state` reads the issue first (the one request the plugin
+//! makes itself), and the issue's state is the plan's `source_version`, so
+//! an issue changed between the proposal and the approval sends nothing.
+//!
+//! A record's `repository` and `number` come from GitHub: each is checked
+//! (the repository as a configured one is) before a path is built of them,
+//! and a body is written only by the JSON encoder. Of an answer, only a
+//! JSON object's string `message` (cut to 200 characters) and its
+//! `html_url` (an `https` address on `github.com`) are read.
+
+use serde_json::{json, Value};
+use smithagents_plugin_protocol::{
+    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpResponse, PluginError,
+};
+
+use crate::{checked_url, http, opt_str, valid_part};
+
+/// A record without a repository or a number the plugin can address.
+const NO_REPOSITORY: &str = "this record names no repository or number";
+/// The one detail of a comment's plan.
+const POSTED_AS: &str = "Posted as the account of the GitHub sign-in.";
+/// What a record's `repository` value begins with: the repository's
+/// identity ([`crate::identity`]).
+const IDENTITY_PREFIX: &str = "github.com/";
+/// The most characters of an owner's and of a repository's name, as a
+/// configured repository is checked.
+const MAX_OWNER: usize = 39;
+const MAX_NAME: usize = 100;
+/// The most characters of GitHub's `message` a refusal keeps.
+const MAX_MESSAGE_CHARS: usize = 200;
+
+/// The issue or pull request a run is on, read from its record and
+/// checked: only these parts make a path.
+struct Target {
+    owner: String,
+    name: String,
+    number: u64,
+    /// The resource the record belongs to, which its outcome syncs.
+    resource: &'static str,
+}
+
+impl Target {
+    /// The run's record as `req` gives it, of one of `resources`. Refused
+    /// with [`NO_REPOSITORY`] when it has no `repository` of the form
+    /// `github.com/<owner>/<name>`, each part as [`crate::repositories`]
+    /// checks a configured one, or no `number` that is a whole number of 1
+    /// or more.
+    fn of(req: &ActionRequest, resources: &[&'static str]) -> Result<Target, PluginError> {
+        let resource = resources
+            .iter()
+            .copied()
+            .find(|kind| req.resource.as_deref() == Some(*kind))
+            .ok_or_else(|| refused("the action does not apply to that resource"))?;
+        let fields = req
+            .target
+            .as_ref()
+            .map(|item| &item.fields)
+            .ok_or_else(|| refused(NO_REPOSITORY))?;
+        let (owner, name) = opt_str(fields, "repository")
+            .and_then(|repository| repository.strip_prefix(IDENTITY_PREFIX))
+            .and_then(|repo| repo.split_once('/'))
+            .filter(|(owner, name)| valid_part(owner, MAX_OWNER) && valid_part(name, MAX_NAME))
+            .ok_or_else(|| refused(NO_REPOSITORY))?;
+        let number = fields
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| refused(NO_REPOSITORY))?;
+        Ok(Target {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            number,
+            resource,
+        })
+    }
+
+    /// `<owner>/<name>`.
+    fn repo(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+
+    /// The issue's address on the API, which a pull request also has.
+    fn issue_url(&self) -> String {
+        format!(
+            "{}repos/{}/{}/issues/{}",
+            http::API_PREFIX,
+            self.owner,
+            self.name,
+            self.number
+        )
+    }
+}
+
+fn refused(message: impl Into<String>) -> PluginError {
+    PluginError::Refused {
+        message: message.into(),
+    }
+}
+
+/// An input the daemon checks before any call, missing all the same.
+fn no_input(key: &str) -> PluginError {
+    PluginError::Other {
+        message: format!("input {key:?} is missing"),
+    }
+}
+
+/// The state `set_state` is asked for.
+#[derive(Clone, Copy)]
+enum State {
+    Open,
+    Completed,
+    NotPlanned,
+}
+
+impl State {
+    fn of(req: &ActionRequest) -> Result<State, PluginError> {
+        match opt_str(&req.inputs, "state") {
+            Some("open") => Ok(State::Open),
+            Some("completed") => Ok(State::Completed),
+            Some("not_planned") => Ok(State::NotPlanned),
+            _ => Err(no_input("state")),
+        }
+    }
+
+    /// The issue's `source_version` when it is already in this state.
+    fn version(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Completed => "closed:completed",
+            State::NotPlanned => "closed:not_planned",
+        }
+    }
+
+    /// As a person reads it: `open`, `closed as completed`, `closed as not
+    /// planned`.
+    fn words(self) -> &'static str {
+        match self {
+            State::Open => "open",
+            State::Completed => "closed as completed",
+            State::NotPlanned => "closed as not planned",
+        }
+    }
+
+    /// What the `PATCH` sends.
+    fn body(self) -> Value {
+        match self {
+            State::Open => json!({ "state": "open" }),
+            State::Completed => json!({ "state": "closed", "state_reason": "completed" }),
+            State::NotPlanned => json!({ "state": "closed", "state_reason": "not_planned" }),
+        }
+    }
+}
+
+/// The plan of one run of `req.action` ([`Plugin::plan_action`]).
+///
+/// [`Plugin::plan_action`]: smithagents_plugin_protocol::Plugin::plan_action
+pub fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, PluginError> {
+    match req.action.as_str() {
+        "comment" => plan_comment(req),
+        "set_state" => plan_set_state(host, req),
+        other => Err(unknown_action(other)),
+    }
+}
+
+/// One `POST` of the comment, read from nothing.
+fn plan_comment(req: &ActionRequest) -> Result<ActionPlan, PluginError> {
+    let target = Target::of(req, &["issue", "pull_request"])?;
+    let body = opt_str(&req.inputs, "body").ok_or_else(|| no_input("body"))?;
+    Ok(ActionPlan {
+        summary: format!("Comment on #{} in {}", target.number, target.repo()),
+        details: vec![POSTED_AS.into()],
+        requests: vec![http::write(
+            HttpMethod::Post,
+            format!("{}/comments", target.issue_url()),
+            &json!({ "body": body }),
+        )],
+        source_version: None,
+    })
+}
+
+/// The issue read, then one `PATCH` of its state, the state read its
+/// `source_version`.
+fn plan_set_state(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, PluginError> {
+    let target = Target::of(req, &["issue"])?;
+    let asked = State::of(req)?;
+    let n = target.number;
+    let repo = target.repo();
+    let url = target.issue_url();
+    let entry = http::get(host, &url, &repo)?.body;
+    let unexpected = || PluginError::Other {
+        message: format!("{repo}: GitHub sent an unexpected answer"),
+    };
+    if !entry.is_object() {
+        return Err(unexpected());
+    }
+    // As the issue listing reads it: an entry with `pull_request` is one.
+    if entry.get("pull_request").is_some() {
+        return Err(refused(format!("#{n} is a pull request")));
+    }
+    let version = match opt_str(&entry, "state") {
+        Some("open") => "open".to_owned(),
+        Some("closed") => match opt_str(&entry, "state_reason") {
+            Some(reason) => format!("closed:{reason}"),
+            None => "closed".to_owned(),
+        },
+        _ => return Err(unexpected()),
+    };
+    if version == asked.version() {
+        return Err(refused(format!("#{n} is already {}", asked.words())));
+    }
+    let summary = match asked {
+        State::Open => format!("Reopen #{n} in {repo}"),
+        State::Completed => format!("Close #{n} in {repo} as completed"),
+        State::NotPlanned => format!("Close #{n} in {repo} as not planned"),
+    };
+    Ok(ActionPlan {
+        summary,
+        details: Vec::new(),
+        requests: vec![http::write(HttpMethod::Patch, url, &asked.body())],
+        source_version: Some(version),
+    })
+}
+
+/// What came of a run, from GitHub's answer to its one write
+/// ([`Plugin::complete_action`]): 200 or 201 is done; 401 a rejected token;
+/// 403, 404, 410 and 422 a refusal with GitHub's message; 409 and 412 a
+/// conflict; anything else a failure naming the status. Of the answer, only
+/// a refusal's message and a done run's link are read.
+///
+/// [`Plugin::complete_action`]: smithagents_plugin_protocol::Plugin::complete_action
+pub fn complete(
+    req: &ActionRequest,
+    responses: &[HttpResponse],
+) -> Result<ActionOutcome, PluginError> {
+    let answer = responses.last().ok_or_else(|| PluginError::Other {
+        message: "GitHub's answer is missing".into(),
+    })?;
+    let status = answer.status;
+    let returned = || format!("GitHub returned status {status}");
+    match status {
+        200 | 201 => {}
+        401 => {
+            return Err(PluginError::Auth {
+                message: "GitHub rejected the token".into(),
+            })
+        }
+        403 | 404 | 410 | 422 => {
+            return Err(refused(match message(&answer.body) {
+                Some(message) => format!("GitHub refused: {message}"),
+                None => returned(),
+            }))
+        }
+        409 | 412 => {
+            return Err(PluginError::Conflict {
+                message: returned(),
+            })
+        }
+        _ => {
+            return Err(PluginError::Http {
+                message: returned(),
+            })
+        }
+    }
+    let (target, message) = match req.action.as_str() {
+        "comment" => {
+            let target = Target::of(req, &["issue", "pull_request"])?;
+            let message = format!("Commented on #{}", target.number);
+            (target, message)
+        }
+        "set_state" => {
+            let target = Target::of(req, &["issue"])?;
+            let n = target.number;
+            let message = match State::of(req)? {
+                State::Open => format!("Reopened #{n}"),
+                State::Completed => format!("Closed #{n} as completed"),
+                State::NotPlanned => format!("Closed #{n} as not planned"),
+            };
+            (target, message)
+        }
+        other => return Err(unknown_action(other)),
+    };
+    Ok(ActionOutcome {
+        message,
+        url: link(&answer.body),
+        sync: vec![target.resource.to_owned()],
+    })
+}
+
+fn unknown_action(action: &str) -> PluginError {
+    PluginError::Other {
+        message: format!("unknown action {action:?}"),
+    }
+}
+
+/// The answer's JSON object, when it is one.
+fn object(body: &[u8]) -> Option<serde_json::Map<String, Value>> {
+    match serde_json::from_slice(body).ok()? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+/// GitHub's `message`: a string member of the answer's object, cut to 200
+/// characters; none when it is blank.
+fn message(body: &[u8]) -> Option<String> {
+    let object = object(body)?;
+    let text: String = object
+        .get("message")?
+        .as_str()?
+        .chars()
+        .take(MAX_MESSAGE_CHARS)
+        .collect();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The answer's `html_url`, kept only when it is a plain `https` address
+/// on `github.com` itself (its default port, no user name or password):
+/// the plugin knows its service, and a link anywhere else is none.
+fn link(body: &[u8]) -> Option<String> {
+    let object = object(body)?;
+    let raw = checked_url(object.get("html_url")?.as_str()?)?;
+    let parsed = url::Url::parse(&raw).ok()?;
+    let github = parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    github.then_some(raw)
+}

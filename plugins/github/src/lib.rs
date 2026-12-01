@@ -8,7 +8,11 @@
 //! Every record's `fields` fit the types `plugin.toml` declares for them: the
 //! daemon refuses a whole page when one record does not, so a value GitHub
 //! leaves out, or gives in another form, is left out here too.
+//!
+//! Its actions ([`actions`]: `comment`, `set_state`) only read too: each
+//! plans a write, which the daemon sends once the owner has approved it.
 
+mod actions;
 mod branches;
 mod cursor;
 mod http;
@@ -130,6 +134,24 @@ impl Plugin for GitHub {
             });
         }
         sync_fn(host, &repos, req.cursor.as_deref())
+    }
+
+    fn plan_action(
+        &self,
+        host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+    ) -> Result<smithagents_plugin_protocol::ActionPlan, PluginError> {
+        actions::plan(host, &req)
+    }
+
+    fn complete_action(
+        &self,
+        _host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+        _plan: smithagents_plugin_protocol::ActionPlan,
+        responses: Vec<smithagents_plugin_protocol::HttpResponse>,
+    ) -> Result<smithagents_plugin_protocol::ActionOutcome, PluginError> {
+        actions::complete(&req, &responses)
     }
 }
 

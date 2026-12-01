@@ -1,7 +1,7 @@
 id = "github"
 name = "GitHub"
 version = "0.1.0"
-contract = 1
+contract = 2
 host = "dylib"
 entry = "libsmithagents_plugin_github_dylib.dylib"
 icon = "github"
@@ -332,3 +332,27 @@ resource = "repository"
 columns = ["title", "default_branch", "open_issues", "stars", "pushed_at"]
 filters = ["private", "archived"]
 children = { resource = "branch", columns = ["title", "protected", "commit"] }
+
+# Both remote: each run is a plan the owner approves, and the daemon sends
+# its write as the account of the GitHub sign-in.
+[[actions]]
+id = "comment"
+label = "Comment"
+effect = "remote"
+applies_to = { resource = ["issue", "pull_request"], scope = "row" }
+inputs = [
+  { key = "body", label = "Comment", type = "text", multiline = true, required = true },
+]
+
+[[actions]]
+id = "set_state"
+label = "Close or reopen"
+effect = "remote"
+applies_to = { resource = "issue", scope = "row" }
+inputs = [
+  { key = "state", label = "State", type = "enum", required = true, values = [
+    { value = "open", label = "Open" },
+    { value = "completed", label = "Closed as completed" },
+    { value = "not_planned", label = "Closed as not planned" },
+  ] },
+]

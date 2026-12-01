@@ -3167,8 +3167,9 @@ runs of a plugin's [actions](#actions):
 
 ## The GitHub plugin
 
-`plugins/github` reads, and never writes, four resources for the
-repositories the user lists. A repository's id, and the `repository` value
+`plugins/github` reads four resources for the repositories the user
+lists, and has two actions, which write only once the owner has approved
+them ([below](#githubs-actions)). A repository's id, and the `repository` value
 of every record under it, is `github.com/<owner>/<name>` in lower case
 (`github.com/octo/alpha`); every record but a repository is its child, by a
 parent `ref` named `repository`.
@@ -3256,6 +3257,56 @@ Details that matter when something looks off:
 - On a fresh home with no `repositories` setting, `github` is listed as a
   built-in and enabled, with state `needs_settings`. Nothing runs and nothing is
   requested until the setting is given.
+
+### GitHub's actions
+
+Two actions, both `remote` and fulfilled by the plugin's code, so its
+manifest is of contract 2. A run of either is a plan that waits, as every
+remote run does ([actions](#actions)), until the owner approves exactly
+what it shows; nothing is written before that. The daemon then sends it
+**as the account of the GitHub sign-in in use when it is sent**: the
+token it resolves at that moment, so a sign-in changed between the
+approval and the send posts as the other account.
+
+| Action | Applies to | Takes | Plans |
+| --- | --- | --- | --- |
+| `github:comment` (Comment) | One `issue` or `pull_request`. | `body`, a multiline text, required. | One `POST https://api.github.com/repos/<owner>/<name>/issues/<number>/comments` of `{"body": <the text>}`, written by a JSON encoder; summary `Comment on #<number> in <owner>/<name>`, detail `Posted as the account of the GitHub sign-in.` It reads nothing first. |
+| `github:set_state` (Close or reopen) | One `issue`. | `state`, required: `open` (Open), `completed` (Closed as completed) or `not_planned` (Closed as not planned). | A `GET` of the issue, then one `PATCH` of it with `{"state": "open"}` or `{"state": "closed", "state_reason": "completed"}` (`"not_planned"`); summary `Reopen #<number> in <owner>/<name>` or `Close #<number> in <owner>/<name> as completed` (`as not planned`). |
+
+- **What a plan is made of.** The record's `repository`
+  (`github.com/<owner>/<name>`, each part checked as a configured
+  repository is) and its `number` (a whole number, 1 or more); a record
+  without them is refused, `this record names no repository or number`,
+  and nothing is planned. Every request goes to `https://api.github.com`,
+  with the plugin's three headers, `Content-Type: application/json` on the
+  write, and the `token` named by its key.
+- **`set_state` reads before it plans.** The issue's state is the plan's
+  `source_version`: `open` (also when GitHub's reason is `reopened`),
+  `closed:<reason>` when it was closed with a reason, `closed` without
+  one. When it changed between the proposal and the approval, the plan
+  asked for again differs: the run becomes a `conflict` holding the new
+  plan, and nothing is sent. An issue already as asked is refused (`#<number>
+  is already open`, `… is already closed as completed`, `… is already
+  closed as not planned`), and so is a pull request (`#<number> is a pull
+  request`), at the proposal or at the approval, with nothing sent.
+- **What GitHub's answer makes.** 200 or 201: `done`, with `Commented on
+  #<number>`, `Reopened #<number>` or `Closed #<number> as completed` (`as
+  not planned`), GitHub's `html_url` as the run's link only when it is an
+  `https` address on `github.com`, and a sync of the record's resource
+  (`issue` or `pull_request`). 401: `GitHub rejected the token`, the run
+  `failed`. 403, 404, 410 and 422: `refused`, `GitHub refused: <message>`
+  with GitHub's `message` (a string member of its JSON answer, at most 200
+  characters), or `GitHub returned status <n>` when there is none. 409 and
+  412: a final `conflict`, `GitHub returned status <n>`. Anything else:
+  `failed`, `GitHub returned status <n>`. Nothing else of an answer
+  reaches a message, and as for every run the daemon's sentence then says
+  the request had been handed to the service.
+- **Contract 2.** A daemon built before actions knows contract 1 only, and
+  refuses this manifest (`plugin.toml is not valid: unsupported contract 2
+  (supported: 1 to 1)`): GitHub is then absent from it until both are of
+  a build with actions. Packed plugins are packed again (`cargo plugins
+  pack`) for a daemon to see the actions. What a sync reads and stores is
+  unchanged.
 
 ## The feedback plugin
 
@@ -3635,9 +3686,13 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- Actions: the app's screens that start, approve and cancel a run
-  ([actions](#actions)). A plugin's own calls only read; only the
-  daemon's send of an approved plan writes.
+- The app's side of actions: the "Changes" tool, the approval sheet, a
+  record's action buttons and their input form. They are the next plan;
+  today a run is started, approved and cancelled through
+  [the API](#the-api) ([actions](#actions)).
+- Agents proposing actions, a monitor's follow-up, and the provider role
+  (the daemon running a plugin's local action at an agent's event): a
+  run names who proposed it, so each can come later, and none is built.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every
