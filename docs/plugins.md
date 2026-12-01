@@ -977,8 +977,8 @@ open = proposed, running, or conflict that awaits a decision
 
 This build reads and checks the declaration, plans a run of an action its
 plugin's code fulfils or of one bound to a command, proposes it with its
-digest, approves it, carries it out and cancels it. It does not yet offer
-a run in the app, or reach runs by a route
+digest, approves it, carries it out and cancels it, through the routes
+of [the API](#the-api). It does not yet offer a run in the app
 ([not built yet](#not-built-yet)).
 
 ## Icons
@@ -2875,6 +2875,13 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 | `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
 | `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the daemon's machine, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
+| `POST /v1/plugins/{id}/actions/{action}/runs` with `{"resource", "targets", "inputs"}` | Starts a run of the [action](#actions) on each record named (one for an action that applies to no record): 200 and the batch, `{"id", "runs"}`, its runs in the order named and without their inputs. A remote run is `proposed` with `awaits_decision`, its plan and its `plan_digest`; a local one is `proposed` with `approved_at` until one of its plugin's four places is free. `resource` may be left out when the action applies to one; `inputs` is `{}` when left out. |
+| `GET /v1/action-runs?state=&plugin=&action=&target=&batch=&approved=&before=&limit=` | One page of runs, newest proposal first, without their inputs (below). |
+| `GET /v1/action-runs/{id}` | One run, with its `inputs`: the only answer that carries them. |
+| `POST /v1/action-runs/{id}/approve` with `{"plan_digest": "<hex>"}` | Approves the run, naming the digest of the plan its approver was shown: 200 and the run, `proposed` and approved until a place is free. |
+| `POST /v1/action-runs/{id}/cancel` | Cancels a run that has not started: 200 and the run, `cancelled`. It takes no body. |
+| `POST /v1/action-batches/{id}/approve` with `{"runs": [{"id", "plan_digest"}, ...]}` | Approves the runs of the batch it names, each with the digest of the plan shown, all of them or none: 200 and the batch, every run of it, newest proposal first. |
+| `POST /v1/action-batches/{id}/cancel` | Cancels each run of the batch that has not started and leaves the others: 200 and the batch. It takes no body. |
 
 **Listing items.** The items route takes:
 
@@ -3062,6 +3069,70 @@ declares, which does not change while the daemon runs: each resource's
 `provides` and `actions`.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events.
+
+**Runs of actions.** The routes that start, read, approve and cancel the
+runs of a plugin's [actions](#actions):
+
+- **A run** carries `id`, `batch_id`, `plugin_id`, `action`, `label`,
+  `effect`, `resource`, `target` (`{"id", "title"}`, none for an action on
+  a resource or the plugin's own), `state` (`proposed`, `running`, `done`,
+  `refused`, `failed`, `conflict` or `cancelled`), `awaits_decision`,
+  `plan`, `plan_digest`, `proposed_by`, `proposed_at`, `approved_by`,
+  `approved_at`, `requests_sent`, `outcome` (`{"message", "url"}`),
+  `error`, `history` (each step's `kind` and `at`) and `updated_at`. A
+  `plan` is `{"kind": "requests", "summary", "details", "requests"}`, each
+  request with its `method`, `host`, `path`, `headers`, `credential` (the
+  header the daemon fills and the key of each secret, `{"header",
+  "secrets"}`, never a value), `body` (its first 8 KiB as `text` and its
+  whole `size`) and `hidden_characters`; or `{"kind": "command",
+  "program", "args", "cwd", "hidden_characters"}`. Only
+  `GET /v1/action-runs/{id}` carries the run's `inputs`: no listing, no
+  other answer and no event does.
+- **The listing's query.** Each part is optional: `state`; `plugin`;
+  `action`; `target`, a record's id; `batch`, a batch's id; `approved`,
+  `false` for the runs that await a decision and `true` for those with an
+  approval recorded; `limit`, 1 to 200 (50 when left out; others are
+  brought into that range); `before`, a run's id: the runs listed after
+  it. A page can be short while runs remain, so a client reads on with
+  `before` the last run returned until a page comes back empty: a short
+  page is not the end. Each value is at most 4 KiB once decoded, and each
+  part is given once; a part the listing does not know is passed over.
+- **Approving.** A run's approval names the digest of the plan shown,
+  `{"plan_digest": "<hex>"}`. A digest that is missing, `null` or not a
+  string, or a body that is not an object, names no plan: 409
+  `plan_changed`, and nothing is approved. A batch's approval names each
+  run with its digest; a body that does not, or names none, is 400
+  `bad_request`, `name each run to approve with its plan's digest`. An
+  approval sent again after its answer was lost answers 409
+  `not_approvable` and sends nothing more; to a run that became a
+  conflict meanwhile, 409 `plan_changed`.
+- **A client that gives up** after its request changes nothing: a start
+  still plans and stores its runs, holding their records, and an approval
+  is still recorded and carried out.
+- **Refusals**, each a fixed sentence that quotes no value, id or body
+  the client sent: `plugin_not_found` (404), `action_not_found` (404,
+  `the plugin declares no such action`), `record_not_found` (404),
+  `action_run_not_found` (404, `no such action run`, also for a `before`
+  that names no run), `action_batch_not_found` (404, `no such batch of
+  action runs`); `invalid_targets` and `invalid_inputs` (400, the
+  sentences under [actions](#actions)), `invalid_settings` (400);
+  `plugin_disabled` (409), `action_in_progress` (409), `not_approvable`
+  (409), `plan_changed` (409), `not_cancellable` (409, `only a run that
+  has not started can be cancelled`); and `bad_request` (400): `unknown
+  run state`, `approved must be true or false`, `invalid action run id`,
+  `invalid action batch id` (in the path or the query), `limit must be a
+  whole number`, `a key of the query is given twice`, `a value of the
+  query is longer than 4 KiB`, `name each run to approve with its plan's
+  digest`, `a run named is not of this batch`, and a start's body that is
+  not an object of its parts (`the body must be {"resource": "<kind>",
+  "targets": ["<record id>", ...], "inputs": {...}}`). A body that is not
+  JSON is `bad_request` (`invalid JSON: ...`, naming where it stopped
+  being read), and one over 1 MiB is refused with 413 before it is read,
+  as on every route.
+- **The event.** Each change of a run is announced as
+  `action_run_updated`: the run as a listing gives it, without its inputs.
+  The daemon's lines about a run name its id, plugin, action and state,
+  and the routes log nothing of what was sent.
 
 ## The GitHub plugin
 
@@ -3508,6 +3579,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | An action's command: its output read; an argument and the directory as shown | 256 KiB; 512 and 1024 characters |
 | Headers of each request of an action's plan | 32 |
 | Bytes of each planned request's headers, names and values together | 8 KiB |
+| A listing of action runs: `limit`; a value of its query | 1 to 200 (default 50); 4 KiB |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
 binary megabytes, as in this table.
@@ -3532,8 +3604,8 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- Actions: the routes that start, approve and cancel a run, and the app's
-  screens for them; ending what was in flight when the daemon restarts,
+- Actions: the app's screens that start, approve and cancel a run;
+  ending what was in flight when the daemon restarts,
   and a proposal after 24 hours ([actions](#actions)). A plugin's own
   calls only read; only the daemon's send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a

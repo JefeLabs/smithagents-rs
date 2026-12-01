@@ -16,6 +16,10 @@ use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use smithagents_core::action::{
+    ActionBatch, ActionRun, ApproveBatch, ApproveRun, RunApproval, RunFilter, RunState,
+    StartRunsRequest,
+};
 use smithagents_core::agent::RepoMatch;
 use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
@@ -24,6 +28,7 @@ use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
 use smithagents_core::icon::MAX_ICON_BYTES;
+use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::intent::{
@@ -846,6 +851,122 @@ impl Client {
             return Err(self.error_answer(status.as_u16(), &String::from_utf8_lossy(&body)));
         }
         Ok((body, version))
+    }
+
+    // -------------------------------------------------------- action runs
+
+    /// Starts runs of the plugin's action `action` on the records `req`
+    /// names, a run each (one for an action that applies to no record), and
+    /// answers their batch, in the order named, without their inputs. A
+    /// remote run is `proposed` with `awaits_decision`, its plan as shown
+    /// and its `plan_digest`, and nothing is sent until it is approved; a
+    /// local one is `proposed` with `approved_at`, and is carried out once
+    /// one of its plugin's four places is free. The daemon finishes a start
+    /// whose caller gave up. Fails with `plugin_not_found`,
+    /// `action_not_found`, `plugin_disabled`, `invalid_settings`,
+    /// `invalid_targets`, `invalid_inputs`, `record_not_found` or
+    /// `action_in_progress` (a run of the action on one of the records has
+    /// not ended).
+    pub async fn start_action_runs(
+        &self,
+        plugin: &str,
+        action: &str,
+        req: &StartRunsRequest,
+    ) -> Result<ActionBatch, ClientError> {
+        let url = self.plugin_url(&[plugin, "actions", action, "runs"], &[])?;
+        self.fetch(self.http.post(url).json(req)).await
+    }
+
+    /// Approves run `id`, naming `plan_digest`, the digest of the plan its
+    /// approver was shown, and answers the run as it then is: `proposed`,
+    /// approved, carried out once one of its plugin's places is free. An
+    /// approval sent again after its answer was lost sends nothing more.
+    /// Fails with `action_run_not_found`, `not_approvable` (the run awaits
+    /// no decision: approved already, or ended), `plan_changed` (the digest
+    /// is not the plan's now: read the run again and approve what it shows)
+    /// or `plugin_disabled`.
+    pub async fn approve_action_run(
+        &self,
+        id: ActionRunId,
+        plan_digest: &str,
+    ) -> Result<ActionRun, ClientError> {
+        let body = ApproveRun {
+            plan_digest: Some(plan_digest.to_owned()),
+        };
+        let url = self.url(&format!("/v1/action-runs/{id}/approve"));
+        self.fetch(self.http.post(url).json(&body)).await
+    }
+
+    /// Cancels run `id`, which must not have started, and answers it
+    /// `cancelled`; nothing is sent. Fails with `action_run_not_found` or
+    /// `not_cancellable` (it is running or has ended).
+    pub async fn cancel_action_run(&self, id: ActionRunId) -> Result<ActionRun, ClientError> {
+        let url = self.url(&format!("/v1/action-runs/{id}/cancel"));
+        self.fetch(self.http.post(url)).await
+    }
+
+    /// Approves the runs of batch `id` that `runs` names, each with the
+    /// digest of the plan its approver was shown, and no other: all of them
+    /// or none. Answers every run of the batch, newest proposal first.
+    /// Fails with `action_batch_not_found`, `bad_request` (`runs` names no
+    /// run, or a run of another batch), or the first refusal of a run
+    /// named, as [`Self::approve_action_run`]'s.
+    pub async fn approve_action_batch(
+        &self,
+        id: ActionBatchId,
+        runs: &[RunApproval],
+    ) -> Result<ActionBatch, ClientError> {
+        let body = ApproveBatch {
+            runs: runs.to_vec(),
+        };
+        let url = self.url(&format!("/v1/action-batches/{id}/approve"));
+        self.fetch(self.http.post(url).json(&body)).await
+    }
+
+    /// Cancels each run of batch `id` that has not started, leaves the
+    /// others as they are, and answers every run of the batch. Fails with
+    /// `action_batch_not_found`.
+    pub async fn cancel_action_batch(&self, id: ActionBatchId) -> Result<ActionBatch, ClientError> {
+        let url = self.url(&format!("/v1/action-batches/{id}/cancel"));
+        self.fetch(self.http.post(url)).await
+    }
+
+    /// One page of the runs `filter` asks for, newest proposal first, at
+    /// most `limit` (1 to 200, 50 when absent), without their inputs.
+    ///
+    /// A page can be short while runs remain: to read them all, ask again
+    /// with `before` the last run returned, until a page comes back empty.
+    /// Fails with `bad_request` for a value over 4 KiB, and with
+    /// `action_run_not_found` when `before` names no run.
+    pub async fn action_runs(&self, filter: &RunFilter) -> Result<Vec<ActionRun>, ClientError> {
+        let batch = filter.batch.map(|id| id.to_string());
+        let before = filter.before.map(|id| id.to_string());
+        let limit = filter.limit.map(|n| n.to_string());
+        let approved = filter
+            .approved
+            .map(|approved| if approved { "true" } else { "false" });
+        let params = [
+            ("state", filter.state.map(RunState::name)),
+            ("plugin", filter.plugin.as_deref()),
+            ("action", filter.action.as_deref()),
+            ("target", filter.target.as_deref()),
+            ("batch", batch.as_deref()),
+            ("approved", approved),
+            ("before", before.as_deref()),
+            ("limit", limit.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect::<Vec<_>>();
+        let url = self.segments_url("/v1/action-runs", &[], &params, "no such action run")?;
+        self.fetch(self.http.get(url)).await
+    }
+
+    /// Run `id` with its inputs, the only answer that carries them. Fails
+    /// with `action_run_not_found`.
+    pub async fn action_run(&self, id: ActionRunId) -> Result<ActionRun, ClientError> {
+        let url = self.url(&format!("/v1/action-runs/{id}"));
+        self.fetch(self.http.get(url)).await
     }
 
     // ------------------------------------------------------------ secrets

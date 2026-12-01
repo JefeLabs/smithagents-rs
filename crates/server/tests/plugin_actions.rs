@@ -13,16 +13,20 @@
 //! Actions fulfilled by a command are a built-in plugin `work`'s, whose
 //! finder searches only a scratch folder of its test, holding a stand-in
 //! `work` the test wrote: no other program is found or run.
+//!
+//! The routes are called through the daemon's router with its token, over
+//! the fixture's manager, as `plugin_api.rs` calls the plugin routes.
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -44,16 +48,23 @@ use smithagents_plugin_protocol::{
     ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
     Item, LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
-use smithagents_server::api::ApiError;
+use smithagents_server::api::{router, ApiError, AppState};
 use smithagents_server::events::EventBus;
+use smithagents_server::feedback::FeedbackService;
+use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::intents::IntentService;
+use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
 };
+use smithagents_server::secrets::SecretsService;
+use smithagents_server::service::AgentService;
 use smithagents_server::store::{PlanToSend, PluginConfig, RunRecord, Store};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
+use tower::ServiceExt;
 
 /// The value of the fixture's secret `token`: never in a plan.
 const TOKEN: &str = "s3cr3t-action-value";
@@ -4498,4 +4509,895 @@ async fn a_command_that_did_not_start_asks_for_no_sync() {
     assert_eq!(w.args(), None);
     w.manager.run_due().await;
     assert_eq!(w.syncs(), syncs, "nothing started, so no sync");
+}
+
+// ---------------------------------------------------------------- the routes
+
+/// The daemon's token in the router's tests.
+const DAEMON_TOKEN: &str = "test-daemon-token";
+/// What a refused request sends, in a value, an id or a body: no answer
+/// and no log line holds it.
+const SENT: &str = "zq-sent-value";
+const PLAN_CHANGED: &str =
+    "the plan is not the one shown: read the run again and approve what it shows";
+const NOT_APPROVABLE: &str = "only a run that awaits a decision can be approved: a proposed run \
+                              not yet approved, or a run in conflict that holds a new plan";
+const NOT_CANCELLABLE: &str = "only a run that has not started can be cancelled";
+const IN_PROGRESS: &str = "a run of this action on one of these records has not ended";
+const NAME_EACH_RUN: &str = "name each run to approve with its plan's digest";
+const START_BODY: &str =
+    r#"the body must be {"resource": "<kind>", "targets": ["<record id>", ...], "inputs": {...}}"#;
+
+/// The daemon's routes over a fixture's manager, behind its token, in an
+/// `AppState` built as `plugin_api.rs` builds one: its other services have
+/// a scratch home and a scripted harness that no route here calls.
+struct Api {
+    state: AppState,
+    _home: TempDir,
+}
+
+fn api(fx: &Fx) -> Api {
+    let home = TempDir::new().unwrap();
+    let paths = Paths {
+        home: home.path().join("home"),
+    };
+    paths.ensure_dirs().unwrap();
+    let harness = FakeHarness::scripted(vec![]);
+    let service = AgentService::new(
+        fx.store.clone(),
+        fx.bus.clone(),
+        Arc::new(harness.clone()),
+        paths.clone(),
+        Duration::from_secs(3600),
+    );
+    let intents = IntentService::new(
+        fx.store.clone(),
+        fx.bus.clone(),
+        Arc::new(harness),
+        service.clone(),
+        paths.clone(),
+    );
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), fx.bus.clone());
+    let feedback = FeedbackService::new(
+        fx.store.clone(),
+        intents.clone(),
+        service.clone(),
+        fx.manager.clone(),
+        paths,
+    );
+    Api {
+        state: AppState {
+            service,
+            intents,
+            feedback,
+            bus: fx.bus.clone(),
+            store: fx.store.clone(),
+            plugins: fx.manager.clone(),
+            secrets,
+            token: Arc::from(DAEMON_TOKEN),
+            instance_id: Arc::from("0123456789abcdef"),
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            started_at: Instant::now(),
+        },
+        _home: home,
+    }
+}
+
+/// `method uri` with the daemon's token and `body` as it is.
+fn request(method: Method, uri: &str, body: Option<String>) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, Body::from))
+        .unwrap()
+}
+
+impl Api {
+    /// The answer's status, and its JSON (a text that is not JSON as a
+    /// string).
+    async fn send(&self, method: Method, uri: &str, body: Option<String>) -> (u16, Value) {
+        let answer = router(self.state.clone())
+            .oneshot(request(method, uri, body))
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    async fn post(&self, uri: &str, body: Value) -> (u16, Value) {
+        self.send(Method::POST, uri, Some(body.to_string())).await
+    }
+
+    /// `POST uri` with no body.
+    async fn post_empty(&self, uri: &str) -> (u16, Value) {
+        self.send(Method::POST, uri, None).await
+    }
+
+    /// `GET uri`, which must answer 200: its JSON.
+    async fn read(&self, uri: &str) -> Value {
+        let (status, body) = self.send(Method::GET, uri, None).await;
+        assert_eq!(status, 200, "{uri}: {body}");
+        body
+    }
+
+    /// The one run a start of `action` on `target` made, through the route.
+    async fn start(&self, action: &str, target: &str, text: &str) -> Value {
+        let (status, batch) = self
+            .post(
+                &format!("/v1/plugins/fixture/actions/{action}/runs"),
+                json!({"targets": [target], "inputs": {"text": text}}),
+            )
+            .await;
+        assert_eq!(status, 200, "{batch}");
+        assert_eq!(batch["runs"].as_array().unwrap().len(), 1, "{batch}");
+        batch["runs"][0].clone()
+    }
+}
+
+/// A request to a route (its method, path and body) and the refusal it
+/// gets: its status, error code and message.
+type Refused = (
+    Method,
+    String,
+    Option<Value>,
+    (u16, &'static str, &'static str),
+);
+
+/// An answer's status, error code and message.
+fn refusal(answer: &(u16, Value)) -> (u16, &str, &str) {
+    let (status, body) = answer;
+    (
+        *status,
+        body["error"].as_str().unwrap_or_default(),
+        body["message"].as_str().unwrap_or_default(),
+    )
+}
+
+/// The ids of a listing's runs, in its order.
+fn ids_of(listing: &Value) -> Vec<String> {
+    listing
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The run `id` once `done` holds for it, read every 10 ms for at most 10
+/// seconds.
+async fn until_run(fx: &Fx, id: ActionRunId, what: &str, done: impl Fn(&ActionRun) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(run) = fx.manager.action_run(id).await {
+            if done(&run) {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_run_routes_answer_with_runs_and_their_refusals() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    fx.events();
+    let (status, batch) = api
+        .post(
+            "/v1/plugins/fixture/actions/checked-note/runs",
+            json!({"resource": "items", "targets": ["item-1"], "inputs": {"text": "zq-input-text"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(batch["runs"].as_array().unwrap().len(), 1);
+    let run = &batch["runs"][0];
+    assert_eq!(run["batch_id"], batch["id"]);
+    assert_eq!(
+        (run["state"].as_str(), run["awaits_decision"].as_bool()),
+        (Some("proposed"), Some(true))
+    );
+    // The plan as shown: the test's own server, and the credential by its
+    // header and the key of its secret, never a value.
+    let shown = &run["plan"]["requests"][0];
+    assert_eq!(shown["host"], fx.server.host());
+    assert_eq!(
+        shown["credential"],
+        json!({"header": "Authorization", "secrets": ["token"]})
+    );
+    assert!(run["plan_digest"].as_str().is_some_and(|d| d.len() == 64));
+    let id = run["id"].as_str().unwrap();
+    assert!(run.get("inputs").is_none(), "{run}");
+    // Only the run read alone carries its inputs.
+    let read = api.read(&format!("/v1/action-runs/{id}")).await;
+    assert_eq!(read["inputs"], json!({"text": "zq-input-text"}));
+    let listed = api
+        .read("/v1/action-runs?approved=false&plugin=fixture&action=checked-note&target=item-1")
+        .await;
+    assert_eq!(ids_of(&listed), [id]);
+    assert!(listed[0].get("inputs").is_none(), "{listed}");
+    // Its event is the run without its inputs.
+    let announced = fx.announced();
+    assert_eq!(announced.len(), 1);
+    assert_eq!(
+        (announced[0].id.to_string().as_str(), &announced[0].inputs),
+        (id, &None)
+    );
+
+    // An approval names the plan's digest: none, one that is not a string,
+    // or a body that is not an object approves nothing.
+    let approve = format!("/v1/action-runs/{id}/approve");
+    for body in [
+        json!({}),
+        json!({"plan_digest": null}),
+        json!({"plan_digest": 7}),
+        json!([run["plan_digest"]]),
+    ] {
+        let answer = api.post(&approve, body.clone()).await;
+        assert_eq!(
+            refusal(&answer),
+            (409, "plan_changed", PLAN_CHANGED),
+            "{body}"
+        );
+    }
+    let (status, approved) = api
+        .post(&approve, json!({"plan_digest": run["plan_digest"]}))
+        .await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(
+        (
+            approved["state"].as_str(),
+            approved["awaits_decision"].as_bool(),
+            approved["approved_by"].as_str()
+        ),
+        (Some("proposed"), Some(false), Some("user"))
+    );
+    assert!(approved["approved_at"].is_string(), "{approved}");
+    assert!(approved.get("inputs").is_none(), "{approved}");
+    fx.manager.settle_runs().await;
+    let done = api.read(&format!("/v1/action-runs/{id}")).await;
+    assert_eq!(
+        (done["state"].as_str(), done["requests_sent"].as_u64()),
+        (Some("done"), Some(1))
+    );
+    assert_eq!(fx.server.posts().len(), 1);
+
+    // Ended, it cannot be cancelled or approved again.
+    let answer = api
+        .post_empty(&format!("/v1/action-runs/{id}/cancel"))
+        .await;
+    assert_eq!(refusal(&answer), (409, "not_cancellable", NOT_CANCELLABLE));
+    let answer = api
+        .post(&approve, json!({"plan_digest": run["plan_digest"]}))
+        .await;
+    assert_eq!(refusal(&answer), (409, "not_approvable", NOT_APPROVABLE));
+    // By its approval and its state.
+    let awaiting = api.read("/v1/action-runs?approved=false").await;
+    assert!(ids_of(&awaiting).is_empty(), "{awaiting}");
+    let done = api.read("/v1/action-runs?approved=true&state=done").await;
+    assert_eq!(ids_of(&done), [id]);
+    assert!(
+        !logged().contains("zq-input-text"),
+        "no log line holds an input"
+    );
+}
+
+#[tokio::test]
+async fn each_refusal_of_the_run_routes_is_its_code_and_sentence_quoting_nothing_sent() {
+    let mut fx = fixture().await;
+    let api = api(&fx);
+    let proposed = api.start("note", "item-1", "x").await;
+    let refused = api.start("refuse", "item-2", "x").await;
+    assert_eq!(refused["state"], "refused");
+    let (run, digest) = (
+        proposed["id"].as_str().unwrap(),
+        proposed["plan_digest"].as_str().unwrap(),
+    );
+    let batch = proposed["batch_id"].as_str().unwrap();
+    let (unknown, unknown_batch) = (ActionRunId::new(), ActionBatchId::new());
+    let start = |action: &str| format!("/v1/plugins/fixture/actions/{action}/runs");
+    let note = start("note");
+    let body = |targets: Value, inputs: Value| Some(json!({"targets": targets, "inputs": inputs}));
+    let text = || json!({"text": "x"});
+    let long = format!("{SENT}{}", "x".repeat(4096));
+    let (post, get) = (Method::POST, Method::GET);
+    let cases: Vec<Refused> = vec![
+        // Starting.
+        (
+            post.clone(),
+            format!("/v1/plugins/{SENT}/actions/note/runs"),
+            body(json!(["item-3"]), text()),
+            (404, "plugin_not_found", "no such plugin"),
+        ),
+        (
+            post.clone(),
+            start(SENT),
+            body(json!(["item-3"]), text()),
+            (
+                404,
+                "action_not_found",
+                "the plugin declares no such action",
+            ),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            body(json!([SENT, SENT]), text()),
+            (400, "invalid_targets", "a record is named twice"),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            body(json!([SENT]), text()),
+            (
+                404,
+                "record_not_found",
+                "the plugin has no stored record with that id",
+            ),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            body(json!(["item-3"]), json!({})),
+            (400, "invalid_inputs", "input \"text\" is required"),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            body(json!(["item-3"]), json!({"text": "x", SENT: SENT})),
+            (
+                400,
+                "invalid_inputs",
+                "an input is not one this action takes",
+            ),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            body(json!(["item-1"]), json!({"text": SENT})),
+            (409, "action_in_progress", IN_PROGRESS),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            Some(json!({"targets": SENT})),
+            (400, "bad_request", START_BODY),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            Some(json!([SENT])),
+            (400, "bad_request", START_BODY),
+        ),
+        // Approving a run.
+        (
+            post.clone(),
+            format!("/v1/action-runs/{SENT}/approve"),
+            Some(json!({"plan_digest": digest})),
+            (400, "bad_request", "invalid action run id"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-runs/{unknown}/approve"),
+            Some(json!({"plan_digest": digest})),
+            (404, "action_run_not_found", "no such action run"),
+        ),
+        (
+            post.clone(),
+            format!(
+                "/v1/action-runs/{}/approve",
+                refused["id"].as_str().unwrap()
+            ),
+            Some(json!({"plan_digest": SENT})),
+            (409, "not_approvable", NOT_APPROVABLE),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-runs/{run}/approve"),
+            Some(json!({"plan_digest": SENT})),
+            (409, "plan_changed", PLAN_CHANGED),
+        ),
+        // Cancelling and reading a run.
+        (
+            post.clone(),
+            format!("/v1/action-runs/{SENT}/cancel"),
+            None,
+            (400, "bad_request", "invalid action run id"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-runs/{unknown}/cancel"),
+            None,
+            (404, "action_run_not_found", "no such action run"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-runs/{}/cancel", refused["id"].as_str().unwrap()),
+            None,
+            (409, "not_cancellable", NOT_CANCELLABLE),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs/{SENT}"),
+            None,
+            (400, "bad_request", "invalid action run id"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs/{unknown}"),
+            None,
+            (404, "action_run_not_found", "no such action run"),
+        ),
+        // A batch.
+        (
+            post.clone(),
+            format!("/v1/action-batches/{SENT}/approve"),
+            Some(json!({"runs": [{"id": run, "plan_digest": digest}]})),
+            (400, "bad_request", "invalid action batch id"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{unknown_batch}/approve"),
+            Some(json!({"runs": [{"id": run, "plan_digest": digest}]})),
+            (
+                404,
+                "action_batch_not_found",
+                "no such batch of action runs",
+            ),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!({"runs": []})),
+            (400, "bad_request", NAME_EACH_RUN),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!({"runs": [{"id": SENT, "plan_digest": digest}]})),
+            (400, "bad_request", NAME_EACH_RUN),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!({"runs": [{"id": run}]})),
+            (400, "bad_request", NAME_EACH_RUN),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!([{"id": run, "plan_digest": digest}])),
+            (400, "bad_request", NAME_EACH_RUN),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!({"runs": [{"id": refused["id"], "plan_digest": digest}]})),
+            (400, "bad_request", "a run named is not of this batch"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{batch}/approve"),
+            Some(json!({"runs": [{"id": run, "plan_digest": SENT}]})),
+            (409, "plan_changed", PLAN_CHANGED),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{SENT}/cancel"),
+            None,
+            (400, "bad_request", "invalid action batch id"),
+        ),
+        (
+            post.clone(),
+            format!("/v1/action-batches/{unknown_batch}/cancel"),
+            None,
+            (
+                404,
+                "action_batch_not_found",
+                "no such batch of action runs",
+            ),
+        ),
+        // The listing.
+        (
+            get.clone(),
+            "/v1/action-runs?state=Proposed".to_owned(),
+            None,
+            (400, "bad_request", "unknown run state"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?state={SENT}"),
+            None,
+            (400, "bad_request", "unknown run state"),
+        ),
+        (
+            get.clone(),
+            "/v1/action-runs?approved=yes".to_owned(),
+            None,
+            (400, "bad_request", "approved must be true or false"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?approved={SENT}"),
+            None,
+            (400, "bad_request", "approved must be true or false"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?batch={SENT}"),
+            None,
+            (400, "bad_request", "invalid action batch id"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?before={SENT}"),
+            None,
+            (400, "bad_request", "invalid action run id"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?before={unknown}"),
+            None,
+            (404, "action_run_not_found", "no such action run"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?target={long}"),
+            None,
+            (
+                400,
+                "bad_request",
+                "a value of the query is longer than 4 KiB",
+            ),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?plugin=fixture&{SENT}={long}"),
+            None,
+            (
+                400,
+                "bad_request",
+                "a value of the query is longer than 4 KiB",
+            ),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?limit={SENT}"),
+            None,
+            (400, "bad_request", "limit must be a whole number"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?plugin=fixture&plugin={SENT}"),
+            None,
+            (400, "bad_request", "a key of the query is given twice"),
+        ),
+    ];
+    for (method, uri, body, want) in cases {
+        let answer = api
+            .send(method.clone(), &uri, body.map(|b| b.to_string()))
+            .await;
+        assert_eq!(refusal(&answer), want, "{method} {uri}");
+        assert!(
+            !answer.1.to_string().contains(SENT),
+            "{method} {uri}: {}",
+            answer.1
+        );
+    }
+
+    // A body that is not JSON, as every route refuses one; and one over
+    // the API's limit on a body (1 MiB), 413 before it is read.
+    let bodied = [
+        note.clone(),
+        format!("/v1/action-runs/{run}/approve"),
+        format!("/v1/action-batches/{batch}/approve"),
+    ];
+    for uri in &bodied {
+        let answer = api
+            .send(Method::POST, uri, Some(format!("not JSON {SENT}")))
+            .await;
+        let (status, code, message) = refusal(&answer);
+        assert_eq!((status, code), (400, "bad_request"), "{uri}");
+        assert!(message.starts_with("invalid JSON: "), "{uri}: {message}");
+        assert!(!message.contains(SENT), "{uri}: {message}");
+        let over = format!(r#"{{"plan_digest": "{SENT}{}"}}"#, "x".repeat(1024 * 1024));
+        let (status, answer) = api.send(Method::POST, uri, Some(over)).await;
+        assert_eq!(status, 413, "{uri}: {answer}");
+        assert!(!answer.to_string().contains(SENT), "{uri}");
+    }
+
+    // The plugin turned off: a start, and an approval of what it showed.
+    fx.manager.set_enabled("fixture", false).await.unwrap();
+    let disabled = (
+        409,
+        "plugin_disabled",
+        "the plugin is disabled or cannot run",
+    );
+    let answer = api
+        .post(&note, json!({"targets": ["item-3"], "inputs": text()}))
+        .await;
+    assert_eq!(refusal(&answer), disabled);
+    let answer = api
+        .post(
+            &format!("/v1/action-runs/{run}/approve"),
+            json!({"plan_digest": digest}),
+        )
+        .await;
+    assert_eq!(refusal(&answer), disabled);
+    fx.manager.set_enabled("fixture", true).await.unwrap();
+
+    assert!(fx.server.posts().is_empty(), "nothing was sent");
+    assert_eq!(fx.runs().await.len(), 2, "no refusal stored a run");
+    let stored = fx.manager.action_run(run.parse().unwrap()).await.unwrap();
+    assert_eq!(
+        (stored.approved_at, stored.awaits_decision),
+        (None, true),
+        "nothing was approved"
+    );
+    assert!(!logged().contains(SENT), "no log line holds what was sent");
+
+    // Stored settings that no longer validate.
+    fx.store
+        .set_plugin_config(
+            "fixture",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"ms": "300"}),
+            },
+        )
+        .await
+        .unwrap();
+    fx.restart().await;
+    let api = self::api(&fx);
+    let answer = api
+        .post(&note, json!({"targets": ["item-3"], "inputs": text()}))
+        .await;
+    let (status, code, message) = refusal(&answer);
+    assert_eq!((status, code), (400, "invalid_settings"), "{}", answer.1);
+    assert!(!message.is_empty());
+}
+
+#[tokio::test]
+async fn a_listing_pages_with_before_until_a_page_is_empty_and_carries_no_inputs() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    let mut ids = Vec::new();
+    for target in ["item-1", "item-2", "item-3"] {
+        let run = api.start("note", target, "listed").await;
+        ids.push(run["id"].as_str().unwrap().to_owned());
+        // A later proposal for each.
+        fx.advance(1);
+    }
+    // Newest first.
+    ids.reverse();
+    let all = api.read("/v1/action-runs?plugin=fixture&action=note").await;
+    assert_eq!(ids_of(&all), ids);
+    // Before the second of three: the third.
+    let before = api
+        .read(&format!("/v1/action-runs?before={}", ids[1]))
+        .await;
+    assert_eq!(ids_of(&before), [ids[2].clone()]);
+    // A page of one at a time, until a page comes back empty.
+    let (mut paged, mut last) = (Vec::new(), None::<String>);
+    loop {
+        let uri = match &last {
+            Some(id) => format!("/v1/action-runs?limit=1&before={id}"),
+            None => "/v1/action-runs?limit=1".to_owned(),
+        };
+        let page = api.read(&uri).await;
+        let page = page.as_array().unwrap();
+        assert!(page.len() <= 1);
+        assert!(page.iter().all(|run| run.get("inputs").is_none()));
+        let Some(run) = page.last() else { break };
+        last = Some(run["id"].as_str().unwrap().to_owned());
+        paged.push(last.clone().unwrap());
+        assert!(paged.len() <= ids.len(), "{paged:?}");
+    }
+    assert_eq!(paged, ids);
+    // `limit` is clamped to 1 to 200; a key the listing does not know is
+    // passed over; a run's batch lists it alone.
+    assert_eq!(ids_of(&api.read("/v1/action-runs?limit=0").await).len(), 1);
+    assert_eq!(
+        ids_of(&api.read("/v1/action-runs?limit=1000&unknown=1").await),
+        ids
+    );
+    let batch = api.read(&format!("/v1/action-runs/{}", ids[0])).await["batch_id"].clone();
+    let by_batch = api
+        .read(&format!(
+            "/v1/action-runs?batch={}",
+            batch.as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(ids_of(&by_batch), [ids[0].clone()]);
+    let proposed = api.read("/v1/action-runs?state=proposed").await;
+    assert_eq!(ids_of(&proposed), ids);
+}
+
+#[tokio::test]
+async fn a_batch_is_approved_only_for_the_runs_it_names_and_cancelled_where_not_started() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    let (status, batch) = api
+        .post(
+            "/v1/plugins/fixture/actions/note/runs",
+            json!({"targets": ["item-1", "item-2", "item-3"], "inputs": {"text": "n"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{batch}");
+    let id = batch["id"].as_str().unwrap().to_owned();
+    let runs = batch["runs"].as_array().unwrap().clone();
+    assert_eq!(runs.len(), 3);
+    let named: Vec<Value> = runs[..2]
+        .iter()
+        .map(|run| json!({"id": run["id"], "plan_digest": run["plan_digest"]}))
+        .collect();
+    fx.server.hold_posts();
+    let approve = format!("/v1/action-batches/{id}/approve");
+    let (status, approved) = api.post(&approve, json!({"runs": named})).await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(approved["id"], id.as_str());
+    let state_of = |batch: &Value, run: &Value| {
+        let found = batch["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == run["id"])
+            .unwrap()
+            .clone();
+        (
+            found["approved_at"].is_string(),
+            found["awaits_decision"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(approved["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(state_of(&approved, &runs[0]), (true, false));
+    assert_eq!(state_of(&approved, &runs[1]), (true, false));
+    assert_eq!(state_of(&approved, &runs[2]), (false, true), "not named");
+    // Both named are sending, held; the same approval again after a lost
+    // answer approves nothing more.
+    fx.server.wait_for_posts(2).await;
+    let again = api.post(&approve, json!({"runs": named})).await;
+    assert_eq!(refusal(&again), (409, "not_approvable", NOT_APPROVABLE));
+    let (status, cancelled) = api
+        .post_empty(&format!("/v1/action-batches/{id}/cancel"))
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["id"], id.as_str());
+    // The states of a list of runs, sorted.
+    let states = |runs: &Value| {
+        let mut states: Vec<String> = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["state"].as_str().unwrap().to_owned())
+            .collect();
+        states.sort();
+        states
+    };
+    assert_eq!(
+        states(&cancelled["runs"]),
+        ["cancelled", "running", "running"]
+    );
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    let ended = api.read(&format!("/v1/action-runs?batch={id}")).await;
+    assert_eq!(states(&ended), ["cancelled", "done", "done"]);
+    assert_eq!(fx.server.posts().len(), 2, "only the runs named were sent");
+}
+
+#[tokio::test]
+async fn the_route_answers_an_approval_repeated_after_a_lost_answer_and_sends_nothing_more() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    let run = api.start("checked-note", "item-1", "once").await;
+    let approve = format!("/v1/action-runs/{}/approve", run["id"].as_str().unwrap());
+    let shown = json!({"plan_digest": run["plan_digest"]});
+    // Its answer lost, the client sends the same approval again, at once
+    // and once the run has ended.
+    assert_eq!(api.post(&approve, shown.clone()).await.0, 200);
+    let again = api.post(&approve, shown.clone()).await;
+    assert_eq!(refusal(&again), (409, "not_approvable", NOT_APPROVABLE));
+    fx.manager.settle_runs().await;
+    let again = api.post(&approve, shown).await;
+    assert_eq!(refusal(&again), (409, "not_approvable", NOT_APPROVABLE));
+    assert_eq!(fx.server.posts().len(), 1, "one POST in all");
+
+    // A run that became a conflict: the same approval again names the plan
+    // it replaced.
+    let run = api.start("checked-note", "item-2", "once").await;
+    let id = run["id"].as_str().unwrap();
+    let approve = format!("/v1/action-runs/{id}/approve");
+    let shown = json!({"plan_digest": run["plan_digest"]});
+    fx.server.answer("GET", "/note", 200, "a newer version");
+    assert_eq!(api.post(&approve, shown.clone()).await.0, 200);
+    fx.manager.settle_runs().await;
+    let conflict = api.read(&format!("/v1/action-runs/{id}")).await;
+    assert_eq!(
+        (
+            conflict["state"].as_str(),
+            conflict["awaits_decision"].as_bool()
+        ),
+        (Some("conflict"), Some(true))
+    );
+    assert_ne!(conflict["plan_digest"], run["plan_digest"]);
+    let again = api.post(&approve, shown).await;
+    assert_eq!(refusal(&again), (409, "plan_changed", PLAN_CHANGED));
+    assert_eq!(fx.server.posts().len(), 1, "nothing more was sent");
+    // The new plan, approved by its own digest, is sent once.
+    let (status, _) = api
+        .post(&approve, json!({"plan_digest": conflict["plan_digest"]}))
+        .await;
+    assert_eq!(status, 200);
+    fx.manager.settle_runs().await;
+    assert_eq!(
+        api.read(&format!("/v1/action-runs/{id}")).await["state"],
+        "done"
+    );
+    assert_eq!(fx.server.posts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_client_that_gives_up_after_its_request_changes_nothing() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    // A start whose plan takes 300 ms, its client gone at once.
+    let pending = router(api.state.clone()).oneshot(request(
+        Method::POST,
+        "/v1/plugins/fixture/actions/slow-note/runs",
+        Some(json!({"targets": ["item-1"], "inputs": {"text": "late"}}).to_string()),
+    ));
+    assert!(pending.now_or_never().is_none(), "it was still planning");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stored = loop {
+        if let Some(run) = fx
+            .runs()
+            .await
+            .into_iter()
+            .find(|r| r.action == "slow-note")
+        {
+            break run;
+        }
+        assert!(Instant::now() < deadline, "the start was never stored");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        (stored.state, stored.awaits_decision),
+        (RunState::Proposed, true)
+    );
+    // Its record is held, as if the client had waited.
+    let again = api
+        .post(
+            "/v1/plugins/fixture/actions/slow-note/runs",
+            json!({"targets": ["item-1"], "inputs": {"text": "again"}}),
+        )
+        .await;
+    assert_eq!(refusal(&again), (409, "action_in_progress", IN_PROGRESS));
+
+    // An approval whose client is gone at once: recorded, and carried out.
+    let run = fx.run_of("note", "item-2").await;
+    let pending = router(api.state.clone()).oneshot(request(
+        Method::POST,
+        &format!("/v1/action-runs/{}/approve", run.id),
+        Some(json!({"plan_digest": digest(&run)}).to_string()),
+    ));
+    assert!(pending.now_or_never().is_none(), "it was not yet approved");
+    until_run(&fx, run.id, "the run is done", |r| {
+        r.state == RunState::Done
+    })
+    .await;
+    let done = read(&fx, &run).await;
+    assert_eq!(
+        (done.approved_by, done.requests_sent),
+        (Some(Actor::User), 1)
+    );
+    assert_eq!(fx.server.posts().len(), 1);
 }
