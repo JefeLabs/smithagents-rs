@@ -3605,9 +3605,9 @@ Be aware before relying on these; they do not exist today.
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
 - Actions: the app's screens that start, approve and cancel a run;
-  ending what was in flight when the daemon restarts,
-  and a proposal after 24 hours ([actions](#actions)). A plugin's own
-  calls only read; only the daemon's send of an approved plan writes.
+  ending what was in flight when the daemon restarts, and a proposal
+  after 24 hours ([actions](#actions)). A plugin's own calls only read;
+  only the daemon's send of an approved plan writes.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

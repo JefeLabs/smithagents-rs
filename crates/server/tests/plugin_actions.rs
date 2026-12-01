@@ -4537,6 +4537,11 @@ struct Api {
 }
 
 fn api(fx: &Fx) -> Api {
+    api_on(&fx.store, &fx.bus, &fx.manager)
+}
+
+/// [`api`] over `manager`, its store and a bus.
+fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
     let home = TempDir::new().unwrap();
     let paths = Paths {
         home: home.path().join("home"),
@@ -4544,25 +4549,25 @@ fn api(fx: &Fx) -> Api {
     paths.ensure_dirs().unwrap();
     let harness = FakeHarness::scripted(vec![]);
     let service = AgentService::new(
-        fx.store.clone(),
-        fx.bus.clone(),
+        store.clone(),
+        bus.clone(),
         Arc::new(harness.clone()),
         paths.clone(),
         Duration::from_secs(3600),
     );
     let intents = IntentService::new(
-        fx.store.clone(),
-        fx.bus.clone(),
+        store.clone(),
+        bus.clone(),
         Arc::new(harness),
         service.clone(),
         paths.clone(),
     );
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), fx.bus.clone());
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
-        fx.store.clone(),
+        store.clone(),
         intents.clone(),
         service.clone(),
-        fx.manager.clone(),
+        manager.clone(),
         paths,
     );
     Api {
@@ -4570,9 +4575,9 @@ fn api(fx: &Fx) -> Api {
             service,
             intents,
             feedback,
-            bus: fx.bus.clone(),
-            store: fx.store.clone(),
-            plugins: fx.manager.clone(),
+            bus: bus.clone(),
+            store: store.clone(),
+            plugins: manager.clone(),
             secrets,
             token: Arc::from(DAEMON_TOKEN),
             instance_id: Arc::from("0123456789abcdef"),
@@ -5223,6 +5228,96 @@ async fn a_listing_pages_with_before_until_a_page_is_empty_and_carries_no_inputs
 }
 
 #[tokio::test]
+async fn a_listing_reads_its_bounds_and_a_cancels_answer_carries_no_inputs() {
+    let fx = fixture().await;
+    let api = api(&fx);
+    // A run cancelled through its route: answered without its inputs.
+    let run = api.start("note", "item-1", "zq-input-text").await;
+    let (status, cancelled) = api
+        .post_empty(&format!(
+            "/v1/action-runs/{}/cancel",
+            run["id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["state"], "cancelled");
+    assert!(cancelled.get("inputs").is_none(), "{cancelled}");
+
+    // A value of the query of 4 KiB is read, and one byte more refused.
+    let at_most = api
+        .read(&format!("/v1/action-runs?target={}", "x".repeat(4096)))
+        .await;
+    assert!(ids_of(&at_most).is_empty(), "{at_most}");
+    let over = api
+        .send(
+            Method::GET,
+            &format!("/v1/action-runs?target={}", "x".repeat(4097)),
+            None,
+        )
+        .await;
+    assert_eq!(
+        refusal(&over),
+        (
+            400,
+            "bad_request",
+            "a value of the query is longer than 4 KiB"
+        )
+    );
+
+    // Without a limit, 50 runs; a limit of digits alone, however many, is
+    // brought into 1 to 200; anything else is refused.
+    let ended: Vec<RunRecord> = (0..55)
+        .map(|n| stored_run(&format!("ended-{n}"), RunState::Done, false))
+        .collect();
+    fx.store.insert_action_runs(&ended).await.unwrap();
+    assert_eq!(ids_of(&api.read("/v1/action-runs").await).len(), 50);
+    for limit in ["4294967296", "99999999999999999999999999"] {
+        let listed = api.read(&format!("/v1/action-runs?limit={limit}")).await;
+        assert_eq!(ids_of(&listed).len(), 56, "{limit}");
+    }
+    for limit in ["", "+5", "-1", "5x", "1.0", "%205"] {
+        let answer = api
+            .send(Method::GET, &format!("/v1/action-runs?limit={limit}"), None)
+            .await;
+        assert_eq!(
+            refusal(&answer),
+            (400, "bad_request", "limit must be a whole number"),
+            "{limit}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_local_runs_start_is_answered_proposed_and_approved() {
+    let store = Store::open_in_memory().await.unwrap();
+    let w = work_on(store.clone()).await;
+    w.records(vec![effort("effort-1", "alpha", None, &w.project())])
+        .await;
+    let api = api_on(&store, &EventBus::new(16), &w.manager);
+    let (status, batch) = api
+        .post(
+            "/v1/plugins/work/actions/finish/runs",
+            json!({"targets": ["effort-1"], "inputs": {}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{batch}");
+    let run = &batch["runs"][0];
+    // Pressing it is the decision: approved as it is proposed, waiting for
+    // a place or carried out already.
+    assert_eq!(
+        (
+            run["state"].as_str(),
+            run["awaits_decision"].as_bool(),
+            run["approved_by"].as_str()
+        ),
+        (Some("proposed"), Some(false), Some("user"))
+    );
+    assert_eq!(run["approved_at"], run["proposed_at"], "{run}");
+    assert!(run.get("inputs").is_none(), "{run}");
+    w.manager.settle_runs().await;
+}
+
+#[tokio::test]
 async fn a_batch_is_approved_only_for_the_runs_it_names_and_cancelled_where_not_started() {
     let fx = fixture().await;
     let api = api(&fx);
@@ -5287,6 +5382,14 @@ async fn a_batch_is_approved_only_for_the_runs_it_names_and_cancelled_where_not_
         states(&cancelled["runs"]),
         ["cancelled", "running", "running"]
     );
+    // Neither of a batch's answers carries a run's inputs.
+    for answer in [&batch, &approved, &cancelled] {
+        let runs = answer["runs"].as_array().unwrap();
+        assert!(
+            runs.iter().all(|run| run.get("inputs").is_none()),
+            "{answer}"
+        );
+    }
     fx.server.release_posts();
     fx.manager.settle_runs().await;
     let ended = api.read(&format!("/v1/action-runs?batch={id}")).await;

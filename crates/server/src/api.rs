@@ -924,6 +924,8 @@ const START_BODY: &str =
 const QUERY_KEY_TWICE: &str = "a key of the query is given twice";
 /// The refusal of a listing whose `limit` is not a whole number.
 const LIMIT_NOT_A_NUMBER: &str = "limit must be a whole number";
+/// The refusal of a listing whose query cannot be read as its pairs.
+const QUERY_UNREAD: &str = "the query cannot be read";
 
 /// `POST /v1/plugins/{id}/actions/{action}/runs`: starts a run of the
 /// action on each record the body names (one for an action that applies to
@@ -1024,13 +1026,15 @@ async fn cancel_action_batch(
 /// Every value, decoded, is at most [`MAX_RUNS_QUERY_VALUE_BYTES`]. Each
 /// refusal is a fixed sentence: an unknown `state`, an `approved` other
 /// than `true` or `false`, a `batch` or a `before` that is not an id, a
-/// `limit` that is not a whole number, or a key given twice.
+/// `limit` that is not a whole number ([`whole_number`]), or a key given
+/// twice.
 fn run_filter(uri: &Uri) -> Result<RunFilter, ApiError> {
     // Every query string reads as its pairs, each decoded with a byte that
-    // is not UTF-8 replaced, so this refuses nothing.
+    // is not UTF-8 replaced, so this refuses nothing today. Should it ever
+    // fail, the listing is refused, never read as one with no filter.
     let pairs: Vec<(String, String)> = axum::extract::Query::try_from_uri(uri)
         .map(|q| q.0)
-        .unwrap_or_default();
+        .map_err(|_| ApiError::bad_request(QUERY_UNREAD))?;
     if pairs
         .iter()
         .any(|(_, value)| value.len() > MAX_RUNS_QUERY_VALUE_BYTES)
@@ -1068,16 +1072,23 @@ fn run_filter(uri: &Uri) -> Result<RunFilter, ApiError> {
                 once(&mut filter.approved, approved)?;
             }
             "before" => once(&mut filter.before, path_id(&value, "action run")?)?,
-            "limit" => {
-                let limit = value
-                    .parse()
-                    .map_err(|_| ApiError::bad_request(LIMIT_NOT_A_NUMBER))?;
-                once(&mut filter.limit, limit)?;
-            }
+            "limit" => once(&mut filter.limit, whole_number(&value)?)?,
             _ => {}
         }
     }
     Ok(filter)
+}
+
+/// A listing's `limit`: a value of digits alone is a number whatever its
+/// size, one beyond what a `u32` holds read as the largest (the store
+/// brings every limit into 1 to 200); any other, empty or with a sign
+/// included, is refused with [`LIMIT_NOT_A_NUMBER`].
+fn whole_number(value: &str) -> Result<u32, ApiError> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad_request(LIMIT_NOT_A_NUMBER));
+    }
+    // Digits alone fail to parse only when they are too many.
+    Ok(value.parse().unwrap_or(u32::MAX))
 }
 
 // --------------------------------------------------------------- secrets

@@ -958,7 +958,13 @@ impl Client {
         .into_iter()
         .filter_map(|(key, value)| Some((key, value?)))
         .collect::<Vec<_>>();
-        let url = self.segments_url("/v1/action-runs", &[], &params, "no such action run")?;
+        // An address of the form `http://127.0.0.1:<port>/<path>` always
+        // parses; the path has no segment a caller gave.
+        let mut url =
+            reqwest::Url::parse(&self.url("/v1/action-runs")).expect("the daemon's URL parses");
+        if !params.is_empty() {
+            url.query_pairs_mut().extend_pairs(&params);
+        }
         self.fetch(self.http.get(url)).await
     }
 
