@@ -6,7 +6,8 @@
 //! pinned HTTPS, the same question over a port-forward of its own
 //! (`Remote::ask_running`), and the stop (`Ssh::run`). Neither is in what
 //! the log answers, nor in the `Debug` of what the check of the machine
-//! answers and of each event a run tells.
+//! answers and of each event a run tells, the one it tells of a daemon that
+//! did not answer among them.
 //!
 //! Alone in its test binary on purpose, as `connect_secrets.rs` is: tracing
 //! keeps whether a log statement is enabled in one cache for the whole
@@ -76,6 +77,9 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
     let events = told.into_inner().unwrap();
     assert!(events.len() >= 6, "{} events", events.len());
     shown.extend(events.iter().map(|event| format!("{event:?}")));
+    // The daemon here answers: the event a run tells of one that did not,
+    // which holds nothing.
+    shown.push(format!("{:?}", InstallEvent::Unanswered));
     // The same question over a port-forward of its own.
     let over_the_forward = SshRemote::new(fake.config(None));
     let asked = over_the_forward.ask_running(&restarted).await;

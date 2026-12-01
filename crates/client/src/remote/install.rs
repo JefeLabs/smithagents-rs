@@ -101,6 +101,10 @@ pub enum InstallEvent {
     },
     Done(Step, StepNote),
     Failed(Step, RemoteError),
+    /// The daemon that runs there did not answer what it is, and the run
+    /// goes on: it stops nothing, or the owner said yes to stopping it.
+    /// Told once, while `Check` runs, right before it is done.
+    Unanswered,
 }
 
 /// What a step that is done says.
@@ -187,7 +191,11 @@ pub fn install_stops(
 /// 6. otherwise the run goes on.
 ///
 /// "Did not answer" is never read as older or as this app's. Nothing of
-/// the answer is logged.
+/// the answer is logged. When it did not answer and the run goes on (rule
+/// 5 with `Proceed`, or rule 6), [`InstallEvent::Unanswered`] is told once,
+/// right before `Check` is done, so that a run that ends well is never read
+/// as one whose daemon answered; never when it answered, when nothing runs
+/// there, or when the run ends at the check.
 ///
 /// The copy, when one is needed, tells its [`InstallEvent::Progress`];
 /// otherwise `Copy` is done [`StepNote::AlreadyInstalled`]. `Start` is
@@ -263,11 +271,15 @@ pub async fn run_install(
             // asked, so nothing is decided about it.
             Err(error) => return failed(events, Step::Check, error),
         };
+        let answered = asked.is_some();
         let copies = matches!(copy, Copying::Bundle(_));
         match after_the_question(kind, copies, asked, expected, unanswered) {
             Ok(GoOn::AsPlanned) => {}
             Ok(GoOn::Restarting) => restart = true,
             Err(error) => return failed(events, Step::Check, error),
+        }
+        if !answered {
+            events(InstallEvent::Unanswered);
         }
     }
     events(InstallEvent::Done(
