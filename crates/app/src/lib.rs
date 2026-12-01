@@ -14,6 +14,7 @@ pub mod app_state;
 pub mod appearance;
 pub mod assets;
 mod atomic_file;
+pub mod check_vm;
 pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
