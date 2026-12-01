@@ -7,8 +7,10 @@
 //! channel, which a task on GPUI's foreground drains, as the link's actions
 //! are. The answer the runner gives back is not awaited: dropping it lets
 //! the work run on to its end, or to the runner's drop as the root shuts
-//! down, which closes the channel too. Every ending of an operation (its
-//! answer, a failure, no answer at all) tells the page that nothing runs.
+//! down, which closes the channel too. Every ending of a check (its
+//! answer, a failure, no answer at all) shows what it says where the check
+//! is shown (the New form's list, or the panel), then tells the page that
+//! nothing runs.
 //!
 //! What the check says is computed once, as it ends, here: it reads this
 //! computer's bundle folder. The page shows what it is handed.
@@ -17,7 +19,7 @@
 //! never a name, a destination, a folder, a line of the check or a
 //! failure's sentence (a failure by [`logged_remote_error`]).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Task, Window};
@@ -26,7 +28,9 @@ use smithagents_core::daemon::DaemonVersion;
 use tokio::sync::mpsc;
 
 use super::{AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
-use crate::check_vm::{check_sections, check_title, CheckState, CheckTarget, ONE_OPERATION_TEXT};
+use crate::check_vm::{
+    check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
+};
 use crate::link::logged_remote_error;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
@@ -41,8 +45,9 @@ const TICK: Duration = Duration::from_secs(1);
 pub(super) struct Runs {
     /// The one operation under way.
     current: Option<Current>,
-    /// The listed runtimes whose last check found no daemon there.
-    found_none: HashSet<RuntimeId>,
+    /// The listed runtimes whose last check found no daemon there (no
+    /// program file and nothing running), each with the place it checked.
+    found_none: HashMap<RuntimeId, SshRuntime>,
 }
 
 /// The check under way.
@@ -61,9 +66,8 @@ struct Current {
 struct Checked {
     /// The runtime's shown name, which the sentences say.
     name: String,
+    /// The place checked, as it was when the check began.
     ssh: SshRuntime,
-    /// It is a runtime of the open Workspace.
-    open: bool,
     /// A listed runtime's Workspace and id; `None` for the New form's.
     listed: Option<(WorkspaceId, RuntimeId)>,
 }
@@ -83,8 +87,9 @@ impl AppRoot {
     /// nothing asked: another operation runs ([`ONE_OPERATION_TEXT`]); the
     /// runtime is not a listed runtime on another machine. Allowed in an app
     /// process without the app home's lock. It records, per listed runtime,
-    /// whether this check found no daemon there ([`AppRoot::found_no_daemon`],
-    /// which the questions before a run read).
+    /// whether this check found no daemon there, and at which place
+    /// ([`AppRoot::found_no_daemon`], which the questions before a run
+    /// read).
     ///
     /// It asks the machine (`Remote::check_machine`) and nothing else:
     /// nothing is saved, made, copied, started or stopped. A Workspace or a
@@ -154,7 +159,7 @@ impl AppRoot {
                 break;
             }
         });
-        let title = check_title(&of.name);
+        let (name, title) = (of.name.clone(), check_title(&of.name));
         self.runs.current = Some(Current {
             target: target.clone(),
             of,
@@ -169,15 +174,23 @@ impl AppRoot {
         };
         self.page.update(cx, |page, cx| {
             page.set_busy(busy, cx);
-            show(page, target, title, state, cx);
+            show(page, target, name, title, state, cx);
         });
         Ok(())
     }
 
     /// Whether the last check of the listed runtime `runtime` found no
-    /// daemon there; one that failed found nothing.
-    pub fn found_no_daemon(&self, runtime: &RuntimeId) -> bool {
-        self.runs.found_none.contains(runtime)
+    /// daemon at its place as it is now, `now` (its current values): no
+    /// program file and nothing running there. A record is of the place
+    /// that was checked (`SshRuntime::same_place_and_folder`): after the
+    /// runtime's destination, SSH port or folder changed, or while its
+    /// check ran, it answers no. A check that failed, or ended without an
+    /// answer, found nothing, and takes the record away.
+    pub fn found_no_daemon(&self, runtime: &RuntimeId, now: &SshRuntime) -> bool {
+        self.runs
+            .found_none
+            .get(runtime)
+            .is_some_and(|checked| checked.same_place_and_folder(now))
     }
 
     /// What `target` is of: `Ok(None)` for a runtime that is not on another
@@ -189,7 +202,6 @@ impl AppRoot {
                 return Ok(Some(Checked {
                     name: name.clone(),
                     ssh: runtime.clone(),
-                    open: false,
                     listed: None,
                 }))
             }
@@ -208,7 +220,6 @@ impl AppRoot {
             Place::Ssh(ssh) => Some(Checked {
                 name: runtime_shown_name(known),
                 ssh: ssh.clone(),
-                open: *workspace == self.open_id,
                 listed: Some((workspace.clone(), runtime.clone())),
             }),
             Place::ThisComputer => None,
@@ -220,18 +231,20 @@ impl AppRoot {
         let Some(current) = &self.runs.current else {
             return;
         };
-        let (target, title) = (current.target.clone(), check_title(&current.of.name));
+        let target = current.target.clone();
+        let (name, title) = (current.of.name.clone(), check_title(&current.of.name));
         let state = CheckState::Running {
             connected: true,
             since: current.since,
         };
         self.page
-            .update(cx, |page, cx| show(page, target, title, state, cx));
+            .update(cx, |page, cx| show(page, target, name, title, state, cx));
     }
 
     /// The check ended, `done` what it read or why it could not, `None`
     /// when it ended without an answer. Its sections are computed here,
-    /// once; then nothing runs.
+    /// once, with whether the runtime is the open Workspace's read now (a
+    /// switch while it ran counts), and shown; then nothing runs.
     fn check_ended(
         &mut self,
         done: Option<Result<MachineCheck, RemoteError>>,
@@ -241,45 +254,53 @@ impl AppRoot {
             return;
         };
         let Current { target, of, .. } = current;
-        if let Some(result) = done {
-            match &result {
-                Ok(_) => said(of.listed.as_ref(), "the check of a machine ended"),
-                Err(error) => said(
-                    of.listed.as_ref(),
-                    &format!(
-                        "the check of a machine failed: {}",
-                        logged_remote_error(error)
-                    ),
+        match &done {
+            Some(Ok(_)) => said(of.listed.as_ref(), "the check of a machine ended"),
+            Some(Err(error)) => said(
+                of.listed.as_ref(),
+                &format!(
+                    "the check of a machine failed: {}",
+                    logged_remote_error(error)
                 ),
-            }
-            if let Some((_, runtime)) = &of.listed {
-                let none = matches!(&result, Ok(check) if matches!(check.check.daemon, DaemonFound::Missing));
-                if none {
-                    self.runs.found_none.insert(runtime.clone());
-                } else {
-                    self.runs.found_none.remove(runtime);
-                }
-            }
-            let sections = check_sections(
-                &of.name,
-                &of.ssh,
-                of.open,
-                &result,
-                &self.remote.bundles,
-                &DaemonVersion::this_build(),
-            );
-            let title = check_title(&of.name);
-            self.page.update(cx, |page, cx| {
-                show(page, target, title, CheckState::Done(sections), cx)
-            });
-        } else {
-            said(
+            ),
+            None => said(
                 of.listed.as_ref(),
                 "the check of a machine ended without an answer",
-            );
+            ),
         }
+        if let Some((_, runtime)) = &of.listed {
+            // No program file and nothing running: a daemon that runs
+            // beside a missing file is there.
+            let none = matches!(&done, Some(Ok(check))
+                if matches!(check.check.daemon, DaemonFound::Missing)
+                    && check.check.running.is_none());
+            if none {
+                self.runs.found_none.insert(runtime.clone(), of.ssh.clone());
+            } else {
+                self.runs.found_none.remove(runtime);
+            }
+        }
+        let open = of
+            .listed
+            .as_ref()
+            .is_some_and(|(workspace, _)| *workspace == self.open_id);
+        let sections = match &done {
+            Some(result) => check_sections(
+                &of.name,
+                &of.ssh,
+                open,
+                result,
+                &self.remote.bundles,
+                &DaemonVersion::this_build(),
+            ),
+            None => no_answer_sections(&of.name),
+        };
+        let title = check_title(&of.name);
         let busy = self.busy();
-        self.page.update(cx, |page, cx| page.set_busy(busy, cx));
+        self.page.update(cx, |page, cx| {
+            show(page, target, of.name, title, CheckState::Done(sections), cx);
+            page.set_busy(busy, cx);
+        });
     }
 
     /// What the page disables things by, as it is now.
@@ -292,18 +313,19 @@ impl AppRoot {
     }
 }
 
-/// `state` of the check of `target`, titled `title`: in the New form, or in
-/// the page's panel.
+/// `state` of the check of `target`, of the runtime shown as `name` and
+/// titled `title`: in the New form, or in the page's panel.
 fn show(
     page: &mut WorkspacesPage,
     target: CheckTarget,
+    name: String,
     title: String,
     state: CheckState,
     cx: &mut Context<WorkspacesPage>,
 ) {
     match target {
         CheckTarget::New { .. } => page.show_form_check(state, cx),
-        listed @ CheckTarget::Listed { .. } => page.show_check(listed, title, state, cx),
+        listed @ CheckTarget::Listed { .. } => page.show_check(listed, name, title, state, cx),
     }
 }
 

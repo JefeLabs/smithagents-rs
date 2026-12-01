@@ -677,15 +677,6 @@ impl WorkspaceForm {
         had
     }
 
-    /// Nothing runs any more: a list still running goes, its check having
-    /// ended without an answer. A finished one stays.
-    pub(super) fn check_ended(&mut self) {
-        if !matches!(self.check, Some(CheckState::Done(_))) {
-            self.check_asked = false;
-            self.check = None;
-        }
-    }
-
     /// What `Check the machine` checks, its fields checked as Create's
     /// (the runtime's name and the SSH fields: the Workspace's name is not
     /// the machine's): the runtime's shown name and its values. `None` when
@@ -706,15 +697,37 @@ impl WorkspaceForm {
         Some(CheckTarget::New { name, runtime })
     }
 
-    /// The runtime's name as typed, else the destination, for the name of
-    /// `Check the machine`.
-    fn check_name(&self, cx: &App) -> String {
+    /// The name of `Check the machine`: [`check_button_label`] of the
+    /// runtime's name as typed, else of the destination; [`CHECK_LABEL`]
+    /// alone while both are blank.
+    fn check_button_name(&self, cx: &App) -> String {
         let typed = shown_name(&self.runtime_name.input.read(cx).value());
-        if typed.is_empty() {
+        let name = if typed.is_empty() {
             self.destination.input.read(cx).value().trim().to_owned()
         } else {
             typed
+        };
+        if name.is_empty() {
+            CHECK_LABEL.to_owned()
+        } else {
+            check_button_label(&name)
         }
+    }
+
+    /// The first field of the runtime's group, top to bottom, whose refusal
+    /// shows: what `Check the machine` checks, never the Workspace's name.
+    fn first_refused_of_runtime(&self) -> Option<&Field> {
+        [
+            &self.runtime_name,
+            &self.destination,
+            &self.ssh_port,
+            &self.home,
+            &self.https_port,
+            &self.listen,
+            &self.address,
+        ]
+        .into_iter()
+        .find(|field| field.error.is_some())
     }
 
     /// The runtime name's placeholder: the default the runtime would have
@@ -951,7 +964,7 @@ impl WorkspaceForm {
         let check_button = checks.then(|| {
             Button::new(CHECK_BUTTON_ID)
                 .label(CHECK_LABEL)
-                .accessibility_label(check_button_label(&self.check_name(cx)))
+                .accessibility_label(self.check_button_name(cx))
                 .outline()
                 .small()
                 .disabled(running)
@@ -1218,7 +1231,8 @@ impl WorkspacesPage {
 
     /// The New form's `Check the machine`: the runtime's fields are checked
     /// as Create checks them; each refusal shows under its field, the first
-    /// one takes the focus, and nothing is asked. Else the page says
+    /// of them takes the focus (never a refusal under the Workspace's name
+    /// left from a Create), and nothing is asked. Else the page says
     /// [`PageEvent::Check`], and the list shows what the root says of it.
     pub(super) fn check_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut().filter(|form| form.is_new()) else {
@@ -1232,7 +1246,7 @@ impl WorkspacesPage {
             None => {
                 tracing::debug!("a field of the form is refused");
                 let refused = form
-                    .first_refused()
+                    .first_refused_of_runtime()
                     .map(|field| (field.input.clone(), field.part.drawn.0.get()));
                 if let Some((input, drawn)) = refused {
                     input.update(cx, |input, cx| input.focus(window, cx));

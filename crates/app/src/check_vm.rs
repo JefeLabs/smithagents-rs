@@ -146,6 +146,19 @@ pub fn check_sections(
     }
 }
 
+/// What a check that ended without an answer says (its work stopped before
+/// it could tell, or the runner went first), `name` the runtime's shown
+/// name: one section, [`CHECK_LABEL`], of one Warning line.
+pub fn no_answer_sections(name: &str) -> Vec<CheckSectionVm> {
+    vec![CheckSectionVm {
+        title: CHECK_LABEL,
+        lines: vec![line(
+            Severity::Warning,
+            format!("The check of {name} ended without an answer. Nothing was changed there."),
+        )],
+    }]
+}
+
 /// The Warning lines' texts, which the steps show.
 pub fn check_warnings(
     name: &str,

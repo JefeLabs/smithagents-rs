@@ -3,10 +3,10 @@
 //!
 //! While it runs, one line says what it does and the time passed
 //! ([`CHECK_RUNNING_ID`], [`check_running_text`]), read from GPUI's clock
-//! each time it is drawn. Then its sections, each a title over a list of
-//! its lines named by that title, each line marked Fine, Warning or Blocker
-//! by an icon of its own shape and named so ([`line_label`]): a state is
-//! never told by colour alone.
+//! each time it is drawn. Then its sections, each a title (a heading) over
+//! a list of its lines named by that title, each line marked Fine, Warning
+//! or Blocker by an icon of its own shape and named so ([`line_label`]): a
+//! state is never told by colour alone.
 //!
 //! It draws what it was given: the sections were computed once, when the
 //! check ended. Nothing here reads what the machine answered or a file of
@@ -164,7 +164,8 @@ pub(super) fn check_list(state: &CheckState, now: Instant, cx: &App) -> impl Int
     }
 }
 
-/// Section `index`: its title, then its lines, a list named by the title.
+/// Section `index`: its title, a heading, then its lines, a list named by
+/// the title.
 fn check_section(
     index: usize,
     section: &CheckSectionVm,
@@ -197,8 +198,16 @@ fn check_section(
     });
     v_flex()
         .gap_1()
+        // A heading, as the page's and the panel's titles are, so a screen
+        // reader's heading keys reach it.
         .child(
             div()
+                .id(ElementId::Name(
+                    format!("workspace-check-{index}-title").into(),
+                ))
+                .role(Role::Heading)
+                .test_support()
+                .aria_label(section.title)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)

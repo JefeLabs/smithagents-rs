@@ -370,19 +370,11 @@ impl WorkspacesPage {
         cx.emit(PageEvent::Remove(id));
     }
 
-    /// What the root runs. Once nothing runs, what still showed a check
-    /// running goes (it ended without an answer: the runner went, or its
-    /// work failed): the New form's list, and the panel.
+    /// What the root runs. Once nothing runs, the line that said why an
+    /// operation was refused goes: it is no longer true.
     pub fn set_busy(&mut self, busy: Busy, cx: &mut Context<Self>) {
         if !busy.running {
-            if let Some(form) = self.form.as_mut() {
-                form.check_ended();
-            }
-            let running = |panel: &Panel| matches!(panel.state, CheckState::Running { .. });
-            if self.panel.as_ref().is_some_and(running) {
-                tracing::debug!("a row's check ended without an answer");
-                self.panel = None;
-            }
+            self.operation_error = None;
         }
         self.busy = busy;
         cx.notify();
@@ -403,11 +395,13 @@ impl WorkspacesPage {
     }
 
     /// A row's check, in the page's panel, above the cards; it takes the
-    /// place of another panel. Shown for another runtime than the panel was,
-    /// it is scrolled into view as it takes the focus.
+    /// place of another panel. `name` is the runtime's shown name, which
+    /// `Check again` is named with. Shown for another runtime than the
+    /// panel was, it is scrolled into view as it takes the focus.
     pub fn show_check(
         &mut self,
         target: CheckTarget,
+        name: String,
         title: String,
         state: CheckState,
         cx: &mut Context<Self>,
@@ -420,11 +414,6 @@ impl WorkspacesPage {
             // As a form just shown is: the first part the focus enters.
             self.reveal_shown_form = true;
         }
-        // The title is `check_title` of that name.
-        let name = self.target_name(&target).unwrap_or_else(|| {
-            let prefix = format!("{CHECK_LABEL}: ");
-            title.strip_prefix(&prefix).unwrap_or(&title).to_owned()
-        });
         self.panel = Some(Panel {
             target,
             title,
@@ -432,21 +421,6 @@ impl WorkspacesPage {
             state,
         });
         cx.notify();
-    }
-
-    /// The shown name of the runtime `target` is of: the New form's, or a
-    /// row's as the cards last given hold it.
-    fn target_name(&self, target: &CheckTarget) -> Option<String> {
-        match target {
-            CheckTarget::New { name, .. } => Some(name.clone()),
-            CheckTarget::Listed { workspace, runtime } => self
-                .rows
-                .iter()
-                .filter(|row| &row.id == workspace)
-                .flat_map(|row| &row.runtimes)
-                .find(|row| row.runtime.as_ref().is_some_and(|it| &it.id == runtime))
-                .map(|row| row.shown.clone()),
-        }
     }
 
     /// Takes the panel away. When the focus was in it, the root gives it to
