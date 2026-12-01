@@ -379,8 +379,9 @@ const MIN_MASKED_BYTES: usize = 8;
 
 /// What the daemon's send replaces in an answer ([`SendHandle::http`]):
 /// the values the host added for the credential, each once, longest first,
-/// never an empty one. It holds secret values, so it has no `Debug` and is
-/// never logged.
+/// never an empty one; or, for [`mask_secrets`], the secrets a command was
+/// given. It holds secret values, so it has no `Debug` and is never
+/// logged.
 #[derive(Default)]
 struct Masks(Vec<Vec<u8>>);
 
@@ -543,7 +544,8 @@ impl Call {
     /// The daemon's send ([`SendHandle::http`]): every step of
     /// [`Self::http`], in its order, with `Accept-Encoding: identity`; and
     /// then the answer without an encoded body ([`unencoded`]) and masked
-    /// ([`Masks`]) before anything else is given it.
+    /// ([`Masks`]), and with no body that masking took over the read bound
+    /// ([`within_read_bound`]), before anything else is given it.
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         let services = &*self.services;
         let policy = &services.policy;
@@ -574,8 +576,23 @@ impl Call {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let answer =
             http::send(&services.client, policy, method, target.url, headers, body).await?;
-        Ok(masks.applied(unencoded(answer)))
+        Ok(within_read_bound(
+            masks.applied(unencoded(answer)),
+            policy.max_response_bytes,
+        ))
     }
+}
+
+/// `answer`, its body dropped when masking made it longer than `max`, the
+/// most a body may be as it is read: a short mask can grow a body (a
+/// 1-byte one echoed between other bytes, four and a half times), and a
+/// body over the bound is not handed on. Its status and headers are kept,
+/// as an encoded answer's are ([`unencoded`]).
+fn within_read_bound(mut answer: HttpResponse, max: usize) -> HttpResponse {
+    if answer.body.len() > max {
+        answer.body = Vec::new();
+    }
+    answer
 }
 
 /// `answer`, its body dropped when a `Content-Encoding` it has is anything
@@ -627,10 +644,11 @@ impl SendHandle {
     /// an answer whose `Content-Encoding` is anything but `identity` comes
     /// back with no body, its headers masked and kept: the masks cannot see
     /// inside an encoded body. The body is masked whole, as the bytes read,
-    /// after the last of them came; the status and the rest of the answer
-    /// are left as they came. Every answer of the send is masked, a 4xx or
-    /// 5xx as well as a 2xx, so whatever reaches the plugin's completion is
-    /// masked.
+    /// after the last of them came, and a body that masking made longer
+    /// than the bound a body may have as read (5 MiB) comes back empty, its
+    /// headers kept; the status and the rest of the answer are left as they
+    /// came. Every answer of the send is masked, a 4xx or 5xx as well as a
+    /// 2xx, so whatever reaches the plugin's completion is masked.
     ///
     /// What it leaves open:
     /// - an echo the service transforms (percent-encoded, escaped in JSON,
@@ -840,6 +858,35 @@ mod tests {
             assert!(given.body.is_empty(), "{dropped:?}");
             assert_eq!(given.header("content-encoding"), Some(dropped));
         }
+    }
+
+    #[test]
+    fn a_masked_body_over_the_read_bound_is_not_handed_on() {
+        // A 1-byte named header, and a body of that byte repeated, as long
+        // as a body may be read.
+        let masks = Masks::of(&HeaderValue::from_static("x"), false, &[]);
+        let max = HttpPolicy::default().max_response_bytes;
+        let answer = |body: Vec<u8>| HttpResponse {
+            status: 200,
+            headers: vec![("x-echo".to_owned(), "x and x".to_owned())],
+            body,
+        };
+        let handed = |body| within_read_bound(masks.applied(answer(body)), max);
+        // Side by side, its occurrences are one run and one mark.
+        let given = handed(b"x".repeat(max));
+        assert_eq!(given.body, MASK);
+        // Each between other bytes, it grows the body four and a half
+        // times: over the bound, it is dropped; the status and the masked
+        // headers are kept.
+        let given = handed(b"x-".repeat(max / 2));
+        assert!(given.body.is_empty());
+        assert_eq!(
+            (given.status, given.header("x-echo")),
+            (200, Some("[secret] and [secret]"))
+        );
+        // Grown but within the bound, it is handed on masked.
+        let given = handed(b"x-".repeat(1000));
+        assert_eq!(given.body, b"[secret]-".repeat(1000));
     }
 
     #[test]

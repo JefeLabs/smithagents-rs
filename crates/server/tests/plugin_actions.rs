@@ -3638,7 +3638,8 @@ esac
 "#;
 
 /// The `work` plugin's code: it syncs the records the test gives it, and
-/// while `slow` is set takes 2 seconds, past its call's time limit.
+/// while `slow` is set takes 2 seconds, past a call's time limit of one
+/// second ([`work_limited`]).
 struct Efforts {
     records: Mutex<Vec<Item>>,
     syncs: AtomicUsize,
@@ -3691,6 +3692,12 @@ struct Work {
 }
 
 async fn work_on(store: Store) -> Work {
+    work_limited(store, Duration::from_secs(60)).await
+}
+
+/// [`work_on`] with each call into the plugin limited to `limit`: a sync
+/// slower than it stops the plugin.
+async fn work_limited(store: Store, limit: Duration) -> Work {
     captured_log();
     let root = TempDir::new().unwrap();
     for folder in ["commands", "out", "home", "project"] {
@@ -3712,9 +3719,7 @@ async fn work_on(store: Store) -> Work {
     )])));
     let bus = EventBus::new(4096);
     let events = Mutex::new(bus.subscribe(None).unwrap().live);
-    // A call of one second at most: a slow sync stops the plugin.
-    let runtime: Arc<dyn PluginRuntime> =
-        Arc::new(LinkedRuntime::new(efforts.clone(), Duration::from_secs(1)));
+    let runtime: Arc<dyn PluginRuntime> = Arc::new(LinkedRuntime::new(efforts.clone(), limit));
     let loaded = vec![LoadedPlugin {
         manifest: Manifest::parse(WORK).unwrap(),
         origin: Origin::Builtin,
@@ -4351,6 +4356,17 @@ async fn what_changed_while_a_command_run_waited_for_a_place_runs_nothing() {
             Some("the record is no longer stored; nothing was run")
         )
     );
+}
+
+#[tokio::test]
+async fn a_command_run_waiting_when_its_plugin_stopped_runs_nothing() {
+    // A call of one second at most: the slow sync stops the plugin.
+    let w = work_limited(
+        Store::open_in_memory().await.unwrap(),
+        Duration::from_secs(1),
+    )
+    .await;
+    let project = w.project();
 
     // The plugin stopped, by a sync past its call's time limit, while the
     // fifth waited.

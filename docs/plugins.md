@@ -2539,6 +2539,9 @@ process group of its own.
   as the start of an option (another dash, or a response file's `@`) must
   be declared to take the value after a `--` argument (`args = ["finish",
   "--", "{row.area}"]`), since a binding cannot join a value to its option.
+  A command that expands `@file` anywhere in its arguments (tools built on
+  GNU's argument library do, after `--` too) cannot be given a record's
+  value safely, and no action should be bound to one.
 - **Where and how long.** It runs in its `cwd` when that is an absolute
   path, else in the folder the plugin manager is given as the daemon's home
   (`/` when it is given none), for at most its `timeout_secs`, after which

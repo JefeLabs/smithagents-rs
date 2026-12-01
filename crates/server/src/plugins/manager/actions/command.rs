@@ -21,7 +21,7 @@ use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{
     mask_secrets, ActionOutput, CommandRun, CommandRunError, Secret, Unresolved,
 };
-use smithagents_plugin_protocol::text::{line, MAX_READ_CHARS};
+use smithagents_plugin_protocol::text::{hidden, line};
 use smithagents_plugin_protocol::{ActionCommand, CommandDecl, CommandOutput};
 
 use super::plan::{self, Planned};
@@ -212,19 +212,32 @@ fn judged(binding: &ActionCommand, output: &ActionOutput, secrets: &[(String, Se
 /// (the host masked the output's bytes already, but a JSON writer may have
 /// escaped a secret there, as `\/` for `/`): as it was read, then once its
 /// white space and hidden characters are collapsed as a line's, with no
-/// cut (`line` reads at most [`MAX_READ_CHARS`] characters), so that a
-/// secret printed with a tab for its blank is masked whole before the cut
-/// to 1 KiB could leave its head; and once more after the cut.
+/// cut ([`collapsed`]: the whole of it, which the output's bound keeps
+/// under 256 KiB), so that a secret printed with a tab for its blank is
+/// masked whole before the cut to 1 KiB could leave its head; and once
+/// more after the cut.
 fn message_of(stdout: &[u8], secrets: &[(String, Secret)]) -> Option<String> {
     let document: Value = serde_json::from_slice(stdout).ok()?;
     let read = document.get("message")?.as_str()?;
     let masked = mask_secrets(read.as_bytes(), secrets);
-    let collapsed = line(&String::from_utf8_lossy(&masked), MAX_READ_CHARS);
+    let collapsed = collapsed(&String::from_utf8_lossy(&masked));
     let masked = mask_secrets(collapsed.as_bytes(), secrets);
     let cleaned = clean_message(&String::from_utf8_lossy(&masked));
     let masked = mask_secrets(cleaned.as_bytes(), secrets);
     let message = String::from_utf8_lossy(&masked).into_owned();
     (!message.is_empty()).then_some(message)
+}
+
+/// `text` as a [`line`] has it before any cut: each [`hidden`] character a
+/// space, each run of white space one space, trimmed; read whole, however
+/// long (`line` reads at most
+/// [`MAX_READ_CHARS`](smithagents_plugin_protocol::text::MAX_READ_CHARS)
+/// characters).
+fn collapsed(text: &str) -> String {
+    text.split(|c: char| hidden(c) || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -268,6 +281,13 @@ mod tests {
                 "{before}: {cut}"
             );
         }
+        // And one that straddles the 65,536th character, after white space
+        // that collapses to nothing: the collapse reads the whole message.
+        let far = format!(
+            r#"{{"message":"{}w0rk/5ecret\tvalue"}}"#,
+            " ".repeat(65_528)
+        );
+        assert_eq!(message(&far).as_deref(), Some("[secret]"));
         // No message.
         for none in [
             "",
