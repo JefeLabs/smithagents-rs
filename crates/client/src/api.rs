@@ -913,7 +913,14 @@ impl Client {
     /// and its `plan_digest`, and nothing is sent until it is approved; a
     /// local one is `proposed` with `approved_at`, and is carried out once
     /// one of its plugin's four places is free. The daemon finishes a start
-    /// whose caller gave up. Fails with `plugin_not_found`,
+    /// whose caller gave up.
+    ///
+    /// A start is not idempotent: sent again, it starts new runs. After an
+    /// answer that was lost, list the runs ([`Self::action_runs`], by
+    /// `plugin`, `action` and the record) before starting again: the first
+    /// start's runs may be stored, and a local one may already have run.
+    ///
+    /// Fails with `plugin_not_found`,
     /// `action_not_found`, `plugin_disabled`, `invalid_settings`,
     /// `invalid_targets`, `invalid_inputs`, `record_not_found` or
     /// `action_in_progress` (a run of the action on one of the records has
@@ -933,7 +940,9 @@ impl Client {
     /// approved, carried out once one of its plugin's places is free. An
     /// approval sent again after its answer was lost sends nothing more.
     /// Fails with `action_run_not_found`, `not_approvable` (the run awaits
-    /// no decision: approved already, or ended), `plan_changed` (the digest
+    /// no decision: approved already, or ended; or it has awaited one for
+    /// 24 hours, and this call then cancels it, so the run read again is
+    /// `cancelled`), `plan_changed` (the digest
     /// is not the plan's now: read the run again and approve what it shows)
     /// or `plugin_disabled`.
     pub async fn approve_action_run(

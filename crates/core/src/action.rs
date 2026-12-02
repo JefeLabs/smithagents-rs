@@ -250,9 +250,11 @@ pub struct PlannedRequest {
     pub headers: Vec<(String, String)>,
     pub credential: Option<Credential>,
     pub body: Option<RequestBody>,
-    /// Showing changed something: a hidden character or bytes that are not
-    /// UTF-8 anywhere in what is shown, or a header's value that was cut (a
-    /// body that was cut does not set it).
+    /// Showing changed something: a header's value (what is shown of it is
+    /// not what is sent: a hidden character, white space collapsed or
+    /// trimmed, or a cut) or the body's text (a hidden character, or bytes
+    /// that are not UTF-8). A body cut at 8 KiB does not set it: its `size`
+    /// is over 8192 exactly when it was cut.
     pub hidden_characters: bool,
 }
 
@@ -349,8 +351,13 @@ impl ActionRun {
     }
 }
 
-/// The body of `POST /v1/plugins/{id}/actions/{action}/runs`.
+/// The body of `POST /v1/plugins/{id}/actions/{action}/runs`. It is read
+/// exactly: a member it does not know is refused, never passed over, since
+/// a mistyped `inputs` or `targets` would otherwise start runs with what
+/// was not meant (for a local action on no record, run its command at once
+/// without the inputs given).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartRunsRequest {
     /// The resource the targets belong to; it may be left out when the
     /// action applies to one.
@@ -626,6 +633,17 @@ mod tests {
         // An action that applies to no record is started with nothing.
         let req: StartRunsRequest = serde_json::from_value(json!({})).unwrap();
         assert!(req.targets.is_empty());
+        // A member it does not have is refused, a mistyped one among them.
+        for body in [
+            json!({"targets": ["a"], "input": {"text": "x"}}),
+            json!({"target": ["a"]}),
+            json!({"targets": ["a"], "inputs": {}, "dry_run": true}),
+        ] {
+            assert!(
+                serde_json::from_value::<StartRunsRequest>(body.clone()).is_err(),
+                "{body}"
+            );
+        }
 
         let approve: ApproveRun = serde_json::from_value(json!({})).unwrap();
         assert_eq!(approve.plan_digest, None);

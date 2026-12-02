@@ -5167,6 +5167,20 @@ async fn each_refusal_of_the_run_routes_is_its_code_and_sentence_quoting_nothing
             Some(json!([SENT])),
             (400, "bad_request", START_BODY),
         ),
+        // A member a start does not have: read exactly, never as a start
+        // with the default in the place of what was mistyped.
+        (
+            post.clone(),
+            note.clone(),
+            Some(json!({"targets": ["item-3"], "input": {"text": SENT}})),
+            (400, "bad_request", START_BODY),
+        ),
+        (
+            post.clone(),
+            note.clone(),
+            Some(json!({"target": [SENT], "inputs": {"text": "n"}})),
+            (400, "bad_request", START_BODY),
+        ),
         // Approving a run.
         (
             post.clone(),

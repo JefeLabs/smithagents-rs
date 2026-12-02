@@ -995,7 +995,9 @@ const QUERY_UNREAD: &str = "the query cannot be read";
 /// action on each record the body names (one for an action that applies to
 /// no record) and answers their batch, without their inputs. A body that is
 /// not JSON is refused as every route refuses one; JSON that is not an
-/// object of the start's members, with [`START_BODY`].
+/// object of the start's members, or that holds a member a start does not
+/// have (a mistyped `inputs`, say), with [`START_BODY`]: a start is read
+/// exactly, never with a default in the place of what was mistyped.
 async fn start_action_runs(
     State(s): State<AppState>,
     Path((id, action)): Path<(String, String)>,
