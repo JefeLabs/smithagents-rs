@@ -147,7 +147,7 @@ fn open_with(cx: &mut TestAppContext, runs: Vec<ActionRun>) -> Opened {
     let tools = Rc::new(FakeTools::default());
     let mut model = ShellModel::new();
     model.apply(Action::ConnectionChanged(Connection::Connected));
-    model.apply(Action::ActionRunsUpserted(runs));
+    model.apply(Action::ActionRunsUpserted(runs.clone()));
     let options = ShellOptions {
         model,
         tool_commands: Some(tools.clone()),
@@ -157,6 +157,12 @@ fn open_with(cx: &mut TestAppContext, runs: Vec<ActionRun>) -> Opened {
     };
     let (window, shell) = open_shell_options(cx, options, (1200., 800.));
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+    // The shell's watch reads the runs once connected, two listings; they
+    // are answered with the runs the model holds, so that neither waits
+    // for the command timeout, which would drop the runs.
+    tools.answer_runs(Ok(runs.clone()));
+    tools.answer_runs(Ok(runs));
     frame(cx, window);
     Opened {
         window,

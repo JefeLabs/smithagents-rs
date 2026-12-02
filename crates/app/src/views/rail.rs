@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 use smithagents_theme::native::NativeTheme;
 
+use crate::action_runs_vm::changes_button_label;
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tool_icons::icon_element;
 use crate::tools_vm::{tool_button_id, RailToolVm};
@@ -154,15 +155,68 @@ fn tool_button(
         .into_any_element()
 }
 
+/// Element id of the Changes button.
+pub const RAIL_CHANGES_ID: &str = "rail-changes";
+
+/// What the Changes button draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangesButton {
+    /// The bottom pane shows Changes.
+    pub selected: bool,
+    /// How many runs await a decision, as far as they are known: a dot while
+    /// above 0.
+    pub awaiting: usize,
+}
+
+/// The Changes button: its icon in `foreground`, named by
+/// [`changes_button_label`], with the dot the tools' buttons carry, in
+/// `dot`, over its top right corner while `changes.awaiting` is above 0.
+fn changes_button(
+    changes: ChangesButton,
+    foreground: Hsla,
+    dot: Hsla,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = changes_button_label(changes.awaiting);
+    let button = Button::new(RAIL_CHANGES_ID)
+        .icon(Icon::new(IconName::ListChecks).text_color(foreground))
+        .ghost()
+        .small()
+        .selected(changes.selected)
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .on_click(move |_, window, cx| on_click(window, cx));
+    div()
+        .relative()
+        .flex_none()
+        .child(button)
+        .when(changes.awaiting > 0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(MARK_INSET))
+                    .right(px(MARK_INSET))
+                    .size(px(MARK_SIZE))
+                    .rounded_full()
+                    .bg(dot),
+            )
+        })
+        .into_any_element()
+}
+
 /// Draws the rail. `active` is the entry whose view is on screen (it draws
 /// selected); clicking an entry calls `on_select` with it. `feedback` is
-/// drawn in place of the plain button for [`RailEntry::Feedback`]. `tools`
-/// follow, after a divider, each drawn selected while its pane is on
-/// screen; clicking one calls `on_tool` with its full id.
+/// drawn in place of the plain button for [`RailEntry::Feedback`]. The
+/// Changes button follows the entries, and `on_changes` is called by its
+/// click. `tools` follow, after a divider, each drawn selected while its
+/// pane is on screen; clicking one calls `on_tool` with its full id.
+#[allow(clippy::too_many_arguments)]
 pub fn rail(
     active: Option<RailEntry>,
     on_select: impl Fn(RailEntry, &mut Window, &mut App) + Clone + 'static,
     feedback: AnyElement,
+    changes: ChangesButton,
+    on_changes: impl Fn(&mut Window, &mut App) + 'static,
     tools: Vec<RailToolVm>,
     on_tool: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
     native: Option<&NativeTheme>,
@@ -205,6 +259,12 @@ pub fn rail(
                 .on_click(move |_, window, cx| on_select(entry, window, cx));
             Some(button.into_any_element())
         }))
+        .child(changes_button(
+            changes,
+            foreground,
+            token_paint(native, "status-warn", cx),
+            on_changes,
+        ))
         .when(has_tools, |this| {
             this.child(
                 div()

@@ -2,7 +2,9 @@
 //! count, a refusal's status and code, and nothing of what the run is about
 //! (an action's label, a record's title or id, a plan's summary, path,
 //! header, secret key or body, an error's text, or the runtime's name),
-//! through the approval sheet opened, closed by Enter, opened again, an
+//! through Changes (a read refused with a sentence that names a value, tried
+//! again, Show older with a page, a refused page and an empty one, a row's
+//! button), the approval sheet opened, closed by Enter, opened again, an
 //! approval refused, the run read again, the new plan shown, Approve reached
 //! with Tab and Enter, an approval that gets no answer and a read that gets
 //! none either, then a sheet closed while a cancel waits, which is refused,
@@ -23,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::DateTime;
-use common::action_runs::{approved, conflict_awaiting, proposed, run_id};
+use common::action_runs::{approved, at, conflict_awaiting, proposed, run_id};
 use common::tools::FakeTools;
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
@@ -33,6 +35,8 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, ShellState};
+use smithagents_app::views::changes::{changes_open_id, CHANGES_OLDER_ID, CHANGES_TRY_AGAIN_ID};
+use smithagents_app::views::rail::RAIL_CHANGES_ID;
 use smithagents_app::views::run_sheet::{
     self, RUN_SHEET_APPROVE_ID, RUN_SHEET_CANCEL_RUN_ID, RUN_SHEET_SHOW_NEW_ID,
 };
@@ -184,6 +188,29 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);
+
+    // Changes, on runs built from the values: the first read is refused with
+    // a sentence that names the run's text, and is tried again.
+    tools.answer_runs(Err(FakeTools::api_error(500, "internal", NEVER[8])));
+    tools.answer_runs(Ok(Vec::new()));
+    click(cx, window, RAIL_CHANGES_ID);
+    click(cx, window, CHANGES_TRY_AGAIN_ID);
+    tools.answer_runs(Ok(vec![zebra(1), zebra(2)]));
+    tools.answer_runs(Ok(vec![zebra(1), zebra(2)]));
+    frame(cx, window);
+    // Show older reads a page, then one that is empty; a row's button opens
+    // its sheet, which Escape closes.
+    click(cx, window, CHANGES_OLDER_ID);
+    tools.answer_runs(Ok(vec![at(zebra(3), -60)]));
+    frame(cx, window);
+    click(cx, window, CHANGES_OLDER_ID);
+    tools.answer_runs(Err(FakeTools::api_error(500, "internal", NEVER[8])));
+    frame(cx, window);
+    click(cx, window, CHANGES_OLDER_ID);
+    tools.answer_runs(Ok(Vec::new()));
+    frame(cx, window);
+    click(cx, window, changes_open_id(run_id(1)));
+    press(cx, window, "escape");
 
     // Opened, closed by Enter, opened again.
     sheet(cx, window, &state, SheetRuns::One(run_id(1)));
