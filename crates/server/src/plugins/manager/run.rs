@@ -478,11 +478,11 @@ pub(super) fn stopped_by(e: &CallError, mode: HostMode, error: &str) -> Option<P
     let stops = match e {
         CallError::Timeout => match mode {
             HostMode::Dylib | HostMode::InProcess => true,
-            HostMode::Wasm | HostMode::Process => false,
+            HostMode::Wasm | HostMode::Process | HostMode::Command => false,
         },
         CallError::Crashed { .. } => match mode {
             HostMode::Dylib => true,
-            HostMode::InProcess | HostMode::Wasm | HostMode::Process => false,
+            HostMode::InProcess | HostMode::Wasm | HostMode::Process | HostMode::Command => false,
         },
         CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => false,
     };

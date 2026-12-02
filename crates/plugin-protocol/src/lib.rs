@@ -18,7 +18,7 @@
 //!   [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
 //!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
 //!   [`AgentRole`], [`AgentCommand`], [`ActionDecl`], [`AppliesTo`],
-//!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`])
+//!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`], [`ResourceCommand`])
 //!   and what checking an item gives ([`FieldError`],
 //!   [`IndexValue`]) can gain fields, and [`SettingKind`], [`FieldType`],
 //!   [`Placement`], [`IconDecl`], [`PlanWindows`], the vocabulary ([`Role`], [`Shape`],
@@ -47,6 +47,7 @@ mod envelope;
 mod fields;
 mod filter;
 mod manifest;
+mod resource_command;
 pub mod text;
 mod tools;
 mod types;
@@ -71,6 +72,9 @@ pub use manifest::{
     ManifestNote, PlanWindows, PluginId, PluginIdError, Provides, ResourceDecl, SecretDecl,
     SecretsCommand, SecretsRole, SettingDecl, SettingKind, SettingsError, MAX_COMMAND_ENV,
     REFERENCE_PLACEHOLDER,
+};
+pub use resource_command::{
+    ResourceCommand, CURSOR_PLACEHOLDER, MAX_PAGE_BYTES, PAGE_TIMEOUT_SECS, SETTINGS_PLACEHOLDER,
 };
 pub use tools::{IconDecl, Placement, ToolDecl};
 pub use types::{

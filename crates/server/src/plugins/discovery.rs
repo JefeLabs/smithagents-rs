@@ -314,7 +314,7 @@ fn check_dir(
         HostMode::Dylib if origin == Origin::Installed => {
             return Err("native plugins can only be built in".into());
         }
-        HostMode::Process | HostMode::InProcess => {
+        HostMode::Process | HostMode::InProcess | HostMode::Command => {
             return Err(format!("host mode {} is not supported yet", manifest.host));
         }
         _ => {}
@@ -646,9 +646,11 @@ pub async fn load_runtime(
                 WasmRuntime::load(engine, &d.entry_path, WasmLimits::default()).await?,
             ))
         }
-        mode @ (HostMode::Process | HostMode::InProcess) => Err(LoadError::Refused {
-            message: format!("host mode {mode} is not supported yet"),
-        }),
+        mode @ (HostMode::Process | HostMode::InProcess | HostMode::Command) => {
+            Err(LoadError::Refused {
+                message: format!("host mode {mode} is not supported yet"),
+            })
+        }
     }
 }
 
