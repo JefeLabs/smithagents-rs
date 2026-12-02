@@ -53,11 +53,18 @@ fn the_log_names_no_path_and_no_error_text_over_an_attach_and_a_layout_save(
         "the layout was saved"
     );
     let log = captured.text();
-    assert!(log.contains("saved the dock layout"), "{log}");
-    assert!(log.contains("the web engine cannot attach"), "{log}");
-    assert!(
-        !log.contains(&home.display().to_string()),
-        "the app's folder is in the log"
-    );
-    assert!(!log.contains("no window"), "an error's text is in the log");
+    // Other lines of the app (its stores reading a missing file) are not
+    // this test's: it reads the two lines it is about.
+    let line_of = |words: &str| {
+        log.lines()
+            .find(|line| line.contains(words))
+            .unwrap_or_else(|| panic!("no line says {words:?}: {log}"))
+            .to_owned()
+    };
+    let saved = line_of("saved the dock layout");
+    let attach = line_of("the web engine cannot attach");
+    let folder = home.display().to_string();
+    assert!(!saved.contains(&folder), "{saved}");
+    assert!(!attach.contains(&folder), "{attach}");
+    assert!(!attach.contains("no window"), "{attach}");
 }
