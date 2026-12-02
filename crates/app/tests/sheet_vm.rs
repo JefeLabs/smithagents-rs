@@ -948,3 +948,83 @@ fn the_sheets_own_words() {
         "The daemon did not answer in time. Look at the status here or in Changes."
     );
 }
+
+#[test]
+fn a_batch_with_one_changed_run_approves_nothing_of_the_rest() {
+    let mut model = model_of(vec![
+        in_batch(proposed(1, "i-1"), 7),
+        in_batch(proposed(2, "i-2"), 7),
+    ]);
+    let shown = Shown::take(SheetRuns::Batch(batch_id(7)), model.action_runs());
+    assert_eq!(shown.approvals(model.action_runs()).len(), 2);
+    // Run 1 gets a new plan; run 2 still awaits a decision on the plan drawn.
+    model.apply(event(
+        1,
+        conflict_awaiting(approved(in_batch(proposed(1, "i-1"), 7))),
+    ));
+    let held = model.action_runs().run(run_id(2)).unwrap();
+    assert!(held.approvable());
+    assert_eq!(held.plan_digest, Some(digest("first")));
+    assert!(shown.changed(model.action_runs()));
+    assert_eq!(shown.approvals(model.action_runs()), Vec::new());
+    assert_eq!(shown.decision(model.action_runs()), None);
+}
+
+#[test]
+fn a_plan_that_is_not_whole_holds_back_its_batch() {
+    // Run 2's plan has 11 requests, none of them flagged by the daemon.
+    let mut large = in_batch(proposed(2, "i-2"), 7);
+    large.plan = Some(requests_plan(|_, _, requests| {
+        *requests = vec![request("{}"); 11];
+    }));
+    let vm = plan_vm(large.plan.as_ref().unwrap());
+    assert!(!vm.whole && vm.as_sent());
+    let model = model_of(vec![in_batch(proposed(1, "i-1"), 7), large]);
+    let shown = Shown::take(SheetRuns::Batch(batch_id(7)), model.action_runs());
+    assert_eq!(shown.runs().len(), 2);
+    assert!(model.action_runs().run(run_id(1)).unwrap().approvable());
+    assert_eq!(shown.approvals(model.action_runs()), Vec::new());
+    assert_eq!(shown.decision(model.action_runs()), None);
+    assert_eq!(note_text(&shown, model.action_runs()), Some(NOT_WHOLE_TEXT));
+}
+
+#[test]
+fn a_flag_on_any_request_removes_the_approval() {
+    // Two requests, and the daemon flags the second only.
+    let run = with_requests(proposed(1, "i-1"), |requests| {
+        let mut second = request("{\"body\":\"again\"}");
+        second.hidden_characters = true;
+        requests.push(second);
+    });
+    let vm = plan_vm(run.plan.as_ref().unwrap());
+    assert!(vm.whole);
+    assert!(!vm.as_sent());
+    assert_eq!(vm.requests.len(), 2);
+    assert!(!vm.requests[0].hidden && vm.requests[1].hidden);
+    let model = model_of(vec![run]);
+    let shown = Shown::take(SheetRuns::One(run_id(1)), model.action_runs());
+    assert_eq!(shown.approvals(model.action_runs()), Vec::new());
+    assert_eq!(shown.decision(model.action_runs()), None);
+    assert_eq!(
+        note_text(&shown, model.action_runs()),
+        Some(NOT_AS_SENT_TEXT)
+    );
+}
+
+#[test]
+fn a_run_the_model_holds_with_no_digest_any_more_is_a_change() {
+    let mut model = model_of(vec![proposed(1, "i-1")]);
+    let shown = Shown::take(SheetRuns::One(run_id(1)), model.action_runs());
+    assert!(!shown.changed(model.action_runs()));
+    // A later copy of the run with no plan digest.
+    let mut later = approved(proposed(1, "i-1"));
+    later.awaits_decision = true;
+    later.plan_digest = None;
+    model.apply(event(1, later));
+    assert_eq!(
+        model.action_runs().run(run_id(1)).unwrap().plan_digest,
+        None
+    );
+    assert!(shown.changed(model.action_runs()));
+    assert_eq!(shown.decision(model.action_runs()), None);
+}
