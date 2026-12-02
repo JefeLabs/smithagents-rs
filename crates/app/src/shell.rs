@@ -1054,11 +1054,12 @@ impl Shell {
             self.close_bottom_pane(window, cx);
             return;
         }
-        if !self
-            .changes
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx)
+        if !self.bottom_pane.read(cx).contains_focus(window, cx)
+            && !self
+                .changes
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
         {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }

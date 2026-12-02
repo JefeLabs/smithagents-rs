@@ -161,7 +161,12 @@ fn open_with(cx: &mut TestAppContext, runs: Vec<ActionRun>) -> Opened {
     // The shell's watch reads the runs once connected, two listings; they
     // are answered with the runs the model holds, so that neither waits
     // for the command timeout, which would drop the runs.
-    tools.answer_runs(Ok(runs.clone()));
+    let awaiting: Vec<ActionRun> = runs
+        .iter()
+        .filter(|run| run.approvable())
+        .cloned()
+        .collect();
+    tools.answer_runs(Ok(awaiting));
     tools.answer_runs(Ok(runs));
     frame(cx, window);
     Opened {

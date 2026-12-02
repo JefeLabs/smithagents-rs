@@ -353,15 +353,9 @@ impl ChangesView {
                     )
                     .child(cut(row.action.clone(), foreground).flex_1()),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .child(cut(row.record.clone(), foreground).flex_1())
-                    .child(cut(row.plugin.clone(), muted))
-                    .child(cut(row.age.clone(), muted).flex_none()),
-            )
+            .child(cut(row.record.clone(), foreground).w_full())
+            .child(cut(row.plugin.clone(), muted).w_full())
+            .child(cut(row.age.clone(), muted).w_full())
             .when(!row.says.is_empty(), |this| {
                 this.child(cut(row.says.clone(), muted).w_full())
             })

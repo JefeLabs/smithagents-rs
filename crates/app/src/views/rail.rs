@@ -137,11 +137,17 @@ fn tool_button(
         .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(on_click);
+    with_dot(button, mark)
+}
+
+/// `button` over which a dot in `color` sits at the top right corner, while
+/// there is a colour: the one mark every button of the rail carries.
+fn with_dot(button: Button, color: Option<Hsla>) -> AnyElement {
     div()
         .relative()
         .flex_none()
         .child(button)
-        .when_some(mark, |this, color| {
+        .when_some(color, |this, color| {
             this.child(
                 div()
                     .absolute()
@@ -186,22 +192,7 @@ fn changes_button(
         .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(move |_, window, cx| on_click(window, cx));
-    div()
-        .relative()
-        .flex_none()
-        .child(button)
-        .when(changes.awaiting > 0, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .top(px(MARK_INSET))
-                    .right(px(MARK_INSET))
-                    .size(px(MARK_SIZE))
-                    .rounded_full()
-                    .bg(dot),
-            )
-        })
-        .into_any_element()
+    with_dot(button, (changes.awaiting > 0).then_some(dot))
 }
 
 /// Draws the rail. `active` is the entry whose view is on screen (it draws

@@ -25,7 +25,7 @@ use common::tools::{github_status, FakeTools, RunCall};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, Entity, ScrollDelta, TestAppContext, WindowHandle};
 use smithagents_app::action_runs_vm::{NO_RUNS_TEXT, RUNS_UNREAD_TEXT};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -414,6 +414,83 @@ fn an_older_page_asked_before_the_connection_dropped_is_not_applied_and_show_old
 }
 
 #[gpui_kit::test]
+fn a_page_asked_before_a_listing_was_read_is_not_applied(cx: &mut TestAppContext) {
+    let opened = open_with(cx, ShellOptions::default());
+    click(cx, opened.window, RAIL_CHANGES_ID);
+    answer_both(
+        cx,
+        &opened,
+        Vec::new(),
+        vec![at(proposed(2, "i-2"), 5), proposed(1, "i-1")],
+    );
+    click(cx, opened.window, CHANGES_OLDER_ID);
+    assert_eq!(opened.tools.runs_awaited(), 1);
+    // A listing the model is given while the page is in flight (the connection
+    // did not drop) changes what the page was asked after.
+    dispatch(
+        cx,
+        &opened,
+        Action::ActionRunsLoaded {
+            newest: vec![at(proposed(3, "i-3"), 9), proposed(1, "i-1")],
+            awaiting: Vec::new(),
+        },
+    );
+    opened
+        .tools
+        .answer_runs(Ok(vec![at(proposed(7, "i-7"), -90)]));
+    frame(cx, opened.window);
+    // The old answer is dropped, and Show older may ask again, after the
+    // last run of the listing the model holds now.
+    assert!(!drawn(cx, opened.window, changes_row_id(run_id(7))));
+    assert!(drawn(cx, opened.window, changes_row_id(run_id(3))));
+    assert!(drawn(cx, opened.window, CHANGES_OLDER_ID));
+    click(cx, opened.window, CHANGES_OLDER_ID);
+    assert_eq!(opened.tools.run_calls.borrow().len(), 4);
+}
+
+#[gpui_kit::test]
+fn closing_changes_gives_the_focus_back_to_where_it_was_before_the_pane(cx: &mut TestAppContext) {
+    let opened = open_with(cx, ShellOptions::default());
+    let status = github_status();
+    let tools = status.tools.clone();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginsLoaded {
+            plugins: vec![status],
+            tools,
+        },
+    );
+    // The focus is somewhere in the window (the first place Tab reaches).
+    press(cx, opened.window, "tab");
+    let before = with_window(cx, opened.window, |window, cx| window.focused(cx));
+    assert!(before.is_some());
+    let shell = opened.shell.clone();
+    let act = |cx: &mut TestAppContext,
+               f: fn(&mut Shell, &mut gpui_kit::Window, &mut gpui_kit::App)| {
+        let shell = shell.clone();
+        cx.update_window(opened.window.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| f(shell, window, cx))
+        })
+        .unwrap();
+        frame(cx, opened.window);
+    };
+    // The tool's pane takes the focus; Changes then takes the pane from the
+    // tool's view, which holds it, and must not remember that view as the
+    // place to return to.
+    act(cx, |shell, window, cx| {
+        shell.select_tool("github:issues", window, cx)
+    });
+    assert!(drawn(cx, opened.window, TOOL_TABLE_ID));
+    act(cx, |shell, window, cx| shell.select_changes(window, cx));
+    assert!(drawn(cx, opened.window, CHANGES_VIEW_ID));
+    act(cx, |shell, window, cx| shell.select_changes(window, cx));
+    assert!(!drawn(cx, opened.window, CHANGES_VIEW_ID));
+    let after = with_window(cx, opened.window, |window, cx| window.focused(cx));
+    assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
 fn a_row_opens_its_runs_sheet_and_review_all_its_batch(cx: &mut TestAppContext) {
     let opened = open_with(cx, ShellOptions::default());
     click(cx, opened.window, RAIL_CHANGES_ID);
@@ -427,6 +504,15 @@ fn a_row_opens_its_runs_sheet_and_review_all_its_batch(cx: &mut TestAppContext) 
         text(cx, opened.window, changes_review_all_id(run_id(1))).as_deref(),
         Some("Review all 2…")
     );
+    // A row is tall, as the pane is low: the second run's row is scrolled to.
+    with_window(cx, opened.window, |window, cx| {
+        window.scroll(
+            "changes-rows",
+            ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-500.))),
+            cx,
+        )
+    });
+    frame(cx, opened.window);
     click(cx, opened.window, changes_open_id(run_id(1)));
     assert_eq!(
         text(cx, opened.window, RUN_SHEET_TITLE_ID).as_deref(),
