@@ -905,7 +905,8 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
 // What the daemon runs must not be something another user could have put
 // there: a search directory others can write (or a group can, unless the
 // current user or root owns it) is skipped, and an executable must belong to
-// the current user or root and be writable by neither its group nor others.
+// the current user or root and be writable by no one else but its group,
+// which a folder's rule already allows.
 // Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
 // pass. Unix only: other platforms have no such permission bits here.
 
@@ -917,10 +918,12 @@ fn dir_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
 }
 
 /// An executable to run: owned by root or the current user, executable, and
-/// writable by neither its group nor others.
+/// not writable by others. One its group can write is kept, as a folder its
+/// group can write is: an npm that ran under a umask of 002 leaves its
+/// programs so. This is the rule of every command looked up here.
 #[cfg(unix)]
 fn exe_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
-    (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o022 == 0
+    (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o002 == 0
 }
 
 #[cfg(unix)]
@@ -1066,8 +1069,11 @@ mod tests {
         assert!(exe_mode_ok(0o700, me, me));
         assert!(exe_mode_ok(0o4755, root, me));
         assert!(!exe_mode_ok(0o755, other, me), "another user's");
-        assert!(!exe_mode_ok(0o775, me, me), "group-writable");
+        assert!(exe_mode_ok(0o775, me, me));
+        assert!(exe_mode_ok(0o775, root, me));
+        assert!(!exe_mode_ok(0o775, other, me), "another user's");
         assert!(!exe_mode_ok(0o757, root, me), "world-writable");
+        assert!(!exe_mode_ok(0o777, me, me));
         assert!(!exe_mode_ok(0o644, me, me), "not executable");
     }
 

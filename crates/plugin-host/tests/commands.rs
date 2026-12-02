@@ -499,13 +499,114 @@ fn a_directory_others_can_write_is_not_searched() {
 }
 
 #[test]
-fn an_executable_its_group_can_write_is_refused() {
+fn an_executable_its_group_can_write_is_found_when_the_user_or_root_owns_it() {
     let dir = TempDir::new().unwrap();
     let gh = script(dir.path(), "gh", "exit 0");
     set_mode(&gh, 0o775);
-    assert_eq!(finder(&dir).find("gh"), None);
-    set_mode(&gh, 0o755);
-    assert_eq!(finder(&dir).find("gh"), Some(gh));
+    assert_eq!(finder(&dir).find("gh"), Some(gh.clone()));
+    set_mode(&gh, 0o757);
+    assert_eq!(finder(&dir).find("gh"), None, "others can write it");
+}
+
+// Where Claude Code's installers put it
+
+/// A stand-in `claude` at `path`: `--version` prints Claude Code's line and
+/// appends `version` to `<dir of path>/claude.runs`. Never the real program.
+fn claude_at(path: &Path) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let runs = path.parent().unwrap().join("claude.runs");
+    fs::write(
+        path,
+        format!(
+            "#!/bin/sh\necho version >> '{}'\necho '2.1.332 (Claude Code)'\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    set_mode(path, 0o755);
+    path.to_owned()
+}
+
+/// Claude Code's command, through the file's own `decl` helper.
+fn claude_decl() -> CommandDecl {
+    decl("claude", Some("2.1.331"), &[("mise", "claude")])
+}
+
+/// Found by a finder of `bin` alone, and run: Ready at `bin/claude`, version 2.1.332.
+async fn found_and_run(bin: &Path, target: &Path) {
+    let state = CommandFinder::new(vec![bin.to_path_buf()])
+        .check(&claude_decl())
+        .await;
+    assert_eq!(
+        state,
+        CommandState::Ready {
+            path: bin.join("claude"),
+            version: Some(semver::Version::new(2, 1, 332))
+        },
+        "{}",
+        bin.display()
+    );
+    let runs = fs::read_to_string(target.parent().unwrap().join("claude.runs")).unwrap();
+    assert_eq!(runs, "version\n", "it ran, once");
+}
+
+#[tokio::test]
+async fn claude_where_its_installers_put_it_is_found_and_run() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    // Its native installer: ~/.local/bin/claude, a link to a file of its
+    // versions folder; every folder 0755.
+    let target = claude_at(&r.join("home/.local/share/claude/versions/2.1.332"));
+    fs::create_dir_all(r.join("home/.local/bin")).unwrap();
+    // The modes that installer gives, whatever the umask of the test's run.
+    for folder in [
+        "home/.local/bin",
+        "home/.local/share/claude/versions",
+        "home/.local/share/claude",
+    ] {
+        set_mode(&r.join(folder), 0o755);
+    }
+    std::os::unix::fs::symlink(&target, r.join("home/.local/bin/claude")).unwrap();
+    found_and_run(&r.join("home/.local/bin"), &target).await;
+    // npm's global bin folder on PATH: a relative link to the package's
+    // script (`#!/usr/bin/env node` there; a shell stand-in here).
+    let target = claude_at(&r.join("npm/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+    fs::create_dir_all(r.join("npm/bin")).unwrap();
+    set_mode(&r.join("npm/bin"), 0o755); // a umask of 022
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        r.join("npm/bin/claude"),
+    )
+    .unwrap();
+    found_and_run(&r.join("npm/bin"), &target).await;
+    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder the
+    // user owns, a link into the Caskroom.
+    for prefix in ["opt-homebrew", "usr-local"] {
+        let target = claude_at(&r.join(format!("{prefix}/Caskroom/claude-code/2.1.332/claude")));
+        let bin = r.join(format!("{prefix}/bin"));
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("../Caskroom/claude-code/2.1.332/claude", bin.join("claude"))
+            .unwrap();
+        set_mode(&bin, 0o775);
+        found_and_run(&bin, &target).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_that_npm_installed_under_a_umask_of_002_is_found_and_run() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    let target = claude_at(&r.join("npm/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+    set_mode(&target, 0o775);
+    let bin = r.join("npm/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        bin.join("claude"),
+    )
+    .unwrap();
+    set_mode(&bin, 0o775);
+    found_and_run(&bin, &target).await;
 }
 
 // J4: a timeout kills the command's whole process group.
