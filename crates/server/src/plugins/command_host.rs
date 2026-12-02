@@ -100,7 +100,8 @@ mod tests {
     }
 
     /// The `[[commands]]` names of `manifest` that `COMMAND_PLUGIN_PROGRAMS`
-    /// lacks, when its host is `command`.
+    /// lacks, when its host is `command`: a name outside the list would be
+    /// looked up for real by a test daemon.
     fn unguarded(manifest: &Manifest) -> Vec<String> {
         if manifest.host != HostMode::Command {
             return Vec::new();
