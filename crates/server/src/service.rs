@@ -1061,10 +1061,12 @@ impl AgentService {
             usage_reported: false,
         };
         let request = TurnRequest {
+            program: agent.program,
             prompt,
             cwd: agent.worktree_path,
             resume_session_id: agent.harness_session_id,
             model: None,
+            effort: None,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
         };
@@ -1719,6 +1721,36 @@ mod tests {
         assert_eq!(reqs[0].system_prompt_append.as_deref(), Some("rules"));
         assert_eq!(reqs[1].system_prompt_append.as_deref(), Some("rules"));
         assert_eq!(reqs[1].resume_session_id.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_s_request_carries_its_agent_s_program() {
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s2", Some("two"))],
+        ])
+        .await;
+        let claude = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let codex = fx
+            .svc
+            .create_agent_with(
+                fx.repo.id,
+                CreateAgentOptions {
+                    program: AgentProgram::Codex,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut rx = fx.live();
+        fx.svc.send_message(claude.id, "a".into()).await.unwrap();
+        until_turn_ends(&mut rx, claude.id).await;
+        fx.svc.send_message(codex.id, "b".into()).await.unwrap();
+        until_turn_ends(&mut rx, codex.id).await;
+        let reqs = fx.harness.requests();
+        assert_eq!(reqs[0].program, AgentProgram::ClaudeCode);
+        assert_eq!(reqs[1].program, AgentProgram::Codex);
+        assert_eq!(reqs[0].effort, None);
     }
 
     #[tokio::test]
@@ -3465,7 +3497,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ClaudeCodeHarness { bin: wrapper }
+        ClaudeCodeHarness::new(wrapper)
     }
 
     #[tokio::test]

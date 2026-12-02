@@ -6,13 +6,11 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{is_model_name, AgentProgram, Effort};
 use smithagents_core::secrets::{ProgramSignIn, SignInRules, CLAUDE_CODE_SIGN_IN};
 use tokio::process::{Child, Command};
 
@@ -23,20 +21,25 @@ use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use crate::child_env::set_agent_env_from;
+use crate::programs::ProgramRun;
 use crate::secrets::AgentEnv;
 
-/// Claude Code's sign-in rule alone, from the built constant: the set the
-/// harness builds its environment with until the manifests' rules are
-/// handed to it.
-fn claude_code_rules() -> &'static SignInRules {
-    static RULES: OnceLock<SignInRules> = OnceLock::new();
-    RULES.get_or_init(|| {
-        SignInRules::new(vec![ProgramSignIn::from_rule(
-            AgentProgram::ClaudeCode,
-            &CLAUDE_CODE_SIGN_IN,
-        )])
-        .expect("one rule shares no name with itself")
-    })
+/// Claude Code's sign-in rule alone, from the built constant: what
+/// [`ClaudeCodeHarness::new`] is given, for the tests and the daemon until it
+/// hands the manifests' rules over ([`ClaudeCodeHarness::from_run`]).
+fn claude_code_rules() -> Arc<SignInRules> {
+    static RULES: OnceLock<Arc<SignInRules>> = OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            Arc::new(
+                SignInRules::new(vec![ProgramSignIn::from_rule(
+                    AgentProgram::ClaudeCode,
+                    &CLAUDE_CODE_SIGN_IN,
+                )])
+                .expect("one rule shares no name with itself"),
+            )
+        })
+        .clone()
 }
 
 /// What the runner's messages and log lines call Claude Code
@@ -59,7 +62,63 @@ impl RunParser for ClaudeLines {
 /// Runs turns by spawning the Claude Code CLI at `bin`.
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeHarness {
+    /// The file to run.
     pub bin: PathBuf,
+    /// The version its check read; none when it was not read.
+    pub version: Option<semver::Version>,
+    /// The sign-in rules of every agent program, for the agent's environment.
+    pub rules: Arc<SignInRules>,
+    /// The variables its binding fixes, set over the agent's own.
+    pub fixed_env: Vec<(String, String)>,
+}
+
+impl ClaudeCodeHarness {
+    /// `bin`, no version read, Claude Code's built rule alone, no fixed
+    /// variables (tests, and the daemon until it is given a status).
+    pub fn new(bin: PathBuf) -> ClaudeCodeHarness {
+        ClaudeCodeHarness {
+            bin,
+            version: None,
+            rules: claude_code_rules(),
+            fixed_env: Vec::new(),
+        }
+    }
+
+    /// `bin: run.file`, `version: run.version`, `rules: run.rules`,
+    /// `fixed_env: run.fixed_env`.
+    pub fn from_run(run: &ProgramRun) -> ClaudeCodeHarness {
+        ClaudeCodeHarness {
+            bin: run.file.clone(),
+            version: run.version.clone(),
+            rules: Arc::clone(&run.rules),
+            fixed_env: run.fixed_env.clone(),
+        }
+    }
+}
+
+/// The model of a request as the command line may carry it: only one that is
+/// a model name ([`is_model_name`]). A stored model can be any text, so one
+/// that is not is left out, as if the request had none, and logged by its
+/// kind alone, never its value.
+fn model_for_line(model: &Option<String>) -> Option<&str> {
+    let model = model.as_deref()?;
+    if is_model_name(model) {
+        return Some(model);
+    }
+    tracing::warn!("a model that is not a model name was left out of claude's command line");
+    None
+}
+
+/// `--model` and `--effort`, as the command line has them.
+fn model_and_effort(model: &Option<String>, effort: Option<Effort>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(m) = model_for_line(model) {
+        args.extend(["--model".to_owned(), m.to_owned()]);
+    }
+    if let Some(effort) = effort {
+        args.extend(["--effort".to_owned(), effort.word().to_owned()]);
+    }
+    args
 }
 
 /// The command line of a turn. `-p` is a flag: the prompt itself is written
@@ -80,9 +139,7 @@ fn build_args(req: &TurnRequest) -> Vec<String> {
     if let Some(id) = &req.resume_session_id {
         args.extend(["--resume".into(), id.clone()]);
     }
-    if let Some(m) = &req.model {
-        args.extend(["--model".into(), m.clone()]);
-    }
+    args.extend(model_and_effort(&req.model, req.effort));
     if let Some(s) = &req.system_prompt_append {
         args.extend(["--append-system-prompt".into(), s.clone()]);
     }
@@ -101,7 +158,7 @@ pub const MIN_STRUCTURED_VERSION: &str = "2.1.259";
 
 /// The options a structured command line can hold ([`build_structured_args`]),
 /// the only names a refusal is matched against ([`refused_option`]).
-const STRUCTURED_OPTIONS: [&str; 11] = [
+const STRUCTURED_OPTIONS: [&str; 12] = [
     "--output-format",
     "--json-schema",
     "--restricted",
@@ -112,6 +169,7 @@ const STRUCTURED_OPTIONS: [&str; 11] = [
     "--strict-mcp-config",
     "--tools",
     "--model",
+    "--effort",
     "--append-system-prompt",
 ];
 
@@ -120,8 +178,8 @@ const STRUCTURED_OPTIONS: [&str; 11] = [
 /// `error: unknown option '--<name>'`.
 const UNKNOWN_OPTION: &str = "error: unknown option '";
 
-/// How long reading `<program> --version` may take.
-const VERSION_WAIT: Duration = Duration::from_secs(10);
+/// The tools a structured run is given: the adapter's read-only ones.
+const STRUCTURED_TOOLS: &str = "Read,Grep,Glob";
 
 /// The command line of a structured run (prompt on stdin, as for turns). It
 /// holds the run to [`StructuredRequest`]'s limit: the run reads only inside
@@ -173,10 +231,8 @@ fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
         ]
         .map(str::to_owned),
     );
-    args.push(req.allowed_tools.join(","));
-    if let Some(m) = &req.model {
-        args.extend(["--model".into(), m.clone()]);
-    }
+    args.push(STRUCTURED_TOOLS.to_owned());
+    args.extend(model_and_effort(&req.model, req.effort));
     if let Some(s) = &req.system_prompt_append {
         args.extend(["--append-system-prompt".into(), s.clone()]);
     }
@@ -202,30 +258,14 @@ fn refused_option(stderr_tail: &str, args: &[String]) -> Option<&'static str> {
     })
 }
 
-/// `major.minor.patch` of a version, as numbers.
-type Version = (u64, u64, u64);
-
-/// The version a `--version` line begins with (`2.1.332 (Claude Code)`):
-/// three numbers separated by dots, then a blank or nothing. None for any
-/// other line.
-fn version_of(line: &str) -> Option<Version> {
-    let word = line.split_whitespace().next()?;
-    let mut parts = word.split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<u64>().ok())
-            .flatten()
-    });
-    let version = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(version)
-}
-
 impl ClaudeCodeHarness {
     /// claude with `args` in `cwd`, as the runner starts every program
     /// ([`run::command`]: its stdio piped, killed when dropped, leading a
     /// process group of its own), and given the agent's
-    /// environment `env` under Claude Code's sign-in rule: no plugin secret,
-    /// and only the sign-in `env` assigns when it assigns one. The daemon's
-    /// environment is read once, here (see [`Self::command_from`]).
+    /// environment `env` under the sign-in rules, with the binding's fixed
+    /// variables set over it: no plugin secret, and only the sign-in `env`
+    /// assigns when it assigns one. The daemon's environment is read once,
+    /// here (see [`Self::command_from`]).
     fn command(&self, args: Vec<String>, cwd: &Path, env: &AgentEnv) -> Command {
         self.command_from(args, cwd, env, std::env::vars_os())
     }
@@ -245,34 +285,10 @@ impl ClaudeCodeHarness {
             snapshot,
             env,
             AgentProgram::ClaudeCode,
-            claude_code_rules(),
-            &[],
+            &self.rules,
+            &self.fixed_env,
         );
         cmd
-    }
-
-    /// The program's version, from `<program> --version` in `cwd` with
-    /// `env`, which starts no run and spends nothing: the first line it
-    /// prints, when it exits with success within [`VERSION_WAIT`] and that
-    /// line begins with a version ([`version_of`]). None otherwise. What it
-    /// printed is never kept or logged.
-    async fn version(&self, cwd: &Path, env: &AgentEnv) -> Option<Version> {
-        let mut cmd = self.command(vec!["--version".into()], cwd, env);
-        cmd.stdin(Stdio::null());
-        // kill_on_drop: a program that does not answer in time is killed.
-        let out = match tokio::time::timeout(VERSION_WAIT, cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => out,
-            _ => {
-                tracing::debug!("the version of claude could not be read");
-                return None;
-            }
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let version = version_of(text.lines().next().unwrap_or_default());
-        if version.is_none() {
-            tracing::debug!("claude's version line could not be read");
-        }
-        version
     }
 
     /// Starts [`Self::command`] ([`run::spawn`]: a folder that is not there
@@ -321,11 +337,11 @@ impl Harness for ClaudeCodeHarness {
             // program and a newer one that dropped the option print the same
             // line: its version tells them apart. One it cannot read is not
             // called older. Neither error holds what the program printed.
-            let minimum = version_of(MIN_STRUCTURED_VERSION).expect("a version");
+            let minimum = semver::Version::parse(MIN_STRUCTURED_VERSION).expect("a version");
             let older = self
-                .version(&req.cwd, &req.env)
-                .await
-                .is_some_and(|version| version < minimum);
+                .version
+                .as_ref()
+                .is_some_and(|version| *version < minimum);
             return Err(if older {
                 HarnessError::ProgramTooOld {
                     program: "Claude Code",
@@ -349,16 +365,19 @@ impl Harness for ClaudeCodeHarness {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn structured(model: Option<&str>) -> StructuredRequest {
         StructuredRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "p".into(),
             cwd: PathBuf::from("."),
             schema: serde_json::json!({"type": "object"}),
             model: model.map(str::to_owned),
+            effort: None,
             system_prompt_append: None,
-            allowed_tools: vec!["Read".into()],
             timeout: Duration::from_secs(1),
             env: AgentEnv::default(),
         }
@@ -366,10 +385,12 @@ mod tests {
 
     fn turn(resume: Option<&str>, model: Option<&str>, append: Option<&str>) -> TurnRequest {
         TurnRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "p".into(),
             cwd: PathBuf::from("."),
             resume_session_id: resume.map(str::to_owned),
             model: model.map(str::to_owned),
+            effort: None,
             system_prompt_append: append.map(str::to_owned),
             env: AgentEnv::default(),
         }
@@ -378,9 +399,86 @@ mod tests {
     /// A structured request as the polish passes make it.
     fn polish_like(model: Option<&str>, append: Option<&str>) -> StructuredRequest {
         let mut req = structured(model);
-        req.allowed_tools = ["Read", "Grep", "Glob"].map(String::from).to_vec();
         req.system_prompt_append = append.map(str::to_owned);
         req
+    }
+
+    #[test]
+    fn an_effort_follows_the_model_and_is_none_by_default() {
+        let mut t = turn(None, Some("opus"), None);
+        t.effort = Some(Effort::High);
+        assert_eq!(build_args(&t)[6..], ["--model", "opus", "--effort", "high"]);
+        let mut s = polish_like(Some("haiku"), None);
+        s.effort = Some(Effort::Xhigh);
+        let args = build_structured_args(&s);
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--model", "haiku", "--effort", "xhigh"]
+        );
+        assert!(STRUCTURED_OPTIONS.contains(&"--effort"));
+    }
+
+    #[test]
+    fn a_model_that_is_not_a_model_name_reaches_no_command_line() {
+        for stored in ["-p rm", "opus plan", "--dangerously", "", "a\nb"] {
+            let mut t = turn(Some("s-1"), Some(stored), Some("be brief"));
+            t.effort = Some(Effort::Low);
+            assert_eq!(
+                build_args(&t)[6..],
+                [
+                    "--resume",
+                    "s-1",
+                    "--effort",
+                    "low",
+                    "--append-system-prompt",
+                    "be brief"
+                ],
+                "a turn"
+            );
+            let mut s = polish_like(Some(stored), Some("terse"));
+            s.effort = Some(Effort::Low);
+            let args = build_structured_args(&s);
+            assert_eq!(
+                args[args.len() - 4..],
+                ["--effort", "low", "--append-system-prompt", "terse"],
+                "a structured run"
+            );
+            assert!(!args.iter().any(|a| a == "--model"));
+        }
+        // A real model name still goes through.
+        assert!(build_args(&turn(None, Some("claude-opus-4-1[1m]"), None))
+            .contains(&"claude-opus-4-1[1m]".to_owned()));
+    }
+
+    #[test]
+    fn a_harness_made_from_a_run_is_given_its_file_version_rules_and_fixed_variables() {
+        let rules = Arc::new(
+            SignInRules::new(vec![ProgramSignIn::from_rule(
+                AgentProgram::ClaudeCode,
+                &CLAUDE_CODE_SIGN_IN,
+            )])
+            .unwrap(),
+        );
+        let run = ProgramRun {
+            program: AgentProgram::ClaudeCode,
+            file: PathBuf::from("/path/to/claude"),
+            version: Some(semver::Version::new(2, 1, 332)),
+            fixed_env: vec![("A1_FIXED".into(), "on".into())],
+            default_model: None,
+            rules: Arc::clone(&rules),
+        };
+        let made = ClaudeCodeHarness::from_run(&run);
+        assert_eq!(
+            (made.bin, made.version, made.fixed_env),
+            (run.file, run.version, run.fixed_env)
+        );
+        assert!(Arc::ptr_eq(&made.rules, &rules));
+        let plain = ClaudeCodeHarness::new(PathBuf::from("/path/to/claude"));
+        assert_eq!((plain.version, plain.fixed_env), (None, vec![]));
+        assert!(
+            plain.rules.rule(AgentProgram::ClaudeCode).is_some()
+                && plain.rules.rule(AgentProgram::Codex).is_none()
+        );
     }
 
     #[test]
@@ -491,28 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_line_is_read_only_in_its_one_form() {
-        assert_eq!(version_of("2.1.332 (Claude Code)"), Some((2, 1, 332)));
-        assert_eq!(version_of("2.1.259"), Some((2, 1, 259)));
-        assert_eq!(version_of(MIN_STRUCTURED_VERSION), Some((2, 1, 259)));
-        for line in [
-            "",
-            "Claude Code 2.1.332",
-            "2.1",
-            "2.1.332.4",
-            "2.1.x",
-            "v2.1.332",
-            "2..332",
-            "2.1.332-beta",
-            "99999999999999999999.1.1",
-        ] {
-            assert_eq!(version_of(line), None, "{line}");
-        }
-        assert!(version_of("2.1.200").unwrap() < version_of("2.1.259").unwrap());
-        assert!(version_of("2.2.0").unwrap() > version_of("2.1.259").unwrap());
-    }
-
-    #[test]
     fn claude_is_given_the_agent_s_environment() {
         use std::ffi::OsStr;
 
@@ -522,9 +598,7 @@ mod tests {
         // and looks only at the names it chose: `PATH`, which cargo runs
         // every test with, and its own. What the builder drops is proved
         // below with a snapshot of the test's own.
-        let harness = ClaudeCodeHarness {
-            bin: PathBuf::from("claude"),
-        };
+        let harness = ClaudeCodeHarness::new(PathBuf::from("claude"));
         // Made up.
         let given = AgentEnv::new(vec![(
             "A1_CLAUDE_COMMAND_VAR".into(),
@@ -571,9 +645,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (OsString::from(k), OsString::from(v)))
         .collect();
-        let harness = ClaudeCodeHarness {
-            bin: PathBuf::from("claude"),
-        };
+        let harness = ClaudeCodeHarness::new(PathBuf::from("claude"));
         let given = AgentEnv::new(vec![(
             "CLAUDE_CODE_OAUTH_TOKEN".into(),
             Secret::new("assigned-5ecret"),

@@ -331,7 +331,7 @@ async fn run(
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
     let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
-        TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness { bin }),
+        TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness::new(bin)),
         TurnProgram::NoneByTheGuard => Arc::new(NoProgramHarness),
     };
     let service = AgentService::new(

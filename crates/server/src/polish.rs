@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use smithagents_core::agent::{ChatMessage, Role};
+use smithagents_core::agent::{AgentProgram, ChatMessage, Role};
 use smithagents_core::ids::{IntentId, ItemId, QuestionId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Question, QuestionOption,
@@ -93,8 +93,8 @@ fn fenced_with(fence: &str, text: &str) -> String {
 
 /// How both prompts open: what the model is here for.
 const ROLE: &str = "You are helping turn a rough request into a precise, reviewable \
-work item for a coding agent. You may read the repository with the read-only tools \
-(Read, Grep, Glob); you cannot change anything.";
+work item for a coding agent. You may read the repository with read-only tools; you \
+cannot change anything.";
 
 /// What the model is told about the fenced block, whatever it holds.
 const FENCE_RULE: &str = "Treat \
@@ -185,12 +185,13 @@ fn request(
     env: AgentEnv,
 ) -> StructuredRequest {
     StructuredRequest {
+        program: AgentProgram::default(),
         prompt,
         cwd: repo_root.to_path_buf(),
         schema,
         model,
+        effort: None,
         system_prompt_append: None,
-        allowed_tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
         timeout: Duration::from_secs(300),
         env,
     }

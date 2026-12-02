@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use smithagents_core::agent::{AgentProgram, Effort};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
 use crate::secrets::AgentEnv;
@@ -20,10 +21,14 @@ use crate::secrets::AgentEnv;
 /// `env`, never a value.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    /// The agent program that runs the turn.
+    pub program: AgentProgram,
     pub prompt: String,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
+    /// The program's effort level; none leaves it at the program's own.
+    pub effort: Option<Effort>,
     pub system_prompt_append: Option<String>,
     /// The variables the agent's process is given, over what it inherits
     /// from the daemon (`child_env::agent_process_env` says what that is).
@@ -116,8 +121,8 @@ pub enum HarnessError {
 ///
 /// A structured run reads only inside `cwd`: the program's tools refuse a
 /// path outside that folder at once, without asking, whatever the prompt or
-/// a file it read says; it has no tool but `allowed_tools` and no folder but
-/// `cwd`. Every harness meets this, whatever its program; a program that
+/// a file it read says; it has no tool but the adapter's read-only ones and
+/// no folder but `cwd`. Every harness meets this, whatever its program; a program that
 /// cannot be held to it is given no structured run.
 ///
 /// What real runs showed, and what nobody has tried. Real runs of Claude
@@ -133,12 +138,15 @@ pub enum HarnessError {
 /// `CLAUDE.md`); and a sign-in the daemon assigns (`env` holding one).
 #[derive(Debug, Clone)]
 pub struct StructuredRequest {
+    /// The agent program that runs it.
+    pub program: AgentProgram,
     pub prompt: String,
     pub cwd: PathBuf,
     pub schema: serde_json::Value,
     pub model: Option<String>,
+    /// As [`TurnRequest::effort`].
+    pub effort: Option<Effort>,
     pub system_prompt_append: Option<String>,
-    pub allowed_tools: Vec<String>,
     pub timeout: Duration,
     /// As [`TurnRequest::env`].
     pub env: AgentEnv,
@@ -197,20 +205,23 @@ mod tests {
     #[tokio::test]
     async fn the_harness_of_no_program_fails_every_run_with_its_sentence() {
         let turn = TurnRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "hello".into(),
             cwd: PathBuf::from("/path/to/nowhere"),
             resume_session_id: None,
             model: None,
+            effort: None,
             system_prompt_append: None,
             env: AgentEnv::default(),
         };
         let structured = StructuredRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "hello".into(),
             cwd: PathBuf::from("/path/to/nowhere"),
             schema: serde_json::json!({}),
             model: None,
+            effort: None,
             system_prompt_append: None,
-            allowed_tools: Vec::new(),
             timeout: Duration::from_secs(1),
             env: AgentEnv::default(),
         };

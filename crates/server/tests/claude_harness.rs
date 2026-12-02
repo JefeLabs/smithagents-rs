@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_plugin_host::Secret;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
@@ -75,16 +76,18 @@ fn setup(vars: &[(&str, &str)]) -> Env {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     Env {
         dir,
-        harness: ClaudeCodeHarness { bin: wrapper },
+        harness: ClaudeCodeHarness::new(wrapper),
     }
 }
 
 fn req(cwd: &Path, resume: Option<&str>) -> TurnRequest {
     TurnRequest {
+        program: AgentProgram::ClaudeCode,
         prompt: "hello there".into(),
         cwd: cwd.to_path_buf(),
         resume_session_id: resume.map(str::to_owned),
         model: None,
+        effort: None,
         system_prompt_append: None,
         env: AgentEnv::default(),
     }
@@ -689,12 +692,13 @@ async fn lingering_grandchild_holding_stderr_does_not_delay_failed() {
 
 fn sreq(cwd: &Path, prompt: &str, timeout: Duration) -> StructuredRequest {
     StructuredRequest {
+        program: AgentProgram::ClaudeCode,
         prompt: prompt.into(),
         cwd: cwd.to_path_buf(),
         schema: serde_json::json!({"type":"object"}),
         model: None,
+        effort: None,
         system_prompt_append: None,
-        allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         timeout,
         env: AgentEnv::default(),
     }
@@ -741,9 +745,7 @@ async fn a_missing_working_folder_is_not_reported_as_a_missing_claude() {
 #[tokio::test]
 async fn a_missing_claude_is_a_spawn_failure_in_a_folder_that_is_there() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = ClaudeCodeHarness {
-        bin: dir.path().join("no-such-claude"),
-    };
+    let harness = ClaudeCodeHarness::new(dir.path().join("no-such-claude"));
     for err in start_errors(&harness, dir.path()).await {
         assert!(
             matches!(&err, HarnessError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound),
@@ -944,18 +946,20 @@ fn counting_runs(env: &Env) -> (ClaudeCodeHarness, PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    (ClaudeCodeHarness { bin: wrapper }, runs)
+    (ClaudeCodeHarness::new(wrapper), runs)
 }
 
 /// What a structured run fails with when the program refuses `refused` (a
-/// line of its error output, then exit 1, nothing on stdout) and answers
-/// `--version` with `version` (`None`: nothing, exit 1), and the starts it
-/// made, in order.
-async fn refused_with(refused: &str, version: Option<&str>) -> (HarnessError, Vec<String>) {
-    let mut vars = vec![("FAKE_CLAUDE_STDERR", refused), ("FAKE_CLAUDE_EXIT", "1")];
-    vars.extend(version.map(|v| ("FAKE_CLAUDE_VERSION", v)));
+/// line of its error output, then exit 1, nothing on stdout) and the harness
+/// was given `version` (`None`: none read), and the starts it made, in order.
+async fn refused_with(
+    refused: &str,
+    version: Option<semver::Version>,
+) -> (HarnessError, Vec<String>) {
+    let vars = vec![("FAKE_CLAUDE_STDERR", refused), ("FAKE_CLAUDE_EXIT", "1")];
     let env = setup(&vars);
     let (harness, runs) = counting_runs(&env);
+    let harness = ClaudeCodeHarness { version, ..harness };
     let err = harness
         .run_structured(sreq(env.dir.path(), "x", PATIENCE))
         .await
@@ -981,7 +985,7 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
     // command line needs: its version says so.
     let (err, starts) = refused_with(
         "error: unknown option '--restricted'",
-        Some("2.1.200 (Claude Code)"),
+        Some(semver::Version::new(2, 1, 200)),
     )
     .await;
     assert!(
@@ -995,9 +999,9 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
         ),
         "{err:?}"
     );
-    // One run, on the one command line, then the version read: nothing is
-    // tried again with another command line.
-    assert_eq!(starts, ["run", "version"]);
+    // One run, on the one command line: nothing is tried again with another
+    // command line, and the harness reads no version of its own.
+    assert_eq!(starts, ["run"]);
     // What the log gets is the daemon's fixed text naming the option, never
     // the program's line.
     assert_eq!(
@@ -1010,10 +1014,14 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
 async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
     // A newer program that dropped an option prints the same line: its
     // version says it is not too old, so it is not told to update.
-    for version in ["2.1.259 (Claude Code)", "2.1.332 (Claude Code)", "3.0.0"] {
+    for version in [
+        semver::Version::new(2, 1, 259),
+        semver::Version::new(2, 1, 332),
+        semver::Version::new(3, 0, 0),
+    ] {
         let (err, starts) = refused_with(
             "a warning first\nerror: unknown option '--permission-prompts'",
-            Some(version),
+            Some(version.clone()),
         )
         .await;
         assert!(
@@ -1026,7 +1034,7 @@ async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
             ),
             "{version}: {err:?}"
         );
-        assert_eq!(starts, ["run", "version"], "{version}");
+        assert_eq!(starts, ["run"], "{version}");
         assert_eq!(
             err.to_string(),
             "this version of Claude Code lacks an option this daemon needs: --permission-prompts"
@@ -1036,22 +1044,20 @@ async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
 
 #[tokio::test]
 async fn a_program_whose_version_cannot_be_read_lacks_the_option_it_refused() {
-    // A version that cannot be read could be older or newer: of the two
+    // A version that was not read could be older or newer: of the two
     // sentences, only "lacks an option" is true either way.
-    for version in [None, Some("Claude Code, a build of its own"), Some("2.1")] {
-        let (err, starts) = refused_with("error: unknown option '--restricted'", version).await;
-        assert!(
-            matches!(
-                &err,
-                HarnessError::ProgramLacksOption {
-                    program: "Claude Code",
-                    option: "--restricted",
-                }
-            ),
-            "{version:?}: {err:?}"
-        );
-        assert_eq!(starts, ["run", "version"], "{version:?}");
-    }
+    let (err, starts) = refused_with("error: unknown option '--restricted'", None).await;
+    assert!(
+        matches!(
+            &err,
+            HarnessError::ProgramLacksOption {
+                program: "Claude Code",
+                option: "--restricted",
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(starts, ["run"]);
 }
 
 #[tokio::test]
@@ -1065,7 +1071,7 @@ async fn a_refusal_of_another_form_or_option_is_a_failure_as_any_other() {
         "error: unknown option '--model'",
         "  error: unknown option '--restricted'",
     ] {
-        let (err, starts) = refused_with(refused, Some("2.1.200 (Claude Code)")).await;
+        let (err, starts) = refused_with(refused, Some(semver::Version::new(2, 1, 200))).await;
         assert!(matches!(err, HarnessError::Failed(_)), "{refused}: {err:?}");
         assert_eq!(starts, ["run"], "{refused}");
     }
@@ -1163,6 +1169,28 @@ async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secre
     assert_names_only([format!("{run:?}"), format!("{run:#?}")]);
     env.harness.run_structured(run).await.unwrap();
     assert_given_and_no_plugin_secret(&names, &values, "FAKE_CLAUDE_STRUCTURED_FILE");
+}
+
+#[tokio::test]
+async fn the_binding_s_fixed_variables_reach_a_turn_and_a_structured_run() {
+    let records = tempfile::tempdir().unwrap();
+    let values = records.path().join("values");
+    let (mut env, _stdin, _files) = structured_env(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_ENV_VALUES", "A1_FIXED"),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.to_str().unwrap()),
+    ]);
+    env.harness.fixed_env = vec![("A1_FIXED".into(), "on".into())];
+    let given = || AgentEnv::new(vec![("A1_FIXED".into(), Secret::new("off"))]);
+    let mut r = req(env.dir.path(), None);
+    r.env = given();
+    collect(&env, r).await;
+    assert_eq!(std::fs::read_to_string(&values).unwrap(), "A1_FIXED=on\n");
+    std::fs::remove_file(&values).unwrap();
+    let mut s = sreq(env.dir.path(), "x", PATIENCE);
+    s.env = given();
+    env.harness.run_structured(s).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&values).unwrap(), "A1_FIXED=on\n");
 }
 
 #[tokio::test]
@@ -1289,34 +1317,33 @@ fn recording_the_version_probe(env: &Env) -> (ClaudeCodeHarness, tempfile::TempD
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    (ClaudeCodeHarness { bin: wrapper }, records)
+    (ClaudeCodeHarness::new(wrapper), records)
 }
 
 #[tokio::test]
-async fn the_version_is_read_with_version_alone_in_the_run_s_folder_and_no_standard_input() {
-    // The one way to the version read today: a structured run whose option
-    // the program refused.
+async fn a_refused_option_reads_no_version_from_the_program() {
+    // The harness once read the version itself after a refusal; now its
+    // version is the one it was given, and `--version` is never started.
     let env = setup(&[
         ("FAKE_CLAUDE_STDERR", "error: unknown option '--restricted'"),
         ("FAKE_CLAUDE_EXIT", "1"),
         ("FAKE_CLAUDE_VERSION", "2.1.200 (Claude Code)"),
     ]);
     let (harness, records) = recording_the_version_probe(&env);
+    let harness = ClaudeCodeHarness {
+        version: Some(semver::Version::new(2, 1, 200)),
+        ..harness
+    };
     let work = tempfile::tempdir().unwrap();
     let err = harness
         .run_structured(sreq(work.path(), "the run's prompt", PATIENCE))
         .await
         .unwrap_err();
-    // The version was read: only it says "older".
     assert!(matches!(err, HarnessError::ProgramTooOld { .. }), "{err:?}");
-    let read = |name: &str| std::fs::read_to_string(records.path().join(name)).unwrap();
-    assert_eq!(read("args"), "--version\n");
-    assert_eq!(
-        std::fs::canonicalize(read("cwd").trim_end()).unwrap(),
-        std::fs::canonicalize(work.path()).unwrap()
+    assert!(
+        !records.path().join("args").exists(),
+        "no `--version` was started"
     );
-    assert_eq!(read("stdin-kind"), "not a pipe\n");
-    assert_eq!(read("stdin"), "");
 }
 
 #[tokio::test]
