@@ -52,7 +52,7 @@ use smithagents_server::polish::RECORD_SEED_NOTE;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
-use smithagents_server::store::{PluginConfig, Store};
+use smithagents_server::store::{PlanToSend, PluginConfig, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2071,10 +2071,9 @@ const ISSUE_1_COMMENTS: &str = "/repos/octo-org/widgets/issues/1/comments";
 const ISSUE_3: &str = "/repos/octo-org/widgets/issues/3";
 const ISSUE_3_COMMENTS: &str = "/repos/octo-org/widgets/issues/3/comments";
 /// The sentence of a run whose plan changed between its approval and its
-/// send, when the new plan is shown the same as the approved one.
-const PLAN_CHANGED: &str = "the plan changed since it was approved, in what is not shown here \
-     (what it was made from, or a part past what is shown); nothing was sent: approve the new \
-     plan or cancel";
+/// send, and shows what changed.
+const PLAN_CHANGED: &str =
+    "the plan changed since it was approved; nothing was sent: approve the new plan or cancel";
 
 /// Issue `n` of the repository, as GitHub's `GET` of it answers.
 fn issue_entry(n: u64, state: &str, reason: Option<&str>) -> Reply {
@@ -2189,7 +2188,17 @@ impl Github {
                 .await
                 .unwrap()
                 .unwrap();
-            let text = format!("{stored:?}");
+            // As JSON, where every text is text, and each body the run
+            // would send read as text too (as JSON a body is base64).
+            let mut text = serde_json::to_string(&stored).unwrap();
+            if let Some(PlanToSend::Requests { plan }) = &stored.plan {
+                for request in &plan.requests {
+                    text.push('\n');
+                    text.push_str(&request.url);
+                    let body = request.body.as_deref().unwrap_or_default();
+                    text.push_str(&String::from_utf8_lossy(body));
+                }
+            }
             assert!(!text.contains(TOKEN), "the token is stored in {text}");
         }
         self.assert_token_nowhere();
@@ -2322,6 +2331,7 @@ async fn an_issue_closed_meanwhile_is_a_conflict_and_nothing_is_sent() {
         run["plan"]["summary"],
         "Close #1 in octo-org/widgets as completed"
     );
+    assert_eq!(run["plan"]["details"], json!(["#1 is open now."]));
     let shown = shown_request(&run);
     assert_eq!(shown["host"], gh.fake_host(), "{shown}");
     assert_eq!(
@@ -2344,6 +2354,27 @@ async fn an_issue_closed_meanwhile_is_a_conflict_and_nothing_is_sent() {
     );
     assert_eq!(ended["requests_sent"], 0);
     assert_ne!(ended["plan_digest"], run["plan_digest"], "a new plan");
+    // The conflict shows the new plan: the same request to the same place,
+    // and the one line that says what changed.
+    assert_eq!(
+        ended["plan"]["summary"],
+        "Close #1 in octo-org/widgets as completed"
+    );
+    assert_eq!(
+        ended["plan"]["details"],
+        json!(["#1 is closed as not planned now."])
+    );
+    let new = shown_request(&ended);
+    assert_eq!(new, shown_request(&run), "the request itself is the same");
+    assert_eq!(new["host"], gh.fake_host(), "{new}");
+    assert_eq!(
+        (&new["method"], &new["path"], &new["body"]["text"]),
+        (
+            &json!("PATCH"),
+            &json!(ISSUE_1),
+            &json!(r#"{"state":"closed","state_reason":"completed"}"#)
+        )
+    );
     // The issue was read at the proposal and again at the approval; nothing
     // was written.
     let reads = gh
@@ -2359,6 +2390,32 @@ async fn an_issue_closed_meanwhile_is_a_conflict_and_nothing_is_sent() {
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["error"], "plan_changed");
     assert!(gh.fake.writes().is_empty());
+
+    // The new plan approved by its own digest: exactly one PATCH, of the
+    // plan shown, and the run is done.
+    gh.approve(&ended).await;
+    let done = gh.until_ended(&ended).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(
+        (&done["requests_sent"], &done["outcome"]["message"]),
+        (&json!(1), &json!("Closed #1 as completed"))
+    );
+    let writes = gh.fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (writes[0].method.as_str(), writes[0].target.as_str()),
+        ("PATCH", ISSUE_1)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&writes[0].body).unwrap(),
+        json!({"state": "closed", "state_reason": "completed"})
+    );
+    assert_eq!(writes[0].authorization.as_deref(), Some(bearer().as_str()));
+    // Approved once more, after its answer was lost: nothing more.
+    let (status, again) = gh.approve_naming(&done, &ended["plan_digest"]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(gh.fake.writes().len(), 1);
+    gh.assert_token_in_no_run().await;
 }
 
 #[tokio::test]

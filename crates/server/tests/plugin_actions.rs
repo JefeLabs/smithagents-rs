@@ -6153,42 +6153,37 @@ async fn only_a_run_that_awaits_a_decision_expires_a_conflict_from_when_it_becam
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_approval_and_the_sweep_at_the_same_moment_do_one_or_the_other() {
+async fn an_approval_and_the_sweep_at_the_same_moment_expire_the_run_once() {
     let fx = fixture().await;
-    let mut approved = 0;
     for target in ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"] {
         let run = fx.run_of("note", target).await;
         fx.advance(24 * 3600);
         fx.events();
         // An approval judges the 24 hours as the sweep does, so whichever
-        // comes first expires the run, and the other finds it ended.
+        // comes first expires the run, and the other finds it ended: the
+        // approval is never recorded, and the run is cancelled once.
         let (approval, ()) = tokio::join!(fx.approve(&run), fx.manager.expire_runs_now());
         fx.manager.settle_runs().await;
+        assert!(
+            matches!(approval, Err(ManagerError::NotApprovable)),
+            "{target}: {approval:?}"
+        );
         let after = read(&fx, &run).await;
-        match approval {
-            Ok(_) => {
-                approved += 1;
-                assert_eq!((after.state, after.error), (RunState::Done, None));
-            }
-            Err(ManagerError::NotApprovable) => {
-                assert_eq!(
-                    (after.state, after.error.as_deref()),
-                    (RunState::Cancelled, Some(NOT_APPROVED))
-                );
-                let cancelled = fx
-                    .announced()
-                    .iter()
-                    .filter(|r| r.id == run.id && r.state == RunState::Cancelled)
-                    .count();
-                assert_eq!(cancelled, 1, "expired once");
-            }
-            Err(e) => panic!("{e:?}"),
-        }
+        assert_eq!(
+            (after.state, after.error.as_deref(), after.approved_at),
+            (RunState::Cancelled, Some(NOT_APPROVED), None),
+            "{target}"
+        );
+        let cancelled = fx
+            .announced()
+            .iter()
+            .filter(|r| r.id == run.id && r.state == RunState::Cancelled)
+            .count();
+        assert_eq!(cancelled, 1, "{target}: expired once");
     }
-    assert_eq!(
-        fx.server.posts().len(),
-        approved,
-        "a run the sweep cancelled sent nothing"
+    assert!(
+        fx.server.posts().is_empty(),
+        "a run that expired sent nothing"
     );
 }
 

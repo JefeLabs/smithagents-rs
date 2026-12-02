@@ -7,20 +7,25 @@
 //! owner has approved the plan, as the account of the GitHub sign-in in use
 //! then. `set_state` reads the issue first (the one request the plugin
 //! makes itself), and the issue's state is the plan's `source_version`, so
-//! an issue changed between the proposal and the approval sends nothing.
+//! an issue changed between the proposal and the approval sends nothing;
+//! the plan's one detail names the state read, so that the new plan of
+//! such a conflict shows what changed.
 //!
 //! A record's `repository` and `number` come from GitHub: each is checked
 //! (the repository as a configured one is) before a path is built of them,
 //! and a body is written only by the JSON encoder. Of an answer, only a
 //! JSON object's string `message` (cut to 200 characters) and its
-//! `html_url` (an `https` address on `github.com`) are read.
+//! `html_url` (an `https` address on `github.com`) are read. Any 2xx is
+//! GitHub accepting the write, and so an outcome, never an error: a run
+//! that read `failed` after its write was done would invite a second one.
 
 use serde_json::{json, Value};
+use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
     ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpResponse, PluginError,
 };
 
-use crate::{checked_url, http, opt_str, valid_part};
+use crate::{checked_url, http, opt_str, valid_repo};
 
 /// A record without a repository or a number the plugin can address.
 const NO_REPOSITORY: &str = "this record names no repository or number";
@@ -29,10 +34,6 @@ const POSTED_AS: &str = "Posted as the account of the GitHub sign-in.";
 /// What a record's `repository` value begins with: the repository's
 /// identity ([`crate::identity`]).
 const IDENTITY_PREFIX: &str = "github.com/";
-/// The most characters of an owner's and of a repository's name, as a
-/// configured repository is checked.
-const MAX_OWNER: usize = 39;
-const MAX_NAME: usize = 100;
 /// The most characters of GitHub's `message` a refusal keeps.
 const MAX_MESSAGE_CHARS: usize = 200;
 
@@ -66,7 +67,7 @@ impl Target {
         let (owner, name) = opt_str(fields, "repository")
             .and_then(|repository| repository.strip_prefix(IDENTITY_PREFIX))
             .and_then(|repo| repo.split_once('/'))
-            .filter(|(owner, name)| valid_part(owner, MAX_OWNER) && valid_part(name, MAX_NAME))
+            .filter(|(owner, name)| valid_repo(owner, name))
             .ok_or_else(|| refused(NO_REPOSITORY))?;
         let number = fields
             .get("number")
@@ -186,7 +187,7 @@ fn plan_comment(req: &ActionRequest) -> Result<ActionPlan, PluginError> {
 }
 
 /// The issue read, then one `PATCH` of its state, the state read its
-/// `source_version`.
+/// `source_version` and, in words, its one detail ([`now`]).
 fn plan_set_state(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, PluginError> {
     let target = Target::of(req, &["issue"])?;
     let asked = State::of(req)?;
@@ -222,17 +223,36 @@ fn plan_set_state(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan,
     };
     Ok(ActionPlan {
         summary,
-        details: Vec::new(),
+        details: vec![now(n, &version)],
         requests: vec![http::write(HttpMethod::Patch, url, &asked.body())],
         source_version: Some(version),
     })
 }
 
+/// The detail of a `set_state` plan: the state of issue `n` as it was read,
+/// `version` being its `source_version`. A plan asked for again after the
+/// issue changed sends the same `PATCH` and differs only in what it was
+/// made from, which is not shown; this line is what shows the owner what
+/// changed. A reason for closing is outside data: only the two the plugin
+/// knows are named, and any other reads `closed`.
+fn now(n: u64, version: &str) -> String {
+    let state = match version {
+        "open" => "open",
+        "closed:completed" => "closed as completed",
+        "closed:not_planned" => "closed as not planned",
+        _ => "closed",
+    };
+    format!("#{n} is {state} now.")
+}
+
 /// What came of a run, from GitHub's answer to its one write
-/// ([`Plugin::complete_action`]): 200 or 201 is done; 401 a rejected token;
-/// 403, 404, 410 and 422 a refusal with GitHub's message; 409 and 412 a
-/// conflict; anything else a failure naming the status. Of the answer, only
-/// a refusal's message and a done run's link are read.
+/// ([`Plugin::complete_action`]): 200 or 201 is done, with what was done
+/// and its link; any other 2xx is done too, since GitHub accepted the
+/// write (`GitHub accepted the request for #<n> (status <s>)`, no link);
+/// 401 a rejected token; 403, 404, 410 and 422 a refusal with GitHub's
+/// message; 409 and 412 a conflict; anything else a failure naming the
+/// status. Of the answer, only a refusal's message and a done run's link
+/// are read.
 ///
 /// [`Plugin::complete_action`]: smithagents_plugin_protocol::Plugin::complete_action
 pub fn complete(
@@ -245,7 +265,7 @@ pub fn complete(
     let status = answer.status;
     let returned = || format!("GitHub returned status {status}");
     match status {
-        200 | 201 => {}
+        200..=299 => {}
         401 => {
             return Err(PluginError::Auth {
                 message: "GitHub rejected the token".into(),
@@ -286,9 +306,21 @@ pub fn complete(
         }
         other => return Err(unknown_action(other)),
     };
+    // A 2xx the two endpoints do not document: GitHub accepted the write,
+    // and the plugin does not know what its answer holds.
+    let (message, url) = match status {
+        200 | 201 => (message, link(&answer.body)),
+        _ => (
+            format!(
+                "GitHub accepted the request for #{} (status {status})",
+                target.number
+            ),
+            None,
+        ),
+    };
     Ok(ActionOutcome {
         message,
-        url: link(&answer.body),
+        url,
         sync: vec![target.resource.to_owned()],
     })
 }
@@ -308,7 +340,9 @@ fn object(body: &[u8]) -> Option<serde_json::Map<String, Value>> {
 }
 
 /// GitHub's `message`: a string member of the answer's object, cut to 200
-/// characters; none when it is blank.
+/// characters; none when nothing of it would be seen (it is blank, or
+/// holds only white space and characters that draw nothing, which the
+/// daemon takes out of a run's sentence).
 fn message(body: &[u8]) -> Option<String> {
     let object = object(body)?;
     let text: String = object
@@ -317,7 +351,8 @@ fn message(body: &[u8]) -> Option<String> {
         .chars()
         .take(MAX_MESSAGE_CHARS)
         .collect();
-    (!text.trim().is_empty()).then_some(text)
+    let seen = text.chars().any(|c| !c.is_whitespace() && !hidden(c));
+    seen.then_some(text)
 }
 
 /// The answer's `html_url`, kept only when it is a plain `https` address

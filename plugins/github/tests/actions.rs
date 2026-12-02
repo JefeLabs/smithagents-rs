@@ -354,7 +354,7 @@ fn closing_reads_the_issue_first_and_names_its_state() {
     let host = issue_answering(json!({"number": 7, "state": "open", "state_reason": null}));
     let plan = plan(&host, set_state_of(7, "not_planned")).unwrap();
     assert_eq!(plan.summary, "Close #7 in octo-org/widgets as not planned");
-    assert_eq!(plan.details, Vec::<String>::new());
+    assert_eq!(plan.details, ["#7 is open now."]);
     assert_eq!(plan.source_version.as_deref(), Some("open"));
     assert_eq!(plan.requests.len(), 1);
     let r = &plan.requests[0];
@@ -380,23 +380,48 @@ fn closing_reads_the_issue_first_and_names_its_state() {
         json!({"state": "closed", "state_reason": "completed"})
     );
 
-    // `source_version` from `state` and `state_reason`.
-    for (entry, version) in [
-        (json!({"state": "open", "state_reason": "reopened"}), "open"),
-        (json!({"state": "closed", "state_reason": null}), "closed"),
-        (json!({"state": "closed"}), "closed"),
+    // `source_version` from `state` and `state_reason`, and the one
+    // detail that says the state read in words: what a conflict's new plan
+    // shows of what changed. Only the reasons the plugin knows are named;
+    // any other, which is GitHub's text, reads `closed`.
+    for (entry, version, detail) in [
+        (
+            json!({"state": "open", "state_reason": "reopened"}),
+            "open",
+            "#7 is open now.",
+        ),
+        (
+            json!({"state": "closed", "state_reason": null}),
+            "closed",
+            "#7 is closed now.",
+        ),
+        (json!({"state": "closed"}), "closed", "#7 is closed now."),
         (
             json!({"state": "closed", "state_reason": "duplicate"}),
             "closed:duplicate",
+            "#7 is closed now.",
+        ),
+        (
+            json!({"state": "closed", "state_reason": "<b>\u{202e}now"}),
+            "closed:<b>\u{202e}now",
+            "#7 is closed now.",
         ),
         (
             json!({"state": "closed", "state_reason": "completed"}),
             "closed:completed",
+            "#7 is closed as completed now.",
         ),
     ] {
         let plan = plan_of(entry.clone(), "not_planned").unwrap();
         assert_eq!(plan.source_version.as_deref(), Some(version), "{entry}");
+        assert_eq!(plan.details, [detail], "{entry}");
     }
+    let reopened = plan_of(
+        json!({"state": "closed", "state_reason": "not_planned"}),
+        "open",
+    )
+    .unwrap();
+    assert_eq!(reopened.details, ["#7 is closed as not planned now."]);
     let closed = plan_of(
         json!({"state": "closed", "state_reason": "completed"}),
         "not_planned",
@@ -489,6 +514,16 @@ fn an_answer_to_the_read_that_is_not_an_issue_plans_nothing() {
         GitHub.plan_action(&host, set_state_of(7, "completed")),
         Err(PluginError::Settings { .. })
     ));
+    // An issue that moved, or whose repository was transferred: the host
+    // follows no redirect, and nothing is planned for another address.
+    let moved = [("Location", "https://api.github.com/repositories/1/issues/7")];
+    let host = Scripted::new().on(ISSUE_7, 301, &moved, b"{}".to_vec());
+    let got = GitHub.plan_action(&host, set_state_of(7, "completed"));
+    assert!(
+        matches!(&got, Err(PluginError::Settings { message }) if message.contains("moved")),
+        "{got:?}"
+    );
+    assert_eq!(host.requests().len(), 1, "the redirect was not followed");
 }
 
 /// What the plugin makes of `status` and `body` as the answer to `req`'s
@@ -585,7 +620,7 @@ fn githubs_answer_becomes_the_outcome_or_the_reason() {
             "{status}"
         );
     }
-    for status in [202, 204, 400, 429, 500, 502] {
+    for status in [400, 429, 500, 502] {
         assert_eq!(
             comment_answered(status, &json!({"message": "Something"})),
             Err(PluginError::Http {
@@ -594,6 +629,42 @@ fn githubs_answer_becomes_the_outcome_or_the_reason() {
             "{status}"
         );
     }
+}
+
+/// Once GitHub answered 2xx it accepted the write. A 2xx the plugin does
+/// not expect is an outcome, never an error: a run that read `failed`
+/// would invite a second comment. Nothing of such an answer is read.
+#[test]
+fn any_other_2xx_is_an_accepted_request_not_a_failure() {
+    let link = "https://github.com/octo-org/widgets/issues/7#issuecomment-1";
+    for status in [202, 203, 204, 205, 206, 299] {
+        assert_eq!(
+            comment_answered(status, &json!({"html_url": link, "message": "Queued"})),
+            Ok(ActionOutcome {
+                message: format!("GitHub accepted the request for #7 (status {status})"),
+                url: None,
+                sync: vec!["issue".into()],
+            }),
+            "{status}"
+        );
+    }
+    assert_eq!(
+        completed(set_state_of(7, "completed"), 202, b""),
+        Ok(ActionOutcome {
+            message: "GitHub accepted the request for #7 (status 202)".into(),
+            url: None,
+            sync: vec!["issue".into()],
+        })
+    );
+    let on_pull = completed(comment_on("pull_request", 8, "Looks right."), 204, b"");
+    assert_eq!(
+        on_pull,
+        Ok(ActionOutcome {
+            message: "GitHub accepted the request for #8 (status 204)".into(),
+            url: None,
+            sync: vec!["pull_request".into()],
+        })
+    );
 }
 
 #[test]
@@ -612,6 +683,9 @@ fn only_a_string_message_of_an_object_is_read_and_cut_at_200_characters() {
         json!({"message": 7}),
         json!({"message": ""}),
         json!({"message": "   "}),
+        // Only characters that draw nothing: no message either.
+        json!({"message": "\u{200b}\u{200b}"}),
+        json!({"message": " \u{202e}\u{feff}\n\u{200d} "}),
         json!(["message", "hidden"]),
         json!("hidden"),
     ] {
