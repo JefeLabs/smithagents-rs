@@ -1,0 +1,396 @@
+//! An agent program's state, and the one function every run asks for its
+//! file.
+//!
+//! A program's state is derived from its agent provider's plugin and the one
+//! held answer of a check of that plugin's commands
+//! ([`PluginManager::checked_commands`]); [`ProgramService::runnable`] gives
+//! a run the file the check found, or the reason it does not run. The
+//! sentences a person reads are written here, once.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::SignInRules;
+use smithagents_plugin_host::{CommandState, OverrideTo};
+
+use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
+
+/// An answer of a check is used for a program that is usable only while it is
+/// younger than this: one exactly this old is not used, and the program is
+/// checked again.
+pub const USABLE_FOR: Duration = Duration::from_secs(60);
+
+/// A program is refused only on an answer younger than this: one exactly this
+/// old is not enough to refuse on, and the program is checked again first, so
+/// a program installed by hand runs at the next message.
+pub const REFUSES_FOR: Duration = Duration::from_secs(10);
+
+/// `--claude-bin`, `--agy-bin`, `--codex-bin`: the flag that gives
+/// `program`'s file.
+pub fn flag_of(program: AgentProgram) -> &'static str {
+    match program {
+        AgentProgram::ClaudeCode => "--claude-bin",
+        AgentProgram::Agy => "--agy-bin",
+        AgentProgram::Codex => "--codex-bin",
+    }
+}
+
+/// Whether this build has an adapter that runs `program`: Claude Code alone.
+pub fn can_run(program: AgentProgram) -> bool {
+    matches!(program, AgentProgram::ClaudeCode)
+}
+
+/// `PROGRAM did not say its version; SmithAgents runs it anyway.`: the one
+/// place the sentence is written. The warning logs it; a program's status
+/// gives it as its `message`.
+pub fn unknown_version_sentence(program: AgentProgram) -> String {
+    format!(
+        "{} did not say its version; SmithAgents runs it anyway.",
+        program.name()
+    )
+}
+
+/// What a run of a program runs.
+#[derive(Debug, Clone)]
+pub struct ProgramRun {
+    pub program: AgentProgram,
+    /// The file the check found: a flag's, or the lookup's.
+    pub file: PathBuf,
+    /// The version its check read; `None` for `unknown_version`.
+    pub version: Option<semver::Version>,
+    pub fixed_env: Vec<(String, String)>,
+    pub default_model: Option<String>,
+    pub rules: Arc<SignInRules>,
+}
+
+/// Why a program does not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unusable {
+    TurnedOff {
+        program: AgentProgram,
+        plugin_id: String,
+    },
+    Unsupported {
+        program: AgentProgram,
+    },
+    Missing {
+        program: AgentProgram,
+        why: MissingWhy,
+    },
+    TooOld {
+        program: AgentProgram,
+        found: semver::Version,
+        minimum: semver::Version,
+    },
+}
+
+/// How a program is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingWhy {
+    /// Looked up by `command` and not found.
+    NotFound {
+        command: String,
+        installable: bool,
+        install_url: Option<String>,
+    },
+    /// A flag gave a file that does not run.
+    FlagFile { flag: String, path: PathBuf },
+    /// Never looked up: the program guard, and no flag.
+    Guarded { flag: &'static str },
+}
+
+impl Unusable {
+    pub fn program(&self) -> AgentProgram {
+        match self {
+            Unusable::TurnedOff { program, .. }
+            | Unusable::Unsupported { program }
+            | Unusable::Missing { program, .. }
+            | Unusable::TooOld { program, .. } => *program,
+        }
+    }
+
+    /// The sentence for a turn, a message.
+    pub fn for_message(&self) -> String {
+        let name = self.program().name();
+        match self {
+            Unusable::TurnedOff { plugin_id, .. } => format!(
+                "{name} is turned off on this runtime (its plugin, {plugin_id}, is disabled), so this agent cannot run until it is turned on again. Turn the plugin on, then send again."
+            ),
+            Unusable::Unsupported { .. } => format!("This daemon cannot run {name} yet."),
+            Unusable::Missing { why, .. } => match why {
+                MissingWhy::NotFound {
+                    command,
+                    installable: true,
+                    ..
+                } => format!(
+                    "{name} is not installed on this runtime: no {command} where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there."
+                ),
+                MissingWhy::NotFound {
+                    command,
+                    install_url,
+                    ..
+                } => {
+                    let by_hand = match install_url {
+                        Some(url) => format!("Install it there by hand ({url})"),
+                        None => "Install it there by hand".to_owned(),
+                    };
+                    format!(
+                        "{name} is not installed on this runtime: no {command} where the daemon looks for it. {by_hand}, then Check again in Settings, Agent defaults."
+                    )
+                }
+                MissingWhy::FlagFile { flag, path } => format!(
+                    "{name} is not installed on this runtime: nothing can run at {}, which the daemon was given with {flag}. Install it there, then Check again in Settings, Agent defaults.",
+                    path.display()
+                ),
+                MissingWhy::Guarded { flag } => format!(
+                    "{name} does not run here: this daemon was started with {NO_PROGRAM_LOOKUP}=1 and no {flag} (the repository sets that variable for everything cargo runs). Start it with {NO_PROGRAM_LOOKUP}=0 to run {name}."
+                ),
+            },
+            Unusable::TooOld { found, minimum, .. } => format!(
+                "{name} {found} is older than {minimum}, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults."
+            ),
+        }
+    }
+
+    /// The sentence after `could not start the agent: `.
+    pub fn for_start(&self) -> String {
+        match self {
+            Unusable::TurnedOff { program, plugin_id } => format!(
+                "{} is turned off on this runtime (its plugin, {plugin_id}, is disabled). The intent starts once the plugin is turned on.",
+                program.name()
+            ),
+            _ => self.for_message(),
+        }
+    }
+
+    /// The sentence after `polish pass N could not start: `.
+    pub fn for_polish(&self) -> String {
+        match self {
+            Unusable::TurnedOff { program, plugin_id } => format!(
+                "{} is turned off on this runtime (its plugin, {plugin_id}, is disabled).",
+                program.name()
+            ),
+            _ => self.for_message(),
+        }
+    }
+
+    /// [`Self::for_message`]'s sentence for every state but `TurnedOff`,
+    /// which has its own.
+    pub fn for_new_agent(&self) -> String {
+        match self {
+            Unusable::TurnedOff { program, .. } => format!(
+                "{} is turned off on this runtime, so a new agent cannot be given it. Turn its plugin on, or choose another program.",
+                program.name()
+            ),
+            _ => self.for_message(),
+        }
+    }
+}
+
+/// What a held answer says of a program.
+enum Derived {
+    /// It runs: [`ProgramRun::version`] is `None` for `unknown_version`.
+    Run(ProgramRun),
+    Refused(Unusable),
+    /// It is looked up and may run, and the answer has nothing for its
+    /// command: a check must say.
+    Unchecked,
+}
+
+/// Each agent program's state and file, from the honoured agent providers.
+#[derive(Clone)]
+pub struct ProgramService {
+    plugins: PluginManager,
+    providers: Arc<Vec<(AgentProgram, AgentProvider)>>,
+    rules: Arc<SignInRules>,
+    /// The programs whose unknown-version warning was logged.
+    warned: Arc<Mutex<HashSet<AgentProgram>>>,
+}
+
+impl ProgramService {
+    /// Its providers and rules from `plugins.agent_providers()`, once.
+    pub fn new(plugins: PluginManager) -> ProgramService {
+        let providers: Vec<(AgentProgram, AgentProvider)> = plugins
+            .agent_providers()
+            .into_iter()
+            .filter_map(|provider| Some((provider.program()?, provider)))
+            .collect();
+        let rules = SignInRules::new(
+            providers
+                .iter()
+                .filter_map(|(_, provider)| provider.sign_in())
+                .collect(),
+        )
+        .expect("the manager honours no adapter or sign-in variable twice (agents::honour)");
+        ProgramService {
+            plugins,
+            providers: Arc::new(providers),
+            rules: Arc::new(rules),
+            warned: Arc::default(),
+        }
+    }
+
+    /// The sign-in rules of the honoured agent providers.
+    pub fn rules(&self) -> Arc<SignInRules> {
+        self.rules.clone()
+    }
+
+    fn provider(&self, program: AgentProgram) -> Option<&AgentProvider> {
+        self.providers
+            .iter()
+            .find(|(p, _)| *p == program)
+            .map(|(_, provider)| provider)
+    }
+
+    /// The state of `program` from `held`, the answer of a check of its
+    /// plugin's commands (`None`: no check has ended). Runs nothing, checks
+    /// nothing, logs nothing: the one place a held answer becomes a state.
+    fn derive(&self, program: AgentProgram, held: Option<&CommandsChecked>) -> Derived {
+        let Some(provider) = self.provider(program) else {
+            return Derived::Refused(Unusable::Unsupported { program });
+        };
+        let plugin_id = provider.plugin_id.as_str();
+        let view = self.plugins.view();
+        if !view.commands_usable(plugin_id) {
+            return Derived::Refused(if view.disabled(plugin_id) {
+                Unusable::TurnedOff {
+                    program,
+                    plugin_id: plugin_id.to_owned(),
+                }
+            } else {
+                Unusable::Unsupported { program }
+            });
+        }
+        if !can_run(program) {
+            return Derived::Refused(Unusable::Unsupported { program });
+        }
+        let decl = provider.command();
+        let finder = self.plugins.finder();
+        let over = finder.overridden(&decl.name);
+        if over.is_none() && !finder.looks_up(&decl.name) {
+            return Derived::Refused(Unusable::Missing {
+                program,
+                why: MissingWhy::Guarded {
+                    flag: flag_of(program),
+                },
+            });
+        }
+        let Some(state) = held.and_then(|held| {
+            held.states
+                .iter()
+                .find(|(name, _)| *name == decl.name)
+                .map(|(_, state)| state)
+        }) else {
+            return Derived::Unchecked;
+        };
+        let run = |file: &PathBuf, version| ProgramRun {
+            program,
+            file: file.clone(),
+            version,
+            fixed_env: provider.fixed_env(),
+            default_model: provider.default_model().map(str::to_owned),
+            rules: self.rules.clone(),
+        };
+        match state {
+            CommandState::Ready { path, version } => Derived::Run(run(path, version.clone())),
+            CommandState::UnknownVersion { path } => Derived::Run(run(path, None)),
+            CommandState::TooOld { found } => match &decl.min_version {
+                Some(minimum) => Derived::Refused(Unusable::TooOld {
+                    program,
+                    found: found.clone(),
+                    minimum: minimum.clone(),
+                }),
+                // A too-old answer holds only when a minimum is set; with
+                // none, nothing is known: a check must say.
+                None => Derived::Unchecked,
+            },
+            CommandState::Missing { .. } => Derived::Refused(Unusable::Missing {
+                program,
+                why: match over.map(|o| (&o.flag, &o.to)) {
+                    Some((flag, OverrideTo::Path(path))) => MissingWhy::FlagFile {
+                        flag: flag.clone(),
+                        path: path.clone(),
+                    },
+                    Some((_, OverrideTo::Name(name))) => MissingWhy::NotFound {
+                        command: name.clone(),
+                        installable: false,
+                        install_url: decl.install_url.clone(),
+                    },
+                    None => MissingWhy::NotFound {
+                        command: decl.name.clone(),
+                        installable: decl.install.get("mise").is_some_and(|spec| {
+                            smithagents_plugin_protocol::CommandDecl::is_valid_spec(spec)
+                        }),
+                        install_url: decl.install_url.clone(),
+                    },
+                },
+            }),
+        }
+    }
+
+    /// The one function: what a run of `program` runs, or why it does not
+    /// run.
+    pub async fn runnable(&self, program: AgentProgram) -> Result<ProgramRun, Unusable> {
+        // A program refused before any check never starts one.
+        let derived = match self.derive(program, None) {
+            Derived::Unchecked => self.derive_checked(program).await,
+            other => other,
+        };
+        match derived {
+            Derived::Run(run) => {
+                if run.version.is_none() {
+                    self.warn_unknown_version(program);
+                }
+                Ok(run)
+            }
+            Derived::Refused(unusable) => Err(unusable),
+            // Nothing is known of its command: this daemon cannot run it.
+            Derived::Unchecked => Err(Unusable::Unsupported { program }),
+        }
+    }
+
+    /// [`Self::derive`] of the answer of a check; of what a refusal rests on,
+    /// only an answer younger than [`REFUSES_FOR`].
+    async fn derive_checked(&self, program: AgentProgram) -> Derived {
+        let Some(provider) = self.provider(program) else {
+            return self.derive(program, None);
+        };
+        let id = provider.plugin_id.as_str();
+        let derived = match self.plugins.checked_commands(id, USABLE_FOR).await {
+            Ok(held) => self.derive(program, Some(&held)),
+            Err(_) => return self.derive(program, None),
+        };
+        if !matches!(
+            derived,
+            Derived::Refused(Unusable::TooOld { .. } | Unusable::Missing { .. })
+        ) {
+            return derived;
+        }
+        // A refusal is kept only on a fresh answer, so a program installed
+        // by hand runs at the next message.
+        match self.plugins.checked_commands(id, REFUSES_FOR).await {
+            Ok(held) => self.derive(program, Some(&held)),
+            Err(_) => self.derive(program, None),
+        }
+    }
+
+    /// Logs the unknown-version sentence at `warn` the first time in this
+    /// daemon's run for `program`: its name and its plugin, no path.
+    fn warn_unknown_version(&self, program: AgentProgram) {
+        let first = self
+            .warned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(program);
+        if first {
+            let plugin = self
+                .provider(program)
+                .map(|provider| provider.plugin_id.as_str())
+                .unwrap_or_default();
+            tracing::warn!(program = program.name(), plugin = %plugin, "{}", unknown_version_sentence(program));
+        }
+    }
+}

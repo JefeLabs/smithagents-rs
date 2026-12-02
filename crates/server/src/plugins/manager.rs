@@ -370,6 +370,20 @@ impl PluginsView {
         })
     }
 
+    /// Whether the plugin `id` is known and disabled (its `enabled` is
+    /// false). False for an enabled plugin whose commands may not run for
+    /// another reason, for an unknown id and when the manager is gone. Runs
+    /// nothing; asks the secrets service nothing.
+    pub fn disabled(&self, id: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        inner
+            .plugins
+            .get(id)
+            .is_some_and(|plugin| !plugin.live().enabled)
+    }
+
     /// Renews `id` as enabling does when it is held in `needs_auth` because a
     /// secret it declares did not resolve (loaded, allowed to run, enabled,
     /// not stopped, its settings valid, and the manager not shutting down):

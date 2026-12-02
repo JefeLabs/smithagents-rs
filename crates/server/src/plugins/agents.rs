@@ -12,6 +12,7 @@
 use std::ffi::OsStr;
 
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::ProgramSignIn;
 use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
 
@@ -38,18 +39,52 @@ pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 pub struct AgentProvider {
     pub plugin_id: String,
     /// Its `[provides.agent]`.
-    pub role: AgentRole,
+    role: AgentRole,
     /// Its `[provides.agent.command]`, held here so no reader has to
     /// `expect` it out of `role`.
-    pub binding: AgentCommand,
+    binding: AgentCommand,
     /// The `[[commands]]` entry its binding names.
-    pub command: CommandDecl,
+    command: CommandDecl,
 }
 
 impl AgentProvider {
     /// `binding.adapter`.
     pub fn adapter(&self) -> &str {
         &self.binding.adapter
+    }
+
+    /// The program its adapter runs: `AgentProgram::from_adapter(self.adapter())`.
+    /// Always `Some` for a provider the daemon honours.
+    pub fn program(&self) -> Option<AgentProgram> {
+        AgentProgram::from_adapter(self.adapter())
+    }
+
+    /// The command its binding names.
+    pub fn command(&self) -> &CommandDecl {
+        &self.command
+    }
+
+    /// Its binding's `fixed_env`, in name order.
+    pub fn fixed_env(&self) -> Vec<(String, String)> {
+        self.binding
+            .fixed_env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// The model it gives when the runtime names none.
+    pub fn default_model(&self) -> Option<&str> {
+        self.role.default_model.as_deref()
+    }
+
+    /// Its sign-in variables and folder, for its program.
+    pub fn sign_in(&self) -> Option<ProgramSignIn> {
+        Some(ProgramSignIn {
+            program: self.program()?,
+            variables: self.role.sign_in_variables.clone(),
+            folder: self.role.sign_in_folder.clone(),
+        })
     }
 }
 

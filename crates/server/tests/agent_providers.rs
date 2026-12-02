@@ -275,10 +275,7 @@ async fn the_first_plugin_to_provide_an_adapter_or_a_variable_keeps_it() {
         ]
     );
     let first = &m.agent_providers()[0];
-    assert_eq!(
-        (first.binding.command.as_str(), first.command.name.as_str()),
-        ("first-cli", "first-cli")
-    );
+    assert_eq!(first.command().name, "first-cli");
     for (id, sentence) in [
         ("second", "[provides.agent.command] names the adapter \"codex\", which another plugin provides, so this one provides no agent program"),
         ("third", "[provides.agent] names FIRST_HOME, which is already another agent provider's sign-in variable, so this one provides no agent program"),
