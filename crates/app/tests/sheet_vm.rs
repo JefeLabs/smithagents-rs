@@ -1028,3 +1028,25 @@ fn a_run_the_model_holds_with_no_digest_any_more_is_a_change() {
     assert!(shown.changed(model.action_runs()));
     assert_eq!(shown.decision(model.action_runs()), None);
 }
+
+#[test]
+fn a_plan_that_arrives_after_the_sheet_opened_is_a_change() {
+    let mut planless = proposed(1, "i-1");
+    planless.plan = None;
+    planless.plan_digest = None;
+    let mut model = model_of(vec![planless]);
+    let shown = Shown::take(SheetRuns::One(run_id(1)), model.action_runs());
+    assert!(!shown.changed(model.action_runs()));
+    // The run's plan arrives in a later copy.
+    let mut later = proposed(1, "i-1");
+    later.updated_at += chrono::TimeDelta::seconds(1);
+    model.apply(event(1, later));
+    assert!(model
+        .action_runs()
+        .run(run_id(1))
+        .unwrap()
+        .plan_digest
+        .is_some());
+    assert!(shown.changed(model.action_runs()));
+    assert_eq!(shown.decision(model.action_runs()), None);
+}

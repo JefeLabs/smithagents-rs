@@ -170,15 +170,16 @@ impl Shown {
         &self.runs
     }
 
-    /// Some copy has a plan digest, and the model holds that run with
-    /// another one or with none: what the sheet drew is not that run's plan
-    /// any more. A run the model no longer holds is no change.
+    /// The model holds some copy's run with a plan digest other than the
+    /// copy's: another one, none where the copy had one, or one where the
+    /// copy had none (a plan that arrived after the sheet opened). What the
+    /// sheet drew is not that run's plan any more. A run the model no longer
+    /// holds is no change.
     pub fn changed(&self, model: &ActionRunsModel) -> bool {
         self.runs.iter().any(|copy| {
-            copy.plan_digest.is_some()
-                && model
-                    .run(copy.id)
-                    .is_some_and(|held| held.plan_digest != copy.plan_digest)
+            model
+                .run(copy.id)
+                .is_some_and(|held| held.plan_digest != copy.plan_digest)
         })
     }
 
