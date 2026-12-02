@@ -23,6 +23,7 @@
 //! call would leave a stuck thread behind a plugin that looks healthy.
 //! Disabling, new settings and shutdown take effect between pages.
 
+mod actions;
 mod commands;
 mod run;
 mod schedule;
@@ -33,6 +34,7 @@ pub(crate) use status::{clean_message, clean_text};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -86,6 +88,9 @@ pub struct ManagerConfig {
     pub http: HttpPolicy,
     /// Where built-in plugins' command-line programs are looked for.
     pub commands: CommandFinder,
+    /// The daemon's home: the folder an action's command runs in when its
+    /// binding gives no absolute one. `None`: `/`.
+    pub home: Option<PathBuf>,
     /// What an install of a command installs when `commands` finds no mise.
     /// The default, [`MiseInstaller::none`], installs no mise anywhere: the
     /// daemon gives the published one for its own home.
@@ -101,6 +106,7 @@ impl Default for ManagerConfig {
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
             commands: agents::default_finder(),
+            home: None,
             mise: MiseInstaller::none(),
         }
     }
@@ -182,6 +188,45 @@ pub enum ManagerError {
     UnknownRecord,
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("the plugin declares no such action")]
+    UnknownAction,
+    /// The records or the resource a start names do not fit the action:
+    /// one of a start's fixed sentences.
+    #[error("{0}")]
+    InvalidTargets(&'static str),
+    /// The inputs do not fit the action: [`InputError`]'s text, or that an
+    /// input names no stored record of its resource. It names a declared
+    /// input at most, never a value or a key the caller sent.
+    ///
+    /// [`InputError`]: smithagents_plugin_protocol::InputError
+    #[error("{0}")]
+    InvalidInputs(String),
+    /// An open run of the action holds one of the records named.
+    #[error("a run of this action on one of these records has not ended")]
+    ActionInProgress,
+    #[error("no such action run")]
+    UnknownRun,
+    #[error("no such batch of action runs")]
+    UnknownBatch,
+    /// The run is running or has ended.
+    #[error("only a run that has not started can be cancelled")]
+    NotCancellable,
+    /// The run does not await a decision ([`ActionRun::approvable`]).
+    ///
+    /// [`ActionRun::approvable`]: smithagents_core::action::ActionRun::approvable
+    #[error("only a run that awaits a decision can be approved: a proposed run not yet approved, or a run in conflict that holds a new plan")]
+    NotApprovable,
+    /// An approval named no digest, or not the digest of the run's plan.
+    #[error("the plan is not the one shown: read the run again and approve what it shows")]
+    PlanChanged,
+    /// A batch's approval named no run, or a run of another batch: one of
+    /// its fixed sentences.
+    #[error("{0}")]
+    BadApprovals(&'static str),
+    /// A task the manager ran a change of an action run on panicked. What
+    /// it had saved is saved; the sweep ends a run it left in flight.
+    #[error("internal error")]
+    Panicked,
     /// An install found no mise with a finder that never looks `mise` up:
     /// the daemon's under SMITHAGENTS_NO_MISE_INSTALL=1
     /// ([`agents::guard_mise_lookup`]), whose installer installs none either.
@@ -218,6 +263,23 @@ impl fmt::Debug for ManagerError {
             ManagerError::NotATicket => f.write_str("NotATicket"),
             ManagerError::UnknownRecord => f.write_str("UnknownRecord"),
             ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
+            ManagerError::UnknownAction => f.write_str("UnknownAction"),
+            ManagerError::InvalidTargets(message) => {
+                f.debug_tuple("InvalidTargets").field(message).finish()
+            }
+            ManagerError::InvalidInputs(message) => {
+                f.debug_tuple("InvalidInputs").field(message).finish()
+            }
+            ManagerError::ActionInProgress => f.write_str("ActionInProgress"),
+            ManagerError::UnknownRun => f.write_str("UnknownRun"),
+            ManagerError::UnknownBatch => f.write_str("UnknownBatch"),
+            ManagerError::NotCancellable => f.write_str("NotCancellable"),
+            ManagerError::NotApprovable => f.write_str("NotApprovable"),
+            ManagerError::PlanChanged => f.write_str("PlanChanged"),
+            ManagerError::BadApprovals(message) => {
+                f.debug_tuple("BadApprovals").field(message).finish()
+            }
+            ManagerError::Panicked => f.write_str("Panicked"),
             ManagerError::MiseTakenAway => f.write_str("MiseTakenAway"),
         }
     }
@@ -346,6 +408,9 @@ struct Inner {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     /// The agent providers honoured, in load order; fixed after `start`.
     agents: Vec<AgentProvider>,
+    /// The runs of plugin actions: which records open runs hold, and the
+    /// places runs are carried out in.
+    actions: actions::ActionsState,
     /// What an install installs when no mise is found ([`ManagerConfig::mise`]).
     mise: MiseInstaller,
 }
@@ -454,6 +519,8 @@ struct ResourceLive {
     sync: SyncState,
     due: Instant,
     /// Asked for by `sync_now`: runs next, even while the plugin needs auth.
+    /// Also asked for by an action's run that handed requests to the
+    /// service ([`Inner::request_sync`]), only while the plugin is not held.
     forced: bool,
 }
 
@@ -682,6 +749,7 @@ impl PluginManager {
             let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
             managed.insert(id, plugin);
         }
+        let actions = actions::ActionsState::new(managed.keys(), cfg.home);
         let (active, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             store,
@@ -701,8 +769,15 @@ impl PluginManager {
             stopping: AtomicBool::new(false),
             scheduler: Mutex::new(None),
             agents,
+            actions,
             mise: cfg.mise,
         });
+        // Nothing else can change a run yet: the scheduler and the sweep's
+        // task start below, and no route has the manager before this
+        // returns. What the last daemon left in flight is ended, what
+        // awaited a decision for 24 hours is cancelled, and only then does
+        // each open run hold its record again, as before the restart.
+        actions::life::start(&inner).await?;
         let task = tokio::spawn(schedule::scheduler(
             Arc::downgrade(&inner),
             Arc::clone(&inner.wake),
@@ -711,6 +786,7 @@ impl PluginManager {
             .scheduler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
+        actions::life::start_sweeping(&inner);
         Ok(PluginManager { inner })
     }
 
@@ -768,6 +844,7 @@ impl PluginManager {
                 state: status.state,
                 resources: status.resources,
                 views: status.views,
+                actions: status.actions,
             });
         }
         Catalog {
@@ -1229,6 +1306,11 @@ impl PluginManager {
     /// Stops scheduling and waits up to 5 s for runs in flight. A call still
     /// running after that is left to finish or time out on its own; its run
     /// fetches no further page.
+    ///
+    /// The runs of plugin actions: the sweep stops, and those that are
+    /// `running` are waited for within the same 5 s. One still running then
+    /// is left so in the store, for the next start to fail; one approved
+    /// and waiting for a place is not waited for, and is not started.
     pub async fn shutdown(&self) {
         let inner = &self.inner;
         inner.stopping.store(true, Ordering::SeqCst);
@@ -1245,6 +1327,9 @@ impl PluginManager {
                 tracing::error!("the plugin scheduler failed: {e}");
             }
         }
+        actions::life::stop_sweeping(inner).await;
+        // One grace for the syncs and the action runs, waited for together.
+        let grace_ends = Instant::now() + SHUTDOWN_GRACE;
         let mut idle = inner.active.subscribe();
         if tokio::time::timeout(SHUTDOWN_GRACE, idle.wait_for(|n| *n == 0))
             .await
@@ -1252,6 +1337,7 @@ impl PluginManager {
         {
             tracing::warn!("plugin syncs still running after 5 s are left to finish on their own");
         }
+        actions::life::wait_for_running(inner, grace_ends).await;
     }
 
     /// One scheduling pass, awaited until every run it started (and any it
@@ -1396,6 +1482,28 @@ impl Inner {
         self.bus
             .publish(EventKind::PluginUpdated(status.clone().for_event()));
         status
+    }
+
+    /// Asks for a sync of `kind`, a resource `plugin` declares (any other
+    /// kind is left), and wakes the scheduler: it runs next, as `sync_now`'s
+    /// does, and while it syncs already, again once that sync ends. It
+    /// forgets nothing, so it asks only where `sync_now` would sync without
+    /// forgetting anything: a plugin that can run, enabled, not held for
+    /// sign-in, settings or setup, nor stopped, and the manager not shutting
+    /// down. A held plugin shows the change at its next sync, its own or
+    /// the owner's.
+    fn request_sync(&self, plugin: &Managed, kind: &str) {
+        {
+            let mut live = plugin.live();
+            let held = schedule::held(&live);
+            if !plugin.can_run() || !live.enabled || held || self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(r) = live.resource_mut(kind) {
+                r.forced = true;
+            }
+        }
+        self.wake.notify_one();
     }
 }
 
@@ -1638,5 +1746,14 @@ mod tests {
         // The store writes RFC 3339, which needs a four-digit year.
         let text = far.to_rfc3339();
         assert_eq!(DateTime::parse_from_rfc3339(&text).unwrap(), far, "{text}");
+    }
+
+    #[test]
+    fn a_run_over_its_bound_is_no_unreadable_row() {
+        // A run the store refused to write is a slip of the daemon's, not
+        // a stored value that cannot be decoded: no plugin is left
+        // `LoadFailed` for it.
+        assert!(!is_unreadable_row(&StoreError::OverBound("error")));
+        assert!(is_unreadable_row(&StoreError::Corrupt("bad".into())));
     }
 }

@@ -44,3 +44,9 @@ async fn a_string_ms_setting_is_accepted() {
         .unwrap();
     assert!(page.done);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions() {
+    let server = TestServer::start().await;
+    common::conformance::actions(runtime().as_ref(), &server).await;
+}

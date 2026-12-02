@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::action::ActionRun;
 use crate::agent::{Agent, ChatMessage};
 use crate::ids::AgentId;
 use crate::intent::Intent;
@@ -35,9 +36,9 @@ pub enum EventKind {
     /// A plugin's state, counts or sync changed. Its status leaves out what
     /// the plugin declares ([`PluginStatus::for_event`]): each resource's
     /// `fields` and `shape`, and the plugin's `tools`, `views`,
-    /// `not_honoured` (the notes) and `provides`. Read those from the status
-    /// route, where they never change while the daemon runs, and merge the
-    /// event in with [`PluginStatus::apply_event`].
+    /// `not_honoured` (the notes), `provides` and `actions`. Read those from
+    /// the status route, where they never change while the daemon runs, and
+    /// merge the event in with [`PluginStatus::apply_event`].
     PluginUpdated(PluginStatus),
     ResourceSynced {
         plugin_id: String,
@@ -56,13 +57,17 @@ pub enum EventKind {
     /// read again after a change, or a secret's state or sentence changed.
     /// It carries nothing; a client reads `GET /v1/secrets`.
     SecretsUpdated {},
+    /// A run of a plugin's action was proposed, or changed: its state, its
+    /// plan, its approval or how it ended. It carries the run without its
+    /// inputs, which only `GET /v1/action-runs/{id}` gives.
+    ActionRunUpdated(ActionRun),
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 11] = [
+    pub const TYPES: [&'static str; 12] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -74,6 +79,7 @@ impl EventKind {
         "resource_synced",
         "limits_updated",
         "secrets_updated",
+        "action_run_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -90,6 +96,7 @@ impl EventKind {
             EventKind::ResourceSynced { .. } => "resource_synced",
             EventKind::LimitsUpdated(_) => "limits_updated",
             EventKind::SecretsUpdated {} => "secrets_updated",
+            EventKind::ActionRunUpdated(_) => "action_run_updated",
         }
     }
 }
@@ -101,6 +108,10 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::action::{
+        Actor, Credential, PlannedRequest, RequestBody, RunOutcome, RunPlan, RunState, RunStep,
+        RunTarget, StepKind,
+    };
     use crate::agent::{AgentState, Role};
     use crate::ids::{MessageId, RepoId};
     use crate::intent::{Content, IntentKind, IntentState, Phase, Seed, SeedSource};
@@ -216,6 +227,7 @@ mod tests {
             views: vec![],
             not_honoured: vec![],
             provides: vec![],
+            actions: vec![],
         }
     }
 
@@ -273,7 +285,72 @@ mod tests {
 
     const LIMITS_JSON: &str = r#"{"at":"2026-11-28T15:04:05Z","machine":{"cpu_percent":42.5,"memory":{"available_bytes":6549825126,"total_bytes":17179869184},"disks":[{"repo_id":null,"available_bytes":128849018880,"total_bytes":494384795648}]},"usage":{"day":{"from":"2026-11-28T05:00:00Z","to":"2026-11-29T05:00:00Z","counted_tokens":15,"input_tokens":2,"output_tokens":13,"cache_creation_tokens":0,"cache_read_tokens":7,"cost_usd":0.5,"runs":1},"week":{"from":"2026-11-23T05:00:00Z","to":"2026-11-30T05:00:00Z","counted_tokens":15,"input_tokens":2,"output_tokens":13,"cache_creation_tokens":0,"cache_read_tokens":7,"cost_usd":null,"runs":1}},"plan":[{"window":"five_hour","status":"rejected","utilization":null,"resets_at":"2026-11-28T17:40:00Z","seen_at":"2026-11-28T14:52:00Z"}],"holds":[{"kind":"spacing","until":"2026-11-28T15:05:00Z"}]}"#;
 
-    const PLUGIN_JSON: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false,"shape":null,"fields":[]}],"icon":null,"tools":[],"views":[],"not_honoured":[],"provides":[]}"#;
+    const PLUGIN_JSON: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false,"shape":null,"fields":[]}],"icon":null,"tools":[],"views":[],"not_honoured":[],"provides":[],"actions":[]}"#;
+
+    const RUN_ID: &str = "3c9e1f27-6a4d-4b58-8e02-7d1f5a9c3b64";
+    const BATCH_ID: &str = "8f2a6d13-9b7e-4c05-a1d8-2e6c0f4b7a95";
+    const DIGEST: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+
+    /// A run of `note` that sent its one request and is done, as an event
+    /// carries it: without its inputs.
+    fn action_run() -> ActionRun {
+        let step = |kind, at: &str| RunStep { kind, at: time(at) };
+        ActionRun {
+            id: RUN_ID.parse().unwrap(),
+            batch_id: BATCH_ID.parse().unwrap(),
+            plugin_id: "fixture".into(),
+            action: "note".into(),
+            label: "Note".into(),
+            effect: "remote".into(),
+            resource: Some("items".into()),
+            target: Some(RunTarget {
+                id: "item-1".into(),
+                title: "Item item-1".into(),
+            }),
+            state: RunState::Done,
+            awaits_decision: false,
+            plan: Some(RunPlan::Requests {
+                summary: "Add a note to Item item-1".into(),
+                details: vec!["5 bytes".into()],
+                requests: vec![PlannedRequest {
+                    method: "POST".into(),
+                    host: "fixture.invalid".into(),
+                    path: "/note".into(),
+                    headers: vec![("Content-Type".into(), "text/plain".into())],
+                    credential: Some(Credential {
+                        header: "Authorization".into(),
+                        secrets: vec!["token".into()],
+                    }),
+                    body: Some(RequestBody {
+                        text: "hello".into(),
+                        size: 5,
+                    }),
+                    hidden_characters: false,
+                }],
+            }),
+            plan_digest: Some(DIGEST.into()),
+            proposed_by: Actor::User,
+            proposed_at: time("2026-11-30T09:00:00Z"),
+            approved_by: Some(Actor::User),
+            approved_at: Some(time("2026-11-30T09:01:00Z")),
+            requests_sent: 1,
+            outcome: Some(RunOutcome {
+                message: Some("noted (201)".into()),
+                url: Some("https://fixture.invalid/notes/1".into()),
+            }),
+            error: None,
+            history: vec![
+                step(StepKind::Proposed, "2026-11-30T09:00:00Z"),
+                step(StepKind::Approved, "2026-11-30T09:01:00Z"),
+                step(StepKind::Running, "2026-11-30T09:01:00Z"),
+                step(StepKind::Done, "2026-11-30T09:01:02Z"),
+            ],
+            updated_at: time("2026-11-30T09:01:02Z"),
+            inputs: None,
+        }
+    }
+
+    const ACTION_RUN_JSON: &str = r#"{"id":"3c9e1f27-6a4d-4b58-8e02-7d1f5a9c3b64","batch_id":"8f2a6d13-9b7e-4c05-a1d8-2e6c0f4b7a95","plugin_id":"fixture","action":"note","label":"Note","effect":"remote","resource":"items","target":{"id":"item-1","title":"Item item-1"},"state":"done","awaits_decision":false,"plan":{"kind":"requests","summary":"Add a note to Item item-1","details":["5 bytes"],"requests":[{"method":"POST","host":"fixture.invalid","path":"/note","headers":[["Content-Type","text/plain"]],"credential":{"header":"Authorization","secrets":["token"]},"body":{"text":"hello","size":5},"hidden_characters":false}]},"plan_digest":"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","proposed_by":"user","proposed_at":"2026-11-30T09:00:00Z","approved_by":"user","approved_at":"2026-11-30T09:01:00Z","requests_sent":1,"outcome":{"message":"noted (201)","url":"https://fixture.invalid/notes/1"},"error":null,"history":[{"kind":"proposed","at":"2026-11-30T09:00:00Z"},{"kind":"approved","at":"2026-11-30T09:01:00Z"},{"kind":"running","at":"2026-11-30T09:01:00Z"},{"kind":"done","at":"2026-11-30T09:01:02Z"}],"updated_at":"2026-11-30T09:01:02Z"}"#;
 
     /// One event of every kind, with the exact JSON the daemon sends for it.
     fn every_kind() -> Vec<(EventKind, String)> {
@@ -344,6 +421,10 @@ mod tests {
             (
                 EventKind::SecretsUpdated {},
                 r#"{"type":"secrets_updated","data":{}}"#.into(),
+            ),
+            (
+                EventKind::ActionRunUpdated(action_run()),
+                format!(r#"{{"type":"action_run_updated","data":{ACTION_RUN_JSON}}}"#),
             ),
         ]
     }

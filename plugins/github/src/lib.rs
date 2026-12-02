@@ -1,14 +1,22 @@
 //! The GitHub plugin: repositories, branches, issues and pull requests,
-//! read-only.
+//! and two actions on them.
 //!
 //! Pure logic over the plugin contract. It sees only a [`HostApi`]; the token
 //! never reaches it, requests ask the host to attach the `token` secret. Each
-//! `sync` call makes one HTTP request and returns one page.
+//! `sync` call makes one HTTP request and returns one page. The plugin's own
+//! requests only read.
 //!
 //! Every record's `fields` fit the types `plugin.toml` declares for them: the
 //! daemon refuses a whole page when one record does not, so a value GitHub
 //! leaves out, or gives in another form, is left out here too.
+//!
+//! Its actions (`comment` on an issue or a pull request, and `set_state`,
+//! which closes or reopens an issue) write to GitHub, and the plugin sends
+//! neither: it plans each write ([`Plugin::plan_action`]), the daemon sends
+//! the plan once the owner has approved it, and the plugin reads GitHub's
+//! answer ([`Plugin::complete_action`]).
 
+mod actions;
 mod branches;
 mod cursor;
 mod http;
@@ -57,6 +65,17 @@ fn settings_error(message: String) -> PluginError {
     PluginError::Settings { message }
 }
 
+/// The most characters of an owner's and of a repository's name.
+const MAX_OWNER: usize = 39;
+const MAX_NAME: usize = 100;
+
+/// Whether `owner` and `name` are a repository's: the one check, for a
+/// configured repository and for the repository a record of an action
+/// names, so that a path is only ever built of parts checked the same way.
+fn valid_repo(owner: &str, name: &str) -> bool {
+    valid_part(owner, MAX_OWNER) && valid_part(name, MAX_NAME)
+}
+
 fn valid_part(part: &str, max: usize) -> bool {
     !part.is_empty()
         && part.len() <= max
@@ -80,7 +99,7 @@ fn repositories(settings: &Value) -> Result<Vec<String>, PluginError> {
             .ok_or_else(|| settings_error("repositories must be a list of owner/name".into()))?;
         let valid = text
             .split_once('/')
-            .is_some_and(|(owner, name)| valid_part(owner, 39) && valid_part(name, 100));
+            .is_some_and(|(owner, name)| valid_repo(owner, name));
         if !valid {
             let shown: String = text.chars().take(60).collect();
             return Err(settings_error(format!(
@@ -130,6 +149,24 @@ impl Plugin for GitHub {
             });
         }
         sync_fn(host, &repos, req.cursor.as_deref())
+    }
+
+    fn plan_action(
+        &self,
+        host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+    ) -> Result<smithagents_plugin_protocol::ActionPlan, PluginError> {
+        actions::plan(host, &req)
+    }
+
+    fn complete_action(
+        &self,
+        _host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+        _plan: smithagents_plugin_protocol::ActionPlan,
+        responses: Vec<smithagents_plugin_protocol::HttpResponse>,
+    ) -> Result<smithagents_plugin_protocol::ActionOutcome, PluginError> {
+        actions::complete(&req, &responses)
     }
 }
 

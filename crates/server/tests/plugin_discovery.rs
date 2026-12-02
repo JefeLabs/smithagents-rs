@@ -838,3 +838,94 @@ fn no_plugin_folder_may_take_an_agent_provider_s_id() {
         assert_eq!(rejected[0].reason, "a built-in plugin has this id", "{id}");
     }
 }
+
+#[tokio::test]
+async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use smithagents_plugin_host::{
+        CallError, CallPurpose, HostServices, HttpPolicy, StaticSecrets,
+    };
+    use smithagents_plugin_protocol::{ActionRequest, PluginError, NO_ACTIONS};
+
+    // The packed fixture-wasm, whose manifest says contract 2, and the same
+    // component under a manifest of contract 1.
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("installed");
+    install_fixture(&installed, "fixture-wasm", "fixture-wasm");
+    let older = install_fixture(&installed, "fixture-wasm", "fixture-one");
+    let manifest = older.join("plugin.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains("contract = 2\n"), "{text}");
+    fs::write(
+        &manifest,
+        text.replacen("contract = 2\n", "contract = 1\n", 1),
+    )
+    .unwrap();
+    let (found, rejected) = discover(None, &installed);
+    assert!(rejected.is_empty(), "{rejected:?}");
+    let contracts: Vec<_> = found
+        .iter()
+        .map(|d| (d.manifest().id.to_string(), d.manifest().contract))
+        .collect();
+    assert_eq!(
+        contracts,
+        [
+            ("fixture-one".to_string(), 1),
+            ("fixture-wasm".to_string(), 2)
+        ]
+    );
+
+    let engine = WasmEngine::new(None).unwrap();
+    let refuse = ActionRequest {
+        action: "refuse".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({}),
+    };
+    let mut answers = Vec::new();
+    for d in &found {
+        let runtime = load_runtime(d, Some(&engine)).await.unwrap();
+        let secrets = Arc::new(StaticSecrets(Default::default()));
+        let services = HostServices::new(d.manifest(), secrets, HttpPolicy::default()).unwrap();
+        let call = Arc::new(services).begin_call(CallPurpose::Plan);
+        answers.push(runtime.plan_action(call, refuse.clone()).await);
+    }
+    // Contract 1: no actions, and nothing called.
+    assert_eq!(
+        answers[0],
+        Err(CallError::Contract {
+            message: NO_ACTIONS.into()
+        })
+    );
+    // Contract 2: the plugin's own answer.
+    assert_eq!(
+        answers[1],
+        Err(CallError::Plugin(PluginError::Refused {
+            message: "the fixture refuses".into()
+        }))
+    );
+}
+
+#[test]
+fn an_installed_plugin_whose_action_runs_a_command_is_refused() {
+    const ACTION: &str = "[[commands]]\nname = \"work\"\nlabel = \"Work\"\n\
+                          [[resources]]\nkind = \"effort\"\nlabel = \"Efforts\"\ninterval_secs = 300\n\
+                          [[actions]]\nid = \"finish\"\nlabel = \"Finish\"\neffect = \"local\"\n\
+                          applies_to = { resource = \"effort\", scope = \"row\" }\n\
+                          [actions.command]\nname = \"work\"\nargs = [\"finish\"]\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = plain_plugin(tmp.path(), "work", ACTION);
+    assert_eq!(
+        reason_for(tmp.path(), &dir),
+        "an installed plugin's action cannot be fulfilled by a command"
+    );
+    // A built-in one is found.
+    let builtin = tempfile::tempdir().unwrap();
+    plain_plugin(builtin.path(), "work", ACTION);
+    let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found[0].manifest().id.as_ref(), "work");
+}

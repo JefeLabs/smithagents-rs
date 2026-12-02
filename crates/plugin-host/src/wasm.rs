@@ -12,10 +12,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use smithagents_plugin_protocol::{
-    Auth, ContractError, HostMode, HttpError, HttpMethod, HttpRequest, HttpResponse, Item,
-    LogLevel, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, ContractError, HostMode, HttpError, HttpMethod,
+    HttpRequest, HttpResponse, Item, LogLevel, PluginError, SyncPage, SyncRequest,
+    MAX_PLAN_DETAILS, MAX_PLAN_HEADERS, MAX_PLAN_REQUESTS,
 };
 use wasmtime::component::{Component, HasData, HasSelf, Linker, ResourceTable};
 use wasmtime::{
@@ -23,7 +24,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::runtime::{CallError, LoadError, PluginRuntime};
+use crate::runtime::{no_actions, CallError, LoadError, PluginRuntime};
 use crate::services::CallHandle;
 
 mod bindings {
@@ -37,6 +38,25 @@ mod bindings {
 
 use bindings::smithagents::plugin::{host, types as wit};
 use bindings::PluginPre;
+
+/// Contract 2's world, `plugin-v2`: the same imports, and the two action
+/// exports beside `sync`. Its `types` and `host` are the first world's, so
+/// one linker and one host implementation serve both.
+mod bindings_v2 {
+    wasmtime::component::bindgen!({
+        path: "../plugin-protocol/wit/plugin.wit",
+        world: "plugin-v2",
+        imports: { default: async },
+        exports: { default: async },
+        with: {
+            "smithagents:plugin/types": super::bindings::smithagents::plugin::types,
+            "smithagents:plugin/host": super::bindings::smithagents::plugin::host,
+        },
+    });
+}
+
+use bindings_v2::smithagents::plugin::actions as wit_actions;
+use bindings_v2::PluginV2Pre;
 
 /// How often the epoch advances. The CPU budget is counted in these ticks.
 const TICK: Duration = Duration::from_millis(100);
@@ -144,6 +164,9 @@ pub struct WasmRuntime {
     engine: Engine,
     pre: PluginPre<State>,
     limits: WasmLimits,
+    /// The component bound to contract 2's world, for the action calls;
+    /// `None` when it was loaded for contract 1 ([`WasmRuntime::load`]).
+    actions: Option<PluginV2Pre<State>>,
 }
 
 impl WasmRuntime {
@@ -175,6 +198,7 @@ impl WasmRuntime {
             engine,
             pre,
             limits,
+            actions: None,
         };
 
         let mut store = runtime.store(None);
@@ -186,6 +210,43 @@ impl WasmRuntime {
         .map_err(|_| invalid("instantiation timed out".into()))?
         .map_err(|e| invalid(format!("cannot instantiate: {}", describe(&e))))?;
         Ok(runtime)
+    }
+
+    /// Loads `component` as [`WasmRuntime::load`] does, bound also to
+    /// contract 2's world `plugin-v2`, so that it plans actions and reads
+    /// their answers. For a plugin whose manifest says `contract = 2` or
+    /// later.
+    ///
+    /// # Errors
+    ///
+    /// As [`WasmRuntime::load`]'s, and [`LoadError::Invalid`] when the
+    /// component does not export `plan-action` and `complete-action`.
+    pub async fn load_with_actions(
+        engine: &WasmEngine,
+        component: &Path,
+        limits: WasmLimits,
+    ) -> Result<WasmRuntime, LoadError> {
+        let mut runtime = WasmRuntime::load(engine, component, limits).await?;
+        let actions = PluginV2Pre::new(runtime.pre.instance_pre().clone()).map_err(|e| {
+            invalid(format!(
+                "a component of contract 2 must export plan-action and complete-action: {}",
+                describe(&e)
+            ))
+        })?;
+        runtime.actions = Some(actions);
+        Ok(runtime)
+    }
+
+    /// Runs `run` within the call timeout; dropping it on a timeout drops
+    /// its store and instance.
+    async fn within<T>(
+        &self,
+        run: impl std::future::Future<Output = wasmtime::Result<T>>,
+    ) -> Result<T, CallError> {
+        tokio::time::timeout(self.limits.call_timeout, run)
+            .await
+            .map_err(|_| CallError::Timeout)?
+            .map_err(|err| call_error(&err))
     }
 
     /// A fresh store for one call: the memory limit and the CPU budget.
@@ -263,6 +324,62 @@ impl PluginRuntime for WasmRuntime {
         };
         page.validate()?;
         Ok(page)
+    }
+
+    async fn plan_action(
+        &self,
+        call: CallHandle,
+        req: ActionRequest,
+    ) -> Result<ActionPlan, CallError> {
+        // Loaded for contract 1: nothing is instantiated, nothing is called.
+        let Some(actions) = &self.actions else {
+            return Err(no_actions());
+        };
+        let req = action_request_to_wit(req);
+        let run = async {
+            let mut store = self.store(Some(call));
+            let plugin = actions.instantiate_async(&mut store).await?;
+            plugin.call_plan_action(&mut store, &req).await
+        };
+        let plan = self
+            .within(run)
+            .await?
+            .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
+        let plan = plan_from_wit(plan)?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    async fn complete_action(
+        &self,
+        call: CallHandle,
+        req: ActionRequest,
+        plan: ActionPlan,
+        responses: Vec<HttpResponse>,
+    ) -> Result<ActionOutcome, CallError> {
+        let Some(actions) = &self.actions else {
+            return Err(no_actions());
+        };
+        let req = action_request_to_wit(req);
+        let plan = plan_to_wit(plan);
+        let responses: Vec<wit::HttpResponse> =
+            responses.into_iter().map(response_to_wit).collect();
+        let run = async {
+            let mut store = self.store(Some(call));
+            let plugin = actions.instantiate_async(&mut store).await?;
+            plugin
+                .call_complete_action(&mut store, &req, &plan, &responses)
+                .await
+        };
+        let outcome = self
+            .within(run)
+            .await?
+            .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
+        Ok(ActionOutcome {
+            message: outcome.message,
+            url: outcome.url,
+            sync: outcome.sync,
+        })
     }
 }
 
@@ -563,6 +680,102 @@ fn log_level_from_wit(level: wit::LogLevel) -> LogLevel {
     }
 }
 
+/// An action's request as the guest reads it: JSON as text, a time as
+/// RFC 3339, as the guest adapter writes them.
+fn action_request_to_wit(req: ActionRequest) -> wit_actions::ActionRequest {
+    wit_actions::ActionRequest {
+        action: req.action,
+        resource: req.resource,
+        target: req.target.map(|item| wit::Item {
+            id: item.id,
+            title: item.title,
+            url: item.url,
+            updated_at: item
+                .updated_at
+                .map(|t| t.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            version: item.version,
+            fields: item.fields.to_string(),
+        }),
+        inputs: req.inputs.to_string(),
+        settings: req.settings.to_string(),
+    }
+}
+
+/// The guest's plan as the contract's. Nothing in it is parsed, but its
+/// counts are checked before it is converted, as a page's are; the rest of
+/// [`ActionPlan::validate`] follows.
+fn plan_from_wit(plan: wit_actions::ActionPlan) -> Result<ActionPlan, CallError> {
+    if !(1..=MAX_PLAN_REQUESTS).contains(&plan.requests.len()) {
+        return Err(ContractError::PlanRequests(plan.requests.len()).into());
+    }
+    if plan.details.len() > MAX_PLAN_DETAILS {
+        return Err(ContractError::TooManyPlanDetails(plan.details.len()).into());
+    }
+    if let Some(r) = plan
+        .requests
+        .iter()
+        .find(|r| r.headers.len() > MAX_PLAN_HEADERS)
+    {
+        return Err(ContractError::TooManyPlanHeaders(r.headers.len()).into());
+    }
+    Ok(ActionPlan {
+        summary: plan.summary,
+        details: plan.details,
+        requests: plan.requests.into_iter().map(request_from_wit).collect(),
+        source_version: plan.source_version,
+    })
+}
+
+/// A plan as the guest reads it, for `complete-action`.
+fn plan_to_wit(plan: ActionPlan) -> wit_actions::ActionPlan {
+    wit_actions::ActionPlan {
+        summary: plan.summary,
+        details: plan.details,
+        requests: plan.requests.into_iter().map(request_to_wit).collect(),
+        source_version: plan.source_version,
+    }
+}
+
+fn request_to_wit(req: HttpRequest) -> wit::HttpRequest {
+    wit::HttpRequest {
+        method: match req.method {
+            HttpMethod::Get => wit::HttpMethod::Get,
+            HttpMethod::Head => wit::HttpMethod::Head,
+            HttpMethod::Post => wit::HttpMethod::Post,
+            HttpMethod::Put => wit::HttpMethod::Put,
+            HttpMethod::Patch => wit::HttpMethod::Patch,
+            HttpMethod::Delete => wit::HttpMethod::Delete,
+        },
+        url: req.url,
+        headers: req.headers,
+        body: req.body,
+        auth: req.auth.map(|auth| match auth {
+            Auth::Bearer { secret } => wit::Auth::Bearer(secret),
+            Auth::Basic {
+                user_secret,
+                password_secret,
+            } => wit::Auth::Basic((user_secret, password_secret)),
+            Auth::Header { name, secret } => wit::Auth::Header((name, secret)),
+        }),
+    }
+}
+
+fn action_error_from_wit(err: wit_actions::ActionError) -> PluginError {
+    use wit_actions::ActionError as E;
+    match err {
+        E::Auth(message) => PluginError::Auth { message },
+        E::RateLimited((retry_after_secs, message)) => PluginError::RateLimited {
+            retry_after_secs,
+            message,
+        },
+        E::Settings(message) => PluginError::Settings { message },
+        E::Http(message) => PluginError::Http { message },
+        E::Other(message) => PluginError::Other { message },
+        E::Refused(message) => PluginError::Refused { message },
+        E::Conflict(message) => PluginError::Conflict { message },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{SecondsFormat, TimeZone};
@@ -687,5 +900,35 @@ mod tests {
         assert_eq!(ticks(Duration::from_secs(10)), 100);
         assert_eq!(ticks(Duration::from_millis(450)), 5);
         assert_eq!(ticks(Duration::ZERO), 1);
+    }
+
+    fn wit_plan(requests: usize, details: usize, headers: usize) -> wit_actions::ActionPlan {
+        let request = wit::HttpRequest {
+            method: wit::HttpMethod::Get,
+            url: "https://fixture.invalid/".into(),
+            headers: vec![("x-fixture".into(), "v".into()); headers],
+            body: None,
+            auth: None,
+        };
+        wit_actions::ActionPlan {
+            summary: "Read".into(),
+            details: vec!["d".into(); details],
+            requests: vec![request; requests],
+            source_version: None,
+        }
+    }
+
+    #[test]
+    fn a_plans_counts_are_checked_before_it_is_converted() {
+        let refused = |plan, err: ContractError| {
+            assert_eq!(plan_from_wit(plan).unwrap_err(), CallError::from(err));
+        };
+        refused(wit_plan(0, 0, 0), ContractError::PlanRequests(0));
+        refused(wit_plan(11, 0, 0), ContractError::PlanRequests(11));
+        refused(wit_plan(1, 21, 0), ContractError::TooManyPlanDetails(21));
+        refused(wit_plan(1, 0, 33), ContractError::TooManyPlanHeaders(33));
+        let plan = plan_from_wit(wit_plan(10, 20, 32)).unwrap();
+        assert_eq!(plan.requests.len(), 10);
+        assert!(plan.validate().is_ok());
     }
 }

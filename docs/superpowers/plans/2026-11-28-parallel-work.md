@@ -29,20 +29,21 @@ Last updated 2026-11-29.
 | B2 | runtime providers | not started. Planned providers: Coder, RunPod, Thunder Compute, and a container on this computer (the daemon inside it: a runtime of its own). Whatever a provider creates is reached over SSH, so what B1 builds (install, recovery, the data path) applies to each | | | | B1 and A2; a build slot |
 | B4 | agent isolation | not started. The strategy a runtime's daemon runs an agent with, one of three: folder, worktree or container. Folder and worktree exist today (which one follows from whether the repository has source control); the part makes the strategy a choice and builds the container one, with the daemon outside it: still one runtime. A container assumes source control: its changes are delivered as a pull request | | | | B1; a build slot |
 | B3 | a Workspace and its runtimes | designed 2026-11-30 (`specs/2026-11-30-workspace-runtimes-design.md`), moved forward after the owner said the built screens misrepresent a Workspace (it is the grouping made in the app and never runs somewhere: its runtimes do, each a destination where a daemon runs and manages its agents). Four plans; the first, the words, the model and the file with one runtime per Workspace still (`plans/2026-11-30-workspace-runtimes-words-model-file.md`), is merged into `main`, 2026-11-30: the list's file holds each Workspace's runtimes (and keeps what a newer or an older app wrote), runtimes have names, the Workspaces page shows a Workspace's card with its runtime's own row and menu, the open Workspace can be renamed, and nothing on screen, in the guides or in the daemon's sentences says a Workspace runs somewhere; two vocabulary tests hold the words. Next on this chain: the screens of B1's third plan, planned again as "add a runtime on another machine" (thirteen tasks), then the second plan (several runtimes in a Workspace, one shown at a time) | `feat/workspace-runtimes` | `.worktrees/workspace-runtimes` | `smithagents-rs-51` | five questions for the owner at the design's end, each with a decision taken meanwhile |
-| D3 to D7, A3 | see the roadmap | not started | | | | the part before each; a build slot |
+| D3 | plugin actions | the first of its two plans, the daemon's side (`plans/2026-11-30-plugin-actions.md`; the guide is "Actions" in `docs/plugins.md`), is merged into `main`, 2026-12-02: a plugin's manifest declares `[[actions]]`; contract version 2 lets a plugin's code plan an action and read its answers; the daemon shows the plan with a digest and sends it itself, only after an approval that names that digest, masking the credential in every answer an action reads; a local action runs a built-in plugin's command; runs are stored (migration `0009`), listed, approved and cancelled through seven routes with their event (`PROTOCOL` 8); a proposal expires after 24 hours and a restart sends nothing again; GitHub has `comment` and `set_state`. No app screen shows a run yet. Next: its second plan, the app's side | (merged) | `.worktrees/plugin-tools-app` | `smithagents-rs-51` | a build slot |
+| D4 to D7, A3 | see the roadmap | not started | | | | the part before each; a build slot |
 
 Branch and worktree names are reserved, not made: make them when the work
 starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** D3's build (plugin actions, the daemon's side, on
-  `feat/plugin-actions`) and B1's screens ("add a runtime on another
-  machine", on `feat/remote-runtimes`); E1's third plan, the program of an
-  agent, is next to be planned. A1 and D2 have merged, and so have the
-  machine side of B1's third plan, B3's first plan and E1's first two
-  plans. They touch different parts of the code (below); each edits the
-  app's shell only where its task says.
+- **Now:** B1's screens ("add a runtime on another machine", on
+  `feat/remote-runtimes`) and E1's third part (the program of an agent and
+  the programs' status, on `feat/agent-program-seam`); B3's second plan is
+  planned and waits for B1's screens. A1 and D2 have merged, and so have
+  the machine side of B1's third plan, B3's first plan, E1's first two
+  plans and D3's first plan. They touch different parts of the code
+  (below); each edits the app's shell only where its task says.
 - **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
   `from_command`; the limits are in `main` with their own Settings section.
   A branch cut before either rebases onto `main` before its next task.

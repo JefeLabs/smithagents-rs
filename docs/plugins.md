@@ -25,7 +25,7 @@ A plugin may be in several categories, or in none (the
 Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [the manifest](#the-manifest),
 [typed fields, roles and shapes](#typed-fields-roles-and-shapes),
-[views and filters](#views-and-filters), [icons](#icons),
+[views and filters](#views-and-filters), [actions](#actions), [icons](#icons),
 [in the app](#in-the-app), [HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
 [agent providers](#agent-providers),
 [host modes and discovery](#host-modes-and-discovery),
@@ -53,14 +53,18 @@ for the resource's `interval_secs` before the next run.
 A resource may declare its items' fields with types, so that the daemon can
 check them, sort and filter by them, and a plugin may put **tools** on the
 app's icon rail, each opening a **view** of one resource. All of this is
-declared in the manifest and read by the daemon only: the contract stays at
-version 1, and a plugin's code returns the same `Item`s as before.
+declared in the manifest and read by the daemon only: a plugin of contract 1
+can declare it, and its code returns the same `Item`s as before.
 
 A plugin never touches the network, the disk or a secret directly. Its only
 line to the world is the host's `http` function. The host checks every request
 against the manifest and the HTTP policy, attaches the secret itself, and
 returns the response. The plugin only names a secret (`Auth::Bearer { secret:
-"token" }`); it never sees the value.
+"token" }`), and the host never hands it the value. During an action, every
+answer the host hands a plugin has what the host added for the credential
+masked. A sync's answer is handed on as it came, so a service that echoes the
+value in an answer to a sync's request hands it to the plugin
+([actions](#actions) says why).
 
 ## The contract
 
@@ -69,6 +73,14 @@ Rust plugins implement one trait from `smithagents-plugin-protocol`:
 ```rust
 pub trait Plugin: Send + Sync {
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError>;
+
+    // Contract 2, for an action the plugin's code fulfils. Both have a
+    // default body, which answers PluginError::Other with the message
+    // "this plugin carries out no actions" (NO_ACTIONS).
+    fn plan_action(&self, host: &dyn HostApi, req: ActionRequest)
+        -> Result<ActionPlan, PluginError>;
+    fn complete_action(&self, host: &dyn HostApi, req: ActionRequest, plan: ActionPlan,
+                       responses: Vec<HttpResponse>) -> Result<ActionOutcome, PluginError>;
 }
 
 pub trait HostApi {
@@ -124,9 +136,74 @@ of that time and the resource's interval), `Settings` (the settings are wrong;
 the plugin waits for new ones), `Http` and `Other` (the run fails and is
 retried with a back-off that starts at 30 seconds, doubles, and stops at 30
 minutes).
+`Refused` and `Conflict` are an action's (below); from a sync they are
+retried like `Other`.
 
 A plugin that panics or does not answer within 60 seconds is stopped; see
 [host modes](#host-modes-and-discovery) for what that means in each mode.
+
+**Contract 2: actions fulfilled by code.** An action declared without a
+command binding ([actions](#actions)) is fulfilled by the plugin's code,
+through two more calls. Contract 2 is needed only for such an action, and a
+plugin built for it declares `contract = 2`. The two methods have default
+bodies, so a plugin of contract 1 builds and syncs as before. The host
+makes these calls in every mode ([host modes](#host-modes-and-discovery)),
+and the daemon plans, proposes, approves and carries out a run of such an
+action ([runs and approval](#actions)), through the routes of
+[the API](#the-api).
+
+- `plan_action` gets an `ActionRequest`: `action` (the action's id),
+  `resource` (the kind its target belongs to, when it has one), `target`
+  (the record as the daemon stores it, when it has one), `inputs` (checked
+  against the action's declarations) and `settings` (as a sync gets them).
+  It answers an `ActionPlan`: a `summary` a person approves (not blank, at
+  most 4 KiB), `details` (at most 20, each at most 4 KiB), the `requests`
+  to send once the run is approved (1 to 10, each URL at most 4 KiB, each
+  with at most 32 headers of at most 8 KiB together, names and values,
+  their bodies at most 1 MiB together, each naming its secret by key as
+  during a sync), and a `source_version` (at most 4 KiB) for what the
+  plugin saw of the target. A plan that breaks a limit is refused
+  (`ActionPlan::validate`). Each request must also pass the rules a sync's
+  request does (a host the manifest declares, `https` on port 443, no
+  header a plugin may not set), and may not set the header its credential
+  fills; a run whose plan holds a request that
+  breaks them fails when it is planned (`request <n> of <m> could not be
+  sent: …`), and nothing is sent. Two plans send the same when their
+  requests (method, URL, headers, body, `auth`) and `source_version` are
+  equal; headers are compared in order, so a plugin that builds them from
+  a map should give them in a fixed order. A summary or a detail alone
+  does not change that (`ActionPlan::sends_the_same`). Put what a plan was
+  made from in a detail (`#12 is open now.`): a plan asked for again that
+  differs only in `source_version` is a conflict whose requests may look
+  the same, and the detail is what shows the owner what changed.
+- `complete_action` gets the request, the plan and the answers to the
+  plan's requests, in order. It answers an `ActionOutcome`: a `message`, a
+  `url` that is shown only when it is an absolute `http` or `https` address
+  of at most 4 KiB with no user name or password, which would make it read
+  as one host and lead to another (`ActionOutcome::web_url`), and `sync`,
+  the resource kinds the run changed. Once every answer was 2xx the
+  service accepted the plan: a completion must not answer an error for a
+  2xx it did not expect, since a run that read `failed` after its write
+  was done would invite sending it a second time. It is not called when
+  the daemon has no answer to give it for a request it handed over (a
+  redirect, no answer, or an answer too large to read): the run then
+  fails with the daemon's own sentence ([actions](#actions)).
+- During either call a plugin may only read, as during a sync: what
+  changes anything is in the plan, for the daemon to send once approved.
+  Unlike a sync's, each answer to such a read is masked as an answer to
+  the daemon's send is, and the read may not set `Accept-Encoding`
+  ([actions](#actions)).
+- Two errors are an action's: `Refused` (the service or the plugin will
+  not do it as asked, such as a comment on a locked issue) and `Conflict`
+  (what the action was planned on changed, such as an issue closed
+  meanwhile).
+- A WebAssembly plugin built with `export_wasm_plugin!` is a component of
+  the world `plugin-v2` in `wit/plugin.wit`, which adds an interface
+  `actions` and the two exports (`plan-action`, `complete-action`) beside
+  the contract-1 world `plugin`, which is unchanged. It exports `sync` as a
+  contract-1 component does, so a host that binds `plugin` still syncs it.
+  A native plugin's entry symbol is unchanged: the envelope gains two calls
+  and two replies.
 
 ## The manifest
 
@@ -569,6 +646,455 @@ filterable: sent for the GitHub plugin's `issue`, they answer 400
 - In a manifest the same filter is written in TOML:
   `where = { status = ["open"], updated_at = { newer_than = "30d" } }`.
 
+## Actions
+
+An action is something a plugin can do beyond listing records: to one
+record, to several, to a resource as a whole, or of its own. Its
+declaration says what it does, what it applies to and what it takes,
+whatever fulfils it:
+
+```toml
+[[actions]]
+id = "comment"                # ^[a-z][a-z0-9_-]{0,31}$; its full address is "github:comment"
+label = "Comment"
+effect = "remote"             # or "local"
+applies_to = { resource = "issue", scope = "row" }
+inputs = [
+  { key = "body", label = "Comment", type = "text", multiline = true, required = true },
+]
+```
+
+- **`effect`**: `remote` changes something outside this computer, in a
+  service; `local` changes this computer only, such as a worktree or a
+  process.
+- **`applies_to`**: `resource` is a resource kind of the manifest, or a
+  list of them (`resource = ["issue", "pull_request"]`, for an action that
+  works the same on both), 1 to 16, each once. `scope` is `row` (one
+  record at a time), `selection` (1 to 50 records at once, each to be a
+  run of its own) or `resource` (the list as a whole, no record). An
+  action without `applies_to` is the plugin's own, for the toolbar of its
+  tools once the app offers actions.
+- **`inputs`** are what a person gives the action, at most 16, for the app
+  to draw as it draws settings. Each has a `key` in a field key's form
+  (`^[a-z][a-z0-9_]{0,63}$`, once in the action), a `label` and a field
+  `type` other than `ref`. `required = true` refuses a run without a value
+  (absent, null, a text of nothing but white space and
+  [hidden characters](#the-manifest), as a plan's summary, or an empty
+  list); a text with content is kept as given, its spaces included. A
+  `text` input is one line unless `multiline = true`, which only a `text`
+  may have. An `enum` input lists its `values`, 1 to 64, each value and
+  label as a field's and once, with no `tone` or `category`. A `text`
+  input may take its choices from the records of a resource of the
+  manifest: `options_from = { resource = "area" }`. The records an action
+  applies to reach it without being inputs.
+- A plugin declares at most 32 actions. An action's full address is
+  `<plugin id>:<action id>`, so never change an action's id once it has
+  shipped.
+
+**What a run is given** is checked against the inputs: only declared
+keys; each required one with a value; a `text` at most 65,536 bytes, with
+no line break (`\n`, `\r`, U+0085, U+2028 or U+2029) unless it is
+multiline; a `number` finite; a `bool` true or false; a `datetime` an
+RFC 3339 string; an `enum` one of its listed values; `tags` at most 50 of
+at most 128 characters; a `link` an absolute `http` or `https` URL of at
+most 4 KiB, as an item's `url`; all of them together at most 256 KiB as
+compact JSON. A refusal names a declared input at most
+(`input "body" is required`), never a value or a key the caller sent
+(`an input is not one this action takes`).
+
+For no value, leave an optional input out or give null; an empty text is
+a text, and is no value to a placeholder. An empty value of any other
+kind is checked as that kind: `""` is no number, date, link or listed
+value, so it is refused, and `[]` is a `tags` value.
+
+**What fulfils it.** The plugin's own code, or one of its commands:
+
+- *Its code*: an action without a binding, which needs contract 2: under
+  contract 1, such an action refuses the manifest. The plugin's code plans
+  it and reads its answers through contract 2's two calls (`plan_action`
+  and `complete_action`, see [the contract](#the-contract)): the daemon
+  asks for a plan when a run starts and again before it sends an approved
+  one, and for the completion once it has sent.
+- *A command* (built-in plugins only): `[actions.command]` binds the
+  action to one of the manifest's `[[commands]]`, under contract 1 too. A
+  `local` action must be fulfilled this way, since plugin code has no way
+  to touch this computer.
+
+```toml
+[actions.command]
+name = "work"                 # one of the manifest's [[commands]]
+args = ["finish", "--area", "{row.area}", ["--task", "{row.task}"], "--json"]
+cwd = "{row.project_root}"    # an absolute path, or one placeholder whose value is one; left out: the daemon's home
+timeout_secs = 600            # 1 to 1800; 60 when left out
+refused_exit = [2]            # exit codes that mean "refused", not "failed"
+output = "json"               # or "none", the default
+```
+
+- **Placeholders** are `{row.id}`, `{row.title}`, `{row.url}`,
+  `{row.updated_at}` (RFC 3339 in seconds, with `Z`), `{row.<key>}` of a
+  field every resource the action applies to declares, not a `tags` one,
+  and `{input.<key>}` of an input that is neither `tags` nor multiline: a
+  multiline value would refuse the run at its first line break. A `{row.…}`
+  placeholder needs a record, so an action of scope `row` or `selection`.
+- **A placeholder is always a whole argument**, replaced by exactly one
+  value: no shell, no splitting, no joining. An argument holding `{` or `}`
+  must be exactly one placeholder, so `"--area={row.area}"` is refused:
+  write `"--area", "{row.area}"`. A text value is given as it is, a number
+  as its JSON text (`7`, `1.5`), a bool as `true` or `false`; an empty
+  text, null, a list, an object or a member the record or the inputs do not
+  have is no value.
+- **A group**, an inner list, is left out whole when any placeholder in it
+  has no value. Outside a group, a placeholder without a value refuses the
+  run.
+- **Four refusals**, before anything runs, each naming the placeholder
+  and never its value: `{row.area} has no value`, `{row.area} begins with
+  "-", so it could be read as an option`, `{row.area} holds a NUL or a
+  line break`, and, for the directory, `{row.project_root} is not an
+  absolute path`.
+- **A negative number can never fill a placeholder**: it begins with `-`.
+- **`cwd`** is an absolute path of at most 1024 characters, or exactly one
+  placeholder (of the same kinds) whose value is one. A placeholder runs
+  the command in the folder the record gives or not at all: a value that
+  is missing (`{row.project_root} has no value`), that is not an absolute
+  path (`{row.project_root} is not an absolute path`) or that holds a NUL
+  or a line break refuses the run, and nothing runs. Only a binding
+  without `cwd` runs in the daemon's home.
+- **`args`** are at most 64 in all, each member of a group counted, since
+  each is one argument the program is handed; each word and each group
+  member is 1 to 512 characters with no
+  [hidden character](#the-manifest); no group is empty.
+- **`timeout_secs`** is 1 to 1800 seconds. **`refused_exit`** lists the
+  exit codes, each 1 to 255 and once, that mean the action was refused:
+  exit 0 is done, a code listed there refused, and any other code failed;
+  with **`output = "json"`** the command's output is read as one JSON
+  document, and its string `message` shown (see
+  [an action's command](#commands)).
+
+**Refusals.** Each rule above is checked when the manifest is read, and a
+manifest that breaks one is refused, as every other broken rule is
+([what refuses a manifest](#the-manifest)): the daemon's log names the
+rule (`plugin.toml is not valid: a local action must be fulfilled by a
+command`) and quotes nothing of the file. That covers an action id that is
+not valid or is declared twice; more than 32 actions; a label that is
+blank, too long or holds a hidden character; an `applies_to` that names no
+resource, one twice, more than 16 or one the manifest does not declare;
+more than 16 inputs; an input that is not valid; a local action without a
+command; an action fulfilled by its plugin's code under contract 1; a
+command that is not one of `[[commands]]`; and arguments, a directory, a
+timeout or exit codes that break the rules above.
+
+A daemon built before actions refuses any manifest with `[[actions]]`, a
+contract-1 one included, as `plugin.toml is not valid TOML for a plugin
+manifest (line <n>)` (an unknown key), not by its contract.
+
+**Runs and approval.** A run is one carrying-out of an action: on one
+record, on a resource as a whole, or of the plugin's own. A start names
+the records (one for `row`, 1 to 50 for `selection`, none for `resource`
+and for an action without `applies_to`), the resource they belong to (it
+may be left out when the action applies to one) and the inputs. It makes
+a run per record, all of one batch, answered in the order named. A run
+goes through these states:
+
+```text
+start, remote:   (plan) ──▶ proposed, awaits a decision     a first plan that fails ──▶ failed | refused
+start, local:    (plan) ──▶ proposed, approved at once (does not await a decision)
+proposed (awaits) ──approve, naming its plan_digest──▶ proposed, approved, waiting for one of its plugin's four places
+         ──place───▶ running ──▶ done | refused | failed | conflict (final: something was sent)
+                     running ──plan again differs──▶ conflict, awaiting a decision on the new plan (approve with the NEW digest, or cancel)
+                     running ──plan again refused or fails──▶ refused | failed (nothing sent)
+open and not running ──cancel──▶ cancelled;   awaiting a decision 24 hours ──▶ cancelled
+daemon start:    running ──▶ failed;  proposed and approved ──▶ cancelled
+no task carries it (a panic, a save that failed): running ──▶ failed;  proposed and approved ──▶ cancelled, within a minute
+open = proposed, running, or conflict that awaits a decision
+```
+
+- **A start is refused whole**, before anything is planned or stored,
+  when the plugin is turned off or cannot run, when its settings are not
+  valid, when the records or the resource do not fit the action (`this
+  action applies to one record`, `a record is named twice`, `name the
+  resource the records belong to`, …), when the inputs do not (`input
+  "body" is required`, or `input "area" names no stored record of its
+  resource` for an `options_from` input), when a record is not stored, or
+  when a run of the action on one of the records has not ended.
+- **Planning.** Each record is planned by the plugin's `plan_action`, four
+  at a time, during which the plugin may only read. Its plan is validated,
+  and each request is checked as the daemon's send would check it (where
+  it goes, its method, its headers, its body's size, the hosts of the
+  secret it names): a request the send would refuse fails the run
+  (`request <n> of <m> could not be sent: <the host's reason>`), so nobody
+  is asked to approve what cannot be sent. A plugin that refuses
+  (`Refused`) refuses the run with its own message; any other error fails
+  it with the error's text. `Auth` also makes the daemon forget the
+  plugin's cached secrets, and a call that timed out (dylib, in-process)
+  or crashed (dylib) stops the plugin until the daemon restarts, as a
+  sync's would. A run whose first plan fails or is refused is never
+  proposed: it holds no plan, and its record is free at once. An action
+  bound to a command is not planned by the plugin's code: its plan is the
+  command line its binding makes, and the plugin is not called
+  ([an action's command](#commands)). A local action's run is proposed and
+  approved in the same moment, since pressing it is the decision; only a
+  command line is ever approved so, never requests. Before each record's
+  plan the plugin is asked about again, as a sync asks between pages: once
+  it was turned off or stopped, the plugin is called no further, and each
+  record not yet planned is a run that `failed` with why (`the plugin was
+  turned off before the run started; nothing was sent`, `the plugin
+  stopped before the run started; nothing was sent`, or, when it is the
+  daemon that is stopping, `the daemon stopped before it ran; nothing was
+  sent`; `nothing was run` for an action bound to a command).
+- **What a proposal shows.** The plan's summary and each detail, as one
+  line of at most 200 characters. For each request: its method; its host,
+  with its port when that is not the scheme's default; its path with its
+  query; its headers, each value one line of at most 200 characters; the
+  credential it names, as the header the daemon fills (`Authorization` for
+  a bearer or a basic one) and the key of each secret, never a value; and
+  its body, as its first 8 KiB, line breaks kept and every other hidden
+  character a space, with its whole size in bytes. `hidden_characters`
+  says showing changed a header's value (what is shown of it is not what
+  is sent: a hidden character, white space collapsed or trimmed, or a cut)
+  or the body's text (a hidden character, or bytes that are not UTF-8). A
+  body cut at 8 KiB does not set it: its `size` is over 8192 exactly when
+  it was cut. A credential's header name is at most 256 bytes; a longer one
+  fails the run as a request the send would refuse. The record is shown
+  by its id, exactly as it is stored, and its title as one line.
+- **The digest.** Each plan shown has a `plan_digest`: SHA-256, in
+  lower-case hex, over the plan as shown followed by the plan as it will
+  be sent. Two plans that differ in anything shown, or in anything sent
+  and not shown (a header, the credential named, any byte of a body, what
+  the plugin saw of the record), differ in it. It is computed once, when
+  the plan is shown, and kept with it. An approval names the digest of the
+  plan its approver was shown, so it approves that plan and no other: a
+  second client, an approval repeated after a lost answer, or a plan that
+  changed meanwhile never sends a plan nobody saw.
+- **Approving.** A run is approved by naming the digest of the plan its
+  approver was shown, one run at a time or several runs of a batch at
+  once. Only a run that awaits a decision can be approved (`only a run
+  that awaits a decision can be approved: a proposed run not yet approved,
+  or a run in conflict that holds a new plan`), only with its plan's digest
+  exactly (`the plan is not the one shown: read the run again and approve
+  what it shows`, also when no digest is named), and only while its plugin
+  can run. A batch's approval names each run it approves with its digest
+  (`name each run to approve with its plan's digest` when it names none),
+  each of the batch (`a run named is not of this batch`), and approves
+  exactly those, all of them or none: a run named that is not of the batch
+  is refused first, wherever it is named; then each is checked in the
+  order named, and the first refusal is the answer, with nothing
+  approved. A run of the batch it does not name is never approved, a
+  conflict included. Of two approvals of one run at once, one wins and the
+  other is refused as not awaiting a decision. An approved run stays
+  `proposed`, with `approved_by` and `approved_at`, until a place is free;
+  so does a conflict approved again, its error cleared. One the daemon
+  stopped before it ran is cancelled at its next start (*when the daemon
+  stops*, below).
+- **Four places.** At most four runs of one plugin are carried out at
+  once; the others wait, first come first served, and can still be
+  cancelled. When a run's place comes, a run cancelled meanwhile goes no
+  further; one whose plugin was turned off is `cancelled` (`the plugin was
+  turned off before the run started; nothing was sent`), and one whose
+  plugin cannot run any more for another reason (stopped by a failure, no
+  longer loaded or allowed) is `cancelled` too (`the plugin stopped before
+  the run started; nothing was sent`). One whose place comes as the daemon
+  shuts down is left approved, for its next start to cancel. Else it is
+  `running`.
+- **The plan again.** The run's record is read again (gone: `failed`, `the
+  record is no longer stored; nothing was sent`), and the plugin plans the
+  run again with the settings as they are now, checked as the first plan
+  was. A plan that is refused or fails ends the run as a first plan's
+  would, nothing sent: `refused` with the plugin's message, or `failed`
+  with the error (settings that no longer validate, a request the send
+  would refuse, a contract broken, `Auth`, a timeout or a crash, with what
+  each does to the plugin). A plan that does not send the same (the same
+  requests and `source_version`; a summary or a detail that changed alone
+  is no conflict) makes the run a `conflict` that awaits a decision: it
+  holds the new plan as shown, with its new digest, its approval is
+  cleared, nothing is sent, and its error says so (`the plan changed since
+  it was approved; nothing was sent: approve the new plan or cancel`).
+  When the new plan is shown exactly as the approved one was, what differs
+  is sent and not shown (the `source_version`, a body past its first
+  8 KiB, a header's value past what is shown of it), and the error says
+  that instead: `the plan changed since it was approved, in what is not
+  shown here (what it was made from, or a part past what is shown);
+  nothing was sent: approve the new plan or cancel`.
+  Approve it with the new digest, or cancel it: the old digest approves
+  nothing. Last, while nothing has left, the plugin is asked about once
+  more: turned off or stopped meanwhile, the run is `failed` (`the plugin
+  was turned off or stopped before anything was sent; nothing was sent`);
+  when it is the daemon that is stopping, the run says that and never
+  that its plugin was turned off (`the daemon stopped while it ran;
+  nothing was sent`).
+- **What is sent is what was approved.** When the plan asked for again
+  sends the same, the daemon sends the requests of the plan that was
+  approved, as it was stored, byte for byte, in order, on its own send (the
+  only one that may write or carry a body), each checked again as it goes,
+  its credential added by the host as it leaves. It stops at the first
+  answer that is not 2xx. `requests_sent` counts the requests handed to the
+  service, answered or not: it is saved before each request is handed
+  over, and a request whose count cannot be saved is not sent (`request
+  <n> of <m> could not be sent: the daemon could not save the run before
+  sending it`). A request can end the sending four more ways, and after
+  each of the last three the service may have done something: look before
+  you start the action again.
+  - `request <n> of <m> could not be sent: <the host's reason>`: the host
+    refused it before anything left, such as a secret with no value
+    (`secret missing: token`); it is not counted.
+  - `request <n> of <m> got no answer (<reason>); it may have reached the
+    service`: it was handed over and no answer came (a timeout, or a
+    connection that broke).
+  - `the service answered request <n>, but its answer was too large to
+    read; it may have acted on the request`: an answer came, of more than
+    the daemon reads (5 MiB).
+  - `the service answered request <n> of <m> with status <status>, which
+    the daemon does not follow; request <n> was answered with a redirect,
+    so the service may have acted on it`: a redirect is never followed.
+    The request reached the service, and a redirect after a write often
+    means the write was done.
+
+  After a refusal at a request after the first, those before it were done
+  too. In none of these three is the plugin's completion called.
+- **The outcome.** Once every request was answered 2xx, or at the first
+  4xx or 5xx, the plugin's `complete_action` reads the answers so far
+  (reading only, as in a sync). After every answer was 2xx, its outcome
+  makes the run `done`, with its message (one line of at most 1 KiB, none
+  when blank) and its `url` when `ActionOutcome::web_url` gives one, kept
+  as a URL parser writes it out (percent-encoded, so no hidden or
+  direction-changing character is kept raw, and at most 4 KiB so); after
+  a 4xx or 5xx, it makes the run `failed`, `the service answered <status>
+  to request <n> of <m>`. Either way `Refused` makes the run `refused` with
+  its message, and `Conflict` a `conflict` that is final: something was
+  sent, so it awaits no decision and holds no record. `Auth` fails it and
+  makes the daemon forget the plugin's cached secrets; a timeout or a
+  crash fails it and stops the plugin as a sync's would; any other error
+  fails it with its text. Whatever the completion ends in but an outcome,
+  its error then says what was sent: `; its request had been handed to the
+  service` for a plan of one request, else `; <k> of <m> requests had been
+  handed to the service`, never cut (the words before it are). Every error
+  and message is one line of at most 1 KiB. What a service answered
+  reaches the run only as the plugin's completion words it: the daemon's
+  own sentences name a status, never an answer's body. And before anything
+  is given an answer to the send, the host replaces in its body and in
+  each of its headers' values what it added for the credential with
+  `[secret]`: the header's whole value, at any length, since it is the
+  credential itself; and the value after its first blank (the token or the
+  base64 alone after `Bearer` or `Basic`, and the token of a named header
+  whose secret is written with a scheme word, as `token <value>`), and
+  each secret's own value, each when it is 8 bytes or more. Every occurrence is found, overlapping ones included, and each run
+  of bytes they cover together becomes one `[secret]`. So a service that
+  echoes the credential in an answer during an action cannot put it in a
+  run, an event, the plugin's status or the log, even through a plan or a
+  completion that quotes the answer. A
+  part of the value or a secret on its own shorter than 8 bytes is not
+  masked (a short token only inside `Bearer <token>`): so short a text is
+  too likely to be ordinary. A named header whose value is very short
+  blanks that text wherever it occurs in the answer the completion reads.
+  The send asks for an answer that is not encoded
+  (`Accept-Encoding: identity`; a plan may not set that header itself),
+  and an answer whose `Content-Encoding` is anything but `identity` is
+  handed on with its headers and no body, since the host cannot see
+  inside it. A value the service gives back transformed (escaped, in
+  another case, a part of it, or the token in base64) is not recognised.
+  One rule holds for every answer: **every answer the host hands a plugin
+  during an action is masked; a sync's is not.** An answer to a plan's or
+  a completion's own read is treated as an answer to the send is (the
+  read's own `Accept-Encoding` refused and `identity` asked for, no
+  encoded body handed on, the same masks), so what a plugin puts in a
+  plan or in an outcome never holds the credential. A sync's answer is
+  handed on as it came, and its request is sent as the plugin made it: a
+  sync is older than actions, and a plugin written for contract 1 must be
+  given its read byte for byte. A short named header masked at any length
+  would blank ordinary text in a listing, and a body in an encoding the
+  plugin asked for could not be masked without being dropped. So a
+  service that echoes the credential in an answer to a sync's request
+  hands it to the plugin.
+- **Syncs asked for.** After any run that handed a request to the service,
+  or whose command started, whatever its ending, a sync of the run's
+  resource is asked for; after a plugin's completion makes a run
+  `done`, also of each resource the outcome's `sync` names that the plugin
+  declares (no more entries are read than it declares resources). Each
+  runs next, or right after a sync of it already running; a plugin held
+  for sign-in, settings or setup, or stopped, is asked for none, and shows
+  the change at its next sync.
+- **Log lines.** What a plugin logs during an action's calls is the
+  plugin's, cleaned and bounded as every plugin log line is (2 KiB a line,
+  100 lines a call). The daemon's own lines about a run name its id,
+  plugin, action and state, never its inputs, a body, a header's value, a
+  record's value, a plan's or an outcome's text, or a secret.
+- **One run at a time per action and record.** While a run of an action
+  on a record is open, a start of that action naming the record is
+  refused whole, before anything is planned: `a run of this action on one
+  of these records has not ended`. Other actions on the record are not
+  held by it. What is open is held again when the daemon restarts; a
+  conflict the plugin reported after something was sent is final and
+  holds nothing.
+- **Cancelling.** A run that is open and not running can be cancelled,
+  one approved and waiting for a place included; any other is `only a run
+  that has not started can be cancelled`. It
+  becomes `cancelled`, with no error, and its record is free. Cancelling a
+  batch cancels each of its runs that has not started and leaves the
+  others as they are. Cancelling sends nothing, so it names no digest.
+- **What is told.** Each change of a run's state, plan, approval or ending
+  is announced as `action_run_updated`, carrying the run without its
+  inputs, which only reading the one run gives; its `requests_sent` rises
+  without an event while it runs and is announced with its ending. A listing is newest first, at most 200 runs a page, and a page
+  can be short while runs remain: page on with `before` the last run
+  returned until a page comes back empty.
+- **What is kept.** Runs are kept, and nothing prunes them yet. A run that
+  has ended keeps what was shown, its inputs (which reading it still
+  gives) and, for a command, its whole line; only the request bodies it
+  would have sent are dropped.
+- **24 hours.** A run that awaits a decision (a proposal not yet
+  approved, or a conflict that holds a new plan) is `cancelled` once it
+  has waited 24 hours, counted from its proposal, or for a conflict from
+  the moment it became one: `not approved within 24 hours; nothing was
+  sent` (`…; nothing was run` for a command), and its record is free. The
+  daemon looks at its start and then once a minute; an approval that
+  comes after the 24 hours is refused (`not_approvable`) whether or not
+  that look has come to the run, which is cancelled there with the same
+  sentence. A run approved a moment before is left as it is, and so is a
+  run approved and waiting for a place, however long it waits.
+- **When the daemon stops.** The daemon does not exit for idleness while
+  a run is approved and has not ended, or while a start is still planning
+  its runs, but a signal still stops it.
+  Stopping, it starts no run that waits for a place, and waits up to 5
+  seconds for the runs that are `running`; one still running then is cut
+  off where it is, a command's whole process group with it. At its next
+  start, before anything else touches a run, each run it left is ended
+  and never carried out again: one that was `running` is `failed`, and its
+  sentence says what may have been done: `the daemon stopped while it ran;
+  nothing was sent` when no request had been handed over, else `the daemon
+  stopped while it ran; up to <k> of <m> requests had been handed to the
+  service`, `<k>` being its `requests_sent`, an upper bound (a request
+  counted may not have left); for a command, `the daemon stopped while it
+  ran; the command may have run part way`. One approved and not
+  started is `cancelled`, `the daemon stopped before it ran; nothing was
+  sent` (`…; nothing was run` for a command): an approval is for now, not
+  for whenever the daemon next starts. One that had started (a request
+  handed over, or its command) asks for a sync of its resource, so that
+  the first sync shows what it left. Nothing is sent or run again: look
+  before you start the action again. A run awaiting a decision is left as
+  it was, its 24 hours counted on.
+- **A run the daemon could not finish.** A run in flight (approved, or
+  `running`) that nothing in the daemon carries out any more, because the
+  task carrying it panicked, or could not read it or save how it went, is
+  ended without a restart: at once after a panic, else when the daemon
+  next looks, within a minute. One that was `running` is `failed`: `the
+  daemon could not finish this run; nothing was sent` when no request had
+  been handed over, else `the daemon could not finish this run; up to <k>
+  of <m> requests had been handed to the service`; for a command, `the
+  daemon could not finish this run; the command may have run part way`.
+  One approved and not started is `cancelled`: `the daemon could not
+  finish this run; nothing was sent` (`…; nothing was run` for a
+  command). Nothing is sent or run again, and one that had started asks
+  for a sync of its resource. Its record is free once that ending is
+  saved, and not before: while an ending cannot be saved, the stored run
+  is still open and holds its record, so that no second run starts beside
+  it.
+
+This build reads and checks the declaration, plans a run of an action its
+plugin's code fulfils or of one bound to a command, proposes it with its
+digest, approves it, carries it out and cancels it, through the routes
+of [the API](#the-api); a proposal is cancelled after 24 hours, and what a
+restart interrupted is ended. It does not yet offer a run in the app
+([not built yet](#not-built-yet)).
+
 ## Icons
 
 A plugin may have an icon, and each tool one of its own, in two forms:
@@ -925,12 +1451,13 @@ manifest, setting or environment variable relaxes them.
   `198.18.0.0/15` is allowed on purpose: fake-IP DNS proxies such as Clash and
   Surge answer from that range, and refusing it would break users behind them.
 - During a sync only `GET` and `HEAD` are allowed, and a request body is
-  refused. (Writes are not built yet.)
+  refused. (Only the daemon's send of an approved plan writes:
+  [actions](#actions).)
 - A plugin may not set `Authorization`, `Cookie`, `Host`, `Proxy-*`,
   `Connection`, `Content-Length`, `TE`, `Trailer`, `Transfer-Encoding`,
-  `Upgrade` or `Keep-Alive`, nor, during a sync, a method-override header
-  (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`). The
-  credential header comes only from `auth`.
+  `Upgrade` or `Keep-Alive`, nor, in any call and in the daemon's send, a
+  method-override header (`X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`). The credential header comes only from `auth`.
 - No OS proxy settings, no cookie store.
 - At most 50 requests per call; 30 seconds per request; response bodies at
   most 5 MiB; request bodies at most 1 MiB.
@@ -948,6 +1475,51 @@ Auth::Header { name: "X-Api-Key".into(), secret: "key".into() }
 
 The host checks that the secret is declared in the manifest and that the
 request goes to one of the secret's `hosts`, before it resolves the value.
+
+**Four kinds of call.** Contract 2 adds three to the sync, and what a
+request may do depends on the call it is made in:
+
+| Call | Methods | Request body | Headers refused besides the ones above |
+| --- | --- | --- | --- |
+| A sync | `GET`, `HEAD` | none | the method overrides |
+| A plan (`plan_action`) | `GET`, `HEAD` | none | the method overrides, `Accept-Encoding` |
+| A completion (`complete_action`) | `GET`, `HEAD` | none | the method overrides, `Accept-Encoding` |
+| The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL`, `Accept-Encoding` |
+
+A plugin's own calls only read: what changes anything goes in a plan, and
+only the daemon sends a plan, once a person has approved it through
+[the API](#the-api). The send has a handle of its own
+(`HostServices::begin_send`), the only one whose requests may write, and
+no call into a plugin takes it. The method overrides (`X-HTTP-Method-Override`,
+`X-HTTP-Method`, `X-Method-Override`) are refused in every call, since the
+method checked and shown would not be the one done. `X-Original-URL` and
+`X-Rewrite-URL`, which make some servers act on another path than the
+URL's, are refused in the send, so that the path a person approves is the
+one acted on. `Accept-Encoding` is refused in every request of an action
+(the send, and a plan's and a completion's own reads): the host sets it
+itself, to `identity`, so that an answer comes back as the host can mask
+it ([actions](#actions)). A sync may set it, and its answer is handed on
+as it came. A request of an action may not set the header its credential
+fills either (`a request may not set the x-api-key header that its
+credential fills`): the host's header would replace it, and what a plan
+shows would not be what is sent. In a sync the host's header replaces the
+plugin's, as it always did. Each is refused also spelled with `_` for
+`-` (`x_original_url`), which some servers read the same, as a plugin's
+header and as the header an `Auth::Header` fills, with the sentences the
+others have (`a plugin may not set the x-rewrite-url header`,
+`auth may not set the x-rewrite-url header`). Every other rule above holds
+in every call; the request budget (50) is per call, and so is the log's:
+what a plugin logs during an action's call is cleaned and bounded as a
+sync's lines are (100 lines of at most 2 KiB).
+
+`HostServices::check_request` makes every check of the send, resolving no
+secret and sending nothing, and answers where the request goes as a person
+is to be shown it: the host, with its port when that is not the scheme's
+default, and the path with its query. A refused request is
+`HttpError::Denied` with the send's reason. Three checks of the send are
+not made: the handle's request budget, the resolved secret (that it is
+found and is a valid header value), and the one made as the host's name is
+resolved, that every address it has is public.
 
 ## Secrets
 
@@ -1251,7 +1823,7 @@ runs `fake-vault get team/jira-token`.
   `needs_setup`, as any installed plugin with commands does; it is never
   listed in `providers`, and an entry that points at it resolves to
   `no plugin named ID provides secrets`.
-- **The contract stays 1.** The role and its binding are declarations the
+- **No newer contract is needed.** The role and its binding are declarations the
   host reads; no function and no type on the wire is added. A provider
   fulfilled by the plugin's own code needs a function in the contract, and
   so waits for a later contract version.
@@ -2186,7 +2758,8 @@ HTTPS through the host.
   stdin closed and stderr discarded, in a process group of their own that is
   killed on timeout or when the output is too long, and with every
   `SMITHAGENTS_*` variable removed from their environment (plugin secrets
-  among them).
+  among them). A command still running when the daemon stops, or when the
+  call that ran it is dropped, has its whole group killed too.
 - **Installed plugins.** `[[commands]]` and `from_command` are honoured for
   built-in plugins only. An installed plugin that declares a command shows
   `needs_setup`, because approving a third party's commands is not built yet.
@@ -2251,6 +2824,106 @@ before a run. Its commands are checked when its status is read instead (a
 check is trusted for 60 seconds): a missing or too old one makes its state
 `needs_setup`, naming the command, with the install hints. For such a plugin
 this is advice and holds nothing back.
+
+**An action's command.** An action bound to a command (`[actions.command]`,
+see [actions](#actions)) runs one of its built-in plugin's `[[commands]]`,
+found and run as every command above is: by its bare name in the lookup's
+folders, never through a shell, with stdin closed, stderr discarded, no
+`SMITHAGENTS_*` variable, the secrets its `env` names as variables and,
+last, `MISE_NOT_FOUND_AUTO_INSTALL=false` (see **Lookup**), in a process
+group of its own. The check before a run reads the command's version from
+`/`, while the run is in its `cwd`, where a mise shim may pick another
+version: one that is not installed fails the run, and is never installed
+by it.
+
+- **The command line** is made from the record and the inputs, with no call
+  into the plugin. Each placeholder is one whole argument, never split,
+  joined or read by a shell. A value that begins with `-`, a value that
+  holds a NUL or a line break, a placeholder without a value outside a
+  group, a `cwd` placeholder whose value is missing or not an absolute
+  path, and a line over its bound refuse the run before anything runs
+  (`{row.area} has no value`, `{row.project_root} is not an absolute
+  path`, `the command's arguments are over 256 KiB
+  together; nothing was run`, `the command's directory is over 4096 bytes;
+  nothing was run`). Only a leading ASCII hyphen, a NUL and a line break
+  are refused in a value: a command that reads another leading character
+  as the start of an option (another dash, or a response file's `@`) must
+  be declared to take the value after a `--` argument (`args = ["finish",
+  "--", "{row.area}"]`), since a binding cannot join a value to its option.
+  A command that expands `@file` anywhere in its arguments (tools built on
+  GNU's argument library do, after `--` too) cannot be given a record's
+  value safely, and no action should be bound to one.
+- **Where and how long.** It runs in its `cwd`, an absolute path: the one
+  the manifest writes, or the one its placeholder gives (a placeholder
+  that gives none, or a relative one, refuses the run: a command meant for
+  a record's folder never runs in another). Only a binding with no `cwd`
+  runs in the folder the plugin manager is given as the daemon's home
+  (`/` when it is given none). It runs for at most its `timeout_secs`, after which
+  its whole process group is killed (`the command did not finish in time`).
+  A folder that is not there, or is not a folder, is `failed`, `the command
+  could not be started`, and nothing runs.
+- **What is shown and approved** is the command line: the command's name,
+  each argument as one line of at most 512 characters, the directory as one
+  of at most 1024, and `hidden_characters` when showing changed any. Its
+  digest covers what is shown and the exact line that runs. A **local**
+  action's run is `proposed` and approved in the same moment (`approved_by`
+  and `approved_at` set, awaiting no decision), since pressing it is the
+  decision, and runs at once: until one of its plugin's four places frees,
+  it is answered `proposed` with `approved_at`. A **remote** one waits for
+  an approval of its command line, by its digest. When its place comes, its
+  line is made again from the record read again, and a line that differs
+  makes the run a `conflict` on the new line with its new digest, with
+  nothing run. What runs is the line that was approved, as it was stored.
+- **Nothing was run.** Where a run of requests says `nothing was sent`, a
+  command's run says `nothing was run`, its first clause the same: `the
+  plugin was turned off before the run started; nothing was run`, `the
+  plugin stopped before the run started; nothing was run`, `the record is
+  no longer stored; nothing was run`, `the daemon could not read the
+  record; nothing was run`, `the plan changed since it was approved;
+  nothing was run: approve the new plan or cancel` (and `the plan changed
+  since it was approved, in what is not shown here (what it was made from,
+  or a part past what is shown); nothing was run: approve the new plan or
+  cancel` when the new line is shown as the approved one was, as when an
+  argument differs past its first 512 characters), `the daemon could not
+  keep this run (<member> over its bound); nothing was run`, `the daemon
+  could not keep this plan; nothing was run` and `the daemon could not
+  finish this run; nothing was run`; and, turned off or stopped while its
+  secrets resolved, `the plugin was turned off or stopped before the
+  command ran; nothing was run`, or, when it is the daemon that is
+  stopping, `the daemon stopped while it ran; nothing was run`.
+- **Before it runs**, the command is checked afresh, not from the last
+  check a sync or a status read keeps for a minute (every command the
+  plugin declares is checked, and the result kept); not installed or too
+  old is `failed`, `needs <label> (<name>): <why>`. Then the secrets its
+  `env` names are resolved (one that does not resolve: `failed`, `the
+  command's secret <key> did not resolve`, never the secrets service's
+  sentence).
+- **How it ended.** Exit 0 is `done`, a code `refused_exit` lists is
+  `refused` (`the command refused (exit status 2)` when it gave no
+  message), and any other exit or a signal is `failed` (`the command failed
+  (exit status 1)`). At most 256 KiB of its output is read: more is
+  `failed`, `the command printed more than 256 KiB`, and its process group
+  is killed. Its output is read to its end, with `output = "none"` too: a
+  command that exits while a process it started still holds its output
+  open is waited for until that closes, and when its time runs out first
+  it is `failed`, `the command did not finish in time`, its process group
+  killed. With `output = "json"`, output that is one JSON document
+  holding a string `message` gives that message, as one line of at most
+  1 KiB: the outcome's message when done, the error when refused or failed.
+  Once the command started, whatever its ending (done, refused, failed, a
+  time-out or too much output), a sync of the run's resource is asked for,
+  since it may have changed what the plugin lists; never when it did not
+  start (its check, a secret, a folder that is not there).
+- **Secrets and the log.** Each secret value the command was given, of 8
+  bytes or more, is replaced by `[secret]` in its output, and again in the
+  message made from it (where a JSON writer may have escaped it, and once
+  its white space is collapsed, before it is cut to 1 KiB), so a command
+  that prints its token does not put it in a run, an event or the log.
+  Nothing of a run's arguments, its directory or its output is logged: the
+  daemon's lines name the run's id, plugin, action and state.
+- **Installed plugins** cannot have such an action: discovery refuses one
+  whose action is bound to a command (`an installed plugin's action cannot
+  be fulfilled by a command`).
 
 ## Agent providers
 
@@ -2491,6 +3164,20 @@ again from no cursor. Its stored items stay until its next complete listing
 reconciles them. Any other database error while reading a plugin's rows
 still stops the daemon at start.
 
+**A component's world.** A WebAssembly plugin is bound to the world its
+manifest's `contract` names: under `contract = 1` the world `plugin`,
+which only syncs; from `contract = 2` on the world `plugin-v2`, which also
+plans actions and reads their answers. A component loaded for contract 2
+must export `plan-action` and `complete-action` beside `sync`, or it is not
+loaded (state `load_failed`). A component built for contract 2 (with
+`export_wasm_plugin!`) still loads and syncs under a manifest of contract
+1, and any action call to it is then answered `this plugin carries out no
+actions` without calling it. A native plugin takes every call through the
+same entry symbol. An action call has a sync's limits and stop rules: the
+same call timeout and, for a component, the same CPU and memory budget;
+a native library whose call does not answer in time refuses every later
+call, sync or action, until the daemon restarts.
+
 ## The API
 
 The routes are on the daemon's loopback port and, for a daemon started with
@@ -2504,7 +3191,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
 | `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
-| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, and `views`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
+| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
 | `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
 | `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
@@ -2518,6 +3205,13 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 | `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
 | `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the daemon's machine, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
+| `POST /v1/plugins/{id}/actions/{action}/runs` with `{"resource", "targets", "inputs"}` | Starts a run of the [action](#actions) on each record named (one for an action that applies to no record): 200 and the batch, `{"id", "runs"}`, its runs in the order named and without their inputs. A remote run is `proposed` with `awaits_decision`, its plan and its `plan_digest`; a local one is `proposed` with `approved_at` until one of its plugin's four places is free. `resource` may be left out when the action applies to one; `inputs` is `{}` when left out. |
+| `GET /v1/action-runs?state=&plugin=&action=&resource=&target=&batch=&approved=&before=&limit=` | One page of runs, newest proposal first, without their inputs (below). |
+| `GET /v1/action-runs/{id}` | One run, with its `inputs`: the only answer that carries them. |
+| `POST /v1/action-runs/{id}/approve` with `{"plan_digest": "<hex>"}` | Approves the run, naming the digest of the plan its approver was shown: 200 and the run, `proposed` and approved until a place is free. |
+| `POST /v1/action-runs/{id}/cancel` | Cancels a run that has not started: 200 and the run, `cancelled`. It takes no body. |
+| `POST /v1/action-batches/{id}/approve` with `{"runs": [{"id", "plan_digest"}, ...]}` | Approves the runs of the batch it names, each with the digest of the plan shown, all of them or none: 200 and the batch, every run of it, newest proposal first. |
+| `POST /v1/action-batches/{id}/cancel` | Cancels each run of the batch that has not started and leaves the others: 200 and the batch. It takes no body. |
 
 **Listing items.** The items route takes:
 
@@ -2548,9 +3242,10 @@ A plugin's status carries `id`, `name`, `version`, `host`, `builtin`,
 `resources`, `icon`, `tools` (as `GET /v1/tools` gives them), `views` (those
 it declares, each sort filled in), `not_honoured` (what loaded but is not
 honoured, a sentence each: words the daemon does not know, then icon files
-it refused, then why an agent provider provides no agent program) and
+it refused, then why an agent provider provides no agent program),
 `provides` (its categories' words, in the order of the table at the top of
-this guide: `context`, `agent`, `secrets`; `[]` for none). Each resource
+this guide: `context`, `agent`, `secrets`; `[]` for none) and `actions`
+(those it declares, in the manifest's order; `[]` for none). Each resource
 has `kind`, `label`, `item_count`, `last_run_at`,
 `last_ok_at`, `next_due_at`, `last_error`, `syncing`, `shape` and `fields`
 (each with `key`, `label`, `type`, `role`, `sortable`, `filterable`, `values`,
@@ -2715,15 +3410,91 @@ Events on `/v1/events` include `plugin_updated` (a plugin's state, counts or
 syncs changed) and `resource_synced` (a run stored items: plugin, resource,
 counts). The status inside `plugin_updated` leaves out what the plugin
 declares, which does not change while the daemon runs: each resource's
-`shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured` and
-`provides`.
+`shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured`,
+`provides` and `actions`.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events.
 
+**Runs of actions.** The routes that start, read, approve and cancel the
+runs of a plugin's [actions](#actions):
+
+- **A run** carries `id`, `batch_id`, `plugin_id`, `action`, `label`,
+  `effect`, `resource`, `target` (`{"id", "title"}`, none for an action on
+  a resource or the plugin's own), `state` (`proposed`, `running`, `done`,
+  `refused`, `failed`, `conflict` or `cancelled`), `awaits_decision`,
+  `plan`, `plan_digest`, `proposed_by`, `proposed_at`, `approved_by`,
+  `approved_at`, `requests_sent`, `outcome` (`{"message", "url"}`),
+  `error`, `history` (each step's `kind` and `at`) and `updated_at`. A
+  `plan` is `{"kind": "requests", "summary", "details", "requests"}`, each
+  request with its `method`, `host`, `path`, `headers`, `credential` (the
+  header the daemon fills and the key of each secret, `{"header",
+  "secrets"}`, never a value), `body` (its first 8 KiB as `text` and its
+  whole `size`) and `hidden_characters`; or `{"kind": "command",
+  "program", "args", "cwd", "hidden_characters"}`. Only
+  `GET /v1/action-runs/{id}` carries the run's `inputs`: no listing, no
+  other answer and no event does.
+- **The listing's query.** Each part is optional: `state`; `plugin`;
+  `action`; `resource`, the resource a `target` belongs to; `target`, a
+  record's id (a record is named whole by `plugin`, `resource` and
+  `target` together); `batch`, a batch's id; `approved`,
+  `false` for the runs that await a decision and `true` for those with an
+  approval recorded; `limit`, 1 to 200 (50 when left out; others are
+  brought into that range); `before`, a run's id: the runs listed after
+  it. A page can be short while runs remain, so a client reads on with
+  `before` the last run returned until a page comes back empty: a short
+  page is not the end. Each value is at most 4 KiB once decoded, and each
+  part is given once; a part the listing does not know is passed over.
+- **Approving.** A run's approval names the digest of the plan shown,
+  `{"plan_digest": "<hex>"}`. A digest that is missing, `null` or not a
+  string, or a body that is not an object, names no plan: 409
+  `plan_changed`, and nothing is approved. A batch's approval names each
+  run with its digest; a body that does not, or names none, is 400
+  `bad_request`, `name each run to approve with its plan's digest`. An
+  approval sent again after its answer was lost answers 409
+  `not_approvable` and sends nothing more; to a run that became a
+  conflict meanwhile, 409 `plan_changed`.
+- **A client that gives up** after its request changes nothing: a start
+  still plans and stores its runs, holding their records, and an approval
+  is still recorded and carried out. A start is not idempotent: sent
+  again, it starts new runs. After an answer that was lost, list the runs
+  before starting again, since the first start's runs may be stored and a
+  local one may already have run.
+- **Refusals**, each a fixed sentence that quotes no value, id or body
+  the client sent: `plugin_not_found` (404), `action_not_found` (404,
+  `the plugin declares no such action`), `record_not_found` (404),
+  `action_run_not_found` (404, `no such action run`, also for a `before`
+  that names no run), `action_batch_not_found` (404, `no such batch of
+  action runs`); `invalid_targets` and `invalid_inputs` (400, the
+  sentences under [actions](#actions)), `invalid_settings` (400);
+  `plugin_disabled` (409), `action_in_progress` (409), `not_approvable`
+  (409), `plan_changed` (409), `not_cancellable` (409, `only a run that
+  has not started can be cancelled`); and `bad_request` (400): `unknown
+  run state`, `approved must be true or false`, `invalid action run id`,
+  `invalid action batch id` (in the path or the query), `limit must be a
+  whole number`, `a key of the query is given twice`, `a value of the
+  query is longer than 4 KiB`, `the query cannot be read` (for a query
+  that cannot be read as its pairs, which no query is today), `name each
+  run to approve with its plan's digest`, `a run named is not of this
+  batch`, and a start's body that is not an object of exactly its parts
+  (`the body must be {"resource": "<kind>", "targets": ["<record id>",
+  ...], "inputs": {...}}`): a member a start does not have, such as a
+  mistyped `inputs`, refuses it, so nothing is ever started with a
+  default in the place of what was mistyped. A body that is not
+  JSON is `bad_request` (`invalid JSON: ...`, naming where it stopped
+  being read), and one over 1 MiB is refused with 413 before it is read,
+  as on every route. A fault inside the daemon while it makes one of these
+  changes is 500 `internal` (`internal error`).
+- **The event.** Each change of a run's state, plan, approval or ending is
+  announced as `action_run_updated`: the run as a listing gives it,
+  without its inputs.
+  The daemon's lines about a run name its id, plugin, action and state,
+  and the routes log nothing of what was sent.
+
 ## The GitHub plugin
 
-`plugins/github` reads, and never writes, four resources for the
-repositories the user lists. A repository's id, and the `repository` value
+`plugins/github` reads four resources for the repositories the user
+lists, and has two actions, which write only once the owner has approved
+them ([below](#githubs-actions)). A repository's id, and the `repository` value
 of every record under it, is `github.com/<owner>/<name>` in lower case
 (`github.com/octo/alpha`); every record but a repository is its child, by a
 parent `ref` named `repository`.
@@ -2811,6 +3582,68 @@ Details that matter when something looks off:
 - On a fresh home with no `repositories` setting, `github` is listed as a
   built-in and enabled, with state `needs_settings`. Nothing runs and nothing is
   requested until the setting is given.
+
+### GitHub's actions
+
+Two actions, both `remote` and fulfilled by the plugin's code, so its
+manifest is of contract 2. A run of either is a plan that waits, as every
+remote run does ([actions](#actions)), until the owner approves exactly
+what it shows; nothing is written before that. The daemon then sends it
+**as the account of the GitHub sign-in in use when it is sent**: the
+token the daemon resolves for the send, read again from a variable at
+each use, or taken from a command's answer, which is remembered for up to
+five minutes ([secrets](#secrets)); so a sign-in changed between the
+approval and the send can post as the other account.
+
+| Action | Applies to | Takes | Plans |
+| --- | --- | --- | --- |
+| `github:comment` (Comment) | One `issue` or `pull_request`. | `body`, a multiline text, required. | One `POST https://api.github.com/repos/<owner>/<name>/issues/<number>/comments` of `{"body": <the text>}`, written by a JSON encoder; summary `Comment on #<number> in <owner>/<name>`, detail `Posted as the account of the GitHub sign-in.` It reads nothing first. |
+| `github:set_state` (Close or reopen) | One `issue`. | `state`, required: `open` (Open), `completed` (Closed as completed) or `not_planned` (Closed as not planned). | Reads the issue (a `GET`, while planning), then plans one `PATCH` of it with `{"state": "open"}` or `{"state": "closed", "state_reason": "completed"}` (`"not_planned"`); summary `Reopen #<number> in <owner>/<name>` or `Close #<number> in <owner>/<name> as completed` (`as not planned`), and one detail that names the state read (below). |
+
+- **What a plan is made of.** The record's `repository`
+  (`github.com/<owner>/<name>`, each part checked as a configured
+  repository is) and its `number` (a whole number, 1 or more); a record
+  without them is refused, `this record names no repository or number`,
+  and nothing is planned. Every request goes to `https://api.github.com`,
+  with the plugin's three headers, `Content-Type: application/json` on the
+  write, and the `token` named by its key.
+- **`set_state` reads before it plans.** The issue's state is the plan's
+  `source_version`: `open` (also when GitHub's reason is `reopened`),
+  `closed:<reason>` when it was closed with a reason, `closed` without
+  one. When it changed between the proposal and the approval, the plan
+  asked for again differs: the run becomes a `conflict` holding the new
+  plan, and nothing is sent. The plan's one detail says the state read in
+  words, so that the new plan of such a conflict shows what changed while
+  its request is the same: `#<number> is open now.`, `#<number> is closed
+  as completed now.`, `#<number> is closed as not planned now.`, or
+  `#<number> is closed now.` for a close with any other reason or none (a
+  reason is GitHub's text, and only the two the plugin knows are named). An issue already as asked is refused (`#<number>
+  is already open`, `… is already closed as completed`, `… is already
+  closed as not planned`), and so is a pull request (`#<number> is a pull
+  request`), at the proposal or at the approval, with nothing sent.
+- **What GitHub's answer makes.** 200 or 201: `done`, with `Commented on
+  #<number>`, `Reopened #<number>` or `Closed #<number> as completed` (`as
+  not planned`), GitHub's `html_url` as the run's link only when it is an
+  `https` address on `github.com`, and a sync of the record's resource
+  (`issue` or `pull_request`). 401: `GitHub rejected the token`, the run
+  `failed`. 403, 404, 410 and 422: `refused`, `GitHub refused: <message>`
+  with GitHub's `message` (a string member of its JSON answer, at most 200
+  characters), or `GitHub returned status <n>` when there is none. 409 and
+  412: a final `conflict`, `GitHub returned status <n>`. Any other 2xx:
+  `done` too, since GitHub accepted the write, with `GitHub accepted the
+  request for #<number> (status <n>)`, no link, and the same sync; a run
+  that read `failed` after its write was done would invite a second
+  comment. Anything else: `failed`, `GitHub returned status <n>`. A
+  `message` of nothing but white space and characters that draw nothing
+  is no message. Nothing else of an answer reaches a message, and as for
+  every run that is not `done` the daemon's sentence then says the request
+  had been handed to the service.
+- **Contract 2.** A daemon built before actions refuses this manifest, as
+  it refuses any with `[[actions]]`: `plugin.toml is not valid TOML for a
+  plugin manifest (line <n>)` ([actions](#actions)). GitHub is then absent
+  from it until both are of a build with actions. Packed plugins are packed again (`cargo plugins
+  pack`) for a daemon to see the actions. What a sync reads and stores is
+  unchanged.
 
 ## The feedback plugin
 
@@ -3154,6 +3987,23 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: a push | 120 seconds |
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
+| Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
+| Records of one run request of a `selection` action | 1 to 50 |
+| Values of an `enum` input; one value or label | 64; 128 characters |
+| A `text` input; a `tags` input; a `link` input | 65,536 bytes; 50 tags, each at most 128 characters; 4 KiB |
+| An action's inputs together, as compact JSON | 256 KiB |
+| An action's command: arguments (each member of a group counts as one); one word or group member; a literal `cwd` | 64; 1 to 512 characters; 1 to 1024 characters |
+| An action's command: `timeout_secs`; `refused_exit` codes | 1 to 1800 seconds (60 when left out); 1 to 255, each once |
+| An action's command line, as it runs: its arguments together; its directory | 256 KiB; 4096 bytes |
+| An action's command: its output read; an argument and the directory as shown | 256 KiB; 512 and 1024 characters |
+| An action's plan: requests; details; a summary or a detail; its bodies together; `source_version` | 1 to 10; 20; 4 KiB; 1 MiB; 4 KiB |
+| Headers of each request of an action's plan | 32 |
+| Bytes of each planned request's headers, names and values together | 8 KiB |
+| What a plan shows: a summary, a detail, a header's value, a record's title; a body | one line of 200 characters; its first 8 KiB |
+| Runs of one plugin carried out at once; records of one start planned at once | 4; 4 |
+| A run awaiting a decision; the steps of its history kept | 24 hours; 64 (its first and its last 63) |
+| A run's error, or an outcome's message; an outcome's URL | 1 KiB, one line; 4 KiB |
+| A listing of action runs: `limit`; a value of its query | 1 to 200 (default 50); 4 KiB |
 | An install: mise's download; Node.js's install; the command's install | 10 minutes and at most the size of mise's release file; 10 minutes; 10 minutes |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
@@ -3179,9 +4029,15 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- Actions: a plugin's writes, with proposals, approval, conflict detection
-  and audit. During a sync a plugin can only read, and `POST` and friends
-  are refused.
+- The app's side of actions: the "Changes" tool, the approval sheet, a
+  record's action buttons and their input form. They are the next plan;
+  today a run is started, approved and cancelled through
+  [the API](#the-api) ([actions](#actions)).
+- Pruning old runs of actions: every run is kept
+  ([actions](#actions), *what is kept*).
+- Agents proposing actions, a monitor's follow-up, and the provider role
+  (the daemon running a plugin's local action at an agent's event): a
+  run names who proposed it, so each can come later, and none is built.
 - Command-bound resources (`host = "command"`): records listed by running a
   command rather than by the plugin's code.
 - Monitors and alerts over a filter, and records of one shape across every

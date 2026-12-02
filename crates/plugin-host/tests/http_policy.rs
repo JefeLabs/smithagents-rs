@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 mod common;
 
 use common::TestServer;
-use smithagents_plugin_host::{CallHandle, CallPurpose, HostServices, HttpPolicy, StaticSecrets};
+use smithagents_plugin_host::{
+    CallHandle, CallPurpose, HostServices, HttpPolicy, PlannedTarget, Secret, SecretError,
+    SecretSource, StaticSecrets,
+};
 use smithagents_plugin_protocol::{
-    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, Manifest,
+    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
 };
 
 const TOKEN: &str = "tok-5ecret-value-1";
@@ -868,4 +872,436 @@ fn a_call_logs_at_most_100_lines_then_says_once_that_it_dropped_the_rest() {
         lines[100]
     );
     assert!(lines[101].contains("next call"), "{}", lines[101]);
+}
+
+// ---------------------------------------------------------------- purposes
+
+/// The methods that write.
+const WRITES: [HttpMethod; 4] = [
+    HttpMethod::Post,
+    HttpMethod::Put,
+    HttpMethod::Patch,
+    HttpMethod::Delete,
+];
+
+/// The headers that ask a server to treat a request as another method.
+const METHOD_OVERRIDES: [&str; 3] = [
+    "X-HTTP-Method-Override",
+    "X-HTTP-Method",
+    "X-Method-Override",
+];
+
+/// The headers that ask a server to act on another path than the URL's.
+const PATH_OVERRIDES: [&str; 2] = ["X-Original-URL", "X-Rewrite-URL"];
+
+#[tokio::test]
+async fn a_plan_or_a_completion_may_only_read() {
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+    for (purpose, during) in [
+        (CallPurpose::Plan, "while planning an action"),
+        (CallPurpose::Complete, "while reading an action's answers"),
+    ] {
+        let call = services.begin_call(purpose);
+        assert_eq!(ok(call.http(get(&base)).await).status, 200);
+        for method in WRITES {
+            let reason = denied(call.http(request(method, &base)).await, "only GET and HEAD");
+            assert!(reason.contains(during), "{reason}");
+        }
+        // A body, even on a read.
+        let mut req = get(&base);
+        req.body = Some(b"a note".to_vec());
+        let reason = denied(call.http(req).await, "no request body may be sent");
+        assert!(reason.contains(during), "{reason}");
+    }
+    assert_eq!(
+        server.methods(),
+        ["GET", "GET"],
+        "the server saw only the GETs"
+    );
+}
+
+/// Each of `names` as it is and with every `-` written `_`, which some
+/// servers read the same.
+fn both_spellings(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| [name.to_string(), name.replace('-', "_")])
+        .collect()
+}
+
+/// Asserts that `http` refuses a request carrying the header `name`, as a
+/// plugin's header and as the one an `Auth::Header` fills, with the
+/// sentences every such refusal has.
+async fn refuses_header<F, Fut>(http: F, base: &str, name: &str)
+where
+    F: Fn(HttpRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<HttpResponse, HttpError>>,
+{
+    let lower = name.to_ascii_lowercase();
+    let mut req = get(base);
+    req.headers.push((name.into(), "DELETE".into()));
+    let reason = denied(http(req).await, "may not set");
+    assert_eq!(reason, format!("a plugin may not set the {lower} header"));
+    let auth = Auth::Header {
+        name: name.into(),
+        secret: "api-key".into(),
+    };
+    let reason = denied(http(with_auth(base, auth)).await, "may not set");
+    assert_eq!(reason, format!("auth may not set the {lower} header"));
+}
+
+#[tokio::test]
+async fn the_daemons_send_may_write_with_a_body_but_never_override_its_method_or_path() {
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+
+    // The send writes, with a body, and the host adds the credential.
+    let send = services.begin_send();
+    for method in WRITES {
+        let mut req = with_auth(
+            &base,
+            Auth::Bearer {
+                secret: "token".into(),
+            },
+        );
+        req.method = method;
+        req.body = Some(b"a note".to_vec());
+        assert_eq!(ok(send.http(req).await).status, 200);
+        let headers = server.last_headers();
+        assert_eq!(headers["authorization"], format!("Bearer {TOKEN}").as_str());
+        assert_eq!(headers["content-length"], "6");
+    }
+    assert_eq!(server.methods(), ["POST", "PUT", "PATCH", "DELETE"]);
+    // A body is still at most the policy's.
+    let mut req = request(HttpMethod::Post, &base);
+    req.body = Some(vec![0; MIB + 1]);
+    denied(send.http(req).await, "larger than");
+
+    // A method override, in the send and in every call, in either
+    // spelling, as a header or as the one `auth` fills: the method checked
+    // and shown would not be the one done.
+    for name in both_spellings(&METHOD_OVERRIDES) {
+        refuses_header(|req| send.http(req), &base, &name).await;
+        for purpose in every_call_purpose() {
+            let call = services.begin_call(purpose);
+            refuses_header(|req| call.http(req), &base, &name).await;
+        }
+    }
+
+    // A path override in the send, which writes, the same ways: the path
+    // approved would not be the one acted on.
+    for name in both_spellings(&PATH_OVERRIDES) {
+        refuses_header(|req| send.http(req), &base, &name).await;
+    }
+    assert_eq!(
+        server.requests(),
+        4,
+        "no refused request reached the server"
+    );
+}
+
+/// Every purpose `begin_call` takes. A purpose added later must be listed
+/// here: the match below has no catch-all arm, so it does not compile until
+/// it is.
+fn every_call_purpose() -> [CallPurpose; 3] {
+    let all = [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete];
+    for (place, purpose) in all.into_iter().enumerate() {
+        let listed = match purpose {
+            CallPurpose::Sync => 0,
+            CallPurpose::Plan => 1,
+            CallPurpose::Complete => 2,
+        };
+        assert_eq!(listed, place);
+    }
+    all
+}
+
+#[tokio::test]
+async fn no_call_a_plugin_is_given_may_write_or_send_a_body() {
+    // A runtime's calls take a `CallHandle`, which `begin_call` alone makes;
+    // only `begin_send` makes a handle that writes, and no call takes it.
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+    for purpose in every_call_purpose() {
+        let call = services.begin_call(purpose);
+        for method in WRITES {
+            denied(call.http(request(method, &base)).await, "only GET and HEAD");
+        }
+        let mut req = get(&base);
+        req.body = Some(b"a note".to_vec());
+        denied(call.http(req).await, "body");
+    }
+    server.assert_untouched();
+}
+
+/// A secret source that counts what it is asked, and has nothing.
+#[derive(Default)]
+struct Counted(AtomicUsize);
+
+#[async_trait::async_trait]
+impl SecretSource for Counted {
+    async fn get(&self, _plugin: &PluginId, _key: &str) -> Result<Option<Secret>, SecretError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[test]
+fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
+    // `api.example.com` is declared, and `api-key` may be sent there;
+    // `token` may not.
+    let mut m = manifest();
+    m.hosts.push("api.example.com".into());
+    for secret in m.secrets.iter_mut().filter(|s| s.key == "api-key") {
+        secret.hosts.push("api.example.com".into());
+    }
+    let asked = Arc::new(Counted::default());
+    let services = HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap();
+    let post = |url: &str| HttpRequest {
+        method: HttpMethod::Post,
+        url: url.into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(b"{}".to_vec()),
+        auth: Some(Auth::Bearer {
+            secret: "api-key".into(),
+        }),
+    };
+
+    let target = |host: &str, path: &str| PlannedTarget {
+        host: host.into(),
+        path: path.into(),
+    };
+    assert_eq!(
+        services.check_request(&post("https://api.example.com/repos/x?y=1")),
+        Ok(target("api.example.com", "/repos/x?y=1"))
+    );
+    // The scheme's port is not shown; a path without a query has none.
+    assert_eq!(
+        services.check_request(&post("https://api.example.com:443/repos/x")),
+        Ok(target("api.example.com", "/repos/x"))
+    );
+
+    let with = |change: &dyn Fn(&mut HttpRequest)| {
+        let mut req = post("https://api.example.com/repos/x");
+        change(&mut req);
+        services.check_request(&req)
+    };
+    for (result, needle) in [
+        (
+            with(&|r| r.url = "https://elsewhere.invalid/x".into()),
+            "not declared",
+        ),
+        (
+            with(&|r| r.url = "http://api.example.com/x".into()),
+            "only https",
+        ),
+        (
+            with(&|r| r.url = "https://api.example.com:8443/x".into()),
+            "port 8443",
+        ),
+        (
+            with(&|r| r.headers.push(("Cookie".into(), "session=1".into()))),
+            "may not set the cookie header",
+        ),
+        (
+            with(&|r| r.headers.push(("X-Rewrite-URL".into(), "/other".into()))),
+            "may not set the x-rewrite-url header",
+        ),
+        (
+            with(&|r| {
+                r.headers
+                    .push(("X-HTTP-Method-Override".into(), "DELETE".into()))
+            }),
+            "may not set the x-http-method-override header",
+        ),
+        (
+            with(&|r| {
+                r.auth = Some(Auth::Bearer {
+                    secret: "token".into(),
+                })
+            }),
+            "not allowed for host",
+        ),
+        (with(&|r| r.body = Some(vec![0; MIB + 1])), "larger than"),
+    ] {
+        match result {
+            Err(HttpError::Denied { reason }) => {
+                assert!(
+                    reason.contains(needle),
+                    "{reason:?} does not say {needle:?}"
+                )
+            }
+            other => panic!("expected Denied saying {needle:?}, got {other:?}"),
+        }
+    }
+    // A body of exactly the policy's limit passes.
+    assert!(with(&|r| r.body = Some(vec![0; MIB])).is_ok());
+    // Nothing was resolved; nothing could be sent, since the check does
+    // not wait on anything.
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
+
+    // Under the loopback exemption a port that is not the scheme's is shown.
+    let loop_services = HostServices::new(&m, asked.clone(), loopback()).unwrap();
+    assert_eq!(
+        loop_services.check_request(&post("http://127.0.0.1:8080/a?b=1")),
+        Ok(target("127.0.0.1:8080", "/a?b=1"))
+    );
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
+}
+
+/// The rule "refused at the proposal and again at the send", held by a
+/// test at both layers: each request below is refused by `check_request`,
+/// which is asked as a plan is proposed, and by the daemon's send, with
+/// the same reason, under the default policy. No secret is resolved and
+/// the server sees no connection.
+#[tokio::test]
+async fn what_the_proposal_refuses_the_send_refuses_too() {
+    let server = TestServer::start().await;
+    let port = server.port;
+    // `nowhere` is declared with no host: a secret only a command is given.
+    let mut m = manifest();
+    let mut nowhere = m.secrets[0].clone();
+    nowhere.key = "nowhere".into();
+    nowhere.hosts.clear();
+    m.secrets.push(nowhere);
+    let asked = Arc::new(Counted::default());
+    let services = Arc::new(HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap());
+    let bearer = |secret: &str| {
+        Some(Auth::Bearer {
+            secret: secret.into(),
+        })
+    };
+    let post = || HttpRequest {
+        method: HttpMethod::Post,
+        url: "https://fixture.invalid/x".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(b"{}".to_vec()),
+        auth: bearer("api-key"),
+    };
+    assert!(services.check_request(&post()).is_ok());
+
+    let at_server = format!("https://127.0.0.1:{port}/x");
+    let plain = format!("http://127.0.0.1:{port}/x");
+    type Change<'a> = Box<dyn Fn(&mut HttpRequest) + 'a>;
+    let url = |to: &str| -> Change<'_> {
+        let to = to.to_owned();
+        Box::new(move |r| r.url = to.clone())
+    };
+    let header = |name: &'static str, value: &'static str| -> Change<'static> {
+        Box::new(move |r| r.headers.push((name.into(), value.into())))
+    };
+    let refused: Vec<(&str, Change<'_>, &str)> = vec![
+        (
+            "an undeclared host",
+            url("https://elsewhere.invalid/x"),
+            "host \"elsewhere.invalid\" is not declared in the plugin manifest",
+        ),
+        (
+            "http",
+            url("http://fixture.invalid/x"),
+            "only https URLs are allowed, not http",
+        ),
+        (
+            "http to the server's own address",
+            url(&plain),
+            "only https URLs are allowed, not http",
+        ),
+        (
+            "an IP literal",
+            url(&at_server),
+            "IP address hosts are not allowed",
+        ),
+        (
+            "an IP literal in another spelling",
+            url("https://2130706433/x"),
+            "IP address hosts are not allowed",
+        ),
+        (
+            "a user name",
+            url("https://someone@fixture.invalid/x"),
+            "a URL may not carry a user name or password",
+        ),
+        (
+            "a port",
+            url("https://fixture.invalid:8443/x"),
+            "port 8443 is not allowed; only 443",
+        ),
+        (
+            "Cookie",
+            header("Cookie", "session=1"),
+            "a plugin may not set the cookie header",
+        ),
+        (
+            "Host",
+            header("Host", "elsewhere.invalid"),
+            "a plugin may not set the host header",
+        ),
+        (
+            "Authorization",
+            header("Authorization", "Bearer plugin-made"),
+            "a plugin may not set the authorization header",
+        ),
+        (
+            "Content-Length",
+            header("Content-Length", "2"),
+            "a plugin may not set the content-length header",
+        ),
+        (
+            "an undeclared credential key",
+            Box::new(|r| r.auth = bearer("no-such-key")),
+            "secret \"no-such-key\" is not declared in the plugin manifest",
+        ),
+        (
+            "a key allowed nowhere",
+            Box::new(|r| r.auth = bearer("nowhere")),
+            "secret \"nowhere\" is not allowed in any request",
+        ),
+        (
+            "a key not allowed for the host",
+            Box::new(|r| r.auth = bearer("token")),
+            "secret \"token\" is not allowed for host \"other.invalid\"",
+        ),
+    ];
+    for (what, change, reason) in refused {
+        let mut req = post();
+        if what == "a key not allowed for the host" {
+            req.url = "https://other.invalid/x".into();
+        }
+        change(&mut req);
+        let want = Err(HttpError::Denied {
+            reason: reason.into(),
+        });
+        assert_eq!(
+            services.check_request(&req).map(|_| ()),
+            want,
+            "{what}: at the proposal"
+        );
+        assert_eq!(
+            services.begin_send().http(req).await.map(|_| ()),
+            want,
+            "{what}: at the send"
+        );
+    }
+    // The send only: a declared name whose every address is private. The
+    // proposal resolves nothing, so it cannot refuse it; the send does, as
+    // the name is resolved, before any connection.
+    let mut req = post();
+    req.url = "https://localhost/x".into();
+    req.auth = None;
+    assert!(services.check_request(&req).is_ok());
+    denied(services.begin_send().http(req).await, "resolves only to");
+
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
+    server.assert_untouched();
+}
+
+#[test]
+fn a_call_handle_shows_its_purpose_alone() {
+    let call = services(loopback()).begin_call(CallPurpose::Plan);
+    let shown = format!("{call:?}");
+    assert!(shown.contains("purpose: Plan,"), "{shown}");
 }

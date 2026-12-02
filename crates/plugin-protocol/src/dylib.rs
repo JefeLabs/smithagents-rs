@@ -116,8 +116,10 @@ pub trait DylibHandler: Send + Sync {
     fn handle(&self, host: &HostConnection, call: PluginCall) -> PluginReply;
 }
 
-/// Serves a [`Plugin`]: each sync call runs [`Plugin::sync`] with a
-/// [`HostApi`] that sends its requests and logs under the call's number.
+/// Serves a [`Plugin`]: each call runs the matching method
+/// ([`Plugin::sync`], [`Plugin::plan_action`], [`Plugin::complete_action`])
+/// with a [`HostApi`] that sends its requests and logs under the call's
+/// number.
 #[derive(Debug)]
 pub struct PluginHandler<P>(P);
 
@@ -129,8 +131,25 @@ impl<P: Plugin> PluginHandler<P> {
 
 impl<P: Plugin> DylibHandler for PluginHandler<P> {
     fn handle(&self, host: &HostConnection, call: PluginCall) -> PluginReply {
-        let PluginCall::Sync { call, request } = call;
-        PluginReply::Sync(self.0.sync(&CallHost { host, call }, request))
+        match call {
+            PluginCall::Sync { call, request } => {
+                PluginReply::Sync(self.0.sync(&CallHost { host, call }, request))
+            }
+            PluginCall::PlanAction { call, request } => {
+                PluginReply::PlanAction(self.0.plan_action(&CallHost { host, call }, request))
+            }
+            PluginCall::CompleteAction {
+                call,
+                request,
+                plan,
+                responses,
+            } => PluginReply::CompleteAction(self.0.complete_action(
+                &CallHost { host, call },
+                request,
+                plan,
+                responses,
+            )),
+        }
     }
 }
 
@@ -171,7 +190,8 @@ impl HostConnection {
     }
 }
 
-/// The host during one call, as [`Plugin::sync`] sees it.
+/// The host during one call, as [`Plugin::sync`] and the action calls see
+/// it.
 struct CallHost<'a> {
     host: &'a HostConnection,
     call: u64,
@@ -358,7 +378,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::types::{PluginError, SyncPage, SyncRequest};
+    use crate::types::{
+        ActionOutcome, ActionPlan, ActionRequest, PluginError, SyncPage, SyncRequest, NO_ACTIONS,
+    };
 
     /// A host that records each call and refuses it.
     struct RefusingHost(&'static Mutex<Vec<HostCall>>);
@@ -408,6 +430,50 @@ mod tests {
                 }),
             }
         }
+
+        fn plan_action(
+            &self,
+            _host: &dyn HostApi,
+            req: ActionRequest,
+        ) -> Result<ActionPlan, PluginError> {
+            Ok(ActionPlan {
+                summary: req.action,
+                details: Vec::new(),
+                requests: vec![HttpRequest {
+                    method: crate::types::HttpMethod::Get,
+                    url: "https://fixture.invalid/".into(),
+                    headers: Vec::new(),
+                    body: None,
+                    auth: None,
+                }],
+                source_version: None,
+            })
+        }
+
+        fn complete_action(
+            &self,
+            _host: &dyn HostApi,
+            _req: ActionRequest,
+            _plan: ActionPlan,
+            responses: Vec<HttpResponse>,
+        ) -> Result<ActionOutcome, PluginError> {
+            Ok(ActionOutcome {
+                message: format!("{} answers", responses.len()),
+                url: None,
+                sync: Vec::new(),
+            })
+        }
+    }
+
+    /// A plugin of today: it only syncs.
+    struct SyncOnly;
+
+    impl Plugin for SyncOnly {
+        fn sync(&self, _host: &dyn HostApi, _req: SyncRequest) -> Result<SyncPage, PluginError> {
+            Err(PluginError::Other {
+                message: "not asked".into(),
+            })
+        }
     }
 
     fn sync(call: u64, resource: &str) -> Vec<u8> {
@@ -418,6 +484,44 @@ mod tests {
                 cursor: None,
                 settings: json!({}),
             },
+        };
+        serde_json::to_vec(&call).unwrap()
+    }
+
+    fn action_request(action: &str) -> ActionRequest {
+        ActionRequest {
+            action: action.into(),
+            resource: Some("issue".into()),
+            target: None,
+            inputs: json!({}),
+            settings: json!({}),
+        }
+    }
+
+    fn plan_call(call: u64, action: &str) -> Vec<u8> {
+        let call = PluginCall::PlanAction {
+            call,
+            request: action_request(action),
+        };
+        serde_json::to_vec(&call).unwrap()
+    }
+
+    fn complete_call(call: u64, action: &str, answers: usize) -> Vec<u8> {
+        let response = HttpResponse {
+            status: 201,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let call = PluginCall::CompleteAction {
+            call,
+            request: action_request(action),
+            plan: ActionPlan {
+                summary: action.into(),
+                details: Vec::new(),
+                requests: Vec::new(),
+                source_version: None,
+            },
+            responses: vec![response; answers],
         };
         serde_json::to_vec(&call).unwrap()
     }
@@ -543,5 +647,44 @@ mod tests {
             matches!(&seen[0], HostCall::Log { call: 7, message, .. } if message == "fetching")
         );
         assert!(matches!(&seen[1], HostCall::Http { call: 7, .. }));
+    }
+
+    #[test]
+    fn a_plan_and_a_completion_are_answered_by_the_plugin() {
+        let (plugin, _) = probe();
+        match ask(&plugin, &plan_call(5, "comment")) {
+            PluginReply::PlanAction(Ok(plan)) => {
+                assert_eq!(plan.summary, "comment");
+                assert_eq!(plan.requests.len(), 1);
+            }
+            other => panic!("expected a plan, got {other:?}"),
+        }
+        match ask(&plugin, &complete_call(6, "comment", 2)) {
+            PluginReply::CompleteAction(Ok(outcome)) => assert_eq!(outcome.message, "2 answers"),
+            other => panic!("expected an outcome, got {other:?}"),
+        }
+        // A sync is still answered as one.
+        assert!(matches!(
+            ask(&plugin, &sync(7, "ok")),
+            PluginReply::Sync(Ok(_))
+        ));
+    }
+
+    #[test]
+    fn a_plugin_without_actions_says_it_carries_out_none() {
+        let seen: &'static Mutex<Vec<HostCall>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let plugin = __private::entry(refusing_host(seen), || PluginHandler::new(SyncOnly));
+        let none = PluginError::Other {
+            message: NO_ACTIONS.into(),
+        };
+        match ask(&plugin, &plan_call(1, "comment")) {
+            PluginReply::PlanAction(Err(e)) => assert_eq!(e, none),
+            other => panic!("expected no plan, got {other:?}"),
+        }
+        match ask(&plugin, &complete_call(2, "comment", 1)) {
+            PluginReply::CompleteAction(Err(e)) => assert_eq!(e, none),
+            other => panic!("expected no outcome, got {other:?}"),
+        }
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

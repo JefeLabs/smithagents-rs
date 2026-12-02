@@ -412,6 +412,8 @@ impl ShellModel {
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
             | EventKind::SecretsUpdated {} => false,
+            // Nothing in the app shows a run of an action yet.
+            EventKind::ActionRunUpdated(_) => false,
         }
     }
 

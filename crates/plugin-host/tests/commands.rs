@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use smithagents_plugin_host::ActionOutput;
 use smithagents_plugin_host::{
     secret_from_argv, CommandFinder, CommandOverride, CommandRun, CommandRunError, CommandState,
     InstallError, MissingReason, OverrideTo, ProviderAnswer, Secret, SecretSource, StaticSecrets,
@@ -2004,6 +2005,166 @@ fn an_override_still_answers_for_a_command_never_looked_up() {
     assert_eq!(named.find("claude"), Some(dev));
 }
 
+// ---------------------------------------------------------------- an action's command
+
+/// A stand-in `work` in `commands`: it writes its arguments, one per line,
+/// to `<work>/args.txt` and its environment to `<work>/env.txt`, then does
+/// what its first argument says.
+fn fake_work(commands: &Path, work: &Path) {
+    let body = r#"printf '%s\n' "$@" > '{work}/args.txt'
+env > '{work}/env.txt'
+case "$1" in
+busy) printf '%s' '{"code":"busy","message":"the area is busy"}'; exit 2 ;;
+exact) head -c 262144 /dev/zero | tr '\0' x ;;
+over) head -c 262145 /dev/zero | tr '\0' x ;;
+signal) kill -9 $$ ;;
+leak) printf 'token %s, short %s.' "$ACTION_TOKEN_R8" "$ACTION_SHORT_R8" ;;
+esac"#;
+    script(
+        commands,
+        "work",
+        &body.replace("{work}", &work.display().to_string()),
+    );
+}
+
+/// A run of `work` with the one argument `what` and `secrets`.
+async fn run_work(
+    f: &CommandFinder,
+    work: &Path,
+    what: &str,
+    secrets: &[(String, Secret)],
+) -> Result<ActionOutput, CommandRunError> {
+    let args = [what.to_string()];
+    f.run_action("work", run_in(&args, work, &[]), secrets)
+        .await
+}
+
+#[tokio::test]
+async fn run_action_keeps_the_output_and_the_exit_status() {
+    let _secret = EnvVar::set("SMITHAGENTS_SECRET_RUN_ACTION_R8__LEAK", "LEAK-secret");
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fake_work(commands.path(), work.path());
+    let f = finder(&commands);
+
+    // A refusal it printed and its exit code: an answer, not an error. Each
+    // argument arrives whole, as it is.
+    let args: Vec<String> = ["busy", "a b", "$HOME", "`id`", "--title=x; rm -rf ~", "*"]
+        .map(String::from)
+        .to_vec();
+    let out = f
+        .run_action("work", run_in(&args, work.path(), &[]), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (out.status, out.stdout.as_slice()),
+        (
+            Some(2),
+            &br#"{"code":"busy","message":"the area is busy"}"#[..]
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(work.path().join("args.txt")).unwrap(),
+        "busy\na b\n$HOME\n`id`\n--title=x; rm -rf ~\n*\n"
+    );
+
+    // 256 KiB exactly is kept; one byte more is too much.
+    let out = run_work(&f, work.path(), "exact", &[]).await.unwrap();
+    assert_eq!((out.status, out.stdout.len()), (Some(0), 256 * 1024));
+    assert_eq!(
+        run_work(&f, work.path(), "over", &[]).await,
+        Err(CommandRunError::TooMuchOutput)
+    );
+
+    // Ended by a signal: no exit code.
+    let out = run_work(&f, work.path(), "signal", &[]).await.unwrap();
+    assert_eq!(out.status, None);
+
+    // The secrets given arrive as variables, no `SMITHAGENTS_*` one does,
+    // and a value of 8 bytes or more it prints comes back as `[secret]`.
+    let given = [
+        (
+            "ACTION_TOKEN_R8".to_string(),
+            Secret::new("act-5ecret-value"),
+        ),
+        ("ACTION_SHORT_R8".to_string(), Secret::new("7-bytes")),
+    ];
+    let out = run_work(&f, work.path(), "leak", &given).await.unwrap();
+    assert_eq!(
+        (out.status, out.stdout.as_slice()),
+        (Some(0), &b"token [secret], short 7-bytes."[..])
+    );
+    let dump = fs::read_to_string(work.path().join("env.txt")).unwrap();
+    assert_eq!(
+        lines_of(&dump, "ACTION_TOKEN_R8"),
+        ["ACTION_TOKEN_R8=act-5ecret-value"]
+    );
+    assert!(!dump.contains("LEAK"), "a SMITHAGENTS_ variable arrived");
+    // Its `Debug` shows no output.
+    assert!(!format!("{out:?}").contains("token"), "{out:?}");
+
+    // Not found: nothing runs.
+    assert_eq!(
+        f.run_action("absent", run_in(&[], work.path(), &[]), &[])
+            .await,
+        Err(CommandRunError::NotFound)
+    );
+}
+
+// The bound holds while reading: a command that prints without end is
+// stopped at 256 KiB and one byte, and killed.
+#[tokio::test]
+async fn an_action_s_command_that_prints_without_end_is_stopped_at_256_kib() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let pid = work.path().join("loud.pid");
+    script(
+        commands.path(),
+        "loud",
+        &format!("echo $$ > '{}'; exec yes loud-5ecret", pid.display()),
+    );
+    let answer = finder(&commands)
+        .run_action("loud", run_in(&[], work.path(), &[]), &[])
+        .await;
+    let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
+    let _stop = StopOnFailure(pids.clone());
+    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    until_gone(&pids);
+}
+
+// Past its time limit, the command and all it started are killed. The
+// paused clock moves the second only once the test has seen both run.
+#[tokio::test(start_paused = true)]
+async fn an_action_s_command_past_its_time_limit_is_stopped_with_its_group() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let f = finder(&commands);
+    let (me, child) = (work.path().join("slow.pid"), work.path().join("child.pid"));
+    script(
+        commands.path(),
+        "slow",
+        &format!(
+            "echo $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait",
+            me.display(),
+            child.display()
+        ),
+    );
+    let answer = {
+        let (f, work) = (f.clone(), work.path().to_path_buf());
+        tokio::spawn(async move {
+            let run = CommandRun {
+                args: &[],
+                cwd: &work,
+                env: &[],
+                timeout: Duration::from_secs(1),
+            };
+            f.run_action("slow", run, &[]).await
+        })
+    };
+    let pids = pids_in(vec![me, child]).await;
+    let _stop = StopOnFailure(pids.clone());
+    assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
+    assert_eq!(answer.await.unwrap(), Err(CommandRunError::Timeout));
+    until_gone(&pids);
+}
+
 // ---------------------------------------------------------------- mise when it is missing
 
 /// `gh` as the install tests declare it: labelled `GitHub CLI`, mise's spec `gh`.
@@ -2466,10 +2627,16 @@ async fn every_command_the_host_runs_is_told_mise_may_not_install() {
     secret_from_argv(&[example.display().to_string(), "argv".into()])
         .await
         .unwrap();
+    // An action's command: the one run whose directory a record chooses.
+    let action = args("action");
+    f.run_action("example-cli", run_in(&action, work.path(), &own), &declared)
+        .await
+        .unwrap();
 
     assert_eq!(
         fs::read_to_string(&seen).unwrap(),
-        "provider false\nsecrets false\nrun false\nstatus false\nsecret false\nargv false\n",
+        "provider false\nsecrets false\nrun false\nstatus false\nsecret false\nargv false\n\
+         action false\n",
         "a caller's or a declared `true` does not win"
     );
 }
