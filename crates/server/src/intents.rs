@@ -363,6 +363,10 @@ struct Inner {
     /// confirmations cannot each pass the check and close a cycle together.
     /// Taken after the intent's reservation.
     dependencies: AsyncMutex<()>,
+    /// Held by a save of the agent defaults from its read of what is stored
+    /// through its write, so two saves at once never lose one's settings.
+    /// Taken with no other lock held.
+    agent_defaults: AsyncMutex<()>,
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     start_hook: Mutex<Option<StartHook>>,
@@ -408,6 +412,7 @@ impl IntentService {
                 scheduler: Mutex::new(None),
                 starts: AsyncMutex::new(()),
                 dependencies: AsyncMutex::new(()),
+                agent_defaults: AsyncMutex::new(()),
                 #[cfg(feature = "test-util")]
                 start_hook: Mutex::new(None),
             }),
@@ -1585,7 +1590,8 @@ impl IntentService {
     /// record: the queue limit and the limits are replaced whole (a body
     /// without `limits` turns every limit off), and the program and the
     /// programs' models and efforts each only when the request has them,
-    /// else what is stored stays.
+    /// else what is stored stays. Its read of what is stored and its write
+    /// are one step: two saves at once never lose one's settings.
     pub async fn put_agent_defaults(
         &self,
         request: AgentDefaultsRequest,
@@ -1611,6 +1617,10 @@ impl IntentService {
                     return Err(IntentError::InvalidModel);
                 }
             }
+            // The read of what is stored and the write are one step: a save
+            // that leaves a member out never writes back what another save
+            // replaced meanwhile.
+            let saving = svc.inner.agent_defaults.lock().await;
             // The program and each program's model and effort: as given,
             // and what is stored for the one a request leaves out.
             let (program, programs) = match (request.program, request.programs) {
@@ -1633,6 +1643,7 @@ impl IntentService {
                 .store
                 .set_setting(AGENT_DEFAULTS_KEY, &defaults)
                 .await?;
+            drop(saving);
             if let Some(limits) = svc.inner.agents.limits() {
                 limits.refresh().await;
             }
