@@ -666,7 +666,7 @@ struct Paint {
 /// `button`, which an Enter keystroke never goes ahead with: Enter is neither
 /// a click on it nor the dialog's `Confirm` (which closes the sheet). Only a
 /// click, or Space once the focus is on it, does.
-fn without_enter(button: Button) -> Button {
+pub(crate) fn without_enter(button: Button) -> Button {
     button
         .capture_key_down(|event, _, cx| {
             if event.keystroke.key == "enter" {

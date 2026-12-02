@@ -4,6 +4,7 @@
 //! [`crate::theme_adapter`]; nothing here writes a literal color.
 
 pub mod action_runs_watch;
+pub mod action_start;
 pub mod agents;
 pub mod banner;
 pub mod bottom_pane;

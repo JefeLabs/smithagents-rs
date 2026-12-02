@@ -12,7 +12,9 @@
 //! - Enter is `Cancel`. gpui-base binds Enter, in the dialog's key context,
 //!   to the dialog's `Confirm` action, which runs `on_ok`; here that only
 //!   dismisses. Only the confirm button goes ahead: a click on it, or Space
-//!   once the person has moved the focus to it.
+//!   once the person has moved the focus to it. A question that starts a
+//!   command (`confirm_ignores_enter`) goes further: with the focus on the
+//!   confirm button Enter does nothing at all.
 //!
 //! However the question closes, the kit gives the focus back to what had it
 //! when it opened.
@@ -26,6 +28,8 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window};
 
+use crate::views::run_sheet::without_enter;
+
 const CANCEL_LABEL: &str = "Cancel";
 
 /// What a question says, with the element ids of its parts.
@@ -38,6 +42,12 @@ pub(crate) struct Question {
     pub(crate) confirm_id: &'static str,
     /// The confirm button's label.
     pub(crate) confirm: SharedString,
+    /// Enter never goes ahead with the confirm button: with the focus on it
+    /// (a Tab from `Cancel`), Enter does nothing, not even closing the
+    /// question, and only a click, or Space, goes ahead. A question that
+    /// starts something that runs a command sets it; the others close on
+    /// Enter, as the module doc says.
+    pub(crate) confirm_ignores_enter: bool,
 }
 
 /// Asks `question`: its title and text as `Label`s, `Cancel` (focused, and
@@ -57,6 +67,7 @@ pub(crate) fn ask(
         cancel_id,
         confirm_id,
         confirm,
+        confirm_ignores_enter,
     } = question;
     let go_ahead = Rc::new(go_ahead);
     let cancel_focus = cx.focus_handle();
@@ -68,6 +79,18 @@ pub(crate) fn ask(
             cancel_focus.focus(window, cx);
         }
         let go_ahead = go_ahead.clone();
+        let confirm_button = Button::new(confirm_id)
+            .label(confirm.clone())
+            .primary()
+            .on_click(move |_, window, cx| {
+                go_ahead(window, cx);
+                window.close_dialog(cx);
+            });
+        let confirm_button = if confirm_ignores_enter {
+            without_enter(confirm_button)
+        } else {
+            confirm_button
+        };
         alert
             .title(
                 Label::new(title.clone())
@@ -91,15 +114,7 @@ pub(crate) fn ask(
                             .track_focus(&cancel_focus)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
-                    .child(
-                        Button::new(confirm_id)
-                            .label(confirm.clone())
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                go_ahead(window, cx);
-                                window.close_dialog(cx);
-                            }),
-                    ),
+                    .child(confirm_button),
             )
     });
 }

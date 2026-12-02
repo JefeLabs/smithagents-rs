@@ -660,6 +660,7 @@ fn confirm(
         cancel_id: what.cancel_id,
         confirm_id: what.confirm_id,
         confirm: what.confirm.into(),
+        confirm_ignores_enter: false,
     };
     question::ask(
         asked,

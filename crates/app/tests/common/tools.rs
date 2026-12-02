@@ -14,7 +14,10 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_app::link::{IntentAnswer, LinkError, ToolCommands};
 use smithagents_client::{ClientError, PluginItemsParams};
-use smithagents_core::action::{ActionBatch, ActionRun, RunApproval, RunFilter, StartRunsRequest};
+use smithagents_core::action::{
+    ActionBatch, ActionInfo, ActionRun, AppliesToInfo, InputInfo, RunApproval, RunFilter,
+    StartRunsRequest,
+};
 use smithagents_core::agent::{Agent, RepoMatch};
 use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::{Intent, RecordIntentRequest};
@@ -404,6 +407,133 @@ pub fn right_tool_status() -> PluginStatus {
         not_honoured: Vec::new(),
         provides: Vec::new(),
         actions: Vec::new(),
+    }
+}
+
+/// An action that applies to `scope` of `resources`, or to none (`None`).
+fn action(
+    id: &str,
+    label: &str,
+    effect: &str,
+    applies_to: Option<(&[&str], &str)>,
+    inputs: Vec<InputInfo>,
+) -> ActionInfo {
+    ActionInfo {
+        id: id.into(),
+        label: label.into(),
+        effect: effect.into(),
+        applies_to: applies_to.map(|(resources, scope)| AppliesToInfo {
+            resources: strings(resources),
+            scope: scope.into(),
+        }),
+        inputs,
+    }
+}
+
+/// An input of type `ty`, with its key and label only.
+fn input(key: &str, label: &str, ty: &str, multiline: bool, required: bool) -> InputInfo {
+    InputInfo {
+        key: key.into(),
+        label: label.into(),
+        ty: ty.into(),
+        multiline,
+        required,
+        values: Vec::new(),
+        options_from: None,
+    }
+}
+
+/// [`github_status`] with five actions, in this order: `check` (`Check
+/// sign-in`, remote, no applies_to); `comment` (`Comment`, remote, row,
+/// issue and pull_request, input `body`: text, multiline, required,
+/// `Comment`); `close` (`Close issue`, remote, row, issue); `add_labels`
+/// (`Add labels`, remote, selection, issue, input `labels`: tags, required,
+/// `Labels`); `refresh` (`Refresh`, local, resource, issue).
+pub fn github_with_actions() -> PluginStatus {
+    let mut status = github_status();
+    status.actions = vec![
+        action("check", "Check sign-in", "remote", None, Vec::new()),
+        action(
+            "comment",
+            "Comment",
+            "remote",
+            Some((&["issue", "pull_request"], "row")),
+            vec![input("body", "Comment", "text", true, true)],
+        ),
+        action(
+            "close",
+            "Close issue",
+            "remote",
+            Some((&["issue"], "row")),
+            Vec::new(),
+        ),
+        action(
+            "add_labels",
+            "Add labels",
+            "remote",
+            Some((&["issue"], "selection")),
+            vec![input("labels", "Labels", "tags", false, true)],
+        ),
+        action(
+            "refresh",
+            "Refresh",
+            "local",
+            Some((&["issue"], "resource")),
+            Vec::new(),
+        ),
+    ];
+    status
+}
+
+/// A built-in plugin `work` (`Work`), ready: resource `effort` (`Efforts`),
+/// one bottom tool `work:efforts`, and three local actions on `effort`:
+/// `finish` (`Finish`, row, no input), `reap` (`Reap`, row, input `force`:
+/// bool, `Force`) and `retire` (`Retire`, selection, no input).
+pub fn work_status() -> PluginStatus {
+    let effort = resource("effort", "Efforts", None, 600, 3, Vec::new());
+    let efforts = view("efforts", "effort", &["title", "updated_at"], &[], None);
+    let on_effort = |scope: &'static str| Some((&["effort"][..], scope));
+    PluginStatus {
+        id: "work".into(),
+        name: "Work".into(),
+        version: "0.1.0".into(),
+        host: "dylib".into(),
+        builtin: true,
+        enabled: true,
+        state: PluginState::Ready,
+        hosts: Vec::new(),
+        secrets: Vec::new(),
+        settings: Vec::new(),
+        resources: vec![effort],
+        icon: None,
+        tools: vec![tool(
+            "work",
+            "efforts",
+            "Efforts",
+            None,
+            "bottom",
+            efforts.clone(),
+        )],
+        views: vec![efforts],
+        not_honoured: Vec::new(),
+        provides: Vec::new(),
+        actions: vec![
+            action("finish", "Finish", "local", on_effort("row"), Vec::new()),
+            action(
+                "reap",
+                "Reap",
+                "local",
+                on_effort("row"),
+                vec![input("force", "Force", "bool", false, false)],
+            ),
+            action(
+                "retire",
+                "Retire",
+                "local",
+                on_effort("selection"),
+                Vec::new(),
+            ),
+        ],
     }
 }
 

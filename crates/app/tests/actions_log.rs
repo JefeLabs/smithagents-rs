@@ -8,7 +8,10 @@
 //! approval refused, the run read again, the new plan shown, Approve reached
 //! with Tab and Enter, an approval that gets no answer and a read that gets
 //! none either, then a sheet closed while a cancel waits, which is refused,
-//! and the connection dropping. Later tasks of the plan add their steps.
+//! and a record's plugin actions (a local one asked first, cancelled, asked
+//! again and run, its answer already failed; a remote one refused, one with
+//! no answer and one whose sheet opens), then the connection dropping. Later
+//! tasks of the plan add their steps.
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -25,22 +28,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::DateTime;
-use common::action_runs::{approved, at, conflict_awaiting, proposed, run_id};
-use common::tools::FakeTools;
+use common::action_runs::{
+    approved, at, batch_id, conflict_awaiting, failed, local_command, proposed, run_id,
+};
+use common::tools::{item, work_status, FakeTools};
 use common::ui::{open_shell_options, scroll_changes_to_a_row};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use serde_json::json;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::shell_state::{Clock, ShellState};
+use smithagents_app::shell_state::{Clock, SelectedRecord, ShellState};
+use smithagents_app::views::action_start::{LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID};
 use smithagents_app::views::changes::{changes_open_id, CHANGES_OLDER_ID, CHANGES_TRY_AGAIN_ID};
 use smithagents_app::views::rail::RAIL_CHANGES_ID;
+use smithagents_app::views::record_pane::record_action_id;
 use smithagents_app::views::run_sheet::{
     self, RUN_SHEET_APPROVE_ID, RUN_SHEET_CANCEL_RUN_ID, RUN_SHEET_SHOW_NEW_ID,
 };
-use smithagents_core::action::{ActionRun, RequestBody, RunPlan};
+use smithagents_core::action::{ActionBatch, ActionRun, RequestBody, RunPlan};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
 const NEVER: [&str; 10] = [
@@ -254,6 +262,64 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     tools.answer_run(Err(FakeTools::api_error(409, "not_cancellable", NEVER[8])));
     frame(cx, window);
 
+    // A plugin whose actions are labelled with a value, on a record built
+    // from values: a local action asks first and is cancelled, asked again
+    // and run, its answer already failed; then a remote action refused with
+    // a sentence that names a value, one that gets no answer, and one that
+    // starts a plan whose sheet opens.
+    let mut work = work_status();
+    work.actions[0].label = NEVER[0].into();
+    let mut seal = work.actions[0].clone();
+    seal.id = "seal".into();
+    seal.effect = "remote".into();
+    work.actions.push(seal);
+    let tools_of_work = work.tools.clone();
+    dispatch(
+        cx,
+        window,
+        &state,
+        Action::PluginsLoaded {
+            plugins: vec![work],
+            tools: tools_of_work,
+        },
+    );
+    let record = SelectedRecord {
+        tool_id: "work:efforts".into(),
+        plugin_id: "work".into(),
+        resource: "effort".into(),
+        item: item(NEVER[2], NEVER[1], json!({})),
+    };
+    state.update(cx, |state, cx| state.select_record(record, cx));
+    frame(cx, window);
+    click(cx, window, record_action_id("finish"));
+    click(cx, window, LOCAL_QUESTION_CANCEL_ID);
+    click(cx, window, record_action_id("finish"));
+    click(cx, window, LOCAL_QUESTION_RUN_ID);
+    let mut ended = failed(local_command(7, NEVER[2]), NEVER[8], 0);
+    ended.label = NEVER[0].into();
+    tools.answer_start(Ok(ActionBatch {
+        id: batch_id(7),
+        runs: vec![ended],
+    }));
+    frame(cx, window);
+    click(cx, window, record_action_id("seal"));
+    tools.answer_start(Err(FakeTools::api_error(409, "plugin_disabled", NEVER[8])));
+    frame(cx, window);
+    click(cx, window, record_action_id("seal"));
+    cx.executor().advance_clock(TIMEOUT * 2);
+    frame(cx, window);
+    click(cx, window, record_action_id("seal"));
+    let mut planned = zebra(8);
+    planned.plugin_id = "work".into();
+    planned.action = "seal".into();
+    planned.resource = Some("effort".into());
+    tools.answer_start(Ok(ActionBatch {
+        id: batch_id(8),
+        runs: vec![planned],
+    }));
+    frame(cx, window);
+    press(cx, window, "escape");
+
     // The connection drops, and comes back.
     dispatch(
         cx,
@@ -274,6 +340,15 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
         log.contains(&run_id(1).to_string()),
         "no line of the log names the run"
     );
+    // The steps of a record's plugin actions were logged: a start, a
+    // question, a refusal by its code.
+    for line in [
+        "starting an action",
+        "a local action asks first",
+        "plugin_disabled",
+    ] {
+        assert!(log.contains(line), "the log has no line {line:?}");
+    }
     for value in NEVER {
         assert!(!log.contains(value), "the log holds a value it must not");
     }
