@@ -102,6 +102,9 @@ pub struct StepRowVm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepsVm {
     pub title: String,
+    /// The runtime's shown name, as the title says it: what Cancel's name
+    /// says the copy goes to ([`cancel_copy_label`]).
+    pub name: String,
     pub rows: Vec<StepRowVm>,
     /// The check's Warning lines ([`check_warnings`]), and that the daemon
     /// there did not answer.
@@ -113,7 +116,9 @@ pub struct StepsVm {
     /// nothing.
     pub ending: Option<String>,
     pub try_again: bool,
-    /// Offered while "Copy the daemon" runs, never else.
+    /// Offered while "Copy the daemon" runs, never else. The page draws it
+    /// only once the copy has told how far it is
+    /// ([`StepsVm::offers_cancel`]).
     pub cancel: bool,
     pub ended: bool,
     /// Whether a daemon was running there at the check (its lockfile): only
@@ -194,6 +199,7 @@ pub fn steps_vm(kind: InstallKind, name: &str, connect: bool) -> StepsVm {
     }
     StepsVm {
         title: steps_title(kind, name),
+        name: name.to_owned(),
         rows,
         warnings: Vec::new(),
         note: None,
@@ -435,6 +441,19 @@ impl StepsVm {
             ConnectState::Stopped(text) => StepState::Failed(text),
             ConnectState::Left => StepState::Done(Some(NOT_FOLLOWED_TEXT.to_owned())),
         };
+    }
+
+    /// Whether Cancel is drawn: `cancel`, and "Copy the daemon" runs and
+    /// has told how far it is. A copy with nothing to copy is told as
+    /// running and then as done, in two sends from the runner's thread: a
+    /// frame drawn between them shows no Cancel, since such a copy tells no
+    /// progress.
+    pub fn offers_cancel(&self) -> bool {
+        self.cancel
+            && self.rows.iter().any(|row| {
+                row.label == COPY_STEP
+                    && matches!(row.state, StepState::Running { text: Some(_), .. })
+            })
     }
 
     /// Once, after an install whose check found Claude Code.

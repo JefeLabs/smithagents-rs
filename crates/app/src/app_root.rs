@@ -515,7 +515,8 @@ impl AppRoot {
     ///
     /// `Ask` asks the question before a runtime's daemon is changed, `Steps`
     /// runs what the question's own button confirmed, and `TryAgain` asks
-    /// that question again ([`runs`]).
+    /// that question again ([`runs`]). `CancelCopy` ends the copy of the
+    /// steps under way, and nothing else of them.
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
@@ -574,7 +575,12 @@ impl AppRoot {
                         .update(cx, |page, cx| page.operation_failed(text, cx));
                 }
             }
-            PageEvent::ClosePanel => self.page.update(cx, |page, cx| page.close_panel(cx)),
+            PageEvent::ClosePanel => {
+                // Steps whose "Connect" row was still followed go with it.
+                self.panel_goes();
+                self.page.update(cx, |page, cx| page.close_panel(cx))
+            }
+            PageEvent::CancelCopy => self.cancel_copy(cx),
             PageEvent::Ask {
                 workspace,
                 runtime,
@@ -1003,6 +1009,8 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Steps whose "Connect" row follows this shell say that it went.
+        self.shell_goes(cx);
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
         // Only the shells push notifications.
@@ -1026,6 +1034,9 @@ impl AppRoot {
     fn shut_down(&mut self, cx: &mut App) {
         self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
+        // Steps under way end here, with the runner: none is left without
+        // an owner, and nothing is opened again or asked.
+        self.runs_end_with_the_window();
         drop(self.runner.take());
     }
 }

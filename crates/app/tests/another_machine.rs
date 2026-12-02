@@ -29,10 +29,10 @@ use common::page::{
     has_focus, label, menu_lines, name, open_id, open_runtime_menu, open_with, press, shell_state,
     until,
 };
-use common::remote::{scripted_config, Asked, ScriptedRemote};
+use common::remote::{check_report, scripted_config, Asked, ScriptedRemote};
 use common::root::{
-    linked_shells, offline_shells, offline_shells_asked, open_root_told, recording_engine,
-    scripted_remote,
+    daemons_with_bundle, linked_shells, offline_shells, offline_shells_asked, open_root_told,
+    recording_engine, scripted_remote,
 };
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
@@ -44,9 +44,9 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_root::AppRootOptions;
 use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
-use smithagents_app::install_vm::{RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
+use smithagents_app::install_vm::{steps_vm, StepsContext, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
-use smithagents_app::model::ShellModel;
+use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::views::banner::BANNER_HINT_ID;
 use smithagents_app::views::status_bar::STATUS_MESSAGE_ID;
@@ -62,13 +62,14 @@ use smithagents_app::views::workspaces::{
     STEPS_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 use smithagents_app::views::workspaces::{
-    PageEvent, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID, WHERE_LOCAL_ID,
+    PageEvent, CANCEL_COPY_ID, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID,
+    WHERE_LOCAL_ID,
 };
 use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
 use smithagents_client::remote::{
-    Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallKind, MachineCheck,
-    RemoteError, Unanswered,
+    Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallEvent, InstallKind,
+    MachineCheck, PathInUse, RemoteError, Step, StepNote, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
@@ -2425,11 +2426,17 @@ fn the_steps_go_on_while_the_page_is_closed(cx: &mut TestAppContext) {
     assert_eq!(banner_text(cx, window), "");
 
     // Shown again, the page shows the steps as they ended, and is free.
+    // Their last row is of the Workspace opened again under the page.
     press(cx, window, "cmd-shift-o");
     assert!(ended(cx, window));
     assert_eq!(
         row_names(cx, window),
-        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+        [
+            "Connect over SSH: done",
+            MACHINE,
+            "Start the daemon: done",
+            "Connect: done, Connected"
+        ]
     );
     open_runtime_menu(cx, window, &studio());
     assert_eq!(menu_lines(cx, window), MENU);
@@ -2690,4 +2697,519 @@ fn a_held_run_whose_work_panics_still_reopens_the_workspace(cx: &mut TestAppCont
     assert!(!dialog_open(cx, window));
     open_runtime_menu(cx, window, &studio());
     assert_eq!(menu_lines(cx, window), MENU);
+}
+
+// ---- How a run ends: Connect, Cancel, a closed page, a quit ------------------
+
+/// What a cancelled copy leaves, under the rows.
+const CANCELLED_ENDING: &str = "The copy was cancelled. Nothing was stopped or replaced on build \
+                                box. A part of the copy may be left in the daemon's folder there; \
+                                the next copy tries to remove it first.";
+/// The Connect row once its shell went.
+const NOT_FOLLOWED: &str = "Connect: done, Not followed: another Workspace was opened.";
+
+/// Says [`PageEvent::CancelCopy`], as a click of Cancel that was on its way
+/// when the button went would.
+fn emit_cancel(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| cx.emit(PageEvent::CancelCopy));
+    cx.run_until_parked();
+}
+
+/// A machine with an older daemon running, whose Upgrade copies and
+/// activates.
+fn machine_to_upgrade() -> Arc<ScriptedRemote> {
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(older()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Ok(older())]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    scripted
+}
+
+/// A machine with this app's daemon running, whose Restart stops and starts
+/// it.
+fn machine_to_restart() -> Arc<ScriptedRemote> {
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    scripted
+}
+
+#[gpui_kit::test]
+fn cancel_is_offered_during_the_copy_only_and_says_what_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_upgrade();
+    let check = scripted.hold(Asked::CheckMachine);
+    // Studio is open: its link is held for the run.
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    let held = current_shell(cx, &root);
+    until(cx, "the check runs", |cx| {
+        row_names(cx, window)[1] == "Check the machine: running, 0 s"
+    });
+    assert!(
+        !drawn(cx, window, CANCEL_COPY_ID),
+        "no Cancel during the check"
+    );
+    // A cancel before the copy began changes nothing.
+    emit_cancel(cx, &root);
+
+    let copy = scripted.hold(Asked::Copy);
+    check();
+    until(cx, "the copy runs", |cx| drawn(cx, window, CANCEL_COPY_ID));
+    assert_eq!(
+        name(cx, window, CANCEL_COPY_ID),
+        "Cancel the copy to build box"
+    );
+    assert!(
+        row_names(cx, window)[2].starts_with("Copy the daemon: running, 0 of "),
+        "{:?}",
+        row_names(cx, window)
+    );
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert!(!drawn(cx, window, PANEL_CLOSE_ID));
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
+
+    // Cancel, reached with Tab and pressed with Enter, ends the copy, which
+    // the inner machine still holds; a second one is ignored.
+    tab_to(cx, window, CANCEL_COPY_ID);
+    press(cx, window, "enter");
+    assert!(
+        !drawn(cx, window, CANCEL_COPY_ID),
+        "Cancel goes as it is pressed"
+    );
+    emit_cancel(cx, &root);
+    until(cx, "the steps to end", |cx| ended(cx, window));
+    let rows = row_names(cx, window);
+    assert_eq!(rows[2], "Copy the daemon: failed, Cancelled.");
+    assert_eq!(rows[3], "Start the daemon: pending");
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), CANCELLED_ENDING);
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+    assert!(drawn(cx, window, TRY_AGAIN_ID));
+    // The hold ended: Studio was opened again, and the row follows it.
+    assert!(current_shell(cx, &root) != held);
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(rows[4], "Connect: done, Connected");
+    // Nothing more was asked of the machine: no activation, no stop, no
+    // start, neither now nor once its copy is let go.
+    copy();
+    cx.run_until_parked();
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    press(cx, window, "escape");
+
+    // Again, to the end: no Cancel while the daemon is started, and a
+    // cancel that comes after the copy ended changes nothing and is not
+    // said.
+    let activate = scripted.hold(Asked::Activate);
+    click(cx, window, TRY_AGAIN_ID);
+    confirm(cx, window);
+    until(cx, "the start runs", |cx| {
+        row_names(cx, window)[3].starts_with("Start the daemon: running")
+    });
+    assert!(
+        !drawn(cx, window, CANCEL_COPY_ID),
+        "no Cancel during the start"
+    );
+    emit_cancel(cx, &root);
+    activate();
+    until_ended(cx, window, &scripted, 7);
+    assert_eq!(
+        scripted.asked()[3..],
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    let rows = row_names(cx, window);
+    assert!(
+        rows[2].starts_with("Copy the daemon: done, ") && rows[2].ends_with(" MB"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[3], "Start the daemon: done");
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+}
+
+/// Cancel is drawn only once the copy has told how far it is: a copy with
+/// nothing to copy is told as running and as done in two sends, and a frame
+/// drawn between them shows no Cancel.
+#[gpui_kit::test]
+fn a_copy_with_nothing_to_copy_never_offers_cancel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // This app's daemon is there, and the one running answers older: an
+    // Upgrade copies nothing and restarts it.
+    let scripted = machine_to_restart();
+    scripted.answer_running(vec![Ok(older())]);
+    let stop = scripted.hold(Asked::Stop);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // The frames between the two sends, as the page draws them.
+    let context = StepsContext {
+        name: "build box".into(),
+        ssh: studio_place(cx, &root),
+        open: false,
+        bundles: daemons_with_bundle(&home),
+        expected: this(),
+    };
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    let now = cx.executor().now();
+    let mut vm = steps_vm(InstallKind::Upgrade, "build box", false);
+    let mut show = |cx: &mut TestAppContext, event: InstallEvent| {
+        vm.apply(&context, &event, now);
+        let vm = vm.clone();
+        page.update(cx, |page, cx| page.show_steps(vm, cx));
+        cx.run_until_parked();
+    };
+    show(cx, InstallEvent::Running(Step::Copy));
+    assert_eq!(row_names(cx, window)[2], "Copy the daemon: running, 0 s");
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+    show(
+        cx,
+        InstallEvent::Done(Step::Copy, StepNote::AlreadyInstalled),
+    );
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Copy the daemon: done, Already installed"
+    );
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+    // A copy that told how far it is offers it.
+    show(cx, InstallEvent::Running(Step::Copy));
+    show(
+        cx,
+        InstallEvent::Progress {
+            done: 31_000_000,
+            total: 48_000_000,
+        },
+    );
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Copy the daemon: running, 31 of 48 MB · 0 s"
+    );
+    assert!(drawn(cx, window, CANCEL_COPY_ID));
+    page.update(cx, |page, cx| page.close_panel(cx));
+
+    // And the run itself: held at the stop that follows, the copy reads
+    // done and no Cancel is drawn.
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until(cx, "the start runs", |cx| {
+        row_names(cx, window)[3].starts_with("Start the daemon: running")
+    });
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Copy the daemon: done, Already installed"
+    );
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+    stop();
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+}
+
+#[gpui_kit::test]
+fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_restart();
+    // Studio is open, and its link does not get through.
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    const WAITING: &str = "Connect: running, SSH to dev@build.example did not answer in time.";
+
+    // A Restart of the open runtime: "Connect" is its last row, pending
+    // while the steps run.
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    let held = current_shell(cx, &root);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    let rows = row_names(cx, window);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[3], "Connect: pending");
+    check();
+    until_ended(cx, window, &scripted, 4);
+    assert!(current_shell(cx, &root) != held, "Studio was opened again");
+    // It runs while the new link connects, with what the link last said
+    // and the time passed, and does not hold the page: the steps have
+    // ended, and the menu is free.
+    until(cx, "the new link's failure", |cx| {
+        row_names(cx, window)[3] == format!("{WAITING} · 0 s")
+    });
+    assert_eq!(
+        row_names(cx, window)[..3],
+        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+    );
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(row_names(cx, window)[3], format!("{WAITING} · 3 s"));
+    assert!(drawn(cx, window, PANEL_CLOSE_ID));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    press(cx, window, "escape");
+
+    // The new shell connects over HTTPS: done, with the path it took.
+    let connect = |cx: &mut TestAppContext, path: Option<PathInUse>| {
+        shell_state(cx, &root).update(cx, |state, cx| {
+            state.dispatch(Action::DataPathChanged(path), cx);
+            state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        });
+        cx.run_until_parked();
+    };
+    connect(
+        cx,
+        Some(PathInUse::Https {
+            host: "build.example".into(),
+            port: 7443,
+        }),
+    );
+    assert_eq!(row_names(cx, window)[3], "Connect: done, HTTPS, port 7443");
+    // Once connected, the row is no longer followed: a link that drops
+    // later is the banner's to say.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(row_names(cx, window)[3], "Connect: done, HTTPS, port 7443");
+
+    // Another run, whose new link stops because no daemon is installed
+    // there: failed, with the link's sentence.
+    link_remote.answer_checks(vec![Ok(check_report(DaemonFound::Missing, None))]);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 8);
+    until(cx, "the new link to stop", |cx| {
+        row_names(cx, window)[3] == "Connect: failed, SmithAgents is not installed on build box."
+    });
+
+    // A third, and another Workspace is opened while "Connect" runs: the
+    // shell it followed went, and the row says so.
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 12);
+    until(cx, "the new link's failure", |cx| {
+        row_names(cx, window)[3].starts_with(WAITING)
+    });
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+
+    // A Restart of a runtime of a Workspace that is not open, on a machine
+    // the open one does not reach: no "Connect" row.
+    choose(cx, window, &far(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 16);
+    assert_eq!(
+        row_names(cx, window),
+        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+    );
+
+    // Studio again, and another Workspace is opened while its steps run:
+    // nothing is opened again when they end, and the row says so.
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 5
+    });
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(row_names(cx, window)[3], "Connect: pending");
+    let shell = current_shell(cx, &root);
+    check();
+    until_ended(cx, window, &scripted, 20);
+    assert!(
+        current_shell(cx, &root) == shell,
+        "nothing was opened again"
+    );
+    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+}
+
+/// A run whose steps have ended while "Connect" still runs: closing the
+/// panel, or another run on the page, ends the following, and the shell
+/// connects on under it.
+#[gpui_kit::test]
+fn the_connect_row_goes_with_its_panel(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_restart();
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+    until(cx, "Connect runs", |cx| {
+        row_names(cx, window)[3].starts_with("Connect: running")
+    });
+    click(cx, window, PANEL_CLOSE_ID);
+    assert!(!drawn(cx, window, STEPS_ID));
+    // The shell connecting later brings no panel back.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, window, STEPS_ID));
+
+    // A row's check takes the panel of steps whose "Connect" still runs:
+    // the shell connecting later does not take it back.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+    });
+    choose(cx, window, &far(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 8);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 12);
+    until(cx, "Connect runs", |cx| {
+        row_names(cx, window)[3].starts_with("Connect: running")
+    });
+    choose(cx, window, &far(), "Check the machine");
+    until_checked(cx, window);
+    assert!(!drawn(cx, window, STEPS_ID));
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    cx.run_until_parked();
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert!(drawn(cx, window, CHECK_ID));
+}
+
+#[gpui_kit::test]
+fn closing_the_page_leaves_the_run_going(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_upgrade();
+    let copy = scripted.hold(Asked::Copy);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until(cx, "the copy runs", |cx| drawn(cx, window, CANCEL_COPY_ID));
+
+    // Escape closes the page; the run goes on under it, to its end.
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
+    copy();
+    until(cx, "the run to go on", |_| scripted.asked().len() == 4);
+    assert_eq!(scripted.asked()[3], Asked::Activate);
+
+    // Shown again, the page shows the steps, all done, and is free.
+    press(cx, window, "cmd-shift-o");
+    until(cx, "the steps to end", |cx| ended(cx, window));
+    let rows = row_names(cx, window);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "Connect over SSH: done");
+    assert_eq!(rows[1], MACHINE);
+    assert!(
+        rows[2].starts_with("Copy the daemon: done, ") && rows[2].ends_with(" MB"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[3], "Start the daemon: done");
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    assert!(!drawn(cx, window, CANCEL_COPY_ID));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+}
+
+#[gpui_kit::test]
+fn quitting_during_a_run_ends_its_ssh_and_activates_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_upgrade();
+    let release = scripted.hold(Asked::Copy);
+    // Studio is open: the run holds its link.
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _, built) = offline_shells_asked(&home, |_| vec![]);
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    // An Upgrade at "Copy the daemon".
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until(cx, "the copy runs", |cx| drawn(cx, window, CANCEL_COPY_ID));
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
+
+    // The window closes, which shuts the root down: its runner is dropped
+    // and the runner's thread joined before the root is gone.
+    let gone = root.downgrade();
+    drop(root);
+    cx.update_window(window.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(gone.upgrade().is_none(), "the root went with its window");
+
+    // The run went with the runner: letting the copy go now reaches no
+    // one, nothing was activated, stopped or started, and no shell was
+    // built again.
+    release();
+    cx.run_until_parked();
+    assert_eq!(
+        scripted.times(Asked::Activate),
+        0,
+        "the run went with the runner"
+    );
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
+    );
+    assert_eq!(built.borrow().len(), 1, "nothing was opened again");
 }

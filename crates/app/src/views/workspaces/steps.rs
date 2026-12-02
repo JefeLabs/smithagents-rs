@@ -18,7 +18,10 @@
 //! runs nothing: the page says [`PageEvent::TryAgain`], and the root asks
 //! the run's question again.
 //!
-//! This draws no Cancel: [`StepsVm::cancel`] is not read here.
+//! `Cancel` is drawn on the row of "Copy the daemon", at its end, while the
+//! copy runs and has told how far it is ([`StepsVm::offers_cancel`]), and
+//! at no other time; its name says which runtime the copy goes to. It only
+//! says [`PageEvent::CancelCopy`]: the root ends the copy.
 
 use std::time::Instant;
 
@@ -31,12 +34,14 @@ use gpui_kit::{
     Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 
-use super::{PageEvent, WorkspacesPage, PANEL_CLOSE_ID};
+use super::{PageEvent, WorkspacesPage, CANCEL_COPY_ID, PANEL_CLOSE_ID};
 use crate::check_vm::{line_label, CheckLineVm, Severity};
 use crate::install_vm::{
-    close_label, try_again_label, StepState, StepsVm, CLOSE_LABEL, TRY_AGAIN_LABEL,
+    cancel_copy_label, close_label, try_again_label, StepState, StepsVm, CLOSE_LABEL, COPY_STEP,
+    TRY_AGAIN_LABEL,
 };
 use crate::views::pane_heading;
+use crate::workspace_vm::CANCEL_LABEL;
 
 /// Element id of the steps' list: one list item per step.
 pub const STEPS_ID: &str = "workspace-steps";
@@ -79,6 +84,18 @@ pub(super) fn steps_panel(
             StepState::Failed(_) => (IconName::CircleX, theme.danger),
         };
         let text = Some(vm.row_text(n, now)).filter(|text| !text.is_empty());
+        // On the row of the copy, while it runs and has told how far it is.
+        let cancel = (row.label == COPY_STEP && vm.offers_cancel()).then(|| {
+            Button::new(CANCEL_COPY_ID)
+                .label(CANCEL_LABEL)
+                .accessibility_label(cancel_copy_label(&vm.name))
+                .outline()
+                .small()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    tracing::debug!("the steps' Cancel, on the start page");
+                    cx.emit(PageEvent::CancelCopy);
+                }))
+        });
         h_flex()
             .id(step_row_id(n))
             .role(Role::ListItem)
@@ -95,6 +112,7 @@ pub(super) fn steps_panel(
                     .child(Label::new(row.label).text_sm().text_color(foreground))
                     .children(text.map(|text| Label::new(text).text_xs().text_color(muted))),
             )
+            .children(cancel)
     });
     let warnings = (!vm.warnings.is_empty()).then(|| {
         let lines = vm.warnings.iter().enumerate().map(|(n, text)| {

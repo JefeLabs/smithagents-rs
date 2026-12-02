@@ -154,6 +154,9 @@ pub const DAEMON_QUESTION_TITLE_ID: &str = "workspace-daemon-question-title";
 pub const DAEMON_QUESTION_TEXT_ID: &str = "workspace-daemon-question-text";
 pub const DAEMON_QUESTION_CANCEL_ID: &str = "workspace-daemon-question-cancel";
 pub const DAEMON_QUESTION_CONFIRM_ID: &str = "workspace-daemon-question-confirm";
+/// Element id of the steps' `Cancel`, on the row of "Copy the daemon" while
+/// the copy runs and has told how far it is; drawn at no other time.
+pub const CANCEL_COPY_ID: &str = "workspace-steps-cancel";
 
 /// Element id of Workspace `id`'s card.
 pub fn workspace_row_id(id: &WorkspaceId) -> ElementId {
@@ -237,6 +240,9 @@ pub enum PageEvent {
     /// The steps' `Try again`: the root asks the question of the run the
     /// steps are of again. It runs nothing by itself.
     TryAgain,
+    /// The steps' `Cancel`, on the row of "Copy the daemon" while it runs:
+    /// the root ends the copy, and nothing else of the run.
+    CancelCopy,
 }
 
 /// What the page disables things by: whether an operation runs, the

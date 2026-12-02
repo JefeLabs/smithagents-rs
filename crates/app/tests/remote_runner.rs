@@ -6,16 +6,17 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use smithagents_app::link::logged_remote_error;
-use smithagents_app::remote_runner::RemoteRunner;
+use smithagents_app::remote_runner::{CancelCopy, RemoteRunner};
 use smithagents_app::{remote_options, AppConfig};
-use smithagents_client::remote::RemoteError;
+use smithagents_client::remote::{tar_len, Bundle, Remote, RemoteError};
 use smithagents_core::daemon::DaemonVersion;
+use smithagents_test_support::{scripted_config, Asked, ScriptedRemote};
 
 #[test]
 fn a_works_answer_comes_back() {
@@ -67,6 +68,141 @@ fn dropping_the_runner_ends_what_runs() {
         "its thread was joined: the guard went before drop returned"
     );
     assert_eq!(block_on(answer), None);
+}
+
+/// A bundle in `scratch`: a stand-in `smithagentsd` and an empty `plugins/`.
+fn bundle_in(scratch: &Path) -> Bundle {
+    let folder = scratch.join("linux-x86_64");
+    fs::create_dir_all(folder.join("plugins")).unwrap();
+    fs::write(folder.join("smithagentsd"), b"stub").unwrap();
+    Bundle::read(&folder).unwrap()
+}
+
+#[test]
+fn a_cancel_after_the_copy_ended_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = bundle_in(dir.path());
+    let expected = DaemonVersion::this_build();
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scripted_ok = || {
+        let scripted = ScriptedRemote::new(scripted_config(None, None));
+        scripted.answer_copies(vec![Ok(())]);
+        scripted
+    };
+
+    // A copy that answers by itself: a cancel after it changes nothing and
+    // is not said, however often it is called.
+    let scripted = scripted_ok();
+    let (remote, canceller) = CancelCopy::new(scripted.clone());
+    let answer = tokio_runtime.block_on(remote.copy(&bundle, &expected, &|_| {}));
+    assert_eq!(answer, Ok(()));
+    canceller.cancel();
+    canceller.cancel();
+    assert!(!canceller.cancelled());
+    assert_eq!(scripted.asked(), [Asked::Copy]);
+
+    // A copy that runs: a cancel ends it at once, as a failed copy, while
+    // the inner remote's copy is still held, and is said.
+    let scripted = scripted_ok();
+    let release = scripted.hold(Asked::Copy);
+    let (remote, canceller) = CancelCopy::new(scripted.clone());
+    let told = AtomicU64::new(0);
+    let progress = |done: u64| told.store(done, SeqCst);
+    let answer = tokio_runtime.block_on(async {
+        let mut copy = remote.copy(&bundle, &expected, &progress);
+        assert!(
+            futures::poll!(&mut copy).is_pending(),
+            "the copy is under way, and held"
+        );
+        assert!(!canceller.cancelled());
+        canceller.cancel();
+        assert!(canceller.cancelled());
+        // A second cancel is nothing more.
+        canceller.cancel();
+        copy.await
+    });
+    assert!(
+        matches!(answer, Err(RemoteError::CopyFailed { .. })),
+        "{answer:?}"
+    );
+    assert!(canceller.cancelled());
+    assert_eq!(
+        told.load(SeqCst),
+        tar_len(&bundle) / 2,
+        "the inner copy was dropped where it stood: its second half was never told"
+    );
+    assert_eq!(scripted.asked(), [Asked::Copy]);
+    release();
+
+    // A cancel before the copy began changes nothing and is not said: the
+    // copy then runs as queued.
+    let scripted = scripted_ok();
+    let (remote, canceller) = CancelCopy::new(scripted.clone());
+    canceller.cancel();
+    assert!(!canceller.cancelled());
+    let answer = tokio_runtime.block_on(remote.copy(&bundle, &expected, &|_| {}));
+    assert_eq!(answer, Ok(()));
+    assert!(!canceller.cancelled());
+    assert_eq!(scripted.asked(), [Asked::Copy]);
+
+    // A copy dropped while it ran (the runner went): a cancel after that
+    // ends nothing, and is not said.
+    let scripted = scripted_ok();
+    let release = scripted.hold(Asked::Copy);
+    let (remote, canceller) = CancelCopy::new(scripted.clone());
+    tokio_runtime.block_on(async {
+        let mut copy = remote.copy(&bundle, &expected, &|_| {});
+        assert!(futures::poll!(&mut copy).is_pending());
+    });
+    canceller.cancel();
+    assert!(!canceller.cancelled());
+    release();
+}
+
+#[test]
+fn every_call_but_the_copy_is_the_inner_remotes() {
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let stopped: Result<(), RemoteError> = Err(RemoteError::DidNotStop);
+    scripted.answer_stops(vec![stopped.clone()]);
+    scripted.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    scripted.answer_starts(vec![Err(RemoteError::NotInstalled)]);
+    scripted.answer_activates(vec![Err(RemoteError::Unusable)]);
+    scripted.answer_machine_checks(vec![Err(RemoteError::NoCheck)]);
+    let (remote, canceller) = CancelCopy::new(scripted.clone());
+    // A cancel changes none of them.
+    canceller.cancel();
+    assert_eq!(remote.config(), scripted.config());
+    assert_eq!(block_on(remote.stop()), stopped);
+    assert_eq!(
+        block_on(remote.check()).unwrap_err(),
+        RemoteError::SshTimedOut
+    );
+    assert_eq!(
+        block_on(remote.start()).unwrap_err(),
+        RemoteError::NotInstalled
+    );
+    assert_eq!(
+        block_on(remote.activate()).unwrap_err(),
+        RemoteError::Unusable
+    );
+    assert_eq!(
+        block_on(remote.check_machine(&|| {})).unwrap_err(),
+        RemoteError::NoCheck
+    );
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::Stop,
+            Asked::Check,
+            Asked::Start,
+            Asked::Activate,
+            Asked::CheckMachine
+        ]
+    );
+    assert!(!canceller.cancelled());
 }
 
 /// A line `ssh` prints, which names a user and a host.

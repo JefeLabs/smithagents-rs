@@ -44,6 +44,39 @@
 //! reach it opens, and after it the Workspace whose link was held is opened
 //! again, when it is still the open one ([`AppRoot::reconnect`]).
 //!
+//! # How a run ends
+//!
+//! - **Its steps end** (an answer, a failure, no answer at all): the page
+//!   is free, the hold ends, and the Workspace whose link was held is
+//!   opened again. The steps of such a run have a last row, "Connect",
+//!   which follows the shell opened again without holding the page: done
+//!   once it is connected, failed once its link has stopped for good,
+//!   running until then; "Not followed" when another Workspace was opened
+//!   meanwhile, so that no shell was opened again, or when the followed
+//!   shell goes ([`AppRoot::shell_goes`], which whatever replaces or drops
+//!   the shell calls).
+//! - **Cancel**, while "Copy the daemon" runs and at no other time: the
+//!   run's remote is a [`CancelCopy`], whose copy the root ends
+//!   ([`AppRoot::cancel_copy`]). The run then ends as a failed copy does,
+//!   and asks the machine nothing more. A cancel that comes before the
+//!   copy began or after it ended changes nothing, and is not said.
+//! - **The page closed** (its way back, Escape) or **another Workspace
+//!   opened**: the run goes on, since the runner and the run are the
+//!   root's; the page shown again shows the steps.
+//! - **The root shut down** (its window closes, or the app quits): the
+//!   runner is dropped next and its thread joined, so an `ssh` under way is
+//!   killed with its process group. The run ends there
+//!   ([`AppRoot::runs_end_with_the_window`]): nothing is opened again,
+//!   nothing is asked, and no hold is left. What the machine then holds is
+//!   what the next connect reads: during the check, nothing changed;
+//!   during the copy, a part of the copy the next copy tries to remove
+//!   first; during an activation or a restart, the old daemon running, or
+//!   stopped with its folder as it was, or the new one in place and
+//!   stopped, which the link's next connect starts.
+//! - **The app killed**: no drop runs, so its `ssh` calls live on in their
+//!   own process groups and usually finish their scripts on the other
+//!   machine; the next start's link reads what it finds when it connects.
+//!
 //! The root logs a Workspace's and a runtime's id and fixed words only:
 //! never a name, a destination, a folder, a line of the check or a
 //! failure's sentence (a failure by [`logged_remote_error`]); of a run, its
@@ -52,7 +85,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use smithagents_client::remote::{
     run_install, Asked, DaemonFound, InstallEvent, InstallKind, MachineCheck, RemoteError, Step,
     Unanswered,
@@ -66,9 +99,13 @@ use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
 };
 use crate::install_vm::{
-    held_text, steps_vm, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT,
+    held_text, steps_vm, ConnectState, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
+    UNLOCKED_TEXT,
 };
-use crate::link::logged_remote_error;
+use crate::link::{logged_remote_error, DaemonLink, LinkFailure};
+use crate::model::Connection;
+use crate::remote_runner::{CancelCopy, CopyCanceller};
+use crate::shell_state::ShellState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
 use crate::workspace_vm::runtime_shown_name;
@@ -104,6 +141,10 @@ pub(super) struct Runs {
     /// The open Workspace whose link the run under way holds off, until
     /// [`AppRoot::reconnect`] takes it.
     held: Option<Held>,
+    /// The steps that have ended and whose "Connect" row still follows the
+    /// shell their run had opened again, until that shell is connected, its
+    /// link stops for good, it goes, or the steps leave the page's panel.
+    following: Option<Following>,
     /// What the app's start said of the app home's lock
     /// ([`AppRoot::lock_is`]); `None` until it has: a root that was never
     /// told holds no lock as far as it knows, and runs no steps.
@@ -141,9 +182,24 @@ struct Stepping {
     vm: StepsVm,
     /// What this run's question said: a question asked as it ends keeps it.
     said: QuestionContext,
+    /// Ends this run's copy while it runs, and nothing else of it.
+    canceller: CopyCanceller,
+    /// Whether the steps have a "Connect" row: the run holds the open
+    /// Workspace's link, which is opened again as it ends.
+    connect: bool,
     /// Drains what the work tells; dropped as the run ends.
     _news: Task<()>,
     /// Draws the page again each second, for the time passed.
+    _ticks: Task<()>,
+}
+
+/// Steps that have ended, whose "Connect" row follows a shell.
+struct Following {
+    /// The steps as they ended, their "Connect" row as last told.
+    vm: StepsVm,
+    /// Hears the followed shell's state change.
+    _watch: Subscription,
+    /// Draws the page again each second, for the time the row has run.
     _ticks: Task<()>,
 }
 
@@ -232,6 +288,9 @@ impl AppRoot {
         if let Some((_, runtime)) = &of.listed {
             // What the last check found is no longer known to hold.
             self.runs.found_none.remove(runtime);
+            // A row's check takes the panel: steps whose "Connect" row was
+            // still followed leave it.
+            self.runs.following = None;
         }
         let since = cx.background_executor().now();
         let remote = (self.remote.remotes)(&of.ssh);
@@ -661,8 +720,16 @@ impl AppRoot {
     /// was never told ([`UNLOCKED_TEXT`]). Also refused: once the root has
     /// shut down. "The same machine and folder"
     /// is [`SshRuntime::may_be_the_same_daemon`]. The record of the last
-    /// check of this runtime goes as the run begins. The steps have no
-    /// "Connect" row yet.
+    /// check of this runtime goes as the run begins.
+    ///
+    /// How a run ends. The steps of a run that holds the open Workspace's
+    /// link end with a "Connect" row, which follows the shell opened again
+    /// (`AppRoot::follow`) and reads "Not followed" when none was, or once
+    /// that shell goes. The copy can be cancelled while it runs
+    /// (`AppRoot::cancel_copy`), and nothing else can. The page closed, or
+    /// another Workspace opened, the run goes on: it is the root's. The
+    /// root shut down (its window closes, or the app quits), the run ends
+    /// with the runner (`AppRoot::runs_end_with_the_window`).
     pub fn run_steps(
         &mut self,
         workspace: &WorkspaceId,
@@ -728,11 +795,16 @@ impl AppRoot {
             bundles: self.remote.bundles.clone(),
             expected: DaemonVersion::this_build(),
         };
-        let vm = steps_vm(kind, &context.name, false);
+        // These steps take the panel of any that ended before them.
+        self.runs.following = None;
+        // A run that holds the open Workspace's link opens it again as it
+        // ends: its steps end with "Connect".
+        let holds = self.open_reaches(&context.ssh);
+        let vm = steps_vm(kind, &context.name, holds);
 
         // Held before the work exists: no link of this window asks that
         // machine or starts a daemon there from here on.
-        if self.open_reaches(&context.ssh) {
+        if holds {
             tracing::info!(workspace = %self.open_id, "holding the open Workspace's link off");
             let state = self.shell.read(cx).state().clone();
             let note = held_text(&vm.title);
@@ -744,7 +816,9 @@ impl AppRoot {
             });
         }
 
-        let remote = (self.remote.remotes)(&context.ssh);
+        // The run's remote, whose copy Cancel can end; every other call is
+        // the factory's remote's, untouched.
+        let (remote, canceller) = CancelCopy::new((self.remote.remotes)(&context.ssh));
         let (bundles, expected) = (context.bundles.clone(), context.expected.clone());
         let (tell, mut news) = mpsc::unbounded_channel();
         let work = async move {
@@ -805,6 +879,8 @@ impl AppRoot {
             context,
             vm: vm.clone(),
             said,
+            canceller,
+            connect: holds,
             _news: news,
             _ticks: ticks,
         });
@@ -826,6 +902,13 @@ impl AppRoot {
         let now = cx.background_executor().now();
         run.context.open = run.workspace == self.open_id;
         for event in told {
+            if matches!(event, InstallEvent::Failed(Step::Copy, _)) && run.canceller.cancelled() {
+                // The failure a cancelled copy answers is not a sentence
+                // to show: the run's end says that it was cancelled
+                // ([`StepsVm::end`]), and comes right after.
+                run.vm.cancel = false;
+                continue;
+            }
             run.vm.apply(&run.context, event, now);
         }
         let vm = run.vm.clone();
@@ -850,18 +933,24 @@ impl AppRoot {
         };
         let (workspace, runtime, kind) = (run.workspace, run.runtime, run.kind);
         run.context.open = workspace == self.open_id;
+        // Whether a cancel ended the copy while it ran: the copy then
+        // answered a failure, and the run ended there.
+        let cancelled = run.canceller.cancelled();
         match &done {
             Some(result) => {
                 match result {
                     Ok(_) => tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
                         "the steps ended"),
+                    Err((Step::Copy, _)) if cancelled => {
+                        tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
+                            "the steps ended: the copy was cancelled")
+                    }
                     Err((step, error)) => {
                         tracing::info!(workspace = %workspace, runtime = %runtime, ?kind, ?step,
                             "the steps failed: {}", logged_remote_error(error))
                     }
                 }
-                // Never a cancel: this version offers none.
-                run.vm.end(&run.context, kind, result, false);
+                run.vm.end(&run.context, kind, result, cancelled);
             }
             None => {
                 tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
@@ -871,8 +960,9 @@ impl AppRoot {
         }
         let busy = self.busy();
         let vm = run.vm;
+        let shown = vm.clone();
         self.page.update(cx, |page, cx| {
-            page.show_steps(vm, cx);
+            page.show_steps(shown, cx);
             page.set_busy(busy, cx);
         });
         if self.runner.is_none() {
@@ -882,7 +972,19 @@ impl AppRoot {
             self.runs.held = None;
             return;
         }
+        let before = self.shell.entity_id();
         self.reconnect(&workspace, &runtime, window, cx);
+        if run.connect {
+            if self.shell.entity_id() != before {
+                // The Workspace was opened again: the row follows its
+                // shell, and holds nothing of the page.
+                self.follow(vm, cx);
+            } else {
+                // Another Workspace was opened while the steps ran, so
+                // nothing was opened again.
+                self.not_followed(vm, cx);
+            }
+        }
 
         let mut said = run.said;
         match done {
@@ -896,6 +998,130 @@ impl AppRoot {
         if let Err(text) = self.ask_question(&workspace, &runtime, kind, said, window, cx) {
             self.page
                 .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+    }
+
+    /// The steps' Cancel: ends the copy of the steps under way while it
+    /// runs ([`CopyCanceller::cancel`]), and nothing else. The run then ends
+    /// as a copy that failed does, asked nothing more: no activation, no
+    /// stop, no start; its steps say that it was cancelled and what that
+    /// left, its hold ends and [`AppRoot::reconnect`] runs, as after any
+    /// ending. A cancel with no steps under way, before their copy began or
+    /// after it ended changes nothing and is not said; a second one is
+    /// ignored.
+    pub(super) fn cancel_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.runs.steps.as_mut() else {
+            tracing::debug!("Cancel with no steps under way: nothing was ended");
+            return;
+        };
+        run.canceller.cancel();
+        if !run.canceller.cancelled() {
+            tracing::debug!("Cancel while no copy runs: nothing was ended");
+            return;
+        }
+        if !run.vm.cancel {
+            // Its first press ended the copy already.
+            return;
+        }
+        tracing::info!(workspace = %run.workspace, runtime = %run.runtime, kind = ?run.kind,
+            "the copy was cancelled");
+        // Cancel goes at once; the run's end says the rest.
+        run.vm.cancel = false;
+        let vm = run.vm.clone();
+        self.page.update(cx, |page, cx| page.show_steps(vm, cx));
+    }
+
+    /// The steps `vm` have ended and their run opened the open Workspace
+    /// again: their "Connect" row follows that shell from now on. It reads
+    /// done once the shell is connected, with the path its link took;
+    /// failed, with the link's sentence, once the link has stopped for good
+    /// ([`LinkFailure::Stopped`]); and until then running, with what the
+    /// link last said went wrong. Neither holds the page's operation: the
+    /// steps have ended, and the page is free.
+    ///
+    /// The following ends as the row is told done or failed, when the
+    /// shell goes ([`AppRoot::shell_goes`]), and when the steps leave the
+    /// page's panel ([`AppRoot::panel_goes`], another run, a row's check).
+    fn follow(&mut self, vm: StepsVm, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %self.open_id,
+            "the steps' Connect row follows the Workspace opened again");
+        let state = self.shell.read(cx).state().clone();
+        let watch = cx.observe(&state, |root, state, cx| root.connect_changed(&state, cx));
+        let page = self.page.downgrade();
+        let ticks = cx.spawn(async move |_, cx| loop {
+            cx.background_executor().timer(TICK).await;
+            if page.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+        self.runs.following = Some(Following {
+            vm,
+            _watch: watch,
+            _ticks: ticks,
+        });
+        self.connect_changed(&state, cx);
+    }
+
+    /// The followed shell's state changed (or is read for the first time):
+    /// the "Connect" row says how it stands now, and the page shows it when
+    /// it reads otherwise than before.
+    fn connect_changed(&mut self, state: &Entity<ShellState>, cx: &mut Context<Self>) {
+        let Some(following) = self.runs.following.as_mut() else {
+            return;
+        };
+        let (connect, last) = connect_state(state.read(cx));
+        let before = following.vm.clone();
+        following
+            .vm
+            .connect(connect, cx.background_executor().now());
+        let vm = following.vm.clone();
+        if last {
+            tracing::debug!("the steps' Connect row is no longer followed: it has ended");
+            self.runs.following = None;
+        }
+        if vm != before {
+            self.page.update(cx, |page, cx| page.show_steps(vm, cx));
+        }
+    }
+
+    /// The steps `vm` have ended, and nothing was opened again for them:
+    /// another Workspace was opened while they ran. Their "Connect" row
+    /// says so ([`ConnectState::Left`]).
+    fn not_followed(&mut self, mut vm: StepsVm, cx: &mut Context<Self>) {
+        vm.connect(ConnectState::Left, cx.background_executor().now());
+        self.page.update(cx, |page, cx| page.show_steps(vm, cx));
+    }
+
+    /// The open shell is about to go (the root replaces it, for a switch of
+    /// Workspace or to open the same one again): steps whose "Connect" row
+    /// followed it say that it is no longer followed
+    /// ([`ConnectState::Left`]), and the following ends. The one place that
+    /// says so: whatever replaces or drops the shell calls this.
+    pub(super) fn shell_goes(&mut self, cx: &mut Context<Self>) {
+        let Some(following) = self.runs.following.take() else {
+            return;
+        };
+        tracing::debug!("the shell the steps' Connect row followed went");
+        self.not_followed(following.vm, cx);
+    }
+
+    /// The page's panel is closed: steps whose "Connect" row was still
+    /// followed are no longer shown, so nothing follows for them.
+    pub(super) fn panel_goes(&mut self) {
+        self.runs.following = None;
+    }
+
+    /// The root shuts down (its window closes, or the app quits) and drops
+    /// its runner next, which ends an `ssh` under way. Steps under way end
+    /// here, said in the log: their link's hold is forgotten, nothing is
+    /// opened again, and no question is asked. What the machine then holds
+    /// is what the next connect reads.
+    pub(super) fn runs_end_with_the_window(&mut self) {
+        self.runs.following = None;
+        self.runs.held = None;
+        if let Some(run) = self.runs.steps.take() {
+            tracing::info!(workspace = %run.workspace, runtime = %run.runtime, kind = ?run.kind,
+                "the steps ended because the window closed");
         }
     }
 
@@ -963,6 +1189,26 @@ impl AppRoot {
         self.list
             .workspace(&self.open_id)
             .is_some_and(|open| reaches(open, ssh))
+    }
+}
+
+/// How the shell of `state` stands, for a "Connect" row that follows it,
+/// and whether that is the last thing the row says: connected, with the
+/// path its link took; stopped for good, with the link's own sentence;
+/// else waiting, with what its link last said went wrong, if anything.
+fn connect_state(state: &ShellState) -> (ConnectState, bool) {
+    if state.model().connection() == Connection::Connected {
+        let path = state.model().data_path().cloned();
+        return (ConnectState::Connected(path), true);
+    }
+    match state.link().and_then(DaemonLink::last_failure) {
+        Some(LinkFailure::Stopped { message, .. }) => (ConnectState::Stopped(message), true),
+        failure => {
+            let text = failure
+                .map(|failure| failure.message().trim().to_owned())
+                .filter(|text| !text.is_empty());
+            (ConnectState::Waiting(text), false)
+        }
     }
 }
 

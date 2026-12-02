@@ -1275,8 +1275,12 @@ fn a_cancel_is_said_only_for_a_copy_it_ended() {
         vm.apply(&context, &event, t);
         assert!(!vm.cancel, "{event:?}");
     }
+    assert!(!vm.offers_cancel());
     vm.apply(&context, &Running(Copy), t);
     assert!(vm.cancel);
+    // Drawn only once the copy has told how far it is: a copy with nothing
+    // to copy is told as running, then as done, and tells no progress.
+    assert!(!vm.offers_cancel());
     vm.apply(
         &context,
         &Progress {
@@ -1286,8 +1290,10 @@ fn a_cancel_is_said_only_for_a_copy_it_ended() {
         t,
     );
     assert!(vm.cancel);
+    assert!(vm.offers_cancel());
     vm.apply(&context, &Failed(Copy, cancelled_copy.clone()), t);
     assert!(!vm.cancel);
+    assert!(!vm.offers_cancel());
     vm.end(
         &context,
         Install,
