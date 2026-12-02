@@ -1396,6 +1396,56 @@ fn the_record_of_no_daemon_goes_when_a_run_starts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_run_on_another_runtime_at_the_same_place_drops_the_record_of_no_daemon(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // A check of Studio's runtime found nothing there.
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+
+    // A run on Lab's runtime (the same machine and folder, typed another
+    // way) installs a daemon: Studio's record is dropped as it starts.
+    assert_eq!(
+        run_steps(cx, window, &root, &lab(), InstallKind::Upgrade),
+        Ok(())
+    );
+    assert!(!found_none(cx, &root), "gone as the other run starts");
+    until_ended(cx, window, &scripted, 4);
+    click(cx, window, PANEL_CLOSE_ID);
+
+    // So Studio's Upgrade asks the question for a daemon that may run.
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", replaced("build box"))
+    );
+    cancel(cx, window);
+
+    // A check of Lab's runtime drops it too, while it runs.
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Missing, None))]);
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+    click(cx, window, PANEL_CLOSE_ID);
+    let release = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &lab(), "Check the machine");
+    until(cx, "the check runs", |_| {
+        scripted.times(Asked::CheckMachine) == 4
+    });
+    assert!(!found_none(cx, &root), "gone as the other check starts");
+    release();
+    until_checked(cx, window);
+}
+
+#[gpui_kit::test]
 fn a_daemon_found_running_after_all_is_asked_about_again(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
@@ -2085,6 +2135,45 @@ fn the_steps_and_the_new_forms_check_show_together(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(counts, (4, 4), "four steps, and the check's four sections");
+}
+
+#[gpui_kit::test]
+fn opening_the_workspace_again_waits_while_steps_are_under_way(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    let held = current_shell(cx, &root);
+
+    // The steps hold the place: a reopen of the open Workspace builds nothing.
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.reopen(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(current_shell(cx, &root) == held);
+
+    check();
+    until(cx, "the Workspace reopened", |cx| {
+        current_shell(cx, &root) != held
+    });
+    until_ended(cx, window, &scripted, 3);
 }
 
 #[gpui_kit::test]

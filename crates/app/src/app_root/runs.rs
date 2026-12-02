@@ -176,6 +176,18 @@ impl Runs {
     fn running(&self) -> bool {
         self.current.is_some() || self.steps.is_some() || self.reading.is_some()
     }
+
+    /// What a check or a run starting on `ssh` no longer lets stand: the
+    /// record of `runtime`, and the record of every runtime whose place may
+    /// be the same daemon's (`SshRuntime::may_be_the_same_daemon`), whichever
+    /// Workspace it is of.
+    fn forget_found_none(&mut self, runtime: Option<&RuntimeId>, ssh: &SshRuntime) {
+        if let Some(runtime) = runtime {
+            self.found_none.remove(runtime);
+        }
+        self.found_none
+            .retain(|_, checked| !checked.may_be_the_same_daemon(ssh));
+    }
 }
 
 /// The read of a daemon's log under way. It holds nothing the machine
@@ -332,9 +344,11 @@ impl AppRoot {
             return Ok(());
         };
         said(of.listed.as_ref(), "checking the machine of a runtime");
-        if let Some((_, runtime)) = &of.listed {
-            // What the last check found is no longer known to hold.
-            self.runs.found_none.remove(runtime);
+        // What the last check found, of this runtime or of another at the
+        // same place, is no longer known to hold.
+        self.runs
+            .forget_found_none(of.listed.as_ref().map(|(_, runtime)| runtime), &of.ssh);
+        if of.listed.is_some() {
             // A row's check takes the panel: steps whose "Connect" row was
             // still followed leave it.
             self.runs.following = None;
@@ -826,6 +840,10 @@ impl AppRoot {
     /// is [`SshRuntime::may_be_the_same_daemon`]. The record of the last
     /// check of this runtime goes as the run begins.
     ///
+    /// Starts a run with no question asked: for tests. The page's way is
+    /// [`AppRoot::ask_about`], then the question's button, which is the only
+    /// thing that says yes to a change on a machine.
+    ///
     /// How a run ends. The steps of a run that holds the open Workspace's
     /// link end with a "Connect" row, which follows the shell opened again
     /// (`AppRoot::follow`) and reads "Not followed" when none was, or once
@@ -890,8 +908,9 @@ impl AppRoot {
         };
         tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
             "running steps on a runtime's machine");
-        // What the last check found is no longer known to hold.
-        self.runs.found_none.remove(runtime);
+        // What the last check found, of this runtime or of another at the
+        // same place, is no longer known to hold.
+        self.runs.forget_found_none(Some(runtime), &of.ssh);
         let context = StepsContext {
             name: of.name,
             ssh: of.ssh,
@@ -1463,7 +1482,14 @@ impl AppRoot {
     /// saved, its tabs closed on the engine, its link stopped and joined)
     /// and its notifications taken off the window; the new one says the
     /// notice of a list that is not saved. The list is not written.
+    ///
+    /// Nothing while steps are under way: they hold the link off, and the
+    /// run's end opens the Workspace again ([`AppRoot::reconnect`]).
     pub fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runs.steps.is_some() {
+            tracing::debug!("not opening the Workspace again: steps are under way");
+            return;
+        }
         let Some(workspace) = self.list.workspace(&self.open_id).cloned() else {
             tracing::debug!(workspace = %self.open_id, "not a Workspace this version opens");
             return;

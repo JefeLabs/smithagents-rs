@@ -661,7 +661,7 @@ impl AppRoot {
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
         if let Err(e) = self.store.writable() {
-            tracing::info!("not creating a Workspace: {e}");
+            tracing::info!(kind = ?e.kind(), "not creating a Workspace: the list cannot be written");
             return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
@@ -682,7 +682,7 @@ impl AppRoot {
         let made = match make_workspace_folder(&self.app_home, &id) {
             Ok(made) => made,
             Err((folder, e)) => {
-                tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
+                tracing::warn!(workspace = %id, kind = ?e.kind(), "cannot create the Workspace's folder");
                 self.list.remove(&id);
                 return Err(folder_failed_text(&folder, &e));
             }
@@ -690,15 +690,19 @@ impl AppRoot {
         if let Err(e) = self.store.save(&self.list) {
             tracing::warn!(
                 workspace = %id,
-                "cannot save the list of Workspaces to {}: {e}",
-                self.store.path().display()
+                kind = ?e.kind(),
+                "cannot save the list of Workspaces"
             );
             self.list.remove(&id);
             if made {
                 let folder = workspace_folder(&self.app_home, &id);
                 // `remove_dir` refuses a folder that is no longer empty.
                 if let Err(e) = fs::remove_dir(&folder) {
-                    tracing::warn!("cannot remove the folder {} again: {e}", folder.display());
+                    tracing::warn!(
+                        workspace = %id,
+                        kind = ?e.kind(),
+                        "cannot remove the Workspace's folder again"
+                    );
                 }
             }
             return Err(save_failed_text(&e));
@@ -903,10 +907,7 @@ impl AppRoot {
         let saved = self.store.save(&self.list);
         match &saved {
             Err(e) => {
-                tracing::warn!(
-                    "cannot save the list of Workspaces to {}: {e}",
-                    self.store.path().display()
-                );
+                tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
             }
             Ok(()) => {
