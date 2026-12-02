@@ -376,6 +376,22 @@ fn the_first_field_has_the_focus_and_enter_in_a_field_starts_nothing(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn enter_in_a_multiline_box_adds_a_line_and_starts_nothing(cx: &mut TestAppContext) {
+    // `comment`'s `body` is a multiline box.
+    let opened = issue_shown(cx);
+    let window = opened.window;
+    click(cx, window, record_action_id("comment"));
+    type_into(cx, window, form_control_id("body"), "a");
+    press(cx, window, "enter");
+    assert!(opened.tools.sent().is_empty(), "Enter starts nothing");
+    assert!(drawn(cx, window, ACTION_FORM_ID), "and closes nothing");
+    type_here(cx, window, "b");
+    assert!(opened.tools.sent().is_empty());
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    assert_eq!(opened.tools.sent(), [comment_start("a\nb")]);
+}
+
+#[gpui_kit::test]
 fn enter_on_the_focused_submit_button_starts_nothing(cx: &mut TestAppContext) {
     let opened = issue_shown(cx);
     let window = opened.window;
