@@ -1,0 +1,250 @@
+//! What the app logs of a plugin action's run: its id, its state and a
+//! count, a refusal's status and code, and nothing of what the run is about
+//! (an action's label, a record's title or id, a plan's summary, path,
+//! header, secret key or body, an error's text, or the runtime's name),
+//! through the approval sheet opened, closed by Enter, opened again, an
+//! approval refused, the run read again, the new plan shown, Approve reached
+//! with Tab and Enter, an approval that gets no answer and a read that gets
+//! none either, then a sheet closed while a cancel waits, which is refused,
+//! and the connection dropping. Later tasks of the plan add their steps.
+//! Headless (`#[gpui_kit::test]`): no daemon, no real window.
+//!
+//! A test binary of its own, with one test: `tracing` keeps, for each log
+//! line, one record of whether anyone wants it, shared by every thread. The
+//! capture is the process's global subscriber at TRACE, as the app sets its
+//! own, so it hears every line the app writes on any thread. No failure
+//! message here prints the log: it is what is searched.
+
+mod common;
+
+use std::io;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::DateTime;
+use common::action_runs::{approved, conflict_awaiting, proposed, run_id};
+use common::tools::FakeTools;
+use common::ui::open_shell_options;
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::sheet_vm::SheetRuns;
+use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell_state::{Clock, ShellState};
+use smithagents_app::views::run_sheet::{
+    self, RUN_SHEET_APPROVE_ID, RUN_SHEET_CANCEL_RUN_ID, RUN_SHEET_SHOW_NEW_ID,
+};
+use smithagents_core::action::{ActionRun, RequestBody, RunPlan};
+
+/// Values no log line may hold. Every fixture of this file is built from them.
+const NEVER: [&str; 10] = [
+    "Zebra-label-41",
+    "Zebra title 42",
+    "zebra-record-43",
+    "zebra-summary-44",
+    "/zebra-path-45",
+    "zebra-header-46",
+    "zebra-key-47",
+    "zebra-body-48",
+    "zebra-error-49",
+    "zebra-runtime-50",
+];
+
+/// How long a command may go unanswered in this test.
+const TIMEOUT: Duration = Duration::from_millis(200);
+
+/// A log writer that keeps everything written to it.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run `n`, proposed on a record, every text of it one of [`NEVER`].
+fn zebra(n: u32) -> ActionRun {
+    let mut run = proposed(n, NEVER[2]);
+    run.label = NEVER[0].into();
+    if let Some(target) = &mut run.target {
+        target.title = NEVER[1].into();
+    }
+    if let Some(RunPlan::Requests {
+        summary, requests, ..
+    }) = &mut run.plan
+    {
+        *summary = NEVER[3].into();
+        let request = &mut requests[0];
+        request.path = NEVER[4].into();
+        request.headers = vec![("X-Zebra".into(), NEVER[5].into())];
+        if let Some(credential) = &mut request.credential {
+            credential.secrets = vec![NEVER[6].into()];
+        }
+        request.body = Some(RequestBody {
+            text: NEVER[7].into(),
+            size: NEVER[7].len() as u64,
+        });
+    }
+    run.error = Some(NEVER[8].into());
+    run
+}
+
+fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(key, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+fn sheet(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    which: SheetRuns,
+) {
+    let state = state.clone();
+    cx.update_window(window.into(), |_, window, cx| {
+        run_sheet::open(state, which, window, cx)
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+fn dispatch(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    action: Action,
+) {
+    state.update(cx, |state, cx| state.dispatch(action, cx));
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the one subscriber");
+    // A sheet closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    let tools = Rc::new(FakeTools::default());
+    let mut model = ShellModel::new();
+    model.apply(Action::ConnectionChanged(Connection::Connected));
+    model.apply(Action::ActionRunsUpserted(vec![zebra(1), zebra(2)]));
+    let clock: Clock = Rc::new(|| DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z").unwrap());
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model,
+            tool_commands: Some(tools.clone()),
+            clock: Some(clock),
+            command_timeout: Some(TIMEOUT),
+            runtime_name: Some(NEVER[9].into()),
+            ..Default::default()
+        },
+        (1200., 800.),
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+
+    // Opened, closed by Enter, opened again.
+    sheet(cx, window, &state, SheetRuns::One(run_id(1)));
+    press(cx, window, "enter");
+    sheet(cx, window, &state, SheetRuns::One(run_id(1)));
+
+    // Approve; the daemon refuses with a sentence that names the run's text;
+    // the run is read again and its plan has changed.
+    click(cx, window, RUN_SHEET_APPROVE_ID);
+    tools.answer_run(Err(FakeTools::api_error(409, "plan_changed", NEVER[8])));
+    frame(cx, window);
+    tools.answer_run(Ok(conflict_awaiting(approved(zebra(1)))));
+    frame(cx, window);
+
+    // The new plan is shown; Tab reaches Approve and Enter does nothing.
+    click(cx, window, RUN_SHEET_SHOW_NEW_ID);
+    press(cx, window, "tab");
+    press(cx, window, "tab");
+    press(cx, window, "enter");
+
+    // Approve with no answer until the timeout, and the read gets none.
+    click(cx, window, RUN_SHEET_APPROVE_ID);
+    cx.executor().advance_clock(TIMEOUT * 2);
+    frame(cx, window);
+    cx.executor().advance_clock(TIMEOUT * 2);
+    frame(cx, window);
+    press(cx, window, "escape");
+
+    // A sheet closed while a cancel waits; the daemon then refuses it.
+    sheet(cx, window, &state, SheetRuns::One(run_id(2)));
+    click(cx, window, RUN_SHEET_CANCEL_RUN_ID);
+    press(cx, window, "escape");
+    // The approval and its read that were given up are answered late, to
+    // nobody; the cancel's answer is the third.
+    for _ in 0..2 {
+        tools.answer_run(Ok(zebra(1)));
+    }
+    tools.answer_run(Err(FakeTools::api_error(409, "not_cancellable", NEVER[8])));
+    frame(cx, window);
+
+    // The connection drops, and comes back.
+    dispatch(
+        cx,
+        window,
+        &state,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    dispatch(
+        cx,
+        window,
+        &state,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+
+    let log = captured.text();
+    // The capture works: a line names the run's id.
+    assert!(
+        log.contains(&run_id(1).to_string()),
+        "no line of the log names the run"
+    );
+    for value in NEVER {
+        assert!(!log.contains(value), "the log holds a value it must not");
+    }
+}

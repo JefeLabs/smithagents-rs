@@ -84,6 +84,10 @@ pub const HISTORY_LABEL: &str = "History";
 pub const CLOSE_LABEL: &str = "Close";
 /// What the sheet says when an approval got no answer.
 pub const APPROVAL_SILENT_TEXT: &str = "The daemon did not answer in time. The approval may still have reached it: look at the status here or in Changes before you approve anything again.";
+/// What the sheet says when the run could not be read again after an
+/// approval or a cancel that was refused or got no answer: it cannot tell
+/// what the daemon holds, so it offers no Approve.
+pub const UNSURE_TEXT: &str = "The run could not be read again, so nothing can be approved here. Open it from Changes once it is listed.";
 /// What the sheet says when a cancel got no answer.
 pub const CANCEL_SILENT_TEXT: &str =
     "The daemon did not answer in time. Look at the status here or in Changes.";

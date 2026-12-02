@@ -13,6 +13,7 @@ pub mod intents;
 pub(crate) mod question;
 pub mod rail;
 pub mod record_pane;
+pub mod run_sheet;
 pub mod settings;
 pub mod status_bar;
 pub mod tabs;
