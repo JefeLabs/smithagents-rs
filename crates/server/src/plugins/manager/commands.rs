@@ -118,8 +118,7 @@ pub(super) async fn missing_commands(inner: &Inner, plugin: &Managed) -> Vec<Mis
 /// The plugin's commands that cannot be used, by a check that may have begun
 /// before this call: the check of the plugin that runs now, which it joins
 /// and waits for, else a new one ([`checked`] with no held answer taken).
-/// The answer is kept,
-/// unless the last check was forgotten meanwhile.
+/// The answer is kept, unless the last check was forgotten meanwhile.
 pub(super) async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
     checked(inner, plugin, Duration::ZERO).await.missing.clone()
 }

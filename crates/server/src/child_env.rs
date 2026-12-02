@@ -345,43 +345,19 @@ mod tests {
             &three(),
             &[],
         );
-        assert_eq!(
-            value(&claude, "CLAUDE_CODE_OAUTH_TOKEN"),
-            Some("claude-5ecret")
-        );
-        assert_eq!(
-            value(&claude, "CODEX_API_KEY"),
-            None,
-            "another program's assigned variable"
-        );
-        assert_eq!(value(&claude, "GH_TOKEN"), Some("gh-5ecret"));
-        assert_eq!(
-            value(&claude, "ANTHROPIC_API_KEY"),
-            None,
-            "its own inherited sign-in, assigned away"
-        );
-        assert_eq!(
-            value(&claude, "OPENAI_API_KEY"),
-            Some("inherited-5ecret"),
-            "another's inherited one stays"
-        );
+        is(&claude, "CLAUDE_CODE_OAUTH_TOKEN", Some("claude-5ecret"));
+        is(&claude, "CODEX_API_KEY", None); // another program's assigned variable
+        is(&claude, "GH_TOKEN", Some("gh-5ecret"));
+        is(&claude, "ANTHROPIC_API_KEY", None); // its own inherited sign-in, assigned away
+        is(&claude, "OPENAI_API_KEY", Some("inherited-5ecret")); // another's inherited one stays
         let codex = built_for(daemon.clone(), &given, AgentProgram::Codex, &three(), &[]);
-        assert_eq!(value(&codex, "CODEX_API_KEY"), Some("codex-5ecret"));
-        assert_eq!(value(&codex, "CLAUDE_CODE_OAUTH_TOKEN"), None);
-        assert_eq!(
-            value(&codex, "OPENAI_API_KEY"),
-            None,
-            "its own, assigned away"
-        );
+        is(&codex, "CODEX_API_KEY", Some("codex-5ecret"));
+        is(&codex, "CLAUDE_CODE_OAUTH_TOKEN", None);
+        is(&codex, "OPENAI_API_KEY", None); // its own, assigned away
         let agy = built_for(daemon, &given, AgentProgram::Agy, &three(), &[]);
-        assert_eq!(
-            (
-                value(&agy, "CLAUDE_CODE_OAUTH_TOKEN"),
-                value(&agy, "CODEX_API_KEY")
-            ),
-            (None, None)
-        );
-        assert_eq!(value(&agy, "GH_TOKEN"), Some("gh-5ecret"));
+        is(&agy, "CLAUDE_CODE_OAUTH_TOKEN", None);
+        is(&agy, "CODEX_API_KEY", None);
+        is(&agy, "GH_TOKEN", Some("gh-5ecret"));
     }
 
     #[test]
@@ -398,20 +374,33 @@ mod tests {
             &three(),
             &fixed,
         );
-        assert_eq!(
-            value(&env, "AGY_CLI_DISABLE_AUTO_UPDATE"),
-            Some("true"),
-            "the binding's over [agent_env]"
-        );
-        assert_eq!(
-            value(&env, "MISE_NOT_FOUND_AUTO_INSTALL"),
-            Some("false"),
-            "over everything"
-        );
+        // The binding's over [agent_env].
+        is(&env, "AGY_CLI_DISABLE_AUTO_UPDATE", Some("true"));
+        // Over everything: the snapshot, [agent_env] and the binding's.
+        is(&env, "MISE_NOT_FOUND_AUTO_INSTALL", Some("false"));
         assert_eq!(
             NO_MISE_INSTALL_ON_RUN,
             ("MISE_NOT_FOUND_AUTO_INSTALL", "false")
         );
+    }
+
+    #[test]
+    fn the_daemon_s_own_variable_wins_over_a_binding_s() {
+        let fixed = [("MISE_NOT_FOUND_AUTO_INSTALL".to_owned(), "true".to_owned())];
+        let env = built_for(
+            snapshot(&[("MISE_NOT_FOUND_AUTO_INSTALL", "true")]),
+            &given(&[]),
+            AgentProgram::Agy,
+            &three(),
+            &fixed,
+        );
+        is(&env, "MISE_NOT_FOUND_AUTO_INSTALL", Some("false"));
+    }
+
+    /// Asserts a variable's value; a failure names the variable, never its value.
+    #[track_caller]
+    fn is(env: &HashMap<OsString, OsString>, name: &str, want: Option<&str>) {
+        assert!(value(env, name) == want, "{name} is not what it should be");
     }
 
     fn value<'a>(env: &'a HashMap<OsString, OsString>, name: &str) -> Option<&'a str> {
@@ -477,7 +466,7 @@ mod tests {
                 "{kept}"
             );
         }
-        assert_eq!(value(&env, NO_MISE_INSTALL_ON_RUN.0), Some("false"));
+        is(&env, NO_MISE_INSTALL_ON_RUN.0, Some("false"));
         assert_eq!(env.len(), 9, "nothing else");
 
         // No sign-in assigned: everything passes as it did, plugin secrets
