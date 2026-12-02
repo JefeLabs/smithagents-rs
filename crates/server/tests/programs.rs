@@ -789,6 +789,9 @@ async fn the_seam_gives_the_harness_the_version_its_status_read() {
 /// for a polish pass alike, whichever way it was read.
 #[tokio::test]
 async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pass() {
+    // The only test of this binary that gives a run a bad model, so the
+    // seam's lines in the shared log are this test's own.
+    let logs = logs();
     let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     wrapped_claude(bin.path(), records.path());
     let programs = Programs::new();
@@ -834,4 +837,18 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pa
         .collect::<Vec<_>>()
         .await;
     assert!(args().contains("--model\nexample-model"), "{}", args());
+    // The seam's own warning, once per run and by kind only: the capture is
+    // proved by finding the line before anything is said of its content.
+    let text = logs.text();
+    for (whose, runs) in [("a turn's", 3), ("a polish pass's", 3)] {
+        let line = format!("a model that is not a model name was left out of {whose} request");
+        let found: Vec<&str> = text.lines().filter(|l| l.contains(&line)).collect();
+        assert_eq!(found.len(), runs, "{whose}:\n{text}");
+        for l in found {
+            assert!(
+                !l.contains("-p rm") && !l.contains("opus plan") && !l.contains("-x"),
+                "{l}"
+            );
+        }
+    }
 }

@@ -159,14 +159,8 @@ pub(crate) fn honour(plugins: &[LoadedPlugin]) -> (Vec<AgentProvider>, Vec<Vec<S
     // a `fixed_env` may name none of them.
     let sign_in: Vec<String> = plugins
         .iter()
-        .filter_map(|plugin| provider(&plugin.manifest))
-        .flat_map(|provider| {
-            provider
-                .role
-                .sign_in_names()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .filter_map(|plugin| plugin.manifest.provides.agent.as_ref())
+        .flat_map(|role| role.sign_in_names().map(str::to_owned).collect::<Vec<_>>())
         .collect();
     for plugin in plugins {
         let mut not_honoured = Vec::new();
@@ -344,6 +338,17 @@ mod tests {
         // A name that is none of them is honoured.
         let (honoured, _) = honour(&[fixing("fine", "EXAMPLE_NO_UPDATE")]);
         assert_eq!(honoured.len(), 1);
+    }
+
+    #[test]
+    fn a_fixed_env_may_not_name_the_sign_in_variable_of_an_unbound_role_either() {
+        let mut unbound = plugin("unbound");
+        let role = unbound.manifest.provides.agent.as_mut().unwrap();
+        role.command = None;
+        role.sign_in_variables = vec!["UNBOUND_KEY".into()];
+        let (honoured, sentences) = honour(&[fixing("fixed", "UNBOUND_KEY"), unbound]);
+        assert!(honoured.is_empty(), "{honoured:?}");
+        assert!(sentences[0][0].contains("UNBOUND_KEY"), "{sentences:?}");
     }
 
     #[test]
