@@ -260,6 +260,8 @@ pub(super) enum ShellGoes {
     AnotherWorkspace,
     /// The same Workspace is opened again.
     OpenedAgain,
+    /// Another runtime of the same Workspace is shown in its place.
+    AnotherRuntime,
 }
 
 /// A link held off for a run.
@@ -1120,7 +1122,7 @@ impl AppRoot {
             } else {
                 // Another Workspace was opened while the steps ran, so
                 // nothing was opened again.
-                self.not_followed(vm, cx);
+                self.not_followed(vm, ConnectState::Left, cx);
             }
         }
 
@@ -1224,9 +1226,10 @@ impl AppRoot {
 
     /// The steps `vm` have ended, and nothing was opened again for them:
     /// another Workspace was opened while they ran. Their "Connect" row
-    /// says so ([`ConnectState::Left`]).
-    fn not_followed(&mut self, mut vm: StepsVm, cx: &mut Context<Self>) {
-        vm.connect(ConnectState::Left, cx.background_executor().now());
+    /// says so (`state`: [`ConnectState::Left`], or
+    /// [`ConnectState::LeftForRuntime`] when another runtime was shown).
+    fn not_followed(&mut self, mut vm: StepsVm, state: ConnectState, cx: &mut Context<Self>) {
+        vm.connect(state, cx.background_executor().now());
         self.page.update(cx, |page, cx| page.show_steps(vm, cx));
     }
 
@@ -1244,19 +1247,22 @@ impl AppRoot {
     ///   sentence is not said. The row stays as it stands, and follows the
     ///   shell built in its place ([`AppRoot::shell_built`]).
     ///
-    /// The next plan's switch of the shown runtime passes a reason of its
-    /// own, with its own sentence: it is not a switch of Workspace either.
+    /// - [`ShellGoes::AnotherRuntime`], another runtime of the same
+    ///   Workspace shown ([`AppRoot::show_runtime`]): handled as a switch of
+    ///   Workspace, with a sentence of its own
+    ///   ([`ConnectState::LeftForRuntime`]), which does not say that another
+    ///   Workspace was opened.
     pub(super) fn shell_goes(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
-        match why {
-            ShellGoes::AnotherWorkspace => {
-                let Some(following) = self.runs.following.take() else {
-                    return;
-                };
-                tracing::debug!("the shell the steps' Connect row followed went");
-                self.not_followed(following.vm, cx);
-            }
-            ShellGoes::OpenedAgain => {}
-        }
+        let state = match why {
+            ShellGoes::AnotherWorkspace => ConnectState::Left,
+            ShellGoes::AnotherRuntime => ConnectState::LeftForRuntime,
+            ShellGoes::OpenedAgain => return,
+        };
+        let Some(following) = self.runs.following.take() else {
+            return;
+        };
+        tracing::debug!("the shell the steps' Connect row followed went");
+        self.not_followed(following.vm, state, cx);
     }
 
     /// The shell that replaces the one that went is built, `why` as
@@ -1269,7 +1275,7 @@ impl AppRoot {
     pub(super) fn shell_built(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
         match why {
             // [`AppRoot::shell_goes`] ended the following.
-            ShellGoes::AnotherWorkspace => {}
+            ShellGoes::AnotherWorkspace | ShellGoes::AnotherRuntime => {}
             ShellGoes::OpenedAgain => {
                 if let Some(following) = self.runs.following.take() {
                     self.follow(following.vm, cx);
@@ -1514,10 +1520,9 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// The app connects to that runtime again after a run: today, with one runtime used per open
-    /// Workspace, it reopens the open Workspace when its link was held for this run, and does
-    /// nothing otherwise. (From the third plan of "a Workspace and its runtimes" it restarts that
-    /// runtime's link alone.)
+    /// The app connects again after the run of `runtime` of Workspace `workspace`: it reopens the
+    /// open Workspace, at the runtime shown, when its link was held for this run, and does
+    /// nothing otherwise. (A later plan restarts one runtime's link alone.)
     ///
     /// Nothing while steps are under way. The hold of the run of `runtime`
     /// of Workspace `workspace` is taken either way; a Workspace switched

@@ -8336,12 +8336,7 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         let file = json!({"version": 1, "workspaces": all});
         fs::write(other.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
         let list = WorkspacesStore::new(other.path()).load().list;
-        let rows = workspace_rows(
-            &list,
-            &WorkspaceId::local(),
-            &RuntimeId::of_workspace(&WorkspaceId::local()),
-            &home,
-        );
+        let rows = workspace_rows(&list, &WorkspaceId::local(), &home);
         page.update(cx, |page, cx| page.set_list(rows, "Local".into(), cx));
         frame(cx, window);
     };

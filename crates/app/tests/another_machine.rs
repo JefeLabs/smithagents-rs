@@ -44,7 +44,9 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_root::AppRootOptions;
 use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
-use smithagents_app::install_vm::{steps_vm, StepsContext, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
+use smithagents_app::install_vm::{
+    steps_vm, StepsContext, NOT_FOLLOWED_TEXT, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT,
+};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::ShellOptions;
@@ -2807,7 +2809,9 @@ const CANCELLED_ENDING: &str = "The copy was cancelled. Nothing was stopped or r
                                 box. The copy, or a part of it, may be left in the daemon's folder \
                                 there; the next copy tries to remove it first.";
 /// The Connect row once its shell went.
-const NOT_FOLLOWED: &str = "Connect: done, Not followed: another Workspace was opened.";
+fn not_followed() -> String {
+    format!("Connect: done, {NOT_FOLLOWED_TEXT}")
+}
 
 /// Says [`PageEvent::CancelCopy`], as a click of Cancel that was on its way
 /// when the button went would.
@@ -3136,7 +3140,7 @@ fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
     });
     open_workspace(cx, window, &root, &WorkspaceId::local());
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
 
     // A Restart of a runtime of a Workspace that is not open, on a machine
     // the open one does not reach: no "Connect" row.
@@ -3168,7 +3172,7 @@ fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
         current_shell(cx, &root) == shell,
         "nothing was opened again"
     );
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
 }
 
 /// The "Connect" row reads what went wrong where the shell's banner reads

@@ -515,7 +515,7 @@ impl AppRoot {
     /// Gives the page the cards of the list as it is now: they are a
     /// snapshot, taken again after every change to the list while it shows.
     fn list_on_page(&mut self, cx: &mut Context<Self>) {
-        let rows = workspace_rows(&self.list, &self.open_id, &self.shown, &self.app_home);
+        let rows = workspace_rows(&self.list, &self.open_id, &self.app_home);
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
@@ -1089,8 +1089,9 @@ impl AppRoot {
     /// a runtime that is not a usable one of the open Workspace.
     ///
     /// The shell it drops "went", as at a switch of Workspaces: a steps
-    /// panel's "Connect" row that followed it ends `ConnectState::Left`
-    /// through the same function (`AppRoot::shell_goes`).
+    /// panel's "Connect" row that followed it ends
+    /// `ConnectState::LeftForRuntime` through the same function
+    /// (`AppRoot::shell_goes`).
     pub fn show_runtime(
         &mut self,
         runtime: &RuntimeId,
@@ -1119,7 +1120,7 @@ impl AppRoot {
         self.replace_shell(
             &workspace,
             &target,
-            runs::ShellGoes::AnotherWorkspace,
+            runs::ShellGoes::AnotherRuntime,
             window,
             cx,
         );

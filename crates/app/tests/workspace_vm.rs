@@ -26,14 +26,14 @@ use smithagents_app::workspace_vm::{
     runtime_name_taken, runtime_name_to_store, runtime_shown_name, runtime_to_show,
     save_failed_text, shown_name, shown_name_or_id, validate_address, validate_destination,
     validate_listen, validate_name, validate_port, validate_remote_home, validate_runtime_name,
-    workspace_menu, workspace_menu_label, workspace_rows as workspace_rows_at, CardChoiceVm,
-    CardStatus, RuntimeMenuVm, RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
-    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
-    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
-    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
-    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
-    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
-    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    workspace_menu, workspace_menu_label, workspace_rows, CardChoiceVm, CardStatus, RuntimeMenuVm,
+    RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL,
+    ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL,
+    CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
+    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
+    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
+    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL, RUNTIMES_CAPTION,
     RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
@@ -96,15 +96,6 @@ fn first_shown(workspace: &Workspace) -> RuntimeId {
         || RuntimeId::of_workspace(&workspace.id),
         |it| it.id.clone(),
     )
-}
-
-/// [`workspace_rows_at`] with the open Workspace showing its first usable
-/// runtime, which every list of these tests has open.
-fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId, home: &Path) -> Vec<WorkspaceRowVm> {
-    let shown = list
-        .get(open)
-        .map_or_else(|| RuntimeId::of_workspace(open), first_shown);
-    workspace_rows_at(list, open, &shown, home)
 }
 
 /// The card of Workspace `id`, named `name` (as shown, and in the Rename
@@ -756,7 +747,7 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
 
     // In the file's order, each by its shown name, checked against the
     // others; every runtime this version can use carries its runtime, and
-    // only the first has a menu until Task 5.
+    // only the first has a menu until every runtime's row gets its own.
     let shown: Vec<(usize, &str)> = studio
         .runtimes
         .iter()
@@ -841,7 +832,8 @@ fn a_workspace_whose_first_runtime_cannot_be_used_is_listed_with_its_next_usable
 
     // It has Open (D10: it opens at its next usable runtime), though it is not
     // the open one; no row says "not used"; only the usable runtimes carry
-    // their runtime for an Edit form, and none has a menu until Task 5.
+    // their runtime for an Edit form, and none has a menu until every runtime's
+    // row gets its own.
     assert_eq!((far.open_label, far.is_open), (Some(OPEN_LABEL), false));
     assert_eq!(far.runtimes_caption, Some(RUNTIMES_CAPTION));
     let lines: Vec<_> = far

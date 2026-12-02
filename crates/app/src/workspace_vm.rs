@@ -554,12 +554,9 @@ pub struct WorkspaceRowVm {
 /// One card per Workspace of `list`, in its order, `open` being the open
 /// Workspace and `app_home` the app's home, where every Workspace's folder
 /// is ([`workspace_folder`]), which the question before a remove names.
-/// `shown` is the runtime the open Workspace's shell shows; no row says
-/// anything of it yet.
 pub fn workspace_rows(
     list: &WorkspaceList,
     open: &WorkspaceId,
-    _shown: &RuntimeId,
     app_home: &Path,
 ) -> Vec<WorkspaceRowVm> {
     list.workspaces()

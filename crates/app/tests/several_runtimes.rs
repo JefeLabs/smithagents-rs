@@ -30,6 +30,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
+use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     step_row_id, workspace_open_id, CARD_RUNTIME_ID, DAEMON_QUESTION_CONFIRM_ID,
@@ -49,7 +50,10 @@ const ORBITAL_RUNTIME: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 const LAPTOP_RUNTIME: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
 const LAB: &str = "8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
 
-const NOT_FOLLOWED: &str = "Connect: done, Not followed: another Workspace was opened.";
+/// The Connect row once the runtime it followed was no longer shown.
+fn not_followed() -> String {
+    format!("Connect: done, {NOT_FOLLOWED_RUNTIME_TEXT}")
+}
 
 fn studio() -> WorkspaceId {
     WorkspaceId::parse(STUDIO).unwrap()
@@ -433,11 +437,13 @@ fn a_switch_of_the_runtime_shown_ends_the_connect_row_as_a_switch_of_workspaces_
     );
     assert_ne!(current_shell(cx, &root), before);
     assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
+    // It does not say another Workspace was opened: none was.
+    assert!(!row_names(cx, window)[3].contains("another Workspace"));
     // Nothing follows it any more: time passing changes nothing.
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
     assert_eq!(
         scripted
             .asked()
