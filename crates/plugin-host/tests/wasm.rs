@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use smithagents_plugin_host::{
     CallError, CallPurpose, LoadError, PluginRuntime, WasmEngine, WasmLimits, WasmRuntime,
 };
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{
+    ActionPlan, ActionRequest, HostMode, Manifest, SyncPage, SyncRequest, NO_ACTIONS,
+};
 use smithagents_plugins_tool::pack_fixtures_once;
 
 use common::{fixture_services, TestServer};
@@ -228,5 +230,77 @@ async fn a_cached_component_loads_again() {
     load(&engine, WasmLimits::default()).await;
     let again = load(&engine, WasmLimits::default()).await;
     let page = call(&again, "items", json!({})).await.unwrap();
+    assert_eq!(page.upserts.len(), 2);
+}
+
+async fn load_with_actions(engine: &WasmEngine, limits: WasmLimits) -> WasmRuntime {
+    WasmRuntime::load_with_actions(engine, &component("fixture-wasm"), limits)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let limits = WasmLimits {
+        call_timeout: Duration::from_millis(200),
+        ..WasmLimits::default()
+    };
+    let runtime = load_with_actions(&engine, limits).await;
+    assert_eq!(runtime.mode(), HostMode::Wasm);
+    common::conformance::actions(&runtime, &server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_loaded_with_its_actions_syncs_as_before() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let limits = WasmLimits {
+        call_timeout: Duration::from_millis(200),
+        ..WasmLimits::default()
+    };
+    let runtime = load_with_actions(&engine, limits).await;
+    common::conformance::run(Arc::new(runtime), fixture_services(), &server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_component_loaded_for_contract_1_carries_out_no_actions() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    // `WasmRuntime::load`, as for a manifest of contract 1.
+    let runtime = load(&engine, WasmLimits::default()).await;
+    let no_actions = CallError::Contract {
+        message: NO_ACTIONS.into(),
+    };
+    // `checked-note` would read the server first: nothing is called.
+    let req = ActionRequest {
+        action: "checked-note".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({ "url": server.url("/ok") }),
+    };
+    let plan_call = fixture_services().begin_call(CallPurpose::Plan);
+    assert_eq!(
+        runtime.plan_action(plan_call, req.clone()).await,
+        Err(no_actions.clone())
+    );
+    let plan = ActionPlan {
+        summary: "Add a note".into(),
+        details: Vec::new(),
+        requests: Vec::new(),
+        source_version: None,
+    };
+    let complete_call = fixture_services().begin_call(CallPurpose::Complete);
+    assert_eq!(
+        runtime
+            .complete_action(complete_call, req, plan, Vec::new())
+            .await,
+        Err(no_actions)
+    );
+    server.assert_untouched();
+    // And it still syncs `items` as the conformance suite checks.
+    let page = call(&runtime, "items", json!({})).await.unwrap();
     assert_eq!(page.upserts.len(), 2);
 }

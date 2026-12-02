@@ -28,3 +28,20 @@ world plugin {
   use types.{sync-request, sync-page, plugin-error};
   export sync: func(req: sync-request) -> result<sync-page, plugin-error>;
 }
+
+interface actions {
+  use types.{item, http-request, http-response};
+  record action-request { action: string, %resource: option<string>, target: option<item>, inputs: string, settings: string }
+  record action-plan { summary: string, details: list<string>, requests: list<http-request>, source-version: option<string> }
+  record action-outcome { message: string, url: option<string>, sync: list<string> }
+  variant action-error { auth(string), rate-limited(tuple<u32, string>), settings(string), http(string), other(string), refused(string), conflict(string) }
+}
+
+world plugin-v2 {
+  import host;
+  use types.{sync-request, sync-page, plugin-error, http-response};
+  use actions.{action-request, action-plan, action-outcome, action-error};
+  export sync: func(req: sync-request) -> result<sync-page, plugin-error>;
+  export plan-action: func(req: action-request) -> result<action-plan, action-error>;
+  export complete-action: func(req: action-request, plan: action-plan, responses: list<http-response>) -> result<action-outcome, action-error>;
+}

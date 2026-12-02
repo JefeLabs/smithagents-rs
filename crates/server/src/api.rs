@@ -29,12 +29,16 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
+use smithagents_core::action::{
+    ActionBatch, ActionRun, ApproveBatch, RunFilter, RunState, StartRunsRequest,
+};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
+use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, MessageId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentState,
@@ -180,6 +184,19 @@ fn routes(state: &AppState) -> Router<AppState> {
             "/v1/plugins/{id}/commands/{name}/install",
             get(plugin_install_plan).post(install_plugin_command),
         )
+        .route(
+            "/v1/plugins/{id}/actions/{action}/runs",
+            post(start_action_runs),
+        )
+        .route("/v1/action-runs", get(list_action_runs))
+        .route("/v1/action-runs/{id}", get(get_action_run))
+        .route("/v1/action-runs/{id}/approve", post(approve_action_run))
+        .route("/v1/action-runs/{id}/cancel", post(cancel_action_run))
+        .route(
+            "/v1/action-batches/{id}/approve",
+            post(approve_action_batch),
+        )
+        .route("/v1/action-batches/{id}/cancel", post(cancel_action_batch))
         .route("/v1/secrets", get(get_secrets))
         .route("/v1/secrets/check", post(check_secrets))
         .route(
@@ -417,6 +434,53 @@ impl From<ManagerError> for ApiError {
             // checks is the daemon's fault, and logged as one.
             ManagerError::Store(e) => {
                 tracing::error!("plugin request failed: {e}");
+                Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
+            }
+            ManagerError::UnknownAction => Self::new(
+                S::NOT_FOUND,
+                "action_not_found",
+                "the plugin declares no such action",
+            ),
+            ManagerError::InvalidTargets(message) => {
+                Self::new(S::BAD_REQUEST, "invalid_targets", message)
+            }
+            ManagerError::InvalidInputs(message) => {
+                Self::new(S::BAD_REQUEST, "invalid_inputs", message)
+            }
+            ManagerError::ActionInProgress => Self::new(
+                S::CONFLICT,
+                "action_in_progress",
+                "a run of this action on one of these records has not ended",
+            ),
+            ManagerError::UnknownRun => {
+                Self::new(S::NOT_FOUND, "action_run_not_found", "no such action run")
+            }
+            ManagerError::UnknownBatch => Self::new(
+                S::NOT_FOUND,
+                "action_batch_not_found",
+                "no such batch of action runs",
+            ),
+            ManagerError::NotCancellable => Self::new(
+                S::CONFLICT,
+                "not_cancellable",
+                "only a run that has not started can be cancelled",
+            ),
+            ManagerError::NotApprovable => Self::new(
+                S::CONFLICT,
+                "not_approvable",
+                "only a run that awaits a decision can be approved: a proposed run not yet \
+                 approved, or a run in conflict that holds a new plan",
+            ),
+            ManagerError::PlanChanged => Self::new(
+                S::CONFLICT,
+                "plan_changed",
+                "the plan is not the one shown: read the run again and approve what it shows",
+            ),
+            ManagerError::BadApprovals(message) => {
+                Self::new(S::BAD_REQUEST, "bad_request", message)
+            }
+            // Logged where it was caught, without the panic's text.
+            ManagerError::Panicked => {
                 Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
             }
             // The daemon was started with SMITHAGENTS_NO_MISE_INSTALL=1: its
@@ -761,6 +825,17 @@ async fn sync_plugin_resource(
             | ManagerError::NotATicket
             | ManagerError::UnknownRecord
             | ManagerError::Store(_)
+            | ManagerError::UnknownAction
+            | ManagerError::InvalidTargets(_)
+            | ManagerError::InvalidInputs(_)
+            | ManagerError::ActionInProgress
+            | ManagerError::UnknownRun
+            | ManagerError::UnknownBatch
+            | ManagerError::NotCancellable
+            | ManagerError::NotApprovable
+            | ManagerError::PlanChanged
+            | ManagerError::BadApprovals(_)
+            | ManagerError::Panicked
             | ManagerError::MiseTakenAway),
         ) => Err(e.into()),
     }
@@ -893,6 +968,195 @@ async fn plugin_values(
     let q: ValuesQuery = query(&uri)?;
     let (values, more) = s.plugins.values(&id, &kind, &q.field).await?;
     Ok(Json(ValuesPage { values, more }))
+}
+
+// ----------------------------------------------------------- action runs
+//
+// The manager runs every call that changes a run on a task of its own, so a
+// client that gives up after its request changes nothing: a start still
+// plans and stores, an approval is still recorded and carried out. These
+// handlers log nothing; the manager's lines name a run's id, plugin, action
+// and state. No refusal quotes a value, an id or a body the client sent.
+
+/// A value of the runs' listing query, decoded, is at most this many bytes.
+const MAX_RUNS_QUERY_VALUE_BYTES: usize = 4096;
+/// The refusal of a start's body that is JSON and not a start. Fixed, as
+/// [`CHECK_BODY`] is: a parser's message quotes what it did not expect.
+const START_BODY: &str =
+    r#"the body must be {"resource": "<kind>", "targets": ["<record id>", ...], "inputs": {...}}"#;
+/// The refusal of a listing whose query gives a key it reads twice.
+const QUERY_KEY_TWICE: &str = "a key of the query is given twice";
+/// The refusal of a listing whose `limit` is not a whole number.
+const LIMIT_NOT_A_NUMBER: &str = "limit must be a whole number";
+/// The refusal of a listing whose query cannot be read as its pairs.
+const QUERY_UNREAD: &str = "the query cannot be read";
+
+/// `POST /v1/plugins/{id}/actions/{action}/runs`: starts a run of the
+/// action on each record the body names (one for an action that applies to
+/// no record) and answers their batch, without their inputs. A body that is
+/// not JSON is refused as every route refuses one; JSON that is not an
+/// object of the start's members, or that holds a member a start does not
+/// have (a mistyped `inputs`, say), with [`START_BODY`]: a start is read
+/// exactly, never with a default in the place of what was mistyped.
+async fn start_action_runs(
+    State(s): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<ActionBatch>, ApiError> {
+    let value: serde_json::Value = json_body(&body)?;
+    let req: StartRunsRequest = value
+        .is_object()
+        .then(|| serde_json::from_value(value).ok())
+        .flatten()
+        .ok_or_else(|| ApiError::bad_request(START_BODY))?;
+    Ok(Json(s.plugins.start_runs(&id, &action, req).await?))
+}
+
+/// `GET /v1/action-runs`: a page of runs, newest proposal first, without
+/// their inputs ([`run_filter`] reads the query).
+async fn list_action_runs(
+    State(s): State<AppState>,
+    uri: Uri,
+) -> Result<Json<Vec<ActionRun>>, ApiError> {
+    let filter = run_filter(&uri)?;
+    Ok(Json(s.plugins.action_runs(&filter).await?))
+}
+
+/// `GET /v1/action-runs/{id}`: one run with its inputs, the only answer
+/// that carries them.
+async fn get_action_run(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ActionRun>, ApiError> {
+    let run: ActionRunId = path_id(&id, "action run")?;
+    Ok(Json(s.plugins.action_run(run).await?))
+}
+
+/// `POST /v1/action-runs/{id}/approve` with `{"plan_digest": "<hex>"}`. A
+/// digest that is missing, or is not a string, names no plan: the manager
+/// answers `plan_changed` and approves nothing (a body that is not JSON is
+/// refused first, as every route refuses one).
+async fn approve_action_run(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ActionRun>, ApiError> {
+    let run: ActionRunId = path_id(&id, "action run")?;
+    let value: serde_json::Value = json_body(&body)?;
+    let digest = value.get("plan_digest").and_then(serde_json::Value::as_str);
+    Ok(Json(s.plugins.approve_run(run, digest).await?))
+}
+
+/// `POST /v1/action-runs/{id}/cancel`: it takes no body.
+async fn cancel_action_run(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ActionRun>, ApiError> {
+    let run: ActionRunId = path_id(&id, "action run")?;
+    Ok(Json(s.plugins.cancel_run(run).await?))
+}
+
+/// `POST /v1/action-batches/{id}/approve` with `{"runs": [{"id": "<run
+/// id>", "plan_digest": "<hex>"}, ...]}`. A body that is JSON and not that
+/// names no run with its digest: the manager refuses it as a body that
+/// names none (`name each run to approve with its plan's digest`), and
+/// approves nothing.
+async fn approve_action_batch(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ActionBatch>, ApiError> {
+    let batch: ActionBatchId = path_id(&id, "action batch")?;
+    let value: serde_json::Value = json_body(&body)?;
+    let runs = value
+        .is_object()
+        .then(|| serde_json::from_value::<ApproveBatch>(value).ok())
+        .flatten()
+        .map(|approval| approval.runs)
+        .unwrap_or_default();
+    Ok(Json(s.plugins.approve_batch(batch, &runs).await?))
+}
+
+/// `POST /v1/action-batches/{id}/cancel`: it takes no body.
+async fn cancel_action_batch(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ActionBatch>, ApiError> {
+    let batch: ActionBatchId = path_id(&id, "action batch")?;
+    Ok(Json(s.plugins.cancel_batch(batch).await?))
+}
+
+/// The runs' listing query, read by hand: `state`, `plugin`, `action`,
+/// `resource`, `target`, `batch`, `approved`, `before` and `limit`, each at
+/// most once;
+/// a key it does not know is passed over, as every route passes one over.
+/// Every value, decoded, is at most [`MAX_RUNS_QUERY_VALUE_BYTES`]. Each
+/// refusal is a fixed sentence: an unknown `state`, an `approved` other
+/// than `true` or `false`, a `batch` or a `before` that is not an id, a
+/// `limit` that is not a whole number ([`whole_number`]), or a key given
+/// twice.
+fn run_filter(uri: &Uri) -> Result<RunFilter, ApiError> {
+    // Every query string reads as its pairs, each decoded with a byte that
+    // is not UTF-8 replaced, so this refuses nothing today. Should it ever
+    // fail, the listing is refused, never read as one with no filter.
+    let pairs: Vec<(String, String)> = axum::extract::Query::try_from_uri(uri)
+        .map(|q| q.0)
+        .map_err(|_| ApiError::bad_request(QUERY_UNREAD))?;
+    if pairs
+        .iter()
+        .any(|(_, value)| value.len() > MAX_RUNS_QUERY_VALUE_BYTES)
+    {
+        return Err(ApiError::bad_request(
+            "a value of the query is longer than 4 KiB",
+        ));
+    }
+    /// `value` into `slot`, which must not have been filled before.
+    fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ApiError> {
+        if slot.is_some() {
+            return Err(ApiError::bad_request(QUERY_KEY_TWICE));
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+    let mut filter = RunFilter::default();
+    for (key, value) in pairs {
+        match key.as_str() {
+            "state" => {
+                let state = RunState::parse(&value)
+                    .ok_or_else(|| ApiError::bad_request("unknown run state"))?;
+                once(&mut filter.state, state)?;
+            }
+            "plugin" => once(&mut filter.plugin, value)?,
+            "action" => once(&mut filter.action, value)?,
+            "resource" => once(&mut filter.resource, value)?,
+            "target" => once(&mut filter.target, value)?,
+            "batch" => once(&mut filter.batch, path_id(&value, "action batch")?)?,
+            "approved" => {
+                let approved = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(ApiError::bad_request("approved must be true or false")),
+                };
+                once(&mut filter.approved, approved)?;
+            }
+            "before" => once(&mut filter.before, path_id(&value, "action run")?)?,
+            "limit" => once(&mut filter.limit, whole_number(&value)?)?,
+            _ => {}
+        }
+    }
+    Ok(filter)
+}
+
+/// A listing's `limit`: a value of digits alone is a number whatever its
+/// size, one beyond what a `u32` holds read as the largest (the store
+/// brings every limit into 1 to 200); any other, empty or with a sign
+/// included, is refused with [`LIMIT_NOT_A_NUMBER`].
+fn whole_number(value: &str) -> Result<u32, ApiError> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad_request(LIMIT_NOT_A_NUMBER));
+    }
+    // Digits alone fail to parse only when they are too many.
+    Ok(value.parse().unwrap_or(u32::MAX))
 }
 
 // --------------------------------------------------------------- secrets
@@ -2388,6 +2652,21 @@ mod tests {
         assert_eq!(
             ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
             "the command failed (exit status 1)"
+        );
+    }
+
+    // A panic inside the manager's own detached work for an action run is
+    // answered as a panic of a route's detached work is.
+    #[test]
+    fn a_managers_task_that_panicked_is_an_internal_error() {
+        let api = ApiError::from(ManagerError::Panicked);
+        assert_eq!(
+            (api.status, api.code.as_ref(), api.message.as_str()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error"
+            )
         );
     }
 

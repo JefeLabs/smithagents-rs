@@ -7,11 +7,15 @@
 
 use std::sync::Arc;
 
+use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
-use smithagents_plugin_host::{CallError, CallPurpose, HostServices, PluginRuntime};
-use smithagents_plugin_protocol::{PluginError, SyncPage, SyncRequest};
+use smithagents_plugin_host::{CallError, CallHandle, CallPurpose, HostServices, PluginRuntime};
+use smithagents_plugin_protocol::{
+    ActionRequest, Auth, ContractError, HttpMethod, HttpResponse, Item, PluginError, SyncPage,
+    SyncRequest,
+};
 
-use super::{TestServer, FIXTURE_TOKEN};
+use super::{fixture_services, TestServer, FIXTURE_TOKEN};
 
 fn request(resource: &str, cursor: Option<&str>, settings: Value) -> SyncRequest {
     SyncRequest {
@@ -146,6 +150,177 @@ pub async fn run(
     let slow = request("sleep", None, json!({ "ms": 3000 }));
     assert_eq!(
         call(&runtime, &services, slow).await.unwrap_err(),
+        CallError::Timeout
+    );
+}
+
+// ---------------------------------------------------------------- actions
+
+fn plan_call() -> CallHandle {
+    fixture_services().begin_call(CallPurpose::Plan)
+}
+
+fn complete_call() -> CallHandle {
+    fixture_services().begin_call(CallPurpose::Complete)
+}
+
+/// A run of the fixture's action `action`, with the input `text`.
+fn action(action: &str, target: Option<Item>, settings: &Value) -> ActionRequest {
+    ActionRequest {
+        action: action.into(),
+        resource: target.as_ref().map(|_| "items".to_string()),
+        target,
+        inputs: json!({ "text": "a note" }),
+        settings: settings.clone(),
+    }
+}
+
+/// A record as the store holds one of the fixture's `items`.
+fn item(id: &str) -> Item {
+    Item {
+        id: id.into(),
+        title: format!("Item {id}"),
+        url: None,
+        updated_at: Some(Utc.with_ymd_and_hms(2026, 11, 30, 9, 30, 0).unwrap()),
+        version: None,
+        fields: json!({}),
+    }
+}
+
+fn response(status: u16) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
+
+/// Contract 2's two calls, the same in every mode. The runtime must be
+/// built with a call timeout of at most a few hundred milliseconds; the
+/// call that outlives it runs last, since a runtime may refuse every call
+/// after a timeout.
+pub async fn actions(runtime: &dyn PluginRuntime, server: &TestServer) {
+    let settings = json!({ "url": server.url("/ok") });
+
+    // A plan: what would be sent, and nothing sent.
+    let plan = runtime
+        .plan_action(plan_call(), action("note", Some(item("item-1")), &settings))
+        .await
+        .unwrap();
+    assert_eq!(
+        (plan.summary.as_str(), plan.requests.len()),
+        ("Add a note to Item item-1", 1)
+    );
+    assert_eq!(plan.details, ["6 bytes"]);
+    let planned = &plan.requests[0];
+    assert_eq!(planned.method, HttpMethod::Post);
+    assert_eq!(planned.url, server.url("/ok"));
+    assert_eq!(planned.body.as_deref(), Some(&b"a note"[..]));
+    assert_eq!(
+        planned.auth,
+        Some(Auth::Bearer {
+            secret: "token".into()
+        })
+    );
+    assert_eq!(server.requests(), 0, "a plan sends nothing it plans");
+
+    // A plan may read: its GET reaches the server, its POST is only planned.
+    let checked = runtime
+        .plan_action(plan_call(), action("checked-note", None, &settings))
+        .await
+        .unwrap();
+    assert_eq!(checked.source_version.as_deref(), Some("hello"));
+    assert_eq!(checked.summary, "Add a note");
+    assert_eq!(server.methods(), ["GET"]);
+
+    // Refusals, whatever the action or because of the settings.
+    assert!(matches!(
+        runtime
+            .plan_action(plan_call(), action("refuse", None, &settings))
+            .await,
+        Err(CallError::Plugin(PluginError::Refused { .. }))
+    ));
+    let refusing = json!({ "url": server.url("/ok"), "refuse": "yes" });
+    assert!(matches!(
+        runtime
+            .plan_action(plan_call(), action("note", None, &refusing))
+            .await,
+        Err(CallError::Plugin(PluginError::Refused { .. }))
+    ));
+
+    // A plan may not write: the host refuses the POST it asks for.
+    match runtime
+        .plan_action(plan_call(), action("write-in-plan", None, &settings))
+        .await
+    {
+        Err(CallError::Plugin(PluginError::Other { message })) => {
+            assert!(message.contains("POST is not allowed"), "{message}")
+        }
+        other => panic!("write-in-plan: {other:?}"),
+    }
+    assert_eq!(server.methods(), ["GET"], "the POST never left the host");
+
+    // A plan over the contract's limits is refused by the host.
+    assert!(matches!(
+        runtime
+            .plan_action(plan_call(), action("too-many", None, &settings))
+            .await,
+        Err(CallError::Contract { .. })
+    ));
+    // So is one that only the whole check (`ActionPlan::validate`) refuses.
+    assert_eq!(
+        runtime
+            .plan_action(plan_call(), action("blank-summary", None, &settings))
+            .await,
+        Err(CallError::from(ContractError::NoPlanSummary))
+    );
+
+    // The answers, read.
+    let outcome = runtime
+        .complete_action(
+            complete_call(),
+            action("note", None, &settings),
+            plan.clone(),
+            vec![response(201)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (outcome.message.as_str(), outcome.sync.as_slice()),
+        ("noted (201)", &["items".to_string()][..])
+    );
+    assert!(matches!(
+        runtime
+            .complete_action(
+                complete_call(),
+                action("conflict", None, &settings),
+                plan,
+                vec![response(201)],
+            )
+            .await,
+        Err(CallError::Plugin(PluginError::Conflict { .. }))
+    ));
+
+    // A panic is a crash, and the runtime still serves the next call.
+    assert!(matches!(
+        runtime
+            .plan_action(plan_call(), action("panic", None, &settings))
+            .await,
+        Err(CallError::Crashed { .. })
+    ));
+    runtime
+        .plan_action(plan_call(), action("note", None, &settings))
+        .await
+        .unwrap();
+    assert_eq!(server.methods(), ["GET"]);
+
+    // Last: a plan that outlives the runtime's timeout.
+    let slow = json!({ "url": server.url("/ok"), "ms": "3000" });
+    assert_eq!(
+        runtime
+            .plan_action(plan_call(), action("slow-note", None, &slow))
+            .await
+            .unwrap_err(),
         CallError::Timeout
     );
 }

@@ -34,7 +34,12 @@ pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
     NOTHING_CONFIGURED, NOT_RESOLVED,
 };
-pub use services::{CallHandle, CallPurpose, HostServices, ServicesError};
+pub use services::{
+    CallHandle, CallPurpose, HostServices, PlannedTarget, SendHandle, ServicesError,
+};
+// An action's command: its output, and the masking of what it printed.
+pub use commands::ActionOutput;
+pub use services::mask_secrets;
 // The icon check is the core crate's; the daemon runs it as it loads a file.
 pub use smithagents_core::icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 pub use wasm::{WasmEngine, WasmLimits, WasmRuntime};

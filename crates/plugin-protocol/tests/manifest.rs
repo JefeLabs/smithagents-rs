@@ -237,7 +237,9 @@ fn contract_must_be_supported() {
     let zero = SAMPLE.replace("contract = 1", "contract = 0");
     assert_eq!(err(&zero), ManifestError::UnsupportedContract(0));
     let two = SAMPLE.replace("contract = 1", "contract = 2");
-    assert_eq!(err(&two), ManifestError::UnsupportedContract(2));
+    assert!(Manifest::parse(&two).is_ok());
+    let three = SAMPLE.replace("contract = 1", "contract = 3");
+    assert_eq!(err(&three), ManifestError::UnsupportedContract(3));
 }
 
 #[test]

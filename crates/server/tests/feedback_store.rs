@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use smithagents_core::action::RunFilter;
 use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::feedback::{
     AttachmentKind, FeedbackAttachment, FeedbackKind, FeedbackOrigin, FeedbackRequest, IdeaPackage,
@@ -534,6 +535,99 @@ async fn a_database_from_0007_keeps_its_feedback_origins() {
             r#"{"record":{"plugin_id":"github","resource":"issue","id":"github.com/octo/alpha#7"}}"#
         )
     );
+    raw.close().await;
+}
+
+#[tokio::test]
+async fn a_database_from_0008_gains_an_empty_table_of_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("old.db");
+    let at = time("2026-11-26T10:00:00Z");
+    let r = Repo {
+        created_at: at,
+        ..repo("/repos/old")
+    };
+    let i = Intent {
+        created_at: at,
+        updated_at: at,
+        origin: Some(IntentOrigin::Record(RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#7".into(),
+        })),
+        ..intent(r.id, "old", false)
+    };
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        // Every migration before this one, found by its name, not its number.
+        let mut m = sqlx::migrate!("./migrations");
+        let action_runs = m
+            .migrations
+            .iter()
+            .find(|x| x.description == "action runs")
+            .expect("the migration action_runs")
+            .version;
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < action_runs)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(r.id.to_string())
+            .bind("/repos/old")
+            .bind(r#"{"git":{"default_branch":"main"}}"#)
+            .bind("2026-11-26T10:00:00Z")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+             content_json, created_at, updated_at, origin_json) \
+             VALUES (?, ?, 'old', 'draft', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(i.id.to_string())
+        .bind(r.id.to_string())
+        .bind(serde_json::to_string(&i.phase).unwrap())
+        .bind(serde_json::to_string(&i.seed).unwrap())
+        .bind(serde_json::to_string(&i.content).unwrap())
+        .bind("2026-11-26T10:00:00Z")
+        .bind("2026-11-26T10:00:00Z")
+        .bind(serde_json::to_string(i.origin.as_ref().unwrap()).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    let store = Store::open(&db).await.unwrap();
+
+    // Its rows read as before.
+    assert_eq!(store.list_repos().await.unwrap(), vec![r]);
+    assert_eq!(store.get_intent(i.id).await.unwrap(), Some(i.clone()));
+    assert_eq!(
+        store.list_intents(IntentFilter::default()).await.unwrap(),
+        vec![i]
+    );
+    // And it holds no run.
+    assert_eq!(
+        store.action_runs(&RunFilter::default()).await.unwrap(),
+        Some(vec![])
+    );
+    assert!(store.open_action_runs().await.unwrap().is_empty());
+    let raw = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap();
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_runs")
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
     raw.close().await;
 }
 

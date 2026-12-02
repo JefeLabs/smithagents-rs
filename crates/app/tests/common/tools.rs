@@ -329,6 +329,7 @@ pub fn github_status() -> PluginStatus {
         views: vec![issues, pulls, repos],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        actions: Vec::new(),
     }
 }
 
@@ -400,6 +401,7 @@ pub fn right_tool_status() -> PluginStatus {
         views: Vec::new(),
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        actions: Vec::new(),
     }
 }
 
