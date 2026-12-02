@@ -15,6 +15,7 @@ use std::time::Duration;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::SignInRules;
 use smithagents_plugin_host::{CommandState, OverrideTo};
+use smithagents_plugin_protocol::CommandDecl;
 
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
 
@@ -321,9 +322,10 @@ impl ProgramService {
                     },
                     None => MissingWhy::NotFound {
                         command: decl.name.clone(),
-                        installable: decl.install.get("mise").is_some_and(|spec| {
-                            smithagents_plugin_protocol::CommandDecl::is_valid_spec(spec)
-                        }),
+                        installable: decl
+                            .install
+                            .get("mise")
+                            .is_some_and(|spec| CommandDecl::is_valid_spec(spec)),
                         install_url: decl.install_url.clone(),
                     },
                 },
@@ -392,5 +394,48 @@ impl ProgramService {
                 .unwrap_or_default();
             tracing::warn!(program = program.name(), plugin = %plugin, "{}", unknown_version_sentence(program));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventBus;
+    use crate::plugins::{embedded_plugins, ManagerConfig};
+    use crate::store::Store;
+    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+
+    /// A plugin turned off between the check's two reads ends the first read
+    /// in an error: `derive_checked` reads it as no answer at all, which a
+    /// turned-off plugin is refused on. (The second read's own `Err` is
+    /// reached only when the plugin is turned off in the synchronous gap
+    /// between the two calls, which nothing can time from outside.)
+    #[tokio::test]
+    async fn a_plugin_turned_off_before_the_first_read_gives_its_refusal() {
+        let bin = tempfile::TempDir::new().unwrap();
+        let manager = PluginManager::start(
+            Store::open_in_memory().await.unwrap(),
+            EventBus::new(16),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let programs = ProgramService::new(manager.clone());
+        let id = programs
+            .provider(AgentProgram::ClaudeCode)
+            .unwrap()
+            .plugin_id
+            .clone();
+        manager.set_enabled(&id, false).await.unwrap();
+        assert!(manager.checked_commands(&id, USABLE_FOR).await.is_err());
+        assert!(matches!(
+            programs.derive_checked(AgentProgram::ClaudeCode).await,
+            Derived::Refused(Unusable::TurnedOff { .. })
+        ));
     }
 }

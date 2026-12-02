@@ -438,11 +438,8 @@ mod tests {
             ]),
             rule,
         );
-        assert_eq!(
-            value(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
-            Some("assigned-5ecret")
-        );
-        assert_eq!(value(&env, "GH_TOKEN"), Some("new-5ecret"));
+        is(&env, "CLAUDE_CODE_OAUTH_TOKEN", Some("assigned-5ecret"));
+        is(&env, "GH_TOKEN", Some("new-5ecret"));
         for gone in [
             "CLAUDE_CODE_USE_BEDROCK",
             "ANTHROPIC_API_KEY",
@@ -450,7 +447,7 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "SMITHAGENTS_SECRET_X__TOKEN",
         ] {
-            assert_eq!(value(&env, gone), None, "{gone}");
+            is(&env, gone, None);
         }
         for kept in [
             "PATH",
@@ -460,10 +457,10 @@ mod tests {
             "AWS_REGION",
             "CLOUD_ML_REGION",
         ] {
-            assert_eq!(
-                value(&env, kept),
+            is(
+                &env,
+                kept,
                 DAEMON.iter().find(|(k, _)| *k == kept).map(|(_, v)| *v),
-                "{kept}"
             );
         }
         is(&env, NO_MISE_INSTALL_ON_RUN.0, Some("false"));
@@ -476,7 +473,7 @@ mod tests {
             &given(&[("GH_TOKEN", "new-5ecret")]),
             rule,
         );
-        assert_eq!(value(&env, "GH_TOKEN"), Some("new-5ecret"));
+        is(&env, "GH_TOKEN", Some("new-5ecret"));
         assert_eq!(value(&env, "CLAUDE_CODE_USE_BEDROCK"), Some("1"));
         assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some("api-5ecret"));
         assert_eq!(
