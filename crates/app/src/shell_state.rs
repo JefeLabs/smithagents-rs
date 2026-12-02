@@ -1063,7 +1063,7 @@ impl ShellState {
     /// `Info` message clears itself after the info duration; an `Error`
     /// stays until replaced or [`ShellState::clear_status`].
     pub fn set_status(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
-        tracing::debug!(?message, "status message");
+        tracing::debug!(kind = ?message.kind, "status message");
         // Replacing the task cancels the previous message's timer.
         self.status_timer = (message.kind == StatusKind::Info).then(|| {
             let duration = self.info_status_duration;

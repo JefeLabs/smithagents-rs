@@ -56,8 +56,9 @@ impl AppLock {
             Ok(file) => file,
             Err(e) => {
                 tracing::warn!(
-                    "cannot open {}: {e}; another app process could change the list of Workspaces",
-                    path.display()
+                    kind = ?e.kind(),
+                    "cannot open the app home's lock file; \
+                     another app process could change the list of Workspaces"
                 );
                 return Self::Unavailable;
             }
@@ -66,15 +67,16 @@ impl AppLock {
             Ok(()) => Self::Mine(file),
             Err(TryLockError::WouldBlock) => {
                 tracing::info!(
-                    "another app process holds {}; the list of Workspaces is read-only here",
-                    path.display()
+                    "another app process holds the app home's lock; \
+                     the list of Workspaces is read-only here"
                 );
                 Self::Elsewhere
             }
             Err(TryLockError::Error(e)) => {
                 tracing::warn!(
-                    "cannot lock {}: {e}; another app process could change the list of Workspaces",
-                    path.display()
+                    kind = ?e.kind(),
+                    "cannot lock the app home's lock file; \
+                     another app process could change the list of Workspaces"
                 );
                 Self::Unavailable
             }

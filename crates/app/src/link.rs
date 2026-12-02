@@ -1161,11 +1161,11 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 return stopped(failure, &shared, &tx, announced).await;
             }
             Exit::Failed(failure) => {
-                tracing::debug!("daemon link failed: {}", failure.message());
+                tracing::debug!(kind = ?failure.kind(), "daemon link failed");
                 *lock(&shared.last_error) = Some(failure);
             }
             Exit::Refused(failure) => {
-                tracing::debug!("daemon link failed: {}", failure.message());
+                tracing::debug!(kind = ?failure.kind(), "daemon link failed");
                 *lock(&shared.last_error) = Some(failure);
                 wait = Some(refused_delay);
                 refused_delay = next_delay(refused_delay, refused_max);
@@ -1201,7 +1201,7 @@ async fn stopped(
     tx: &mpsc::Sender<Action>,
     announced: bool,
 ) {
-    tracing::debug!("daemon link stopped: {}", failure.message());
+    tracing::debug!(kind = ?failure.kind(), "daemon link stopped");
     *lock(&shared.last_error) = Some(failure);
     if !announced
         && tx
@@ -1324,7 +1324,10 @@ impl RemoteSource {
                 })
             }
             Err(error) => {
-                tracing::debug!("the daemon on the other machine was not reached: {error}");
+                tracing::debug!(
+                    "the daemon on the other machine was not reached: {}",
+                    logged_remote_error(&error)
+                );
                 let failure = self.failure(&error, patience);
                 if error.permission_failure() || error.host_key_failure() {
                     Err(Exit::Refused(failure))
