@@ -1,9 +1,44 @@
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
+use serde_json::{json, Value};
 use smithagents_app::app_state::{AppState, AppStateStore};
 use smithagents_app::view_models::SettingsSection;
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::workspaces::{RuntimeId, WorkspaceId};
 use smithagents_core::ids::RepoId;
+
+const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+const GPU: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
+const LAB: &str = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+const REPO: &str = "0d1e2f30-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
+
+fn studio() -> WorkspaceId {
+    WorkspaceId::parse(STUDIO).unwrap()
+}
+
+fn runtime(text: &str) -> RuntimeId {
+    RuntimeId::parse(text).unwrap()
+}
+
+fn first() -> RuntimeId {
+    RuntimeId::of_workspace(&studio())
+}
+
+fn file(home: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(home.join("app-state.json")).unwrap()).unwrap()
+}
+
+/// What an older app's save writes: its four keys, pretty, and nothing else.
+fn older_save(home: &Path, last_repo_id: Value, bottom_tool: Value) {
+    let older = json!({"last_repo_id": last_repo_id, "collapsed_settings_sections": [], "right_pane": null, "bottom_tool": bottom_tool});
+    fs::write(
+        home.join("app-state.json"),
+        serde_json::to_vec_pretty(&older).unwrap(),
+    )
+    .unwrap();
+}
 
 #[test]
 fn the_last_repo_round_trips() {
@@ -243,5 +278,281 @@ fn a_bottom_tool_not_of_the_form_plugin_colon_tool_is_ignored() {
     assert_eq!(
         store.load().bottom_tool.as_deref(),
         Some("notes-2:recent-list")
+    );
+}
+
+#[test]
+fn an_older_apps_file_saved_with_nothing_changed_is_written_as_that_app_writes_it() {
+    let home = tempfile::tempdir().unwrap();
+    older_save(home.path(), json!(REPO), json!("github:issues"));
+    let before = fs::read(home.path().join("app-state.json")).unwrap();
+    for store in [
+        AppStateStore::new(home.path()),
+        AppStateStore::for_runtime(home.path(), &studio(), &first()),
+    ] {
+        let state = store.load();
+        assert_eq!(state.bottom_tool.as_deref(), Some("github:issues"));
+        store.save(&state).unwrap();
+        assert_eq!(
+            fs::read(home.path().join("app-state.json")).unwrap(),
+            before,
+            "byte for byte"
+        );
+    }
+}
+
+#[test]
+fn each_runtime_has_its_own_repository_and_tool() {
+    let home = tempfile::tempdir().unwrap();
+    older_save(home.path(), json!(REPO), json!("github:issues"));
+    let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+    let mut state = gpu.load();
+    assert_eq!(
+        (state.last_repo_id, state.bottom_tool.clone()),
+        (None, None),
+        "nothing of the first runtime's"
+    );
+    state.bottom_tool = Some("linear:issues".into());
+    state.right_pane = Some(RailEntry::Intents);
+    gpu.save(&state).unwrap();
+    let written = file(home.path());
+    assert_eq!(
+        written["bottom_tool"], "github:issues",
+        "the top is the first runtime's, untouched"
+    );
+    assert_eq!(written["last_repo_id"], REPO);
+    assert_eq!(
+        written["right_pane"], "intents",
+        "the right pane is the Workspace's"
+    );
+    assert_eq!(
+        written["runtimes"],
+        json!({GPU: {"last_repo_id": null, "bottom_tool": "linear:issues"}})
+    );
+    // The first runtime's store reads the top, and the right pane the other shell chose:
+    let state = AppStateStore::for_runtime(home.path(), &studio(), &first()).load();
+    assert_eq!(
+        (state.bottom_tool.as_deref(), state.right_pane),
+        (Some("github:issues"), Some(RailEntry::Intents))
+    );
+    // A third runtime's save keeps the second's object.
+    let lab = AppStateStore::for_runtime(home.path(), &studio(), &runtime(LAB));
+    lab.save(&AppState {
+        bottom_tool: Some("jira:issues".into()),
+        ..lab.load()
+    })
+    .unwrap();
+    assert_eq!(
+        file(home.path())["runtimes"][GPU]["bottom_tool"],
+        "linear:issues"
+    );
+    assert_eq!(
+        file(home.path())["runtimes"][LAB]["bottom_tool"],
+        "jira:issues"
+    );
+}
+
+#[test]
+fn the_runtime_that_takes_the_first_place_inherits_nothing() {
+    // The first runtime (the Workspace's id) was removed; GPU now stands first. Its store is keyed by its own id:
+    let home = tempfile::tempdir().unwrap();
+    older_save(home.path(), json!(REPO), json!("github:issues"));
+    let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+    assert_eq!(gpu.load(), AppState::default());
+    gpu.save(&AppState {
+        bottom_tool: Some("linear:issues".into()),
+        ..AppState::default()
+    })
+    .unwrap();
+    let written = file(home.path());
+    assert_eq!(
+        (&written["last_repo_id"], &written["bottom_tool"]),
+        (&json!(REPO), &json!("github:issues")),
+        "read for nobody, and written back as they are"
+    );
+}
+
+#[test]
+fn keys_this_version_does_not_know_are_written_back_in_their_places() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("app-state.json"),
+        r#"{"zoom": 2, "last_repo_id": null, "pane": {"a": 1},
+          "runtimes": {"other": 5, "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e": {"pinned": true, "bottom_tool": "github:issues"}},
+          "shown_runtime": "all"}"#,
+    )
+    .unwrap();
+    let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+    assert_eq!(gpu.load().bottom_tool.as_deref(), Some("github:issues"));
+    assert_eq!(gpu.shown_runtime().as_deref(), Some("all"));
+    gpu.save(&gpu.load()).unwrap();
+    let written = file(home.path());
+    let keys: Vec<&str> = written
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "zoom",
+            "last_repo_id",
+            "pane",
+            "runtimes",
+            "shown_runtime",
+            "collapsed_settings_sections",
+            "right_pane"
+        ]
+    );
+    assert_eq!(
+        (
+            &written["zoom"],
+            &written["pane"],
+            &written["shown_runtime"]
+        ),
+        (&json!(2), &json!({"a": 1}), &json!("all"))
+    );
+    assert_eq!(written["runtimes"]["other"], 5);
+    assert_eq!(
+        written["runtimes"][GPU],
+        json!({"pinned": true, "bottom_tool": "github:issues", "last_repo_id": null})
+    );
+    assert!(
+        written.get("bottom_tool").is_none(),
+        "a store of another runtime adds no key of the first runtime's"
+    );
+}
+
+#[test]
+fn the_shown_runtime_is_set_alone_and_read_as_text() {
+    let home = tempfile::tempdir().unwrap();
+    let store = AppStateStore::new(home.path());
+    assert_eq!(store.shown_runtime(), None, "no file");
+    older_save(home.path(), json!(null), json!("github:issues"));
+    store.set_shown_runtime(&runtime(GPU)).unwrap();
+    let written = file(home.path());
+    assert_eq!(written["shown_runtime"], GPU);
+    assert_eq!(written["bottom_tool"], "github:issues");
+    assert_eq!(store.shown_runtime().as_deref(), Some(GPU));
+    // A save by a shell's store keeps it:
+    store.save(&store.load()).unwrap();
+    assert_eq!(store.shown_runtime().as_deref(), Some(GPU));
+    // Not a text, or longer than 64 characters: None.
+    for value in [json!(7), json!(["x"]), json!("x".repeat(65))] {
+        fs::write(
+            home.path().join("app-state.json"),
+            serde_json::to_vec(&json!({ "shown_runtime": value })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(store.shown_runtime(), None, "{value}");
+    }
+    // Exactly 64 characters is still a text.
+    let long = "y".repeat(64);
+    fs::write(
+        home.path().join("app-state.json"),
+        serde_json::to_vec(&json!({ "shown_runtime": long })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.shown_runtime(), Some(long));
+    // Written by a store, the file is private.
+    store.set_shown_runtime(&runtime(LAB)).unwrap();
+    assert_eq!(
+        fs::metadata(home.path().join("app-state.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    // No file at all: set_shown_runtime writes one that holds that key alone.
+    let fresh = tempfile::tempdir().unwrap();
+    AppStateStore::new(fresh.path())
+        .set_shown_runtime(&runtime(GPU))
+        .unwrap();
+    assert_eq!(file(fresh.path()), json!({"shown_runtime": GPU}));
+    assert_eq!(AppStateStore::new(fresh.path()).load(), AppState::default());
+}
+
+#[test]
+fn a_runtimes_value_that_is_not_an_object_reads_as_nothing_and_is_written_over() {
+    let home = tempfile::tempdir().unwrap();
+    for runtimes in [json!(7), json!({GPU: "junk"}), json!({GPU: ["x"]})] {
+        fs::write(
+            home.path().join("app-state.json"),
+            serde_json::to_vec(&json!({"runtimes": runtimes})).unwrap(),
+        )
+        .unwrap();
+        let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+        assert_eq!(gpu.load(), AppState::default(), "{runtimes}");
+        gpu.save(&AppState {
+            bottom_tool: Some("linear:issues".into()),
+            ..AppState::default()
+        })
+        .unwrap();
+        assert_eq!(
+            file(home.path())["runtimes"],
+            json!({GPU: {"last_repo_id": null, "bottom_tool": "linear:issues"}}),
+            "{runtimes}"
+        );
+        assert_eq!(gpu.load().bottom_tool.as_deref(), Some("linear:issues"));
+    }
+}
+
+#[test]
+fn a_file_that_is_not_an_object_is_written_anew() {
+    let home = tempfile::tempdir().unwrap();
+    for text in ["", "{not json", "[1, 2]", "null"] {
+        fs::write(home.path().join("app-state.json"), text).unwrap();
+        let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+        gpu.save(&AppState::default()).unwrap();
+        let written = file(home.path());
+        let keys: Vec<&str> = written
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["collapsed_settings_sections", "right_pane", "runtimes"],
+            "{text:?}"
+        );
+    }
+}
+
+// The older app's save is the literal of `older_save`: it proves that this version reads that shape, and cannot
+// fail if the older writer were to change. That writer is frozen in the builds people run (four fields, pretty).
+#[test]
+fn an_older_apps_save_loses_the_shown_runtime_and_nothing_else() {
+    let home = tempfile::tempdir().unwrap();
+    let (first_store, gpu) = (
+        AppStateStore::for_runtime(home.path(), &studio(), &first()),
+        AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU)),
+    );
+    first_store
+        .save(&AppState {
+            bottom_tool: Some("github:issues".into()),
+            ..AppState::default()
+        })
+        .unwrap();
+    gpu.save(&AppState {
+        bottom_tool: Some("linear:issues".into()),
+        ..gpu.load()
+    })
+    .unwrap();
+    gpu.set_shown_runtime(&runtime(GPU)).unwrap();
+    // The older app loads (it reads the four keys at the top) and saves them:
+    older_save(home.path(), json!(null), json!("github:issues"));
+    assert_eq!(gpu.shown_runtime(), None);
+    assert_eq!(
+        gpu.load().bottom_tool,
+        None,
+        "what was remembered for the other runtime is forgotten"
+    );
+    assert_eq!(
+        first_store.load().bottom_tool.as_deref(),
+        Some("github:issues"),
+        "the first runtime's values are where both apps keep them"
     );
 }
