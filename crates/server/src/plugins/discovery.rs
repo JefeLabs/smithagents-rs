@@ -115,7 +115,8 @@ impl Discovered {
     }
 
     /// The canonical path of the entry file that `discover` checked and
-    /// `load_runtime` loads.
+    /// `load_runtime` loads; for a command plugin, which has no entry file,
+    /// it is the manifest.
     pub fn entry_path(&self) -> &Path {
         &self.entry_path
     }

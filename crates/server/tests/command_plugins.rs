@@ -616,13 +616,10 @@ async fn a_run_of_several_pages_asks_the_commands_version_at_most_once() {
     );
     w.stand_in
         .page("effort", Some("p3"), &page(&items, None, true, true));
+    w.stand_in.forget_runs();
     w.sync("effort").await;
     assert_eq!(w.stand_in.runs(), 3);
-    assert!(
-        w.stand_in.version_runs() <= 1,
-        "{}",
-        w.stand_in.version_runs()
-    );
+    assert_eq!(w.stand_in.version_runs(), 1);
 }
 
 #[tokio::test]
@@ -642,6 +639,11 @@ async fn a_run_stops_after_twenty_pages_and_the_next_one_goes_on() {
     assert_eq!(w.stand_in.runs(), 20);
     assert_eq!(w.last_error("effort").await, None);
     assert_eq!(w.state().await, PluginState::Ready);
+    // The next run goes on from the cursor where the first stopped: it asks
+    // for the 21st page only.
+    w.sync("effort").await;
+    assert_eq!(w.stand_in.runs(), 21);
+    assert_eq!(w.last_error("effort").await, None);
 }
 
 #[tokio::test]
