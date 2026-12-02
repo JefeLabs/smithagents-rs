@@ -20,8 +20,9 @@ use crate::actions_vm::{button_label, record_actions, Offer, OfferTarget};
 use crate::shell_state::{SelectedRecord, ShellState};
 use crate::views::action_start::ActionStarter;
 
-/// The row of `record`'s plugin actions; `None` when there is none. `focus` holds a focus handle for each action's button
-/// (the kit gives the focus back to it when a question closes).
+/// The row of `record`'s plugin actions; `None` when there is none.
+/// `focus` holds a focus handle for each action's button (the kit gives the
+/// focus back to it when a question closes).
 pub(super) fn row(
     state: &Entity<ShellState>,
     starter: &Entity<ActionStarter>,
