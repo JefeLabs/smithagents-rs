@@ -22,10 +22,10 @@ use common::action_runs::{
     approved, at, cancelled, done, event, in_batch, proposed, run_id, running,
 };
 use common::tools::{github_status, FakeTools, RunCall};
-use common::ui::open_shell_options;
+use common::ui::{open_shell_options, scroll_changes_to_a_row};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, ScrollDelta, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use smithagents_app::action_runs_vm::{NO_RUNS_TEXT, RUNS_UNREAD_TEXT};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -505,13 +505,7 @@ fn a_row_opens_its_runs_sheet_and_review_all_its_batch(cx: &mut TestAppContext) 
         Some("Review all 2…")
     );
     // A row is tall, as the pane is low: the second run's row is scrolled to.
-    with_window(cx, opened.window, |window, cx| {
-        window.scroll(
-            "changes-rows",
-            ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-500.))),
-            cx,
-        )
-    });
+    scroll_changes_to_a_row(cx, opened.window);
     frame(cx, opened.window);
     click(cx, opened.window, changes_open_id(run_id(1)));
     assert_eq!(

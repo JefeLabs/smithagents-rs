@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     px, size, App, AppContext as _, Background, Bounds, Entity, Pixels, Point, Quad, Subscription,
     TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
@@ -202,6 +203,22 @@ pub fn dark_native() -> NativeTheme {
     ThemeSet::embedded()
         .native(&theme_state(Appearance::Dark).theme)
         .unwrap()
+}
+
+/// A row of Changes is tall and its pane is low: this scrolls the list of
+/// rows down by 500 px (it stops at the end), so a row below the first is
+/// drawn and can be clicked. Renders a frame before and leaves the next
+/// frame to the caller.
+pub fn scroll_changes_to_a_row(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "changes-rows",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-500.))),
+            cx,
+        );
+    })
+    .unwrap();
 }
 
 /// For a test whose shell has a link with a thread of its own: the thread
