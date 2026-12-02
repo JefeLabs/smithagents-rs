@@ -37,8 +37,8 @@ use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{Clock, RightView, ShellState};
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::views::action_start::{
-    ACTION_FORM_ID, ACTION_FORM_SUBMIT_ID, ACTION_FORM_SUBTITLE_ID, ACTION_NOTICE_ID,
-    LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID, LOCAL_QUESTION_TEXT_ID,
+    ACTION_FORM_CANCEL_ID, ACTION_FORM_ID, ACTION_FORM_SUBMIT_ID, ACTION_FORM_SUBTITLE_ID,
+    ACTION_NOTICE_ID, LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID, LOCAL_QUESTION_TEXT_ID,
 };
 use smithagents_app::views::filter_bar::{filter_chip_id, filter_item_id};
 use smithagents_app::views::run_sheet::{RUN_SHEET_ID, RUN_SHEET_TITLE_ID};
@@ -371,6 +371,24 @@ fn a_press_after_the_marks_or_the_action_changed_starts_nothing(cx: &mut TestApp
     let window = opened.window;
     click(cx, window, mark_id(0));
     click(cx, window, mark_id(2));
+    // Control: the same raw press with nothing changed reaches the button
+    // and opens the form, so the presses below are held by the guard and
+    // not by a click that missed.
+    with_window(cx, window, |window, cx| {
+        let at = window
+            .find(selection_action_id("add_labels"))
+            .bounds()
+            .center();
+        press_at(window, at, cx);
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(
+        drawn(cx, window, ACTION_FORM_ID),
+        "a fresh press opens the form"
+    );
+    click(cx, window, ACTION_FORM_CANCEL_ID);
+    assert!(!drawn(cx, window, ACTION_FORM_ID));
     // Another record is marked after the frame was drawn and before the
     // press: the button still drawn is for the two records.
     with_window(cx, window, |window, cx| {

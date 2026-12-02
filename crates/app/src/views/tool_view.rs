@@ -602,7 +602,8 @@ impl ToolView {
 
     /// Space on the table's selected row toggles its mark. A fifty-first
     /// mark is said. It takes the key only while the table has the focus and
-    /// a record row is selected; no other key, and no modifier.
+    /// a record row is selected; no other key, and no modifier. Nothing
+    /// focusable sits inside the table, so `contains_focused` is the table.
     fn table_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key != "space" || event.keystroke.modifiers.modified() {
             return;
