@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -757,7 +758,7 @@ async fn two_readers_at_once_run_one_check() {
     assert_eq!(
         runs(bin.path()),
         3,
-        "the list joined the check enabling started"
+        "the list ran no check of its own: it waited for the one enabling started, or took its answer"
     );
 }
 
@@ -896,6 +897,96 @@ async fn a_provider_of_another_program_is_not_given_a_codex_home() {
     // value is whatever this test run has (`unset` where it has none):
     // what is held is that the daemon did not set its own.
     assert_ne!(std::fs::read_to_string(&seen).unwrap(), "/dev/null/codex\n");
+}
+
+/// A runtime that answers every sync with an empty last page, and counts
+/// them.
+#[derive(Default)]
+struct Quiet(AtomicUsize);
+
+#[async_trait]
+impl PluginRuntime for Quiet {
+    fn mode(&self) -> HostMode {
+        HostMode::InProcess
+    }
+
+    async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(SyncPage {
+            upserts: vec![],
+            deletes: vec![],
+            next_cursor: None,
+            done: true,
+            snapshot_complete: false,
+        })
+    }
+}
+
+/// Waits until `runtime` has answered `n` syncs and no run of `id` is left;
+/// panics after a minute. A status read of a plugin with resources checks
+/// no command.
+async fn until_synced(m: &PluginManager, id: &str, runtime: &Quiet, n: usize) {
+    let wait = async {
+        loop {
+            let resource = &status(m, id).await.resources[0];
+            if runtime.0.load(Ordering::SeqCst) >= n
+                && resource.last_ok_at.is_some()
+                && !resource.syncing
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not end its run {n}"));
+}
+
+#[tokio::test]
+async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_answer() {
+    let bin = TempDir::new().unwrap();
+    let seen = home_cli(bin.path(), "placed");
+    // A stand-in mise that installs nothing and says it did.
+    script(bin.path(), "mise", "exit 0");
+    let provider = agent("placed", "codex", &["PLACED_KEY"], None).replace(
+        "label = \"placed CLI\"",
+        "label = \"placed CLI\"\ninstall = { mise = \"placed-cli\" }",
+    )
+        + "\n[[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n";
+    let runtime = Arc::new(Quiet::default());
+    let m = start(
+        vec![LoadedPlugin {
+            runtime: Ok(runtime.clone()),
+            ..builtin(&provider)
+        }],
+        bin.path(),
+    )
+    .await;
+    let checks = || {
+        let text = std::fs::read_to_string(&seen).unwrap();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    // Its first run checked its commands, once.
+    until_synced(&m, "placed", &runtime, 1).await;
+    let before = checks().len();
+    assert_eq!(before, 1);
+
+    // The install runs two checks, each in the boxed home: the installer's
+    // own after mise, then the manager's.
+    let answer = m.install_command("placed", "placed-cli").await.unwrap();
+    assert_eq!(answer.plugin.state, PluginState::Ready);
+    // The install renewed the plugin, which makes a run due: that run takes
+    // the answer the install holds and runs no `--version` of its own, and
+    // neither does a status read.
+    until_synced(&m, "placed", &runtime, 2).await;
+    assert_eq!(status(&m, "placed").await.state, PluginState::Ready);
+    assert_eq!(
+        checks(),
+        ["/dev/null/codex"; 3],
+        "the first run's check, then the install's two, and none for the run after it"
+    );
+    assert!(m.held_commands("placed").unwrap().is_some());
 }
 
 // ---------------------------------------------------------------------------
