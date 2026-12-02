@@ -33,7 +33,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, TabHostFactory};
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::workspace_vm::runtime_in_sentence;
-use smithagents_app::workspaces::{Place, SshRuntime, Workspace};
+use smithagents_app::workspaces::{Place, Runtime, RuntimeId, SshRuntime, Workspace, WorkspaceId};
 use smithagents_center_host::{
     CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, RecordingHost, TabId, TabSpec,
 };
@@ -154,34 +154,72 @@ pub fn offline_shells_asked(
     app_home: &Path,
     agents: impl Fn(&Path) -> Vec<Agent> + 'static,
 ) -> (ShellFactory, Asked<PathBuf>, Asked<Workspace>) {
+    let (factory, folders, workspaces, _) = offline_shells_recording(app_home, agents);
+    (factory, folders, workspaces)
+}
+
+/// [`offline_shells`], and the Workspace's id and the runtime's it was asked
+/// for, in order.
+pub fn offline_shells_at(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Asked<(WorkspaceId, RuntimeId)>) {
+    let (factory, _, _, at) = offline_shells_recording(app_home, agents);
+    (factory, at)
+}
+
+/// A shell factory with what it was asked for, in order: the folders, the
+/// Workspaces, and the Workspace's and the runtime's ids.
+type Recording = (
+    ShellFactory,
+    Asked<PathBuf>,
+    Asked<Workspace>,
+    Asked<(WorkspaceId, RuntimeId)>,
+);
+
+/// What every factory above records.
+fn offline_shells_recording(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> Recording {
     let folders = Rc::new(RefCell::new(Vec::new()));
     let workspaces = Rc::new(RefCell::new(Vec::new()));
-    let (asked, asked_for) = (folders.clone(), workspaces.clone());
+    let at: Asked<(WorkspaceId, RuntimeId)> = Rc::default();
+    let (asked, asked_for, asked_at) = (folders.clone(), workspaces.clone(), at.clone());
     let app_home = app_home.to_owned();
-    let factory: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
-        asked.borrow_mut().push(folder.to_owned());
-        asked_for.borrow_mut().push(workspace.clone());
-        let mut model = ShellModel::new();
-        model.apply(Action::Snapshot {
-            agents: agents(folder),
-            repos: vec![],
-            latest_seq: 1,
-        });
-        model.apply(Action::ConnectionChanged(Connection::Connected));
-        ShellOptions {
-            model,
-            layout: Some(LayoutStore::new(&app_home)),
-            app_state: Some(AppStateStore::new(folder)),
-            system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
-            connection_info: Some(fake_connection()),
-            feedback: Some(FeedbackOptions {
-                store: Some(DraftStore::new(folder)),
+    let factory: ShellFactory = Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            asked.borrow_mut().push(folder.to_owned());
+            asked_for.borrow_mut().push(workspace.clone());
+            asked_at
+                .borrow_mut()
+                .push((workspace.id.clone(), runtime.id.clone()));
+            let mut model = ShellModel::new();
+            model.apply(Action::Snapshot {
+                agents: agents(folder),
+                repos: vec![],
+                latest_seq: 1,
+            });
+            model.apply(Action::ConnectionChanged(Connection::Connected));
+            ShellOptions {
+                model,
+                layout: Some(LayoutStore::new(&app_home)),
+                app_state: Some(AppStateStore::for_runtime(
+                    folder,
+                    &workspace.id,
+                    &runtime.id,
+                )),
+                system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+                connection_info: Some(fake_connection()),
+                feedback: Some(FeedbackOptions {
+                    store: Some(DraftStore::new(folder)),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        }
-    });
-    (factory, folders, workspaces)
+            }
+        },
+    );
+    (factory, folders, workspaces, at)
 }
 
 /// `offline_shells`' options with the model left Connecting and, for a runtime on another
@@ -191,26 +229,27 @@ pub fn offline_shells_asked(
 /// `link_remote` and nothing else: no `ssh` runs.
 pub fn linked_shells(app_home: &Path, link_remote: Arc<ScriptedRemote>) -> ShellFactory {
     let (mut offline, _) = offline_shells(app_home, |_| vec![]);
-    Box::new(move |workspace: &Workspace, folder: &Path| {
-        let link = workspace
-            .runtime()
-            .filter(|runtime| matches!(runtime.place, Place::Ssh(_)))
-            .map(|runtime| {
-                let mut link = LinkConfig::remote(
-                    link_remote.clone(),
-                    runtime_in_sentence(runtime),
-                    DaemonVersion::this_build().version,
-                );
-                link.backoff_min = Duration::from_millis(10);
-                link.backoff_max = Duration::from_millis(50);
-                link
-            });
-        ShellOptions {
-            model: ShellModel::new(),
-            link,
-            ..offline(workspace, folder)
-        }
-    })
+    Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            let link = Some(runtime)
+                .filter(|runtime| matches!(runtime.place, Place::Ssh(_)))
+                .map(|runtime| {
+                    let mut link = LinkConfig::remote(
+                        link_remote.clone(),
+                        runtime_in_sentence(runtime),
+                        DaemonVersion::this_build().version,
+                    );
+                    link.backoff_min = Duration::from_millis(10);
+                    link.backoff_max = Duration::from_millis(50);
+                    link
+                });
+            ShellOptions {
+                model: ShellModel::new(),
+                link,
+                ..offline(workspace, runtime, folder)
+            }
+        },
+    )
 }
 
 /// When the clock of the shells [`offline_shells_with_tools`] builds stands.
@@ -230,17 +269,19 @@ pub fn offline_shells_with_tools(
     let (mut offline, folders) = offline_shells(app_home, agents);
     let built: BuiltTools = Rc::default();
     let tools = built.clone();
-    let factory: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
-        let commands = Rc::new(FakeTools::default());
-        tools.borrow_mut().push(commands.clone());
-        ShellOptions {
-            tool_commands: Some(commands),
-            clock: Some(Rc::new(|| {
-                DateTime::parse_from_rfc3339(TOOLS_NOW).expect("a fixed time")
-            })),
-            ..offline(workspace, folder)
-        }
-    });
+    let factory: ShellFactory = Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            let commands = Rc::new(FakeTools::default());
+            tools.borrow_mut().push(commands.clone());
+            ShellOptions {
+                tool_commands: Some(commands),
+                clock: Some(Rc::new(|| {
+                    DateTime::parse_from_rfc3339(TOOLS_NOW).expect("a fixed time")
+                })),
+                ..offline(workspace, runtime, folder)
+            }
+        },
+    );
     (factory, folders, built)
 }
 

@@ -71,7 +71,7 @@ use smithagents_app::views::workspaces::{
     STEPS_LOG_ID, STEPS_TITLE_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::runtime_in_sentence;
-use smithagents_app::workspaces::{Place, SshRuntime, Workspace, WorkspaceId};
+use smithagents_app::workspaces::{Place, SshRuntime, WorkspaceId};
 use smithagents_client::remote::{
     BinFolder, BinOthers, BundleRoots, DaemonFound, DaemonLog, ForwardReason, MachineCheck,
     OwnDaemon, PathInUse, Remote, RemoteError, SshRemote, Tool, ToolFound, Tools,
@@ -323,8 +323,8 @@ fn factories(
     let remotes: RemoteFactory = Box::new(reach);
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (program, link_remote) = (ssh_program.to_owned(), link.clone());
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
-        let link = workspace.runtime().and_then(|runtime| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
+        let link = Some(runtime).and_then(|runtime| {
             let Place::Ssh(ssh) = &runtime.place else {
                 return None;
             };
@@ -344,7 +344,7 @@ fn factories(
             link.refused_backoff_max = Duration::from_millis(200);
             Some(link)
         });
-        let offline = offline(workspace, folder);
+        let offline = offline(workspace, runtime, folder);
         if link.is_none() {
             return offline;
         }

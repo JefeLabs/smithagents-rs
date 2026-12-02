@@ -150,7 +150,7 @@ fn todays_entries_are_workspaces_of_one_runtime_with_their_own_ids() {
             (1, B.to_owned())
         ]
     );
-    let far = list.workspace(&id(B)).unwrap().runtime().unwrap();
+    let far = list.workspace(&id(B)).unwrap().first_usable().unwrap();
     assert_eq!(far.name, None);
     assert!(far.connect);
     assert_eq!(
@@ -159,7 +159,7 @@ fn todays_entries_are_workspaces_of_one_runtime_with_their_own_ids() {
             Destination::parse("dev@build.example").unwrap()
         ))
     );
-    let here = list.workspace(&id(A)).unwrap().runtime().unwrap();
+    let here = list.workspace(&id(A)).unwrap().first_usable().unwrap();
     assert_eq!(
         (here.id.as_str(), &here.name, here.connect, &here.place),
         (A, &None, true, &Place::ThisComputer)
@@ -184,7 +184,7 @@ fn the_built_in_workspace_opens_whatever_its_runtime_holds() {
         let mut list = load(file(vec![entry, studio()]));
         let at_launch = list.at_launch();
         assert_eq!(at_launch.id, WorkspaceId::local(), "{runtime}");
-        let read = at_launch.runtime().expect("always usable");
+        let read = at_launch.first_usable().expect("always usable");
         assert_eq!(
             (read.id.as_str(), &read.name, read.connect, &read.place),
             ("local", &name, connect, &Place::ThisComputer),
@@ -423,7 +423,7 @@ fn a_new_workspace_is_written_as_todays_app_writes_it_and_its_runtime_by_the_des
     let mut list = WorkspaceList::local_only();
     let plain = list.add_local("Studio".into());
     let named = list.add("Lab".into(), Some("Laptop".into()), Place::ThisComputer);
-    let first = list.get(&named).unwrap().runtime().unwrap();
+    let first = list.get(&named).unwrap().first_usable().unwrap();
     assert_eq!(first.id, RuntimeId::of_workspace(&named));
     assert_eq!(
         (&first.name, first.connect),
@@ -608,7 +608,7 @@ fn a_runtime_prints_its_id_and_kind_and_never_its_name_or_values() {
             }
         }
     }
-    let runtime = build_box.runtime().unwrap();
+    let runtime = build_box.first_usable().unwrap();
     for shown in [format!("{runtime:?}"), format!("{runtime:#?}")] {
         for value in values {
             assert!(!shown.contains(value), "{value} in {shown}");

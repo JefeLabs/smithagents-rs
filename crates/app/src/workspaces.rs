@@ -632,12 +632,6 @@ impl Workspace {
         &self.runtimes[0]
     }
 
-    /// The runtime this version uses: the first, when it can use it.
-    /// `None`: the Workspace is listed and never opened.
-    pub fn runtime(&self) -> Option<&Runtime> {
-        self.first().known()
-    }
-
     /// Its runtimes this version can use, in order.
     pub fn usable(&self) -> impl Iterator<Item = &Runtime> {
         self.runtimes.iter().filter_map(RuntimeEntry::known)
@@ -738,10 +732,11 @@ impl WorkspaceList {
         self.workspaces.iter().find(|workspace| &workspace.id == id)
     }
 
-    /// A Workspace this version opens: one whose first runtime it can use.
+    /// A Workspace this version opens: one with a runtime it can use
+    /// ([`Workspace::first_usable`]).
     pub fn workspace(&self, id: &WorkspaceId) -> Option<&Workspace> {
         self.get(id)
-            .filter(|workspace| workspace.runtime().is_some())
+            .filter(|workspace| workspace.first_usable().is_some())
     }
 
     /// `last_opened` when it is a Workspace this version opens, else local.

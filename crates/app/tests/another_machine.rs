@@ -2554,7 +2554,7 @@ fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mu
     let (remote, _) = scripted_remote(&home, scripted.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     const STOPPED: &str = "SmithAgents is not installed on build box.";
-    let shells: ShellFactory = Box::new(move |workspace, folder| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
         link_failure: Some(Rc::new(|| {
             Some(LinkFailure::Stopped {
@@ -2562,7 +2562,7 @@ fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mu
                 kind: LinkErrorKind::NotInstalled,
             })
         })),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let list = studio_list(json!(STUDIO));
     let (window, _root) = open_with(cx, &home, list, remote, shells, false);
@@ -3190,12 +3190,12 @@ fn the_connect_row_reads_what_the_banner_reads(cx: &mut TestAppContext) {
     }));
     let source = said.clone();
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace, folder| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let source = source.clone();
         ShellOptions {
             model: ShellModel::new(),
             link_failure: Some(Rc::new(move || Some(source.borrow().clone()))),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let list = machines_list(json!(STUDIO));

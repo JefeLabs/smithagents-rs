@@ -428,7 +428,7 @@ fn an_older_app_keeps_the_shapes_this_version_writes_first() {
         }
         let far_name = list
             .workspace(&id(BUILD_BOX))
-            .and_then(|far| far.runtime())
+            .and_then(|far| far.first_usable())
             .expect("build box opens")
             .name
             .clone();
@@ -501,7 +501,7 @@ fn older_app_edits_and_removes(written: &[u8], list: &WorkspaceList, case: &str)
     }
     let far_name = list
         .workspace(&id(BUILD_BOX))
-        .and_then(|far| far.runtime())
+        .and_then(|far| far.first_usable())
         .expect("build box opens")
         .name
         .clone();

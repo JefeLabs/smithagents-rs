@@ -19,24 +19,24 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
-    back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
-    entry_shown_name, folder_failed_text, kept_shown_name, name_to_store, other_shown_names,
-    remote_failure_text, remove_local_text, remove_ssh_text, remove_text, remove_title,
-    rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
-    runtime_name_taken, runtime_name_to_store, runtime_shown_name, save_failed_text, shown_name,
-    shown_name_or_id, validate_address, validate_destination, validate_listen, validate_name,
-    validate_port, validate_remote_home, validate_runtime_name, workspace_menu,
-    workspace_menu_label, workspace_rows, CardChoiceVm, CardStatus, RuntimeMenuVm, RuntimeRowVm,
-    WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
-    ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL, CONNECTION_LABEL,
-    CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
-    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
-    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
-    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
-    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, NOT_USED_TEXT, OPEN_ANOTHER_FIRST, OPEN_LABEL,
-    PAGE_INTRO, PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL,
-    RUNTIMES_CAPTION, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
+    back_label, card_choices, card_dot, card_status, card_status_text, card_vm as card_vm_at,
+    edit_title, entry_shown_name, folder_failed_text, kept_shown_name, name_to_store,
+    other_shown_names, remote_failure_text, remove_local_text, remove_ssh_text, remove_text,
+    remove_title, rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
+    runtime_name_taken, runtime_name_to_store, runtime_shown_name, runtime_to_show,
+    save_failed_text, shown_name, shown_name_or_id, validate_address, validate_destination,
+    validate_listen, validate_name, validate_port, validate_remote_home, validate_runtime_name,
+    workspace_menu, workspace_menu_label, workspace_rows as workspace_rows_at, CardChoiceVm,
+    CardStatus, RuntimeMenuVm, RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
+    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
+    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
+    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
+    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
+    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
+    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
+    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL, RUNTIMES_CAPTION,
+    RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
     THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
 };
 use smithagents_app::workspace_vm::{
@@ -47,7 +47,7 @@ use smithagents_app::workspace_vm::{
     forward_reason_text, machine_kind_text, repo_path_label, size_text,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Place, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
+    workspace_folder, Place, Runtime, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
     WorkspacesStore, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
@@ -75,6 +75,37 @@ fn list_of(workspaces: Value) -> WorkspaceList {
 /// The app home the rows are made with: only the question before a remove
 /// names it.
 const HOME: &str = "/path/to/home";
+
+/// [`card_vm_at`] for the runtime the shell shows being the Workspace's first
+/// usable one, which every card of these tests is of.
+fn card_vm(
+    workspace: &Workspace,
+    runtime: &str,
+    connection: &Connection,
+    banner: Option<&BannerVm>,
+    path: Option<&PathInUse>,
+    held: bool,
+) -> CardVm {
+    let shown = first_shown(workspace);
+    card_vm_at(workspace, &shown, runtime, connection, banner, path, held)
+}
+
+/// The id of the first runtime of `workspace` this version can use.
+fn first_shown(workspace: &Workspace) -> RuntimeId {
+    workspace.first_usable().map_or_else(
+        || RuntimeId::of_workspace(&workspace.id),
+        |it| it.id.clone(),
+    )
+}
+
+/// [`workspace_rows_at`] with the open Workspace showing its first usable
+/// runtime, which every list of these tests has open.
+fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId, home: &Path) -> Vec<WorkspaceRowVm> {
+    let shown = list
+        .get(open)
+        .map_or_else(|| RuntimeId::of_workspace(open), first_shown);
+    workspace_rows_at(list, open, &shown, home)
+}
 
 /// The card of Workspace `id`, named `name` (as shown, and in the Rename
 /// form), with one runtime, `runtime`.
@@ -266,10 +297,9 @@ fn the_page_says_what_a_workspace_is() {
         ("Open", "Back to it", "Needs a newer SmithAgents")
     );
     assert_eq!(
-        (UNREADABLE_TEXT, NOT_USED_TEXT, RUNTIMES_CAPTION),
+        (UNREADABLE_TEXT, RUNTIMES_CAPTION),
         (
             "This version of SmithAgents cannot read this runtime.",
-            "Not used: this version of SmithAgents uses a Workspace's first runtime only.",
             "Runtimes"
         )
     );
@@ -709,7 +739,7 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
         lines,
         [
             ("Laptop · This computer", None),
-            ("build box · dev@build.example", Some(NOT_USED_TEXT)),
+            ("build box · dev@build.example", None),
             ("Runtime 3", Some("Needs a newer SmithAgents")),
             (
                 "Runtime 4",
@@ -725,7 +755,8 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
     assert_eq!(studio.open_label, Some("Open"));
 
     // In the file's order, each by its shown name, checked against the
-    // others; only the first, which this version uses, carries its runtime.
+    // others; every runtime this version can use carries its runtime, and
+    // only the first has a menu until Task 5.
     let shown: Vec<(usize, &str)> = studio
         .runtimes
         .iter()
@@ -755,7 +786,14 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
             ..Runtime::first_of(&id(STUDIO), Place::ThisComputer)
         })
     );
-    assert!(studio.runtimes[1..].iter().all(|r| r.runtime.is_none()));
+    assert_eq!(
+        studio.runtimes[1]
+            .runtime
+            .as_ref()
+            .map(|r| r.id.to_string()),
+        Some(BUILD_BOX_RUNTIME.to_owned())
+    );
+    assert!(studio.runtimes[2..].iter().all(|r| r.runtime.is_none()));
 
     // One runtime, named: its line says the word, its name and its default.
     assert_eq!(
@@ -784,7 +822,7 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
 }
 
 #[test]
-fn a_workspace_whose_first_runtime_cannot_be_used_uses_none_of_the_others() {
+fn a_workspace_whose_first_runtime_cannot_be_used_is_listed_with_its_next_usable_runtimes() {
     // The ids of gpu box's runtime and of this computer, after the first.
     const GPU_BOX_RUNTIME: &str = "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
     const LAPTOP_RUNTIME: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
@@ -801,9 +839,10 @@ fn a_workspace_whose_first_runtime_cannot_be_used_uses_none_of_the_others() {
     let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
     let far = &rows[1];
 
-    // No Open; each usable runtime is said to be not used, and none has a
-    // menu or carries its runtime for an Edit form.
-    assert_eq!((far.open_label, far.is_open), (None, false));
+    // It has Open (D10: it opens at its next usable runtime), though it is not
+    // the open one; no row says "not used"; only the usable runtimes carry
+    // their runtime for an Edit form, and none has a menu until Task 5.
+    assert_eq!((far.open_label, far.is_open), (Some(OPEN_LABEL), false));
     assert_eq!(far.runtimes_caption, Some(RUNTIMES_CAPTION));
     let lines: Vec<_> = far
         .runtimes
@@ -814,12 +853,18 @@ fn a_workspace_whose_first_runtime_cannot_be_used_uses_none_of_the_others() {
         lines,
         [
             ("Runtime 1", Some(NEWER_KIND_TEXT)),
-            ("gpu box · dev@gpu.example", Some(NOT_USED_TEXT)),
-            ("This computer", Some(NOT_USED_TEXT)),
+            ("gpu box · dev@gpu.example", None),
+            ("This computer", None),
         ]
     );
     assert!(far.runtimes.iter().all(|r| r.menu.is_none()));
-    assert!(far.runtimes.iter().all(|r| r.runtime.is_none()));
+    assert_eq!(
+        far.runtimes
+            .iter()
+            .map(|r| r.runtime.is_some())
+            .collect::<Vec<_>>(),
+        [false, true, true]
+    );
     // Its own menu renames and removes it.
     assert_eq!(far.menu, menu(true, Some(true), None));
 }
@@ -2504,6 +2549,117 @@ fn a_runtime_name_is_optional_and_one_line() {
         Ok(Some("é".repeat(60)))
     );
     assert_eq!(validate_runtime_name(&"é".repeat(61)), Err(NAME_TOO_LONG));
+}
+
+/// Main, Studio (Laptop, an item of a kind this version does not know, build
+/// box), Lab (its first runtime not usable, then a build box of its own) and
+/// Annex (none usable).
+fn four_workspaces() -> WorkspaceList {
+    const LAB_BOX_RUNTIME: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d99";
+    let mut lab_box = build_box_runtime();
+    lab_box["id"] = json!(LAB_BOX_RUNTIME);
+    list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [{"id": ORBITAL_RUNTIME, "kind": "orbital"}, build_box_runtime()]},
+        {"id": LAB, "name": "Lab", "runtime": {"kind": "orbital"}, "more_runtimes": [lab_box]},
+        {"id": ANNEX, "name": "Annex", "runtime": {"kind": "orbital"}},
+    ]))
+}
+
+#[test]
+fn a_workspace_is_opened_at_the_runtime_it_showed_last_or_its_first_usable_one() {
+    let list = four_workspaces();
+    let studio = list.get(&id(STUDIO)).unwrap();
+    let shown = |remembered: Option<&str>| {
+        runtime_to_show(studio, remembered).map(|runtime| runtime.id.to_string())
+    };
+    assert_eq!(shown(None).as_deref(), Some(STUDIO));
+    assert_eq!(
+        shown(Some(BUILD_BOX_RUNTIME)).as_deref(),
+        Some(BUILD_BOX_RUNTIME)
+    );
+    // A remembered text that names no usable runtime falls back: "all", a
+    // runtime this version cannot use, an id no runtime has, nothing.
+    for gone in [
+        "all",
+        ORBITAL_RUNTIME,
+        "9a8b7c6d-0000-4a3b-9c2d-1e0f9a8b7c6d",
+        "",
+    ] {
+        assert_eq!(shown(Some(gone)).as_deref(), Some(STUDIO), "{gone}");
+    }
+    // A Workspace whose first runtime cannot be used opens at its next usable
+    // one (D10).
+    let lab = list.get(&id(LAB)).unwrap();
+    assert_eq!(
+        runtime_to_show(lab, None).map(|runtime| runtime.name.clone()),
+        Some(Some("build box".to_owned()))
+    );
+    // None of whose runtimes can be used: no runtime, no Open, not in the
+    // card's menu.
+    let annex = list.get(&id(ANNEX)).unwrap();
+    assert!(runtime_to_show(annex, None).is_none());
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
+    assert_eq!(
+        rows.iter().map(|row| row.open_label).collect::<Vec<_>>(),
+        [
+            Some(BACK_TO_IT_LABEL),
+            Some(OPEN_LABEL),
+            Some(OPEN_LABEL),
+            None
+        ]
+    );
+    assert!(rows
+        .iter()
+        .flat_map(|row| &row.runtimes)
+        .all(|runtime| !runtime
+            .note
+            .is_some_and(|note| note.starts_with("Not used"))));
+    assert_eq!(
+        card_choices(&list, &WorkspaceId::local())
+            .iter()
+            .map(|choice| choice.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Main", "Studio", "Lab"]
+    );
+}
+
+#[test]
+fn the_card_says_the_runtime_shown_not_the_first() {
+    let list = four_workspaces();
+    let studio = list.get(&id(STUDIO)).unwrap();
+    let build_box = RuntimeId::parse(BUILD_BOX_RUNTIME).unwrap();
+    let vm = card_vm_at(
+        studio,
+        &build_box,
+        "build box",
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(vm.runtime_line, "Runtime: build box");
+    assert_eq!(vm.default_name.as_deref(), Some("dev@build.example"));
+    assert_eq!(vm.runtime_a11y_label, "Runtime: build box, connected");
+    assert_eq!(vm.tooltip, "Studio\nRuntime: build box");
+    // The first runtime, shown, is the one the card said before.
+    let first = card_vm(studio, "Laptop", &Connection::Connected, None, None, false);
+    assert_eq!(first.runtime_line, "Runtime: Laptop");
+    // A runtime the Workspace does not hold, or cannot use: the line is empty.
+    for gone in [ORBITAL_RUNTIME, "9a8b7c6d-0000-4a3b-9c2d-1e0f9a8b7c6d"] {
+        let gone = RuntimeId::parse(gone).unwrap();
+        let vm = card_vm_at(
+            studio,
+            &gone,
+            "build box",
+            &Connection::Connected,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(vm.runtime_line, "Runtime: ", "{gone}");
+    }
 }
 
 /// The keys of a runtime on another machine at `destination`, as the form

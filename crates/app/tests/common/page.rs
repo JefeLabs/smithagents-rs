@@ -19,6 +19,7 @@ use smithagents_app::app_root::{AppRoot, AppRootOptions, RemoteOptions, ShellFac
 use smithagents_app::shell::Shell;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::status_bar::STATUS_MESSAGE_ID;
 use smithagents_app::views::workspaces::runtime_menu_id;
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
 
@@ -249,6 +250,26 @@ pub fn shell_state(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<Sh
 /// The open shell.
 pub fn current_shell(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<Shell> {
     root.read_with(cx, |root, _| root.shell().clone())
+}
+
+/// The JSON file at `path`.
+pub fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The status bar's message as the last frame drew it.
+pub fn status_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .find(STATUS_MESSAGE_ID)
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+    })
+    .unwrap();
+    text
 }
 
 /// The banner's text as a new frame draws it; empty when there is none.

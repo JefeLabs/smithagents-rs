@@ -31,8 +31,8 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    workspace_folder, Kept, Place, Runtime, RuntimeEntry, SshRuntime, Workspace, WorkspaceId,
-    WorkspaceList, MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, Runtime, RuntimeEntry, RuntimeId, SshRuntime, Workspace,
+    WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
@@ -54,10 +54,6 @@ pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
 /// What is said of a runtime of a kind this version knows whose values, id,
 /// name or `connect` it cannot read.
 pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this runtime.";
-/// The note under a runtime this version could use but does not: one after
-/// its Workspace's first.
-pub const NOT_USED_TEXT: &str =
-    "Not used: this version of SmithAgents uses a Workspace's first runtime only.";
 /// The caption over a Workspace's runtimes when it has two or more.
 pub const RUNTIMES_CAPTION: &str = "Runtimes";
 
@@ -372,6 +368,24 @@ pub fn runtime_name_to_store(stored: Option<&str>, sent: Option<String>) -> Opti
     }
 }
 
+/// The runtime `workspace` is opened at: `remembered` (its `shown_runtime`)
+/// when it is the id of one of its usable runtimes, else its first usable
+/// one; `None` when it has none. A remembered text that names no usable
+/// runtime ("all", an id that is gone, a runtime this version cannot use)
+/// falls back the same way.
+pub fn runtime_to_show<'a>(
+    workspace: &'a Workspace,
+    remembered: Option<&str>,
+) -> Option<&'a Runtime> {
+    remembered
+        .and_then(|text| {
+            workspace
+                .usable()
+                .find(|runtime| runtime.id.as_str() == text)
+        })
+        .or_else(|| workspace.first_usable())
+}
+
 /// Its name as [`shown_name`] cleans it, else (no name, or nothing of it
 /// left) its default ([`runtime_default_name`]). The runtime keeps its name
 /// as read: only what is shown is cleaned.
@@ -496,15 +510,15 @@ pub struct RuntimeRowVm {
     /// the line's place. One of several: "{shown}", with a named usable
     /// one's default after it.
     pub line: String,
-    /// Under the line, one of several: [`NOT_USED_TEXT`] for a usable
-    /// runtime after the first, [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]
-    /// for one this version cannot use.
+    /// Under the line, one of several: [`NEWER_KIND_TEXT`] or
+    /// [`UNREADABLE_TEXT`] for a runtime this version cannot use; `None`
+    /// for one it can.
     pub note: Option<&'static str>,
-    /// The runtime this version uses, which its Edit form starts with;
-    /// `None` for every other.
+    /// The runtime, when this version can use it; its Edit form starts with
+    /// it. `None` for one it cannot.
     pub runtime: Option<Runtime>,
-    /// Its menu; `None`: no menu button (every row but the runtime in use,
-    /// in this version).
+    /// Its menu; `None`: no menu button (every row but the first, until
+    /// every row has one).
     pub menu: Option<RuntimeMenuVm>,
     /// The other runtimes' shown names ([`other_shown_names`]), which the
     /// Edit form checks against.
@@ -523,8 +537,8 @@ pub struct WorkspaceRowVm {
     /// never stores the id as a name.
     pub edit_name: String,
     pub is_open: bool,
-    /// [`OPEN_LABEL`], [`BACK_TO_IT_LABEL`] on the open one; `None` when its
-    /// first runtime cannot be used.
+    /// [`OPEN_LABEL`], [`BACK_TO_IT_LABEL`] on the open one; `None` when it
+    /// has no runtime this version can use.
     pub open_label: Option<&'static str>,
     /// Its menu ([`workspace_menu`]).
     pub menu: WorkspaceMenuVm,
@@ -540,16 +554,19 @@ pub struct WorkspaceRowVm {
 /// One card per Workspace of `list`, in its order, `open` being the open
 /// Workspace and `app_home` the app's home, where every Workspace's folder
 /// is ([`workspace_folder`]), which the question before a remove names.
+/// `shown` is the runtime the open Workspace's shell shows; no row says
+/// anything of it yet.
 pub fn workspace_rows(
     list: &WorkspaceList,
     open: &WorkspaceId,
+    _shown: &RuntimeId,
     app_home: &Path,
 ) -> Vec<WorkspaceRowVm> {
     list.workspaces()
         .iter()
         .map(|workspace| {
             let id = workspace.id.clone();
-            let usable = workspace.runtime().is_some();
+            let usable = workspace.first_usable().is_some();
             let is_open = usable && &workspace.id == open;
             let several = workspace.runtimes().len() > 1;
             let runtimes = workspace
@@ -594,7 +611,6 @@ fn runtime_row(
                 Some(_) => format!("{shown} · {}", runtime_default_name(&runtime.place)),
                 None => shown.clone(),
             };
-            let in_use = index == 0;
             RuntimeRowVm {
                 index,
                 line: if several {
@@ -602,11 +618,12 @@ fn runtime_row(
                 } else {
                     shown_runtime_line(&line)
                 },
-                note: (!in_use).then_some(NOT_USED_TEXT),
-                runtime: in_use.then(|| runtime.clone()),
+                note: None,
+                runtime: Some(runtime.clone()),
                 // Also on the open Workspace, whose runtime's Edit form
-                // changes its name and keeps how it is reached.
-                menu: in_use.then_some(RuntimeMenuVm {
+                // changes its name and keeps how it is reached. Only the
+                // first row has a menu until every row is given one.
+                menu: (index == 0).then_some(RuntimeMenuVm {
                     edit: true,
                     reason: None,
                     daemon: matches!(runtime.place, Place::Ssh(_)),
@@ -801,13 +818,16 @@ pub fn daemon_version_text() -> String {
 /// whether its runtime's queue is `held`
 /// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
 ///
-/// The shown name and the default come from the Workspace's runtime;
-/// `runtime` names it only in the port-forward's reason. The path is said
+/// The shown name and the default come from `shown`, the runtime the shell
+/// shows (a usable runtime of the Workspace; one the Workspace no longer
+/// holds draws the line empty); `runtime` names it only in the port-forward's
+/// reason. The path is said
 /// only for a runtime on another machine while connected: the path of the
 /// last connect may be gone, and the next connect says its own before it is
 /// connected. A runtime on this computer has no path to say.
 pub fn card_vm(
     workspace: &Workspace,
+    shown: &RuntimeId,
     runtime: &str,
     connection: &Connection,
     banner: Option<&BannerVm>,
@@ -816,9 +836,7 @@ pub fn card_vm(
 ) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     let status = card_status_of(banner);
-    // The card's Workspace is the open one, which this version opens: its
-    // first runtime is one it can use.
-    let first = workspace.runtime();
+    let first = workspace.find(shown);
     let runtime_line = shown_runtime_line(&first.map(runtime_shown_name).unwrap_or_default());
     let default_name = first
         .filter(|first| own_shown_name(first.name.as_deref()).is_some())
@@ -952,12 +970,11 @@ pub struct CardChoiceVm {
 
 /// The Workspaces the card's menu lists, before [`NEW_WORKSPACE_ITEM`] and
 /// [`WORKSPACES_ITEM`]: every one this version opens, in the list's order,
-/// `open` checked. One whose first runtime this version cannot use is not
-/// listed.
+/// `open` checked. One with no runtime this version can use is not listed.
 pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceVm> {
     list.workspaces()
         .iter()
-        .filter(|workspace| workspace.runtime().is_some())
+        .filter(|workspace| workspace.first_usable().is_some())
         .map(|workspace| CardChoiceVm {
             id: workspace.id.clone(),
             name: shown_name_or_id(&workspace.name, &workspace.id),

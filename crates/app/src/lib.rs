@@ -68,7 +68,7 @@ use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
 use crate::workspace_vm::runtime_in_sentence;
-use crate::workspaces::{Place, SshRuntime, Workspace};
+use crate::workspaces::{Place, Runtime, SshRuntime, Workspace};
 
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
@@ -97,27 +97,33 @@ pub struct AppConfig {
     pub ssh_program: PathBuf,
 }
 
-/// The shell of `workspace`, whose folder on this computer is `folder`: its
-/// link, `app-state.json` and the feedback draft in `folder`, the layout and
-/// the appearance settings in the app home. No page origin, capturer or file
-/// picker: `run`'s factory adds those to what this returns.
+/// The shell of `workspace` at its usable runtime `runtime`, whose folder on
+/// this computer is `folder`: its link, `app-state.json` and the feedback
+/// draft in `folder`, the layout and the appearance settings in the app home.
+/// No page origin, capturer or file picker: `run`'s factory adds those to
+/// what this returns.
 ///
 /// The link to a runtime on this computer is
 /// `LinkConfig::new(folder, daemon_bin, version)`: `folder` is its daemon's
-/// home. That to a runtime on another machine is
+/// home, whatever the runtime's id. That to a runtime on another machine is
 /// `LinkConfig::remote(SshRemote::new(runtime.remote_config(ssh_program)),
 /// runtime_in_sentence(runtime), version)`: its daemon's home is on that
 /// machine, and the Workspace's app files are in `folder` all the same.
 /// Building it runs nothing: the link's thread does, once the shell starts
-/// it. The link goes to the runtime the Workspace uses
-/// ([`Workspace::runtime`]); one whose first runtime this version cannot
-/// use, which the root never opens, has none.
+/// it. The link goes to `runtime` and to no other, and the shell's
+/// `app_state` is `AppStateStore::for_runtime(folder, &workspace.id,
+/// &runtime.id)`: for a Workspace's first runtime, the store it always had.
 ///
 /// The one place a Workspace's paths are decided. For `local`, whose folder
 /// is the app home, every path is the one the app used before there were
 /// several Workspaces.
-pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> ShellOptions {
-    let link = workspace.runtime().map(|runtime| match &runtime.place {
+pub fn shell_options(
+    app: &AppConfig,
+    workspace: &Workspace,
+    runtime: &Runtime,
+    folder: &Path,
+) -> ShellOptions {
+    let link = match &runtime.place {
         Place::ThisComputer => LinkConfig::new(
             folder.to_owned(),
             app.daemon_bin.clone(),
@@ -128,12 +134,16 @@ pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> S
             runtime_in_sentence(runtime),
             app.version.clone(),
         ),
-    });
+    };
     ShellOptions {
-        link,
+        link: Some(link),
         layout: Some(LayoutStore::new(&app.app_home)),
         settings: Some(AppSettingsStore::new(&app.app_home)),
-        app_state: Some(AppStateStore::new(folder)),
+        app_state: Some(AppStateStore::for_runtime(
+            folder,
+            &workspace.id,
+            &runtime.id,
+        )),
         feedback: Some(FeedbackOptions {
             store: Some(DraftStore::new(folder)),
             ..Default::default()
@@ -261,8 +271,8 @@ fn open_main_window(
     };
     let options = main_window_options(Some(window_bounds), display_id);
     let remote = remote_options(&app, daemons_dir_env);
-    let shells: ShellFactory = Box::new(move |workspace, folder| {
-        let mut options = shell_options(&app, workspace, folder);
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
+        let mut options = shell_options(&app, workspace, runtime, folder);
         options.page_origin = Some(page_origin.clone());
         // The only place the real capturer and the system's file dialog are
         // made: tests bring fakes.

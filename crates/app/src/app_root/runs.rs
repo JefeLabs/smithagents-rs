@@ -665,7 +665,7 @@ impl AppRoot {
         let runtime = self
             .list
             .workspace(workspace)
-            .and_then(Workspace::runtime)
+            .and_then(Workspace::first_usable)
             .map(|runtime| runtime.id.clone());
         let Some(runtime) = runtime else {
             tracing::debug!(workspace = %workspace, "no runtime to ask an install about");
@@ -1494,10 +1494,20 @@ impl AppRoot {
             tracing::debug!(workspace = %self.open_id, "not a Workspace this version opens");
             return;
         };
-        tracing::info!(workspace = %workspace.id, "opening the Workspace again");
+        // At the runtime shown; when the Workspace no longer holds it as a
+        // usable one, at its first usable one, which is then the one shown.
+        let Some(runtime) = workspace
+            .find(&self.shown)
+            .or_else(|| workspace.first_usable())
+            .cloned()
+        else {
+            return;
+        };
+        tracing::info!(workspace = %workspace.id, runtime = %runtime.id, "opening the Workspace again");
+        self.shown = runtime.id.clone();
         // Steps whose "Connect" row followed the shell that went follow
         // the one built here ([`AppRoot::shell_built`]).
-        self.replace_shell(&workspace, ShellGoes::OpenedAgain, window, cx);
+        self.replace_shell(&workspace, &runtime, ShellGoes::OpenedAgain, window, cx);
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }
@@ -1543,12 +1553,15 @@ impl AppRoot {
         }
     }
 
-    /// Whether the open Workspace's runtime may reach the daemon at `ssh`:
+    /// Whether the runtime the shell shows may reach the daemon at `ssh`:
     /// a run there holds this window's link off.
     fn open_reaches(&self, ssh: &SshRuntime) -> bool {
         self.list
             .workspace(&self.open_id)
-            .is_some_and(|open| reaches(open, ssh))
+            .and_then(|open| open.find(&self.shown))
+            .is_some_and(
+                |shown| matches!(&shown.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
+            )
     }
 }
 
@@ -1599,10 +1612,11 @@ fn stop_headline(message: &str) -> String {
         .to_owned()
 }
 
-/// Whether the runtime `workspace` uses is on another machine and may reach
-/// the daemon at `ssh` ([`SshRuntime::may_be_the_same_daemon`]).
+/// Whether the first runtime of `workspace` this version can use is on
+/// another machine and may reach the daemon at `ssh`
+/// ([`SshRuntime::may_be_the_same_daemon`]).
 fn reaches(workspace: &Workspace, ssh: &SshRuntime) -> bool {
-    workspace.runtime().is_some_and(
+    workspace.first_usable().is_some_and(
         |runtime| matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
     )
 }

@@ -101,7 +101,7 @@ use crate::workspace_vm::{
     card_choices, card_dot, card_vm, CardChoiceVm, CardStatus, CardVm, NEW_WORKSPACE_ITEM,
     WORKSPACES_ITEM,
 };
-use crate::workspaces::{Workspace, WorkspaceId};
+use crate::workspaces::{RuntimeId, Workspace, WorkspaceId};
 
 /// Element id of the card's Workspace button, which opens its menu, in both
 /// modes.
@@ -174,6 +174,8 @@ pub struct WorkspaceCard {
     /// The shell's state, held weakly: see the module's doc.
     state: WeakEntity<ShellState>,
     workspace: Workspace,
+    /// The runtime of `workspace` the shell shows.
+    shown: RuntimeId,
     /// The keyboard's stop that shows the runtime's popover: the runtime's
     /// line in the expanded card, the card itself in the compact one.
     info_focus: FocusHandle,
@@ -210,12 +212,13 @@ struct InfoState {
 }
 
 impl WorkspaceCard {
-    /// The card of `workspace`, whose shell's state is `state`; its menu's
-    /// choices go to `root`.
+    /// The card of `workspace`, whose shell's state is `state` and which
+    /// shows its runtime `shown`; its menu's choices go to `root`.
     pub fn new(
         root: WeakEntity<AppRoot>,
         state: Entity<ShellState>,
         workspace: Workspace,
+        shown: RuntimeId,
         cx: &mut Context<Self>,
     ) -> Self {
         let card = cx.weak_entity();
@@ -243,6 +246,7 @@ impl WorkspaceCard {
             state: state.downgrade(),
             root,
             workspace,
+            shown,
         }
     }
 
@@ -354,6 +358,7 @@ impl Render for WorkspaceCard {
             (
                 card_vm(
                     &self.workspace,
+                    &self.shown,
                     state.runtime_name(),
                     &state.model().connection(),
                     banner.as_ref(),

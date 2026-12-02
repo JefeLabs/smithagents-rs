@@ -98,7 +98,7 @@ use smithagents_app::views::workspaces::{
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
 };
-use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, NOT_USED_TEXT, RENAME_LABEL};
+use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABEL};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
@@ -233,8 +233,8 @@ fn missing_daemon_shells(home: &Path) -> ShellFactory {
         version: smithagents_core::VERSION.to_owned(),
         ssh_program: home.join("bin").join("no-ssh"),
     };
-    Box::new(move |workspace: &Workspace, folder: &Path| {
-        let mut options = shell_options(&app, workspace, folder);
+    Box::new(move |workspace, runtime, folder| {
+        let mut options = shell_options(&app, workspace, runtime, folder);
         let link = options.link.as_mut().expect("a Workspace has a link");
         // One failed start, then a long wait: the test never sees a retry.
         link.backoff_min = Duration::from_secs(3600);
@@ -650,9 +650,9 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
     fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1254,7 +1254,7 @@ fn feedback_shells(
 ) -> ShellFactory {
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
-    Box::new(move |workspace: &Workspace, folder: &Path| {
+    Box::new(move |workspace, runtime, folder| {
         let mut model = model_with(vec![], vec![], vec![repo.clone()]);
         model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
             meta_repo_id: Some(repo.id),
@@ -1266,7 +1266,7 @@ fn feedback_shells(
             feedback: Some(feedback),
             feedback_commands: Some(commands.clone()),
             intent_commands: Some(Rc::new(FakeIntents::default())),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     })
 }
@@ -1534,9 +1534,9 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     write_list(&home, Value::Null);
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2067,10 +2067,10 @@ fn open_on_an_intent_draft(
     let fake = Rc::new(FakeIntents::default());
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: model_with(vec![], vec![], vec![repo.clone()]),
         intent_commands: Some(commands.clone()),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2820,9 +2820,9 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -4353,7 +4353,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     let mismatch = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = mismatch.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -4362,7 +4362,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
                     expected: "0.1.0".into(),
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -4484,9 +4484,9 @@ fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
         }
     });
     // No daemon to open a chat on.
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         connection_info: Some(Rc::new(|| None)),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -5039,9 +5039,9 @@ fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext)
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that stay connecting: no link ever connects them.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -5164,7 +5164,7 @@ fn a_new_workspace_whose_runtime_is_another_machine_is_saved_then_opened(cx: &mu
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(opened.id, id);
     assert_eq!(
-        opened.runtime().unwrap().place,
+        opened.first_usable().unwrap().place,
         Place::Ssh(SshRuntime::new(build_example()))
     );
     assert_eq!(workspace_name(cx, &root), "build box");
@@ -5395,7 +5395,10 @@ fn a_new_workspace_can_name_its_first_runtime(cx: &mut TestAppContext) {
     );
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(
-        (opened.id.clone(), opened.runtime().unwrap().name.as_deref()),
+        (
+            opened.id.clone(),
+            opened.first_usable().unwrap().name.as_deref()
+        ),
         (studio.clone(), Some("Laptop"))
     );
     assert_eq!(
@@ -5646,26 +5649,23 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
     let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory =
-        Box::new(move |workspace: &Workspace, folder: &Path| {
-            match &workspace.runtime().unwrap().place {
-                Place::ThisComputer => offline(workspace, folder),
-                Place::Ssh(_) => {
-                    let free = relay_port
-                        .get()
-                        .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
-                    seen.borrow_mut().push((alive(&built), free));
-                    let mut options = shell_options(&app, workspace, folder);
-                    let link = options.link.as_ref().expect("a link");
-                    let DaemonPlace::Remote { remote, .. } = &link.daemon else {
-                        panic!("not a remote link: {:?}", link.daemon);
-                    };
-                    built.borrow_mut().push(Arc::downgrade(remote));
-                    options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
-                    options
-                }
-            }
-        });
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| match &runtime.place {
+        Place::ThisComputer => offline(workspace, runtime, folder),
+        Place::Ssh(_) => {
+            let free = relay_port
+                .get()
+                .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+            seen.borrow_mut().push((alive(&built), free));
+            let mut options = shell_options(&app, workspace, runtime, folder);
+            let link = options.link.as_ref().expect("a link");
+            let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                panic!("not a remote link: {:?}", link.daemon);
+            };
+            built.borrow_mut().push(Arc::downgrade(remote));
+            options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+            options
+        }
+    });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -5816,16 +5816,13 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
         ssh_program: fake.ssh().program().to_owned(),
     };
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory =
-        Box::new(move |workspace: &Workspace, folder: &Path| {
-            match &workspace.runtime().unwrap().place {
-                Place::ThisComputer => offline(workspace, folder),
-                Place::Ssh(_) => ShellOptions {
-                    system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
-                    ..shell_options(&app, workspace, folder)
-                },
-            }
-        });
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| match &runtime.place {
+        Place::ThisComputer => offline(workspace, runtime, folder),
+        Place::Ssh(_) => ShellOptions {
+            system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+            ..shell_options(&app, workspace, runtime, folder)
+        },
+    });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -6390,7 +6387,7 @@ fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppCon
     let stopped = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = stopped.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -6399,7 +6396,7 @@ fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppCon
                     kind: LinkErrorKind::NotInstalled,
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -7319,7 +7316,7 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     let stopped = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = stopped.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -7328,7 +7325,7 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
                     kind: LinkErrorKind::NotInstalled,
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -7813,7 +7810,6 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
             "Open",
             "Laptop · This computer",
             "build box · dev@build.example",
-            NOT_USED_TEXT,
             "Runtime 3",
             NEWER_KIND_TEXT,
         ]
@@ -8186,7 +8182,13 @@ fn a_runtime_name_another_runtime_shows_is_refused_under_the_field(cx: &mut Test
 
     // The root checks it again.
     let (runtime, place) = root.read_with(cx, |root, _| {
-        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        let first = root
+            .list()
+            .get(&far())
+            .unwrap()
+            .first_usable()
+            .unwrap()
+            .clone();
         (first.id, first.place)
     });
     let edited = root.update(cx, |root, cx| {
@@ -8334,7 +8336,12 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         let file = json!({"version": 1, "workspaces": all});
         fs::write(other.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
         let list = WorkspacesStore::new(other.path()).load().list;
-        let rows = workspace_rows(&list, &WorkspaceId::local(), &home);
+        let rows = workspace_rows(
+            &list,
+            &WorkspaceId::local(),
+            &RuntimeId::of_workspace(&WorkspaceId::local()),
+            &home,
+        );
         page.update(cx, |page, cx| page.set_list(rows, "Local".into(), cx));
         frame(cx, window);
     };
@@ -8357,13 +8364,19 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         "Another runtime of this Workspace is shown as Laptop. Give this one another name."
     );
 
-    // The runtime it edits is listed, but no longer the one Studio uses
-    // (build box came first): the form closes.
+    // The runtime it edits is listed and one this version can use, though no
+    // longer the first (build box came first): every usable runtime carries
+    // its runtime now, so the form stays, with what was typed. (It closed
+    // when only the first runtime was one this version used.)
     give(
         cx,
         studio_with(&build_box_runtime(), json!([laptop.clone()])),
     );
-    assert!(!drawn(cx, window, FORM_ID), "the form closed");
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("laptop".to_owned(), true)
+    );
     assert!(page_shown(cx, &root));
 
     // The runtime it edits is gone, Studio staying: the same. Here the
@@ -8526,11 +8539,11 @@ fn open_far_failing(
 ) -> (WindowHandle<Root>, Entity<AppRoot>, Asked<PathBuf>) {
     write_list_with_far(home, far_runtime(), json!(FAR));
     let (mut offline, folders) = offline_shells(home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failure = failure.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || Some(failure.clone()))),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -8754,7 +8767,13 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
     let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     let before = root.read_with(cx, |root, _| root.list().clone());
     let (runtime, place) = root.read_with(cx, |root, _| {
-        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        let first = root
+            .list()
+            .get(&far())
+            .unwrap()
+            .first_usable()
+            .unwrap()
+            .clone();
         (first.id, first.place)
     });
     let Place::Ssh(ssh) = place.clone() else {

@@ -10,8 +10,12 @@
 //! The root reads the list of Workspaces from the app home
 //! ([`WorkspacesStore`]), builds the one [`Shell`] for the Workspace opened
 //! at launch ([`WorkspaceList::at_launch`]) from its [`ShellFactory`], with
-//! that Workspace (its runtime decides its link) and its folder, names it,
-//! and draws it at full size. Launching
+//! that Workspace, the one of its runtimes it is shown at (the one it showed
+//! last, or its first usable one: [`runtime_to_show`]; the runtime decides
+//! its link) and its folder, names it, and draws it at full size. The shell
+//! is connected to that runtime and to no other ([`AppRoot::shown_runtime`]);
+//! [`AppRoot::show_runtime`] builds it again at another runtime of the open
+//! Workspace. Launching
 //! writes nothing to the list but the set-aside of one that could not be
 //! understood. What loading the list found (it was set aside, it could not
 //! be read or set aside, or another app process holds it) is said in the
@@ -92,6 +96,7 @@ use gpui_kit::{
 use smithagents_center_host::{CenterTabHost, HostError};
 use smithagents_client::remote::{parse_address, BundleRoots, Remote};
 
+use crate::app_state::AppStateStore;
 use crate::engine::Engine;
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::remote_runner::RemoteRunner;
@@ -101,12 +106,12 @@ use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
     folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence, runtime_name_taken,
-    runtime_name_to_store, runtime_shown_name, save_failed_text, shown_name_or_id, validate_name,
-    validate_runtime_name, workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
-    PORT_INVALID, UNREADABLE_TEXT,
+    runtime_name_to_store, runtime_shown_name, runtime_to_show, save_failed_text, shown_name_or_id,
+    validate_name, validate_runtime_name, workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT,
+    OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
+    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place, Runtime,
     RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
     LIST_READ_ONLY_TEXT,
 };
@@ -160,10 +165,11 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// Builds the options of the shell for a Workspace, given with its folder on
-/// this computer (the folder of its app files and, when its runtime is this
-/// computer, that runtime's daemon home).
-pub type ShellFactory = Box<dyn FnMut(&Workspace, &Path) -> ShellOptions>;
+/// Builds the options of the shell for a Workspace at one of its usable
+/// runtimes, given with the Workspace's folder on this computer (the folder
+/// of its app files and, when the runtime is this computer, its daemon
+/// home).
+pub type ShellFactory = Box<dyn FnMut(&Workspace, &Runtime, &Path) -> ShellOptions>;
 
 /// Builds the Remote of a runtime on another machine (or of the New form's values).
 pub type RemoteFactory = Box<dyn Fn(&SshRuntime) -> Arc<dyn Remote>>;
@@ -227,6 +233,9 @@ pub struct AppRoot {
     launch_notice: Option<String>,
     /// The Workspace the shell is for.
     open_id: WorkspaceId,
+    /// The runtime of the open Workspace the shell shows, and is connected
+    /// to.
+    shown: RuntimeId,
     /// The open shell's Workspace card, which the shell owns: a saved
     /// change to the open Workspace gives it the Workspace anew.
     card: WeakEntity<WorkspaceCard>,
@@ -284,8 +293,23 @@ impl AppRoot {
             .filter(|_| store.is_held() || store.is_read_only());
         let launch_notice = notice.clone();
         let workspace = list.at_launch().clone();
-        tracing::info!(workspace = %workspace.id, "opening the Workspace");
-        let (shell, card) = build_shell(&mut shells, &engine, &app_home, &workspace, window, cx);
+        // At the runtime it showed last, or its first usable one; nothing is
+        // written to its `app-state.json`.
+        let remembered =
+            AppStateStore::new(&workspace_folder(&app_home, &workspace.id)).shown_runtime();
+        let runtime = runtime_to_show(&workspace, remembered.as_deref())
+            .expect("the Workspace opened at launch has a runtime this version can use")
+            .clone();
+        tracing::info!(workspace = %workspace.id, runtime = %runtime.id, "opening the Workspace");
+        let (shell, card) = build_shell(
+            &mut shells,
+            &engine,
+            &app_home,
+            &workspace,
+            &runtime,
+            window,
+            cx,
+        );
         if let Some(notice) = notice {
             say_lasting(&shell, notice, cx);
         }
@@ -357,6 +381,7 @@ impl AppRoot {
             unsaved_notice,
             launch_notice,
             open_id: workspace.id,
+            shown: runtime.id,
             card,
             remote,
             runner: Some(RemoteRunner::start()),
@@ -368,6 +393,12 @@ impl AppRoot {
     /// The Workspace the shell is for.
     pub fn open_id(&self) -> &WorkspaceId {
         &self.open_id
+    }
+
+    /// The runtime of the open Workspace the shell shows, and is connected
+    /// to.
+    pub fn shown_runtime(&self) -> &RuntimeId {
+        &self.shown
     }
 
     /// The Workspaces this app knows.
@@ -484,7 +515,7 @@ impl AppRoot {
     /// Gives the page the cards of the list as it is now: they are a
     /// snapshot, taken again after every change to the list while it shows.
     fn list_on_page(&mut self, cx: &mut Context<Self>) {
-        let rows = workspace_rows(&self.list, &self.open_id, &self.app_home);
+        let rows = workspace_rows(&self.list, &self.open_id, &self.shown, &self.app_home);
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
@@ -983,7 +1014,8 @@ impl AppRoot {
     /// list (a failure is an Error status in the new shell: "Could not save the list of
     /// Workspaces: <error>"), shuts the current shell down (`Shell::shut_down`) and drops it,
     /// then builds the new one from the factory with its folder and name (a shell takes the
-    /// focus as it is built).
+    /// focus as it is built), at the runtime it showed last ([`runtime_to_show`]; its first
+    /// usable one when that is gone). Nothing is written to its `app-state.json`.
     ///
     /// While steps under way hold the machine and folder its runtime may
     /// reach (S1), nothing is opened either: nothing is built or saved, and
@@ -1023,25 +1055,93 @@ impl AppRoot {
             tracing::debug!(workspace = %id, "not opening: steps under way hold its runtime");
             return;
         }
-        tracing::info!(workspace = %id, "opening the Workspace");
+        let remembered = AppStateStore::new(&workspace_folder(&self.app_home, id)).shown_runtime();
+        let Some(runtime) = runtime_to_show(&workspace, remembered.as_deref()).cloned() else {
+            tracing::debug!(workspace = %id, "not a Workspace this version opens");
+            return;
+        };
+        tracing::info!(workspace = %id, runtime = %runtime.id, "opening the Workspace");
         self.list.set_last_opened(id);
         let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
 
-        self.replace_shell(&workspace, runs::ShellGoes::AnotherWorkspace, window, cx);
+        self.replace_shell(
+            &workspace,
+            &runtime,
+            runs::ShellGoes::AnotherWorkspace,
+            window,
+            cx,
+        );
         self.open_id = workspace.id;
+        self.shown = runtime.id;
         if let Some(text) = status {
             say_lasting(&self.shell, text, cx);
         }
         cx.notify();
     }
 
+    /// Shows `runtime` of the open Workspace: remembers the choice in the
+    /// Workspace's `app-state.json` ([`AppStateStore::set_shown_runtime`]; a
+    /// failure is logged by its kind and the switch goes on), shuts the shell
+    /// down and builds it again at that runtime, as [`AppRoot::reopen`] does
+    /// (its chat tabs close, its link stops and is joined, no daemon is
+    /// stopped), and draws. While the start page is shown, what had the
+    /// focus keeps it. Nothing, with a debug log: the runtime shown already;
+    /// a runtime that is not a usable one of the open Workspace.
+    ///
+    /// The shell it drops "went", as at a switch of Workspaces: a steps
+    /// panel's "Connect" row that followed it ends `ConnectState::Left`
+    /// through the same function (`AppRoot::shell_goes`).
+    pub fn show_runtime(
+        &mut self,
+        runtime: &RuntimeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if *runtime == self.shown {
+            tracing::debug!(runtime = %runtime, "the runtime is already shown");
+            return;
+        }
+        let Some(workspace) = self.list.workspace(&self.open_id).cloned() else {
+            tracing::debug!(workspace = %self.open_id, "not a Workspace this version opens");
+            return;
+        };
+        let Some(target) = workspace.find(runtime).cloned() else {
+            tracing::debug!(runtime = %runtime, "not a usable runtime of the open Workspace");
+            return;
+        };
+        tracing::info!(workspace = %workspace.id, runtime = %target.id, "showing another runtime");
+        let folder = workspace_folder(&self.app_home, &workspace.id);
+        if let Err(e) = AppStateStore::new(&folder).set_shown_runtime(&target.id) {
+            tracing::warn!(workspace = %workspace.id, kind = ?e.kind(),
+                "cannot remember the runtime shown");
+        }
+        let focused = self.page_shown.then(|| window.focused(cx)).flatten();
+        self.replace_shell(
+            &workspace,
+            &target,
+            runs::ShellGoes::AnotherWorkspace,
+            window,
+            cx,
+        );
+        self.shown = target.id;
+        if let Some(notice) = self.unsaved_notice.clone() {
+            say_lasting(&self.shell, notice, cx);
+        }
+        if let Some(focused) = focused {
+            focused.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Shuts the current shell down, takes its notifications off the window
-    /// and builds the shell of `workspace` in its place, with its card: what
-    /// a switch ([`AppRoot::open_workspace`]) and opening the open Workspace
-    /// again ([`AppRoot::reopen`]) share.
+    /// and builds the shell of `workspace` at its runtime `runtime` in its
+    /// place, with its card: what a switch ([`AppRoot::open_workspace`]),
+    /// showing another runtime ([`AppRoot::show_runtime`]) and opening the
+    /// open Workspace again ([`AppRoot::reopen`]) share.
     fn replace_shell(
         &mut self,
         workspace: &Workspace,
+        runtime: &Runtime,
         why: runs::ShellGoes,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1060,6 +1160,7 @@ impl AppRoot {
             &self.engine,
             &self.app_home,
             workspace,
+            runtime,
             window,
             cx,
         );
@@ -1082,26 +1183,29 @@ impl AppRoot {
     }
 }
 
-/// The shell of `workspace`: its options from `shells` for it and its
-/// folder, on its own host on `engine`, with its name as shown, whether its
-/// runtime is on another machine and its runtime's name in a sentence, which
-/// its link starts with, and its Workspace card, which only the shell holds
+/// The shell of `workspace` at its runtime `runtime`: its options from
+/// `shells` for them and the Workspace's folder, on its own host on `engine`,
+/// with the Workspace's name as shown, whether the runtime is on another
+/// machine and its name in a sentence, which its link starts with, and its
+/// Workspace card, which shows the runtime and which only the shell holds
 /// (the root keeps the weak handle returned with it). It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
     app_home: &Path,
     workspace: &Workspace,
+    runtime: &Runtime,
     window: &mut Window,
     cx: &mut Context<AppRoot>,
 ) -> (Entity<Shell>, WeakEntity<WorkspaceCard>) {
-    let mut options = shells(workspace, &workspace_folder(app_home, &workspace.id));
-    options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
-    options.workspace_is_remote = matches!(
-        workspace.runtime().map(|runtime| &runtime.place),
-        Some(Place::Ssh(_))
+    let mut options = shells(
+        workspace,
+        runtime,
+        &workspace_folder(app_home, &workspace.id),
     );
-    options.runtime_name = workspace.runtime().map(runtime_in_sentence);
+    options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
+    options.workspace_is_remote = matches!(runtime.place, Place::Ssh(_));
+    options.runtime_name = Some(runtime_in_sentence(runtime));
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
@@ -1109,7 +1213,8 @@ fn build_shell(
     let shell = cx.new(|cx| Shell::new(options, window, cx));
     let state = shell.read(cx).state().clone();
     let root = cx.weak_entity();
-    let card = cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), cx));
+    let card =
+        cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), runtime.id.clone(), cx));
     let weak_card = card.downgrade();
     shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
     (shell, weak_card)
