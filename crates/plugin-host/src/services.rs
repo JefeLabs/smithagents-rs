@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION};
 use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
     Auth, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
@@ -25,6 +25,81 @@ const MAX_LOG_LINES: u64 = 100;
 pub enum CallPurpose {
     /// Reading for a sync: GET and HEAD only.
     Sync,
+    /// Planning an action (contract 2): GET and HEAD only, and no body, as
+    /// for a sync. What changes anything goes in the plan.
+    Plan,
+    /// Reading the answers to an action's requests (contract 2): GET and
+    /// HEAD only, and no body, as for a sync.
+    Complete,
+}
+
+impl CallPurpose {
+    /// When the request was made, as a refusal names it.
+    pub(crate) fn during(self) -> &'static str {
+        match self {
+            CallPurpose::Sync => "during a sync",
+            CallPurpose::Plan => "while planning an action",
+            CallPurpose::Complete => "while reading an action's answers",
+        }
+    }
+}
+
+/// The rules a request is checked by: a plugin's own call's, which only
+/// reads, or the daemon's send of an approved plan, the only one that may
+/// write. A [`CallHandle`] carries the first, a [`SendHandle`] the second,
+/// and no runtime's call takes a [`SendHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rules {
+    Call(CallPurpose),
+    Send,
+}
+
+impl Rules {
+    /// Whether the request is made during an action: the daemon's send, or
+    /// a plugin's own read while it plans an action or reads its answers.
+    /// Every answer the host hands on during an action is masked, and the
+    /// request asks for an answer the masks can read; a sync's is handed
+    /// on as it came ([`CallHandle::http`] says why).
+    pub(crate) fn of_an_action(self) -> bool {
+        match self {
+            Rules::Send | Rules::Call(CallPurpose::Plan | CallPurpose::Complete) => true,
+            Rules::Call(CallPurpose::Sync) => false,
+        }
+    }
+}
+
+/// Where a planned request goes, as a person approving it is shown:
+/// [`HostServices::check_request`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTarget {
+    /// The host, with `:<port>` when the port is not its scheme's default
+    /// (443 for `https`, 80 for `http`).
+    pub host: String,
+    /// The path, with `?<query>` when it has one.
+    pub path: String,
+}
+
+impl PlannedTarget {
+    fn of(url: &reqwest::Url) -> PlannedTarget {
+        let host = url.host_str().unwrap_or_default();
+        let host = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let path = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        };
+        PlannedTarget { host, path }
+    }
+}
+
+/// A request that passed every check but its call's budget, with what a
+/// send needs from them.
+struct Checked {
+    target: http::Target,
+    method: reqwest::Method,
+    headers: HeaderMap,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,12 +157,23 @@ impl HostServices {
 
     /// Starts one call with its own request budget.
     pub fn begin_call(self: &Arc<Self>, purpose: CallPurpose) -> CallHandle {
-        CallHandle(Arc::new(Call {
+        CallHandle(self.call(Rules::Call(purpose)))
+    }
+
+    /// Starts the daemon's own send of an approved plan: the one handle
+    /// whose requests may write and carry a body, with a call's request
+    /// budget. No runtime's call takes it, so no plugin code runs under it.
+    pub fn begin_send(self: &Arc<Self>) -> SendHandle {
+        SendHandle(self.call(Rules::Send))
+    }
+
+    fn call(self: &Arc<Self>, rules: Rules) -> Arc<Call> {
+        Arc::new(Call {
             services: Arc::clone(self),
-            purpose,
+            rules,
             requests: AtomicU64::new(0),
             log_lines: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// The secret must be declared, and the request must go to one of its
@@ -133,19 +219,24 @@ impl HostServices {
     }
 
     /// The header `auth` asks for, with the secret values filled in by the
-    /// host. Every check runs before any secret is resolved.
-    async fn auth_header(
+    /// host, and the [`Masks`] of what the host added, made from the very
+    /// values it sends. Every check runs before any secret is resolved. The
+    /// one place a credential's header is made, for a plugin's own call and
+    /// for the daemon's send alike, so the two deliver the same bytes and
+    /// the masks always describe what was sent.
+    async fn credential(
         &self,
         auth: &Auth,
         host: Option<&str>,
-        purpose: CallPurpose,
-    ) -> Result<(HeaderName, HeaderValue), HttpError> {
+        rules: Rules,
+    ) -> Result<(HeaderName, HeaderValue, Masks), HttpError> {
         match auth {
             Auth::Bearer { secret } => {
                 self.check_secret(secret, host)?;
                 let value = self.secret(secret).await?;
-                let value = sensitive(format!("Bearer {}", value.expose()), secret)?;
-                Ok((AUTHORIZATION, value))
+                let header = sensitive(format!("Bearer {}", value.expose()), secret)?;
+                let masks = Masks::of(&header, &[&value]);
+                Ok((AUTHORIZATION, header, masks))
             }
             Auth::Basic {
                 user_secret,
@@ -156,14 +247,109 @@ impl HostServices {
                 let user = self.secret(user_secret).await?;
                 let password = self.secret(password_secret).await?;
                 let pair = format!("{}:{}", user.expose(), password.expose());
-                let value = sensitive(format!("Basic {}", STANDARD.encode(pair)), user_secret)?;
-                Ok((AUTHORIZATION, value))
+                let header = sensitive(format!("Basic {}", STANDARD.encode(pair)), user_secret)?;
+                let masks = Masks::of(&header, &[&user, &password]);
+                Ok((AUTHORIZATION, header, masks))
             }
             Auth::Header { name, secret } => {
-                let name = http::auth_header_name(name, purpose)?;
+                let name = http::auth_header_name(name, rules)?;
                 self.check_secret(secret, host)?;
                 let value = self.secret(secret).await?;
-                Ok((name, sensitive(value.expose().to_string(), secret)?))
+                let header = sensitive(value.expose().to_string(), secret)?;
+                let masks = Masks::of(&header, &[&value]);
+                Ok((name, header, masks))
+            }
+        }
+    }
+
+    /// Every check the daemon's send ([`SendHandle::http`]) makes of a
+    /// request before it is handed to the HTTP client, without resolving a
+    /// secret or sending anything: where it goes (scheme, host and port),
+    /// its method, its headers, its body's size, and the secrets its `auth`
+    /// names, each declared and allowed for its host. Three checks of the
+    /// send are not made: the handle's request budget, the resolved secret
+    /// (that it is found and is a valid header value), and the one made as
+    /// the host's name is resolved (that every address it has is public),
+    /// since nothing is resolved here.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError::Denied`], as the send would answer.
+    pub fn check_request(&self, req: &HttpRequest) -> Result<PlannedTarget, HttpError> {
+        let checked = self.check(req, Rules::Send)?;
+        Ok(PlannedTarget::of(&checked.target.url))
+    }
+
+    /// Every check of `req` by `rules` but the budget, in the order a
+    /// request is checked; no secret is resolved.
+    fn check(&self, req: &HttpRequest, rules: Rules) -> Result<Checked, HttpError> {
+        let target = http::check_url(&req.url, &self.hosts, &self.policy)?;
+        let method = http::check_method(rules, req.method)?;
+        let headers = http::plugin_headers(&req.headers, rules)?;
+        // An empty body is no body.
+        if let Some(body) = req.body.as_ref().filter(|b| !b.is_empty()) {
+            if body.len() > self.policy.max_request_bytes {
+                return Err(denied(format!(
+                    "request body larger than {} bytes",
+                    self.policy.max_request_bytes
+                )));
+            }
+            match rules {
+                Rules::Send => {}
+                Rules::Call(CallPurpose::Sync) => {
+                    return Err(denied("a sync may not send a request body"));
+                }
+                Rules::Call(purpose) => {
+                    return Err(denied(format!(
+                        "no request body may be sent {}",
+                        purpose.during()
+                    )));
+                }
+            }
+        }
+        if let Some(auth) = &req.auth {
+            let fills = self.check_auth(auth, target.host.as_deref(), rules)?;
+            // The host's header would replace the request's own of that
+            // name, so what a plan shows would not be what is sent. A
+            // sync's request is left as contract 1 had it.
+            if rules.of_an_action() && headers.contains_key(&fills) {
+                return Err(denied(format!(
+                    "a request may not set the {fills} header that its credential fills"
+                )));
+            }
+        }
+        Ok(Checked {
+            target,
+            method,
+            headers,
+        })
+    }
+
+    /// The checks of `auth` that come before any secret is resolved: the
+    /// header it fills, which is the answer, and each secret it names.
+    fn check_auth(
+        &self,
+        auth: &Auth,
+        host: Option<&str>,
+        rules: Rules,
+    ) -> Result<HeaderName, HttpError> {
+        match auth {
+            Auth::Bearer { secret } => {
+                self.check_secret(secret, host)?;
+                Ok(AUTHORIZATION)
+            }
+            Auth::Basic {
+                user_secret,
+                password_secret,
+            } => {
+                self.check_secret(user_secret, host)?;
+                self.check_secret(password_secret, host)?;
+                Ok(AUTHORIZATION)
+            }
+            Auth::Header { name, secret } => {
+                let name = http::auth_header_name(name, rules)?;
+                self.check_secret(secret, host)?;
+                Ok(name)
             }
         }
     }
@@ -179,6 +365,128 @@ impl fmt::Debug for HostServices {
     }
 }
 
+/// The shortest part of a credential masked on its own in an answer the
+/// host masks, in bytes: the value after the header's first blank (after
+/// its scheme word, when it has one), and each secret's own value. A shorter one is too likely to be ordinary
+/// text, which masking would blank in the answer the plugin's completion
+/// reads. The header's whole value is the credential itself and is masked
+/// at any length. The same number, for the same reason, as the daemon's
+/// masker of what an agent prints (`MIN_MASKED_BYTES` in the server's
+/// `secrets::mask`), which this crate cannot reach: the server depends on
+/// it, not it on the server.
+const MIN_MASKED_BYTES: usize = 8;
+
+/// What the host replaces in an answer during an action
+/// ([`SendHandle::http`], and a plan's and a completion's own reads):
+/// the values the host added for the credential, each once, longest first,
+/// never an empty one; or, for [`mask_secrets`], the secrets a command was
+/// given. It holds secret values, so it has no `Debug` and is never
+/// logged.
+#[derive(Default)]
+struct Masks(Vec<Vec<u8>>);
+
+/// What a mask is replaced with.
+const MASK: &[u8] = b"[secret]";
+
+impl Masks {
+    /// The masks of `header`, the credential's header as the host added it:
+    /// its whole value, at any length but empty; and, each only when it is
+    /// [`MIN_MASKED_BYTES`] or more, the value after its first blank (the
+    /// token after `Bearer`, the base64 after `Basic`, and the token of a
+    /// named header whose secret holds a scheme word of its own, as in
+    /// `token <value>`) and each of `secrets`.
+    fn of(header: &HeaderValue, secrets: &[&Secret]) -> Masks {
+        let whole = header.as_bytes();
+        let after_scheme = whole
+            .iter()
+            .position(|b| *b == b' ')
+            .map(|blank| &whole[blank + 1..]);
+        let own = secrets.iter().map(|secret| secret.expose().as_bytes());
+        let parts = after_scheme
+            .into_iter()
+            .chain(own)
+            .filter(|part| part.len() >= MIN_MASKED_BYTES);
+        Masks::sorted(std::iter::once(whole).chain(parts))
+    }
+
+    /// `values` that are [`MIN_MASKED_BYTES`] or more ([`Self::sorted`]):
+    /// secrets on their own, of which nothing shorter is masked.
+    fn of_values<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Masks {
+        Masks::sorted(
+            values
+                .into_iter()
+                .filter(|value| value.len() >= MIN_MASKED_BYTES),
+        )
+    }
+
+    /// `values`, each once, longest first. An empty value, which would be
+    /// found everywhere, is never searched for.
+    fn sorted<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Masks {
+        let mut masks: Vec<Vec<u8>> = values
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        // Longest first, so that the first found where several begin is
+        // the one that covers the most; equal ones side by side, once.
+        masks.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        masks.dedup();
+        Masks(masks)
+    }
+
+    /// `answer` with each mask replaced in its body and in every header's
+    /// value; its status as it came.
+    fn applied(&self, mut answer: HttpResponse) -> HttpResponse {
+        if self.0.is_empty() {
+            return answer;
+        }
+        answer.body = self.masked(&answer.body);
+        for (_, value) in &mut answer.headers {
+            let masked = self.masked(value.as_bytes());
+            // A whole mask of UTF-8 in UTF-8 begins and ends on a character
+            // boundary, and the mark is ASCII: the text stays UTF-8.
+            *value = String::from_utf8_lossy(&masked).into_owned();
+        }
+        answer
+    }
+
+    /// `bytes` with the union of every occurrence of every mask replaced:
+    /// each is found wherever it begins, inside another occurrence or
+    /// overlapping one included, and each run of bytes they cover together
+    /// becomes one `[secret]`. So no part of a value is left beside the
+    /// mark, however its occurrences overlap.
+    fn masked(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        // Where the bytes covered so far end; nothing at or after it is.
+        let mut end = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
+            let rest = &bytes[at..];
+            // Longest first: the first that begins here covers the most.
+            match self.0.iter().find(|mask| rest.starts_with(mask)) {
+                Some(mask) => {
+                    // A run begins here, unless the byte before is covered.
+                    if at == 0 || at > end {
+                        out.extend_from_slice(MASK);
+                    }
+                    end = end.max(at + mask.len());
+                }
+                None if at >= end => out.push(byte),
+                None => {}
+            }
+        }
+        out
+    }
+}
+
+/// `text` with each of `secrets`' values that is 8 bytes or more replaced
+/// as the daemon's send masks an answer ([`SendHandle::http`]): every
+/// occurrence, overlapping ones included, and each run of bytes they cover
+/// together one `[secret]`; a shorter value is left as it is. For what a
+/// command given those secrets printed, before anything is made of it.
+pub fn mask_secrets(text: &[u8], secrets: &[(String, Secret)]) -> Vec<u8> {
+    Masks::of_values(secrets.iter().map(|(_, secret)| secret.expose().as_bytes())).masked(text)
+}
+
 /// A header value holding a secret. The error names the key, never the value.
 fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
     let mut value = HeaderValue::try_from(text)
@@ -188,54 +496,198 @@ fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
 }
 
 /// One call into a plugin. It counts the call's requests and log lines
-/// against their budgets; clones are cheap and share them.
+/// against their budgets; clones are cheap and share them. Its requests
+/// only read, whatever its purpose.
 #[derive(Clone)]
 pub struct CallHandle(Arc<Call>);
 
+/// The daemon's own send of an approved plan ([`HostServices::begin_send`]):
+/// the one handle whose requests may write and carry a body. No runtime's
+/// call takes one. Clones are cheap and share its request budget.
+#[derive(Clone)]
+pub struct SendHandle(Arc<Call>);
+
 struct Call {
     services: Arc<HostServices>,
-    purpose: CallPurpose,
+    rules: Rules,
     requests: AtomicU64,
     log_lines: AtomicU64,
 }
 
-impl CallHandle {
-    /// Sends `req` if the policy allows it. Every check runs before anything
-    /// leaves the host; secrets are resolved last.
-    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let call = &*self.0;
-        let services = &*call.services;
+impl Call {
+    /// Sends `req` if the policy allows it by the call's rules. Every check
+    /// runs before anything leaves the host; secrets are resolved last.
+    ///
+    /// During an action ([`Rules::of_an_action`]: the daemon's send, and a
+    /// plugin's own read while it plans or completes) the request goes with
+    /// `Accept-Encoding: identity`, and the answer comes back without an
+    /// encoded body ([`unencoded`]), masked ([`Masks`]), and with no body
+    /// that masking took over the read bound ([`within_read_bound`]),
+    /// before anything else is given it. A sync's request and its answer
+    /// are left as they are.
+    async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let services = &*self.services;
         let policy = &services.policy;
 
-        let count = call.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
         if count > u64::from(policy.max_requests_per_call) {
             return Err(denied(format!(
                 "more than {} requests in one call",
                 policy.max_requests_per_call
             )));
         }
-        let target = http::check_url(&req.url, &services.hosts, policy)?;
-        let method = http::check_method(call.purpose, req.method)?;
-        let mut headers = http::plugin_headers(&req.headers, call.purpose)?;
+        let Checked {
+            target,
+            method,
+            mut headers,
+        } = services.check(&req, self.rules)?;
         // An empty body is no body.
         let body = req.body.filter(|b| !b.is_empty());
-        if let Some(body) = &body {
-            if body.len() > policy.max_request_bytes {
-                return Err(denied(format!(
-                    "request body larger than {} bytes",
-                    policy.max_request_bytes
-                )));
-            }
-            if call.purpose == CallPurpose::Sync {
-                return Err(denied("a sync may not send a request body"));
-            }
-        }
+        let mut masks = Masks::default();
         if let Some(auth) = &req.auth {
             let host = target.host.as_deref();
-            let (name, value) = services.auth_header(auth, host, call.purpose).await?;
+            let (name, value, added) = services.credential(auth, host, self.rules).await?;
             headers.insert(name, value);
+            masks = added;
         }
-        http::send(&services.client, policy, method, target.url, headers, body).await
+        if !self.rules.of_an_action() {
+            return http::send(&services.client, policy, method, target.url, headers, body).await;
+        }
+        // An answer the masks can read: a request of an action may not ask
+        // for another encoding (its rules refuse its own `Accept-Encoding`).
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let answer =
+            http::send(&services.client, policy, method, target.url, headers, body).await?;
+        Ok(within_read_bound(
+            masks.applied(unencoded(answer)),
+            policy.max_response_bytes,
+        ))
+    }
+}
+
+/// `answer`, its body dropped when masking made it longer than `max`, the
+/// most a body may be as it is read: a short mask can grow a body (a
+/// 1-byte one echoed between other bytes, four and a half times), and a
+/// body over the bound is not handed on. Its status and headers are kept,
+/// as an encoded answer's are ([`unencoded`]).
+fn within_read_bound(mut answer: HttpResponse, max: usize) -> HttpResponse {
+    if answer.body.len() > max {
+        answer.body = Vec::new();
+    }
+    answer
+}
+
+/// `answer`, its body dropped when a `Content-Encoding` it has is anything
+/// but `identity` (in any case, white space around it aside): the masks
+/// cannot see inside an encoded body, so none is handed on. Its status and
+/// headers are kept.
+fn unencoded(mut answer: HttpResponse) -> HttpResponse {
+    let encoded = answer.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    if encoded {
+        answer.body = Vec::new();
+    }
+    answer
+}
+
+impl SendHandle {
+    /// Sends one request of an approved plan: every check
+    /// [`HostServices::check_request`] makes, the budget, and the public
+    /// address of the host's name as it is resolved; then the secret `auth`
+    /// names is added and the request sent.
+    ///
+    /// The answer comes back with what the host added for the credential
+    /// masked, so that nothing given the answer (the daemon, the plugin's
+    /// completion, and through it a run's error or outcome, an event, the
+    /// plugin's own status, the log) ever holds it, whatever the service
+    /// echoes. Every occurrence, overlapping ones included, in the body (as
+    /// bytes, UTF-8 or not) and in every header's value, is found, and each
+    /// run of bytes they cover together becomes one `[secret]`, of each of
+    /// these:
+    ///
+    /// - the whole value of the header the host added (`Bearer <token>`,
+    ///   `Basic <base64>`, or a named header's value), at any length but
+    ///   empty: it is the credential itself;
+    /// - that value after its first blank (the token alone after `Bearer`,
+    ///   the base64 alone after `Basic`, and the token of a named header
+    ///   whose secret is written with a scheme word, as `token <value>`),
+    ///   when it is 8 bytes or more;
+    /// - each secret's own value the credential used, when it is 8 bytes or
+    ///   more.
+    ///
+    /// A part of the value, or a secret on its own, is masked only from 8
+    /// bytes: shorter, it is too likely to be ordinary text. The whole value
+    /// is masked at any length, so a named header whose value is very short
+    /// blanks that text wherever it occurs in the answer the completion
+    /// reads.
+    ///
+    /// The host asks for an answer that is not encoded
+    /// (`Accept-Encoding: identity`, which a plan may not set itself), and
+    /// an answer whose `Content-Encoding` is anything but `identity` comes
+    /// back with no body, its headers masked and kept: the masks cannot see
+    /// inside an encoded body. The body is masked whole, as the bytes read,
+    /// after the last of them came, and a body that masking made longer
+    /// than the bound a body may have as read (5 MiB) comes back empty, its
+    /// headers kept; the status and the rest of the answer are left as they
+    /// came. Every answer of the send is masked, a 4xx or 5xx as well as a
+    /// 2xx, so whatever reaches the plugin's completion is masked.
+    ///
+    /// What it leaves open:
+    /// - an echo the service transforms (percent-encoded, escaped in JSON,
+    ///   in another case, the token in base64) or gives only a part of is
+    ///   not recognised;
+    /// - a part of the value or a secret shorter than 8 bytes is not masked
+    ///   on its own: a short token only inside `Bearer <token>` (a `Basic`
+    ///   user name or password can be short too);
+    /// - a sync's answer is not masked ([`CallHandle::http`] says why); a
+    ///   plan's and a completion's own reads are, as this send is;
+    /// - a secret's value a plugin is given by another road is not this
+    ///   code's concern.
+    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.0.http(req).await
+    }
+}
+
+impl fmt::Debug for SendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendHandle")
+            .field("plugin", &self.0.services.plugin)
+            .field("requests", &self.0.requests.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl CallHandle {
+    /// Sends `req` if the policy allows it for the call's purpose: a read.
+    /// Every check runs before anything leaves the host; secrets are
+    /// resolved last.
+    ///
+    /// The one rule for what comes back: every answer the host hands a
+    /// plugin during an action is masked; a sync's is not.
+    ///
+    /// - While a plugin plans an action or reads an action's answers
+    ///   ([`CallPurpose::Plan`], [`CallPurpose::Complete`]) its own read is
+    ///   treated as the daemon's send is ([`SendHandle::http`]): its own
+    ///   `Accept-Encoding` is refused and the host asks for `identity`, an
+    ///   answer that says it is encoded comes back with no body, what the
+    ///   host added for the credential is masked in the body and in every
+    ///   header's value, and a body masking took over the read bound comes
+    ///   back empty. So what a plugin puts in a plan or in an outcome from
+    ///   such an answer never holds the credential, whatever the service
+    ///   echoes.
+    /// - A sync's answer ([`CallPurpose::Sync`]) is handed on as it came,
+    ///   and its request is sent as the plugin made it. A sync is older
+    ///   than actions, and a plugin written for contract 1 must be given
+    ///   its read byte for byte: a short named header masked at any length
+    ///   would blank ordinary text in a listing (and could break its
+    ///   JSON), and a body in an encoding the plugin asked for could not
+    ///   be masked without being dropped. A service that echoes the
+    ///   credential in an answer to a sync's request hands it to the
+    ///   plugin.
+    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.0.http(req).await
     }
 
     /// Logs a plugin message as a tracing event carrying the plugin id. Control
@@ -262,10 +714,13 @@ impl CallHandle {
 
 impl fmt::Debug for CallHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CallHandle")
-            .field("plugin", &self.0.services.plugin)
-            .field("purpose", &self.0.purpose)
-            .field("requests", &self.0.requests.load(Ordering::Relaxed))
+        let mut out = f.debug_struct("CallHandle");
+        out.field("plugin", &self.0.services.plugin);
+        // `begin_call` makes every call handle, always with a call's rules.
+        if let Rules::Call(purpose) = self.0.rules {
+            out.field("purpose", &purpose);
+        }
+        out.field("requests", &self.0.requests.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -311,6 +766,148 @@ mod tests {
             "a\\u{200b}b\\u{61c}c\\u{e0041}"
         );
         assert_eq!(log_text("é \u{2065}", 100), "é \\u{2065}");
+    }
+
+    #[test]
+    fn masks_are_replaced_longest_first_in_bytes_that_need_not_be_utf8() {
+        let header = HeaderValue::from_static("Bearer t0ken-5ecret");
+        let token = Secret::new("t0ken-5ecret");
+        let masks = Masks::of(&header, &[&token]);
+        let mut body = vec![0xff];
+        body.extend_from_slice(b"a Bearer t0ken-5ecret b t0ken-5ecret c Bearer x");
+        body.push(0xfe);
+        let mut want = vec![0xff];
+        want.extend_from_slice(b"a [secret] b [secret] c Bearer x");
+        want.push(0xfe);
+        assert_eq!(masks.masked(&body), want);
+        // Nothing to mask: the bytes as they came.
+        assert_eq!(Masks::default().masked(&body), body);
+        // Seven bytes: only inside the whole header value.
+        let header = HeaderValue::from_static("Bearer 7-bytes");
+        let short = Secret::new("7-bytes");
+        let masks = Masks::of(&header, &[&short]);
+        assert_eq!(
+            masks.masked(b"Bearer 7-bytes and 7-bytes"),
+            b"[secret] and 7-bytes"
+        );
+    }
+
+    #[test]
+    fn overlapping_occurrences_are_masked_whole() {
+        // A periodic token echoed overlapping itself: found at 0 and at 4,
+        // so all 15 bytes are covered, and none is left beside the mark.
+        let header = HeaderValue::from_static("Bearer 5ec-5ec-5ec");
+        let token = Secret::new("5ec-5ec-5ec");
+        let masks = Masks::of(&header, &[&token]);
+        assert_eq!(masks.masked(b"<5ec-5ec-5ec-5ec>"), b"<[secret]>");
+        // A user whose end is the password's beginning, echoed joined.
+        let (user, password) = (
+            Secret::new("usr-shared-tail"),
+            Secret::new("shared-tail-pw"),
+        );
+        let header = HeaderValue::from_static("Basic dXNyLXNoYXJlZC10YWlsOnNoYXJlZC10YWlsLXB3");
+        let masks = Masks::of(&header, &[&user, &password]);
+        assert_eq!(masks.masked(b"is usr-shared-tail-pw."), b"is [secret].");
+        // Two occurrences side by side are one run, and one mark; apart,
+        // one mark each.
+        assert_eq!(
+            masks.masked(b"usr-shared-tailusr-shared-tail usr-shared-tail"),
+            b"[secret] [secret]"
+        );
+    }
+
+    #[test]
+    fn the_whole_value_at_any_length_and_nothing_empty_is_searched_for() {
+        // A named header's whole value is the credential: masked at any
+        // length, a short one wherever it occurs.
+        let header = HeaderValue::from_static("xyz");
+        let masks = Masks::of(&header, &[&Secret::new("xyz")]);
+        assert_eq!(
+            masks.masked(b"key xyz, again xyz."),
+            b"key [secret], again [secret]."
+        );
+        // An empty value is no mask: the answer comes back as it was, and
+        // the reading ends.
+        let header = HeaderValue::from_static("");
+        let masks = Masks::of(&header, &[&Secret::new("")]);
+        assert!(masks.0.is_empty());
+        assert_eq!(masks.masked(b"status 1 of 1"), b"status 1 of 1");
+        // A part, or a secret on its own, only from 8 bytes: a token of 3
+        // bytes is masked inside `Bearer xyz`, not alone.
+        let header = HeaderValue::from_static("Bearer xyz");
+        let masks = Masks::of(&header, &[&Secret::new("xyz")]);
+        assert_eq!(masks.masked(b"Bearer xyz and xyz"), b"[secret] and xyz");
+        // A named header whose secret is written with a scheme word of its
+        // own: the token after its first blank is masked too, from 8 bytes.
+        let header = HeaderValue::from_static("token tok-5ecret-1");
+        let masks = Masks::of(&header, &[&Secret::new("token tok-5ecret-1")]);
+        assert_eq!(
+            masks.masked(b"token tok-5ecret-1, tok-5ecret-1, token"),
+            b"[secret], [secret], token"
+        );
+        let header = HeaderValue::from_static("token 7-bytes");
+        let masks = Masks::of(&header, &[&Secret::new("token 7-bytes")]);
+        assert_eq!(
+            masks.masked(b"token 7-bytes and 7-bytes"),
+            b"[secret] and 7-bytes"
+        );
+        // Of the secrets a command printed, also only from 8 bytes.
+        let given = |value: &str| vec![("NAME".to_owned(), Secret::new(value))];
+        assert_eq!(mask_secrets(b"a xyz b", &given("xyz")), b"a xyz b");
+        assert_eq!(
+            mask_secrets(b"a 8-bytes! b", &given("8-bytes!")),
+            b"a [secret] b"
+        );
+        assert_eq!(mask_secrets(b"a b", &given("")), b"a b");
+    }
+
+    #[test]
+    fn an_encoded_answer_keeps_its_headers_and_no_body() {
+        let answer = |encoding: Option<&str>| HttpResponse {
+            status: 200,
+            headers: encoding
+                .map(|e| ("content-encoding".to_owned(), e.to_owned()))
+                .into_iter()
+                .collect(),
+            body: b"body".to_vec(),
+        };
+        for kept in [None, Some("identity"), Some(" Identity ")] {
+            assert_eq!(unencoded(answer(kept)).body, b"body", "{kept:?}");
+        }
+        for dropped in ["gzip", "br", "identity, gzip", ""] {
+            let given = unencoded(answer(Some(dropped)));
+            assert!(given.body.is_empty(), "{dropped:?}");
+            assert_eq!(given.header("content-encoding"), Some(dropped));
+        }
+    }
+
+    #[test]
+    fn a_masked_body_over_the_read_bound_is_not_handed_on() {
+        // A 1-byte named header, and a body of that byte repeated, as long
+        // as a body may be read.
+        let masks = Masks::of(&HeaderValue::from_static("x"), &[]);
+        let max = HttpPolicy::default().max_response_bytes;
+        let answer = |body: Vec<u8>| HttpResponse {
+            status: 200,
+            headers: vec![("x-echo".to_owned(), "x and x".to_owned())],
+            body,
+        };
+        let handed = |body| within_read_bound(masks.applied(answer(body)), max);
+        // Side by side, its occurrences are one run and one mark.
+        let given = handed(b"x".repeat(max));
+        assert_eq!(given.body, MASK);
+        // Each between other bytes, it grows the body four and a half
+        // times: over the bound, it is dropped; the status and the masked
+        // headers are kept.
+        let given = handed(b"x-".repeat(max / 2));
+        assert!(given.body.is_empty());
+        assert_eq!(
+            (given.status, given.header("x-echo")),
+            (200, Some("[secret] and [secret]"))
+        );
+        // Grown but within the bound, it is handed on masked.
+        let given = handed(b"x-".repeat(1000));
+        assert_eq!(given.body, b"[secret]-".repeat(1000));
     }
 
     #[test]

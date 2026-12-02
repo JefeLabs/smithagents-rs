@@ -1,4 +1,5 @@
 //! One authenticated GET against the GitHub API, and what its answer means.
+//! Also the write request an action plans, which the plugin never sends.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -142,11 +143,7 @@ pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginE
     let req = HttpRequest {
         method: HttpMethod::Get,
         url: url.to_string(),
-        headers: vec![
-            ("Accept".into(), "application/vnd.github+json".into()),
-            ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
-            ("User-Agent".into(), "smithagents".into()),
-        ],
+        headers: headers(),
         body: None,
         auth: Some(Auth::Bearer {
             secret: "token".into(),
@@ -195,4 +192,32 @@ pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginE
         next,
         now: response_date(&resp),
     })
+}
+
+/// The plugin's three headers, on every request it makes or plans.
+fn headers() -> Vec<(String, String)> {
+    vec![
+        ("Accept".into(), "application/vnd.github+json".into()),
+        ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
+        ("User-Agent".into(), "smithagents".into()),
+    ]
+}
+
+/// A request that writes `body` to `url` with `method`: the plugin's three
+/// headers, `Content-Type: application/json`, the `token` named by key, and
+/// `body` as the JSON encoder writes it. The plugin never makes it: an
+/// action's plan holds it, and the daemon sends it once the owner has
+/// approved the plan.
+pub fn write(method: HttpMethod, url: String, body: &Value) -> HttpRequest {
+    let mut headers = headers();
+    headers.push(("Content-Type".into(), "application/json".into()));
+    HttpRequest {
+        method,
+        url,
+        headers,
+        body: Some(body.to_string().into_bytes()),
+        auth: Some(Auth::Bearer {
+            secret: "token".into(),
+        }),
+    }
 }

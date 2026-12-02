@@ -159,15 +159,28 @@ pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, Command
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// What [`run_command`] does with the command's standard output, and the
-/// answer it makes of it. More than 64 KiB of output is
-/// [`RunError::TooMuchOutput`] in every mode that reads it.
+/// answer it makes of it. More output than [`Self::MAX_BYTES`] (64 KiB
+/// unless a mode says otherwise) is [`RunError::TooMuchOutput`] in every
+/// mode that reads it.
 pub(crate) trait Stdout {
     type Answer;
     /// Whether the output is read; when it is not, it goes to `/dev/null`.
     const READ: bool;
-    /// The answer from what the command printed (at most 64 KiB; nothing
-    /// when the output is not read).
+    /// The most of the output read: 64 KiB unless a mode says otherwise.
+    const MAX_BYTES: u64 = MAX_OUTPUT_BYTES;
+    /// The answer from what the command printed (at most
+    /// [`Self::MAX_BYTES`]; nothing when the output is not read).
     fn answer(printed: Vec<u8>) -> Self::Answer;
+    /// The judgement of a command that ended with `status` having printed
+    /// `printed`: unless a mode says otherwise, [`Self::answer`] when it
+    /// exited 0, and [`RunError::Status`] for any other end.
+    fn ended(status: ExitStatus, printed: Vec<u8>) -> Result<Self::Answer, RunError> {
+        if status.success() {
+            Ok(Self::answer(printed))
+        } else {
+            Err(RunError::Status(status))
+        }
+    }
 }
 
 /// The first line, trimmed; `None` when it is empty. Bytes that are not
@@ -232,7 +245,7 @@ pub(crate) enum RunError {
     /// awaited: what it did before that is not known.
     Lost(std::io::Error),
     Timeout,
-    /// It printed more than 64 KiB.
+    /// It printed more than its mode reads ([`Stdout::MAX_BYTES`]).
     TooMuchOutput,
     Status(ExitStatus),
 }
@@ -243,10 +256,17 @@ pub(crate) enum RunError {
 /// [`set_command_env`] builds: one snapshot of the daemon's, then `declared`,
 /// then `own`, without any `SMITHAGENTS_*` variable (plugin secrets among
 /// them). It runs in a process group of its own; when `timeout` passes on
-/// tokio's clock, or its output passes 64 KiB, the whole group is killed, so
-/// nothing it started is left behind. At most 64 KiB and one byte of output
-/// are read: a command that prints more is stopped there, whatever its
-/// `timeout`, and what was read is dropped.
+/// tokio's clock, or its output passes the mode's bound
+/// ([`Stdout::MAX_BYTES`], 64 KiB unless the mode says otherwise), the
+/// whole group is killed, so nothing it started is left behind. At most the
+/// bound and one byte of output are read: a command that prints more is
+/// stopped there, whatever its `timeout`, and what was read is dropped. How
+/// it ended is judged by the mode ([`Stdout::ended`]: by default, only an
+/// exit 0 is an answer).
+///
+/// A run dropped before the program was reaped (its caller gone, or the
+/// daemon's async runtime shut down under it) kills the whole group too,
+/// where `kill_on_drop` alone would kill only the program itself.
 ///
 /// It stays in the daemon's session, so it keeps the daemon's controlling
 /// terminal when the daemon has one (leaving the session needs `setsid` in
@@ -289,14 +309,17 @@ pub(crate) async fn run_command<S: Stdout>(
     // The group's id: the child's pid, which stays reserved until the child
     // is reaped, and nothing below reaps it before the group is killed.
     let group = child.id();
+    // Declared after the child, so that a run dropped half way kills the
+    // group before the child is dropped and its id can be given again.
+    let mut unreaped = KillGroupOnDrop(group);
     let run = async {
         let mut out = Vec::new();
         if let Some(pipe) = child.stdout.take() {
-            pipe.take(MAX_OUTPUT_BYTES + 1)
+            pipe.take(S::MAX_BYTES + 1)
                 .read_to_end(&mut out)
                 .await
                 .map_err(RunError::Lost)?;
-            if out.len() as u64 > MAX_OUTPUT_BYTES {
+            if out.len() as u64 > S::MAX_BYTES {
                 return Err(RunError::TooMuchOutput);
             }
         }
@@ -314,10 +337,19 @@ pub(crate) async fn run_command<S: Stdout>(
             return Err(RunError::Timeout);
         }
     };
-    if !status.success() {
-        return Err(RunError::Status(status));
+    // Reaped: what it left in its group is no longer this run's to stop.
+    unreaped.0 = None;
+    S::ended(status, out)
+}
+
+/// Kills the process group led by the process it names as it drops, unless
+/// that was cleared first.
+struct KillGroupOnDrop(Option<u32>);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        kill_group(self.0.take());
     }
-    Ok(S::answer(out))
 }
 
 /// Clears `cmd`'s environment, then sets, in this order, each layer over the

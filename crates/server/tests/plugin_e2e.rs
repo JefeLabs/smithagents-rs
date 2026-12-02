@@ -5,6 +5,8 @@
 //! panics, and the daemon keeps answering.
 //! (b) In process: the GitHub plugin against a fake server on loopback that
 //! serves the plugin's own test fixtures, through the manager and the API.
+//! Its actions' plans name `https://api.github.com`, rewritten to the fake
+//! before the daemon sees them: no request of a test leaves the computer.
 //! (c) An `#[ignore]` smoke test against the real GitHub API.
 
 mod common;
@@ -50,7 +52,7 @@ use smithagents_server::polish::RECORD_SEED_NOTE;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
-use smithagents_server::store::{PluginConfig, Store};
+use smithagents_server::store::{PlanToSend, PluginConfig, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -409,6 +411,9 @@ struct Reply {
     /// When set, the reply is sent only once the gate has a permit, which
     /// it gives back: one permit opens the gate for good.
     gate: Option<Arc<Semaphore>>,
+    /// When set, the body is `{"message": <the request's Authorization>}`,
+    /// as a service that echoes its credential back would answer.
+    echo: bool,
 }
 
 impl Reply {
@@ -418,6 +423,7 @@ impl Reply {
             headers: vec![],
             body,
             gate: None,
+            echo: false,
         }
     }
 
@@ -432,6 +438,7 @@ impl Reply {
             headers: vec![],
             body: body.as_bytes().to_vec(),
             gate: None,
+            echo: false,
         }
     }
 
@@ -440,6 +447,15 @@ impl Reply {
         self.gate = Some(Arc::clone(gate));
         self
     }
+
+    /// `status` with the request's `Authorization` value echoed in its
+    /// `message`.
+    fn echoing(status: u16) -> Reply {
+        Reply {
+            echo: true,
+            ..Reply::status(status, "")
+        }
+    }
 }
 
 /// What the fake saw of one request.
@@ -447,6 +463,9 @@ impl Reply {
 struct Seen {
     target: String,
     authorization: Option<String>,
+    method: String,
+    /// As many bytes as its `Content-Length` says, at most 2 MiB.
+    body: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -455,6 +474,9 @@ struct Routes {
     /// For targets not in `by_target`; else a 404.
     fallback: Option<Reply>,
     seen: Vec<Seen>,
+    /// By method and target, before `by_target`. A write (anything but
+    /// `GET` and `HEAD`) is answered only from here, else a 404.
+    by_method: HashMap<(String, String), Reply>,
 }
 
 /// A minimal HTTP/1.1 server on 127.0.0.1: one request per connection, the
@@ -497,6 +519,23 @@ impl FakeGitHub {
         self.routes.lock().unwrap().seen.clone()
     }
 
+    /// Answers `method` on `target` with `reply`, from now on.
+    fn route_method(&self, method: &str, target: &str, reply: Reply) {
+        self.routes
+            .lock()
+            .unwrap()
+            .by_method
+            .insert((method.into(), target.into()), reply);
+    }
+
+    /// Every write the fake saw: a request neither `GET` nor `HEAD`.
+    fn writes(&self) -> Vec<Seen> {
+        self.seen()
+            .into_iter()
+            .filter(|s| !matches!(s.method.as_str(), "GET" | "HEAD"))
+            .collect()
+    }
+
     /// The GitHub routes the plugin's fixtures describe, for one repository.
     fn serve_fixtures(&self) {
         self.route(
@@ -526,7 +565,30 @@ async fn serve(mut stream: tokio::net::TcpStream, routes: Arc<Mutex<Routes>>) {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    let head = String::from_utf8_lossy(&buf).into_owned();
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(buf.len(), |at| at + 4);
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let method = head.split_whitespace().next().unwrap_or("").to_string();
+    // The body, as long as its `Content-Length` says, at most 2 MiB.
+    let length = head
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0)
+        .min(2 * 1024 * 1024);
+    while buf.len() < head_end + length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = buf[head_end..buf.len().min(head_end + length)].to_vec();
     let mut lines = head.lines();
     let target = lines
         .next()
@@ -540,19 +602,28 @@ async fn serve(mut stream: tokio::net::TcpStream, routes: Arc<Mutex<Routes>>) {
                 .then(|| value.trim().to_string())
         })
         .filter(|v| !v.is_empty());
-    let reply = {
+    let mut reply = {
         let mut routes = routes.lock().unwrap();
         routes.seen.push(Seen {
             target: target.clone(),
-            authorization,
+            authorization: authorization.clone(),
+            method: method.clone(),
+            body,
         });
+        let read = matches!(method.as_str(), "GET" | "HEAD");
         routes
-            .by_target
-            .get(&target)
-            .or(routes.fallback.as_ref())
+            .by_method
+            .get(&(method, target.clone()))
+            .or_else(|| {
+                read.then(|| routes.by_target.get(&target).or(routes.fallback.as_ref()))
+                    .flatten()
+            })
             .cloned()
             .unwrap_or_else(|| Reply::status(404, "{\"message\":\"Not Found\"}"))
     };
+    if reply.echo {
+        reply.body = serde_json::to_vec(&json!({ "message": authorization })).unwrap();
+    }
     if let Some(gate) = &reply.gate {
         // The permit goes back at once.
         drop(gate.acquire().await);
@@ -595,6 +666,55 @@ impl Plugin for AtFake {
             req,
         )
     }
+
+    /// GitHub's plan, its reads made at the fake, and each request it
+    /// plans rewritten to the fake as its reads are: the daemon is shown,
+    /// and sends, the fake's address. A request it could not rewrite would
+    /// reach the real API, which the manifest allows, so it panics instead,
+    /// and the run fails with nothing sent.
+    fn plan_action(
+        &self,
+        host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+    ) -> Result<smithagents_plugin_protocol::ActionPlan, PluginError> {
+        let rewriting = Rewriting {
+            inner: host,
+            base: &self.base,
+        };
+        let mut plan = GitHub.plan_action(&rewriting, req)?;
+        for request in &mut plan.requests {
+            if let Some(rest) = request.url.strip_prefix("https://api.github.com/") {
+                request.url = format!("{}/{rest}", self.base);
+            }
+            assert!(
+                request.url.starts_with(&format!("{}/", self.base)),
+                "a planned request is not to the fake: {}",
+                request.url
+            );
+        }
+        Ok(plan)
+    }
+
+    /// GitHub's completion of the plan as GitHub planned it: each request
+    /// back on `https://api.github.com`.
+    fn complete_action(
+        &self,
+        host: &dyn HostApi,
+        req: smithagents_plugin_protocol::ActionRequest,
+        mut plan: smithagents_plugin_protocol::ActionPlan,
+        responses: Vec<HttpResponse>,
+    ) -> Result<smithagents_plugin_protocol::ActionOutcome, PluginError> {
+        for request in &mut plan.requests {
+            if let Some(rest) = request.url.strip_prefix(&format!("{}/", self.base)) {
+                request.url = format!("https://api.github.com/{rest}");
+            }
+        }
+        let rewriting = Rewriting {
+            inner: host,
+            base: &self.base,
+        };
+        GitHub.complete_action(&rewriting, req, plan, responses)
+    }
 }
 
 struct Rewriting<'a> {
@@ -603,10 +723,19 @@ struct Rewriting<'a> {
 }
 
 impl HostApi for Rewriting<'_> {
+    /// The plugin's own read, made at the fake. A request it could not
+    /// rewrite, and that is not at the fake already (a page's `next`
+    /// link, which the fake gives with its own address), would reach the
+    /// real API, which the manifest allows: it panics instead.
     fn http(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        if let Some(rest) = req.url.strip_prefix("https://api.github.com") {
-            req.url = format!("{}{rest}", self.base);
+        if let Some(rest) = req.url.strip_prefix("https://api.github.com/") {
+            req.url = format!("{}/{rest}", self.base);
         }
+        assert!(
+            req.url.starts_with(&format!("{}/", self.base)),
+            "a plugin's own request is not to the fake: {}",
+            req.url
+        );
         self.inner.http(req)
     }
 
@@ -1931,6 +2060,465 @@ async fn a_password_in_a_remote_reaches_no_answer_event_or_log() {
             "{line}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// (b) GitHub's actions, through the routes, sent to the fake
+
+/// The address of issue 1, and of its comments, as the fake is asked them.
+const ISSUE_1: &str = "/repos/octo-org/widgets/issues/1";
+const ISSUE_1_COMMENTS: &str = "/repos/octo-org/widgets/issues/1/comments";
+const ISSUE_3: &str = "/repos/octo-org/widgets/issues/3";
+const ISSUE_3_COMMENTS: &str = "/repos/octo-org/widgets/issues/3/comments";
+/// The sentence of a run whose plan changed between its approval and its
+/// send, and shows what changed.
+const PLAN_CHANGED: &str =
+    "the plan changed since it was approved; nothing was sent: approve the new plan or cancel";
+
+/// Issue `n` of the repository, as GitHub's `GET` of it answers.
+fn issue_entry(n: u64, state: &str, reason: Option<&str>) -> Reply {
+    Reply::ok(
+        serde_json::to_vec(&json!({
+            "number": n,
+            "html_url": format!("https://github.com/octo-org/widgets/issues/{n}"),
+            "state": state,
+            "state_reason": reason,
+        }))
+        .unwrap(),
+    )
+}
+
+/// A comment with what a body must keep as it is: quotes, backslashes,
+/// line breaks and `</script>`, made 60 KiB long. Plain ASCII, so the
+/// JSON encoder writes it with no character a plan shows changed.
+fn tricky_comment() -> String {
+    let mut text = String::from(
+        "He said \"ship it\" \\ then \\\" twice.\nSecond line\r\n</script><script>alert(1)</script>",
+    );
+    while text.len() < 60 * 1024 {
+        text.push_str(" and more");
+    }
+    text
+}
+
+impl Github {
+    /// The fake's address as a plan shows a request's host:
+    /// `127.0.0.1:<port>`.
+    fn fake_host(&self) -> &str {
+        self.fake.base.strip_prefix("http://").unwrap()
+    }
+
+    /// Starts `action` on the record `id` of `resource`, and answers its one
+    /// run.
+    async fn start_run(&self, action: &str, resource: &str, id: &str, inputs: Value) -> Value {
+        let (status, batch) = self
+            .call(
+                Method::POST,
+                &format!("/v1/plugins/github/actions/{action}/runs"),
+                Some(json!({ "resource": resource, "targets": [id], "inputs": inputs })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{batch}");
+        assert_eq!(batch["runs"].as_array().unwrap().len(), 1, "{batch}");
+        batch["runs"][0].clone()
+    }
+
+    /// Approves `run` naming `digest`.
+    async fn approve_naming(&self, run: &Value, digest: &Value) -> (StatusCode, Value) {
+        let id = run["id"].as_str().unwrap();
+        self.call(
+            Method::POST,
+            &format!("/v1/action-runs/{id}/approve"),
+            Some(json!({ "plan_digest": digest })),
+        )
+        .await
+    }
+
+    /// Approves `run` naming the digest of the plan it shows.
+    async fn approve(&self, run: &Value) -> Value {
+        let (status, approved) = self.approve_naming(run, &run["plan_digest"]).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        approved
+    }
+
+    /// `run` read until it is neither `proposed` nor `running`.
+    async fn until_ended(&self, run: &Value) -> Value {
+        let id = run["id"].as_str().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let now = self.get(&format!("/v1/action-runs/{id}")).await;
+            if !matches!(now["state"].as_str(), Some("proposed" | "running")) {
+                return now;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the run did not end: {now}\nfake saw: {:?}",
+                self.fake.seen()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// How many listings of the repository's issues the fake was asked for.
+    fn issue_listings(&self) -> usize {
+        self.fake
+            .seen()
+            .iter()
+            .filter(|s| {
+                s.method == "GET" && s.target.starts_with("/repos/octo-org/widgets/issues?")
+            })
+            .count()
+    }
+
+    /// The token is in no run of the plugin: every run is read through the
+    /// routes, listed and one by one with its inputs, and so is among the
+    /// answers [`Self::assert_token_nowhere`] reads; and in none as the
+    /// store keeps it. Then [`Self::assert_token_nowhere`].
+    async fn assert_token_in_no_run(&self) {
+        let listed = self.get("/v1/action-runs?plugin=github&limit=200").await;
+        let runs = listed.as_array().unwrap();
+        assert!(!runs.is_empty());
+        for run in runs {
+            let id = run["id"].as_str().unwrap();
+            self.get(&format!("/v1/action-runs/{id}")).await;
+            let stored = self
+                .state
+                .store
+                .action_run(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            // As JSON, where every text is text, and each body the run
+            // would send read as text too (as JSON a body is base64).
+            let mut text = serde_json::to_string(&stored).unwrap();
+            if let Some(PlanToSend::Requests { plan }) = &stored.plan {
+                for request in &plan.requests {
+                    text.push('\n');
+                    text.push_str(&request.url);
+                    let body = request.body.as_deref().unwrap_or_default();
+                    text.push_str(&String::from_utf8_lossy(body));
+                }
+            }
+            assert!(!text.contains(TOKEN), "the token is stored in {text}");
+        }
+        self.assert_token_nowhere();
+    }
+}
+
+/// What a plan shows of its one request.
+fn shown_request(run: &Value) -> &Value {
+    assert_eq!(run["plan"]["kind"], "requests", "{run}");
+    let requests = run["plan"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{run}");
+    &requests[0]
+}
+
+#[tokio::test]
+async fn a_comment_is_proposed_approved_and_posted_once() {
+    let gh = github().await;
+    gh.synced().await;
+    let link = "https://github.com/octo-org/widgets/issues/1#issuecomment-1";
+    gh.fake.route_method(
+        "POST",
+        ISSUE_1_COMMENTS,
+        Reply::status(201, &json!({ "id": 1, "html_url": link }).to_string()),
+    );
+    let text = tricky_comment();
+    let sent = serde_json::to_vec(&json!({ "body": text })).unwrap();
+
+    let run = gh
+        .start_run(
+            "comment",
+            "issue",
+            &format!("{REPO_ID}#1"),
+            json!({ "body": text }),
+        )
+        .await;
+    assert_eq!(
+        (&run["state"], &run["awaits_decision"]),
+        (&json!("proposed"), &json!(true)),
+        "{run}"
+    );
+    assert_eq!(run["plan"]["summary"], "Comment on #1 in octo-org/widgets");
+    assert_eq!(
+        run["plan"]["details"],
+        json!(["Posted as the account of the GitHub sign-in."])
+    );
+    // Before anything is approved: the request shown goes to the fake, not
+    // to GitHub, and names the credential by its key.
+    let shown = shown_request(&run);
+    assert_eq!(shown["host"], gh.fake_host(), "{shown}");
+    assert_eq!(
+        (&shown["method"], &shown["path"]),
+        (&json!("POST"), &json!(ISSUE_1_COMMENTS))
+    );
+    assert_eq!(
+        shown["credential"],
+        json!({ "header": "Authorization", "secrets": ["token"] })
+    );
+    assert!(shown["headers"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(["Content-Type", "application/json"])));
+    // The body shown is the body sent: its first 8 KiB and its whole size.
+    assert_eq!(shown["body"]["size"], json!(sent.len()));
+    assert_eq!(
+        shown["body"]["text"],
+        json!(std::str::from_utf8(&sent[..8 * 1024]).unwrap())
+    );
+    assert_eq!(shown["hidden_characters"], false);
+    assert!(
+        gh.fake.writes().is_empty(),
+        "nothing is sent before approval"
+    );
+
+    let listings = gh.issue_listings();
+    gh.approve(&run).await;
+    let ended = gh.until_ended(&run).await;
+    assert_eq!(ended["state"], "done", "{ended}");
+    assert_eq!(
+        ended["outcome"],
+        json!({ "message": "Commented on #1", "url": link })
+    );
+    assert_eq!(ended["requests_sent"], 1);
+    // Posted once, byte for byte as the owner's input says, with the token.
+    let writes = gh.fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (writes[0].method.as_str(), writes[0].target.as_str()),
+        ("POST", ISSUE_1_COMMENTS)
+    );
+    assert!(writes[0].body == sent, "the body is not the one shown");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&writes[0].body).unwrap(),
+        json!({ "body": text })
+    );
+    assert_eq!(writes[0].authorization.as_deref(), Some(bearer().as_str()));
+    // The issue listing ran again.
+    let deadline = Instant::now() + PATIENCE;
+    while gh.issue_listings() == listings {
+        assert!(Instant::now() < deadline, "no sync of the issues followed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Approved again, after its answer was lost: nothing more.
+    let (status, again) = gh.approve_naming(&run, &run["plan_digest"]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(gh.fake.writes().len(), 1);
+    gh.assert_token_in_no_run().await;
+}
+
+#[tokio::test]
+async fn an_issue_closed_meanwhile_is_a_conflict_and_nothing_is_sent() {
+    let gh = github().await;
+    gh.synced().await;
+    gh.fake
+        .route_method("GET", ISSUE_1, issue_entry(1, "open", None));
+    gh.fake.route_method(
+        "PATCH",
+        ISSUE_1,
+        issue_entry(1, "closed", Some("completed")),
+    );
+    let run = gh
+        .start_run(
+            "set_state",
+            "issue",
+            &format!("{REPO_ID}#1"),
+            json!({ "state": "completed" }),
+        )
+        .await;
+    assert_eq!(run["state"], "proposed", "{run}");
+    assert_eq!(
+        run["plan"]["summary"],
+        "Close #1 in octo-org/widgets as completed"
+    );
+    assert_eq!(run["plan"]["details"], json!(["#1 is open now."]));
+    let shown = shown_request(&run);
+    assert_eq!(shown["host"], gh.fake_host(), "{shown}");
+    assert_eq!(
+        (&shown["method"], &shown["path"]),
+        (&json!("PATCH"), &json!(ISSUE_1))
+    );
+
+    // Closed as not planned on GitHub before the owner approves.
+    gh.fake.route_method(
+        "GET",
+        ISSUE_1,
+        issue_entry(1, "closed", Some("not_planned")),
+    );
+    gh.approve(&run).await;
+    let ended = gh.until_ended(&run).await;
+    assert_eq!(
+        (&ended["state"], &ended["awaits_decision"], &ended["error"]),
+        (&json!("conflict"), &json!(true), &json!(PLAN_CHANGED)),
+        "{ended}"
+    );
+    assert_eq!(ended["requests_sent"], 0);
+    assert_ne!(ended["plan_digest"], run["plan_digest"], "a new plan");
+    // The conflict shows the new plan: the same request to the same place,
+    // and the one line that says what changed.
+    assert_eq!(
+        ended["plan"]["summary"],
+        "Close #1 in octo-org/widgets as completed"
+    );
+    assert_eq!(
+        ended["plan"]["details"],
+        json!(["#1 is closed as not planned now."])
+    );
+    let new = shown_request(&ended);
+    assert_eq!(new, shown_request(&run), "the request itself is the same");
+    assert_eq!(new["host"], gh.fake_host(), "{new}");
+    assert_eq!(
+        (&new["method"], &new["path"], &new["body"]["text"]),
+        (
+            &json!("PATCH"),
+            &json!(ISSUE_1),
+            &json!(r#"{"state":"closed","state_reason":"completed"}"#)
+        )
+    );
+    // The issue was read at the proposal and again at the approval; nothing
+    // was written.
+    let reads = gh
+        .fake
+        .seen()
+        .iter()
+        .filter(|s| s.method == "GET" && s.target == ISSUE_1)
+        .count();
+    assert_eq!(reads, 2);
+    assert!(gh.fake.writes().is_empty(), "{:?}", gh.fake.writes());
+    // The plan first shown approves nothing now.
+    let (status, stale) = gh.approve_naming(&ended, &run["plan_digest"]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"], "plan_changed");
+    assert!(gh.fake.writes().is_empty());
+
+    // The new plan approved by its own digest: exactly one PATCH, of the
+    // plan shown, and the run is done.
+    gh.approve(&ended).await;
+    let done = gh.until_ended(&ended).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(
+        (&done["requests_sent"], &done["outcome"]["message"]),
+        (&json!(1), &json!("Closed #1 as completed"))
+    );
+    let writes = gh.fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (writes[0].method.as_str(), writes[0].target.as_str()),
+        ("PATCH", ISSUE_1)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&writes[0].body).unwrap(),
+        json!({"state": "closed", "state_reason": "completed"})
+    );
+    assert_eq!(writes[0].authorization.as_deref(), Some(bearer().as_str()));
+    // Approved once more, after its answer was lost: nothing more.
+    let (status, again) = gh.approve_naming(&done, &ended["plan_digest"]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(gh.fake.writes().len(), 1);
+    gh.assert_token_in_no_run().await;
+}
+
+#[tokio::test]
+async fn an_issue_closed_meanwhile_as_asked_is_refused_and_nothing_is_sent() {
+    let gh = github().await;
+    gh.synced().await;
+    gh.fake
+        .route_method("GET", ISSUE_1, issue_entry(1, "open", None));
+    gh.fake.route_method(
+        "PATCH",
+        ISSUE_1,
+        issue_entry(1, "closed", Some("completed")),
+    );
+    let run = gh
+        .start_run(
+            "set_state",
+            "issue",
+            &format!("{REPO_ID}#1"),
+            json!({ "state": "completed" }),
+        )
+        .await;
+    assert_eq!(shown_request(&run)["host"], gh.fake_host());
+    gh.fake
+        .route_method("GET", ISSUE_1, issue_entry(1, "closed", Some("completed")));
+    gh.approve(&run).await;
+    let ended = gh.until_ended(&run).await;
+    assert_eq!(
+        (&ended["state"], &ended["error"]),
+        (
+            &json!("refused"),
+            &json!("#1 is already closed as completed")
+        ),
+        "{ended}"
+    );
+    assert_eq!(ended["requests_sent"], 0);
+    assert!(gh.fake.writes().is_empty(), "{:?}", gh.fake.writes());
+}
+
+#[tokio::test]
+async fn the_token_is_in_no_answer_event_or_log_of_a_run() {
+    let gh = github().await;
+    gh.synced().await;
+    // A comment posted; a comment refused by an answer that echoes the
+    // request's credential; an issue closed.
+    gh.fake.route_method(
+        "POST",
+        ISSUE_1_COMMENTS,
+        Reply::status(
+            201,
+            &json!({ "html_url": "https://github.com/octo-org/widgets/issues/1#issuecomment-1" })
+                .to_string(),
+        ),
+    );
+    gh.fake
+        .route_method("POST", ISSUE_3_COMMENTS, Reply::echoing(422));
+    gh.fake
+        .route_method("GET", ISSUE_3, issue_entry(3, "open", None));
+    gh.fake.route_method(
+        "PATCH",
+        ISSUE_3,
+        issue_entry(3, "closed", Some("not_planned")),
+    );
+    let runs = [
+        ("comment", "#1", json!({ "body": "Looks right." })),
+        ("comment", "#3", json!({ "body": "Not yet." })),
+        ("set_state", "#3", json!({ "state": "not_planned" })),
+    ];
+    let mut ended = Vec::new();
+    for (action, number, inputs) in runs {
+        let run = gh
+            .start_run(action, "issue", &format!("{REPO_ID}{number}"), inputs)
+            .await;
+        assert_eq!(shown_request(&run)["host"], gh.fake_host(), "{run}");
+        gh.approve(&run).await;
+        ended.push(gh.until_ended(&run).await);
+    }
+    let outcomes: Vec<(&Value, &Value, &Value)> = ended
+        .iter()
+        .map(|run| (&run["state"], &run["outcome"]["message"], &run["error"]))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (&json!("done"), &json!("Commented on #1"), &Value::Null),
+            (
+                &json!("refused"),
+                &Value::Null,
+                &json!("GitHub refused: [secret]; its request had been handed to the service")
+            ),
+            (
+                &json!("done"),
+                &json!("Closed #3 as not planned"),
+                &Value::Null
+            ),
+        ]
+    );
+    // The token went to the fake, every time, and came back once.
+    let writes = gh.fake.writes();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    assert!(writes
+        .iter()
+        .all(|w| w.authorization.as_deref() == Some(bearer().as_str())));
+    gh.assert_token_in_no_run().await;
 }
 
 // ---------------------------------------------------------------------------

@@ -433,12 +433,15 @@ async fn run(
     // up to 30 minutes, asked for by a script with no app connected, would
     // be dropped in its middle.
     let running_submissions = state.feedback.clone();
+    // An approved action run is carried out whether a client waits or not.
+    let running_actions = plugins.clone();
     let installs = plugins.clone();
     let idle = opts.idle_exit.then(|| {
         IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
             service.running_agent_count()
                 + running_submissions.running_submissions()
                 + limits.waiting()
+                + running_actions.busy_runs()
                 + usize::from(installs.installing())
         })
     });
@@ -599,6 +602,7 @@ async fn start_plugins(
     // reads and runs nothing until a secret is asked for.
     let cfg = ManagerConfig {
         commands,
+        home: Some(paths.home.clone()),
         mise,
         ..ManagerConfig::default()
     };

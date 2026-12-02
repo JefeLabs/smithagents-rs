@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use smithagents_plugin_host::{CallError, CallPurpose, DylibRuntime, LoadError, PluginRuntime};
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{
+    ActionPlan, ActionRequest, HostMode, Manifest, SyncPage, SyncRequest,
+};
 use smithagents_plugins_tool::{pack_fixtures_once, BuiltinScratch};
 
 use common::{fixture_services, TestServer};
@@ -110,4 +112,76 @@ fn a_missing_library_is_a_dylib_load_error() {
         Err(other) => panic!("expected LoadError::Dylib, got {other:?}"),
         Ok(_) => panic!("a missing file was loaded"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_then_every_call_is_refused() {
+    let server = TestServer::start().await;
+    let (_plugins, library) = library();
+    let runtime = DylibRuntime::load(&library, Duration::from_millis(200)).unwrap();
+    // The suite ends with a plan that times out, which stops the runtime as
+    // a sync's timeout does.
+    common::conformance::actions(&runtime, &server).await;
+
+    let stopped = CallError::Crashed {
+        message: "plugin stopped after a call timed out; restart the daemon".into(),
+    };
+    assert_eq!(
+        call(&runtime, "items", json!({})).await,
+        Err(stopped.clone())
+    );
+    let req = ActionRequest {
+        action: "note".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({ "url": server.url("/ok") }),
+    };
+    let plan_call = fixture_services().begin_call(CallPurpose::Plan);
+    assert_eq!(runtime.plan_action(plan_call, req).await, Err(stopped));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_or_a_completion_answered_with_another_calls_reply_breaks_the_contract() {
+    // `wrong-reply` answers either action call with a sync's reply.
+    let (_plugins, library) = library();
+    let runtime = DylibRuntime::load(&library, Duration::from_secs(10)).unwrap();
+    let req = ActionRequest {
+        action: "wrong-reply".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({}),
+    };
+    let plan_call = fixture_services().begin_call(CallPurpose::Plan);
+    assert_eq!(
+        runtime.plan_action(plan_call, req.clone()).await,
+        Err(CallError::Contract {
+            message: "the plugin answered a plan with another call's reply".into()
+        })
+    );
+    let plan = ActionPlan {
+        summary: "Add a note".into(),
+        details: Vec::new(),
+        requests: Vec::new(),
+        source_version: None,
+    };
+    let complete_call = fixture_services().begin_call(CallPurpose::Complete);
+    assert_eq!(
+        runtime
+            .complete_action(complete_call, req, plan, Vec::new())
+            .await,
+        Err(CallError::Contract {
+            message: "the plugin answered a completion with another call's reply".into()
+        })
+    );
+    // The runtime still serves the next call.
+    assert_eq!(
+        call(&runtime, "items", json!({}))
+            .await
+            .unwrap()
+            .upserts
+            .len(),
+        2
+    );
 }

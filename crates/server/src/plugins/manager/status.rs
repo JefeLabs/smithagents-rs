@@ -1,21 +1,20 @@
 //! What the API and events say about a plugin: its state, and what it
-//! declares (tools, icons, views, typed fields), in the wire types of
-//! `smithagents_core::plugin`.
+//! declares (tools, icons, views, typed fields, actions), in the wire types
+//! of `smithagents_core::plugin` and `smithagents_core::action`.
 
+use smithagents_core::action::{ActionInfo, AppliesToInfo, InputInfo, MAX_MESSAGE_BYTES};
 use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, MissingCommand, PluginState, PluginStatus,
     ResourceStatus, RoleInfo, ShapeInfo, SortInfo, ToolInfo, ViewInfo, Vocabulary,
 };
 use smithagents_plugin_protocol::text::{line, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    Category, EnumValue, FieldDecl, Manifest, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
+    ActionDecl, Category, EnumValue, FieldDecl, InputDecl, Manifest, ResourceDecl, Role, Shape,
+    SortDecl, Tone, ViewDecl,
 };
 
 use super::{commands, Inner, Live, Managed, Problem, ShownIcon, UNREADABLE_STATE};
 use crate::plugins::{settings, Origin};
-
-/// Messages shown to users are at most this long.
-const MAX_MESSAGE_BYTES: usize = 1024;
 
 /// Text from a plugin, a guest or an error, made fit for an API response, an
 /// event or a log: one [`line`], each hidden character
@@ -212,6 +211,7 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         not_honoured: plugin.not_honoured.clone(),
         provides: provides(manifest),
         state,
+        actions: manifest.actions.iter().map(action_info).collect(),
     }
 }
 
@@ -374,6 +374,34 @@ pub(super) fn vocabulary() -> Vocabulary {
             .iter()
             .map(|tone| tone.name().to_owned())
             .collect(),
+    }
+}
+
+/// An action as a status and the catalog show it: what the manifest
+/// declares, without how it is fulfilled.
+fn action_info(a: &ActionDecl) -> ActionInfo {
+    ActionInfo {
+        id: a.id.clone(),
+        label: a.label.clone(),
+        effect: a.effect.name().to_owned(),
+        applies_to: a.applies_to.as_ref().map(|to| AppliesToInfo {
+            resources: to.resources.clone(),
+            scope: to.scope.name().to_owned(),
+        }),
+        inputs: a.inputs.iter().map(input_info).collect(),
+    }
+}
+
+/// An action's input; an `enum` input's values as a field's are shown.
+fn input_info(i: &InputDecl) -> InputInfo {
+    InputInfo {
+        key: i.key.clone(),
+        label: i.label.clone(),
+        ty: i.ty.name().to_owned(),
+        multiline: i.multiline,
+        required: i.required,
+        values: i.values.iter().map(enum_value_info).collect(),
+        options_from: i.options_from.as_ref().map(|o| o.resource.clone()),
     }
 }
 

@@ -70,6 +70,14 @@ id_type!(
     /// Identifies one feedback submission; made by the app.
     SubmissionId
 );
+id_type!(
+    /// Identifies one run of a plugin's action.
+    ActionRunId
+);
+id_type!(
+    /// Identifies the runs one start of an action made.
+    ActionBatchId
+);
 
 #[cfg(test)]
 mod tests {

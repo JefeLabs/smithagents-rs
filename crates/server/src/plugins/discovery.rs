@@ -38,6 +38,10 @@ use super::embedded::embedded_ids;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger manifests are refused.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+/// Discovery's reason for an installed plugin one of whose actions is bound
+/// to a command: the daemon runs only a built-in plugin's commands.
+const INSTALLED_COMMAND_ACTION: &str =
+    "an installed plugin's action cannot be fulfilled by a command";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -317,6 +321,9 @@ fn check_dir(
     }
     if origin == Origin::Installed && manifest.provides.agent.is_some() {
         return Err(INSTALLED_AGENT_PROVIDER.into());
+    }
+    if origin == Origin::Installed && manifest.actions.iter().any(|a| a.command.is_some()) {
+        return Err(INSTALLED_COMMAND_ACTION.into());
     }
     let (entry_path, entry_id) = check_entry(dir, &manifest, origin)?;
     let (icons, notes) = load_icons(dir, &manifest);
@@ -611,6 +618,8 @@ fn trust(meta: &fs::Metadata, what: &str) -> Result<(), String> {
 /// is not built in, and re-checks the directory and entry file it is about
 /// to load, since time has passed since `discover`. Without an `engine` only
 /// native plugins can load.
+/// A WebAssembly plugin is bound to the world its manifest's `contract`
+/// names: from contract 2 on, it plans actions too.
 pub async fn load_runtime(
     d: &Discovered,
     engine: Option<&WasmEngine>,
@@ -627,6 +636,12 @@ pub async fn load_runtime(
             let engine = engine.ok_or_else(|| LoadError::Refused {
                 message: "the WebAssembly engine could not start".into(),
             })?;
+            if d.manifest.contract >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
+                return Ok(Arc::new(
+                    WasmRuntime::load_with_actions(engine, &d.entry_path, WasmLimits::default())
+                        .await?,
+                ));
+            }
             Ok(Arc::new(
                 WasmRuntime::load(engine, &d.entry_path, WasmLimits::default()).await?,
             ))
