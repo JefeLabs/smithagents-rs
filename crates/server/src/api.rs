@@ -2710,6 +2710,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             closed_at: None,
             intent_id: None,
+            program: smithagents_core::agent::AgentProgram::ClaudeCode,
         };
         Event {
             seq: 1,

@@ -445,6 +445,7 @@ mod tests {
             last_start_error: None,
             base_branch: None,
             origin: None,
+            program: None,
         }
     }
 

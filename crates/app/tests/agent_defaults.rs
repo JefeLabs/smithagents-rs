@@ -388,6 +388,7 @@ fn choosing_a_queue_limit_keeps_the_limits(cx: &mut TestAppContext) {
         Some(AgentDefaults {
             queue_limit: None,
             limits: limits.clone(),
+            ..AgentDefaults::default()
         }),
         None,
     );
@@ -397,6 +398,7 @@ fn choosing_a_queue_limit_keeps_the_limits(cx: &mut TestAppContext) {
         [IntentCall::SetDefaults(AgentDefaults {
             queue_limit: Some(4),
             limits,
+            ..AgentDefaults::default()
         })]
     );
 }
@@ -593,6 +595,7 @@ fn one_change_is_in_flight_for_the_record_across_both_sections(cx: &mut TestAppC
             cpu_max_percent: Some(80),
             ..Limits::default()
         },
+        ..AgentDefaults::default()
     };
     assert_eq!(calls(&opened)[1..], [IntentCall::SetDefaults(sent.clone())]);
     store(cx, &opened, sent);
@@ -685,6 +688,7 @@ fn a_stored_value_not_offered_shows_as_it_is(cx: &mut TestAppContext) {
             tokens_per_week: Some(50_000_000),
             ..Limits::default()
         },
+        ..AgentDefaults::default()
     };
     let opened = open(cx, Some(defaults), None);
     let window = opened.window;
@@ -732,6 +736,7 @@ fn choosing_a_limit_sends_the_whole_record_with_one_value_changed(cx: &mut TestA
             tokens_per_week: Some(50_000_000),
             ..Limits::default()
         },
+        ..AgentDefaults::default()
     };
     let opened = open(cx, Some(stored.clone()), None);
     let window = opened.window;
@@ -745,6 +750,7 @@ fn choosing_a_limit_sends_the_whole_record_with_one_value_changed(cx: &mut TestA
             tokens_per_week: Some(50_000_000),
             ..Limits::default()
         },
+        ..AgentDefaults::default()
     };
     assert_eq!(calls(&opened), [IntentCall::SetDefaults(sent.clone())]);
     // Nothing changes until the daemon answers, and nothing else can be
@@ -921,6 +927,7 @@ fn the_now_block_draws_the_status_while_connected(cx: &mut TestAppContext) {
             tokens_per_day: Some(5_000_000),
             ..Limits::default()
         },
+        ..AgentDefaults::default()
     };
     let opened = open(cx, Some(defaults.clone()), Some(example()));
     let window = opened.window;

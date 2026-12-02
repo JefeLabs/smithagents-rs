@@ -1330,6 +1330,7 @@ async fn a_polish_pass_runs_while_the_queue_is_held() {
                 memory_min_free_gb: Some(4),
                 ..Limits::default()
             },
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1374,6 +1375,7 @@ async fn send_with_every_limit_off_reads_nothing_of_the_limits() {
                 tokens_per_day: Some(5_000_000),
                 ..Limits::default()
             },
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -4081,6 +4083,7 @@ mod agent_env {
                 last_start_error: None,
                 base_branch: None,
                 origin: None,
+                program: None,
             };
             let first = IntentVersion {
                 intent_id: intent.id,

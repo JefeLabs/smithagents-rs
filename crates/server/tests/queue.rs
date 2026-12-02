@@ -12,7 +12,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo, Role};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo, Role,
+};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, ItemId};
 use smithagents_core::intent::{
@@ -375,6 +377,7 @@ impl Fx {
             last_start_error: None,
             base_branch: None,
             origin: None,
+            program: None,
         };
         let first = IntentVersion {
             intent_id: intent.id,
@@ -402,6 +405,7 @@ impl Fx {
                     intent_id: Some(intent.id),
                     system_prompt_append: None,
                     base: None,
+                    program: AgentProgram::ClaudeCode,
                 },
             )
             .await
@@ -1621,6 +1625,7 @@ impl Fx {
             .set_agent_defaults(AgentDefaults {
                 queue_limit: None,
                 limits,
+                ..AgentDefaults::default()
             })
             .await
             .unwrap();
@@ -1868,6 +1873,7 @@ async fn a_repository_short_of_disk_holds_its_own_intents_and_takes_no_slot() {
                 disk_min_free_gb: Some(10),
                 ..Limits::default()
             },
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();

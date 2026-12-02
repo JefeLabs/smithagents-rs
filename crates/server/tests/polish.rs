@@ -48,6 +48,7 @@ fn intent_with_seed(seed: &str) -> Intent {
         last_start_error: None,
         base_branch: None,
         origin: None,
+        program: None,
     }
 }
 

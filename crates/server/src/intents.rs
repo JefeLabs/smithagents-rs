@@ -74,7 +74,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
-use smithagents_core::agent::{AgentState, Repo};
+use smithagents_core::agent::{AgentProgram, AgentState, Repo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
@@ -657,6 +657,7 @@ impl IntentService {
             last_start_error: None,
             base_branch,
             origin,
+            program: None,
         };
         let first = IntentVersion {
             intent_id: id,
@@ -1097,6 +1098,7 @@ impl IntentService {
         let AgentDefaults {
             queue_limit: limit,
             limits,
+            ..
         } = self.agent_defaults().await?;
         let mut held = self.held_folders().await?;
         let free = queue::next_startable(queued, resolved, running, limit, &held);
@@ -1328,6 +1330,7 @@ impl IntentService {
             intent_id: Some(intent.id),
             system_prompt_append: Some(brief.system_append.clone()),
             base: base.clone(),
+            program: AgentProgram::ClaudeCode,
         };
         let created = if in_place {
             agents.create_agent_with(repo.id, options(None)).await
@@ -1538,9 +1541,12 @@ impl IntentService {
                 )));
             }
             let limits = defaults.limits.validated().map_err(IntentError::Invalid)?;
+            // The program and each program's model and effort: as given.
             let defaults = AgentDefaults {
                 queue_limit,
                 limits,
+                program: defaults.program,
+                programs: defaults.programs,
             };
             svc.inner
                 .store
@@ -1913,6 +1919,8 @@ pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults
     Ok(AgentDefaults {
         queue_limit: stored.queue_limit.filter(|&n| n > 0),
         limits: stored.limits.without_zeros(),
+        program: stored.program,
+        programs: stored.programs,
     })
 }
 

@@ -168,6 +168,7 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
             .as_deref()
             .map(parse_id)
             .transpose()?,
+        program: enum_from_str(r.try_get("program")?)?,
     })
 }
 
@@ -201,7 +202,17 @@ fn intent_from_row(r: &SqliteRow, warned: &UnreadableOrigins) -> Result<Intent, 
         last_start_error: r.try_get("last_start_error")?,
         base_branch: r.try_get("base_branch")?,
         origin: origin_from_column(id, r.try_get("origin_json")?, warned),
+        program: r
+            .try_get::<Option<String>, _>("program")?
+            .as_deref()
+            .map(enum_from_str)
+            .transpose()?,
     })
+}
+
+/// `intents.program`: the program's wire word, `NULL` for the default program.
+fn program_column(intent: &Intent) -> Result<Option<String>, StoreError> {
+    intent.program.as_ref().map(enum_to_str).transpose()
 }
 
 /// `intents.origin_json`: the JSON of `IntentOrigin`, `NULL` for none. A
@@ -376,7 +387,7 @@ async fn update_intent(
         "UPDATE intents SET repo_id = ?, slug = ?, state = ?, phase_json = ?, \
          seed_json = ?, content_json = ?, agent_id = ?, created_at = ?, updated_at = ?, \
          queued_at = ?, sent_at = ?, resolved_at = ?, last_start_error = ?, \
-         base_branch = ?, origin_json = COALESCE(?, origin_json) WHERE id = ?",
+         base_branch = ?, origin_json = COALESCE(?, origin_json), program = ? WHERE id = ?",
     )
     .bind(intent.repo_id.to_string())
     .bind(&intent.slug)
@@ -393,6 +404,7 @@ async fn update_intent(
     .bind(intent.last_start_error.as_deref())
     .bind(intent.base_branch.as_deref())
     .bind(origin_json(intent)?)
+    .bind(program_column(intent)?)
     .bind(intent.id.to_string())
     .execute(conn)
     .await
@@ -520,8 +532,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
-             harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append, \
+             program) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id.to_string())
         .bind(&agent.name)
@@ -535,6 +548,7 @@ impl Store {
         .bind(agent.closed_at.map(ts))
         .bind(agent.intent_id.map(|i| i.to_string()))
         .bind(system_prompt_append)
+        .bind(enum_to_str(&agent.program)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -679,8 +693,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
              content_json, agent_id, created_at, updated_at, queued_at, sent_at, \
-             resolved_at, last_start_error, base_branch, origin_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             resolved_at, last_start_error, base_branch, origin_json, program) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(intent.id.to_string())
         .bind(intent.repo_id.to_string())
@@ -698,6 +712,7 @@ impl Store {
         .bind(intent.last_start_error.as_deref())
         .bind(intent.base_branch.as_deref())
         .bind(origin_json(intent)?)
+        .bind(program_column(intent)?)
         .execute(&mut *tx)
         .await
         .map_err(map_intent_conflict)?;
@@ -2394,6 +2409,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithagents_core::agent::AgentProgram;
     use smithagents_core::intent::AgentDefaults;
     use smithagents_core::limits::{Limits, PlanStatus};
     use smithagents_core::palette::palette;
@@ -2426,6 +2442,7 @@ mod tests {
             created_at: Utc::now(),
             closed_at: None,
             intent_id: None,
+            program: AgentProgram::ClaudeCode,
         }
     }
 
@@ -2721,6 +2738,7 @@ mod tests {
             last_start_error: Some("boom".into()),
             base_branch: None,
             origin: None,
+            program: None,
         }
     }
 
@@ -3081,6 +3099,131 @@ mod tests {
         assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
     }
 
+    /// A repository's row as a build before migration 0010 wrote it.
+    async fn insert_repo_as_before(pool: &SqlitePool, r: &Repo) {
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(r.id.to_string())
+            .bind(r.path.to_string_lossy().into_owned())
+            .bind(source_control_json(r.source_control.as_ref()).unwrap())
+            .bind(ts(r.created_at))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// An agent's row as a build before migration 0010 wrote it: no `program`.
+    async fn insert_agent_as_before(pool: &SqlitePool, a: &Agent) {
+        sqlx::query(
+            "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
+             harness_session_id, state, created_at, closed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(a.id.to_string())
+        .bind(&a.name)
+        .bind(serde_json::to_string(&a.color).unwrap())
+        .bind(a.repo_id.to_string())
+        .bind(a.worktree_path.to_string_lossy().into_owned())
+        .bind(a.branch.as_deref())
+        .bind(a.harness_session_id.as_deref())
+        .bind(enum_to_str(&a.state).unwrap())
+        .bind(ts(a.created_at))
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An intent's row as a build before migration 0010 wrote it: no `program`.
+    async fn insert_intent_as_before(pool: &SqlitePool, intent: &Intent) {
+        sqlx::query(
+            "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+             content_json, agent_id, created_at, updated_at, queued_at, sent_at, \
+             resolved_at, last_start_error, base_branch, origin_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(intent.id.to_string())
+        .bind(intent.repo_id.to_string())
+        .bind(&intent.slug)
+        .bind(enum_to_str(&intent.state).unwrap())
+        .bind(serde_json::to_string(&intent.phase).unwrap())
+        .bind(serde_json::to_string(&intent.seed).unwrap())
+        .bind(serde_json::to_string(&intent.content).unwrap())
+        .bind(intent.agent_id.map(|a| a.to_string()))
+        .bind(ts(intent.created_at))
+        .bind(ts(intent.updated_at))
+        .bind(intent.queued_at.map(ts))
+        .bind(intent.sent_at.map(ts))
+        .bind(intent.resolved_at.map(ts))
+        .bind(intent.last_start_error.as_deref())
+        .bind(intent.base_branch.as_deref())
+        .bind(origin_json(intent).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn agents_and_intents_made_before_0010_are_claude_code_s_and_the_default_program_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0010.db");
+        let r = repo("/repos/before");
+        let a = agent(r.id, "Before");
+        let i = intent(r.id, "before");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &a).await;
+            insert_intent_as_before(&pool, &i).await;
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(
+            store.get_agent(a.id).await.unwrap().unwrap().program,
+            AgentProgram::ClaudeCode
+        );
+        assert_eq!(store.get_intent(i.id).await.unwrap().unwrap().program, None);
+        // A new agent of another program, and an intent that names one, read back.
+        let mut codex = agent(r.id, "Codex agent");
+        codex.program = AgentProgram::Codex;
+        store.insert_agent(&codex).await.unwrap();
+        assert_eq!(
+            store.get_agent(codex.id).await.unwrap().unwrap().program,
+            AgentProgram::Codex
+        );
+        let mut named = store.get_intent(i.id).await.unwrap().unwrap();
+        named.program = Some(AgentProgram::Agy);
+        store.save_intent(&named).await.unwrap();
+        assert_eq!(
+            store.get_intent(i.id).await.unwrap().unwrap().program,
+            Some(AgentProgram::Agy)
+        );
+        // An intent that names a program when it is made reads back too.
+        let mut made = intent(r.id, "made-for-codex");
+        made.program = Some(AgentProgram::Codex);
+        store
+            .insert_intent(&made, &version(&made, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_intent(made.id).await.unwrap().unwrap().program,
+            Some(AgentProgram::Codex)
+        );
+    }
+
     fn t(s: &str) -> DateTime<Utc> {
         parse_ts(s).unwrap()
     }
@@ -3377,7 +3520,8 @@ mod tests {
             d,
             AgentDefaults {
                 queue_limit: Some(3),
-                limits: Limits::default()
+                limits: Limits::default(),
+                ..AgentDefaults::default()
             }
         );
         let (t0, t1) = (t("2026-11-28T00:00:00Z"), t("2026-11-29T00:00:00Z"));

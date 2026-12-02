@@ -29,8 +29,8 @@ use chrono::Utc;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use smithagents_core::agent::{
-    next_agent_name, next_color, AddSourceControl, Agent, AgentState, ChatMessage, Repo, Role,
-    SourceControl, PLANETS,
+    next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
+    Repo, Role, SourceControl, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
@@ -215,6 +215,9 @@ pub struct CreateAgentOptions {
     /// fetched); `None`: the repository's default branch. The caller checks
     /// the name first.
     pub base: Option<String>,
+    /// The agent program the agent runs as, for its whole life; the default
+    /// is Claude Code.
+    pub program: AgentProgram,
 }
 
 /// What an agent is reserved for.
@@ -726,6 +729,7 @@ impl AgentService {
             created_at: Utc::now(),
             closed_at: None,
             intent_id: opts.intent_id,
+            program: opts.program,
         };
         let inserted = store
             .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
@@ -1664,6 +1668,7 @@ mod tests {
                     intent_id: Some(intent_id),
                     system_prompt_append: Some("do the thing".into()),
                     base: None,
+                    program: AgentProgram::ClaudeCode,
                 },
             )
             .await
@@ -1728,6 +1733,7 @@ mod tests {
                     intent_id: Some(IntentId::new()),
                     system_prompt_append: Some("x".into()),
                     base: None,
+                    program: AgentProgram::ClaudeCode,
                 },
             )
             .await
@@ -2068,6 +2074,7 @@ mod tests {
                 }
                 .into()
             }),
+            program: None,
         }
     }
 
@@ -2187,6 +2194,7 @@ mod tests {
             intent_id: Some(IntentId::new()),
             system_prompt_append: Some("x".into()),
             base: None,
+            program: AgentProgram::ClaudeCode,
         };
         fx.store.refuse_new_agents(true).await;
 

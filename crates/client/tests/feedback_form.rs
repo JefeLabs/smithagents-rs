@@ -352,6 +352,7 @@ fn idea_intent() -> smithagents_core::intent::Intent {
             }
             .into(),
         ),
+        program: None,
     }
 }
 

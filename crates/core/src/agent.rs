@@ -89,12 +89,84 @@ pub struct Agent {
     /// The intent this agent was started for, if any.
     #[serde(default)]
     pub intent_id: Option<IntentId>,
+    /// The agent program that runs this agent, for its whole life. A record
+    /// without it (made before programs were data) is a Claude Code agent.
+    #[serde(default)]
+    pub program: AgentProgram,
 }
 
 impl Agent {
     /// Whether the agent works in its repository's own folder, on no branch.
     pub fn works_in_place(&self) -> bool {
         self.branch.is_none()
+    }
+}
+
+/// An agent program: what an agent runs as.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProgram {
+    #[default]
+    ClaudeCode,
+    Agy,
+    Codex,
+}
+
+impl AgentProgram {
+    /// Every program, in the order they are listed.
+    pub const ALL: [AgentProgram; 3] = [
+        AgentProgram::ClaudeCode,
+        AgentProgram::Agy,
+        AgentProgram::Codex,
+    ];
+
+    /// "Claude Code", "agy", "Codex": every text a person reads; equal to its plugin's `name`.
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentProgram::ClaudeCode => "Claude Code",
+            AgentProgram::Agy => "agy",
+            AgentProgram::Codex => "Codex",
+        }
+    }
+
+    /// "claude_code", "agy", "codex": the adapter a binding names, and the wire word.
+    pub fn adapter(self) -> &'static str {
+        match self {
+            AgentProgram::ClaudeCode => "claude_code",
+            AgentProgram::Agy => "agy",
+            AgentProgram::Codex => "codex",
+        }
+    }
+
+    /// The program whose adapter is `adapter`, matched exactly.
+    pub fn from_adapter(adapter: &str) -> Option<AgentProgram> {
+        Self::ALL.into_iter().find(|p| p.adapter() == adapter)
+    }
+}
+
+/// How much effort a program is asked to spend on a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    /// "low", "medium", "high", "xhigh", "max": what `--effort` is given.
+    pub fn word(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
     }
 }
 
@@ -197,6 +269,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             closed_at: None,
             intent_id: None,
+            program: AgentProgram::ClaudeCode,
         };
         let json = serde_json::to_string(&agent).unwrap();
         assert!(json.contains("\"working\""));
@@ -226,6 +299,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             closed_at: None,
             intent_id: None,
+            program: AgentProgram::ClaudeCode,
         }
     }
 
@@ -300,6 +374,45 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
             assert_eq!(back, m);
         }
+    }
+
+    #[test]
+    fn a_program_has_one_name_one_adapter_and_one_wire_word() {
+        let rows = [
+            (AgentProgram::ClaudeCode, "Claude Code", "claude_code"),
+            (AgentProgram::Agy, "agy", "agy"),
+            (AgentProgram::Codex, "Codex", "codex"),
+        ];
+        assert_eq!(AgentProgram::ALL, rows.map(|r| r.0));
+        for (program, name, word) in rows {
+            assert_eq!((program.name(), program.adapter()), (name, word));
+            assert_eq!(serde_json::to_value(program).unwrap(), json!(word));
+            assert_eq!(AgentProgram::from_adapter(word), Some(program));
+        }
+        for unknown in ["", "Claude_code", "claude-code", "copilot"] {
+            assert_eq!(AgentProgram::from_adapter(unknown), None, "{unknown}");
+        }
+        assert_eq!(AgentProgram::default(), AgentProgram::ClaudeCode);
+        let words: Vec<&str> = [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ]
+        .map(Effort::word)
+        .to_vec();
+        assert_eq!(words, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(serde_json::to_value(Effort::Xhigh).unwrap(), json!("xhigh"));
+    }
+
+    #[test]
+    fn an_agent_stored_without_a_program_is_a_claude_code_agent() {
+        let mut json = serde_json::to_value(agent(Some("feature"))).unwrap();
+        assert_eq!(json["program"], "claude_code");
+        json.as_object_mut().unwrap().remove("program");
+        let read: Agent = serde_json::from_value(json).unwrap();
+        assert_eq!(read.program, AgentProgram::ClaudeCode);
     }
 
     #[test]

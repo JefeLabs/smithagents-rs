@@ -88,6 +88,7 @@ fn intent(repo_id: RepoId, slug: &str, fixed: bool) -> Intent {
         last_start_error: None,
         base_branch: None,
         origin: None,
+        program: None,
     }
 }
 

@@ -1768,6 +1768,16 @@ fn limits_off() -> Value {
     })
 }
 
+/// Every program's model and effort the program's own, as the agent defaults
+/// carry them.
+fn programs_own() -> Value {
+    json!({
+        "claude_code": { "model": null, "effort": null },
+        "agy": { "model": null, "effort": null },
+        "codex": { "model": null, "effort": null },
+    })
+}
+
 #[tokio::test]
 async fn agent_defaults_round_trip() {
     let fx = default_fx().await;
@@ -1775,7 +1785,15 @@ async fn agent_defaults_round_trip() {
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
+    assert_eq!(
+        body,
+        json!({
+            "queue_limit": null,
+            "limits": limits_off(),
+            "program": "claude_code",
+            "programs": programs_own(),
+        })
+    );
     let (status, body) = fx
         .call(
             Method::PUT,
@@ -1797,6 +1815,8 @@ async fn agent_defaults_round_trip() {
             "tokens_per_week": null,
             "hold_on_plan_limit": true,
         },
+        "program": "claude_code",
+        "programs": programs_own(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -1811,7 +1831,15 @@ async fn agent_defaults_round_trip() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
+    assert_eq!(
+        body,
+        json!({
+            "queue_limit": null,
+            "limits": limits_off(),
+            "program": "claude_code",
+            "programs": programs_own(),
+        })
+    );
     let (status, body) = fx
         .call(
             Method::PUT,
@@ -1821,6 +1849,35 @@ async fn agent_defaults_round_trip() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_error(&body, "invalid");
+
+    // A program and each program's model and effort are stored and answered.
+    let body = json!({
+        "queue_limit": null,
+        "program": "codex",
+        "programs": { "claude_code": { "model": "opus", "effort": "xhigh" } },
+    });
+    let (status, answer) = fx
+        .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            answer["program"].clone(),
+            answer["programs"]["claude_code"].clone(),
+            answer["programs"]["agy"].clone()
+        ),
+        (
+            json!("codex"),
+            json!({ "model": "opus", "effort": "xhigh" }),
+            json!({ "model": null, "effort": null })
+        )
+    );
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        answer
+    );
 }
 
 #[tokio::test]
@@ -1834,7 +1891,12 @@ async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let mut stored = json!({ "queue_limit": null, "limits": limits_off() });
+    let mut stored = json!({
+        "queue_limit": null,
+        "limits": limits_off(),
+        "program": "claude_code",
+        "programs": programs_own(),
+    });
     stored["limits"]["cpu_max_percent"] = json!(80);
     assert_eq!(body, stored);
     for (field, value, range) in [
@@ -1941,11 +2003,17 @@ async fn a_body_without_limits_turns_every_limit_off() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+    let stored = json!({
+        "queue_limit": 3,
+        "limits": limits_off(),
+        "program": "claude_code",
+        "programs": programs_own(),
+    });
+    assert_eq!(body, stored);
     let (_, body) = fx
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
-    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+    assert_eq!(body, stored);
 }
 
 #[tokio::test]
@@ -1970,7 +2038,12 @@ async fn a_stored_record_without_limits_reads_as_every_limit_off() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
-            json!({ "queue_limit": queue_limit, "limits": limits_off() })
+            json!({
+                "queue_limit": queue_limit,
+                "limits": limits_off(),
+                "program": "claude_code",
+                "programs": programs_own(),
+            })
         );
     }
 }
