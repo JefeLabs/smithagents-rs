@@ -2000,12 +2000,15 @@ HTTPS through the host.
   `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`, then `shims`),
   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. A candidate counts
   only if it is a regular executable file owned by root or the current user
-  and not writable by others; one its group can write is kept, as a folder
-  its group can write is (an npm that ran under a umask of 002 leaves its
-  programs so). That holds for every command the daemon runs, a secrets
-  provider's too: where files are group-writable and the group is shared (a
-  umask of 002 on macOS, whose group is staff), another member of that group
-  could change such a program. Symbolic links are followed (a
+  and not writable by its group or by others. One its group can write is
+  kept only when the current user owns it, others cannot write it, and that
+  group is the user's own private group (the group's id is the user's, as a
+  Linux with private groups gives: an npm that ran under a umask of 002
+  leaves its programs so). A shared group never counts: on macOS the group
+  is staff, which every account of the Mac is in, so any of them could
+  change such a program, and it is refused, as is root's. That holds for
+  every command the daemon runs, a secrets provider's too. Symbolic links
+  are followed (a
   Homebrew or mise command is a link); their target must pass. Every
   program the daemon runs here (the plugin host's: a plugin's command, for
   a check or a run; a `secrets.toml` command; `node` and a placed mise,

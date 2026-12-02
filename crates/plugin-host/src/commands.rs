@@ -905,8 +905,12 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
 // What the daemon runs must not be something another user could have put
 // there: a search directory others can write (or a group can, unless the
 // current user or root owns it) is skipped, and an executable must belong to
-// the current user or root and be writable by no one else but its group,
-// which a folder's rule already allows.
+// the current user or root and be writable by neither its group nor others.
+// One case more: a file its group can write is kept when the current user
+// owns it and that group is the user's own private group (the group's id is
+// the user's, as a Linux with private groups gives), where an npm that ran
+// under a umask of 002 leaves its programs so. A shared group, such as
+// macOS's `staff`, which every account of the machine is in, never counts.
 // Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
 // pass. Unix only: other platforms have no such permission bits here.
 
@@ -918,17 +922,32 @@ fn dir_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
 }
 
 /// An executable to run: owned by root or the current user, executable, and
-/// not writable by others. One its group can write is kept, as a folder its
-/// group can write is: an npm that ran under a umask of 002 leaves its
-/// programs so. This is the rule of every command looked up here.
+/// writable by neither its group nor others. One its group can write is kept
+/// only when the current user owns it, others cannot write it, and its group
+/// (`group`) is the user's own effective group (`my_group`) whose id is the
+/// user's: a private group no other account is in. A group-writable file of
+/// root's, or one in a shared group (macOS's `staff`), is refused: any member
+/// of that group could change what the daemon runs. This is the rule of
+/// every command looked up here.
 #[cfg(unix)]
-fn exe_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
-    (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o002 == 0
+fn exe_mode_ok(mode: u32, owner: u32, me: u32, group: u32, my_group: u32) -> bool {
+    let plain = (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o022 == 0;
+    plain
+        || (owner == me
+            && mode & 0o111 != 0
+            && mode & 0o002 == 0
+            && group == my_group
+            && my_group == me)
 }
 
 #[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+#[cfg(unix)]
+fn effective_gid() -> u32 {
+    rustix::process::getegid().as_raw()
 }
 
 #[cfg(unix)]
@@ -943,8 +962,16 @@ fn is_trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // Follows links: brew's and mise's commands are links; their targets are
     // what runs.
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && exe_mode_ok(meta.mode(), meta.uid(), effective_uid()))
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && exe_mode_ok(
+                meta.mode(),
+                meta.uid(),
+                effective_uid(),
+                meta.gid(),
+                effective_gid(),
+            )
+    })
 }
 
 #[cfg(not(unix))]
@@ -1064,17 +1091,51 @@ mod tests {
     #[test]
     fn an_executable_must_be_root_s_or_the_user_s_and_written_by_no_one_else() {
         let (me, other, root) = (501, 502, 0);
-        assert!(exe_mode_ok(0o755, me, me));
-        assert!(exe_mode_ok(0o755, root, me));
-        assert!(exe_mode_ok(0o700, me, me));
-        assert!(exe_mode_ok(0o4755, root, me));
-        assert!(!exe_mode_ok(0o755, other, me), "another user's");
-        assert!(exe_mode_ok(0o775, me, me));
-        assert!(exe_mode_ok(0o775, root, me));
-        assert!(!exe_mode_ok(0o775, other, me), "another user's");
-        assert!(!exe_mode_ok(0o757, root, me), "world-writable");
-        assert!(!exe_mode_ok(0o777, me, me));
-        assert!(!exe_mode_ok(0o644, me, me), "not executable");
+        // A shared group (macOS's `staff`) and the user's private one.
+        let (staff, private) = (20, me);
+        // Not group-writable: the groups do not matter.
+        for (group, mine) in [(staff, staff), (private, private), (staff, private)] {
+            assert!(exe_mode_ok(0o755, me, me, group, mine));
+            assert!(exe_mode_ok(0o755, root, me, group, mine));
+            assert!(exe_mode_ok(0o700, me, me, group, mine));
+            assert!(exe_mode_ok(0o4755, root, me, group, mine));
+            assert!(
+                !exe_mode_ok(0o755, other, me, group, mine),
+                "another user's"
+            );
+            assert!(!exe_mode_ok(0o757, root, me, group, mine), "world-writable");
+            assert!(!exe_mode_ok(0o777, me, me, group, mine), "world-writable");
+            assert!(!exe_mode_ok(0o644, me, me, group, mine), "not executable");
+        }
+        // Group-writable: kept only when the user owns it and its group is
+        // the user's own private group.
+        assert!(exe_mode_ok(0o775, me, me, private, private));
+        assert!(
+            !exe_mode_ok(0o775, me, me, staff, private),
+            "the file's group is another one"
+        );
+        assert!(
+            !exe_mode_ok(0o775, me, me, staff, staff),
+            "a shared primary group"
+        );
+        assert!(
+            !exe_mode_ok(0o775, me, me, private, staff),
+            "the user's group is a shared one"
+        );
+        assert!(!exe_mode_ok(0o775, root, me, private, private), "root's");
+        assert!(!exe_mode_ok(0o775, root, me, 0, private), "root's");
+        assert!(
+            !exe_mode_ok(0o775, other, me, private, private),
+            "another user's"
+        );
+        assert!(
+            !exe_mode_ok(0o777, me, me, private, private),
+            "world-writable"
+        );
+        assert!(
+            !exe_mode_ok(0o664, me, me, private, private),
+            "not executable"
+        );
     }
 
     #[test]

@@ -498,14 +498,32 @@ fn a_directory_others_can_write_is_not_searched() {
     assert_eq!(CommandFinder::new(vec![mine]).find("gh"), Some(gh));
 }
 
+/// Whether a file of the test's own that its group can write is kept: only
+/// when its group is this process's own and that group's id is the user's (a
+/// private group, as a Linux with private groups gives). On a Mac, whose
+/// group is the shared `staff`, it is not.
+fn group_writable_is_kept(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (me, mine) = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    fs::metadata(file).unwrap().gid() == mine && mine == me
+}
+
 #[test]
-fn an_executable_its_group_can_write_is_found_when_the_user_or_root_owns_it() {
+fn an_executable_its_group_can_write_is_found_only_in_the_user_s_own_group() {
     let dir = TempDir::new().unwrap();
     let gh = script(dir.path(), "gh", "exit 0");
     set_mode(&gh, 0o775);
-    assert_eq!(finder(&dir).find("gh"), Some(gh.clone()));
+    // Refused where the group is shared (a Mac); kept in a private group.
+    // The unit test of the rule holds both cases on every machine.
+    let kept = group_writable_is_kept(&gh).then(|| gh.clone());
+    assert_eq!(finder(&dir).find("gh"), kept);
     set_mode(&gh, 0o757);
     assert_eq!(finder(&dir).find("gh"), None, "others can write it");
+    set_mode(&gh, 0o755);
+    assert_eq!(finder(&dir).find("gh"), Some(gh));
 }
 
 // Where Claude Code's installers put it
@@ -593,7 +611,7 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
 }
 
 #[tokio::test]
-async fn claude_that_npm_installed_under_a_umask_of_002_is_found_and_run() {
+async fn claude_that_npm_installed_under_a_umask_of_002_is_kept_only_in_the_user_s_own_group() {
     let root = TempDir::new().unwrap();
     let r = root.path();
     let target = claude_at(&r.join("npm/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
@@ -606,7 +624,25 @@ async fn claude_that_npm_installed_under_a_umask_of_002_is_found_and_run() {
     )
     .unwrap();
     set_mode(&bin, 0o775);
-    found_and_run(&bin, &target).await;
+    // The file is this process's own, with its own group. On a Linux with
+    // private groups (the group's id is the user's) it is kept, found and
+    // run. Where the group is shared (macOS's `staff`, which every account
+    // is in) it is refused, and nothing runs. The unit test of the rule
+    // holds the kept case on every machine.
+    if group_writable_is_kept(&target) {
+        found_and_run(&bin, &target).await;
+    } else {
+        let state = CommandFinder::new(vec![bin.clone()])
+            .check(&claude_decl())
+            .await;
+        assert_eq!(
+            state,
+            CommandState::Missing {
+                reason: MissingReason::NotFound
+            }
+        );
+        assert!(!target.parent().unwrap().join("claude.runs").exists());
+    }
 }
 
 // J4: a timeout kills the command's whole process group.
