@@ -30,7 +30,7 @@ use common::tools::FakeTools;
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, Entity, ScrollDelta, TestAppContext, WindowHandle};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
@@ -208,6 +208,17 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     frame(cx, window);
     click(cx, window, CHANGES_OLDER_ID);
     tools.answer_runs(Ok(Vec::new()));
+    frame(cx, window);
+    // A row is tall, as the pane is low: the row of run 1 is scrolled to.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "changes-rows",
+            ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-500.))),
+            cx,
+        );
+    })
+    .unwrap();
     frame(cx, window);
     click(cx, window, changes_open_id(run_id(1)));
     press(cx, window, "escape");
