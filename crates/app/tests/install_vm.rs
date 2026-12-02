@@ -22,8 +22,13 @@ use smithagents_app::install_vm::{
     NOT_FOLLOWED_TEXT, REINSTALL_LABEL, RESTART_LABEL, RUNS_ELSEWHERE_TEXT, START_STEP,
     TRY_AGAIN_LABEL, UPGRADE_LABEL,
 };
+use smithagents_app::install_vm::{
+    daemon_log_caption, daemon_log_title, log_no_answer_text, log_reading_text, show_log_label,
+    LOG_LABEL, LOG_NOTE_TEXT,
+};
 use smithagents_app::workspace_vm::{remote_failure_text, size_text, CONNECTED_TEXT};
 use smithagents_app::workspaces::{DataPathChoice, SshRuntime};
+use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
     BundleRoots, DaemonFound, Destination, ForwardReason, InstallEvent, InstallKind, MachineCheck,
     PathInUse, RemoteError, Step, StepNote, Tools, Unanswered,
@@ -1641,5 +1646,84 @@ fn a_run_that_ended_without_an_answer_says_no_more_than_is_known() {
     assert_eq!(
         gone(Restart, &restarting, START_STEP).as_deref(),
         Some(NOT_KNOWN)
+    );
+}
+
+#[test]
+fn the_log_says_how_much_it_shows() {
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["a".into(); 200],
+            bytes: Some(34_000_000)
+        }),
+        "The last 200 lines of run/daemon.log, which holds 34 MB in all."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec![],
+            bytes: Some(0)
+        }),
+        "The log is empty."
+    );
+    assert_eq!(daemon_log_title("build box"), "Daemon log of build box");
+
+    // Fewer lines than the most it shows: their number, as it is; one line
+    // is said as one. The size is the module's own size text.
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["started".into(), "[hidden]".into()],
+            bytes: Some(10)
+        }),
+        "The last 2 lines of run/daemon.log, which holds 1 MB in all."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["started".into()],
+            bytes: Some(2_500_000_000)
+        }),
+        format!(
+            "The last line of run/daemon.log, which holds {} in all.",
+            size_text(2_500_000_000)
+        )
+    );
+    // A size that was not read is not said.
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["a".into(); 3],
+            bytes: None
+        }),
+        "The last 3 lines of run/daemon.log."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec![],
+            bytes: None
+        }),
+        "The log is empty."
+    );
+
+    // The menu's item, the view's promise, and the names of what is new.
+    assert_eq!(LOG_LABEL, "Show daemon log");
+    assert_eq!(
+        LOG_NOTE_TEXT,
+        "The daemon writes a secret's value it knows as [secret], except as the plugins guide's \
+         \"What masking cannot do\" says, and its log can name a secret's variable or command. \
+         This view also hides runs of 64 or more hex digits, and SmithAgents keeps none of these \
+         lines."
+    );
+    assert_eq!(show_log_label(NAME), "Show daemon log of build box");
+    let since = Instant::now();
+    assert_eq!(
+        log_reading_text(since, since + Duration::from_secs(12)),
+        "Show daemon log · 12 s"
+    );
+    assert_eq!(
+        log_reading_text(since + Duration::from_secs(1), since),
+        "Show daemon log · 0 s"
+    );
+    assert_eq!(
+        log_no_answer_text(NAME),
+        "The read of the daemon log of build box ended without an answer. Nothing was changed \
+         there."
     );
 }

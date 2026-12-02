@@ -30,10 +30,19 @@
 //! ([`WorkspacesPage::ask_steps`]: Cancel is the default, and the
 //! question's own button the only way on), and what that button confirms
 //! runs as steps shown in the panel ([`steps`]), in the place of a check.
+//! The menu's last item, `Show daemon log`, asks nothing, since it changes
+//! nothing: the page says [`PageEvent::ShowLog`], and the root reads the end
+//! of the daemon's log there and shows it in the panel ([`daemon_log`]), in
+//! the place of a check or of steps. A failed "Start the daemon" offers the
+//! same on its row ([`PageEvent::StepsLog`]). The log's lines are held by
+//! that panel alone and go with it: at its `Close`, when another panel takes
+//! its place, and when the page is closed
+//! ([`WorkspacesPage::forget_log`]).
 //!
 //! The page runs one operation at a time, which the root says
 //! ([`WorkspacesPage::set_busy`]): while one runs, the New form's `Check the
-//! machine`, the runtimes' items, the panel's `Check again` and the steps'
+//! machine`, the runtimes' items (`Show daemon log` among them: reading the
+//! log is an operation), the panel's `Check again` and the steps'
 //! `Try again` are disabled, the form and the menus saying why
 //! ([`ONE_OPERATION_TEXT`]). While a run holds a machine and folder, `Open`
 //! is disabled on the card of every Workspace whose runtime may reach the
@@ -54,6 +63,7 @@
 
 mod card;
 mod check;
+mod daemon_log;
 mod form;
 mod remove;
 mod steps;
@@ -66,6 +76,9 @@ pub use card::{
 pub use check::{
     check_line_id, CHECK_AGAIN_ID, CHECK_ID, CHECK_RUNNING_ID, CHECK_TITLE_ID, PANEL_CLOSE_ID,
 };
+pub use daemon_log::{
+    log_line_id, LOG_CAPTION_ID, LOG_ERROR_ID, LOG_ID, LOG_NOTE_ID, LOG_READING_ID, LOG_TITLE_ID,
+};
 pub use form::{
     CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,
     CONNECTION_HTTPS_ID, CONNECTION_ID, CREATE_ID, DESTINATION_ERROR_ID, DESTINATION_HELP_ID,
@@ -77,6 +90,7 @@ pub use form::{
 };
 pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
+pub use steps::STEPS_LOG_ID;
 pub use steps::{
     step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_NOTE_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID,
     TRY_AGAIN_ID,
@@ -110,9 +124,14 @@ use crate::workspace_vm::{
 };
 use crate::workspaces::{Place, RuntimeId, WorkspaceId};
 use check::Panel;
+use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
 use remove::confirm_remove;
+use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{Asked, InstallKind};
+use std::time::Instant;
+
+use crate::install_vm::LOG_LABEL;
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -243,6 +262,17 @@ pub enum PageEvent {
     /// The steps' `Cancel`, on the row of "Copy the daemon" while it runs:
     /// the root ends the copy, and nothing else of the run.
     CancelCopy,
+    /// A runtime menu's `Show daemon log`: the root reads the log of the
+    /// daemon of the runtime `runtime` of Workspace `workspace` and shows
+    /// it. Nothing is asked first: it changes nothing there.
+    ShowLog {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+    },
+    /// The `Show daemon log` a failed "Start the daemon" offers on its row:
+    /// the root reads the log of the daemon of the runtime the steps shown
+    /// are of.
+    StepsLog,
 }
 
 /// What the page disables things by: whether an operation runs, the
@@ -292,6 +322,9 @@ pub struct WorkspacesPage {
     panel: Option<Panel>,
     /// A run's steps, while they are shown, in the place of a row's check.
     steps: Option<StepsVm>,
+    /// A daemon's log, while it is read or shown, in the place of a row's
+    /// check and of steps. The only holder of the log's lines.
+    log: Option<LogPanel>,
     /// The panel's own focus, which it takes as it is shown.
     panel_focus: FocusHandle,
     /// The panel, scrolled into view as it is shown.
@@ -317,6 +350,7 @@ impl WorkspacesPage {
             busy: Busy::default(),
             panel: None,
             steps: None,
+            log: None,
             panel_focus: cx.focus_handle(),
             panel_part: Part::new(window, cx),
             operation_error: None,
@@ -479,6 +513,7 @@ impl WorkspacesPage {
             self.reveal_shown_form = true;
         }
         self.steps = None;
+        self.log = None;
         self.panel = Some(Panel {
             target,
             title,
@@ -503,8 +538,70 @@ impl WorkspacesPage {
             self.reveal_shown_form = true;
         }
         self.panel = None;
+        self.log = None;
         self.steps = Some(vm);
         cx.notify();
+    }
+
+    /// The log of a runtime's daemon is being read, since `since` on GPUI's
+    /// clock: the panel, titled `title`, says so with the time passed. It
+    /// takes the place of another panel, and is scrolled into view as it
+    /// takes the focus.
+    pub fn show_log_reading(&mut self, title: String, since: Instant, cx: &mut Context<Self>) {
+        // As a form just shown is: the first part the focus enters.
+        self.reveal_shown_form = true;
+        self.panel = None;
+        self.steps = None;
+        self.log = Some(LogPanel::new(title, LogState::Reading { since }, cx));
+        cx.notify();
+    }
+
+    /// A daemon's log, in the panel, titled `title`: its caption, the note
+    /// and its lines, or, in their place, why it could not be read. It
+    /// takes the place of another panel and stays until Close, or until the
+    /// page is closed ([`WorkspacesPage::forget_log`]).
+    ///
+    /// The lines are held here and nowhere else, and are never logged.
+    pub fn show_log(
+        &mut self,
+        title: String,
+        log: Result<DaemonLog, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.log.is_none() {
+            // As a form just shown is: the first part the focus enters.
+            self.reveal_shown_form = true;
+        }
+        let state = match log {
+            Ok(log) => LogState::Read(log),
+            Err(text) => LogState::Failed(text),
+        };
+        self.panel = None;
+        self.steps = None;
+        self.log = Some(LogPanel::new(title, state, cx));
+        cx.notify();
+    }
+
+    /// The page is closed, or a read ended while it was: a log's panel that
+    /// holds lines, or that still says the log is read when `ended` (its
+    /// read has ended, and what it read is not kept), goes, and its lines
+    /// with it. A panel that says why a read failed holds no line, and
+    /// stays; so does one whose read goes on.
+    pub fn forget_log(&mut self, ended: bool, cx: &mut Context<Self>) {
+        let goes = self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.holds_lines() || (ended && log.reading()));
+        if goes {
+            tracing::debug!("a daemon's log leaves the start page: its lines are not kept");
+            self.log = None;
+            cx.notify();
+        }
+    }
+
+    /// A key pressed on the log's lines: whether it scrolled them.
+    fn log_key(&self, key: &str) -> bool {
+        self.log.as_ref().is_some_and(|log| log.scroll_by_key(key))
     }
 
     /// Asks `confirm_texts(kind, .., context)`'s question for the runtime `runtime` of Workspace
@@ -594,6 +691,8 @@ impl WorkspacesPage {
     /// the page (its focus-lost guard).
     pub fn close_panel(&mut self, cx: &mut Context<Self>) {
         let steps = self.steps.take().is_some();
+        // A log's lines go with its panel.
+        let steps = self.log.take().is_some() || steps;
         if self.panel.take().is_some() || steps {
             tracing::debug!("closing the start page's panel");
             cx.notify();
@@ -638,9 +737,16 @@ impl WorkspacesPage {
 
     /// The panel takes the focus, when it is shown.
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.is_some() || self.steps.is_some() {
+        if self.panel.is_some() || self.steps.is_some() || self.log.is_some() {
             self.panel_focus.focus(window, cx);
         }
+    }
+
+    /// A runtime menu's `Show daemon log`: the page says
+    /// [`PageEvent::ShowLog`], and reads nothing itself.
+    fn ask_log(&mut self, workspace: WorkspaceId, runtime: RuntimeId, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %workspace, "a runtime's daemon log, from the start page");
+        cx.emit(PageEvent::ShowLog { workspace, runtime });
     }
 
     /// Gives the focus to the open form's first field while a form is open,
@@ -948,7 +1054,10 @@ fn runtime_menu_button(
 /// closed, disabled while an operation runs, and, in an app process that
 /// does not hold the app home's lock, disabled under a line that follows
 /// `Check the machine`: [`RUNS_ELSEWHERE_TEXT`] when another process holds
-/// it, [`UNLOCKED_TEXT`] when it could not be taken at all.
+/// it, [`UNLOCKED_TEXT`] when it could not be taken at all. Last, `Show
+/// daemon log`, which says [`PageEvent::ShowLog`] once the menu has closed
+/// and gives the panel the focus: disabled while an operation runs, and
+/// for no other reason.
 fn runtime_menu_items(
     mut menu: PopupMenu,
     workspace: &WorkspaceId,
@@ -1033,6 +1142,21 @@ fn runtime_menu_items(
                 }),
         );
     }
+    // The last item. It changes nothing on the machine, so it asks nothing
+    // and needs no lock: it is disabled only while an operation runs.
+    menu = menu.item(PopupMenuItem::new(LOG_LABEL).disabled(running).on_click(
+        move |_, window, cx| {
+            let (page, workspace, id) = (page.clone(), workspace.clone(), id.clone());
+            window.defer(cx, move |window, cx| {
+                let _ = page.update(cx, |page, cx| page.ask_log(workspace, id, cx));
+                // After the root has shown the panel, which the page's
+                // event reaches first.
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
+                });
+            });
+        },
+    ));
     menu
 }
 
@@ -1093,6 +1217,10 @@ impl Render for WorkspacesPage {
         let steps = self.steps.as_ref().map(|vm| {
             self.panel_part
                 .wrap(steps::steps_panel(vm, &self.panel_focus, running, now, cx))
+        });
+        let log = self.log.as_ref().map(|log| {
+            self.panel_part
+                .wrap(log.render(&self.panel_focus, now, window, cx))
         });
         // The form takes the button's place while it is open.
         let new_workspace = self.form.is_none().then(|| {
@@ -1157,6 +1285,7 @@ impl Render for WorkspacesPage {
                     .children(form)
                     .children(panel)
                     .children(steps)
+                    .children(log)
                     .children(remove_error)
                     .children(operation_error)
                     .child(

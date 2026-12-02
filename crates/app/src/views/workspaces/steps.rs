@@ -22,6 +22,11 @@
 //! copy runs and has told how far it is ([`StepsVm::offers_cancel`]), and
 //! at no other time; its name says which runtime the copy goes to. It only
 //! says [`PageEvent::CancelCopy`]: the root ends the copy.
+//!
+//! `Show daemon log` is drawn on the row of "Start the daemon", at its end,
+//! once that step has failed, and at no other time ([`STEPS_LOG_ID`]); its
+//! name says which runtime's daemon. It only says [`PageEvent::StepsLog`]:
+//! the root reads the log, once, and shows it in the steps' place.
 
 use std::time::Instant;
 
@@ -40,6 +45,7 @@ use crate::install_vm::{
     cancel_copy_label, close_label, try_again_label, StepState, StepsVm, CLOSE_LABEL, COPY_STEP,
     TRY_AGAIN_LABEL,
 };
+use crate::install_vm::{show_log_label, LOG_LABEL, START_STEP};
 use crate::views::pane_heading;
 use crate::workspace_vm::CANCEL_LABEL;
 
@@ -57,6 +63,9 @@ pub const STEPS_NOTE_ID: &str = "workspace-steps-note";
 /// Element id of what the run left, under the rows (a status; absent while
 /// the run goes on, and after an ending that has nothing to say).
 pub const STEPS_ENDING_ID: &str = "workspace-steps-ending";
+/// Element id of the `Show daemon log` a failed "Start the daemon" offers,
+/// at the end of its row; drawn on no other row and in no other state.
+pub const STEPS_LOG_ID: &str = "workspace-steps-log";
 /// Element id of the steps' panel.
 const STEPS_PANEL_ID: &str = "workspace-steps-panel";
 
@@ -96,6 +105,28 @@ pub(super) fn steps_panel(
                     cx.emit(PageEvent::CancelCopy);
                 }))
         });
+        // On the row of a start that failed: the daemon's log there may say
+        // why. Reading it is an operation, so it waits for one under way.
+        let failed_start = row.label == START_STEP && matches!(row.state, StepState::Failed(_));
+        let log = failed_start.then(|| {
+            Button::new(STEPS_LOG_ID)
+                .label(LOG_LABEL)
+                .accessibility_label(show_log_label(&vm.name))
+                .outline()
+                .small()
+                .disabled(running)
+                .on_click(cx.listener(|_, _, window, cx| {
+                    tracing::debug!("the steps' Show daemon log, on the start page");
+                    cx.emit(PageEvent::StepsLog);
+                    // After the root has shown the log's panel in the
+                    // steps' place, which the page's event reaches first:
+                    // the focus goes to the panel, not away with the button.
+                    let page = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
+                    });
+                }))
+        });
         h_flex()
             .id(step_row_id(n))
             .role(Role::ListItem)
@@ -113,6 +144,7 @@ pub(super) fn steps_panel(
                     .children(text.map(|text| Label::new(text).text_xs().text_color(muted))),
             )
             .children(cancel)
+            .children(log)
     });
     let warnings = (!vm.warnings.is_empty()).then(|| {
         let lines = vm.warnings.iter().enumerate().map(|(n, text)| {

@@ -35,6 +35,7 @@
 
 use std::time::Instant;
 
+use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
     Asked, BundleRoots, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError, Step,
     StepNote, Unanswered,
@@ -796,4 +797,67 @@ pub fn cancel_copy_label(name: &str) -> String {
 /// "Close: Installing on build box".
 pub fn close_label(title: &str) -> String {
     format!("{CLOSE_LABEL}: {title}")
+}
+
+// ---- The daemon's log -----------------------------------------------------------
+
+/// The last item of the menu of a runtime on another machine, and the
+/// button a failed "Start the daemon" offers.
+pub const LOG_LABEL: &str = "Show daemon log";
+/// What the log's view promises, and what it cannot: said under its
+/// caption, whatever the lines hold.
+pub const LOG_NOTE_TEXT: &str = "The daemon writes a secret's value it knows as [secret], except \
+                                 as the plugins guide's \"What masking cannot do\" says, and its \
+                                 log can name a secret's variable or command. This view also \
+                                 hides runs of 64 or more hex digits, and SmithAgents keeps none \
+                                 of these lines.";
+
+/// "Daemon log of build box".
+pub fn daemon_log_title(name: &str) -> String {
+    format!("Daemon log of {name}")
+}
+
+/// "The last 200 lines of run/daemon.log, which holds 34 MB in all."; "The log is empty."
+///
+/// The number is of the lines `log` holds, which are the ones shown ("The
+/// last line" for one); the size is the whole file's, as [`size_text`] says
+/// it, and is left out when it was not read. A log with no line to show is
+/// said empty.
+pub fn daemon_log_caption(log: &DaemonLog) -> String {
+    let lines = match log.lines.len() {
+        0 => return "The log is empty.".to_owned(),
+        1 => "The last line".to_owned(),
+        count => format!("The last {count} lines"),
+    };
+    match log.bytes {
+        Some(bytes) => format!(
+            "{lines} of run/daemon.log, which holds {} in all.",
+            size_text(bytes)
+        ),
+        None => format!("{lines} of run/daemon.log."),
+    }
+}
+
+/// While the log is read: [`LOG_LABEL`], then ` · ` and the time passed
+/// (0 s when `now` is before `since`), as a check's running line reads.
+pub fn log_reading_text(since: Instant, now: Instant) -> String {
+    format!(
+        "{LOG_LABEL} · {}",
+        elapsed_text(now.saturating_duration_since(since))
+    )
+}
+
+/// What a read of the log that ended without an answer says (its work
+/// stopped before it could tell, or the runner went first), as a check
+/// that ended so does.
+pub fn log_no_answer_text(name: &str) -> String {
+    format!(
+        "The read of the daemon log of {name} ended without an answer. Nothing was changed there."
+    )
+}
+
+/// "Show daemon log of build box": the name of the button a failed "Start
+/// the daemon" offers.
+pub fn show_log_label(name: &str) -> String {
+    format!("{LOG_LABEL} of {name}")
 }

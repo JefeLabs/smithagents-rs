@@ -17,6 +17,12 @@
 //! What the check says is computed once, as it ends, here: it reads this
 //! computer's bundle folder. The page shows what it is handed.
 //!
+//! Reading the end of a daemon's log ([`AppRoot::show_daemon_log`]) is an
+//! operation too, one at a time with the others. It changes nothing on the
+//! machine, so it asks no question. What it reads is shown in the page's
+//! panel and held there alone: never logged, never saved, and dropped with
+//! the panel.
+//!
 //! # Steps that change a machine
 //!
 //! Nothing here stops, copies or starts anything that a person did not
@@ -109,6 +115,7 @@ use crate::app_lock::LockState;
 use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
 };
+use crate::install_vm::{daemon_log_title, log_no_answer_text};
 use crate::install_vm::{
     held_text, steps_vm, ConnectState, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
     UNLOCKED_TEXT,
@@ -119,8 +126,10 @@ use crate::remote_runner::{CancelCopy, CopyCanceller};
 use crate::shell_state::ShellState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
+use crate::workspace_vm::remote_failure_text;
 use crate::workspace_vm::runtime_shown_name;
 use crate::workspaces::{Place, RuntimeId, SshRuntime, Workspace, WorkspaceId};
+use smithagents_client::remote::DaemonLog;
 
 /// How often the time a check or a step has run is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -160,13 +169,31 @@ pub(super) struct Runs {
     /// ([`AppRoot::lock_is`]); `None` until it has: a root that was never
     /// told holds no lock as far as it knows, and runs no steps.
     lock: Option<LockState>,
+    /// The read of a daemon's log under way. One operation runs at a time:
+    /// never beside `current` or `steps`.
+    reading: Option<Reading>,
 }
 
 impl Runs {
-    /// Whether an operation runs: a check, or steps.
+    /// Whether an operation runs: a check, steps, or a log's read.
     fn running(&self) -> bool {
-        self.current.is_some() || self.steps.is_some()
+        self.current.is_some() || self.steps.is_some() || self.reading.is_some()
     }
+}
+
+/// The read of a daemon's log under way. It holds nothing the machine
+/// said: the lines go from the work to the page's panel, and nowhere else.
+struct Reading {
+    workspace: WorkspaceId,
+    runtime: RuntimeId,
+    /// The runtime's shown name and its destination as listed when the
+    /// read began, which its title and a failure's sentence say.
+    name: String,
+    destination: String,
+    /// Hears how the work ended; dropped as the read ends.
+    _news: Task<()>,
+    /// Draws the page again each second, for the time passed.
+    _ticks: Task<()>,
 }
 
 /// A question the root had the page ask.
@@ -1239,6 +1266,164 @@ impl AppRoot {
     /// followed are no longer shown, so nothing follows for them.
     pub(super) fn panel_goes(&mut self) {
         self.runs.following = None;
+    }
+
+    /// Reads the log of the runtime's daemon on the runner (one operation) and shows it in the panel:
+    /// the title, the caption, the note, the lines (monospaced, scrollable), Close; a failure's sentence
+    /// in its place. The lines are kept by the panel alone and go with it.
+    ///
+    /// It asks the machine for the end of the daemon's log (`Remote::log`)
+    /// and nothing else: nothing is saved, made, copied, started or
+    /// stopped, so no question is asked first, and an app process without
+    /// the app home's lock reads it too, as it checks a machine. While it
+    /// is read the panel says so, with the time passed, drawn again each
+    /// second of GPUI's clock. Refused, nothing asked: another operation
+    /// runs ([`ONE_OPERATION_TEXT`]); a Workspace or a runtime no longer
+    /// listed, with the sentence an edit says. A runtime on this computer,
+    /// or one this version cannot use, which the page never offers, is
+    /// refused without a word, as is any read once the root has shut down.
+    ///
+    /// What the read answers is the other machine's text. It goes from the
+    /// work to the page's panel and is held nowhere else: not here, not in
+    /// a file, and never in the app's log, which says the Workspace's and
+    /// the runtime's id, that a log was read, and of a failure
+    /// [`logged_remote_error`]'s fixed text. The panel keeps the lines only
+    /// while the page shows them ([`AppRoot::log_hidden`]): a read that
+    /// ends with its lines while the page is closed shows nothing, and
+    /// keeps nothing. A failure's sentence holds no line of the log, and is
+    /// shown whenever it comes.
+    pub fn show_daemon_log(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.runs.running() {
+            tracing::info!("not reading a daemon's log: another operation runs");
+            return Err(ONE_OPERATION_TEXT.to_owned());
+        }
+        let Some(of) = self.check_of(&listed(workspace, runtime))? else {
+            tracing::debug!("not reading a daemon's log: not a runtime on another machine");
+            return Ok(());
+        };
+        let Some(runner) = self.runner.as_ref() else {
+            tracing::debug!("not reading a daemon's log: the root has shut down");
+            return Ok(());
+        };
+        tracing::info!(workspace = %workspace, runtime = %runtime,
+            "reading the log of a runtime's daemon");
+        // The log takes the panel: steps whose "Connect" row was still
+        // followed leave it.
+        self.runs.following = None;
+        let since = cx.background_executor().now();
+        let remote = (self.remote.remotes)(&of.ssh);
+        let (tell, mut news) = mpsc::unbounded_channel();
+        let work = async move {
+            let result = remote.log().await;
+            let _ = tell.send(Box::new(result));
+        };
+        // Not awaited: the news say how it ends.
+        drop(runner.run(Box::pin(work)));
+        let news = cx.spawn_in(window, async move |root, cx| {
+            // `None`: the work ended without an answer.
+            let done = news.recv().await.map(|result| *result);
+            let _ = root.update(cx, |root, cx| root.log_ended(done, cx));
+        });
+        let page = self.page.downgrade();
+        let ticks = cx.spawn(async move |_, cx| loop {
+            cx.background_executor().timer(TICK).await;
+            if page.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+        let title = daemon_log_title(&of.name);
+        self.runs.reading = Some(Reading {
+            workspace: workspace.clone(),
+            runtime: runtime.clone(),
+            name: of.name,
+            destination: of.ssh.destination.as_str().to_owned(),
+            _news: news,
+            _ticks: ticks,
+        });
+        let busy = self.busy();
+        self.page.update(cx, |page, cx| {
+            page.set_busy(busy, cx);
+            page.show_log_reading(title, since, cx);
+        });
+        Ok(())
+    }
+
+    /// Whether the log of a runtime's daemon is being read: from the
+    /// read's start until its work has ended.
+    pub fn log_read_under_way(&self) -> bool {
+        self.runs.reading.is_some()
+    }
+
+    /// The `Show daemon log` of a failed "Start the daemon": the log of the
+    /// daemon of the runtime the steps shown are of is read, once, and
+    /// shown in the steps' place. Why it is not read is said on the page.
+    pub(super) fn steps_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((workspace, runtime, _)) = self.runs.shown.clone() else {
+            tracing::debug!("Show daemon log with no steps shown");
+            return;
+        };
+        if let Err(text) = self.show_daemon_log(&workspace, &runtime, window, cx) {
+            self.page
+                .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+    }
+
+    /// The read of the log ended, `done` what it read or why it could not,
+    /// `None` when it ended without an answer. The panel shows the log, or
+    /// the failure's sentence in its place; then nothing runs. While the
+    /// page is closed, a log's lines are not handed to it: they are
+    /// dropped here, and the panel that said the log was read goes.
+    fn log_ended(&mut self, done: Option<Result<DaemonLog, RemoteError>>, cx: &mut Context<Self>) {
+        let Some(reading) = self.runs.reading.take() else {
+            return;
+        };
+        let (workspace, runtime) = (&reading.workspace, &reading.runtime);
+        let shown = match done {
+            Some(Ok(log)) => {
+                tracing::info!(workspace = %workspace, runtime = %runtime,
+                    "the read of a daemon's log ended");
+                Ok(log)
+            }
+            Some(Err(error)) => {
+                tracing::info!(workspace = %workspace, runtime = %runtime,
+                    "the read of a daemon's log failed: {}", logged_remote_error(&error));
+                Err(remote_failure_text(
+                    &reading.name,
+                    &reading.destination,
+                    &error,
+                ))
+            }
+            None => {
+                tracing::info!(workspace = %workspace, runtime = %runtime,
+                    "the read of a daemon's log ended without an answer");
+                Err(log_no_answer_text(&reading.name))
+            }
+        };
+        let title = daemon_log_title(&reading.name);
+        let busy = self.busy();
+        let page_shown = self.page_shown;
+        self.page.update(cx, |page, cx| {
+            match shown {
+                Ok(_) if !page_shown => {
+                    tracing::debug!("a daemon's log was read under the closed page: not kept");
+                    page.forget_log(true, cx);
+                }
+                shown => page.show_log(title, shown, cx),
+            }
+            page.set_busy(busy, cx);
+        });
+    }
+
+    /// The page is closed: a daemon's log it showed goes, and its lines
+    /// with it. They are kept only while they are shown.
+    pub(super) fn log_hidden(&mut self, cx: &mut Context<Self>) {
+        self.page.update(cx, |page, cx| page.forget_log(false, cx));
     }
 
     /// The root shuts down (its window closes, or the app quits) and drops

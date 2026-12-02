@@ -57,6 +57,10 @@ use smithagents_app::views::workspaces::{
     PANEL_CLOSE_ID, RUNTIME_NAME_INPUT_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
+    log_line_id, LOG_CAPTION_ID, LOG_ERROR_ID, LOG_ID, LOG_NOTE_ID, LOG_READING_ID, LOG_TITLE_ID,
+    STEPS_LOG_ID,
+};
+use smithagents_app::views::workspaces::{
     step_row_id, workspace_choice_id, workspace_open_id, CARD_ID, DAEMON_QUESTION_CANCEL_ID,
     DAEMON_QUESTION_CONFIRM_ID, DAEMON_QUESTION_TEXT_ID, DAEMON_QUESTION_TITLE_ID, STEPS_ENDING_ID,
     STEPS_ID, STEPS_NOTE_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
@@ -67,6 +71,7 @@ use smithagents_app::views::workspaces::{
 };
 use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
+use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
     Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallEvent, InstallKind,
     MachineCheck, PathInUse, RemoteError, Step, StepNote, Tool, ToolFound, Tools, Unanswered,
@@ -136,12 +141,13 @@ fn a_daemon_running() -> DaemonInfo {
 }
 
 /// The menu of a runtime on another machine, while nothing runs.
-const MENU: [&str; 5] = [
+const MENU: [&str; 6] = [
     "Edit…",
     "Check the machine",
     "Upgrade…",
     "Restart daemon…",
     "Reinstall daemon…",
+    "Show daemon log",
 ];
 
 /// That menu while an operation runs: the line that says why its items are
@@ -1778,6 +1784,7 @@ fn an_app_process_without_the_app_homes_lock_runs_no_steps(cx: &mut TestAppConte
             "Upgrade…".to_owned(),
             "Restart daemon…".to_owned(),
             "Reinstall daemon…".to_owned(),
+            "Show daemon log".to_owned(),
         ]),
         "{lines:?}"
     );
@@ -2511,7 +2518,8 @@ fn a_window_that_could_not_lock_the_app_home_runs_no_steps(cx: &mut TestAppConte
             UNLOCKED_TEXT,
             "Upgrade…",
             "Restart daemon…",
-            "Reinstall daemon…"
+            "Reinstall daemon…",
+            "Show daemon log"
         ]
     );
     for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
@@ -2592,7 +2600,8 @@ fn a_root_never_told_of_the_app_homes_lock_runs_no_steps(cx: &mut TestAppContext
             UNLOCKED_TEXT,
             "Upgrade…",
             "Restart daemon…",
-            "Reinstall daemon…"
+            "Reinstall daemon…",
+            "Show daemon log"
         ]
     );
     for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
@@ -3739,4 +3748,601 @@ fn a_second_question_confirmed_under_a_closed_page_shows_the_page_on_its_steps(
     assert!(root.read_with(cx, |root, _| root.page_shown()));
     assert_eq!(row_names(cx, window)[0], "Connect over SSH: done");
     assert!(!dialog_open(cx, window));
+}
+
+// ---- The daemon's log ---------------------------------------------------------
+
+/// The view's note, written out.
+const LOG_NOTE: &str = "The daemon writes a secret's value it knows as [secret], except as the \
+                        plugins guide's \"What masking cannot do\" says, and its log can name a \
+                        secret's variable or command. This view also hides runs of 64 or more \
+                        hex digits, and SmithAgents keeps none of these lines.";
+
+/// A log of two lines, as the library hands it: one line it hid a run of
+/// hex digits in.
+fn two_lines() -> DaemonLog {
+    DaemonLog {
+        lines: vec!["started".into(), "[hidden]".into()],
+        bytes: Some(10),
+    }
+}
+
+/// `show_daemon_log` for the runtime of Workspace `id`, as the root is asked.
+fn show_log(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+) -> Result<(), String> {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.show_daemon_log(id, &runtime_of(id), window, cx)
+        })
+    })
+    .unwrap()
+}
+
+/// How far the log's first line is below the top of its list, in pixels, on
+/// a fresh frame: it shrinks as the list scrolls down.
+fn first_line_at(cx: &mut TestAppContext, window: WindowHandle<Root>) -> f32 {
+    let mut at = 0.;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let line = window.find(log_line_id(0)).bounds().top();
+        let list = window.find(LOG_ID).bounds().top();
+        at = f32::from(line - list);
+    })
+    .unwrap();
+    at
+}
+
+#[gpui_kit::test]
+fn show_daemon_log_shows_its_lines_and_its_promise(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_logs(vec![Ok(two_lines())]);
+    let release = scripted.hold(Asked::Log);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // The last item of the menu of a runtime on another machine. It asks no
+    // question: it changes nothing there.
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    assert_eq!(MENU.last(), Some(&"Show daemon log"));
+    choose_in_menu(cx, window, "Show daemon log");
+    assert!(!dialog_open(cx, window));
+    until(cx, "the log's read", |_| scripted.times(Asked::Log) == 1);
+
+    // While it is read: the title, and what is done with the time passed.
+    assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
+    assert_eq!(name(cx, window, LOG_READING_ID), "Show daemon log · 0 s");
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(name(cx, window, LOG_READING_ID), "Show daemon log · 3 s");
+    assert!(!drawn(cx, window, LOG_ID));
+    assert!(!drawn(cx, window, PANEL_CLOSE_ID));
+    assert!(root.read_with(cx, |root, _| root.log_read_under_way()));
+    // It is the page's one operation meanwhile.
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), busy_menu());
+    press(cx, window, "escape");
+
+    release();
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert_eq!(scripted.asked(), [Asked::Log]);
+    assert!(!root.read_with(cx, |root, _| root.log_read_under_way()));
+    assert!(!drawn(cx, window, LOG_READING_ID));
+    assert!(!drawn(cx, window, LOG_ERROR_ID));
+    assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
+    assert_eq!(
+        name(cx, window, LOG_CAPTION_ID),
+        "The last 2 lines of run/daemon.log, which holds 1 MB in all."
+    );
+    assert_eq!(name(cx, window, LOG_NOTE_ID), LOG_NOTE);
+    // Its lines as the library gave them, what it hid kept as it is.
+    assert_eq!(name(cx, window, log_line_id(0)), "started");
+    assert_eq!(name(cx, window, log_line_id(1)), "[hidden]");
+    assert!(!drawn(cx, window, log_line_id(2)));
+
+    // Close takes the panel, and its lines with it; the page is free.
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Daemon log of build box"
+    );
+    click(cx, window, PANEL_CLOSE_ID);
+    for gone in [LOG_ID, LOG_TITLE_ID, LOG_CAPTION_ID, LOG_NOTE_ID] {
+        assert!(!drawn(cx, window, gone), "{gone} went with the panel");
+    }
+    assert!(!drawn(cx, window, log_line_id(0)));
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::Log]);
+}
+
+#[gpui_kit::test]
+fn the_logs_lines_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    let mut lines = vec!["started".to_owned()];
+    lines.extend((1..200).map(|n| format!("line {n}")));
+    scripted.answer_logs(vec![Ok(DaemonLog {
+        lines,
+        bytes: Some(34_000_000),
+    })]);
+    // Studio is the open Workspace: its runtime's log is offered too.
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let list = machines_list(json!(STUDIO));
+    let (window, _root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    // The runtime's menu: Enter on its button, Down to "Show daemon log",
+    // Enter.
+    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    press(cx, window, "enter");
+    assert!(drawn(cx, window, "popup-menu"));
+    let selected = |cx: &mut TestAppContext| {
+        let mut chosen = false;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            chosen = window
+                .within("popup-menu")
+                .find_by_label("Show daemon log")
+                .selected()
+                == Some(true);
+        })
+        .unwrap();
+        chosen
+    };
+    for _ in 0..7 {
+        if selected(cx) {
+            break;
+        }
+        press(cx, window, "down");
+    }
+    assert!(selected(cx), "Down reaches Show daemon log");
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert_eq!(scripted.asked(), [Asked::Log]);
+    assert_eq!(
+        name(cx, window, LOG_CAPTION_ID),
+        "The last 200 lines of run/daemon.log, which holds 34 MB in all."
+    );
+
+    // The panel took the focus: Tab reaches the lines, one stop, a list
+    // named by the title, each line a list item whose name is its text.
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, LOG_ID));
+    assert_eq!(name(cx, window, LOG_ID), "Daemon log of build box");
+    let (mut lists, mut items) = (Vec::new(), 0);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        lists = window
+            .within(PAGE_ID)
+            .find_all_by_role(Role::List)
+            .into_iter()
+            .map(|list| list.label().unwrap_or_default().to_owned())
+            .collect();
+        items = window.within(LOG_ID).find_all_by_role(Role::ListItem).len();
+    })
+    .unwrap();
+    assert!(
+        lists.contains(&"Daemon log of build box".to_owned()),
+        "{lists:?}"
+    );
+    assert_eq!(items, 200, "each line is a list item");
+    assert_eq!(name(cx, window, log_line_id(0)), "started");
+    assert_eq!(name(cx, window, log_line_id(199)), "line 199");
+
+    // The arrow keys scroll it by a line, Page Down and Page Up by more,
+    // and neither past its ends.
+    let top = first_line_at(cx, window);
+    press(cx, window, "up");
+    assert_eq!(first_line_at(cx, window), top, "already at its top");
+    press(cx, window, "down");
+    let line_down = first_line_at(cx, window);
+    assert!(line_down < top, "Down scrolls: {line_down} < {top}");
+    press(cx, window, "pagedown");
+    let page_down = first_line_at(cx, window);
+    assert!(
+        line_down - page_down > top - line_down,
+        "Page Down scrolls further than Down: {page_down}, {line_down}, {top}"
+    );
+    press(cx, window, "pageup");
+    assert_eq!(first_line_at(cx, window), line_down);
+    press(cx, window, "up");
+    assert_eq!(first_line_at(cx, window), top);
+    for _ in 0..40 {
+        press(cx, window, "pagedown");
+    }
+    let bottom = first_line_at(cx, window);
+    press(cx, window, "down");
+    assert_eq!(first_line_at(cx, window), bottom, "already at its end");
+    assert!(has_focus(cx, window, LOG_ID), "the keys leave the focus");
+
+    // One stop: the next Tab is Close, and Enter takes the panel away.
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, PANEL_CLOSE_ID));
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Daemon log of build box"
+    );
+    press(cx, window, "enter");
+    assert!(!drawn(cx, window, LOG_ID));
+    assert!(has_focus(cx, window, PAGE_ID));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::Log]);
+}
+
+#[gpui_kit::test]
+fn a_failed_start_offers_its_log(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Err(RemoteError::DidNotStart {
+        exit: Some(1),
+        log: vec!["…".into(), "boom".into()],
+    })]);
+    scripted.answer_logs(vec![Ok(two_lines())]);
+    let release = scripted.hold(Asked::Activate);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    confirm(cx, window);
+    // While "Start the daemon" runs, no row offers the log.
+    until(cx, "the activation", |_| {
+        scripted.times(Asked::Activate) == 1
+    });
+    assert!(!drawn(cx, window, STEPS_LOG_ID));
+    release();
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    assert_eq!(
+        row_names(cx, window)[3],
+        "Start the daemon: failed, The daemon did not start on build box.\nboom"
+    );
+    assert_eq!(
+        label(cx, window, STEPS_ENDING_ID),
+        "The new daemon is in place on build box, and is not running."
+    );
+
+    // The failed row offers its daemon's log, once, named with the runtime.
+    let mut offered = 0;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        offered = window.find_all(STEPS_LOG_ID).len();
+    })
+    .unwrap();
+    assert_eq!(offered, 1);
+    assert_eq!(
+        name(cx, window, STEPS_LOG_ID),
+        "Show daemon log of build box"
+    );
+    assert!(!disabled(cx, window, STEPS_LOG_ID));
+
+    // Pressed, it reads the log once and shows it in the steps' place; the
+    // panel has the focus, so Tab reaches the lines.
+    click(cx, window, STEPS_LOG_ID);
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert_eq!(scripted.times(Asked::Log), 1);
+    assert_eq!(scripted.asked()[4..], [Asked::Log]);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert!(!drawn(cx, window, STEPS_LOG_ID));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
+    assert_eq!(
+        name(cx, window, LOG_CAPTION_ID),
+        "The last 2 lines of run/daemon.log, which holds 1 MB in all."
+    );
+    assert_eq!(name(cx, window, LOG_NOTE_ID), LOG_NOTE);
+    assert_eq!(name(cx, window, log_line_id(0)), "started");
+    assert_eq!(name(cx, window, log_line_id(1)), "[hidden]");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, LOG_ID));
+
+    // Close returns to the page: neither panel is left.
+    click(cx, window, PANEL_CLOSE_ID);
+    assert!(!drawn(cx, window, LOG_ID));
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 5);
+}
+
+/// Reading the log is one operation of the page, as a check is: refused
+/// while another runs, and another refused while it runs. It changes
+/// nothing, so a window that does not hold the app home's lock reads it
+/// too.
+#[gpui_kit::test]
+fn reading_the_log_is_one_operation_and_needs_no_lock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_logs(vec![Ok(two_lines())]);
+    let release = scripted.hold(Asked::Log);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    // Another app process holds the app home.
+    let (window, root) = open_with(cx, &home, machines_list(Value::Null), remote, shells, true);
+    press(cx, window, "cmd-shift-o");
+
+    // The items that change a machine are disabled under their line; the
+    // log's is not.
+    open_runtime_menu(cx, window, &studio());
+    let lines = menu_lines(cx, window);
+    assert!(
+        lines.ends_with(&[
+            RUNS_ELSEWHERE_TEXT.to_owned(),
+            "Upgrade…".to_owned(),
+            "Restart daemon…".to_owned(),
+            "Reinstall daemon…".to_owned(),
+            "Show daemon log".to_owned(),
+        ]),
+        "{lines:?}"
+    );
+    choose_in_menu(cx, window, "Show daemon log");
+    until(cx, "the log's read", |_| scripted.times(Asked::Log) == 1);
+    assert!(drawn(cx, window, LOG_READING_ID));
+
+    // While it is read, nothing else begins: a check, a second read (from
+    // the root, and from the page as a menu left open over it would ask).
+    let target = CheckTarget::Listed {
+        workspace: studio(),
+        runtime: studio_runtime(),
+    };
+    let checked = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| root.run_check(target.clone(), window, cx))
+        })
+        .unwrap();
+    assert_eq!(checked, Err(ONE_OPERATION_TEXT.into()));
+    assert_eq!(
+        show_log(cx, window, &root, &studio()),
+        Err(ONE_OPERATION_TEXT.into())
+    );
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::ShowLog {
+            workspace: studio(),
+            runtime: studio_runtime(),
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        label(cx, window, OPERATION_ERROR_ID),
+        "Wait for the steps under way to end."
+    );
+    // Its item is disabled meanwhile, under the line that says why.
+    open_runtime_menu(cx, window, &studio());
+    assert!(menu_lines(cx, window).contains(&"Wait for the steps under way to end.".to_owned()));
+    choose_in_menu(cx, window, "Show daemon log");
+    assert!(
+        drawn(cx, window, "popup-menu"),
+        "a disabled item does nothing"
+    );
+    press(cx, window, "escape");
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::Log]);
+
+    release();
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert!(!drawn(cx, window, OPERATION_ERROR_ID));
+    click(cx, window, PANEL_CLOSE_ID);
+
+    // While a check runs, the log is not read.
+    let release = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Check the machine");
+    until(cx, "the check runs", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    assert_eq!(
+        show_log(cx, window, &root, &studio()),
+        Err(ONE_OPERATION_TEXT.into())
+    );
+    assert!(!drawn(cx, window, LOG_TITLE_ID));
+    release();
+    until_checked(cx, window);
+    assert_eq!(scripted.asked(), [Asked::Log, Asked::CheckMachine]);
+
+    // A runtime on this computer has no log to read here, and one no
+    // longer listed is said so; neither asks the machine anything.
+    assert_eq!(show_log(cx, window, &root, &WorkspaceId::local()), Ok(()));
+    assert!(!root.read_with(cx, |root, _| root.log_read_under_way()));
+    assert_eq!(
+        cx.update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.show_daemon_log(&studio(), &runtime_of(&far()), window, cx)
+            })
+        })
+        .unwrap(),
+        Err("That runtime is no longer in the list.".into())
+    );
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::Log, Asked::CheckMachine]);
+}
+
+/// A read that fails says why in the lines' place, with the module's
+/// sentence; one that ends without an answer says so. A log is kept only
+/// while the page shows it: the page closed, its lines go, and a read that
+/// ends under the closed page keeps none.
+#[gpui_kit::test]
+fn a_log_that_cannot_be_read_says_why_and_a_closed_page_keeps_no_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_logs(vec![Err(RemoteError::SshTimedOut), Ok(two_lines())]);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // SSH's own failure: its sentence, and neither a caption, a note nor a
+    // line.
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the failure", |cx| drawn(cx, window, LOG_ERROR_ID));
+    assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
+    assert_eq!(
+        name(cx, window, LOG_ERROR_ID),
+        "SSH to dev@build.example did not answer in time."
+    );
+    for absent in [LOG_ID, LOG_CAPTION_ID, LOG_NOTE_ID, LOG_READING_ID] {
+        assert!(!drawn(cx, window, absent), "{absent} is not drawn");
+    }
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Daemon log of build box"
+    );
+    // The page closed and shown again: a failure holds no line, and stays.
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    press(cx, window, "cmd-shift-o");
+    assert!(drawn(cx, window, LOG_ERROR_ID));
+
+    // Read again, it shows its lines. The page closed: they go with it.
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert_eq!(scripted.asked(), [Asked::Log, Asked::Log]);
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    press(cx, window, "cmd-shift-o");
+    assert!(!drawn(cx, window, LOG_TITLE_ID));
+    assert!(!drawn(cx, window, LOG_ID));
+    assert!(!drawn(cx, window, log_line_id(0)));
+
+    // A read that ends under the closed page keeps no line either: the
+    // page shown again shows none, and is free.
+    let release = scripted.hold(Asked::Log);
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the log's read", |_| scripted.times(Asked::Log) == 3);
+    press(cx, window, "escape");
+    assert!(root.read_with(cx, |root, _| root.log_read_under_way()));
+    release();
+    until(cx, "the read to end", |cx| {
+        !root.read_with(cx, |root, _| root.log_read_under_way())
+    });
+    press(cx, window, "cmd-shift-o");
+    assert!(!drawn(cx, window, LOG_TITLE_ID));
+    assert!(!drawn(cx, window, LOG_ID));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    press(cx, window, "escape");
+
+    // The scripted machine has no answer for the next read, so its work
+    // panics on the runner's thread: the read ended without an answer.
+    scripted.answer_logs(vec![]);
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the ending without an answer", |cx| {
+        drawn(cx, window, LOG_ERROR_ID)
+    });
+    assert_eq!(
+        name(cx, window, LOG_ERROR_ID),
+        "The read of the daemon log of build box ended without an answer. Nothing was changed \
+         there."
+    );
+    assert!(!drawn(cx, window, LOG_ID));
+    click(cx, window, PANEL_CLOSE_ID);
+    assert!(!drawn(cx, window, LOG_ERROR_ID));
+    assert_eq!(scripted.times(Asked::Log), 4);
+    assert_eq!(scripted.times(Asked::CheckMachine), 0);
+}
+
+/// With "Another machine, over SSH" chosen, Create Workspace waits for any
+/// operation of the page: a log's read and steps under way, as a check.
+#[gpui_kit::test]
+fn create_with_another_machine_chosen_waits_for_a_logs_read_and_for_steps(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    scripted.answer_logs(vec![Ok(two_lines())]);
+    let release = scripted.hold(Asked::Log);
+    let (window, root) = open(cx, &home, studio_list(Value::Null), &scripted);
+
+    // A log's read, held.
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the log's read", |_| scripted.times(Asked::Log) == 1);
+    new_ssh_form(cx, window);
+    fill(cx, window, NAME_INPUT_ID, "Lab");
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@spare.example");
+    assert!(disabled(cx, window, CREATE_ID));
+    assert_eq!(
+        label(cx, window, FORM_BUSY_ID),
+        "Wait for the steps under way to end."
+    );
+    click(cx, window, CREATE_ID);
+    click(cx, window, NAME_INPUT_ID);
+    press(cx, window, "enter");
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert!(!dialog_open(cx, window));
+    release();
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert!(!disabled(cx, window, CREATE_ID));
+    assert!(!drawn(cx, window, FORM_BUSY_ID));
+
+    // Steps under way, held at their check.
+    let release = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    assert!(root.read_with(cx, |root, _| root.steps_under_way()));
+    assert!(disabled(cx, window, CREATE_ID));
+    assert_eq!(
+        label(cx, window, FORM_BUSY_ID),
+        "Wait for the steps under way to end."
+    );
+    click(cx, window, CREATE_ID);
+    click(cx, window, NAME_INPUT_ID);
+    press(cx, window, "enter");
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert!(!dialog_open(cx, window));
+    assert!(drawn(cx, window, CREATE_ID), "the form stays");
+    release();
+    until_ended(cx, window, &scripted, 5);
+    assert!(!disabled(cx, window, CREATE_ID));
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::Log,
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
 }

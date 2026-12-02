@@ -492,6 +492,8 @@ impl AppRoot {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
         self.page.update(cx, |page, cx| page.close_form(cx));
+        // A daemon's log is kept only while the page shows it.
+        self.log_hidden(cx);
         self.engine.set_hidden(false);
         let before = self
             .focus_before_page
@@ -522,7 +524,10 @@ impl AppRoot {
     /// `Ask` asks the question before a runtime's daemon is changed, `Steps`
     /// runs what the question's own button confirmed, and `TryAgain` asks
     /// that question again ([`runs`]). `CancelCopy` ends the copy of the
-    /// steps under way, and nothing else of them.
+    /// steps under way, and nothing else of them. `ShowLog` reads the log
+    /// of a runtime's daemon and shows it ([`AppRoot::show_daemon_log`]),
+    /// the page saying why when it is refused; `StepsLog` does so for the
+    /// runtime the steps shown are of.
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
@@ -604,6 +609,13 @@ impl AppRoot {
                 asked,
             } => self.question_confirmed(workspace, runtime, *kind, *asked, window, cx),
             PageEvent::TryAgain => self.try_again(window, cx),
+            PageEvent::ShowLog { workspace, runtime } => {
+                if let Err(text) = self.show_daemon_log(workspace, runtime, window, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.operation_failed(text, cx));
+                }
+            }
+            PageEvent::StepsLog => self.steps_log(window, cx),
         }
     }
 
