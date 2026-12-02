@@ -35,10 +35,9 @@
 
 use std::time::Instant;
 
-use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
-    Asked, BundleRoots, ForwardReason, InstallEvent, InstallKind, PathInUse, RemoteError, Step,
-    StepNote, Unanswered,
+    Asked, BundleRoots, DaemonLog, ForwardReason, InstallEvent, InstallKind, PathInUse,
+    RemoteError, Step, StepNote, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 
@@ -821,8 +820,9 @@ pub fn daemon_log_title(name: &str) -> String {
 ///
 /// The number is of the lines `log` holds, which are the ones shown ("The
 /// last line" for one); the size is the whole file's, as [`size_text`] says
-/// it, and is left out when it was not read. A log with no line to show is
-/// said empty.
+/// it. The size is left out when it was not read, and when the file holds
+/// less than 1 MB: [`size_text`] says at least "1 MB", which a smaller file
+/// does not hold. A log with no line to show is said empty.
 pub fn daemon_log_caption(log: &DaemonLog) -> String {
     let lines = match log.lines.len() {
         0 => return "The log is empty.".to_owned(),
@@ -830,13 +830,17 @@ pub fn daemon_log_caption(log: &DaemonLog) -> String {
         count => format!("The last {count} lines"),
     };
     match log.bytes {
-        Some(bytes) => format!(
+        Some(bytes) if bytes >= SMALLEST_SIZE_SAID => format!(
             "{lines} of run/daemon.log, which holds {} in all.",
             size_text(bytes)
         ),
-        None => format!("{lines} of run/daemon.log."),
+        _ => format!("{lines} of run/daemon.log."),
     }
 }
+
+/// The smallest size of a log the caption says: 1 MB, the least
+/// [`size_text`] reads.
+const SMALLEST_SIZE_SAID: u64 = 1_000_000;
 
 /// While the log is read: [`LOG_LABEL`], then ` · ` and the time passed
 /// (0 s when `now` is before `since`), as a check's running line reads.

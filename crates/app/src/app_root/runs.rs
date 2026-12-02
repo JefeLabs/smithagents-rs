@@ -104,8 +104,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use smithagents_client::remote::{
-    run_install, Asked, DaemonFound, InstallEvent, InstallKind, MachineCheck, RemoteError, Step,
-    StepNote, Tool, Unanswered,
+    run_install, Asked, DaemonFound, DaemonLog, InstallEvent, InstallKind, MachineCheck,
+    RemoteError, Step, StepNote, Tool, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::sync::mpsc;
@@ -115,10 +115,9 @@ use crate::app_lock::LockState;
 use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
 };
-use crate::install_vm::{daemon_log_title, log_no_answer_text};
 use crate::install_vm::{
-    held_text, steps_vm, ConnectState, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
-    UNLOCKED_TEXT,
+    daemon_log_title, held_text, log_no_answer_text, steps_vm, ConnectState, QuestionContext,
+    StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT,
 };
 use crate::link::{logged_remote_error, LinkFailure};
 use crate::model::Connection;
@@ -126,10 +125,8 @@ use crate::remote_runner::{CancelCopy, CopyCanceller};
 use crate::shell_state::ShellState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
-use crate::workspace_vm::remote_failure_text;
-use crate::workspace_vm::runtime_shown_name;
+use crate::workspace_vm::{remote_failure_text, runtime_shown_name};
 use crate::workspaces::{Place, RuntimeId, SshRuntime, Workspace, WorkspaceId};
-use smithagents_client::remote::DaemonLog;
 
 /// How often the time a check or a step has run is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -1299,6 +1296,22 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.read_log(workspace, runtime, false, window, cx)
+    }
+
+    /// [`AppRoot::show_daemon_log`]; `from_steps` when the steps' own `Show
+    /// daemon log` asked. The steps shown are then kept aside by the page
+    /// and come back at the log's Close, with their "Connect" row followed
+    /// on meanwhile. A read asked from a runtime's menu takes the panel for
+    /// good: steps whose "Connect" row was still followed leave it.
+    fn read_log(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        from_steps: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.runs.running() {
             tracing::info!("not reading a daemon's log: another operation runs");
             return Err(ONE_OPERATION_TEXT.to_owned());
@@ -1313,9 +1326,11 @@ impl AppRoot {
         };
         tracing::info!(workspace = %workspace, runtime = %runtime,
             "reading the log of a runtime's daemon");
-        // The log takes the panel: steps whose "Connect" row was still
-        // followed leave it.
-        self.runs.following = None;
+        if !from_steps {
+            // The log takes the panel: steps whose "Connect" row was still
+            // followed leave it.
+            self.runs.following = None;
+        }
         let since = cx.background_executor().now();
         let remote = (self.remote.remotes)(&of.ssh);
         let (tell, mut news) = mpsc::unbounded_channel();
@@ -1349,7 +1364,7 @@ impl AppRoot {
         let busy = self.busy();
         self.page.update(cx, |page, cx| {
             page.set_busy(busy, cx);
-            page.show_log_reading(title, since, cx);
+            page.show_log_reading(title, since, from_steps, cx);
         });
         Ok(())
     }
@@ -1363,12 +1378,14 @@ impl AppRoot {
     /// The `Show daemon log` of a failed "Start the daemon": the log of the
     /// daemon of the runtime the steps shown are of is read, once, and
     /// shown in the steps' place. Why it is not read is said on the page.
+    /// The log's Close brings the steps back, whatever the read answered:
+    /// their failed row, their ending and `Try again` are as they were.
     pub(super) fn steps_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((workspace, runtime, _)) = self.runs.shown.clone() else {
             tracing::debug!("Show daemon log with no steps shown");
             return;
         };
-        if let Err(text) = self.show_daemon_log(&workspace, &runtime, window, cx) {
+        if let Err(text) = self.read_log(&workspace, &runtime, true, window, cx) {
             self.page
                 .update(cx, |page, cx| page.operation_failed(text, cx));
         }

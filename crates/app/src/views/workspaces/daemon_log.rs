@@ -15,9 +15,15 @@
 //!
 //! The lines are a list named by the title ([`LOG_ID`]), drawn in the
 //! monospaced font, each a list item whose name is its text. The list is
-//! one Tab stop, between the panel's own focus and `Close`; with the focus
-//! on it, the arrow keys scroll it by a line and Page Up and Page Down by
-//! what it shows, less a line.
+//! one Tab stop, between the panel's own focus and `Close`. It opens at its
+//! end, on the newest lines; with the focus on it, the arrow keys scroll it
+//! by a line, Page Up and Page Down by what it shows, less a line, and Home
+//! and End go to its first and last line. A key held with Cmd, Ctrl or Alt
+//! is left to the window.
+//!
+//! `Close` takes the panel and its lines away. After a read asked from the
+//! steps' own `Show daemon log`, the steps are shown again in its place;
+//! the focus then goes to their panel.
 //!
 //! It draws what it was given: the lines as the library handed them
 //! ([`DaemonLog`]), cleaned, cut and with what it hid marked there. They
@@ -31,8 +37,8 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::{
     div, point, px, Context, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, Role, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    KeyDownEvent, Keystroke, ParentElement as _, Pixels, Role, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use smithagents_client::remote::DaemonLog;
 
@@ -94,13 +100,17 @@ pub(super) struct LogPanel {
 }
 
 impl LogPanel {
-    /// The panel titled `title`, in `state`, its list at its top.
+    /// The panel titled `title`, in `state`, its list at its end: the
+    /// newest lines, which are the ones a start that just failed wrote.
     pub(super) fn new(title: String, state: LogState, cx: &mut Context<WorkspacesPage>) -> Self {
+        let scroll = ScrollHandle::new();
+        // Taken as the list is first drawn.
+        scroll.scroll_to_bottom();
         Self {
             title,
             state,
             focus: cx.focus_handle().tab_stop(true),
-            scroll: ScrollHandle::new(),
+            scroll,
         }
     }
 
@@ -114,22 +124,30 @@ impl LogPanel {
         matches!(self.state, LogState::Reading { .. })
     }
 
-    /// Scrolls the lines for `key` pressed on the list: an arrow key by a
-    /// line, Page Up and Page Down by what the list shows, less a line;
-    /// never past either end. Whether `key` is one of them.
-    pub(super) fn scroll_by_key(&self, key: &str) -> bool {
+    /// Scrolls the lines for the key of `keystroke`, pressed on the list:
+    /// an arrow key by a line, Page Up and Page Down by what the list
+    /// shows, less a line, Home to the first line and End to the last;
+    /// never past either end. Whether the key is one of them. A key held
+    /// with Cmd, Ctrl or Alt is not: it is left to the window.
+    pub(super) fn scroll_by_key(&self, keystroke: &Keystroke) -> bool {
+        let held = &keystroke.modifiers;
+        if held.platform || held.control || held.alt {
+            return false;
+        }
         let shown = self.scroll.bounds().size.height;
         let page = (shown - LINE_STEP).max(LINE_STEP);
         let offset = self.scroll.offset();
+        let lowest = -self.scroll.max_offset().y;
         // The offset is zero at the top and falls as the list scrolls down.
-        let y = match key {
+        let y = match keystroke.key.as_str() {
             "down" => offset.y - LINE_STEP,
             "up" => offset.y + LINE_STEP,
             "pagedown" => offset.y - page,
             "pageup" => offset.y + page,
+            "home" => px(0.),
+            "end" => lowest,
             _ => return false,
         };
-        let lowest = -self.scroll.max_offset().y;
         self.scroll
             .set_offset(point(offset.x, y.max(lowest).min(px(0.))));
         true
@@ -194,7 +212,7 @@ impl LogPanel {
                         .aria_label(self.title.clone())
                         .track_focus(&self.focus)
                         .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
-                            if page.log_key(&event.keystroke.key) {
+                            if page.log_key(&event.keystroke) {
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -224,9 +242,16 @@ impl LogPanel {
                 .accessibility_label(close_label(&self.title))
                 .outline()
                 .small()
-                .on_click(cx.listener(|_, _, _, cx| {
+                .on_click(cx.listener(|_, _, window, cx| {
                     tracing::debug!("the log's Close, on the start page");
                     cx.emit(PageEvent::ClosePanel);
+                    // After the root has closed the panel, which the page's
+                    // event reaches first: steps shown again in its place
+                    // take the focus, which would go with this button.
+                    let page = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
+                    });
                 }))
         });
         panel.child(h_flex().w_full().gap_2().justify_end().children(close))

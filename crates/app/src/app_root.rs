@@ -592,9 +592,13 @@ impl AppRoot {
                 }
             }
             PageEvent::ClosePanel => {
-                // Steps whose "Connect" row was still followed go with it.
-                self.panel_goes();
-                self.page.update(cx, |page, cx| page.close_panel(cx))
+                // Steps whose "Connect" row was still followed go with it;
+                // steps that come back from under a log they were left for
+                // are still shown, and followed on.
+                let steps_back = self.page.update(cx, |page, cx| page.close_panel(cx));
+                if !steps_back {
+                    self.panel_goes();
+                }
             }
             PageEvent::CancelCopy => self.cancel_copy(cx),
             PageEvent::Ask {

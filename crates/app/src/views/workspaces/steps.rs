@@ -26,7 +26,8 @@
 //! `Show daemon log` is drawn on the row of "Start the daemon", at its end,
 //! once that step has failed, and at no other time ([`STEPS_LOG_ID`]); its
 //! name says which runtime's daemon. It only says [`PageEvent::StepsLog`]:
-//! the root reads the log, once, and shows it in the steps' place.
+//! the root reads the log, once, and shows it in the steps' place; the
+//! log's `Close` shows the steps again, as they then stand.
 
 use std::time::Instant;
 
@@ -42,10 +43,9 @@ use gpui_kit::{
 use super::{PageEvent, WorkspacesPage, CANCEL_COPY_ID, PANEL_CLOSE_ID};
 use crate::check_vm::{line_label, CheckLineVm, Severity};
 use crate::install_vm::{
-    cancel_copy_label, close_label, try_again_label, StepState, StepsVm, CLOSE_LABEL, COPY_STEP,
-    TRY_AGAIN_LABEL,
+    cancel_copy_label, close_label, show_log_label, try_again_label, StepState, StepsVm,
+    CLOSE_LABEL, COPY_STEP, LOG_LABEL, START_STEP, TRY_AGAIN_LABEL,
 };
-use crate::install_vm::{show_log_label, LOG_LABEL, START_STEP};
 use crate::views::pane_heading;
 use crate::workspace_vm::CANCEL_LABEL;
 

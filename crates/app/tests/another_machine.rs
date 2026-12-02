@@ -71,10 +71,10 @@ use smithagents_app::views::workspaces::{
 };
 use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
-use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
-    Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallEvent, InstallKind,
-    MachineCheck, PathInUse, RemoteError, Step, StepNote, Tool, ToolFound, Tools, Unanswered,
+    Asked as RunAsked, BinFolder, BinOthers, DaemonFound, DaemonLog, Destination, InstallEvent,
+    InstallKind, MachineCheck, PathInUse, RemoteError, Step, StepNote, Tool, ToolFound, Tools,
+    Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
@@ -1670,6 +1670,9 @@ fn a_folder_that_is_not_smithagents_own_is_refused_before_a_byte_is_copied(
         "Copy the daemon: failed, Copying the daemon to build box failed: the folder bin there \
          is not a SmithAgents daemon's, and was left as it is"
     );
+    // A failed row of another step than the start offers no log.
+    assert!(!drawn(cx, window, STEPS_LOG_ID));
+    assert!(drawn(cx, window, TRY_AGAIN_ID));
     assert_eq!(
         label(cx, window, STEPS_ENDING_ID),
         "Nothing was stopped or replaced on build box. A part of the copy may be left in the \
@@ -3840,7 +3843,7 @@ fn show_daemon_log_shows_its_lines_and_its_promise(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
     assert_eq!(
         name(cx, window, LOG_CAPTION_ID),
-        "The last 2 lines of run/daemon.log, which holds 1 MB in all."
+        "The last 2 lines of run/daemon.log."
     );
     assert_eq!(name(cx, window, LOG_NOTE_ID), LOG_NOTE);
     // Its lines as the library gave them, what it hid kept as it is.
@@ -3946,9 +3949,33 @@ fn the_logs_lines_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) 
     assert_eq!(name(cx, window, log_line_id(0)), "started");
     assert_eq!(name(cx, window, log_line_id(199)), "line 199");
 
+    // It opens at its end, on the newest lines: Down and End move nothing.
+    let bottom = first_line_at(cx, window);
+    assert!(bottom < 0., "the first line is scrolled away: {bottom}");
+    press(cx, window, "down");
+    assert_eq!(first_line_at(cx, window), bottom, "it opens at its end");
+    press(cx, window, "end");
+    assert_eq!(first_line_at(cx, window), bottom);
+    // Home goes to the first line and End back to the last. A key held
+    // with Cmd is not the list's: it scrolls nothing.
+    press(cx, window, "home");
+    let top = first_line_at(cx, window);
+    assert!(top >= 0., "the first line is shown: {top}");
+    press(cx, window, "cmd-end");
+    assert_eq!(first_line_at(cx, window), top, "Cmd-End is the window's");
+    press(cx, window, "end");
+    assert_eq!(first_line_at(cx, window), bottom);
+    press(cx, window, "cmd-home");
+    assert_eq!(
+        first_line_at(cx, window),
+        bottom,
+        "Cmd-Home is the window's"
+    );
+    press(cx, window, "home");
+    assert_eq!(first_line_at(cx, window), top);
+
     // The arrow keys scroll it by a line, Page Down and Page Up by more,
     // and neither past its ends.
-    let top = first_line_at(cx, window);
     press(cx, window, "up");
     assert_eq!(first_line_at(cx, window), top, "already at its top");
     press(cx, window, "down");
@@ -3967,7 +3994,11 @@ fn the_logs_lines_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) 
     for _ in 0..40 {
         press(cx, window, "pagedown");
     }
-    let bottom = first_line_at(cx, window);
+    assert_eq!(
+        first_line_at(cx, window),
+        bottom,
+        "Page Down reaches its end"
+    );
     press(cx, window, "down");
     assert_eq!(first_line_at(cx, window), bottom, "already at its end");
     assert!(has_focus(cx, window, LOG_ID), "the keys leave the focus");
@@ -4056,7 +4087,7 @@ fn a_failed_start_offers_its_log(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, LOG_TITLE_ID), "Daemon log of build box");
     assert_eq!(
         name(cx, window, LOG_CAPTION_ID),
-        "The last 2 lines of run/daemon.log, which holds 1 MB in all."
+        "The last 2 lines of run/daemon.log."
     );
     assert_eq!(name(cx, window, LOG_NOTE_ID), LOG_NOTE);
     assert_eq!(name(cx, window, log_line_id(0)), "started");
@@ -4064,10 +4095,102 @@ fn a_failed_start_offers_its_log(cx: &mut TestAppContext) {
     press(cx, window, "tab");
     assert!(has_focus(cx, window, LOG_ID));
 
-    // Close returns to the page: neither panel is left.
+    // Close returns to the steps: the log and its lines go, and the failed
+    // row, the ending, its own log button and Try again are as they were.
+    let steps_are_back = |cx: &mut TestAppContext| {
+        assert!(!drawn(cx, window, LOG_ID));
+        assert!(!drawn(cx, window, LOG_TITLE_ID));
+        assert!(!drawn(cx, window, LOG_ERROR_ID));
+        assert!(!drawn(cx, window, log_line_id(0)));
+        assert_eq!(
+            label(cx, window, STEPS_TITLE_ID),
+            "Reinstalling the daemon on build box"
+        );
+        assert_eq!(
+            row_names(cx, window)[3],
+            "Start the daemon: failed, The daemon did not start on build box.\nboom"
+        );
+        assert_eq!(
+            label(cx, window, STEPS_ENDING_ID),
+            "The new daemon is in place on build box, and is not running."
+        );
+        assert!(drawn(cx, window, STEPS_LOG_ID));
+        assert_eq!(
+            name(cx, window, TRY_AGAIN_ID),
+            "Try again: Reinstalling the daemon on build box"
+        );
+        assert_eq!(
+            name(cx, window, PANEL_CLOSE_ID),
+            "Close: Reinstalling the daemon on build box"
+        );
+    };
+    click(cx, window, PANEL_CLOSE_ID);
+    steps_are_back(cx);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    // The steps' panel has the focus: Tab reaches the row's log button.
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, STEPS_LOG_ID));
+
+    // A read that fails is closed onto the steps too.
+    scripted.answer_logs(vec![Err(RemoteError::SshTimedOut)]);
+    click(cx, window, STEPS_LOG_ID);
+    until(cx, "the failure", |cx| drawn(cx, window, LOG_ERROR_ID));
+    assert_eq!(
+        name(cx, window, LOG_ERROR_ID),
+        "SSH to dev@build.example did not answer in time."
+    );
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(scripted.asked()[4..], [Asked::Log, Asked::Log]);
+    click(cx, window, PANEL_CLOSE_ID);
+    steps_are_back(cx);
+
+    // Try again asks the run's question again, and by itself runs nothing.
+    click(cx, window, TRY_AGAIN_ID);
+    assert_eq!(
+        question(cx, window).0,
+        "Reinstall the daemon on build box?".to_owned()
+    );
+    cancel(cx, window);
+    steps_are_back(cx);
+
+    // The steps' own Close takes them away for good: nothing is aside.
+    click(cx, window, PANEL_CLOSE_ID);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert!(!drawn(cx, window, LOG_TITLE_ID));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 6);
+}
+
+/// A log read from a runtime's menu while steps that ended are shown takes
+/// their place for good: its Close returns to the page, not to them.
+#[gpui_kit::test]
+fn a_log_from_the_menu_is_closed_onto_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Err(RemoteError::DidNotStart {
+        exit: Some(1),
+        log: vec!["boom".into()],
+    })]);
+    scripted.answer_logs(vec![Ok(two_lines())]);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+    assert!(drawn(cx, window, STEPS_LOG_ID));
+
+    choose(cx, window, &studio(), "Show daemon log");
+    until(cx, "the log's lines", |cx| drawn(cx, window, LOG_ID));
+    assert!(!drawn(cx, window, STEPS_ID));
     click(cx, window, PANEL_CLOSE_ID);
     assert!(!drawn(cx, window, LOG_ID));
     assert!(!drawn(cx, window, STEPS_ID));
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
     assert!(root.read_with(cx, |root, _| root.page_shown()));
     cx.run_until_parked();
     assert_eq!(scripted.asked().len(), 5);

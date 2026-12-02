@@ -28,10 +28,9 @@ use smithagents_app::install_vm::{
 };
 use smithagents_app::workspace_vm::{remote_failure_text, size_text, CONNECTED_TEXT};
 use smithagents_app::workspaces::{DataPathChoice, SshRuntime};
-use smithagents_client::remote::DaemonLog;
 use smithagents_client::remote::{
-    BundleRoots, DaemonFound, Destination, ForwardReason, InstallEvent, InstallKind, MachineCheck,
-    PathInUse, RemoteError, Step, StepNote, Tools, Unanswered,
+    BundleRoots, DaemonFound, DaemonLog, Destination, ForwardReason, InstallEvent, InstallKind,
+    MachineCheck, PathInUse, RemoteError, Step, StepNote, Tools, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_core::text;
@@ -1668,11 +1667,33 @@ fn the_log_says_how_much_it_shows() {
     assert_eq!(daemon_log_title("build box"), "Daemon log of build box");
 
     // Fewer lines than the most it shows: their number, as it is; one line
-    // is said as one. The size is the module's own size text.
+    // is said as one. The size is the module's own size text, which reads
+    // at least "1 MB": of a file that holds less, no size is claimed.
     assert_eq!(
         daemon_log_caption(&DaemonLog {
             lines: vec!["started".into(), "[hidden]".into()],
             bytes: Some(10)
+        }),
+        "The last 2 lines of run/daemon.log."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["started".into(), "[hidden]".into()],
+            bytes: Some(999_999)
+        }),
+        "The last 2 lines of run/daemon.log."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["started".into()],
+            bytes: Some(0)
+        }),
+        "The last line of run/daemon.log."
+    );
+    assert_eq!(
+        daemon_log_caption(&DaemonLog {
+            lines: vec!["started".into(), "[hidden]".into()],
+            bytes: Some(1_000_000)
         }),
         "The last 2 lines of run/daemon.log, which holds 1 MB in all."
     );
@@ -1681,11 +1702,9 @@ fn the_log_says_how_much_it_shows() {
             lines: vec!["started".into()],
             bytes: Some(2_500_000_000)
         }),
-        format!(
-            "The last line of run/daemon.log, which holds {} in all.",
-            size_text(2_500_000_000)
-        )
+        "The last line of run/daemon.log, which holds 3 GB in all."
     );
+    assert_eq!(size_text(2_500_000_000), "3 GB");
     // A size that was not read is not said.
     assert_eq!(
         daemon_log_caption(&DaemonLog {

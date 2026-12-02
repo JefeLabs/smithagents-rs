@@ -34,7 +34,8 @@
 //! nothing: the page says [`PageEvent::ShowLog`], and the root reads the end
 //! of the daemon's log there and shows it in the panel ([`daemon_log`]), in
 //! the place of a check or of steps. A failed "Start the daemon" offers the
-//! same on its row ([`PageEvent::StepsLog`]). The log's lines are held by
+//! same on its row ([`PageEvent::StepsLog`]); the steps are then kept aside,
+//! and the log's `Close` shows them again. The log's lines are held by
 //! that panel alone and go with it: at its `Close`, when another panel takes
 //! its place, and when the page is closed
 //! ([`WorkspacesPage::forget_log`]).
@@ -90,11 +91,12 @@ pub use form::{
 };
 pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
-pub use steps::STEPS_LOG_ID;
 pub use steps::{
-    step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_NOTE_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID,
-    TRY_AGAIN_ID,
+    step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_LOG_ID, STEPS_NOTE_ID, STEPS_TITLE_ID,
+    STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
+
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -106,14 +108,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, Anchor, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity,
-    Window,
+    InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, Pixels, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    WeakEntity, Window,
 };
 
 use crate::check_vm::{CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT};
 use crate::install_vm::{
-    asked, confirm_texts, QuestionContext, StepsVm, REINSTALL_LABEL, RESTART_LABEL,
+    asked, confirm_texts, QuestionContext, StepsVm, LOG_LABEL, REINSTALL_LABEL, RESTART_LABEL,
     RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT, UPGRADE_LABEL,
 };
 use crate::views::pane_heading;
@@ -127,11 +129,7 @@ use check::Panel;
 use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
 use remove::confirm_remove;
-use smithagents_client::remote::DaemonLog;
-use smithagents_client::remote::{Asked, InstallKind};
-use std::time::Instant;
-
-use crate::install_vm::LOG_LABEL;
+use smithagents_client::remote::{Asked, DaemonLog, InstallKind};
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -271,7 +269,7 @@ pub enum PageEvent {
     },
     /// The `Show daemon log` a failed "Start the daemon" offers on its row:
     /// the root reads the log of the daemon of the runtime the steps shown
-    /// are of.
+    /// are of. The steps come back when that log's panel is closed.
     StepsLog,
 }
 
@@ -325,6 +323,10 @@ pub struct WorkspacesPage {
     /// A daemon's log, while it is read or shown, in the place of a row's
     /// check and of steps. The only holder of the log's lines.
     log: Option<LogPanel>,
+    /// The steps a log was read from (their own `Show daemon log`), kept
+    /// aside while the log's panel is in their place, and shown again when
+    /// it goes. `None` for a log read from a runtime's menu.
+    steps_aside: Option<StepsVm>,
     /// The panel's own focus, which it takes as it is shown.
     panel_focus: FocusHandle,
     /// The panel, scrolled into view as it is shown.
@@ -351,6 +353,7 @@ impl WorkspacesPage {
             panel: None,
             steps: None,
             log: None,
+            steps_aside: None,
             panel_focus: cx.focus_handle(),
             panel_part: Part::new(window, cx),
             operation_error: None,
@@ -513,6 +516,7 @@ impl WorkspacesPage {
             self.reveal_shown_form = true;
         }
         self.steps = None;
+        self.steps_aside = None;
         self.log = None;
         self.panel = Some(Panel {
             target,
@@ -528,7 +532,18 @@ impl WorkspacesPage {
     /// Shown where none were, or as a run begins again (steps that have not
     /// ended over ones that had), the panel is scrolled into view as it
     /// takes the focus.
+    ///
+    /// While a log read from the steps' own `Show daemon log` is shown, the
+    /// steps kept aside for it are the ones told: steps that have ended
+    /// (their "Connect" row, which follows the shell on) are kept aside as
+    /// they now stand, and the log stays. Steps of a run that begins take
+    /// the panel, as from any other.
     pub fn show_steps(&mut self, vm: StepsVm, cx: &mut Context<Self>) {
+        if self.log.is_some() && self.steps_aside.is_some() && vm.ended {
+            self.steps_aside = Some(vm);
+            return;
+        }
+        self.steps_aside = None;
         let new = self
             .steps
             .as_ref()
@@ -547,11 +562,22 @@ impl WorkspacesPage {
     /// clock: the panel, titled `title`, says so with the time passed. It
     /// takes the place of another panel, and is scrolled into view as it
     /// takes the focus.
-    pub fn show_log_reading(&mut self, title: String, since: Instant, cx: &mut Context<Self>) {
+    ///
+    /// `from_steps`: the read was asked from the steps' own `Show daemon
+    /// log`. The steps shown are then kept aside, and come back when the
+    /// log's panel goes ([`WorkspacesPage::close_panel`]), whatever the read
+    /// answered. A read asked from a runtime's menu keeps nothing aside.
+    pub fn show_log_reading(
+        &mut self,
+        title: String,
+        since: Instant,
+        from_steps: bool,
+        cx: &mut Context<Self>,
+    ) {
         // As a form just shown is: the first part the focus enters.
         self.reveal_shown_form = true;
         self.panel = None;
-        self.steps = None;
+        self.steps_aside = self.steps.take().filter(|_| from_steps);
         self.log = Some(LogPanel::new(title, LogState::Reading { since }, cx));
         cx.notify();
     }
@@ -595,13 +621,17 @@ impl WorkspacesPage {
         if goes {
             tracing::debug!("a daemon's log leaves the start page: its lines are not kept");
             self.log = None;
+            // The steps it was read from are shown again in its place.
+            self.steps = self.steps_aside.take();
             cx.notify();
         }
     }
 
     /// A key pressed on the log's lines: whether it scrolled them.
-    fn log_key(&self, key: &str) -> bool {
-        self.log.as_ref().is_some_and(|log| log.scroll_by_key(key))
+    fn log_key(&self, keystroke: &Keystroke) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|log| log.scroll_by_key(keystroke))
     }
 
     /// Asks `confirm_texts(kind, .., context)`'s question for the runtime `runtime` of Workspace
@@ -689,7 +719,12 @@ impl WorkspacesPage {
 
     /// Takes the panel away. When the focus was in it, the root gives it to
     /// the page (its focus-lost guard).
-    pub fn close_panel(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// A log read from the steps' `Show daemon log` goes, its lines with
+    /// it, and the steps kept aside for it are shown again, as they stand
+    /// now: the failed row's sentence, the ending and `Try again` are not
+    /// lost to a look at the log. Whether steps are shown after it.
+    pub fn close_panel(&mut self, cx: &mut Context<Self>) -> bool {
         let steps = self.steps.take().is_some();
         // A log's lines go with its panel.
         let steps = self.log.take().is_some() || steps;
@@ -697,6 +732,8 @@ impl WorkspacesPage {
             tracing::debug!("closing the start page's panel");
             cx.notify();
         }
+        self.steps = self.steps_aside.take();
+        self.steps.is_some()
     }
 
     /// A line above the cards: why the last operation was refused; it goes
