@@ -250,6 +250,24 @@ pub fn in_progress_text(open: usize) -> String {
     )
 }
 
+/// What the selection bar says of the records marked: how many, and at the
+/// most, that the most one action takes is reached.
+pub fn selection_count_text(marked: usize) -> String {
+    if marked >= MAX_SELECTION {
+        format!("{marked} selected, the most one action takes")
+    } else {
+        format!("{marked} selected")
+    }
+}
+
+/// What is said when a mark would make a selection of more than
+/// [`MAX_SELECTION`] records.
+pub const SELECTION_FULL_TEXT: &str =
+    "An action takes at most 50 records. Clear some to select another.";
+
+/// The selection bar's button that unmarks every record.
+pub const CLEAR_LABEL: &str = "Clear";
+
 /// The notification that a local action's runs started.
 pub fn started_text(label: &str) -> String {
     format!("{label} started")

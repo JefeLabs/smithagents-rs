@@ -10,8 +10,9 @@ use serde_json::json;
 use smithagents_app::actions_vm::{
     button_label, form_subtitle, in_progress_text, is_remote, local_question, local_question_title,
     local_runs_text, open_runs, record_actions, records_text, selection_actions,
-    start_failed_title, start_request, started_text, toolbar_actions, Offer, OfferTarget,
-    FORM_CANCEL_LABEL, REMOTE_FORM_NOTE, REVIEW_PLAN_LABEL, RUN_LABEL, START_SILENT_TEXT,
+    selection_count_text, start_failed_title, start_request, started_text, toolbar_actions, Offer,
+    OfferTarget, CLEAR_LABEL, FORM_CANCEL_LABEL, REMOTE_FORM_NOTE, REVIEW_PLAN_LABEL, RUN_LABEL,
+    SELECTION_FULL_TEXT, START_SILENT_TEXT,
 };
 use smithagents_app::model::{Action, ShellModel};
 use smithagents_core::action::{ActionInfo, AppliesToInfo, StartRunsRequest};
@@ -265,6 +266,21 @@ fn a_local_actions_question_names_the_action_the_plugin_and_each_record() {
         question.starts_with("Finish of Work, on Docs site"),
         "{question}"
     );
+}
+
+#[test]
+fn the_selection_bars_words() {
+    assert_eq!(selection_count_text(1), "1 selected");
+    assert_eq!(selection_count_text(49), "49 selected");
+    assert_eq!(
+        selection_count_text(50),
+        "50 selected, the most one action takes"
+    );
+    assert_eq!(
+        SELECTION_FULL_TEXT,
+        "An action takes at most 50 records. Clear some to select another."
+    );
+    assert_eq!(CLEAR_LABEL, "Clear");
 }
 
 #[test]

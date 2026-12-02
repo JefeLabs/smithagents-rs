@@ -41,6 +41,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     px, AppContext as _, Context, Entity, EntityId, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
@@ -640,12 +641,36 @@ fn notify(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
+    notice(kind, Some(title), text, stays, window, cx);
+}
+
+/// A notification with `text` alone, in place of the start's: a selection
+/// of more records than one action takes.
+pub(crate) fn notify_text(
+    kind: NotificationType,
+    text: &str,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    notice(kind, None, text.to_owned(), false, window, cx);
+}
+
+fn notice(
+    kind: NotificationType,
+    title: Option<String>,
+    text: String,
+    stays: bool,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
     let text: SharedString = text.into();
     window.push_notification(
         Notification::new()
             .id::<ActionNotice>()
             .with_type(kind)
-            .title(SharedString::from(title))
+            .when_some(title, |notification, title| {
+                notification.title(SharedString::from(title))
+            })
             .autohide(!stays)
             .content(move |_, _, cx| {
                 Label::new(text.clone())

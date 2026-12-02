@@ -12,7 +12,10 @@
 //! again and run, its answer already failed; a remote one refused, one with
 //! no answer and one whose sheet opens), a form on a record (submitted empty,
 //! a value typed and submitted, refused, submitted with no answer, closed),
-//! then the connection dropping. Later tasks of the plan add their steps.
+//! a table's selection (a fifty-first mark refused, two records marked, a
+//! selection action's form refused, the toolbar's actions, a local selection
+//! action asked, cancelled, asked again and run), then the connection
+//! dropping. Later tasks of the plan add their steps.
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -32,7 +35,7 @@ use chrono::DateTime;
 use common::action_runs::{
     approved, at, batch_id, conflict_awaiting, failed, local_command, proposed, run_id,
 };
-use common::tools::{item, work_status, FakeTools};
+use common::tools::{item, page, work_status, FakeTools};
 use common::ui::{open_shell_options, scroll_changes_to_a_row};
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
@@ -43,6 +46,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, SelectedRecord, ShellState};
+use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::views::action_start::{
     ACTION_FORM_CANCEL_ID, ACTION_FORM_SUBMIT_ID, LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID,
 };
@@ -52,6 +56,10 @@ use smithagents_app::views::rail::RAIL_CHANGES_ID;
 use smithagents_app::views::record_pane::record_action_id;
 use smithagents_app::views::run_sheet::{
     self, RUN_SHEET_APPROVE_ID, RUN_SHEET_CANCEL_RUN_ID, RUN_SHEET_SHOW_NEW_ID,
+};
+use smithagents_app::views::tool_table::mark_id;
+use smithagents_app::views::tool_view::{
+    selection_action_id, tool_action_id, TOOL_SELECTION_CLEAR_ID,
 };
 use smithagents_core::action::{ActionBatch, ActionRun, InputInfo, RequestBody, RunPlan};
 
@@ -317,8 +325,22 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
         values: Vec::new(),
         options_from: None,
     }];
+    // A remote action that takes a selection and asks for the same value,
+    // the plugin's own remote action, and a local action on the resource.
+    let mut tag = note.clone();
+    tag.id = "tag".into();
+    tag.applies_to.as_mut().unwrap().scope = "selection".into();
+    let mut own = seal.clone();
+    own.id = "own".into();
+    own.applies_to = None;
+    let mut sweep = work.actions[0].clone();
+    sweep.id = "sweep".into();
+    sweep.applies_to.as_mut().unwrap().scope = "resource".into();
     work.actions.push(seal);
     work.actions.push(note);
+    work.actions.push(tag);
+    work.actions.push(own);
+    work.actions.push(sweep);
     let tools_of_work = work.tools.clone();
     dispatch(
         cx,
@@ -386,6 +408,68 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     cx.executor().advance_clock(TIMEOUT * 2);
     frame(cx, window);
     click(cx, window, ACTION_FORM_CANCEL_ID);
+
+    // A table's selection: 51 records built from the values, 50 marked and
+    // a fifty-first refused, cleared; two marked, a selection action's form
+    // submitted empty, typed into and refused; the plugin's own action
+    // refused and a local action on the resource asked and cancelled (both
+    // on the toolbar); a local selection action asked, cancelled, asked
+    // again and run.
+    clear_notifications(cx, window);
+    click(cx, window, tool_button_id("work:efforts"));
+    let efforts: Vec<_> = (1..=51)
+        .map(|n| {
+            item(
+                &format!("{}-{n}", NEVER[2]),
+                &format!("{} {n}", NEVER[1]),
+                json!({}),
+            )
+        })
+        .collect();
+    tools.answer_items(Ok(page(efforts, None)));
+    frame(cx, window);
+    let table = shell
+        .read_with(cx, |shell, cx| shell.tool_view("work:efforts", cx))
+        .expect("the tool's view is alive")
+        .read_with(cx, |view, _| view.table().clone());
+    for row in 0..50 {
+        table.update(cx, |table, cx| {
+            table.delegate_mut().toggle_mark(row, cx);
+        });
+    }
+    table.update(cx, |table, cx| table.scroll_to_row(50, cx));
+    frame(cx, window);
+    click(cx, window, mark_id(50));
+    clear_notifications(cx, window);
+    click(cx, window, TOOL_SELECTION_CLEAR_ID);
+    table.update(cx, |table, cx| table.scroll_to_row(0, cx));
+    frame(cx, window);
+    click(cx, window, mark_id(0));
+    click(cx, window, mark_id(1));
+    click(cx, window, selection_action_id("tag"));
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    type_into(cx, window, form_control_id(NEVER[6]), NEVER[10]);
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    tools.answer_start(Err(FakeTools::api_error(400, "invalid_inputs", NEVER[8])));
+    frame(cx, window);
+    click(cx, window, ACTION_FORM_CANCEL_ID);
+    click(cx, window, tool_action_id("own"));
+    tools.answer_start(Err(FakeTools::api_error(409, "plugin_disabled", NEVER[8])));
+    frame(cx, window);
+    clear_notifications(cx, window);
+    click(cx, window, tool_action_id("sweep"));
+    click(cx, window, LOCAL_QUESTION_CANCEL_ID);
+    click(cx, window, selection_action_id("retire"));
+    click(cx, window, LOCAL_QUESTION_CANCEL_ID);
+    click(cx, window, selection_action_id("retire"));
+    click(cx, window, LOCAL_QUESTION_RUN_ID);
+    let mut retired = failed(local_command(9, NEVER[2]), NEVER[8], 0);
+    retired.label = NEVER[0].into();
+    tools.answer_start(Ok(ActionBatch {
+        id: batch_id(9),
+        runs: vec![retired],
+    }));
+    frame(cx, window);
 
     // The connection drops, and comes back.
     dispatch(
