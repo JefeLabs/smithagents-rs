@@ -25,7 +25,7 @@ pub const WORK_TOKEN: &str = "w0rk/5ecret-pagé-value";
 /// prints the page the test wrote for that kind and cursor.
 const SCRIPT: &str = r#"#!/bin/sh
 D='{dir}'
-if [ "$1" = "--version" ]; then printf 'work %s\n' "$(cat "$D/version" 2>/dev/null || echo 0.5.0)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo version >> "$D/out/versions"; printf 'work %s\n' "$(cat "$D/version" 2>/dev/null || echo 0.5.0)"; exit 0; fi
 echo run >> "$D/out/runs"
 printf '%s\n' "$@" > "$D/out/args"
 pwd -P > "$D/out/cwd"
@@ -123,14 +123,19 @@ impl StandIn {
     /// Forgets the runs so far: [`Self::runs`] counts from here, and no
     /// arguments are left to take.
     pub fn forget_runs(&self) {
-        for name in ["runs", "args"] {
+        for name in ["runs", "versions", "args"] {
             let _ = std::fs::remove_file(self.out(name));
         }
     }
 
-    /// How many times a listing ran (`--version` is not counted).
+    /// How many times a listing ran (`--version` is counted by `version_runs`).
     pub fn runs(&self) -> usize {
         std::fs::read_to_string(self.out("runs")).map_or(0, |text| text.lines().count())
+    }
+
+    /// How many times `--version` was asked since the runs were forgotten.
+    pub fn version_runs(&self) -> usize {
+        std::fs::read_to_string(self.out("versions")).map_or(0, |text| text.lines().count())
     }
 
     /// The folder the last run was in, as the system names it.

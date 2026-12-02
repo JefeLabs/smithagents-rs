@@ -156,7 +156,8 @@ fn masked_page(
         item.title = mask(&item.title);
         item.url = item.url.as_deref().map(mask);
         item.version = item.version.as_deref().map(mask);
-        item.fields = masked_value(std::mem::take(&mut item.fields), &mask);
+        item.fields = masked_value(std::mem::take(&mut item.fields), &mask)
+            .ok_or_else(|| failure(MASKED_PAGE, "the command's output is not a page"))?;
     }
     for id in &mut page.deletes {
         *id = mask(id);
@@ -167,19 +168,26 @@ fn masked_page(
     Ok(page)
 }
 
-/// `value` with `mask` applied to each string and each key of it.
-fn masked_value(value: Value, mask: &impl Fn(&str) -> String) -> Value {
-    match value {
+/// `value` with `mask` applied to each string and each key of it; `None`
+/// when two keys of an object are one once masked (they would merge silently).
+fn masked_value(value: Value, mask: &impl Fn(&str) -> String) -> Option<Value> {
+    Some(match value {
         Value::String(text) => Value::String(mask(&text)),
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(|v| masked_value(v, mask)).collect())
-        }
-        Value::Object(members) => Value::Object(
-            members
+        Value::Array(items) => Value::Array(
+            items
                 .into_iter()
-                .map(|(key, v)| (mask(&key), masked_value(v, mask)))
-                .collect::<Map<String, Value>>(),
+                .map(|v| masked_value(v, mask))
+                .collect::<Option<Vec<Value>>>()?,
         ),
+        Value::Object(members) => {
+            let mut masked = Map::new();
+            for (key, v) in members {
+                if masked.insert(mask(&key), masked_value(v, mask)?).is_some() {
+                    return None;
+                }
+            }
+            Value::Object(masked)
+        }
         other => other,
-    }
+    })
 }

@@ -602,3 +602,78 @@ async fn a_plugin_that_is_not_built_in_never_has_a_command_run() {
     w.manager.run_due().await;
     assert_eq!(w.stand_in.runs(), 0);
 }
+
+#[tokio::test]
+async fn a_run_of_several_pages_asks_the_commands_version_at_most_once() {
+    let w = efforts().await;
+    let items = [item("e1", "checkout", "active")];
+    w.stand_in
+        .page("effort", None, &page(&items, Some("p2"), false, false));
+    w.stand_in.page(
+        "effort",
+        Some("p2"),
+        &page(&items, Some("p3"), false, false),
+    );
+    w.stand_in
+        .page("effort", Some("p3"), &page(&items, None, true, true));
+    w.sync("effort").await;
+    assert_eq!(w.stand_in.runs(), 3);
+    assert!(
+        w.stand_in.version_runs() <= 1,
+        "{}",
+        w.stand_in.version_runs()
+    );
+}
+
+#[tokio::test]
+async fn a_run_stops_after_twenty_pages_and_the_next_one_goes_on() {
+    let w = efforts().await;
+    let items = [item("e1", "checkout", "active")];
+    // 21 pages that each say there is another: c1 follows the first, and c21
+    // is done.
+    for n in 0..21 {
+        let cursor = (n > 0).then(|| format!("c{n}"));
+        let next = format!("c{}", n + 1);
+        let last = n == 20;
+        let json = page(&items, (!last).then_some(next.as_str()), last, last);
+        w.stand_in.page("effort", cursor.as_deref(), &json);
+    }
+    w.sync("effort").await;
+    assert_eq!(w.stand_in.runs(), 20);
+    assert_eq!(w.last_error("effort").await, None);
+    assert_eq!(w.state().await, PluginState::Ready);
+}
+
+#[tokio::test]
+async fn a_page_whose_field_keys_are_one_once_masked_is_refused() {
+    let w = efforts_and_others().await;
+    // The same secret as printed (the host masks it) and as a JSON writer
+    // may have escaped it (masked when the page is parsed): two keys that
+    // are one once masked must not merge silently.
+    let plain = "w0rk/5ecret-pagé-value";
+    let escaped = r"w0rk\/5ecret-pagé-value";
+    let json = format!(
+        r#"{{"upserts":[{{"id":"k1","title":"t","url":null,"updated_at":null,"version":null,"fields":{{"{plain}":1,"{escaped}":2}}}}],"deletes":[],"next_cursor":null,"done":true,"snapshot_complete":true}}"#
+    );
+    w.stand_in.page("leak", None, &json);
+    w.sync("leak").await;
+    assert_eq!(
+        w.last_error("leak").await.as_deref(),
+        Some("the page is not valid once its secrets are masked")
+    );
+    assert_eq!(w.item_count("leak").await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_page_check_shows_a_fixed_reason_and_no_record() {
+    let w = efforts().await;
+    let mut bad = item("bad-id-9c2e", "billing", "active");
+    bad["fields"]["state"] = json!(7);
+    w.stand_in
+        .page("effort", None, &page(&[bad], None, true, true));
+    w.sync("effort").await;
+    assert_eq!(
+        w.last_error("effort").await.as_deref(),
+        Some("a record does not fit its declared fields")
+    );
+}

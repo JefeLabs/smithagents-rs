@@ -431,6 +431,17 @@ fn effect(end: End, mode: HostMode) -> Effect {
     let command = mode == HostMode::Command;
     // The fixed phrase for a command plugin, none for the others.
     let reason = |fixed: &'static str| if command { fixed } else { "" };
+    // What the status shows: the sentence, or for a command plugin the fixed
+    // reason in its place.
+    let shown = |sentence: String, fixed: &'static str| {
+        if command {
+            fixed.to_owned()
+        } else {
+            sentence
+        }
+    };
+    const FIELDS: &str = "a record does not fit its declared fields";
+    const STORE: &str = "the page could not be kept";
     let failed =
         |error: String, next: Next, problem: Option<Problem>, fixed: &'static str| Effect {
             ok: false,
@@ -460,18 +471,19 @@ fn effect(end: End, mode: HostMode) -> Effect {
             None,
             "the page made no progress",
         ),
-        // Names an item id and a field key, both the plugin's.
+        // The sentence names an item id and a field key, both the plugin's:
+        // a command plugin's status says the fixed reason only.
         End::Fields(e) => failed(
-            clean_message(&e.to_string()),
+            shown(clean_message(&e.to_string()), FIELDS),
             Next::Backoff,
             None,
-            "a record does not fit its declared fields",
+            FIELDS,
         ),
         End::Store(message) => failed(
-            clean_message(&message),
+            shown(clean_message(&message), STORE),
             Next::Backoff,
             None,
-            "the page could not be kept",
+            STORE,
         ),
         // A panic's text can quote a page: a command plugin's status says
         // only that it panicked.
@@ -652,4 +664,35 @@ async fn finish(
         });
     }
     inner.publish_status(plugin).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command plugin's status and log say only that the sync panicked, and
+    /// nothing of the panic's text (it can quote a page); another host keeps
+    /// the text.
+    #[test]
+    fn a_panic_of_a_command_plugin_shows_nothing_of_its_text() {
+        let text = "the sync panicked: record e1-9f2c says more";
+        let command = effect(End::Panicked(text.into()), HostMode::Command);
+        assert_eq!(command.error.as_deref(), Some("the sync panicked"));
+        assert_eq!(command.reason, "the sync panicked");
+        let wasm = effect(End::Panicked(text.into()), HostMode::Wasm);
+        assert_eq!(wasm.error.as_deref(), Some(text));
+        assert_eq!(wasm.reason, "");
+    }
+
+    /// A command plugin's `last_error` names no record, whatever the store
+    /// said; another host keeps the store's sentence.
+    #[test]
+    fn a_store_error_of_a_command_plugin_is_its_fixed_reason() {
+        let said = "cannot store the page: item e1-9f2c is bad";
+        let command = effect(End::Store(said.into()), HostMode::Command);
+        assert_eq!(command.error.as_deref(), Some("the page could not be kept"));
+        assert_eq!(command.reason, "the page could not be kept");
+        let wasm = effect(End::Store(said.into()), HostMode::Wasm);
+        assert_eq!(wasm.error.as_deref(), Some(said));
+    }
 }
