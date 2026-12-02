@@ -1336,6 +1336,7 @@ async fn a_pass_runs_under_the_default_program_with_its_model_and_effort() {
 
 #[tokio::test]
 async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
+    let logs = logs();
     let f = real_fx().await;
     let repo = f.repo("r1").await;
     // Stored as a hand-edited database could hold it: the PUT refuses it.
@@ -1364,6 +1365,17 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
             .map(|c| (c.model, c.effort))
             .collect();
     assert_eq!(seen, [(None, Some(Effort::Low)), (None, Some(Effort::Low))]);
+    // The log says it by kind alone: the capture is proved by finding the
+    // line of each pass before anything is said of its content. The value is
+    // this test's own, so no other test's line is mistaken for it.
+    let text = logs.text();
+    let kind = "a model that is not a model name was left out of a polish pass's request";
+    assert_eq!(
+        text.lines().filter(|l| l.contains(kind)).count(),
+        2,
+        "one line for each pass"
+    );
+    assert!(!text.contains("--dangerous flag"), "the value was logged");
 }
 
 #[tokio::test]
@@ -1379,6 +1391,37 @@ async fn a_pass_s_failures_name_its_program() {
         (
             HarnessError::Failed("x".into()),
             "polish pass 1 failed in Claude Code; retry",
+        ),
+    ] {
+        f.h.script(vec![Err(answer)]);
+        let i = f.svc.create(text_request(&repo)).await.unwrap();
+        assert_eq!(
+            failure(&f.wait(i.id, failed).await),
+            (1, sentence.to_owned())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pass_under_another_program_names_that_program_in_its_failures() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            program: AgentProgram::Agy,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let failed = |i: &Intent| matches!(i.phase, Phase::Failed { .. });
+    for (answer, sentence) in [
+        (
+            HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
+            "polish pass 1 could not start agy; check that it is installed, then retry",
+        ),
+        (
+            HarnessError::Failed("x".into()),
+            "polish pass 1 failed in agy; retry",
         ),
     ] {
         f.h.script(vec![Err(answer)]);

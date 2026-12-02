@@ -882,16 +882,62 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pa
         .collect::<Vec<_>>()
         .await;
     assert!(args().contains("--model\nexample-model"), "{}", args());
+
+    // A provider with a model of its own. A STORED model that is not a model
+    // name reaches the seam as no model (the service reads it so), and the
+    // provider's own then applies; a REQUEST's own bad model is no model and
+    // is not replaced by the provider's.
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_named_with(bin.path(), "modelled-cli", records.path(), &[]);
+    let text = agent("modelled", "claude_code", &["MODELLED_KEY"], None).replace(
+        "[provides.agent]\n",
+        "[provides.agent]\ndefault_model = \"example-model\"\n",
+    );
+    let modelled = Programs::new();
+    modelled.connect(ProgramService::new(
+        manager_of(
+            vec![builtin(&text)],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    ));
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    let stored_bad_as_the_service_reads_it = turn(AgentProgram::ClaudeCode, cwd.path());
+    modelled
+        .run_turn(stored_bad_as_the_service_reads_it)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(args().contains("--model\nexample-model"), "{}", args());
+    let mut own_bad = turn(AgentProgram::ClaudeCode, cwd.path());
+    own_bad.model = Some("-q bad".into());
+    modelled
+        .run_turn(own_bad)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let line = args();
+    assert!(
+        !line.lines().any(|a| a == "--model") && !line.contains("example-model"),
+        "{line:?}"
+    );
+    assert!(line.lines().any(|a| a == "-p"), "{line:?}");
+
     // The seam's own warning, once per run and by kind only: the capture is
     // proved by finding the line before anything is said of its content.
     let text = logs.text();
-    for (whose, runs) in [("a turn's", 3), ("a polish pass's", 3)] {
+    for (whose, runs) in [("a turn's", 4), ("a polish pass's", 3)] {
         let line = format!("a model that is not a model name was left out of {whose} request");
         let found: Vec<&str> = text.lines().filter(|l| l.contains(&line)).collect();
         assert_eq!(found.len(), runs, "{whose}:\n{text}");
         for l in found {
             assert!(
-                !l.contains("-p rm") && !l.contains("opus plan") && !l.contains("-x"),
+                !l.contains("-p rm")
+                    && !l.contains("opus plan")
+                    && !l.contains("-x")
+                    && !l.contains("-q bad"),
                 "{l}"
             );
         }

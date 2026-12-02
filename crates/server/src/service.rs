@@ -1831,11 +1831,20 @@ mod tests {
             )
             .await
             .unwrap();
+        let (log, _capturing) = Log::capture();
         fx.svc.send_message(agent.id, "one".into()).await.unwrap();
         until_turn_ends(&mut rx, agent.id).await;
         let reqs = fx.harness.requests();
         assert_eq!(reqs[0].model, None);
         assert_eq!(reqs[0].effort, Some(Effort::Low));
+        // The log says it by kind alone: the capture is proved by finding the
+        // line before anything is said of its content.
+        assert_eq!(
+            log.lines("a model that is not a model name was left out of a turn's request")
+                .len(),
+            1
+        );
+        assert!(log.lines("dangerous").is_empty());
     }
 
     #[tokio::test]
