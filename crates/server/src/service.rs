@@ -1362,8 +1362,9 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::harness::claude::{ClaudeCodeHarness, STDERR_TAIL};
+    use crate::harness::claude::ClaudeCodeHarness;
     use crate::harness::fake::FakeHarness;
+    use crate::harness::run::STDERR_TAIL;
     use crate::harness::{
         HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
     };

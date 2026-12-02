@@ -4,6 +4,7 @@ pub mod claude;
 pub mod claude_parser;
 #[cfg(feature = "test-util")]
 pub mod fake;
+pub(crate) mod run;
 pub mod structured;
 
 use std::path::PathBuf;

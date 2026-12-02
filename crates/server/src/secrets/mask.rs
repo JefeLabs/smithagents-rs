@@ -109,7 +109,7 @@ use serde_json::{Map, Value};
 use smithagents_plugin_host::Secret;
 
 use super::AgentEnv;
-use crate::harness::claude::STDERR_TAIL;
+use crate::harness::run::STDERR_TAIL;
 use crate::harness::HarnessEvent;
 
 /// The shortest value masked, in bytes: a shorter one is too likely to be
@@ -780,8 +780,8 @@ mod tests {
     use smithagents_plugin_host::Secret;
 
     use super::*;
-    use crate::harness::claude::{keep_line, tail_of, STDERR_TAIL};
     use crate::harness::claude_parser::parse_events;
+    use crate::harness::run::{keep_line, tail_of, STDERR_TAIL};
     use crate::harness::HarnessEvent;
     use crate::secrets::AgentEnv;
 
