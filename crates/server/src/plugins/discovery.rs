@@ -16,7 +16,9 @@
 //! checked to hold plain shapes. One that fails is left out with a note; it
 //! never rejects the plugin.
 //!
-//! An installed plugin that declares `[provides.agent]` is refused.
+//! An installed plugin that declares `[provides.agent]` is refused, and so is
+//! one whose host is `command`. A built-in plugin whose host is `command` has
+//! no entry file: its manifest file is what is checked in the entry's place.
 
 use std::fs;
 use std::io::Read;
@@ -32,6 +34,7 @@ use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError};
 
 use super::agents::INSTALLED_AGENT_PROVIDER;
 use super::clean_message;
+use super::command_host::CommandHost;
 use super::embedded::embedded_ids;
 
 /// The longest a single call into a loaded plugin may take.
@@ -42,6 +45,9 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// to a command: the daemon runs only a built-in plugin's commands.
 const INSTALLED_COMMAND_ACTION: &str =
     "an installed plugin's action cannot be fulfilled by a command";
+/// Discovery's reason for an installed plugin whose host is `command`; logged
+/// with its directory.
+const INSTALLED_COMMAND_HOST: &str = "an installed plugin cannot be fulfilled by commands";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -314,7 +320,10 @@ fn check_dir(
         HostMode::Dylib if origin == Origin::Installed => {
             return Err("native plugins can only be built in".into());
         }
-        HostMode::Process | HostMode::InProcess | HostMode::Command => {
+        HostMode::Command if origin == Origin::Installed => {
+            return Err(INSTALLED_COMMAND_HOST.into());
+        }
+        HostMode::Process | HostMode::InProcess => {
             return Err(format!("host mode {} is not supported yet", manifest.host));
         }
         _ => {}
@@ -325,7 +334,7 @@ fn check_dir(
     if origin == Origin::Installed && manifest.actions.iter().any(|a| a.command.is_some()) {
         return Err(INSTALLED_COMMAND_ACTION.into());
     }
-    let (entry_path, entry_id) = check_entry(dir, &manifest, origin)?;
+    let (entry_path, entry_id) = entry_of(dir, &manifest, origin)?;
     let (icons, notes) = load_icons(dir, &manifest);
     Ok(Discovered {
         manifest,
@@ -394,6 +403,25 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
         // sentence, kept beside the variants in the protocol crate.
         other => format!("plugin.toml is not valid: {}", other.rule()),
     })
+}
+
+/// What discovery checks, and `recheck` checks again, in the place of an
+/// entry file: the entry file for a plugin with code, and for a plugin whose
+/// host is `command` (it has no code) the manifest file itself, whose
+/// canonical path and file id are then the entry's. One function for both, so
+/// that discovery and the re-check cannot disagree.
+fn entry_of(dir: &Path, manifest: &Manifest, origin: Origin) -> Result<(PathBuf, FileId), String> {
+    if manifest.host != HostMode::Command {
+        return check_entry(dir, manifest, origin);
+    }
+    let unreadable = || "plugin.toml cannot be read".to_string();
+    let real = fs::canonicalize(dir.join("plugin.toml")).map_err(|_| unreadable())?;
+    let meta = fs::metadata(&real).map_err(|_| unreadable())?;
+    if !meta.is_file() {
+        return Err("plugin.toml is not a regular file".into());
+    }
+    trust(&meta, "plugin.toml")?;
+    Ok((real, file_id(&meta)))
 }
 
 /// Resolves the entry file and checks it. Returns its canonical path.
@@ -629,8 +657,16 @@ pub async fn load_runtime(
             message: "native plugins can only be built in".into(),
         });
     }
+    // The same reason as discovery's, whatever origin a copy claims.
+    if d.manifest.host == HostMode::Command && d.origin != Origin::Builtin {
+        return Err(LoadError::Refused {
+            message: INSTALLED_COMMAND_HOST.into(),
+        });
+    }
     recheck(d).map_err(|message| LoadError::Refused { message })?;
     match d.manifest.host {
+        // No code: the manager runs the plugin's commands itself.
+        HostMode::Command => Ok(CommandHost::runtime()),
         HostMode::Dylib => Ok(Arc::new(DylibRuntime::load(&d.entry_path, CALL_TIMEOUT)?)),
         HostMode::Wasm => {
             let engine = engine.ok_or_else(|| LoadError::Refused {
@@ -646,11 +682,9 @@ pub async fn load_runtime(
                 WasmRuntime::load(engine, &d.entry_path, WasmLimits::default()).await?,
             ))
         }
-        mode @ (HostMode::Process | HostMode::InProcess | HostMode::Command) => {
-            Err(LoadError::Refused {
-                message: format!("host mode {mode} is not supported yet"),
-            })
-        }
+        mode @ (HostMode::Process | HostMode::InProcess) => Err(LoadError::Refused {
+            message: format!("host mode {mode} is not supported yet"),
+        }),
     }
 }
 
@@ -662,7 +696,7 @@ fn recheck(d: &Discovered) -> Result<(), String> {
         return Err(changed());
     }
     trust(&meta, "the plugin directory")?;
-    let (path, id) = check_entry(&d.dir, &d.manifest, d.origin)?;
+    let (path, id) = entry_of(&d.dir, &d.manifest, d.origin)?;
     if path != d.entry_path || id != d.entry_id {
         return Err(changed());
     }
