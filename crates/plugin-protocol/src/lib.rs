@@ -74,7 +74,8 @@ pub use manifest::{
     REFERENCE_PLACEHOLDER,
 };
 pub use resource_command::{
-    ResourceCommand, CURSOR_PLACEHOLDER, MAX_PAGE_BYTES, PAGE_TIMEOUT_SECS, SETTINGS_PLACEHOLDER,
+    is_usable_cursor, PageError, ResourceCommand, CURSOR_PLACEHOLDER, MAX_PAGE_BYTES,
+    PAGE_TIMEOUT_SECS, SETTINGS_PLACEHOLDER,
 };
 pub use tools::{IconDecl, Placement, ToolDecl};
 pub use types::{

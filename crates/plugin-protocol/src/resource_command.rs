@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{check_words, default_timeout, is_unsafe, ArgError, CommandArg};
 use crate::manifest::{HostMode, Manifest, ManifestError};
+use crate::types::{ContractError, SyncPage};
 
 /// The placeholder for the cursor of the last page: one argument, only as a
 /// member of a group, since the first page has none.
@@ -46,6 +47,130 @@ fn is_placeholder(word: &str) -> bool {
     word == CURSOR_PLACEHOLDER || word == SETTINGS_PLACEHOLDER
 }
 
+/// Why a value could not be an argument; the one rule behind
+/// [`is_usable_cursor`] and [`ResourceCommand::args_for`].
+enum Unusable {
+    Empty,
+    LeadingDash,
+    Unsafe,
+}
+
+fn unusable(value: &str) -> Option<Unusable> {
+    if value.is_empty() {
+        Some(Unusable::Empty)
+    } else if value.starts_with('-') {
+        Some(Unusable::LeadingDash)
+    } else if value.chars().any(is_unsafe) {
+        Some(Unusable::Unsafe)
+    } else {
+        None
+    }
+}
+
+/// Not empty, no leading `-`, no NUL or line break: what
+/// [`ResourceCommand::args_for`] can give.
+pub fn is_usable_cursor(cursor: &str) -> bool {
+    unusable(cursor).is_none()
+}
+
+/// Why a command's output is not a page. Each sentence is fixed: it quotes
+/// no id, title, count, value or fragment of what the command printed, since
+/// a page can hold a record's text and, if a tool misbehaves, a secret.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PageError {
+    #[error("the command printed no page")]
+    Empty,
+    #[error("the command printed more than 5 MiB")]
+    TooLarge,
+    #[error("the command's output is not UTF-8 text")]
+    NotText,
+    /// A line and a column are all a JSON error says here.
+    #[error("the command's output is not JSON (line {line}, column {column})")]
+    NotJson { line: usize, column: usize },
+    #[error("the page is not a JSON object with upserts, deletes, done and snapshot_complete, an optional next_cursor, and no other member")]
+    Shape,
+    /// A fixed sentence per [`ContractError`], quoting no id, count or text
+    /// from the page.
+    #[error("the page breaks the contract: {0}")]
+    Contract(&'static str),
+    #[error("the page's next_cursor could not be given back to the command")]
+    Cursor,
+}
+
+const PAGE_MEMBERS: [&str; 5] = [
+    "upserts",
+    "deletes",
+    "next_cursor",
+    "done",
+    "snapshot_complete",
+];
+
+/// The fixed sentence for a contract error; it never carries the error's
+/// own text, which names an id or a count.
+fn contract_sentence(error: &ContractError) -> &'static str {
+    match error {
+        ContractError::TooManyUpserts(_) => "the page has more than 500 upserts",
+        ContractError::TooManyDeletes(_) => "the page has more than 500 deletes",
+        ContractError::FieldsTooLarge(_) => "an item's fields are larger than 64 KiB",
+        ContractError::FieldsNotObject(_) => "an item's fields is not an object",
+        ContractError::TitleTooLong(_) => "an item's title is longer than 512 characters",
+        ContractError::UrlTooLong(_) => "an item's url is longer than 4 KiB",
+        ContractError::BadUrl(_) => "an item's url is not an absolute http or https URL",
+        ContractError::VersionTooLong(_) => "an item's version is longer than 4 KiB",
+        ContractError::DuplicateId(_) => "an id is repeated in the page",
+        ContractError::EmptyId => "an item has an empty id",
+        ContractError::IdTooLong => "an id is longer than 4 KiB",
+        ContractError::CursorTooLong => "the next_cursor is longer than 4 KiB",
+        _ => "a limit of the contract",
+    }
+}
+
+impl SyncPage {
+    /// Reads a command's standard output as one page, checking in this
+    /// order: its size ([`MAX_PAGE_BYTES`]), blank, UTF-8, JSON, the five
+    /// members and no other (`next_cursor` may be left out or `null`), the
+    /// members' types, [`SyncPage::validate`], then [`is_usable_cursor`] for a
+    /// `next_cursor` that is there.
+    ///
+    /// # Errors
+    ///
+    /// A [`PageError`] whose sentence quotes nothing the command printed.
+    pub fn from_command_output(stdout: &[u8]) -> Result<SyncPage, PageError> {
+        if stdout.len() > MAX_PAGE_BYTES {
+            return Err(PageError::TooLarge);
+        }
+        if stdout.iter().all(u8::is_ascii_whitespace) {
+            return Err(PageError::Empty);
+        }
+        let text = std::str::from_utf8(stdout).map_err(|_| PageError::NotText)?;
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| PageError::NotJson {
+                line: e.line(),
+                column: e.column(),
+            })?;
+        let members = value.as_object().ok_or(PageError::Shape)?;
+        if members.keys().any(|k| !PAGE_MEMBERS.contains(&k.as_str()))
+            || PAGE_MEMBERS
+                .iter()
+                .any(|m| *m != "next_cursor" && !members.contains_key(*m))
+        {
+            return Err(PageError::Shape);
+        }
+        let page: SyncPage = serde_json::from_value(value).map_err(|_| PageError::Shape)?;
+        page.validate()
+            .map_err(|e| PageError::Contract(contract_sentence(&e)))?;
+        if page
+            .next_cursor
+            .as_deref()
+            .is_some_and(|c| !is_usable_cursor(c))
+        {
+            return Err(PageError::Cursor);
+        }
+        Ok(page)
+    }
+}
+
 impl ResourceCommand {
     /// The arguments for one page. A word is given as it is; `{cursor}` is
     /// the cursor and `{settings}` the settings text, each exactly one
@@ -75,15 +200,12 @@ impl ResourceCommand {
             if !is_placeholder(word) {
                 return Ok(word.to_owned());
             }
-            let value = value_of(word)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ArgError::NoValue(word.into()))?;
-            if value.starts_with('-') {
-                Err(ArgError::LeadingDash(word.into()))
-            } else if value.chars().any(is_unsafe) {
-                Err(ArgError::Unsafe(word.into()))
-            } else {
-                Ok(value.to_owned())
+            let value = value_of(word).ok_or_else(|| ArgError::NoValue(word.into()))?;
+            match unusable(value) {
+                None => Ok(value.to_owned()),
+                Some(Unusable::Empty) => Err(ArgError::NoValue(word.into())),
+                Some(Unusable::LeadingDash) => Err(ArgError::LeadingDash(word.into())),
+                Some(Unusable::Unsafe) => Err(ArgError::Unsafe(word.into())),
             }
         };
         let mut args = Vec::with_capacity(self.args.len());
