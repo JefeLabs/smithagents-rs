@@ -130,7 +130,8 @@ impl ActionRunsModel {
     }
 
     /// Which reading of the listings the model holds: it rises with each
-    /// `ActionRunsLoaded` and each `ActionRunsUnknown`, so at each connect.
+    /// `ActionRunsLoaded` and each `ActionRunsUnknown`: at each connect once
+    /// the watch loads the runs at each connect.
     /// Whoever asks for an older page takes it when it asks and gives it
     /// with the answer (`ActionRunsOlderLoaded`): a page asked for an
     /// earlier reading, answered after the link connected again or after

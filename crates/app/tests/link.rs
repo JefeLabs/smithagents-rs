@@ -2265,7 +2265,11 @@ async fn the_run_commands_reach_the_daemons_routes() {
     let home = TestHome::new();
     let (link, _rx) = connected(&home).await;
     let code = |error: LinkError| match error {
-        LinkError::Client(ClientError::Api { code, .. }) => code,
+        LinkError::Client(ClientError::Api { code, message, .. }) => {
+            // The sentence is shown to people: it must come with the code.
+            assert!(!message.is_empty(), "{code} came without a sentence");
+            code
+        }
         other => panic!("expected the daemon's refusal, got {other:?}"),
     };
     let runs = within("the runs", link.action_runs(RunFilter::default()))

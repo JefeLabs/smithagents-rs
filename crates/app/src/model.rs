@@ -122,8 +122,8 @@ pub enum Action {
     /// The page of runs older than the ones listed so far; an empty one is
     /// the end. `epoch` is the runs'
     /// [`epoch`](crate::action_runs::ActionRunsModel::epoch) when the page
-    /// was asked for: a page asked for before the link connected again, or
-    /// before the runs were dropped, is not applied.
+    /// was asked for: a page asked for before the listings were read again,
+    /// or before the runs were dropped, is not applied.
     ActionRunsOlderLoaded {
         epoch: u64,
         page: Vec<ActionRun>,
