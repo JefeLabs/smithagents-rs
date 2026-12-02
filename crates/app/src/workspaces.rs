@@ -50,9 +50,9 @@
 //!   and nothing else: what the file held of it that this version does not
 //!   know goes with it, and no file or folder is touched. When it was the
 //!   first, the next takes its place in `runtime` with the id it has, which
-//!   is never the Workspace's, so no runtime is ever given an id twice; that
-//!   is refused when the next could be read differently as `runtime` than it
-//!   was as an item (one an older app would set the whole file aside for, or
+//!   is never the Workspace's, so the Workspace's id stays with its first
+//!   runtime only; that is refused when the next could be read differently
+//!   as `runtime` than it was as an item (one an older app would set the whole file aside for, or
 //!   a usable one while the Workspace's name is blank). The built-in
 //!   Workspace's first runtime is never removed, and a Workspace keeps at
 //!   least one. At most [`MAX_RUNTIMES`] are added to a Workspace; a file

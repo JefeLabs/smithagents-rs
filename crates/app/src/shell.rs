@@ -1393,16 +1393,10 @@ impl Shell {
         if self.last_saved_window.as_ref() != Some(place) {
             match store.save_window(place) {
                 Ok(()) => {
-                    tracing::debug!(
-                        "saved the window bounds to {}",
-                        store.window_path().display()
-                    );
+                    tracing::debug!("saved the window bounds");
                     self.last_saved_window = Some(place.clone());
                 }
-                Err(e) => tracing::warn!(
-                    "cannot save the window bounds to {}: {e}",
-                    store.window_path().display()
-                ),
+                Err(e) => tracing::warn!("cannot save the window bounds: {:?}", e.kind()),
             }
         }
     }
