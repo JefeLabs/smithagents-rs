@@ -35,13 +35,28 @@
 //!   unique.
 //! - A Workspace has one or more runtimes ([`Workspace::runtimes`]): the
 //!   first in `runtime`, the others in `more_runtimes`, which is left out
-//!   when there is one. This version uses the first only. A runtime object
+//!   when there is one. A runtime object
 //!   is a `kind` with that kind's keys, `local` (this computer) or `ssh`
 //!   (another machine, [`SshRuntime`]), and three keys of every kind: `id`
 //!   ([`RuntimeId`]; in `runtime` only when it is not the Workspace's id),
 //!   `name` (left out when it has none) and `connect` (left out when true).
 //!   So a list in which no runtime was added, named or removed is written as
 //!   an app that knows one runtime per Workspace writes it.
+//! - A runtime that is added ([`WorkspaceList::add_runtime`]) is appended to
+//!   `more_runtimes` with an id of its own, a UUID that no Workspace and no
+//!   runtime of the list has; a `more_runtimes` that was not a list of
+//!   runtimes is this version's key from then on, at its place. A runtime
+//!   that is removed ([`WorkspaceList::remove_runtime`]) leaves the list
+//!   and nothing else: what the file held of it that this version does not
+//!   know goes with it, and no file or folder is touched. When it was the
+//!   first, the next takes its place in `runtime` with the id it has, which
+//!   is never the Workspace's, so no runtime is ever given an id twice; that
+//!   is refused when the next could be read differently as `runtime` than it
+//!   was as an item (one an older app would set the whole file aside for, or
+//!   a usable one while the Workspace's name is blank). The built-in
+//!   Workspace's first runtime is never removed, and a Workspace keeps at
+//!   least one. At most [`MAX_RUNTIMES`] are added to a Workspace; a file
+//!   that holds more is read whole.
 //! - A runtime's id is unique across the whole file. A first runtime that
 //!   carries none has its Workspace's id; every Workspace's id is kept for
 //!   its own first runtime, and `local`'s first runtime has the id `local`
@@ -122,6 +137,9 @@ pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this compu
      Changes to the list of Workspaces are not saved in this window.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
+/// The most runtimes a Workspace is given: a limit on adding. A file that
+/// holds more is read whole.
+pub const MAX_RUNTIMES: usize = 16;
 /// Where the daemon of a new runtime on another machine keeps its home there.
 pub const DEFAULT_REMOTE_HOME: &str = "~/.smithagents";
 /// The port of a new runtime's HTTPS listener on the other machine.
@@ -532,10 +550,52 @@ impl RuntimeEntry {
             RuntimeEntry::Kept { .. } => None,
         }
     }
+
+    /// How this entry, at `index` of its Workspace, is found again.
+    pub fn reference(&self, index: usize) -> RuntimeRef {
+        match self {
+            RuntimeEntry::Kept { id: None, raw, .. } => RuntimeRef::Place {
+                index,
+                raw: raw.to_string(),
+            },
+            known_or_with_id => RuntimeRef::Id(
+                known_or_with_id
+                    .id()
+                    .expect("a usable runtime and a kept one that took an id have one")
+                    .clone(),
+            ),
+        }
+    }
+}
+
+/// How a runtime is found again in its Workspace, whatever was added or
+/// removed meanwhile.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RuntimeRef {
+    /// By its id: every usable runtime, and a kept one that took an id.
+    Id(RuntimeId),
+    /// A kept runtime that took no id: its place among its Workspace's
+    /// runtimes (from 0) and what it holds, written out
+    /// (`serde_json::to_string` of its value). It is found only while the
+    /// item at that place is still a kept one without an id that holds
+    /// exactly that.
+    Place { index: usize, raw: String },
+}
+
+/// `Id(<id>)`, or exactly `Place { index: <n> }`: never what the item holds.
+impl fmt::Debug for RuntimeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeRef::Id(id) => f.debug_tuple("Id").field(id).finish(),
+            RuntimeRef::Place { index, .. } => {
+                f.debug_struct("Place").field("index", index).finish()
+            }
+        }
+    }
 }
 
 /// A Workspace of the list: its name and its runtimes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
@@ -576,6 +636,51 @@ impl Workspace {
     /// `None`: the Workspace is listed and never opened.
     pub fn runtime(&self) -> Option<&Runtime> {
         self.first().known()
+    }
+
+    /// Its runtimes this version can use, in order.
+    pub fn usable(&self) -> impl Iterator<Item = &Runtime> {
+        self.runtimes.iter().filter_map(RuntimeEntry::known)
+    }
+
+    /// The first of them; `None`: the Workspace is listed and never opened.
+    pub fn first_usable(&self) -> Option<&Runtime> {
+        self.usable().next()
+    }
+
+    /// Its usable runtime of id `id`.
+    pub fn find(&self, id: &RuntimeId) -> Option<&Runtime> {
+        self.usable().find(|runtime| &runtime.id == id)
+    }
+
+    /// Where `runtime` stands now; `None` when it is no longer there (see
+    /// [`RuntimeRef`]).
+    pub fn position(&self, runtime: &RuntimeRef) -> Option<usize> {
+        match runtime {
+            RuntimeRef::Id(id) => self
+                .runtimes
+                .iter()
+                .position(|entry| entry.id() == Some(id)),
+            RuntimeRef::Place { index, .. } => match self.runtimes.get(*index) {
+                Some(entry @ RuntimeEntry::Kept { id: None, .. })
+                    if &entry.reference(*index) == runtime =>
+                {
+                    Some(*index)
+                }
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Its id and its runtimes as their own `Debug` says them, never its name: a
+/// name is what its owner typed.
+impl fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Workspace")
+            .field("id", &self.id)
+            .field("runtimes", &self.runtimes)
+            .finish()
     }
 }
 
@@ -746,6 +851,226 @@ impl WorkspaceList {
         }
         true
     }
+
+    /// Why a runtime at `place` cannot be put in Workspace `workspace`
+    /// (`None`: in a new Workspace), or why the usable runtime `except` of
+    /// it cannot be given `place` by an edit. Checked in this order:
+    /// [`PlaceRefused::TooMany`] (only when adding to a listed Workspace),
+    /// [`PlaceRefused::ThisComputerTaken`], [`PlaceRefused::MachineTaken`],
+    /// [`PlaceRefused::DaemonTaken`]. `except` itself is never compared
+    /// with, and an edit that leaves `except`'s destination and SSH port as
+    /// they are is never `MachineTaken`, one that also leaves its folder
+    /// never `DaemonTaken`: what the list already holds is not refused
+    /// again. Kept runtimes are never compared with.
+    pub fn place_refused(
+        &self,
+        workspace: Option<&WorkspaceId>,
+        except: Option<&RuntimeId>,
+        place: &Place,
+    ) -> Option<PlaceRefused> {
+        let listed = workspace.and_then(|id| self.get(id));
+        if except.is_none() && listed.is_some_and(|listed| listed.runtimes.len() >= MAX_RUNTIMES) {
+            return Some(PlaceRefused::TooMany);
+        }
+        // The places of the Workspace's other usable runtimes.
+        let others: Vec<&Place> = listed
+            .into_iter()
+            .flat_map(Workspace::usable)
+            .filter(|runtime| Some(&runtime.id) != except)
+            .map(|runtime| &runtime.place)
+            .collect();
+        let ssh = match place {
+            Place::ThisComputer => {
+                let taken = others.contains(&&Place::ThisComputer);
+                return taken.then_some(PlaceRefused::ThisComputerTaken);
+            }
+            Place::Ssh(ssh) => ssh,
+        };
+        let now = except
+            .and_then(|id| listed.and_then(|listed| listed.find(id)))
+            .and_then(|runtime| match &runtime.place {
+                Place::Ssh(now) => Some(now),
+                Place::ThisComputer => None,
+            });
+        let keeps_machine =
+            now.is_some_and(|now| now.destination == ssh.destination && now.port == ssh.port);
+        let keeps_folder = keeps_machine && now.is_some_and(|now| now.home == ssh.home);
+        if !keeps_machine
+            && others.iter().any(|other| {
+                matches!(other, Place::Ssh(other) if other.destination == ssh.destination
+                    && other.port == ssh.port)
+            })
+        {
+            return Some(PlaceRefused::MachineTaken);
+        }
+        if keeps_folder {
+            return None;
+        }
+        self.workspaces.iter().find_map(|listed| {
+            listed.usable().find_map(|runtime| match &runtime.place {
+                Place::Ssh(other)
+                    if Some(&runtime.id) != except && other.same_place_and_folder(ssh) =>
+                {
+                    Some(PlaceRefused::DaemonTaken {
+                        workspace: listed.id.clone(),
+                        runtime: runtime.id.clone(),
+                    })
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Appends to Workspace `workspace` a runtime at `place` named `name`,
+    /// connected, with a new id (a UUID that is no Workspace's id and no
+    /// runtime's of the list), and answers that id. Refused, nothing
+    /// changed: `place_refused(Some(workspace), None, &place)`.
+    pub fn add_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        name: Option<String>,
+        place: Place,
+    ) -> Result<RuntimeId, AddRefused> {
+        if self.get(workspace).is_none() {
+            return Err(AddRefused::NotListed);
+        }
+        if let Some(refused) = self.place_refused(Some(workspace), None, &place) {
+            return Err(AddRefused::Place(refused));
+        }
+        let id = loop {
+            let candidate = RuntimeId::random();
+            let taken = self.workspaces.iter().any(|listed| {
+                listed.id.as_str() == candidate.as_str()
+                    || listed
+                        .runtimes
+                        .iter()
+                        .any(|entry| entry.id() == Some(&candidate))
+            });
+            if !taken {
+                break candidate;
+            }
+        };
+        // A `more_runtimes` that was not a list of runtimes is this
+        // version's key from now on, at the place it had.
+        if let Some(layout) = self.unknown.entries.get_mut(workspace) {
+            if layout.object.contains_key(MORE_RUNTIMES) && !is_own(&layout.own, MORE_RUNTIMES) {
+                layout.own.push(MORE_RUNTIMES);
+                layout.object.insert(MORE_RUNTIMES.to_owned(), Value::Null);
+            }
+        }
+        let listed = self
+            .workspaces
+            .iter_mut()
+            .find(|listed| &listed.id == workspace)
+            .expect("the Workspace was found above");
+        listed.runtimes.push(RuntimeEntry::Known(Runtime {
+            id: id.clone(),
+            name,
+            connect: true,
+            place,
+        }));
+        Ok(id)
+    }
+
+    /// Takes `runtime` out of Workspace `workspace`, from the list only.
+    /// When it was the first, the next takes the first place. What the file
+    /// held of it that this version does not know goes with it.
+    pub fn remove_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeRef,
+    ) -> Result<(), RemoveRefused> {
+        if let Some(refused) = self.remove_refused(workspace, runtime) {
+            return Err(refused);
+        }
+        let listed = self
+            .workspaces
+            .iter_mut()
+            .find(|listed| &listed.id == workspace)
+            .expect("the Workspace was found by its check");
+        let index = listed
+            .position(runtime)
+            .expect("the runtime was found by its check");
+        let removed = listed.runtimes.remove(index);
+        if let Some(id) = removed.id() {
+            self.unknown.runtimes.remove(id);
+        }
+        Ok(())
+    }
+
+    /// Whether [`WorkspaceList::remove_runtime`] would refuse, without
+    /// changing anything. A runtime that goes first must be read as it was
+    /// when it stands in `runtime`: a usable one while the Workspace's name
+    /// is not blank, or a kept one that took an id and whose value is an
+    /// object with a `kind` in text. Anything else is read differently
+    /// there, or makes an older app set the whole file aside.
+    pub fn remove_refused(
+        &self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeRef,
+    ) -> Option<RemoveRefused> {
+        let Some(listed) = self.get(workspace) else {
+            return Some(RemoveRefused::NotListed);
+        };
+        let Some(index) = listed.position(runtime) else {
+            return Some(RemoveRefused::NotListed);
+        };
+        if workspace.is_local() && index == 0 {
+            return Some(RemoveRefused::BuiltInFirst);
+        }
+        let Some(next) = listed.runtimes.get(1) else {
+            return Some(RemoveRefused::Last);
+        };
+        if index != 0 {
+            return None;
+        }
+        let stands_first = match next {
+            RuntimeEntry::Known(_) => !listed.name.trim().is_empty(),
+            RuntimeEntry::Kept { id, raw, .. } => {
+                id.is_some() && raw.get("kind").is_some_and(Value::is_string)
+            }
+        };
+        (!stands_first).then_some(RemoveRefused::NextCannotStandFirst)
+    }
+}
+
+/// Why a runtime's place is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceRefused {
+    /// The Workspace has [`MAX_RUNTIMES`] runtimes or more (usable or kept).
+    TooMany,
+    /// The Workspace has a usable runtime on this computer.
+    ThisComputerTaken,
+    /// A usable runtime of the Workspace has the same destination and SSH
+    /// port, as typed.
+    MachineTaken,
+    /// A usable runtime anywhere in the list has the same destination, SSH
+    /// port and folder, as typed ([`SshRuntime::same_place_and_folder`]):
+    /// that runtime and its Workspace.
+    DaemonTaken {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+    },
+}
+
+/// Why [`WorkspaceList::add_runtime`] added nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddRefused {
+    NotListed,
+    Place(PlaceRefused),
+}
+
+/// Why [`WorkspaceList::remove_runtime`] removed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveRefused {
+    /// The Workspace, or the runtime in it, is no longer listed.
+    NotListed,
+    /// The built-in Workspace's first runtime.
+    BuiltInFirst,
+    /// The Workspace's only runtime.
+    Last,
+    /// It is the first, and the next one cannot take the first place.
+    NextCannotStandFirst,
 }
 
 /// The app home for `local`; `<app home>/app-workspaces/<id>` for any other.
