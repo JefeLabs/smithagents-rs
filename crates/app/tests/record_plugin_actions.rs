@@ -28,7 +28,10 @@ use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    AppContext as _, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, TestAppContext, WindowHandle,
+};
 use serde_json::json;
 use smithagents_app::actions_vm::START_SILENT_TEXT;
 use smithagents_app::model::{Action, Connection};
@@ -77,6 +80,34 @@ fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
     let id = id.into();
     with_window(cx, window, |window, cx| window.click(id, cx));
     frame(cx, window);
+}
+
+/// A left click at `at` on the frame as last drawn: unlike the kit's `click`,
+/// it draws no new frame first, so a button whose record or action changed
+/// since the draw is pressed as it was drawn.
+fn press_at(window: &mut gpui_kit::Window, at: Point<Pixels>, cx: &mut gpui_kit::App) {
+    let modifiers = Modifiers::default();
+    window.dispatch_event(
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
 }
 
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
@@ -551,6 +582,68 @@ fn one_start_at_a_time_and_for_the_record_its_button_was_drawn_for(cx: &mut Test
         panic!("a start: {sent:?}");
     };
     assert_eq!(request.targets, ["octo-org/widgets#8"]);
+}
+
+#[gpui_kit::test]
+fn a_connection_lost_while_the_question_is_open_sends_nothing_and_says_so(cx: &mut TestAppContext) {
+    let opened = effort_shown(cx);
+    let window = opened.window;
+    click(cx, window, record_action_id("finish"));
+    assert!(dialog_open(cx, window));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    click(cx, window, LOCAL_QUESTION_RUN_ID);
+    assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
+    assert!(opened.tools.sent().is_empty(), "nothing is sent");
+}
+
+#[gpui_kit::test]
+fn a_press_after_the_record_or_the_action_changed_sends_nothing(cx: &mut TestAppContext) {
+    let opened = issue_shown(cx);
+    let window = opened.window;
+    // Another record is selected after the frame was drawn and before the
+    // press: the button still drawn is for the first record.
+    with_window(cx, window, |window, cx| {
+        let at = window.find(record_action_id("close")).bounds().center();
+        opened.state.update(cx, |state, cx| {
+            let mut other = state.selected_record().unwrap().clone();
+            other.item = issue(8, "Slow start");
+            state.select_record(other, cx);
+        });
+        press_at(window, at, cx);
+    });
+    cx.run_until_parked();
+    assert!(opened.tools.sent().is_empty(), "the record changed");
+    assert!(!drawn(cx, window, RUN_SHEET_ID));
+
+    // The plugin declares another action under that id after the draw.
+    let opened = issue_shown(cx);
+    let window = opened.window;
+    let mut changed = github_with_actions();
+    for action in &mut changed.actions {
+        if action.id == "close" {
+            action.effect = "local".into();
+        }
+    }
+    with_window(cx, window, |window, cx| {
+        let at = window.find(record_action_id("close")).bounds().center();
+        let tools = changed.tools.clone();
+        opened.state.update(cx, |state, cx| {
+            state.dispatch(
+                Action::PluginsLoaded {
+                    plugins: vec![changed],
+                    tools,
+                },
+                cx,
+            )
+        });
+        press_at(window, at, cx);
+    });
+    cx.run_until_parked();
+    assert!(opened.tools.sent().is_empty(), "the action changed");
 }
 
 #[gpui_kit::test]

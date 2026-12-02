@@ -40,7 +40,6 @@ use futures::channel::oneshot;
 use futures::future::{select, Either, LocalBoxFuture};
 use futures::FutureExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::Confirm;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, WindowExt as _};
@@ -70,6 +69,7 @@ use crate::shell_state::ShellState;
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
+use crate::views::keys::without_enter;
 use crate::views::{answered, pane_heading};
 
 /// The sheet's frame, drawn while the sheet is open.
@@ -661,19 +661,6 @@ struct Paint {
     muted_foreground: Hsla,
     border: Hsla,
     warn: Hsla,
-}
-
-/// `button`, which an Enter keystroke never goes ahead with: Enter is neither
-/// a click on it nor the dialog's `Confirm` (which closes the sheet). Only a
-/// click, or Space once the focus is on it, does.
-pub(crate) fn without_enter(button: Button) -> Button {
-    button
-        .capture_key_down(|event, _, cx| {
-            if event.keystroke.key == "enter" {
-                cx.stop_propagation();
-            }
-        })
-        .capture_action(|_: &Confirm, _, cx| cx.stop_propagation())
 }
 
 /// A line of text, named `text` for assistive technology and for the tests.

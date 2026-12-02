@@ -28,7 +28,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, Window};
 
-use crate::views::run_sheet::without_enter;
+use crate::views::keys::without_enter;
 
 const CANCEL_LABEL: &str = "Cancel";
 

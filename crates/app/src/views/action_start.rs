@@ -207,13 +207,21 @@ impl ActionStarter {
             tracing::debug!("a start is already in flight");
             return;
         }
-        let command = self.state.read(cx).tool_commands().map(|commands| {
-            commands.start_action_runs(
-                &offer.plugin_id,
-                &offer.action.id,
-                start_request(&offer, serde_json::json!({})),
-            )
-        });
+        // The question (or a form) may have been open while the connection
+        // dropped: say so at once rather than wait out the timeout.
+        let connected = self.state.read(cx).model().connection() == Connection::Connected;
+        let command = self
+            .state
+            .read(cx)
+            .tool_commands()
+            .filter(|_| connected)
+            .map(|commands| {
+                commands.start_action_runs(
+                    &offer.plugin_id,
+                    &offer.action.id,
+                    start_request(&offer, serde_json::json!({})),
+                )
+            });
         let Some(command) = command else {
             notify_failure(&offer, NOT_CONNECTED_TEXT, false, window, cx);
             return;
