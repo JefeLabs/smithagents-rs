@@ -29,6 +29,7 @@ pub mod plugins_model;
 pub mod record_actions_vm;
 pub mod secrets_vm;
 pub mod settings;
+pub mod sheet_vm;
 pub mod shell;
 pub mod shell_state;
 pub mod table_vm;
