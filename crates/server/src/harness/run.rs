@@ -437,14 +437,13 @@ mod tests {
     use super::*;
 
     /// Each line, then what the end gives: a parser of the test's own.
-    struct Lines(Vec<String>);
+    struct Lines;
 
     impl RunParser for Lines {
         fn line(&mut self, line: &str) -> Result<Vec<HarnessEvent>, String> {
             if line == "bad" {
                 return Err("not a line".into());
             }
-            self.0.push(line.to_owned());
             Ok(vec![HarnessEvent::AssistantText {
                 text: line.to_owned(),
             }])
@@ -468,7 +467,7 @@ mod tests {
             cwd.path(),
         );
         let child = spawn(cmd, cwd.path(), "sh").await.unwrap();
-        let events: Vec<_> = turn_events(child, String::new(), Lines(Vec::new()), "sh")
+        let events: Vec<_> = turn_events(child, String::new(), Lines, "sh")
             .collect()
             .await;
         assert_eq!(
@@ -482,6 +481,30 @@ mod tests {
                     result_text: None
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parser_s_end_events_come_before_the_failure_of_a_process_that_failed() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cmd = command(
+            Path::new("/bin/sh"),
+            vec!["-c".into(), "printf 'a\\n'; exit 3".into()],
+            cwd.path(),
+        );
+        let child = spawn(cmd, cwd.path(), "sh").await.unwrap();
+        let events: Vec<_> = turn_events(child, String::new(), Lines, "sh")
+            .collect()
+            .await;
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0], HarnessEvent::AssistantText { text: "a".into() });
+        assert!(
+            matches!(events[1], HarnessEvent::TurnCompleted { .. }),
+            "the end's events come first: {events:?}"
+        );
+        assert!(
+            matches!(&events[2], HarnessEvent::Failed { message } if message.starts_with("sh exited with")),
+            "then the failure: {events:?}"
         );
     }
 
