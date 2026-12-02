@@ -140,7 +140,16 @@ pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, Command
     };
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args);
-    match run_command(cmd, &[], &[], COMMAND_TIMEOUT, FirstLine).await {
+    match run_command(
+        cmd,
+        &[],
+        &[],
+        COMMAND_TIMEOUT,
+        FirstLine,
+        MiseInstalls::Never,
+    )
+    .await
+    {
         Ok(line) => Ok(line.map(Secret)),
         Err(e) => Err(run_error(e, None)),
     }
@@ -272,14 +281,19 @@ pub(crate) enum RunError {
 /// dropped once the program is started. What a caller set on `cmd`'s
 /// environment itself (`env`, `env_remove`, `env_clear`) is not honoured: a
 /// variable the program needs is given in `declared` or `own`.
+///
+/// `mise` says whether the program may let mise install what it finds
+/// missing ([`set_command_env`]): only an install's own `mise use`, which a
+/// person asked for, is [`MiseInstalls::Asked`].
 pub(crate) async fn run_command<S: Stdout>(
     mut cmd: tokio::process::Command,
     declared: &[(String, Secret)],
     own: &[(&str, &str)],
     timeout: Duration,
     _stdout: S,
+    mise: MiseInstalls,
 ) -> Result<S::Answer, RunError> {
-    set_command_env(&mut cmd, declared, own);
+    set_command_env(&mut cmd, declared, own, mise);
     cmd.stdin(Stdio::null())
         .stdout(if S::READ {
             Stdio::piped()
@@ -351,7 +365,13 @@ impl Drop for KillGroupOnDrop {
 ///    one in `env`, but the layer is built the same whatever its caller;
 /// 3. `own`, what the daemon's code sets for this run, which wins over both:
 ///    a manifest cannot override a variable the daemon fixes. It may set a
-///    reserved name (`HOME`, say), which only the daemon's code chooses.
+///    reserved name (`HOME`, say), which only the daemon's code chooses;
+/// 4. [`NO_AUTO_INSTALL`], `MISE_NOT_FOUND_AUTO_INSTALL=false`, which wins
+///    over all three, so that mise installs nothing that a check, a run of a
+///    command, a provider's command or a scheduled sync finds missing:
+///    unless `mise` is [`MiseInstalls::Asked`], an install's own `mise use
+///    --global …`, which must install and is given the three layers alone,
+///    exactly as before.
 ///
 /// Last, every name that starts with `SMITHAGENTS_` is left out, whichever
 /// layer set it.
@@ -364,6 +384,7 @@ pub(crate) fn set_command_env(
     cmd: &mut tokio::process::Command,
     declared: &[(String, Secret)],
     own: &[(&str, &str)],
+    mise: MiseInstalls,
 ) {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     env.extend(
@@ -378,8 +399,31 @@ pub(crate) fn set_command_env(
         own.iter()
             .map(|&(name, value)| (OsString::from(name), OsString::from(value))),
     );
+    if mise == MiseInstalls::Never {
+        let (name, value) = NO_AUTO_INSTALL;
+        env.insert(OsString::from(name), OsString::from(value));
+    }
     env.retain(|name, _| !name.as_encoded_bytes().starts_with(b"SMITHAGENTS_"));
     cmd.env_clear().envs(env);
+}
+
+/// What every program the host runs is given last, over every layer
+/// ([`set_command_env`]), but an install's own `mise use`. A command found
+/// through mise's shims is mise itself, and a shim whose pinned version is
+/// not installed begins to install it whenever it is run, unless this
+/// variable is `false`: so mise installs nothing but what a person asked
+/// for.
+pub(crate) const NO_AUTO_INSTALL: (&str, &str) = ("MISE_NOT_FOUND_AUTO_INSTALL", "false");
+
+/// Whether a program the host runs may let mise install what it finds
+/// missing ([`set_command_env`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MiseInstalls {
+    /// Every run but one: given [`NO_AUTO_INSTALL`] last.
+    Never,
+    /// An install's own `mise use --global …`, which a person asked for and
+    /// which must install: the host adds nothing to its three layers.
+    Asked,
 }
 
 /// Kills the process group led by `leader`. It may be gone already.
@@ -424,6 +468,7 @@ mod tests {
                 // Given only to this command, so no other test sees it.
                 ("HOME", "/k5-given-home"),
             ],
+            MiseInstalls::Never,
         );
         // Names no other test uses, set only for this test's length.
         std::env::set_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN", "late-5ecret");
@@ -477,7 +522,12 @@ mod tests {
         .map(|(name, value)| (name.to_string(), Secret::new(value)))
         .collect();
         let mut cmd = tokio::process::Command::new("/usr/bin/env");
-        set_command_env(&mut cmd, &declared, &[("HOME", "/k6-own-home")]);
+        set_command_env(
+            &mut cmd,
+            &declared,
+            &[("HOME", "/k6-own-home")],
+            MiseInstalls::Never,
+        );
         let out = cmd.output().await.unwrap();
         // The status and names only: the output is the test process's
         // environment, values included.
@@ -513,7 +563,7 @@ mod tests {
 
         // Without `own`'s, the daemon's HOME is kept, not the declared one.
         let mut cmd = tokio::process::Command::new("/usr/bin/env");
-        set_command_env(&mut cmd, &declared, &[]);
+        set_command_env(&mut cmd, &declared, &[], MiseInstalls::Never);
         let out = cmd.output().await.unwrap();
         assert!(out.status.success(), "{:?}", out.status);
         let text = String::from_utf8(out.stdout).unwrap();
@@ -521,5 +571,59 @@ mod tests {
             !text.lines().any(|l| l == "HOME=/k6-declared-home"),
             "a declared HOME reached the command"
         );
+    }
+
+    // Every run but an install's own `mise use` is given
+    // `MISE_NOT_FOUND_AUTO_INSTALL=false` last: neither a declared nor an own
+    // `true` wins. `mise use` is given exactly the layers, so it sees the
+    // test process's own value, if any, or the caller's. Only that line of
+    // the output is read: the rest is the test process's environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_run_but_an_install_s_mise_use_is_told_mise_may_not_install() {
+        let seen = |mise: MiseInstalls, declared: &[(String, Secret)], own: &[(&str, &str)]| {
+            let mut cmd = tokio::process::Command::new("/usr/bin/env");
+            set_command_env(&mut cmd, declared, own, mise);
+            async move {
+                let out = cmd.output().await.unwrap();
+                assert!(out.status.success(), "{:?}", out.status);
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .filter(|l| l.starts_with("MISE_NOT_FOUND_AUTO_INSTALL="))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let declared = [(
+            "MISE_NOT_FOUND_AUTO_INSTALL".to_string(),
+            Secret::new("true"),
+        )];
+        let own = [("MISE_NOT_FOUND_AUTO_INSTALL", "true")];
+        for (declared, own) in [
+            (&[][..], &[][..]),
+            (&declared[..], &[][..]),
+            (&[][..], &own[..]),
+            (&declared[..], &own[..]),
+        ] {
+            assert_eq!(
+                seen(MiseInstalls::Never, declared, own).await,
+                ["MISE_NOT_FOUND_AUTO_INSTALL=false"],
+                "{} declared, {} own",
+                declared.len(),
+                own.len()
+            );
+        }
+        let inherited: Vec<String> = std::env::var("MISE_NOT_FOUND_AUTO_INSTALL")
+            .map(|value| format!("MISE_NOT_FOUND_AUTO_INSTALL={value}"))
+            .into_iter()
+            .collect();
+        assert_eq!(seen(MiseInstalls::Asked, &[], &[]).await, inherited);
+        assert_eq!(
+            seen(MiseInstalls::Asked, &[], &own).await,
+            ["MISE_NOT_FOUND_AUTO_INSTALL=true"],
+            "the layers alone"
+        );
+        assert_eq!(NO_AUTO_INSTALL, ("MISE_NOT_FOUND_AUTO_INSTALL", "false"));
     }
 }

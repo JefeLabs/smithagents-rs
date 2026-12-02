@@ -12,8 +12,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use smithagents_core::plugin::{MissingCommand, AGENT_COMMAND_LOOKED_UP};
-use smithagents_plugin_host::{CommandState, MissingReason};
+use smithagents_core::plugin::{InstallItem, InstallPlan, MissingCommand, AGENT_COMMAND_LOOKED_UP};
+use smithagents_plugin_host::{CommandState, InstallError, MissingReason};
 use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
 use tokio::time::Instant;
 
@@ -247,33 +247,39 @@ pub(super) fn builtin_command<'a>(
 /// problem is looked at again and everything is due now); otherwise it
 /// needs setup for what is still missing. A plugin without resources keeps
 /// no problem: its status checks its commands when it is read, so the install
-/// only forgets the last check.
+/// only forgets the last check. Answers what the install installed, in order
+/// (mise, Node.js, the command), each item's name cleaned as a label is.
 pub(super) async fn install(
     inner: &Inner,
     plugin: &Managed,
     name: &str,
-) -> Result<(), ManagerError> {
+) -> Result<Vec<InstallItem>, ManagerError> {
     let decl = builtin_command(plugin, name)?;
     let _installing =
         Installing::begin(&inner.installing).ok_or(ManagerError::InstallInProgress)?;
     tracing::info!(plugin = %plugin.id, command = %decl.name, "an install of a command-line program was asked for");
     note_lookup(inner, plugin, decl);
-    if let Err(e) = inner
+    // Whether the command now runs is the plugin's status, not this list.
+    let installed = match inner
         .commands
-        .install_with(decl, &fixed_env(&plugin.manifest, decl))
+        .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
-        // The error carries an exit status at most, never mise's output.
-        tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
-        return Err(ManagerError::Install(e));
-    }
+        Ok(done) => cleaned(done.installed),
+        Err(e) => {
+            let e = refusal(inner, e);
+            // The error carries an exit status at most, never mise's output.
+            tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
+            return Err(e);
+        }
+    };
     // A check that began before the install must not store its answer.
     plugin.live().command_checks.forget();
     // Nor may a secrets provider's "not installed", remembered for its
     // references: a provider has no resources, and returns just below.
     inner.secrets.forget(&plugin.manifest.id);
     if plugin.manifest.resources.is_empty() {
-        return Ok(());
+        return Ok(installed);
     }
     let missing = check_now(inner, plugin).await;
     let renewed = {
@@ -299,5 +305,51 @@ pub(super) async fn install(
         inner.persist_all(plugin).await;
     }
     inner.wake.notify_one();
-    Ok(())
+    Ok(installed)
+}
+
+/// What the finder's refusal of an install, or of its plan, is to the
+/// manager's caller.
+fn refusal(inner: &Inner, e: InstallError) -> ManagerError {
+    match e {
+        // A finder that never looks mise up is the daemon's under
+        // SMITHAGENTS_NO_MISE_INSTALL=1: the answer says so, not that this
+        // kind of machine has no mise.
+        InstallError::MiseMissing { .. } if !inner.commands.looks_up("mise") => {
+            ManagerError::MiseTakenAway
+        }
+        e => ManagerError::Install(e),
+    }
+}
+
+/// What installing the built-in plugin's command `name` would install now
+/// ([`smithagents_plugin_host::CommandFinder::install_plan`]), refused as
+/// [`install`] is before it installs anything. Takes no install lock, so
+/// during an install it answers what the lookups see then; logs nothing.
+/// Each item's name is cleaned as a label is.
+pub(super) async fn plan(
+    inner: &Inner,
+    plugin: &Managed,
+    name: &str,
+) -> Result<InstallPlan, ManagerError> {
+    let decl = builtin_command(plugin, name)?;
+    let items = inner
+        .commands
+        .install_plan(decl, &inner.mise)
+        .await
+        .map_err(|e| refusal(inner, e))?;
+    let will_install = cleaned(items);
+    Ok(InstallPlan { will_install })
+}
+
+/// `items`, each name cleaned as a label is: what an install answers and
+/// what its plan says, alike.
+fn cleaned(items: Vec<InstallItem>) -> Vec<InstallItem> {
+    items
+        .into_iter()
+        .map(|item| InstallItem {
+            name: clean_message(&item.name),
+            ..item
+        })
+        .collect()
 }

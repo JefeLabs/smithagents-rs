@@ -182,7 +182,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/v1/plugins/{id}/commands/{name}/install",
-            post(install_plugin_command),
+            get(plugin_install_plan).post(install_plugin_command),
         )
         .route(
             "/v1/plugins/{id}/actions/{action}/runs",
@@ -479,6 +479,11 @@ impl From<ManagerError> for ApiError {
             ManagerError::BadApprovals(message) => {
                 Self::new(S::BAD_REQUEST, "bad_request", message)
             }
+            // The daemon was started with SMITHAGENTS_NO_MISE_INSTALL=1: its
+            // sentence says so, and how to install mise.
+            ManagerError::MiseTakenAway => {
+                Self::new(S::CONFLICT, "mise_missing", crate::plugins::MISE_TAKEN_AWAY)
+            }
         }
     }
 }
@@ -486,18 +491,29 @@ impl From<ManagerError> for ApiError {
 /// The answer to an install mise did not complete. Messages carry mise's
 /// exit status at most, never its output.
 fn install_error(e: InstallError) -> ApiError {
+    use smithagents_core::plugin::InstallItem;
+    use smithagents_plugin_host::{MiseInstallError, MISE_INSTALL_URL};
     use StatusCode as S;
+    // No mise, and none for this kind of machine.
+    let mise_missing = |install_url: &str| {
+        (
+            S::CONFLICT,
+            "mise_missing",
+            format!(
+                "mise is not installed, and SmithAgents has no mise for this kind of machine \
+                 ({} {}); install it from {install_url}, then try again",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        )
+    };
     let (status, code, message) = match e {
         InstallError::NoMiseSpec => (
             S::BAD_REQUEST,
             "no_installer",
             "the command has no mise package to install; see its install hints".to_owned(),
         ),
-        InstallError::MiseMissing { install_url } => (
-            S::CONFLICT,
-            "mise_missing",
-            format!("mise is not installed; install it from {install_url}, then try again"),
-        ),
+        InstallError::MiseMissing { install_url } => mise_missing(&install_url),
         InstallError::Failed { status: Some(code) } => (
             S::BAD_GATEWAY,
             "install_failed",
@@ -515,6 +531,28 @@ fn install_error(e: InstallError) -> ApiError {
         ),
         // Its sentence names the flag, never the file.
         e @ InstallError::Overridden { .. } => (S::CONFLICT, "command_overridden", e.to_string()),
+        // Never answered by the plugin host, which says `MiseMissing`.
+        InstallError::MiseInstall(MiseInstallError::NoRelease) => mise_missing(MISE_INSTALL_URL),
+        // A fixed sentence: nothing the server sent or mise printed, no path
+        // but `~/.local/bin`.
+        InstallError::MiseInstall(e) => (S::BAD_GATEWAY, "mise_install_failed", e.to_string()),
+        // The failure's own status and code; its message names what stays
+        // installed.
+        InstallError::AfterInstalling { installed, error } => {
+            let failed = install_error(*error);
+            let items: Vec<String> = installed.iter().map(InstallItem::said).collect();
+            let message = format!(
+                "{}. Installed before it failed: {}.",
+                failed.message,
+                items.join(", ")
+            );
+            return ApiError::new(failed.status, failed.code, clean_message(&message));
+        }
+        // Node.js, installed first for an `npm:` spec, failed: its sentence
+        // names the command, which was not installed.
+        e @ (InstallError::NodeFailed { .. } | InstallError::NodeTimeout { .. }) => {
+            (S::BAD_GATEWAY, "install_failed", e.to_string())
+        }
     };
     ApiError::new(status, code, clean_message(&message))
 }
@@ -792,20 +830,41 @@ async fn sync_plugin_resource(
             | ManagerError::NotCancellable
             | ManagerError::NotApprovable
             | ManagerError::PlanChanged
-            | ManagerError::BadApprovals(_)),
+            | ManagerError::BadApprovals(_)
+            | ManagerError::MiseTakenAway),
         ) => Err(e.into()),
     }
 }
 
 /// Installs a built-in plugin's command with mise: the request is the user's
 /// approval. Detached: an install that lost its client still finishes, and
-/// its result still updates the plugin.
+/// its result still updates the plugin. Answers the plugin's status after
+/// the install and what the install installed, in order (mise, Node.js, the
+/// command); whether the command runs is the status's state.
 async fn install_plugin_command(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,
-) -> Result<Json<PluginStatus>, ApiError> {
+) -> Result<Json<smithagents_core::plugin::InstallAnswer>, ApiError> {
     let plugins = s.plugins;
     detached(async move { plugins.install_command(&id, &name).await })
+        .await
+        .map(Json)
+}
+
+/// What installing a built-in plugin's command would install now, in order,
+/// refused as the install is before it installs anything (and as it is
+/// before it would download mise: 502 `mise_install_failed`, its sentence
+/// naming why mise could not be written). Installs, downloads and writes
+/// nothing, and takes no install lock. Detached, as the other routes that
+/// run checks are: a client that gives up during `node --version` must not
+/// cut the run short, which would kill `node` alone and leave what it
+/// started; the run ends at its own bound, with its process group.
+async fn plugin_install_plan(
+    State(s): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<smithagents_core::plugin::InstallPlan>, ApiError> {
+    let plugins = s.plugins;
+    detached(async move { plugins.install_plan(&id, &name).await })
         .await
         .map(Json)
 }

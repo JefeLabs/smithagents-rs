@@ -10,7 +10,8 @@
 //! the daemon, and not published. A unit test inside `crates/client/src`
 //! would see a second copy of the client's types. Each crate's
 //! `tests/common` re-exports what its tests use from here. The server's
-//! integration tests are a third user, of [`no_program_looked_up`] alone.
+//! integration tests are a third user, of [`no_program_looked_up`] and
+//! [`no_mise_installed`] alone.
 
 mod daemon;
 mod logs;
@@ -24,8 +25,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 pub use daemon::{
-    local_daemon, no_program_looked_up, pid_alive, runs_the_daemon_of, stop_a_starting_daemon,
-    stop_daemon, wait_until_ended, TestHome, READY_PATIENCE,
+    local_daemon, no_mise_installed, no_program_looked_up, pid_alive, runs_the_daemon_of,
+    stop_a_starting_daemon, stop_daemon, wait_until_ended, TestHome, READY_PATIENCE,
 };
 pub use logs::{log_capture, Captured};
 pub use remote::{
@@ -53,7 +54,20 @@ pub(crate) fn target_dir() -> PathBuf {
 ///
 /// `CARGO_BIN_EXE_*` only exists for binaries of the package under test, and
 /// the daemon lives in `smithagents-server`, so the tests build it themselves.
+///
+/// The daemons the client's and the app's tests start come from this path,
+/// so it is where such a test fails first unless
+/// `SMITHAGENTS_NO_MISE_INSTALL` is exactly `1` in the test process
+/// ([`mise_install_left_on`]): the daemon inherits it, and without it could
+/// install mise into this computer's home. The server's own tests start
+/// theirs from `CARGO_BIN_EXE_smithagentsd` (`daemon_process.rs`,
+/// `plugin_e2e.rs`), where the presence test of `daemon_process.rs` holds
+/// the variable instead.
 pub fn daemon_bin() -> &'static Path {
+    let switch = std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL");
+    if let Some(refusal) = mise_install_left_on(switch.as_deref()) {
+        panic!("{refusal}");
+    }
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let root = workspace_root();
@@ -81,6 +95,35 @@ pub fn daemon_bin() -> &'static Path {
         assert!(bin.is_file(), "no daemon binary at {}", bin.display());
         bin
     })
+}
+
+/// Why no test daemon may start, given `SMITHAGENTS_NO_MISE_INSTALL`'s value
+/// in the test process: `None` when it is exactly `1`, as
+/// `.cargo/config.toml`'s `[env]` sets it. cargo keeps a value that is
+/// already set, so another one came from the environment cargo was run in,
+/// a shell that exported it. Only this switch: the program switch stays the
+/// test's own (an ignored test that runs the real `claude` needs it off).
+fn mise_install_left_on(value: Option<&std::ffi::OsStr>) -> Option<String> {
+    let (why, then) = match value {
+        Some(value) if value == "1" => return None,
+        Some(value) => (
+            format!(
+                "is {:?} in this test process, not 1: a shell exported another value, and \
+                 cargo keeps a value that is already set over its [env] (.cargo/config.toml)",
+                value.to_string_lossy()
+            ),
+            "unset the variable, then run the tests again",
+        ),
+        None => (
+            "is not set in this test process".to_owned(),
+            "run the tests through cargo, which sets it to 1 for every program it runs \
+             (.cargo/config.toml)",
+        ),
+    };
+    Some(format!(
+        "SMITHAGENTS_NO_MISE_INSTALL {why}. No test daemon is started, since it could \
+         install mise into this computer's home: {then}"
+    ))
 }
 
 /// Builds `fake-ssh` (`tools/fake-ssh`) once per test process and returns
@@ -178,4 +221,42 @@ pub fn init_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-b", "main"]);
     git(dir, &["commit", "--allow-empty", "-m", "init"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    // A function of the variable's value: no variable is set here.
+    #[test]
+    fn a_test_daemon_starts_only_where_installing_mise_is_taken_away() {
+        assert_eq!(mise_install_left_on(Some(OsStr::new("1"))), None);
+        for value in ["0", "", "true", " 1", "1 "] {
+            let refusal = mise_install_left_on(Some(OsStr::new(value))).expect(value);
+            assert!(
+                refusal.starts_with(&format!(
+                    "SMITHAGENTS_NO_MISE_INSTALL is {value:?} in this test process, not 1: \
+                     a shell exported another value"
+                )),
+                "{refusal}"
+            );
+            assert!(
+                refusal.ends_with(
+                    "No test daemon is started, since it could install mise into this \
+                     computer's home: unset the variable, then run the tests again"
+                ),
+                "{refusal}"
+            );
+        }
+        assert_eq!(
+            mise_install_left_on(None).as_deref(),
+            Some(
+                "SMITHAGENTS_NO_MISE_INSTALL is not set in this test process. No test daemon \
+                 is started, since it could install mise into this computer's home: run the \
+                 tests through cargo, which sets it to 1 for every program it runs \
+                 (.cargo/config.toml)"
+            )
+        );
+    }
 }

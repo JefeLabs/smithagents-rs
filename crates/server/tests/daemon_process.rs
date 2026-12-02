@@ -149,11 +149,13 @@ impl Daemon {
 impl Drop for Daemon {
     /// Kills and reaps the daemon, then fails if it looked an agent program
     /// up because no flag gave its file, or if its log is there and cannot
-    /// be read (skipped while the thread panics).
+    /// be read (skipped while the thread panics), or if it began to install
+    /// mise.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         smithagents_test_support::no_program_looked_up(&self.log);
+        smithagents_test_support::no_mise_installed(&self.log);
     }
 }
 
@@ -2207,7 +2209,8 @@ async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
 #[cfg(unix)]
 impl Daemon {
     /// Starts `smithagentsd --home <home> --claude-bin <fake-claude> <extra>`
-    /// with `env` as its whole environment, logging to `<dir>/<name>.log`.
+    /// with `env` as its whole environment, and both switches, logging to
+    /// `<dir>/<name>.log`.
     fn spawn_in_env(
         dir: &Path,
         name: &str,
@@ -2225,6 +2228,13 @@ impl Daemon {
             .args(extra)
             .env_clear()
             .envs(env.iter().map(|(name, value)| (*name, value)))
+            // Cleared above, so cargo's `[env]` does not reach this daemon:
+            // both switches are set here, after the test's own pairs, so no
+            // list takes them away. Without them its finder would look up
+            // this computer's mise and agent programs, and its installer
+            // would be the published one for a home that exists.
+            .env("SMITHAGENTS_NO_PROGRAM_LOOKUP", "1")
+            .env("SMITHAGENTS_NO_MISE_INSTALL", "1")
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -2647,4 +2657,318 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
         "{log}"
     );
     assert!(daemon.exited().is_none());
+}
+
+// Under the guard, a daemon given no `--claude-bin` runs no `claude` for an
+// agent's turn: the turn fails with a sentence that says why, and the
+// daemon said so when it started. A stand-in named `claude`, first on the
+// daemon's `PATH` (then only `/usr/bin` and `/bin`), only writes a marker:
+// were the guard broken, it would run there, never this computer's own
+// program.
+#[tokio::test]
+async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn() {
+    use smithagents_server::plugins::NO_PROGRAM_LOOKUP;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_PROGRAM_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("claude.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let claude = bin.join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    // Started as `Daemon::spawn` starts one, but without `--claude-bin`.
+    let log = tmp.path().join("daemon.log");
+    let out = File::create(&log).unwrap();
+    let err = out.try_clone().unwrap();
+    let mut cmd = Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .env_remove("SMITHAGENTS_HOME")
+        .env(NO_PROGRAM_LOOKUP, "1")
+        .env("PATH", &path);
+    let mut daemon = Daemon {
+        child: cmd.spawn().unwrap(),
+        log,
+    };
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &daemon, agent.id).await;
+    assert!(
+        !marker.exists(),
+        "the stand-in named claude ran; log:\n{}",
+        daemon.log_text()
+    );
+    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", daemon.log_text());
+    let reply = client.messages(agent.id, 0).await.unwrap();
+    assert_eq!(
+        reply.last().map(|m| m.text.as_str()),
+        Some(
+            "Agent process failed: Agents do not run here: this daemon was started with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
+             variable for everything cargo runs). Start it with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+        )
+    );
+    let log = daemon.log_text();
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("SMITHAGENTS_NO_PROGRAM_LOOKUP"))
+        .collect();
+    assert_eq!(said.len(), 1, "once, at the start:\n{log}");
+    assert!(
+        said[0].contains(
+            "INFO smithagentsd: SMITHAGENTS_NO_PROGRAM_LOOKUP is 1: claude, agy and codex are \
+             found only where --claude-bin, --agy-bin and --codex-bin give them, and with no \
+             --claude-bin agents do not run"
+        ),
+        "{log}"
+    );
+    assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
+#[test]
+fn every_test_has_installing_mise_taken_away() {
+    assert_eq!(
+        std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL").as_deref(),
+        Some(OsStr::new("1")),
+        "`.cargo/config.toml`'s [env] sets SMITHAGENTS_NO_MISE_INSTALL to 1 for every test, so \
+         no daemon a test starts can install mise into this computer's home"
+    );
+}
+
+// Every program a test starts inherits cargo's `[env]`, both switches among
+// them (SMITHAGENTS_NO_PROGRAM_LOOKUP and SMITHAGENTS_NO_MISE_INSTALL),
+// unless its environment is cleared. Each file that clears one is named here
+// with, in a word, how the switches still reach a daemon it starts, so that
+// the next one is not missed.
+#[test]
+fn every_cleared_environment_keeps_both_switches() {
+    const KEPT: [(&str, &str); 6] = [
+        (
+            "crates/server/tests/daemon_process.rs",
+            "spawn_in_env sets them",
+        ),
+        (
+            "crates/server/src/child_env.rs",
+            "an agent's process, no daemon",
+        ),
+        (
+            "crates/plugin-host/src/secrets.rs",
+            "a plugin's command, no daemon",
+        ),
+        (
+            "crates/client/src/remote/scripts.rs",
+            "its own tests' shell stand-ins, no daemon of the build",
+        ),
+        (
+            "tools/fake-ssh/src/main.rs",
+            "the fake remote's wrapper exports them",
+        ),
+        (
+            "tools/test-support/src/remote.rs",
+            "its wrapper exports them",
+        ),
+    ];
+    fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // A member without `src` or `tests`: only a folder that is not
+            // there is skipped.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("{} could not be read: {e}", dir.display()),
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+    let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let mut files = Vec::new();
+    for (group, parts) in [
+        ("crates", &["src", "tests"][..]),
+        ("tools", &["src", "tests"][..]),
+        ("plugins", &["src", "tests"][..]),
+    ] {
+        for member in std::fs::read_dir(root.join(group)).unwrap() {
+            let member = member.unwrap().path();
+            for part in parts {
+                rust_files(&member.join(part), &mut files);
+            }
+        }
+    }
+    assert!(
+        files.len() > 100,
+        "the sources were not found under {}",
+        root.display()
+    );
+    let mut unlisted: Vec<String> = files
+        .iter()
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains(concat!("env_clear", "("))
+        })
+        .map(|file| {
+            file.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|file| !KEPT.iter().any(|(kept, _)| kept == file))
+        .collect();
+    unlisted.sort();
+    assert!(
+        unlisted.is_empty(),
+        "these files clear an environment, so cargo's [env] does not reach what they start: \
+         give a daemon they start both switches, then name each here with how: {unlisted:?}"
+    );
+    // A listed file that clears no environment any more (or is gone) is a
+    // stale entry: its note would exempt the next file of that name.
+    let stale: Vec<&str> = KEPT
+        .iter()
+        .map(|(kept, _)| *kept)
+        .filter(|kept| match std::fs::read_to_string(root.join(kept)) {
+            Ok(text) => !text.contains(concat!("env_clear", "(")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => panic!("{kept} could not be read: {e}"),
+        })
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "these listed files no longer clear an environment: take them off the list: {stale:?}"
+    );
+}
+
+// Under the switch a daemon never installs mise and never looks this
+// computer's own mise up: an install of the feedback plugin's `gh` (its
+// manifest's mise spec is `gh`, and no flag gives its file) answers
+// `mise_missing`, saying why. A stand-in named `mise`, first on the daemon's `PATH`
+// (then only `/usr/bin` and `/bin`), only writes a marker: were the look-up
+// not taken away, it would run there, never this computer's own mise. The
+// daemon's `HOME` is a folder that is not there: were installing not taken
+// away, the install would stop at the home, before any request or write.
+#[tokio::test]
+async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
+    use smithagents_core::plugin::MISE_INSTALL_STARTED;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL").as_deref(),
+        Some(OsStr::new("1")),
+        "SMITHAGENTS_NO_MISE_INSTALL is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Whatever the umask: a folder others could write would fail the trust rule.
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = tmp.path().join("mise.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let mise = bin.join("mise");
+    std::fs::write(&mise, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The daemon's look-up keeps it (its folder and file pass the trust
+    // rule), so it, not a mise further down the daemon's search path, is the
+    // one found should the look-up not be taken away.
+    assert_eq!(
+        smithagents_plugin_host::CommandFinder::new(vec![bin.clone()]).find("mise"),
+        Some(mise.clone())
+    );
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let no_home = tmp.path().join("no-user-home");
+    let (no_agy, no_codex) = (tmp.path().join("no-agy"), tmp.path().join("no-codex"));
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &[
+            "--agy-bin",
+            no_agy.to_str().unwrap(),
+            "--codex-bin",
+            no_codex.to_str().unwrap(),
+        ],
+        None,
+        &[
+            ("SMITHAGENTS_NO_MISE_INSTALL", Some(OsStr::new("1"))),
+            ("PATH", Some(path.as_os_str())),
+            ("HOME", Some(no_home.as_os_str())),
+        ],
+    );
+    let client = smithagents_client::Client::new(&daemon.wait_for_lockfile(&home).await);
+
+    match client.install_plugin_command("feedback", "gh").await {
+        Err(ClientError::Api {
+            status: 409,
+            code,
+            message,
+        }) => {
+            assert_eq!(code, "mise_missing");
+            assert_eq!(
+                message,
+                "mise is not looked up or installed here: this daemon was started with \
+                 SMITHAGENTS_NO_MISE_INSTALL=1 (the repository sets that variable for everything \
+                 cargo runs). Start it with SMITHAGENTS_NO_MISE_INSTALL=0 to install mise."
+            );
+        }
+        other => panic!(
+            "{other:?}; the stand-in named mise ran: {}; log:\n{}",
+            marker.exists(),
+            daemon.log_text()
+        ),
+    }
+    let log = daemon.log_text();
+    assert!(!marker.exists(), "the stand-in named mise ran; log:\n{log}");
+    assert!(!log.contains(MISE_INSTALL_STARTED), "{log}");
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("SMITHAGENTS_NO_MISE_INSTALL is 1"))
+        .collect();
+    assert_eq!(said.len(), 1, "once, at the start:\n{log}");
+    assert!(
+        said[0].contains(
+            "INFO smithagentsd: SMITHAGENTS_NO_MISE_INSTALL is 1: mise is neither looked up nor \
+             installed"
+        ),
+        "{log}"
+    );
+    assert!(!no_home.exists(), "nothing was written for a home");
+    assert!(daemon.exited().is_none(), "log:\n{log}");
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use smithagents_client::{ensure_daemon_with, EnsureError, SpawnOptions};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo};
-use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
+use smithagents_core::plugin::{AGENT_COMMAND_LOOKED_UP, MISE_INSTALL_STARTED};
 use smithagents_core::VERSION;
 
 use crate::{daemon_bin, fake_claude, no_agy_or_codex};
@@ -28,7 +28,8 @@ pub const READY_PATIENCE: Duration = Duration::from_secs(60);
 /// one that is still starting (it holds the home's instance lock and has not
 /// yet written its lockfile) once it has, so a failing test never leaves a
 /// daemon running; then it fails if that daemon looked an agent program up
-/// ([`no_program_looked_up`]).
+/// ([`no_program_looked_up`]), or began to install mise
+/// ([`no_mise_installed`]).
 pub struct TestHome {
     home: PathBuf,
     tmp: tempfile::TempDir,
@@ -53,6 +54,8 @@ impl TestHome {
 
     /// This home's test means to exercise the look-up of an agent program:
     /// its drop does not check the daemon's log for AGENT_COMMAND_LOOKED_UP.
+    /// It still checks the log for MISE_INSTALL_STARTED, which no test may
+    /// opt out of ([`no_mise_installed`]).
     pub fn allow_program_lookup(&self) {
         self.lookup_allowed.store(true, Ordering::SeqCst);
     }
@@ -80,6 +83,7 @@ impl Drop for TestHome {
         if !self.lookup_allowed.load(Ordering::SeqCst) {
             no_program_looked_up(&self.home.join("run").join("daemon.log"));
         }
+        no_mise_installed(&self.home.join("run").join("daemon.log"));
     }
 }
 
@@ -90,19 +94,47 @@ impl Drop for TestHome {
 /// the daemon has stopped; skipped while the thread panics. A log that is
 /// not there is clean; one that cannot be read fails too.
 pub fn no_program_looked_up(log: &Path) {
-    if std::thread::panicking() {
+    let Some(text) = checked_log(log) else {
         return;
+    };
+    assert!(
+        !text.contains(AGENT_COMMAND_LOOKED_UP),
+        "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+         --claude-bin, --agy-bin and --codex-bin",
+        log.display()
+    );
+}
+
+/// Panics, naming `log`, when the daemon that wrote it began to install mise
+/// into this computer's user's home (MISE_INSTALL_STARTED). Called once the
+/// daemon has stopped, after `no_program_looked_up`, whatever the home opted
+/// out of; skipped while the thread panics. A log that is not there is clean;
+/// one that cannot be read fails.
+pub fn no_mise_installed(log: &Path) {
+    let Some(text) = checked_log(log) else {
+        return;
+    };
+    assert!(
+        !text.contains(MISE_INSTALL_STARTED),
+        "{} says \"{MISE_INSTALL_STARTED}\": a test's daemon began to install mise \
+         for this computer's user, which no test may do",
+        log.display()
+    );
+}
+
+/// A daemon's `log` as a drop's check reads it ([`no_program_looked_up`],
+/// [`no_mise_installed`]): `None` while the thread panics, when no check is
+/// made; empty when the log is not there, which is clean; and a panic
+/// naming it when it is there and cannot be read.
+fn checked_log(log: &Path) -> Option<String> {
+    if std::thread::panicking() {
+        return None;
     }
     let text = match fs::read(log) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
     };
-    assert!(
-        !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
-        "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
-         --claude-bin, --agy-bin and --codex-bin",
-        log.display()
-    );
+    Some(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// When a daemon holds `home`'s instance lock and no lockfile names it yet,

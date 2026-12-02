@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
+use smithagents_plugin_host::{build_target, MiseInstaller, MiseRelease, MISE_VERSION};
 use smithagents_plugin_host::{
     icon_version, CommandFinder, CommandOverride, LinkedRuntime, OverrideTo, PluginRuntime,
     StaticSecrets,
@@ -682,6 +683,7 @@ async fn every_plugin_route_needs_the_token() {
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
         (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
+        (Method::GET, "/v1/plugins/fixture/commands/gh/install"),
         (Method::GET, "/v1/tools"),
         (Method::GET, "/v1/catalog"),
         (Method::GET, "/v1/plugins/fixture/icon"),
@@ -804,20 +806,129 @@ fn mise_log(dir: &Path, spec: &str) -> String {
     std::fs::read_to_string(dir.join(format!("mise-{spec}.log"))).unwrap_or_default()
 }
 
+/// What a stand-in for mise's release host answers to every request.
+enum MiseReply {
+    /// 200 with these bytes.
+    File(Vec<u8>),
+    /// This status, with no body.
+    Status(u16),
+    /// No answer: the connection is held open until the channel says
+    /// `true`, then closed.
+    Stall(tokio::sync::watch::Receiver<bool>),
+}
+
+/// A loopback stand-in for mise's release host, written by hand (as the
+/// plugin host's tests do), and the count of requests it saw. It runs until
+/// the test's runtime ends.
+async fn mise_host(reply: MiseReply) -> (u16, Arc<AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let out = match &reply {
+                MiseReply::File(bytes) => [
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    )
+                    .as_bytes(),
+                    bytes,
+                ]
+                .concat(),
+                MiseReply::Status(code) => format!(
+                    "HTTP/1.1 {code} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+                MiseReply::Stall(release) => {
+                    let mut release = release.clone();
+                    tokio::spawn(async move {
+                        let _ = release.wait_for(|go| *go).await;
+                        drop(stream);
+                    });
+                    continue;
+                }
+            };
+            let _ = stream.write_all(&out).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (port, requests)
+}
+
+/// The mise the stand-in serves: `--version` prints MISE_VERSION; any other
+/// run is `fake_mise(dir)`'s. Nothing named mise is left in `dir`, so the
+/// manager's lookup finds none.
+fn served_mise(dir: &Path) -> Vec<u8> {
+    fake_mise(dir);
+    let path = dir.join("mise");
+    let script = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let proof =
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {MISE_VERSION}; exit 0; fi\n");
+    script.replacen("#!/bin/sh\n", &proof, 1).into_bytes()
+}
+
+/// The test's release of `bytes`, for this build's machine.
+fn release_of(bytes: &[u8]) -> MiseRelease {
+    use sha2::{Digest, Sha256};
+    let sha256: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    MiseRelease {
+        target: build_target().leak(),
+        file: "mise-test",
+        size: bytes.len() as u64,
+        sha256: sha256.leak(),
+    }
+}
+
+/// [`command_plugins`], with a finder of `dir` and the installer
+/// `MiseInstaller::loopback(port, vec![release_of(bytes)], home)`.
+async fn mise_app(dir: &Path, port: u16, bytes: &[u8], home: &Path) -> Fx {
+    app(
+        |_gate| command_plugins(),
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.to_path_buf()]),
+            mise: MiseInstaller::loopback(port, vec![release_of(bytes)], home.to_path_buf()),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+}
+
 /// Built-in plugins each needing one command, a built-in one with install hints
 /// but no mise spec, and an installed one declaring a command.
-async fn command_app(dir: &Path) -> Fx {
+fn command_plugins() -> Vec<LoadedPlugin> {
     let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+    vec![
+        builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
+        builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
+        builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
+        builtin(manifest("hinted", hinted), Arc::new(Fixture)),
+        loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
+    ]
+}
+
+/// [`command_plugins`], with a finder of `dir`.
+async fn command_app(dir: &Path) -> Fx {
     app(
-        |_gate| {
-            vec![
-                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
-                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
-                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
-                builtin(manifest("hinted", hinted), Arc::new(Fixture)),
-                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
-            ]
-        },
+        |_gate| command_plugins(),
         StaticSecrets(Default::default()),
         ManagerConfig {
             commands: CommandFinder::new(vec![dir.to_path_buf()]),
@@ -910,11 +1021,39 @@ async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready(
     let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["id"], "needs-gh");
-    assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(body["plugin"]["id"], "needs-gh");
+    assert_eq!(body["plugin"]["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([{"name": "Command gh", "spec": "gh"}])
+    );
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
     fx.until("needs-gh", "its six items", |p| item_count(p) == 6)
         .await;
+}
+
+#[tokio::test]
+async fn a_mise_that_exits_0_and_installs_nothing_leaves_an_answer_whose_status_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let mise = dir.path().join("mise");
+    std::fs::write(&mise, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fx = command_app(dir.path()).await;
+
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([{"name": "Command gh", "spec": "gh"}]),
+        "what mise installed"
+    );
+    assert_eq!(body["plugin"]["state"]["kind"], "needs_setup", "{body}");
+    assert_eq!(
+        body["plugin"]["state"]["commands"][0]["reason"], "not installed",
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -959,6 +1098,7 @@ async fn install_refusals_say_why() {
             .contains("https://mise.jdx.dev"),
         "{body}"
     );
+    assert_eq!(body["message"], format!("mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); install it from https://mise.jdx.dev, then try again", std::env::consts::OS, std::env::consts::ARCH));
     let (status, body) = fx.post(&install("hinted", "jq")).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "no_installer");
     let (status, body) = fx.post(&install("third", "gh")).await;
@@ -1155,6 +1295,633 @@ async fn a_plugin_list_whose_caller_gives_up_keeps_its_answer() {
         "the command ran once"
     );
     assert_eq!(runs.lines().count(), 1, "{runs}");
+}
+
+// --------------------------------------------------- mise when it is missing
+//
+// The manager's installer is a loopback one ([`mise_app`]): it downloads
+// from the test's own stand-in into the test's temporary home.
+
+/// Waits until the stand-in saw `n` requests.
+async fn requests_reach(requests: &AtomicUsize, n: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while requests.load(std::sync::atomic::Ordering::SeqCst) < n {
+        assert!(Instant::now() < deadline, "the stand-in saw no request");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn without_mise_an_install_installs_it_first() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plugin"]["state"], json!({"kind": "ready"}), "{body}");
+    assert_eq!(
+        body["installed"],
+        json!([
+        {"name": "mise", "version": "2026.11.9", "place": "~/.local/bin/mise"},
+        {"name": "Command gh", "spec": "gh"}])
+    );
+    assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(home.path().join(".local/bin/mise").is_file());
+}
+
+#[tokio::test]
+async fn a_mise_that_cannot_be_installed_answers_mise_install_failed() {
+    for (reply, message) in [
+        (
+            MiseReply::Status(404),
+            "mise 2026.11.9 could not be downloaded (HTTP status 404); nothing was installed",
+        ),
+        (
+            MiseReply::File(b"#!/bin/sh\necho other\n".to_vec()),
+            "the mise 2026.11.9 that was downloaded is not the file mise published (its SHA-256 differs), so it was deleted; nothing was installed",
+        ),
+    ] {
+        let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let bytes = served_mise(dir.path());
+        let (port, _) = mise_host(reply).await;
+        let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+        let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+
+        assert_error(status, &body, StatusCode::BAD_GATEWAY, "mise_install_failed");
+        assert_eq!(body["message"], message);
+        assert!(!home.path().join(".local/bin/mise").exists());
+        assert_eq!(mise_log(dir.path(), "gh"), "", "nothing ran");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_after_mise_was_installed_says_that_mise_stays() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, _) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    // The served mise exits 3 for `fail`.
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
+
+    assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
+    assert_eq!(
+        body["message"],
+        "mise failed with exit status 3. Installed before it failed: mise 2026.11.9."
+    );
+    assert!(home.path().join(".local/bin/mise").is_file());
+}
+
+#[tokio::test]
+async fn a_second_install_is_refused_while_mise_downloads() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (release, held) = tokio::sync::watch::channel(false);
+    let (port, requests) = mise_host(MiseReply::Stall(held)).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+    assert!(!fx.state.plugins.installing(), "nothing installs yet");
+
+    let first = tokio::spawn(
+        router(fx.state.clone())
+            .oneshot(install_request("/v1/plugins/needs-gh/commands/gh/install")),
+    );
+    requests_reach(&requests, 1).await;
+
+    assert!(
+        fx.state.plugins.installing(),
+        "an install runs: the idle monitor counts it"
+    );
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
+    assert_eq!(mise_log(dir.path(), "fail"), "", "a second mise ran");
+
+    // The stand-in closes the connection: the install ends, and with it the
+    // activity the idle monitor counts.
+    release.send(true).unwrap();
+    let response = first.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!fx.state.plugins.installing(), "the install ended");
+}
+
+#[tokio::test]
+async fn listing_checking_and_syncing_download_nothing_and_write_nothing() {
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.get("/v1/plugins").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = fx.get("/v1/plugins/needs-gh").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let _ = fx.post("/v1/plugins/needs-gh/resources/items/sync").await;
+    let (status, body) = fx.post("/v1/plugins/needs-gh/enable").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let _ = fx.post("/v1/plugins/needs-gh/resources/items/sync").await;
+    fx.until("needs-gh", "needs setup", |p| {
+        p["state"]["kind"] == "needs_setup"
+    })
+    .await;
+    let state = fx.state.plugins.command_state("needs-gh", "gh").await;
+    assert!(state.is_ok(), "{state:?}");
+
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!home.path().join(".local").exists());
+}
+
+#[tokio::test]
+async fn a_node_install_that_fails_answers_install_failed_naming_the_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // No node in the search path; a mise that logs its arguments and exits
+    // 4 for node@lts.
+    let dir = TempDir::new().unwrap();
+    let mise = dir.path().join("mise");
+    std::fs::write(
+        &mise,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do echo \"$a\" >> '{}/mise.log'; done\n\
+             case \"$3\" in node@lts) exit 4 ;; esac\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+
+    let (status, body) = fx
+        .post("/v1/plugins/needs-npm/commands/example-cli/install")
+        .await;
+
+    assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
+    assert_eq!(
+        body["message"],
+        "mise could not install Node.js (exit status 4), so Example CLI was not installed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mise.log")).unwrap(),
+        "use\n--global\nnode@lts\n",
+        "never the program's spec"
+    );
+    assert!(!fx.state.plugins.installing(), "the install ended");
+}
+
+// ------------------------------------------- what a POST would install, said by a GET
+
+#[tokio::test]
+async fn get_of_the_install_route_says_what_a_post_would_install() {
+    // No mise in `dir`; the installer's table has this machine's release.
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [
+            {"name": "mise", "version": "2026.11.9", "place": "~/.local/bin/mise"},
+            {"name": "Command gh", "spec": "gh"}]})
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!home.path().join(".local").exists());
+    assert_eq!(mise_log(dir.path(), "gh"), "");
+    assert!(!fx.state.plugins.installing(), "no install began");
+    let get = |id: &str, command: &str| format!("/v1/plugins/{id}/commands/{command}/install");
+    for (uri, want, code) in [
+        (get("hinted", "jq"), StatusCode::BAD_REQUEST, "no_installer"),
+        (get("third", "gh"), StatusCode::FORBIDDEN, "not_allowed"),
+        (get("nope", "gh"), StatusCode::NOT_FOUND, "plugin_not_found"),
+        (
+            get("needs-gh", "jq"),
+            StatusCode::NOT_FOUND,
+            "command_not_found",
+        ),
+    ] {
+        let (status, body) = fx.get(&uri).await;
+        assert_error(status, &body, want, code);
+    }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn get_of_the_install_route_refuses_an_override_and_a_machine_without_mise() {
+    // The default installer, MiseInstaller::none(), and no mise in `dir`.
+    let dir = TempDir::new().unwrap();
+    let fx = command_app(dir.path()).await;
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
+    assert_eq!(body["message"], format!("mise is not installed, and SmithAgents has no mise for this kind of machine ({} {}); install it from https://mise.jdx.dev, then try again", std::env::consts::OS, std::env::consts::ARCH));
+
+    // A flag gives the command's file.
+    fake_mise(dir.path());
+    let over = CommandOverride {
+        flag: "--gh-bin".into(),
+        to: OverrideTo::Path("/path/to/gh".into()),
+    };
+    let fx = app(
+        |_gate| {
+            vec![builtin(
+                manifest("needs-gh", &command("gh")),
+                Arc::new(Fixture),
+            )]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]).with_override("gh", over),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_error(status, &body, StatusCode::CONFLICT, "command_overridden");
+    assert_eq!(
+        body["message"],
+        "this daemon was started with --gh-bin, so it runs that file; an install would not change what runs"
+    );
+    assert!(!body.to_string().contains("/path/to/gh"), "{body}");
+    assert_eq!(mise_log(dir.path(), "gh"), "", "mise never ran");
+}
+
+#[tokio::test]
+async fn get_of_the_install_route_refuses_as_the_post_would_without_a_home_folder() {
+    // No mise in `dir`; the installer's home is not there.
+    let (dir, place) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let bytes = served_mise(dir.path());
+    let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+    let fx = mise_app(dir.path(), port, &bytes, &place.path().join("home")).await;
+
+    for method in [Method::GET, Method::POST] {
+        let (status, body) = fx
+            .call(
+                method.clone(),
+                "/v1/plugins/needs-gh/commands/gh/install",
+                None,
+            )
+            .await;
+        assert_error(
+            status,
+            &body,
+            StatusCode::BAD_GATEWAY,
+            "mise_install_failed",
+        );
+        assert_eq!(
+            body["message"],
+            "mise could not be written to ~/.local/bin (the daemon has no home folder); nothing was installed",
+            "{method}"
+        );
+    }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!place.path().join("home").exists());
+}
+
+/// `dir` and every name under it, each with its kind, its mode and a link's
+/// target (links not followed; a folder that cannot be read is not looked
+/// into): what a GET must leave as it was. A test's own folder only.
+fn listing(dir: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut names = vec![PathBuf::new()];
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                folders.push(path.clone());
+            }
+            names.push(path.strip_prefix(dir).unwrap().to_path_buf());
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(&name);
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            format!(
+                "{} {:?} {:o} {:?}",
+                name.display(),
+                meta.file_type(),
+                meta.permissions().mode(),
+                std::fs::read_link(&path).ok()
+            )
+        })
+        .collect()
+}
+
+// Where mise would be installed but could not be written, the GET answers
+// the POST's own refusal (502 `mise_install_failed`, the same sentence)
+// before anything asks the network, and leaves the home as it was: its
+// listing and modes.
+#[tokio::test]
+async fn get_of_the_install_route_refuses_as_the_post_does_where_mise_cannot_be_written() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let bin = |home: &Path| {
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        bin
+    };
+    let sentence = |reason: &str| {
+        format!("mise could not be written to ~/.local/bin ({reason}); nothing was installed")
+    };
+    let not_ours = "a file named mise is there that the daemon does not run";
+    type Setup = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, Setup, String)> = vec![
+        (
+            "a file named mise",
+            Box::new(move |home: &Path| {
+                std::fs::write(bin(home).join("mise"), "#!/bin/sh\n").unwrap()
+            }),
+            sentence(not_ours),
+        ),
+        (
+            "a dangling link named mise",
+            Box::new(move |home: &Path| {
+                symlink("/path/to/nothing", bin(home).join("mise")).unwrap()
+            }),
+            sentence(not_ours),
+        ),
+        (
+            "a folder named mise",
+            Box::new(move |home: &Path| std::fs::create_dir(bin(home).join("mise")).unwrap()),
+            sentence(not_ours),
+        ),
+        (
+            "a home others can write",
+            Box::new(move |home: &Path| mode(home, 0o777)),
+            sentence("other users can write the home folder"),
+        ),
+        (
+            "a ~/.local others can write",
+            Box::new(move |home: &Path| {
+                bin(home);
+                mode(&home.join(".local"), 0o777)
+            }),
+            sentence("other users can write ~/.local"),
+        ),
+        (
+            "a ~/.local/bin others can write",
+            Box::new(move |home: &Path| mode(&bin(home), 0o777)),
+            sentence("other users can write ~/.local/bin"),
+        ),
+        (
+            "a ~/.local that is a file",
+            Box::new(|home: &Path| std::fs::write(home.join(".local"), "").unwrap()),
+            sentence("a file system error"),
+        ),
+        (
+            "a ~/.local no one can search",
+            Box::new(move |home: &Path| {
+                bin(home);
+                mode(&home.join(".local"), 0o000)
+            }),
+            sentence("permission denied"),
+        ),
+        (
+            "a home no one can write, with no ~/.local",
+            Box::new(move |home: &Path| mode(home, 0o500)),
+            sentence("permission denied"),
+        ),
+        (
+            "a ~/.local/bin no one can write",
+            Box::new(move |home: &Path| mode(&bin(home), 0o555)),
+            sentence("permission denied"),
+        ),
+    ];
+    // Root may search and write any folder: these refusals cannot be made.
+    let needs_rights = [
+        "a ~/.local no one can search",
+        "a home no one can write, with no ~/.local",
+        "a ~/.local/bin no one can write",
+    ];
+    for (what, setup, message) in cases {
+        if needs_rights.contains(&what) && rustix::process::geteuid().is_root() {
+            eprintln!("skipped, the tests run as root: {what}");
+            continue;
+        }
+        let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let bytes = served_mise(dir.path());
+        let (port, requests) = mise_host(MiseReply::File(bytes.clone())).await;
+        let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
+        setup(home.path());
+        let before = listing(home.path());
+
+        let get = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+        let after = listing(home.path());
+        let post = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
+        // Before any assertion, so that a failing one leaves nothing behind.
+        mode(home.path(), 0o700);
+        let local = home.path().join(".local");
+        for folder in [local.clone(), local.join("bin")] {
+            if std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+                mode(&folder, 0o755);
+            }
+        }
+
+        assert_eq!(after, before, "{what}: the GET changed the home");
+        assert_error(
+            get.0,
+            &get.1,
+            StatusCode::BAD_GATEWAY,
+            "mise_install_failed",
+        );
+        assert_eq!(get.1["message"], message, "{what}");
+        assert_eq!(get, post, "{what}: the GET and the POST differ");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{what}: the network was asked"
+        );
+        assert_eq!(mise_log(dir.path(), "gh"), "", "{what}: mise ran");
+    }
+}
+
+// The daemon's switch: a finder that never looks mise up, and no installer.
+// The plan answers what the POST answers, before `node` (usually a mise shim)
+// is looked up: a stand-in `node` in the folders is never run.
+#[tokio::test]
+async fn get_of_the_install_route_under_the_switch_runs_no_node() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let node = dir.path().join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\necho ran >> '{}/node.log'\necho v16.20.0\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]).never_looked_up("mise"),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+
+    for method in [Method::GET, Method::POST] {
+        let (status, body) = fx
+            .call(
+                method.clone(),
+                "/v1/plugins/needs-npm/commands/example-cli/install",
+                None,
+            )
+            .await;
+        assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
+        assert_eq!(
+            body["message"],
+            smithagents_server::plugins::MISE_TAKEN_AWAY,
+            "{method}"
+        );
+    }
+    assert!(!dir.path().join("node.log").exists(), "node ran");
+    assert_eq!(mise_log(dir.path(), "npm:example-cli"), "", "mise ran");
+    assert_eq!(mise_log(dir.path(), "node@lts"), "", "mise ran");
+}
+
+// Detached, as the other routes that run checks: a GET whose caller gives up
+// during `node --version` still runs it to its own 10-second bound, where its
+// whole process group is killed, so a `node` that is a wrapper script leaves
+// no child behind. Not detached, the caller's drop would kill the script
+// alone, and its child would live on (here for 45 s, past the wait). The
+// test waits out the bound: about 10 s.
+#[tokio::test]
+async fn a_get_whose_caller_gives_up_still_ends_what_node_started() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fake_mise(dir.path());
+    // Starts a child, notes its process id, and waits for it.
+    let node = dir.path().join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nsleep 45 &\necho $! > '{}/child'\nwait\n",
+            marks.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let npm = "[[commands]]\nname = \"example-cli\"\nlabel = \"Example CLI\"\n\
+               install = { mise = \"npm:example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("needs-npm", npm), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let plan = Request::builder()
+        .uri("/v1/plugins/needs-npm/commands/example-cli/install")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let first = tokio::spawn(router(fx.state.clone()).oneshot(plan));
+    let noted = marks.path().join("child");
+    let deadline = Instant::now() + PATIENCE;
+    let child: i32 = loop {
+        let text = std::fs::read_to_string(&noted).unwrap_or_default();
+        if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "node never started its child");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // What hyper does to a handler whose client went away.
+    first.abort();
+    assert!(
+        first.await.unwrap_err().is_cancelled(),
+        "the GET ended first"
+    );
+
+    // The run reaches its bound and kills its group: the child with it.
+    reaped(child).await;
+}
+
+// The plan takes no install lock: while an install runs, it answers what the
+// lookups see then.
+#[tokio::test]
+async fn get_of_the_install_route_answers_while_an_install_runs() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let fx = command_app(dir.path()).await;
+    let uri = "/v1/plugins/waiting/commands/slow/install";
+    let first = tokio::spawn(router(fx.state.clone()).oneshot(install_request(uri)));
+    file_appears(dir.path().join("started-slow")).await;
+    assert!(fx.state.plugins.installing());
+
+    let (status, body) = fx.get("/v1/plugins/needs-gh/commands/gh/install").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [{"name": "Command gh", "spec": "gh"}]})
+    );
+    assert_eq!(mise_log(dir.path(), "gh"), "", "mise ran for gh");
+
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let response = first.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+// Each item's name is cleaned as a label is.
+#[tokio::test]
+async fn the_plan_s_names_are_cleaned_as_labels_are() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path());
+    let spaced = "[[commands]]\nname = \"example-cli\"\nlabel = \"  Example   CLI  \"\n\
+                  install = { mise = \"example-cli\" }\n";
+    let fx = app(
+        |_gate| vec![builtin(manifest("spaced", spaced), Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![dir.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let (status, body) = fx
+        .get("/v1/plugins/spaced/commands/example-cli/install")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"will_install": [{"name": "Example CLI", "spec": "example-cli"}]})
+    );
 }
 
 // ------------------------------------------------------ what a plugin declares
