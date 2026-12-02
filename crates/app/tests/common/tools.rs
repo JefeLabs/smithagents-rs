@@ -2,7 +2,8 @@
 //! the daemon serves it, built by hand (the app does not parse manifests), a
 //! plugin with one right-placed tool, records and pages of them, and
 //! [`FakeTools`], which records each tool command and answers it when the
-//! test says so.
+//! test says so; the calls about the runs of a plugin's actions are
+//! recorded apart, as [`RunCall`]s.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -13,8 +14,9 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_app::link::{IntentAnswer, LinkError, ToolCommands};
 use smithagents_client::{ClientError, PluginItemsParams};
+use smithagents_core::action::{ActionBatch, ActionRun, RunApproval, RunFilter, StartRunsRequest};
 use smithagents_core::agent::{Agent, RepoMatch};
-use smithagents_core::ids::RepoId;
+use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::{Intent, RecordIntentRequest};
 use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, ItemsPage, PluginState, PluginStatus,
@@ -456,7 +458,32 @@ pub enum ToolCall {
     },
 }
 
+/// One call about the runs of a plugin's actions, as a view sent it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunCall {
+    Start {
+        plugin: String,
+        action: String,
+        request: StartRunsRequest,
+    },
+    Approve {
+        id: ActionRunId,
+        plan_digest: String,
+    },
+    Cancel(ActionRunId),
+    ApproveBatch {
+        id: ActionBatchId,
+        runs: Vec<RunApproval>,
+    },
+    CancelBatch(ActionBatchId),
+    List(RunFilter),
+    Read(ActionRunId),
+}
+
 type IconReply = Result<(Vec<u8>, String), LinkError>;
+
+/// The calls about runs of one kind that wait for an answer, oldest first.
+type RunsPending<T> = RefCell<VecDeque<oneshot::Sender<Result<T, LinkError>>>>;
 
 /// Tool commands that record each call in `calls`. An items, a values, a
 /// record intent, a match or an agent call waits until the test answers it
@@ -468,9 +495,21 @@ type IconReply = Result<(Vec<u8>, String), LinkError>;
 /// agent's answer reaches only the caller: the model learns of it when the
 /// test dispatches `Action::IntentUpserted` or the `agent_created` event, as
 /// the link would.
+///
+/// A call about the runs of a plugin's actions is recorded in `run_calls`,
+/// never in `calls`, and waits for its kind's answer, the oldest call
+/// first: a start for [`FakeTools::answer_start`]; an approval, a cancel or
+/// a read of one run for [`FakeTools::answer_run`]; a batch's approval or
+/// cancel for [`FakeTools::answer_batch`]; a listing for
+/// [`FakeTools::answer_runs`]. The answer reaches only the caller.
 #[derive(Default)]
 pub struct FakeTools {
     pub calls: RefCell<Vec<ToolCall>>,
+    pub run_calls: RefCell<Vec<RunCall>>,
+    run_starts: RunsPending<ActionBatch>,
+    run_answers: RunsPending<ActionRun>,
+    run_batches: RunsPending<ActionBatch>,
+    run_lists: RunsPending<Vec<ActionRun>>,
     items: RefCell<VecDeque<oneshot::Sender<Result<ItemsPage, LinkError>>>>,
     values: RefCell<VecDeque<oneshot::Sender<Result<ValuesPage, LinkError>>>>,
     intents: RefCell<VecDeque<oneshot::Sender<Result<Intent, LinkError>>>>,
@@ -582,6 +621,68 @@ impl FakeTools {
                 } => Some((resource.clone(), params.clone())),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// Answers the oldest start still waiting.
+    pub fn answer_start(&self, result: Result<ActionBatch, LinkError>) {
+        let sender = self
+            .run_starts
+            .borrow_mut()
+            .pop_front()
+            .expect("a start waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// Answers the oldest approval, cancel or read of one run still
+    /// waiting.
+    pub fn answer_run(&self, result: Result<ActionRun, LinkError>) {
+        let sender = self
+            .run_answers
+            .borrow_mut()
+            .pop_front()
+            .expect("an approval, a cancel or a read of a run waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// Answers the oldest approval or cancel of a batch still waiting.
+    pub fn answer_batch(&self, result: Result<ActionBatch, LinkError>) {
+        let sender = self
+            .run_batches
+            .borrow_mut()
+            .pop_front()
+            .expect("an approval or a cancel of a batch waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// Answers the oldest listing of runs still waiting.
+    pub fn answer_runs(&self, result: Result<Vec<ActionRun>, LinkError>) {
+        let sender = self
+            .run_lists
+            .borrow_mut()
+            .pop_front()
+            .expect("a listing of runs waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// How many listings of runs wait for an answer that something still
+    /// waits for: a call whose asker was dropped is not counted.
+    pub fn runs_awaited(&self) -> usize {
+        self.run_lists
+            .borrow()
+            .iter()
+            .filter(|sender| !sender.is_canceled())
+            .count()
+    }
+
+    /// Every call about runs but the listings and the reads of one run, in
+    /// order: what was sent to start, approve or cancel.
+    pub fn sent(&self) -> Vec<RunCall> {
+        self.run_calls
+            .borrow()
+            .iter()
+            .filter(|call| !matches!(call, RunCall::List(_) | RunCall::Read(_)))
+            .cloned()
             .collect()
     }
 
@@ -698,5 +799,71 @@ impl ToolCommands for FakeTools {
             base: base.to_owned(),
         });
         waiting(&self.agents)
+    }
+
+    fn start_action_runs(
+        &self,
+        plugin: &str,
+        action: &str,
+        request: StartRunsRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::Start {
+            plugin: plugin.to_owned(),
+            action: action.to_owned(),
+            request,
+        });
+        waiting(&self.run_starts)
+    }
+
+    fn approve_action_run(
+        &self,
+        id: ActionRunId,
+        plan_digest: &str,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::Approve {
+            id,
+            plan_digest: plan_digest.to_owned(),
+        });
+        waiting(&self.run_answers)
+    }
+
+    fn cancel_action_run(
+        &self,
+        id: ActionRunId,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::Cancel(id));
+        waiting(&self.run_answers)
+    }
+
+    fn approve_action_batch(
+        &self,
+        id: ActionBatchId,
+        runs: Vec<RunApproval>,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.run_calls
+            .borrow_mut()
+            .push(RunCall::ApproveBatch { id, runs });
+        waiting(&self.run_batches)
+    }
+
+    fn cancel_action_batch(
+        &self,
+        id: ActionBatchId,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::CancelBatch(id));
+        waiting(&self.run_batches)
+    }
+
+    fn action_runs(
+        &self,
+        filter: RunFilter,
+    ) -> LocalBoxFuture<'static, Result<Vec<ActionRun>, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::List(filter));
+        waiting(&self.run_lists)
+    }
+
+    fn action_run(&self, id: ActionRunId) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        self.run_calls.borrow_mut().push(RunCall::Read(id));
+        waiting(&self.run_answers)
     }
 }

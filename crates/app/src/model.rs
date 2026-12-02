@@ -120,8 +120,14 @@ pub enum Action {
         awaiting: Vec<ActionRun>,
     },
     /// The page of runs older than the ones listed so far; an empty one is
-    /// the end.
-    ActionRunsOlderLoaded(Vec<ActionRun>),
+    /// the end. `epoch` is the runs'
+    /// [`epoch`](crate::action_runs::ActionRunsModel::epoch) when the page
+    /// was asked for: a page asked for before the link connected again, or
+    /// before the runs were dropped, is not applied.
+    ActionRunsOlderLoaded {
+        epoch: u64,
+        page: Vec<ActionRun>,
+    },
     /// Runs as a command's answer has them (an event carries each too).
     ActionRunsUpserted(Vec<ActionRun>),
     /// The runs could not be read at connect, and this is sent in the place
@@ -393,7 +399,9 @@ impl ShellModel {
             Action::ActionRunsLoaded { newest, awaiting } => {
                 self.action_runs.load(newest, awaiting)
             }
-            Action::ActionRunsOlderLoaded(page) => self.action_runs.load_older(page),
+            Action::ActionRunsOlderLoaded { epoch, page } => {
+                self.action_runs.load_older(epoch, page)
+            }
             Action::ActionRunsUpserted(runs) => self.action_runs.upsert(runs),
             Action::ActionRunsUnknown => self.action_runs.forget(),
         };

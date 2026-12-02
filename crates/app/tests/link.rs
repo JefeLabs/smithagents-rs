@@ -2255,3 +2255,80 @@ async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn the_run_commands_reach_the_daemons_routes() {
+    use smithagents_app::link::ToolCommands;
+    use smithagents_core::action::{RunApproval, RunFilter, StartRunsRequest};
+    use smithagents_core::ids::{ActionBatchId, ActionRunId};
+
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home).await;
+    let code = |error: LinkError| match error {
+        LinkError::Client(ClientError::Api { code, .. }) => code,
+        other => panic!("expected the daemon's refusal, got {other:?}"),
+    };
+    let runs = within("the runs", link.action_runs(RunFilter::default()))
+        .await
+        .unwrap();
+    assert!(runs.is_empty());
+    let (run, batch) = (ActionRunId::new(), ActionBatchId::new());
+    let zeros = "0".repeat(64);
+    assert_eq!(
+        code(within("a run", link.action_run(run)).await.unwrap_err()),
+        "action_run_not_found"
+    );
+    assert_eq!(
+        code(
+            within("approve", link.approve_action_run(run, &zeros))
+                .await
+                .unwrap_err()
+        ),
+        "action_run_not_found"
+    );
+    assert_eq!(
+        code(
+            within("cancel", link.cancel_action_run(run))
+                .await
+                .unwrap_err()
+        ),
+        "action_run_not_found"
+    );
+    let named = vec![RunApproval {
+        id: run,
+        plan_digest: zeros.clone(),
+    }];
+    assert_eq!(
+        code(
+            within("approve a batch", link.approve_action_batch(batch, named))
+                .await
+                .unwrap_err()
+        ),
+        "action_batch_not_found"
+    );
+    assert_eq!(
+        code(
+            within("cancel a batch", link.cancel_action_batch(batch))
+                .await
+                .unwrap_err()
+        ),
+        "action_batch_not_found"
+    );
+    // The test daemon's built-in Feedback plugin declares no such action.
+    let start = StartRunsRequest {
+        resource: None,
+        targets: Vec::new(),
+        inputs: serde_json::json!({}),
+    };
+    assert_eq!(
+        code(
+            within(
+                "start",
+                link.start_action_runs("feedback", "no-such-action", start)
+            )
+            .await
+            .unwrap_err()
+        ),
+        "action_not_found"
+    );
+}

@@ -12,7 +12,16 @@ use common::action_runs::{
 };
 use smithagents_app::action_runs::{NewsKind, RunNews, MAX_NEWS};
 use smithagents_app::model::{Action, ShellModel};
+use smithagents_core::action::ActionRun;
 use smithagents_core::ids::ActionRunId;
+
+/// `page` as an older page asked for now: of the listings the model holds.
+fn older(model: &ShellModel, page: Vec<ActionRun>) -> Action {
+    Action::ActionRunsOlderLoaded {
+        epoch: model.action_runs().epoch(),
+        page,
+    }
+}
 
 fn ids(model: &ShellModel) -> Vec<ActionRunId> {
     model
@@ -91,7 +100,7 @@ fn what_was_typed_is_not_kept() {
         newest: vec![two],
         awaiting: vec![three],
     });
-    model.apply(Action::ActionRunsOlderLoaded(vec![four]));
+    model.apply(older(&model, vec![four]));
     let runs = model.action_runs().runs();
     assert_eq!(runs.len(), 4);
     assert!(runs.iter().all(|run| run.inputs.is_none()));
@@ -103,21 +112,18 @@ fn older_pages_follow_the_newest_listing_not_an_old_run_that_awaits() {
     let mut model = loaded();
     assert_eq!(model.action_runs().older_before(), Some(run_id(1)));
     assert!(!model.action_runs().complete());
-    model.apply(Action::ActionRunsOlderLoaded(vec![at(
-        proposed(3, "i-3"),
-        -5,
-    )]));
+    model.apply(older(&model, vec![at(proposed(3, "i-3"), -5)]));
     assert_eq!(ids(&model), [run_id(2), run_id(1), run_id(3), run_id(9)]);
     assert_eq!(model.action_runs().older_before(), Some(run_id(3)));
     assert!(!model.action_runs().complete());
     let revision = model.revision();
-    model.apply(Action::ActionRunsOlderLoaded(Vec::new()));
+    model.apply(older(&model, Vec::new()));
     assert!(model.action_runs().complete());
     assert_eq!(model.action_runs().older_before(), Some(run_id(3)));
     assert!(model.revision() > revision);
     // A second empty page says nothing new.
     let revision = model.revision();
-    model.apply(Action::ActionRunsOlderLoaded(Vec::new()));
+    model.apply(older(&model, Vec::new()));
     assert_eq!(model.revision(), revision);
 
     // A load whose newest listing is empty is complete at once, whatever
@@ -290,4 +296,49 @@ fn an_open_run_is_found_by_its_action_and_record_and_unknown_drops_everything() 
     model.apply(Action::ActionRunsUpserted(vec![local_command(2, "e-1")]));
     model.apply(event(2, done(running(local_command(2, "e-1")), None)));
     assert_eq!(model.action_runs().news().last().unwrap().serial, 2);
+}
+
+#[test]
+fn an_older_page_asked_for_earlier_listings_is_dropped() {
+    let mut model = loaded();
+    let stale = |epoch, page| Action::ActionRunsOlderLoaded { epoch, page };
+    // A page is asked for; before its answer the link connects again and
+    // the listings are read anew.
+    let asked = model.action_runs().epoch();
+    model.apply(Action::ActionRunsLoaded {
+        newest: vec![at(proposed(2, "i-2"), 2), at(proposed(1, "i-1"), 1)],
+        awaiting: Vec::new(),
+    });
+    assert!(model.action_runs().epoch() > asked);
+    let revision = model.revision();
+    // The answer is not applied: its run is not taken in and the next page
+    // is still read before the new listing's last run.
+    model.apply(stale(asked, vec![at(proposed(3, "i-3"), -5)]));
+    assert_eq!(ids(&model), [run_id(2), run_id(1), run_id(9)]);
+    assert_eq!(model.action_runs().older_before(), Some(run_id(1)));
+    // An empty page of the earlier listings is not the end of these.
+    model.apply(stale(asked, Vec::new()));
+    assert!(!model.action_runs().complete());
+    assert_eq!(model.revision(), revision);
+    // The same page asked for these listings is taken in.
+    model.apply(older(&model, vec![at(proposed(3, "i-3"), -5)]));
+    assert_eq!(ids(&model), [run_id(2), run_id(1), run_id(3), run_id(9)]);
+    assert_eq!(model.action_runs().older_before(), Some(run_id(3)));
+
+    // A page asked for before the runs were dropped is dropped too.
+    let asked = model.action_runs().epoch();
+    model.apply(Action::ActionRunsUnknown);
+    assert!(model.action_runs().epoch() > asked);
+    let revision = model.revision();
+    model.apply(stale(asked, vec![at(proposed(4, "i-4"), -9)]));
+    model.apply(stale(asked, Vec::new()));
+    assert!(model.action_runs().runs().is_empty());
+    assert_eq!(model.action_runs().older_before(), None);
+    assert!(!model.action_runs().complete());
+    assert_eq!(model.revision(), revision);
+    // Each reading of the listings has an epoch of its own, also one that
+    // found what the model already held.
+    let before = model.action_runs().epoch();
+    model.apply(Action::ActionRunsUnknown);
+    assert!(model.action_runs().epoch() > before);
 }

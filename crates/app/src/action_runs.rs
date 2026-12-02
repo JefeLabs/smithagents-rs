@@ -47,6 +47,9 @@ pub struct ActionRunsModel {
     older_before: Option<ActionRunId>,
     /// A listing came back empty: there is nothing older to read.
     complete: bool,
+    /// Counts the loads and the forgets: which reading of the listings an
+    /// older page is asked for.
+    epoch: u64,
     /// The last [`MAX_NEWS`], oldest first.
     news: Vec<RunNews>,
     /// The serial of the last news made; kept when the runs are dropped.
@@ -126,12 +129,23 @@ impl ActionRunsModel {
         &self.news
     }
 
+    /// Which reading of the listings the model holds: it rises with each
+    /// `ActionRunsLoaded` and each `ActionRunsUnknown`, so at each connect.
+    /// Whoever asks for an older page takes it when it asks and gives it
+    /// with the answer (`ActionRunsOlderLoaded`): a page asked for an
+    /// earlier reading, answered after the link connected again or after
+    /// the runs were dropped, is not applied.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// The two listings read at connect: the newest runs, and the runs
     /// that await a decision. Runs held from before stay, each unless a
     /// listing has a later copy. Returns whether anything held changed.
     pub(crate) fn load(&mut self, newest: Vec<ActionRun>, awaiting: Vec<ActionRun>) -> bool {
         let older_before = newest.last().map(|run| run.id);
         let complete = newest.is_empty();
+        self.epoch += 1;
         let mut changed = self.upsert(newest);
         changed |= self.upsert(awaiting);
         changed |= !std::mem::replace(&mut self.known, true);
@@ -140,10 +154,16 @@ impl ActionRunsModel {
         changed
     }
 
-    /// The page read before [`Self::older_before`]: the next page is read
-    /// before its last run, and an empty page is the end. Returns whether
-    /// anything held changed.
-    pub(crate) fn load_older(&mut self, page: Vec<ActionRun>) -> bool {
+    /// The page read before [`Self::older_before`], asked for when the
+    /// model's epoch was `epoch`: the next page is read before its last
+    /// run, and an empty page is the end. A page asked for at another
+    /// epoch is dropped whole: it was read before listings the model no
+    /// longer holds, and would move where the next page is read from.
+    /// Returns whether anything held changed.
+    pub(crate) fn load_older(&mut self, epoch: u64, page: Vec<ActionRun>) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
         let last = page.last().map(|run| run.id);
         let mut changed = self.upsert(page);
         match last {
@@ -169,6 +189,7 @@ impl ActionRunsModel {
     pub(crate) fn forget(&mut self) -> bool {
         let changed =
             self.known || !self.runs.is_empty() || self.older_before.is_some() || self.complete;
+        self.epoch += 1;
         self.runs.clear();
         self.known = false;
         self.older_before = None;
