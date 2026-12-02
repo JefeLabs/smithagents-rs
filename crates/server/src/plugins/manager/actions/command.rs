@@ -40,8 +40,11 @@ const TOO_MUCH_OUTPUT: &str = "the command printed more than 256 KiB";
 /// The plan of one run of an action bound to `binding`, on `target` (none
 /// for an action that applies to no record) with the checked `inputs`; the
 /// plugin is not called. Its arguments ([`ActionCommand::args_for`]) and
-/// its directory ([`ActionCommand::cwd_for`], `home` when that gives none)
-/// as they will run, and as they are shown: the command's name, each
+/// its directory ([`ActionCommand::cwd_for`]; `home` only for a binding
+/// with no `cwd`: a `cwd` placeholder whose value is missing or not an
+/// absolute path refuses the run, so a command meant for a record's folder
+/// never runs in the daemon's home, which holds its database and its
+/// token) as they will run, and as they are shown: the command's name, each
 /// argument one line of at most 512 characters, the directory one of at
 /// most 1024, and whether showing changed any. An [`ArgError`] refuses it
 /// with its sentence, and so does a line over the bound the store keeps

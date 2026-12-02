@@ -4204,16 +4204,19 @@ async fn no_value_is_split_expanded_or_read_by_a_shell() {
 }
 
 #[tokio::test]
-async fn a_group_without_a_value_is_left_out_and_a_relative_directory_is_the_home() {
+async fn a_group_without_a_value_is_left_out_and_a_directory_that_is_not_absolute_runs_nothing() {
     let w = work().await;
-    w.records(vec![effort("effort-5", "gamma", None, "relative/dir")])
-        .await;
+    let project = w.project();
+    w.records(vec![
+        effort("effort-5", "gamma", None, &project),
+        effort("effort-6", "gamma", None, "relative/dir"),
+        effort("effort-7", "gamma", None, ""),
+    ])
+    .await;
+    // A group without a value is left out; the command runs in the folder
+    // the record gives.
     let ended = w.carried("finish", "effort-5", json!({})).await;
     assert_eq!(ended.state, RunState::Done);
-    let Some(RunPlan::Command { cwd, .. }) = &ended.plan else {
-        panic!("no command line")
-    };
-    assert_eq!(*cwd, w.folder("home").display().to_string());
     assert_eq!(
         w.args(),
         Some(
@@ -4222,6 +4225,28 @@ async fn a_group_without_a_value_is_left_out_and_a_relative_directory_is_the_hom
                 .to_vec()
         )
     );
+    assert_eq!(w.cwd(), canonical(&project));
+
+    // A directory the record gives that is relative, or no directory:
+    // nothing runs, least of all in the daemon's home. The run names the
+    // placeholder, never the value.
+    for (target, error) in [
+        ("effort-6", "{row.project_root} is not an absolute path"),
+        ("effort-7", "{row.project_root} has no value"),
+    ] {
+        let run = w.start("finish", target, json!({})).await;
+        assert_eq!(
+            (run.state, run.error.as_deref(), &run.plan),
+            (RunState::Failed, Some(error), &None),
+            "{target}"
+        );
+        assert_eq!(run.approved_at, None, "{target}");
+        w.manager.settle_runs().await;
+        assert_eq!(w.args(), None, "{target}: nothing ran");
+    }
+    // The daemon's home is the directory only for a binding with no `cwd`.
+    let ended = w.carried("brief", "effort-6", json!({})).await;
+    assert_eq!(ended.state, RunState::Done);
     assert_eq!(w.cwd(), canonical(w.folder("home")));
 }
 

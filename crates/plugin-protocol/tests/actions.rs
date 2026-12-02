@@ -932,9 +932,14 @@ fn arguments_are_whole_values_and_a_group_without_one_is_left_out() {
         c.args_for(Some(&row), &json!({})).unwrap(),
         ["finish", "--area", "alpha", "--json"]
     );
-    assert_eq!(c.cwd_for(Some(&row), &json!({})).unwrap(), None);
+    // A directory the record gives must be absolute: a relative one
+    // refuses the run, naming the placeholder and never the value.
+    assert_eq!(
+        c.cwd_for(Some(&row), &json!({})).unwrap_err(),
+        ArgError::NotAbsolute("{row.project_root}".into())
+    );
     // A group whose placeholder is missing, null or a list is left out too;
-    // so is a directory without a value.
+    // a directory without a value refuses the run.
     for task in [json!(null), json!(["t-1"]), json!({"t": 1})] {
         let row = item("e1", json!({"area": "alpha", "task": task}));
         assert_eq!(
@@ -942,7 +947,18 @@ fn arguments_are_whole_values_and_a_group_without_one_is_left_out() {
             ["finish", "--area", "alpha", "--json"],
             "{task}"
         );
-        assert_eq!(c.cwd_for(Some(&row), &json!({})).unwrap(), None);
+        assert_eq!(
+            c.cwd_for(Some(&row), &json!({})).unwrap_err(),
+            ArgError::NoValue("{row.project_root}".into())
+        );
+    }
+    for no_value in [json!(""), json!(null), json!(["/path/to/project"])] {
+        let row = item("e1", json!({"area": "alpha", "project_root": no_value}));
+        assert_eq!(
+            c.cwd_for(Some(&row), &json!({})).unwrap_err(),
+            ArgError::NoValue("{row.project_root}".into()),
+            "{no_value}"
+        );
     }
 
     // The record's own members, the values of each JSON type, and an input.
@@ -1088,7 +1104,7 @@ fn a_value_that_could_be_an_option_or_breaks_a_line_refuses_the_run() {
         ArgError::NoValue("{input.note}".into())
     );
     // The directory: a line break or a NUL refuses; a leading "-" is a
-    // relative path, which is the daemon's home.
+    // relative path, which refuses too.
     let c = finish();
     let row = item("e1", json!({"area": "a", "project_root": "/path/to\nx"}));
     assert_eq!(
@@ -1100,9 +1116,19 @@ fn a_value_that_could_be_an_option_or_breaks_a_line_refuses_the_run() {
         c.cwd_for(Some(&row), &json!({})).unwrap_err(),
         ArgError::Unsafe("{row.project_root}".into())
     );
-    let row = item("e1", json!({"area": "a", "project_root": "-rf"}));
-    assert_eq!(c.cwd_for(Some(&row), &json!({})).unwrap(), None);
-    // The three sentences, each naming the placeholder only.
+    for relative in ["-rf", "rel/dir", "./here", "~/project", "C:\\project"] {
+        let row = item("e1", json!({"area": "a", "project_root": relative}));
+        assert_eq!(
+            c.cwd_for(Some(&row), &json!({})).unwrap_err(),
+            ArgError::NotAbsolute("{row.project_root}".into()),
+            "{relative}"
+        );
+    }
+    // The four sentences, each naming the placeholder only.
+    assert_eq!(
+        ArgError::NotAbsolute("{row.project_root}".into()).to_string(),
+        "{row.project_root} is not an absolute path"
+    );
     assert_eq!(
         ArgError::NoValue("{row.area}".into()).to_string(),
         "{row.area} has no value"

@@ -312,6 +312,9 @@ pub enum ArgError {
     LeadingDash(String),
     #[error("{0} holds a NUL or a line break")]
     Unsafe(String),
+    /// A directory's placeholder whose value is not an absolute path.
+    #[error("{0} is not an absolute path")]
+    NotAbsolute(String),
 }
 
 impl ActionDecl {
@@ -503,29 +506,36 @@ impl ActionCommand {
         Ok(args)
     }
 
-    /// The directory for one run: `Ok(Some)` only for an absolute path (the
-    /// literal, or the placeholder's value); `Ok(None)` for none, no value
-    /// or a relative path, which the caller reads as the daemon's home.
+    /// The directory for one run: `Ok(Some)`, an absolute path (the
+    /// literal, or the placeholder's value), or `Ok(None)` only for a
+    /// binding with no `cwd`, which the caller reads as the daemon's home.
+    /// A binding that names the record's directory runs there or not at
+    /// all: a record is outside data, and a command meant for a record's
+    /// folder must never run in another one because the record gave none.
     ///
     /// # Errors
     ///
-    /// [`ArgError::Unsafe`] for a directory that holds a NUL or a line
-    /// break.
+    /// For a placeholder, each naming it and never its value:
+    /// [`ArgError::NoValue`] when it has no value, [`ArgError::Unsafe`]
+    /// when the value holds a NUL or a line break, and
+    /// [`ArgError::NotAbsolute`] when it is not an absolute path.
     pub fn cwd_for(&self, row: Option<&Item>, inputs: &Value) -> Result<Option<String>, ArgError> {
         let Some(cwd) = &self.cwd else {
             return Ok(None);
         };
         let dir = match Placeholder::parse(cwd) {
             None => cwd.clone(),
-            Some(p) => match p.value(row, inputs) {
-                Some(value) => value,
-                None => return Ok(None),
-            },
+            Some(p) => p
+                .value(row, inputs)
+                .ok_or_else(|| ArgError::NoValue(cwd.clone()))?,
         };
         if dir.chars().any(is_unsafe) {
             return Err(ArgError::Unsafe(cwd.clone()));
         }
-        Ok(is_absolute(&dir).then_some(dir))
+        if !is_absolute(&dir) {
+            return Err(ArgError::NotAbsolute(cwd.clone()));
+        }
+        Ok(Some(dir))
     }
 }
 
