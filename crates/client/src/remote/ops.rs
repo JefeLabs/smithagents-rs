@@ -184,7 +184,9 @@ pub trait Remote: Send + Sync + 'static {
         connected: &'a (dyn Fn() + Send + Sync),
     ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>>;
     /// What the daemon the lockfile `info` names says it is: one health request (5 s) over a path
-    /// of its own, HTTPS pinned to `info`'s fingerprint where this runtime has HTTPS and the
+    /// of its own (the whole question can take about 50 seconds: a route 10 s, then a pinned
+    /// connection 5 s with its handshake 10 s, or a port-forward ready within 15 s, and one health
+    /// request of 5 s), HTTPS pinned to `info`'s fingerprint where this runtime has HTTPS and the
     /// daemon listens, else an SSH port-forward to its loopback port. Its version and protocol,
     /// whatever they are. Err: it could not be reached, another pid answered, or no version
     /// (`NotAnswering { in_a_row: 1 }`), or SSH's own failure, or `NoLocalRelay` (the relay for

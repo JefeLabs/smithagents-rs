@@ -345,7 +345,9 @@ impl Connector {
     /// known (as `disconnect` leaves it).
     ///
     /// Health is asked once through the path step 5 opens, and once more through a forward when
-    /// it fails over HTTPS. Err: an answer of another pid, or with no version, or none (each
+    /// it fails over HTTPS. The whole question can take about 50 seconds (a route 10 s, then a
+    /// pinned connection 5 s with its handshake 10 s, or a port-forward ready within 15 s, and
+    /// one health request of 5 s). Err: an answer of another pid, or with no version, or none (each
     /// `NotAnswering { in_a_row: 1 }`, the connects in a row left as they are), or the path's own
     /// failure (the route's, the forward's). Whatever its ending, its future dropped half way
     /// included, nothing it opened is kept: the forward and its `ssh` go, and the relay carries

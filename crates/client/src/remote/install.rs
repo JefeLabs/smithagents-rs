@@ -287,7 +287,7 @@ pub async fn run_install(
     let mut restart = kind == InstallKind::Restart;
     let unanswered = asked.unanswered;
     if let Some(info) = &check.check.running {
-        let asked = match remote.ask_running(info).await {
+        let answer = match remote.ask_running(info).await {
             Ok(version) => Some(version),
             // Only this is "did not answer": the daemon was reached, or
             // its port was, and gave no answer of its own.
@@ -297,9 +297,9 @@ pub async fn run_install(
             // asked, so nothing is decided about it.
             Err(error) => return failed(events, Step::Check, error),
         };
-        let answered = asked.is_some();
+        let answered = answer.is_some();
         let copies = matches!(copy, Copying::Bundle(_));
-        match after_the_question(kind, copies, asked, expected, unanswered) {
+        match after_the_question(kind, copies, answer, expected, unanswered) {
             Ok(GoOn::AsPlanned) => {}
             Ok(GoOn::Restarting) => restart = true,
             Err(error) => return failed(events, Step::Check, error),
