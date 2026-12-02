@@ -144,57 +144,101 @@ fn a_cursor_or_settings_text_that_could_not_be_given_names_the_placeholder_not_t
 }
 
 #[test]
+fn a_placeholder_with_no_value_is_refused_never_dropped_with_its_group() {
+    let c = binding();
+    // Only a `{cursor}` with no value drops its group.
+    assert_eq!(
+        c.args_for(None, "{}").unwrap(),
+        ["plugin", "sync", "effort", "--settings", "{}"]
+    );
+    // An empty settings text is `NoValue` as a member of a group...
+    assert_eq!(
+        c.args_for(Some("p2"), ""),
+        Err(ArgError::NoValue("{settings}".into()))
+    );
+    // ...and as a bare word.
+    let bare = Manifest::parse(&with_args(r#"["x", "{settings}"]"#))
+        .unwrap()
+        .resources[0]
+        .command
+        .clone()
+        .unwrap();
+    assert_eq!(
+        bare.args_for(None, ""),
+        Err(ArgError::NoValue("{settings}".into()))
+    );
+    assert_eq!(bare.args_for(None, "{}").unwrap(), ["x", "{}"]);
+}
+
+#[test]
 fn a_wrong_declaration_is_refused_with_its_rule() {
-    // (what to change in BASE, the rule's words)
-    for (edit, rule) in [
-        (add_top("entry = \"x\""), "has no entry file"),
+    // (what to change in BASE, the Display text's words, the rule() sentence)
+    const ARGS: &str = "a resource's command arguments are not valid";
+    const TIMEOUT: &str = "a resource's command timeout is outside 1 to 300 seconds";
+    for (edit, shown, rule) in [
+        (
+            add_top("entry = \"x\""),
+            "has no entry file",
+            "a plugin whose host is command has no entry file",
+        ),
         (
             add_top("hosts = [\"api.example.com\"]"),
             "makes no HTTP requests",
+            "a plugin whose host is command makes no HTTP requests, so it declares no hosts",
         ),
-        (drop_binding(), "has no [resources.command]"),
+        (
+            drop_binding(),
+            "has no [resources.command]",
+            "a plugin whose host is command lists every resource through a command: a resource has no [resources.command]",
+        ),
         (
             binding_in_a_wasm_plugin(),
             "belongs to a plugin whose host is command",
+            "a [resources.command] belongs to a plugin whose host is command",
         ),
         (
             rename_binding_command("nope"),
             "names a command the plugin does not declare",
+            "a resource's [resources.command] names a command the plugin does not declare",
         ),
         (
             with_args(r#"["a","{cursor}"]"#),
             "must be a member of a group",
+            ARGS,
         ),
         (
             with_args(r#"["a{settings}"]"#),
             "not exactly {cursor} or {settings}",
+            ARGS,
         ),
         (
             with_args(r#"["{row.id}"]"#),
             "not exactly {cursor} or {settings}",
+            ARGS,
         ),
-        (with_args(r#"["a", []]"#), "a group is empty"),
+        (with_args(r#"["a", []]"#), "a group is empty", ARGS),
         (
             with_args(&format!("[{}]", vec!["\"a\""; 65].join(","))),
             "more than 64 arguments",
+            ARGS,
         ),
         (
             with_args(&format!("[\"{}\"]", "a".repeat(513))),
             "longer than 512 characters",
+            ARGS,
         ),
-        (with_args("[\"a\\u202eb\"]"), "hidden character"),
-        (with_timeout(0), "outside 1 to 300"),
-        (with_timeout(301), "outside 1 to 300"),
+        (with_args("[\"a\\u202eb\"]"), "hidden character", ARGS),
+        (with_timeout(0), "outside 1 to 300", TIMEOUT),
+        (with_timeout(301), "outside 1 to 300", TIMEOUT),
         (
             an_action_with_no_command(),
             "must be fulfilled by a command",
+            "an action of a plugin whose host is command must be fulfilled by a command",
         ),
     ] {
         let err = Manifest::parse(&edit).unwrap_err();
-        assert!(
-            err.rule().contains(rule) || err.to_string().contains(rule),
-            "{rule}: {err}"
-        );
+        assert!(err.to_string().contains(shown), "{shown}: {err}");
+        assert_eq!(err.rule(), rule, "{shown}");
     }
     for secs in [1, 60, 300] {
         assert!(Manifest::parse(&with_timeout(secs)).is_ok());

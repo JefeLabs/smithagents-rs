@@ -50,8 +50,9 @@ impl ResourceCommand {
     /// The arguments for one page. A word is given as it is; `{cursor}` is
     /// the cursor and `{settings}` the settings text, each exactly one
     /// argument, never split, joined or read again. A group is left out
-    /// whole when a placeholder among its members has no value (no cursor,
-    /// or an empty text).
+    /// whole when its `{cursor}` has no value (no cursor, or an empty one);
+    /// an empty settings text is never dropped silently: it is
+    /// [`ArgError::NoValue`], bare or in a group.
     ///
     /// # Errors
     ///
@@ -60,21 +61,23 @@ impl ResourceCommand {
     /// group; [`ArgError::LeadingDash`] for a value that begins with `-`;
     /// [`ArgError::Unsafe`] for one that holds a NUL or a line break.
     pub fn args_for(&self, cursor: Option<&str>, settings: &str) -> Result<Vec<String>, ArgError> {
-        // A placeholder's value; `None` when it has none (an empty text is
-        // none).
+        // A placeholder's value; `None` only for a cursor there is none of
+        // (left out, or empty). The settings text always has a value: an
+        // empty one is refused below, it never drops a group.
         let value_of = |word: &str| -> Option<&str> {
-            let value = match word {
-                CURSOR_PLACEHOLDER => cursor?,
-                SETTINGS_PLACEHOLDER => settings,
-                _ => return None,
-            };
-            (!value.is_empty()).then_some(value)
+            match word {
+                CURSOR_PLACEHOLDER => cursor.filter(|c| !c.is_empty()),
+                SETTINGS_PLACEHOLDER => Some(settings),
+                _ => None,
+            }
         };
         let given = |word: &str| -> Result<String, ArgError> {
             if !is_placeholder(word) {
                 return Ok(word.to_owned());
             }
-            let value = value_of(word).ok_or_else(|| ArgError::NoValue(word.into()))?;
+            let value = value_of(word)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ArgError::NoValue(word.into()))?;
             if value.starts_with('-') {
                 Err(ArgError::LeadingDash(word.into()))
             } else if value.chars().any(is_unsafe) {
