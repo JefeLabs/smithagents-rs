@@ -2363,8 +2363,8 @@ its input's first 80 characters, then `…`, and a failure's stderr tail (the
 program's error output after `; stderr: `) to its last lines, after `…`.
 There the part of a value on the kept side of the cut is masked too, when it
 is 4 bytes or more. In a stderr tail, each line that is a whole line, of 8
-bytes or more, of a value of several lines (a key) is masked too. **What
-masking cannot do**, as the masking module
+bytes or more, of a value of several lines (a key) is masked too.
+**What masking cannot do**, as the masking module
 (`crates/server/src/secrets/mask.rs`) says it:
 
 - Only an exact occurrence of a value is recognised. A value an agent
