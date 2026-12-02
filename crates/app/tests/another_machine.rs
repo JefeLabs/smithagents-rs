@@ -30,13 +30,18 @@ use common::page::{
     until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
-use common::root::{linked_shells, offline_shells, offline_shells_asked, scripted_remote};
+use common::root::{
+    linked_shells, offline_shells, offline_shells_asked, open_root_told, recording_engine,
+    scripted_remote,
+};
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
+use smithagents_app::app_lock::LockState;
 use smithagents_app::app_root::AppRoot;
+use smithagents_app::app_root::AppRootOptions;
 use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
 use smithagents_app::install_vm::{RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
@@ -2479,7 +2484,7 @@ fn a_window_that_could_not_lock_the_app_home_runs_no_steps(cx: &mut TestAppConte
     open_runtime_menu(cx, window, &studio());
     assert_eq!(menu_lines(cx, window), MENU);
     press(cx, window, "escape");
-    root.update(cx, |root, cx| root.lock_unavailable(cx));
+    root.update(cx, |root, cx| root.lock_is(LockState::Unavailable, cx));
     cx.run_until_parked();
     assert_eq!(
         UNLOCKED_TEXT,
@@ -2534,6 +2539,105 @@ fn a_window_that_could_not_lock_the_app_home_runs_no_steps(cx: &mut TestAppConte
     until_checked(cx, window);
     assert_eq!(scripted.asked(), [Asked::CheckMachine]);
     move_studio_to(cx, &root, "dev@other.example");
+}
+
+/// A root that was never told what the app home's lock is (the app's start
+/// tells it once, as it builds it) holds none as far as it knows: it changes
+/// no daemon, as a window that could not take the lock, and still checks a
+/// machine.
+#[gpui_kit::test]
+fn a_root_never_told_of_the_app_homes_lock_runs_no_steps(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    fs::write(
+        home.join(WORKSPACES_FILE),
+        machines_list(Value::Null).to_string(),
+    )
+    .unwrap();
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_told(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+            remote,
+        },
+        (1200., 2400.),
+        None,
+    );
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    press(cx, window, "cmd-shift-o");
+
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Edit…",
+            "Check the machine",
+            UNLOCKED_TEXT,
+            "Upgrade…",
+            "Restart daemon…",
+            "Reinstall daemon…"
+        ]
+    );
+    for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
+        choose_in_menu(cx, window, item);
+        assert!(
+            drawn(cx, window, "popup-menu"),
+            "a disabled item does nothing"
+        );
+        assert!(!dialog_open(cx, window));
+    }
+    press(cx, window, "escape");
+    for kind in [
+        InstallKind::Upgrade,
+        InstallKind::Restart,
+        InstallKind::Reinstall,
+    ] {
+        assert_eq!(
+            run_steps(cx, window, &root, &studio(), kind),
+            Err(UNLOCKED_TEXT.into())
+        );
+    }
+    emit_ask(cx, &root, &studio(), InstallKind::Restart);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(label(cx, window, OPERATION_ERROR_ID), UNLOCKED_TEXT);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(scripted.asked(), []);
+
+    // Its Check the machine still runs.
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+
+    // Told that this process holds the lock, it asks and runs.
+    root.update(cx, |root, cx| root.lock_is(LockState::Held, cx));
+    cx.run_until_parked();
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    press(cx, window, "escape");
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
 }
 
 /// A run that holds the open Workspace's link, and whose work panics (the

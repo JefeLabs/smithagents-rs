@@ -248,7 +248,8 @@ pub struct Busy {
     pub held: Vec<WorkspaceId>,
     pub runs_elsewhere: bool,
     /// This app process could not take the app home's lock, for another
-    /// reason than another process holding it: it holds none, so it runs
+    /// reason than another process holding it, or its window was never told
+    /// that it holds it: it holds none as far as it knows, so it runs
     /// nothing that changes a machine either.
     pub unlocked: bool,
 }

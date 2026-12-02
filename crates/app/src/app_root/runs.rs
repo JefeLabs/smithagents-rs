@@ -61,6 +61,7 @@ use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::sync::mpsc;
 
 use super::{say_lasting, AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
+use crate::app_lock::LockState;
 use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
 };
@@ -103,9 +104,10 @@ pub(super) struct Runs {
     /// The open Workspace whose link the run under way holds off, until
     /// [`AppRoot::reconnect`] takes it.
     held: Option<Held>,
-    /// The app home's lock could not be taken, for another reason than
-    /// another process holding it ([`AppRoot::lock_unavailable`]).
-    unlocked: bool,
+    /// What the app's start said of the app home's lock
+    /// ([`AppRoot::lock_is`]); `None` until it has: a root that was never
+    /// told holds no lock as far as it knows, and runs no steps.
+    lock: Option<LockState>,
 }
 
 impl Runs {
@@ -425,8 +427,9 @@ impl AppRoot {
     /// process holds no lock on the app home, when it holds none: another
     /// process holds it (the store is read-only then, and for no other
     /// reason: a list that could not be read is held, not read-only), or
-    /// the lock could not be taken at all ([`AppRoot::lock_unavailable`];
-    /// the store saves the list all the same).
+    /// the lock could not be taken at all, or the root was never told that
+    /// it holds it ([`AppRoot::lock_is`]; the store saves the list all the
+    /// same).
     pub(super) fn busy(&self) -> Busy {
         let held = match &self.runs.steps {
             Some(run) => self
@@ -438,38 +441,52 @@ impl AppRoot {
                 .collect(),
             None => Vec::new(),
         };
+        let no_lock = self.no_lock();
         Busy {
             running: self.runs.running(),
             held,
-            runs_elsewhere: self.store.is_read_only(),
-            unlocked: self.runs.unlocked,
+            runs_elsewhere: no_lock == Some(RUNS_ELSEWHERE_TEXT),
+            unlocked: no_lock == Some(UNLOCKED_TEXT),
         }
     }
 
-    /// This app process could not take the app home's lock, for another
-    /// reason than another process holding it (`AppLock::Unavailable`: a
-    /// file system without locks, a lock file that cannot be opened). It
-    /// holds no lock, so from now on it asks no question for, and runs, no
-    /// upgrade, reinstall or restart ([`UNLOCKED_TEXT`]): another window
-    /// could be changing the same daemon. Its check still runs, and the
-    /// list is saved as before. `run` says it once, as the root is built.
-    pub fn lock_unavailable(&mut self, cx: &mut Context<Self>) {
-        tracing::info!("the app home's lock could not be taken: no steps run in this window");
-        self.runs.unlocked = true;
+    /// What taking the app home's lock found, which `run` says once, as the
+    /// root is built. Only a root told [`LockState::Held`] asks a question
+    /// for, and runs, an upgrade, a reinstall or a restart. Told that
+    /// another process holds the lock, it refuses them under
+    /// [`RUNS_ELSEWHERE_TEXT`]; told that the lock could not be taken (a
+    /// file system without locks, a lock file that cannot be opened), and
+    /// until it is told anything at all, under [`UNLOCKED_TEXT`]: another
+    /// window could be changing the same daemon. Its check runs whatever
+    /// the lock is, and the list is saved as the store says.
+    pub fn lock_is(&mut self, lock: LockState, cx: &mut Context<Self>) {
+        match lock {
+            LockState::Held => {}
+            LockState::Elsewhere => tracing::info!(
+                "another app process holds the app home's lock: no steps run in this window"
+            ),
+            LockState::Unavailable => tracing::info!(
+                "the app home's lock could not be taken: no steps run in this window"
+            ),
+        }
+        self.runs.lock = Some(lock);
         let busy = self.busy();
         self.page.update(cx, |page, cx| page.set_busy(busy, cx));
     }
 
-    /// Why this app process changes no daemon, when it holds no lock on
-    /// the app home: [`RUNS_ELSEWHERE_TEXT`] when another process holds it,
-    /// [`UNLOCKED_TEXT`] when it could not be taken at all.
+    /// Why this app process changes no daemon, unless it was told that it
+    /// holds the app home's lock: [`RUNS_ELSEWHERE_TEXT`] when another
+    /// process holds it (the store is read-only then), [`UNLOCKED_TEXT`]
+    /// when it could not be taken at all, or when the root was never told
+    /// what the lock is.
     fn no_lock(&self) -> Option<&'static str> {
         if self.store.is_read_only() {
-            Some(RUNS_ELSEWHERE_TEXT)
-        } else if self.runs.unlocked {
-            Some(UNLOCKED_TEXT)
-        } else {
-            None
+            return Some(RUNS_ELSEWHERE_TEXT);
+        }
+        match self.runs.lock {
+            Some(LockState::Held) => None,
+            Some(LockState::Elsewhere) => Some(RUNS_ELSEWHERE_TEXT),
+            Some(LockState::Unavailable) | None => Some(UNLOCKED_TEXT),
         }
     }
 
@@ -638,9 +655,11 @@ impl AppRoot {
     /// carries in its event: the run is asked with it and nothing else. An
     /// end with `RunsThere` (a daemon runs there after a question that said
     /// none did) asks again too, with a question that says so. "No app
-    /// home lock" is a process that does not hold it: another holds it
-    /// (RUNS_ELSEWHERE_TEXT), or it could not be taken at all
-    /// ([`UNLOCKED_TEXT`]). Also refused: once the root has shut down. "The same machine and folder"
+    /// home lock" is a root that was not told it holds it
+    /// ([`AppRoot::lock_is`]): another process holds it
+    /// (RUNS_ELSEWHERE_TEXT), or it could not be taken at all, or the root
+    /// was never told ([`UNLOCKED_TEXT`]). Also refused: once the root has
+    /// shut down. "The same machine and folder"
     /// is [`SshRuntime::may_be_the_same_daemon`]. The record of the last
     /// check of this runtime goes as the run begins. The steps have no
     /// "Connect" row yet.

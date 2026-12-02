@@ -56,7 +56,7 @@ use smithagents_capture::XcapCapturer;
 use smithagents_center_host::CenterTabHost;
 use smithagents_client::remote::{BundleRoots, Remote, SshRemote};
 
-use crate::app_lock::AppLock;
+use crate::app_lock::{AppLock, LockState};
 use crate::app_root::{AppRoot, AppRootOptions, RemoteOptions, ShellFactory};
 use crate::app_state::AppStateStore;
 use crate::assets::AppAssets;
@@ -194,7 +194,7 @@ pub fn run(
     // Held to the end of `run`, which is the end of the process.
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
-    let lock_unavailable = app_lock.unavailable();
+    let lock = app_lock.state();
     // The one read of it.
     let daemons_dir_env = std::env::var_os(DAEMONS_DIR_ENV);
     gpui_kit::application()
@@ -212,7 +212,7 @@ pub fn run(
             // frame (the Kit's forced light default never paints).
             if let Err(e) = open_main_window(
                 app,
-                (list_read_only, lock_unavailable),
+                (list_read_only, lock),
                 daemons_dir_env,
                 Box::new(tab_host),
                 cx,
@@ -231,7 +231,7 @@ pub fn run(
 
 fn open_main_window(
     app: AppConfig,
-    (list_read_only, lock_unavailable): (bool, bool),
+    (list_read_only, lock): (bool, LockState),
     daemons_dir_env: Option<OsString>,
     tab_host: TabHostFactory,
     cx: &mut App,
@@ -285,9 +285,8 @@ fn open_main_window(
                 window,
                 cx,
             );
-            if lock_unavailable {
-                root.lock_unavailable(cx);
-            }
+            // Said once, here: a root never told runs no steps.
+            root.lock_is(lock, cx);
             root
         })
     })?;

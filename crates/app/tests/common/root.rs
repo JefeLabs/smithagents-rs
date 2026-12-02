@@ -20,6 +20,7 @@ use gpui_kit::{
     WindowHandle, WindowOptions,
 };
 use raw_window_handle::HasWindowHandle;
+use smithagents_app::app_lock::LockState;
 use smithagents_app::app_root::{
     AppRoot, AppRootOptions, RemoteFactory, RemoteOptions, ShellFactory,
 };
@@ -59,11 +60,30 @@ pub fn open_root(
     open_root_sized(cx, options, (1200., 800.))
 }
 
-/// [`open_root`] in a test window of `(width, height)`.
+/// [`open_root`] in a test window of `(width, height)`. The root is told
+/// what the app's start would tell it of the app home's lock: that this
+/// process holds it, or, with `list_read_only`, that another one does.
 pub fn open_root_sized(
     cx: &mut TestAppContext,
     options: AppRootOptions,
+    size: (f32, f32),
+) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    let lock = if options.list_read_only {
+        LockState::Elsewhere
+    } else {
+        LockState::Held
+    };
+    open_root_told(cx, options, size, Some(lock))
+}
+
+/// [`open_root_sized`], the root told `lock` of the app home's lock as it is
+/// built, or, with `None`, never told anything: the one place a test's root
+/// learns of the lock.
+pub fn open_root_told(
+    cx: &mut TestAppContext,
+    options: AppRootOptions,
     (width, height): (f32, f32),
+    lock: Option<LockState>,
 ) -> (WindowHandle<Root>, Entity<AppRoot>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -78,7 +98,13 @@ pub fn open_root_sized(
             ..Default::default()
         };
         let (window, root) = gpui_kit::open_window(window_options, cx, |window, cx| {
-            cx.new(|cx| AppRoot::new(options, window, cx))
+            cx.new(|cx| {
+                let mut root = AppRoot::new(options, window, cx);
+                if let Some(lock) = lock {
+                    root.lock_is(lock, cx);
+                }
+                root
+            })
         })
         .expect("open the root window");
         (window.downcast::<Root>().expect("Base Root"), root)
