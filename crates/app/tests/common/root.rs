@@ -2,13 +2,15 @@
 //! opening the root in a test window, a recording web engine, shells
 //! with no daemon link (with fake tool commands too), and how the root
 //! reaches another machine: never ([`no_remote`]), or through a scripted
-//! remote ([`scripted_remote`]).
+//! remote ([`scripted_remote`]); and shells whose runtime on another machine
+//! has a link over a scripted remote ([`linked_shells`]).
 
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::DateTime;
 use futures::future::BoxFuture;
@@ -25,10 +27,12 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::feedback::state::FeedbackOptions;
 use smithagents_app::layout_store::LayoutStore;
+use smithagents_app::link::LinkConfig;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, TabHostFactory};
 use smithagents_app::tabs::SharedHost;
-use smithagents_app::workspaces::{SshRuntime, Workspace};
+use smithagents_app::workspace_vm::runtime_in_sentence;
+use smithagents_app::workspaces::{Place, SshRuntime, Workspace};
 use smithagents_center_host::{
     CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, RecordingHost, TabId, TabSpec,
 };
@@ -152,6 +156,35 @@ pub fn offline_shells_asked(
         }
     });
     (factory, folders, workspaces)
+}
+
+/// `offline_shells`' options with the model left Connecting and, for a runtime on another
+/// machine, a link over `link_remote` (backoff 10 ms to 50 ms): a test sees the link ask.
+///
+/// A runtime on this computer gets no link. The link's thread asks
+/// `link_remote` and nothing else: no `ssh` runs.
+pub fn linked_shells(app_home: &Path, link_remote: Arc<ScriptedRemote>) -> ShellFactory {
+    let (mut offline, _) = offline_shells(app_home, |_| vec![]);
+    Box::new(move |workspace: &Workspace, folder: &Path| {
+        let link = workspace
+            .runtime()
+            .filter(|runtime| matches!(runtime.place, Place::Ssh(_)))
+            .map(|runtime| {
+                let mut link = LinkConfig::remote(
+                    link_remote.clone(),
+                    runtime_in_sentence(runtime),
+                    DaemonVersion::this_build().version,
+                );
+                link.backoff_min = Duration::from_millis(10);
+                link.backoff_max = Duration::from_millis(50);
+                link
+            });
+        ShellOptions {
+            model: ShellModel::new(),
+            link,
+            ..offline(workspace, folder)
+        }
+    })
 }
 
 /// When the clock of the shells [`offline_shells_with_tools`] builds stands.

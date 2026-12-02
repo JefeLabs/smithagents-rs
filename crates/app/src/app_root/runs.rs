@@ -1,7 +1,9 @@
 //! The page's operations over SSH, which the root runs on its runner
 //! ([`RemoteRunner`](crate::remote_runner::RemoteRunner)), one at a time:
-//! "Check the machine" ([`AppRoot::run_check`]). A module of the root's own,
-//! which sees its fields, so that the root's file changes in a few places.
+//! "Check the machine" ([`AppRoot::run_check`]), and an upgrade, a reinstall
+//! or a restart of a runtime's daemon ([`AppRoot::run_steps`]). A module of
+//! the root's own, which sees its fields, so that the root's file changes
+//! in a few places.
 //!
 //! A work never waits on GPUI: it tells what happens through an unbounded
 //! channel, which a task on GPUI's foreground drains, as the link's actions
@@ -15,39 +17,146 @@
 //! What the check says is computed once, as it ends, here: it reads this
 //! computer's bundle folder. The page shows what it is handed.
 //!
+//! # Steps that change a machine
+//!
+//! Nothing here stops, copies or starts anything that a person did not
+//! confirm:
+//! - a run begins only from the question's own button
+//!   ([`PageEvent::Steps`](crate::views::workspaces::PageEvent::Steps)),
+//!   for the question the root asked last, of the runtime as it is listed
+//!   then: if the runtime, its shown name, or what the run would hold of
+//!   this window is no longer what the question said, the question is
+//!   asked again and nothing runs;
+//! - the run is asked with what the question's text said
+//!   ([`asked`](crate::install_vm::asked), taken as the question was
+//!   built), so a question that said nothing runs there stops nothing;
+//! - `Try again`, and the two endings that need a word more (the daemon
+//!   there did not answer; a daemon runs there after a question that said
+//!   none did), each ask a question again, which says what every earlier
+//!   ending of that chain said; none runs by itself, and each ending asks
+//!   at most one.
+//!
+//! For the whole run, from before its first call to the machine until its
+//! work has ended (told by the channel: its answer, or its closing when the
+//! work went without one), the open Workspace's link is held off when its
+//! runtime may reach the same daemon
+//! ([`SshRuntime::may_be_the_same_daemon`]), no Workspace whose runtime may
+//! reach it opens, and after it the Workspace whose link was held is opened
+//! again, when it is still the open one ([`AppRoot::reconnect`]).
+//!
 //! The root logs a Workspace's and a runtime's id and fixed words only:
 //! never a name, a destination, a folder, a line of the check or a
-//! failure's sentence (a failure by [`logged_remote_error`]).
+//! failure's sentence (a failure by [`logged_remote_error`]); of a run, its
+//! kind, the step that failed and that fixed text.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Context, Task, Window};
-use smithagents_client::remote::{DaemonFound, MachineCheck, RemoteError};
-use smithagents_core::daemon::DaemonVersion;
+use smithagents_client::remote::{
+    run_install, Asked, DaemonFound, InstallEvent, InstallKind, MachineCheck, RemoteError, Step,
+    Unanswered,
+};
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::sync::mpsc;
 
-use super::{AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
+use super::{build_shell, say_lasting, AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
 use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
+};
+use crate::install_vm::{
+    held_text, steps_vm, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
 };
 use crate::link::logged_remote_error;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
 use crate::workspace_vm::runtime_shown_name;
-use crate::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId};
+use crate::workspaces::{Place, RuntimeId, SshRuntime, Workspace, WorkspaceId};
 
-/// How often the time a check has run is drawn again.
+/// How often the time a check or a step has run is drawn again.
 const TICK: Duration = Duration::from_secs(1);
+
+/// Why steps are refused for a runtime on this computer, or one this
+/// version cannot use: the page never offers them there.
+const NOT_ANOTHER_MACHINE_TEXT: &str = "That runtime is not on another machine.";
+/// Why steps are refused once the root has shut down (its runner gone).
+const SHUT_DOWN_TEXT: &str = "This window is closing, so nothing was run.";
 
 /// What the root keeps of the page's operations.
 #[derive(Default)]
 pub(super) struct Runs {
-    /// The one operation under way.
+    /// The check under way. One operation runs at a time: never beside
+    /// `steps`.
     current: Option<Current>,
+    /// The steps under way.
+    steps: Option<Stepping>,
     /// The listed runtimes whose last check found no daemon there (no
     /// program file and nothing running), each with the place it checked.
+    /// A record goes as any run of its runtime starts (a check, or steps),
+    /// and is written only as a check ends having found none.
     found_none: HashMap<RuntimeId, SshRuntime>,
+    /// The question the root asked last, until its confirm is heard or
+    /// another is asked: the only one a confirm is taken for.
+    question: Option<Questioned>,
+    /// What the steps the page shows are of, which `Try again` asks about.
+    shown: Option<(WorkspaceId, RuntimeId, InstallKind)>,
+    /// The open Workspace whose link the run under way holds off, until
+    /// [`AppRoot::reconnect`] takes it.
+    held: Option<Held>,
+}
+
+impl Runs {
+    /// Whether an operation runs: a check, or steps.
+    fn running(&self) -> bool {
+        self.current.is_some() || self.steps.is_some()
+    }
+}
+
+/// A question the root had the page ask.
+struct Questioned {
+    workspace: WorkspaceId,
+    runtime: RuntimeId,
+    kind: InstallKind,
+    /// The runtime's shown name and values as the question said them.
+    name: String,
+    ssh: SshRuntime,
+    /// What the question said beyond its kind.
+    context: QuestionContext,
+}
+
+/// The steps under way.
+struct Stepping {
+    workspace: WorkspaceId,
+    runtime: RuntimeId,
+    kind: InstallKind,
+    /// The runtime's shown name and values as listed when the run began,
+    /// which its sentences say and its hold compares.
+    context: StepsContext,
+    /// The steps as told so far.
+    vm: StepsVm,
+    /// What this run's question said: a question asked as it ends keeps it.
+    said: QuestionContext,
+    /// Drains what the work tells; dropped as the run ends.
+    _news: Task<()>,
+    /// Draws the page again each second, for the time passed.
+    _ticks: Task<()>,
+}
+
+/// A link held off for a run.
+struct Held {
+    /// The Workspace that was open, whose shell's link is held off.
+    open: WorkspaceId,
+    /// The run it is held for.
+    workspace: WorkspaceId,
+    runtime: RuntimeId,
+}
+
+/// What a run's work tells GPUI's foreground.
+enum StepsNews {
+    Told(InstallEvent),
+    /// How it ended; the last thing told.
+    Done(Box<Result<DaemonInfo, (Step, RemoteError)>>),
 }
 
 /// The check under way.
@@ -89,7 +198,7 @@ impl AppRoot {
     /// process without the app home's lock. It records, per listed runtime,
     /// whether this check found no daemon there, and at which place
     /// ([`AppRoot::found_no_daemon`], which the questions before a run
-    /// read).
+    /// read); the record it had goes as the check begins.
     ///
     /// It asks the machine (`Remote::check_machine`) and nothing else:
     /// nothing is saved, made, copied, started or stopped. A Workspace or a
@@ -103,7 +212,7 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.runs.current.is_some() {
+        if self.runs.running() {
             tracing::info!("not checking a machine: another operation runs");
             return Err(ONE_OPERATION_TEXT.to_owned());
         }
@@ -116,6 +225,10 @@ impl AppRoot {
             return Ok(());
         };
         said(of.listed.as_ref(), "checking the machine of a runtime");
+        if let Some((_, runtime)) = &of.listed {
+            // What the last check found is no longer known to hold.
+            self.runs.found_none.remove(runtime);
+        }
         let since = cx.background_executor().now();
         let remote = (self.remote.remotes)(&of.ssh);
         let (tell, mut news) = mpsc::unbounded_channel();
@@ -183,9 +296,10 @@ impl AppRoot {
     /// daemon at its place as it is now, `now` (its current values): no
     /// program file and nothing running there. A record is of the place
     /// that was checked (`SshRuntime::same_place_and_folder`): after the
-    /// runtime's destination, SSH port or folder changed, or while its
-    /// check ran, it answers no. A check that failed, or ended without an
-    /// answer, found nothing, and takes the record away.
+    /// runtime's destination, SSH port or folder changed, or from the
+    /// start of any run of it (a check, or steps) until a check of it ends
+    /// having found none, it answers no. A check that failed, or ended
+    /// without an answer, found nothing.
     pub fn found_no_daemon(&self, runtime: &RuntimeId, now: &SshRuntime) -> bool {
         self.runs
             .found_none
@@ -303,13 +417,526 @@ impl AppRoot {
         });
     }
 
-    /// What the page disables things by, as it is now.
-    fn busy(&self) -> Busy {
+    /// What the page disables things by, as it is now: whether an
+    /// operation runs; the Workspaces whose runtime may reach the daemon
+    /// the steps under way change, as the list is now; and whether this app
+    /// process does not hold the app home's lock (the store is read-only
+    /// for that reason and no other: a list that could not be read is held,
+    /// not read-only).
+    pub(super) fn busy(&self) -> Busy {
+        let held = match &self.runs.steps {
+            Some(run) => self
+                .list
+                .workspaces()
+                .iter()
+                .filter(|workspace| reaches(workspace, &run.context.ssh))
+                .map(|workspace| workspace.id.clone())
+                .collect(),
+            None => Vec::new(),
+        };
         Busy {
-            running: self.runs.current.is_some(),
-            held: Vec::new(),
+            running: self.runs.running(),
+            held,
             runs_elsewhere: self.store.is_read_only(),
         }
+    }
+
+    /// Whether the steps under way hold the machine and folder that
+    /// `workspace`'s runtime may reach (S1): it does not open until they
+    /// have ended.
+    pub(super) fn held_by_a_run(&self, workspace: &Workspace) -> bool {
+        self.runs
+            .steps
+            .as_ref()
+            .is_some_and(|run| reaches(workspace, &run.context.ssh))
+    }
+
+    /// A runtime menu's Upgrade…, Restart daemon… or Reinstall daemon…: its
+    /// question is asked, and nothing else is done. Why it is not asked is
+    /// said on the page.
+    pub(super) fn ask_about(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let said = QuestionContext::default();
+        if let Err(text) = self.ask_question(workspace, runtime, kind, said, window, cx) {
+            self.page
+                .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+    }
+
+    /// The steps' `Try again`: the question of the run the steps shown are
+    /// of is asked again, as from the menu. It runs nothing by itself.
+    pub(super) fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((workspace, runtime, kind)) = self.runs.shown.clone() else {
+            tracing::debug!("Try again with no steps shown");
+            return;
+        };
+        self.ask_about(&workspace, &runtime, kind, window, cx);
+    }
+
+    /// Has the page ask `kind`'s question for the runtime `runtime` of
+    /// Workspace `workspace`, as it is listed now, and remembers it as the
+    /// question asked last. `said` is what the endings before it in its
+    /// chain said (`unanswered`, `runs_now`); what the run would hold of
+    /// this window and the record of the last check are read here, now.
+    /// Refused, nothing asked of anyone: an operation runs
+    /// ([`ONE_OPERATION_TEXT`]); no app home lock ([`RUNS_ELSEWHERE_TEXT`]);
+    /// a Workspace or a runtime no longer listed. A runtime that is not on
+    /// another machine is asked nothing, without a word.
+    fn ask_question(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        said: QuestionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.runs.running() {
+            tracing::info!("not asking about a daemon: another operation runs");
+            return Err(ONE_OPERATION_TEXT.to_owned());
+        }
+        if self.store.is_read_only() {
+            tracing::info!("not asking about a daemon: another app process holds the app home");
+            return Err(RUNS_ELSEWHERE_TEXT.to_owned());
+        }
+        let Some(of) = self.check_of(&listed(workspace, runtime))? else {
+            tracing::debug!("not asking about a daemon: not a runtime on another machine");
+            return Ok(());
+        };
+        let context = QuestionContext {
+            unanswered: said.unanswered,
+            runs_now: said.runs_now,
+            holds_open: self.open_reaches(&of.ssh).then(|| self.open_name()),
+            none_there: self.found_no_daemon(runtime, &of.ssh),
+        };
+        self.runs.question = Some(Questioned {
+            workspace: workspace.clone(),
+            runtime: runtime.clone(),
+            kind,
+            name: of.name,
+            ssh: of.ssh,
+            context: context.clone(),
+        });
+        // The page asks of its cards: they are the list as it is now.
+        self.list_on_page(cx);
+        self.page.update(cx, |page, cx| {
+            page.ask_steps(workspace, runtime, kind, context, window, cx)
+        });
+        Ok(())
+    }
+
+    /// A question's own button was pressed. The run begins only when the
+    /// question is the one asked last and still says what is so: the
+    /// runtime as listed now is the one it was built for (its id, its shown
+    /// name and every value of its place), and the run would hold of this
+    /// window what the question said it would. Otherwise nothing runs: a
+    /// runtime no longer listed is said on the page, and one that changed is
+    /// asked about again, as it is now.
+    pub(super) fn question_confirmed(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        asked: Asked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(question) = self.runs.question.take() else {
+            tracing::debug!("a confirm with no question asked: nothing runs");
+            return;
+        };
+        if (&question.workspace, &question.runtime, question.kind) != (workspace, runtime, kind) {
+            tracing::debug!("a confirm of another question than the one asked last: nothing runs");
+            return;
+        }
+        let now = match self.check_of(&listed(workspace, runtime)) {
+            Ok(Some(now)) => now,
+            Ok(None) => {
+                tracing::debug!("the runtime confirmed is no longer on another machine");
+                return;
+            }
+            Err(text) => {
+                self.page
+                    .update(cx, |page, cx| page.operation_failed(text, cx));
+                return;
+            }
+        };
+        let holds = self.open_reaches(&now.ssh).then(|| self.open_name());
+        let as_asked = now.ssh == question.ssh
+            && now.name == question.name
+            && holds == question.context.holds_open;
+        let done = if as_asked {
+            self.start_steps(
+                workspace,
+                runtime,
+                kind,
+                asked,
+                question.context,
+                window,
+                cx,
+            )
+        } else {
+            tracing::info!(workspace = %workspace, runtime = %runtime,
+                "the runtime changed while its question showed: asking again");
+            self.ask_question(workspace, runtime, kind, question.context, window, cx)
+        };
+        if let Err(text) = done {
+            self.page
+                .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+    }
+
+    /// Runs `kind`'s steps (its question answered) for the runtime `runtime` of Workspace
+    /// `workspace` on the runner, showing the page on them. Before the run, the open Workspace's
+    /// link is held off when its runtime reaches the same machine and folder (S1); after it, whatever
+    /// its ending, `reconnect`; an end with DidNotAnswer then asks the second question. Refused,
+    /// nothing asked: another operation runs (ONE_OPERATION_TEXT); no app home lock
+    /// (RUNS_ELSEWHERE_TEXT); not a listed runtime on another machine. The refusal is said on the
+    /// page (`operation_failed`).
+    ///
+    /// `asked` is what the question confirmed said
+    /// ([`asked`](crate::install_vm::asked) of its context), which the page
+    /// carries in its event: the run is asked with it and nothing else. An
+    /// end with `RunsThere` (a daemon runs there after a question that said
+    /// none did) asks again too, with a question that says so. Also
+    /// refused: once the root has shut down. "The same machine and folder"
+    /// is [`SshRuntime::may_be_the_same_daemon`]. The record of the last
+    /// check of this runtime goes as the run begins. The steps have no
+    /// "Connect" row yet.
+    pub fn run_steps(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        asked: Asked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let said = QuestionContext {
+            unanswered: asked.unanswered == Unanswered::Proceed,
+            ..QuestionContext::default()
+        };
+        let started = self.start_steps(workspace, runtime, kind, asked, said, window, cx);
+        if let Err(text) = &started {
+            let text = text.clone();
+            self.page
+                .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+        started
+    }
+
+    /// [`AppRoot::run_steps`], `said` being what the question confirmed
+    /// said, which a question asked as this run ends keeps. A refusal is
+    /// answered, not said.
+    #[allow(clippy::too_many_arguments)]
+    fn start_steps(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        asked: Asked,
+        said: QuestionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.runs.running() {
+            tracing::info!("not running steps: another operation runs");
+            return Err(ONE_OPERATION_TEXT.to_owned());
+        }
+        if self.store.is_read_only() {
+            tracing::info!("not running steps: another app process holds the app home");
+            return Err(RUNS_ELSEWHERE_TEXT.to_owned());
+        }
+        let Some(of) = self.check_of(&listed(workspace, runtime))? else {
+            tracing::debug!("not running steps: not a runtime on another machine");
+            return Err(NOT_ANOTHER_MACHINE_TEXT.to_owned());
+        };
+        if self.runner.is_none() {
+            tracing::debug!("not running steps: the root has shut down");
+            return Err(SHUT_DOWN_TEXT.to_owned());
+        }
+        tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
+            "running steps on a runtime's machine");
+        // What the last check found is no longer known to hold.
+        self.runs.found_none.remove(runtime);
+        let context = StepsContext {
+            name: of.name,
+            ssh: of.ssh,
+            open: *workspace == self.open_id,
+            bundles: self.remote.bundles.clone(),
+            expected: DaemonVersion::this_build(),
+        };
+        let vm = steps_vm(kind, &context.name, false);
+
+        // Held before the work exists: no link of this window asks that
+        // machine or starts a daemon there from here on.
+        if self.open_reaches(&context.ssh) {
+            tracing::info!(workspace = %self.open_id, "holding the open Workspace's link off");
+            let state = self.shell.read(cx).state().clone();
+            let note = held_text(&vm.title);
+            state.update(cx, |state, cx| state.hold_link_off(note, cx));
+            self.runs.held = Some(Held {
+                open: self.open_id.clone(),
+                workspace: workspace.clone(),
+                runtime: runtime.clone(),
+            });
+        }
+
+        let remote = (self.remote.remotes)(&context.ssh);
+        let (bundles, expected) = (context.bundles.clone(), context.expected.clone());
+        let (tell, mut news) = mpsc::unbounded_channel();
+        let work = async move {
+            let events = {
+                let tell = tell.clone();
+                move |event: InstallEvent| {
+                    let _ = tell.send(StepsNews::Told(event));
+                }
+            };
+            let result =
+                run_install(remote.as_ref(), kind, &bundles, &expected, asked, &events).await;
+            let _ = tell.send(StepsNews::Done(Box::new(result)));
+        };
+        // Not awaited: the news say how it ends. A work that is never run
+        // (no runner) is dropped here, which closes its channel: the run
+        // then ends without an answer, and its hold with it.
+        if let Some(runner) = self.runner.as_ref() {
+            drop(runner.run(Box::pin(work)));
+        }
+        let news = cx.spawn_in(window, async move |root, cx| {
+            let mut done = None;
+            while let Some(first) = news.recv().await {
+                // What has arrived together is applied together, in order,
+                // before the page draws again.
+                let mut told = Vec::new();
+                let mut next = Some(first);
+                while let Some(one) = next {
+                    match one {
+                        StepsNews::Told(event) => told.push(event),
+                        StepsNews::Done(result) => done = Some(*result),
+                    }
+                    next = match done {
+                        Some(_) => None,
+                        None => news.try_recv().ok(),
+                    };
+                }
+                if root
+                    .update(cx, |root, cx| root.steps_told(&told, cx))
+                    .is_err()
+                {
+                    return;
+                }
+                if done.is_some() {
+                    break;
+                }
+            }
+            // `None`: the work ended without an answer.
+            let _ = root.update_in(cx, |root, window, cx| root.steps_ended(done, window, cx));
+        });
+        let page = self.page.downgrade();
+        let ticks = cx.spawn(async move |_, cx| loop {
+            cx.background_executor().timer(TICK).await;
+            if page.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+        self.runs.shown = Some((workspace.clone(), runtime.clone(), kind));
+        self.runs.steps = Some(Stepping {
+            workspace: workspace.clone(),
+            runtime: runtime.clone(),
+            kind,
+            context,
+            vm: vm.clone(),
+            said,
+            _news: news,
+            _ticks: ticks,
+        });
+        let busy = self.busy();
+        self.page.update(cx, |page, cx| {
+            page.set_busy(busy, cx);
+            page.show_steps(vm, cx);
+        });
+        Ok(())
+    }
+
+    /// What the run told, in order: applied to its steps, which the page
+    /// then shows. Whether the runtime is the open Workspace's is read now
+    /// (a switch while it runs counts).
+    fn steps_told(&mut self, told: &[InstallEvent], cx: &mut Context<Self>) {
+        let Some(run) = self.runs.steps.as_mut() else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        run.context.open = run.workspace == self.open_id;
+        for event in told {
+            run.vm.apply(&run.context, event, now);
+        }
+        let vm = run.vm.clone();
+        self.page.update(cx, |page, cx| page.show_steps(vm, cx));
+    }
+
+    /// The run's work has ended, `done` how, `None` when it ended without
+    /// an answer; everything it told was applied before. The steps say
+    /// their ending; then nothing runs, the hold ends
+    /// ([`AppRoot::reconnect`]), and an ending that needs a question of its
+    /// own asks it: one at most, and it runs nothing by itself. Once the
+    /// root has shut down, the hold is forgotten and nothing is opened or
+    /// asked.
+    fn steps_ended(
+        &mut self,
+        done: Option<Result<DaemonInfo, (Step, RemoteError)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut run) = self.runs.steps.take() else {
+            return;
+        };
+        let (workspace, runtime, kind) = (run.workspace, run.runtime, run.kind);
+        run.context.open = workspace == self.open_id;
+        match &done {
+            Some(result) => {
+                match result {
+                    Ok(_) => tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
+                        "the steps ended"),
+                    Err((step, error)) => {
+                        tracing::info!(workspace = %workspace, runtime = %runtime, ?kind, ?step,
+                            "the steps failed: {}", logged_remote_error(error))
+                    }
+                }
+                // Never a cancel: this version offers none.
+                run.vm.end(&run.context, kind, result, false);
+            }
+            None => {
+                tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
+                    "the steps ended without an answer");
+                run.vm.ended_without_answer(&run.context, kind);
+            }
+        }
+        let busy = self.busy();
+        let vm = run.vm;
+        self.page.update(cx, |page, cx| {
+            page.show_steps(vm, cx);
+            page.set_busy(busy, cx);
+        });
+        if self.runner.is_none() {
+            // The root has shut down (its window closes, or the app quits),
+            // which ended the work: no shell is built again, and nothing is
+            // asked.
+            self.runs.held = None;
+            return;
+        }
+        self.reconnect(&workspace, &runtime, window, cx);
+
+        let mut said = run.said;
+        match done {
+            Some(Err((_, RemoteError::DidNotAnswer))) => said.unanswered = true,
+            Some(Err((_, RemoteError::RunsThere))) => {
+                said.runs_now = true;
+                self.runs.found_none.remove(&runtime);
+            }
+            _ => return,
+        }
+        if let Err(text) = self.ask_question(&workspace, &runtime, kind, said, window, cx) {
+            self.page
+                .update(cx, |page, cx| page.operation_failed(text, cx));
+        }
+    }
+
+    /// Drops the open Workspace's shell and builds it again (a new link).
+    ///
+    /// As a switch does: the old shell is shut down first (its layout
+    /// saved, its tabs closed on the engine, its link stopped and joined)
+    /// and its notifications taken off the window; the new one says the
+    /// notice of a list that is not saved. The list is not written.
+    pub fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.list.workspace(&self.open_id).cloned() else {
+            tracing::debug!(workspace = %self.open_id, "not a Workspace this version opens");
+            return;
+        };
+        tracing::info!(workspace = %workspace.id, "opening the Workspace again");
+        self.shell
+            .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
+        window.clear_notifications(cx);
+        (self.shell, self.card) = build_shell(
+            &mut self.shells,
+            &self.engine,
+            &self.app_home,
+            &workspace,
+            window,
+            cx,
+        );
+        if let Some(notice) = self.unsaved_notice.clone() {
+            say_lasting(&self.shell, notice, cx);
+        }
+        cx.notify();
+    }
+
+    /// The app connects to that runtime again after a run: today, with one runtime used per open
+    /// Workspace, it reopens the open Workspace when its link was held for this run, and does
+    /// nothing otherwise. (From the third plan of "a Workspace and its runtimes" it restarts that
+    /// runtime's link alone.)
+    ///
+    /// Nothing while steps are under way. The hold of the run of `runtime`
+    /// of Workspace `workspace` is taken either way; a Workspace switched
+    /// to meanwhile is never reopened over. While the page is shown, what
+    /// had the focus keeps it: a shell takes the focus as it is built.
+    pub fn reconnect(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runs.steps.is_some() {
+            tracing::debug!("not connecting again: steps are under way");
+            return;
+        }
+        let held = self
+            .runs
+            .held
+            .take_if(|held| held.workspace == *workspace && held.runtime == *runtime);
+        let Some(held) = held else {
+            return;
+        };
+        if held.open != self.open_id {
+            tracing::info!(workspace = %held.open,
+                "another Workspace was opened while its link was held: not opened again");
+            return;
+        }
+        let focused = self.page_shown.then(|| window.focused(cx)).flatten();
+        self.reopen(window, cx);
+        if let Some(focused) = focused {
+            focused.focus(window, cx);
+        }
+    }
+
+    /// Whether the open Workspace's runtime may reach the daemon at `ssh`:
+    /// a run there holds this window's link off.
+    fn open_reaches(&self, ssh: &SshRuntime) -> bool {
+        self.list
+            .workspace(&self.open_id)
+            .is_some_and(|open| reaches(open, ssh))
+    }
+}
+
+/// Whether the runtime `workspace` uses is on another machine and may reach
+/// the daemon at `ssh` ([`SshRuntime::may_be_the_same_daemon`]).
+fn reaches(workspace: &Workspace, ssh: &SshRuntime) -> bool {
+    workspace.runtime().is_some_and(
+        |runtime| matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
+    )
+}
+
+/// The listed runtime `runtime` of Workspace `workspace`, as a target.
+fn listed(workspace: &WorkspaceId, runtime: &RuntimeId) -> CheckTarget {
+    CheckTarget::Listed {
+        workspace: workspace.clone(),
+        runtime: runtime.clone(),
     }
 }
 

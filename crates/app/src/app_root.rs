@@ -68,7 +68,10 @@
 //! the window.
 //!
 //! The page's operations over SSH run on the root's runner, one at a time
-//! ([`runs`]): "Check the machine" ([`AppRoot::run_check`]).
+//! ([`runs`]): "Check the machine" ([`AppRoot::run_check`]), and an upgrade,
+//! a reinstall or a restart of a runtime's daemon, each asked first
+//! ([`AppRoot::run_steps`]). While such a run holds a machine and folder,
+//! no Workspace whose runtime may reach the same daemon is opened.
 
 mod runs;
 
@@ -432,6 +435,10 @@ impl AppRoot {
     /// removed on the page since is no longer a Workspace this version
     /// opens, and choosing it does nothing at all, so the page and a form
     /// open on it, with what was typed, stay.
+    ///
+    /// A Workspace that steps under way keep from opening
+    /// ([`AppRoot::open_workspace`]) is not opened either, and the status
+    /// bar says to wait for them.
     pub(crate) fn open_from_card(
         &mut self,
         id: &WorkspaceId,
@@ -440,6 +447,20 @@ impl AppRoot {
     ) {
         if self.list.workspace(id).is_none() {
             tracing::debug!(workspace = %id, "chosen in the card's menu, but no longer listed");
+            return;
+        }
+        // Not while steps under way hold its runtime's machine and folder
+        // (S1); the status bar says why.
+        let held = self
+            .list
+            .workspace(id)
+            .is_some_and(|chosen| self.held_by_a_run(chosen));
+        if held && *id != self.open_id {
+            tracing::debug!(workspace = %id, "chosen in the card's menu while steps hold its runtime");
+            let state = self.shell.read(cx).state().clone();
+            state.update(cx, |state, cx| {
+                state.set_status(StatusMessage::info(crate::check_vm::ONE_OPERATION_TEXT), cx)
+            });
             return;
         }
         if self.page_shown {
@@ -456,6 +477,9 @@ impl AppRoot {
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
+        // What a run holds is of the list as it is now.
+        let busy = self.busy();
+        self.page.update(cx, |page, cx| page.set_busy(busy, cx));
     }
 
     /// Shows the chat pages again and gives the focus back to what had it
@@ -488,6 +512,10 @@ impl AppRoot {
     /// update, never inside the shell's, so the switch may drop the shell.
     /// After a switch the new shell has the focus: what had it before was
     /// the old shell's.
+    ///
+    /// `Ask` asks the question before a runtime's daemon is changed, `Steps`
+    /// runs what the question's own button confirmed, and `TryAgain` asks
+    /// that question again ([`runs`]).
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
@@ -547,6 +575,18 @@ impl AppRoot {
                 }
             }
             PageEvent::ClosePanel => self.page.update(cx, |page, cx| page.close_panel(cx)),
+            PageEvent::Ask {
+                workspace,
+                runtime,
+                kind,
+            } => self.ask_about(workspace, runtime, *kind, window, cx),
+            PageEvent::Steps {
+                workspace,
+                runtime,
+                kind,
+                asked,
+            } => self.question_confirmed(workspace, runtime, *kind, *asked, window, cx),
+            PageEvent::TryAgain => self.try_again(window, cx),
         }
     }
 
@@ -903,6 +943,10 @@ impl AppRoot {
     /// then builds the new one from the factory with its folder and name (a shell takes the
     /// focus as it is built).
     ///
+    /// While steps under way hold the machine and folder its runtime may
+    /// reach (S1), nothing is opened either: nothing is built or saved, and
+    /// the open Workspace stays.
+    ///
     /// A list the store refuses to save (it could not be read or set aside,
     /// or another app process holds it) is not saved: the new shell says
     /// its notice instead, once. Both texts are lasting statuses, which the
@@ -929,6 +973,12 @@ impl AppRoot {
         };
         if workspace.id == self.open_id {
             tracing::debug!(workspace = %id, "the Workspace is already open");
+            return;
+        }
+        // Not while steps under way hold its runtime's machine and folder
+        // (S1): nothing is built, and the open Workspace stays.
+        if self.held_by_a_run(&workspace) {
+            tracing::debug!(workspace = %id, "not opening: steps under way hold its runtime");
             return;
         }
         tracing::info!(workspace = %id, "opening the Workspace");

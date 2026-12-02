@@ -1,6 +1,8 @@
 //! The start page's operations on another machine: "Check the machine" from
-//! the New form and from a runtime's row, the page's panel, and one
-//! operation at a time. Headless (`#[gpui_kit::test]`): no real window, no
+//! the New form and from a runtime's row, the page's panel, one operation
+//! at a time, and Upgrade…, Restart daemon… and Reinstall daemon… from a
+//! runtime's row: each asked first, run as steps shown in the panel, with
+//! the open Workspace's link held off for the whole run. Headless (`#[gpui_kit::test]`): no real window, no
 //! daemon, no `ssh`. Every machine is a scripted `Remote`
 //! (`ScriptedRemote`), which records what it is asked; the root runs its
 //! operations on its own runner, whose results each test waits for with
@@ -23,18 +25,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::page::{
-    choose_in_menu, click, disabled, drawn, fill, has_focus, label, menu_lines, name, open_id,
-    open_runtime_menu, open_with, press, until,
+    banner_text, choose_in_menu, click, current_shell, dialog_open, disabled, drawn, fill,
+    has_focus, label, menu_lines, name, open_id, open_runtime_menu, open_with, press, shell_state,
+    until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
-use common::root::{offline_shells, scripted_remote};
+use common::root::{linked_shells, offline_shells, offline_shells_asked, scripted_remote};
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
+use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
+use smithagents_app::install_vm::RUNS_ELSEWHERE_TEXT;
+use smithagents_app::link::{LinkErrorKind, LinkFailure};
+use smithagents_app::model::ShellModel;
+use smithagents_app::shell::ShellOptions;
+use smithagents_app::views::banner::BANNER_HINT_ID;
+use smithagents_app::views::status_bar::STATUS_MESSAGE_ID;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_menu_id, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CHECK_AGAIN_ID,
     CHECK_BUTTON_ID, CHECK_ID, CHECK_RUNNING_ID, CHECK_TITLE_ID, CREATE_ID, DESTINATION_ERROR_ID,
@@ -42,12 +52,20 @@ use smithagents_app::views::workspaces::{
     PANEL_CLOSE_ID, RUNTIME_NAME_INPUT_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
+    step_row_id, workspace_choice_id, workspace_open_id, CARD_ID, DAEMON_QUESTION_CANCEL_ID,
+    DAEMON_QUESTION_CONFIRM_ID, DAEMON_QUESTION_TEXT_ID, DAEMON_QUESTION_TITLE_ID, STEPS_ENDING_ID,
+    STEPS_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
+};
+use smithagents_app::views::workspaces::{
     PageEvent, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID, WHERE_LOCAL_ID,
 };
 use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
-use smithagents_client::remote::{BinFolder, DaemonFound, Destination, MachineCheck, RemoteError};
-use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+use smithagents_client::remote::{
+    Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallKind, MachineCheck,
+    RemoteError, Unanswered,
+};
+use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
 
 /// Studio's id in the lists these tests write.
@@ -109,6 +127,23 @@ fn a_daemon_running() -> DaemonInfo {
         version: "0.2.0".to_owned(),
         tls: None,
     }
+}
+
+/// The menu of a runtime on another machine, while nothing runs.
+const MENU: [&str; 5] = [
+    "Edit…",
+    "Check the machine",
+    "Upgrade…",
+    "Restart daemon…",
+    "Reinstall daemon…",
+];
+
+/// That menu while an operation runs: the line that says why its items are
+/// disabled, above them.
+fn busy_menu() -> Vec<&'static str> {
+    let mut lines = vec![MENU[0], ONE_OPERATION_TEXT];
+    lines.extend(&MENU[1..]);
+    lines
 }
 
 /// What SSH says first, which a check line quotes.
@@ -268,7 +303,7 @@ fn a_runtimes_row_checks_its_machine_and_create_is_never_stopped(cx: &mut TestAp
     assert!(
         menu_lines(cx, window).starts_with(&["Edit…".to_owned(), "Check the machine".to_owned()])
     );
-    assert_eq!(menu_lines(cx, window), ["Edit…", "Check the machine"]);
+    assert_eq!(menu_lines(cx, window), MENU);
     // A runtime on this computer has none of them.
     press(cx, window, "escape");
     open_runtime_menu(cx, window, &WorkspaceId::local());
@@ -371,10 +406,7 @@ fn one_operation_runs_at_a_time_and_says_how_long(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, FORM_BUSY_ID), ONE_OPERATION_TEXT);
     click(cx, window, CHECK_BUTTON_ID);
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(
-        menu_lines(cx, window),
-        ["Edit…", ONE_OPERATION_TEXT, "Check the machine"]
-    );
+    assert_eq!(menu_lines(cx, window), busy_menu());
     choose_in_menu(cx, window, "Check the machine");
     assert!(
         drawn(cx, window, "popup-menu"),
@@ -404,7 +436,7 @@ fn one_operation_runs_at_a_time_and_says_how_long(cx: &mut TestAppContext) {
     assert!(!disabled(cx, window, CHECK_BUTTON_ID));
     assert!(!drawn(cx, window, FORM_BUSY_ID));
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…", "Check the machine"]);
+    assert_eq!(menu_lines(cx, window), MENU);
 }
 
 #[gpui_kit::test]
@@ -455,7 +487,7 @@ fn a_check_goes_on_while_the_page_is_closed_and_one_that_fails_says_why(cx: &mut
     assert!(drawn(cx, window, PANEL_CLOSE_ID));
     assert!(!found_none(cx, &root));
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…", "Check the machine"]);
+    assert_eq!(menu_lines(cx, window), MENU);
 }
 
 /// A work that ends without an answer (here the scripted machine has none
@@ -485,7 +517,7 @@ fn a_check_that_ends_without_an_answer_says_so(cx: &mut TestAppContext) {
     assert!(drawn(cx, window, PANEL_CLOSE_ID));
     assert!(!found_none(cx, &root));
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…", "Check the machine"]);
+    assert_eq!(menu_lines(cx, window), MENU);
     press(cx, window, "escape");
     click(cx, window, PANEL_CLOSE_ID);
 
@@ -861,4 +893,1575 @@ fn the_check_is_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
         scripted.times(Asked::CheckMachine) == 3 && drawn(cx, window, PANEL_CLOSE_ID)
     });
     assert!(has_focus(cx, window, CHECK_AGAIN_ID));
+}
+
+// ---- Upgrade…, Restart daemon… and Reinstall daemon… -------------------------
+
+/// Lab's and Far's ids in the lists these tests write.
+const LAB: &str = "2b1d7f0a-93c4-4d0e-8a51-6c2e9d0b7a22";
+const FAR: &str = "9e4a1c57-0d2b-4f6a-b3c8-5a7d1e2f3b33";
+
+fn lab() -> WorkspaceId {
+    WorkspaceId::parse(LAB).unwrap()
+}
+
+fn far() -> WorkspaceId {
+    WorkspaceId::parse(FAR).unwrap()
+}
+
+/// local, Studio ("build box" at dev@build.example, ~/.smithagents), Lab
+/// ("spare box", the same machine and folder typed another way: the host in
+/// another case with a dot after it, the SSH port 22, a `/` after the
+/// folder) and Far ("far box", another machine); `last_opened` as given.
+fn machines_list(last_opened: Value) -> Value {
+    let mut list = studio_list(last_opened);
+    let ssh = |id: &str, name: &str, runtime: &str, destination: &str, port: Value, home: &str| {
+        json!({"id": id, "name": name, "runtime": {
+            "kind": "ssh", "name": runtime, "destination": destination,
+            "port": port, "home": home, "data_path": "auto",
+            "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null}})
+    };
+    let workspaces = list["workspaces"].as_array_mut().unwrap();
+    workspaces.push(ssh(
+        LAB,
+        "Lab",
+        "spare box",
+        "dev@Build.example.",
+        json!(22),
+        "~/.smithagents/",
+    ));
+    workspaces.push(ssh(
+        FAR,
+        "Far",
+        "far box",
+        "dev@far.example",
+        Value::Null,
+        "~/.smithagents",
+    ));
+    list
+}
+
+fn this() -> DaemonVersion {
+    DaemonVersion::this_build()
+}
+
+fn older() -> DaemonVersion {
+    DaemonVersion {
+        protocol: this().protocol - 1,
+        ..this()
+    }
+}
+
+fn newer() -> DaemonVersion {
+    DaemonVersion {
+        protocol: this().protocol + 1,
+        ..this()
+    }
+}
+
+/// What every question of these runtimes ends its own text with (HTTPS on
+/// port 7443, every address).
+const LISTENS: &str = " The daemon listens on port 7443 on every address there and keeps running \
+                       after this app quits.";
+/// Install's text for Studio's runtime.
+const INSTALL: &str = "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, unless \
+                       this app's is there already, and starts it there.";
+const RUNS_NOW: &str = "A SmithAgents daemon is running on build box now.";
+const NO_ANSWER: &str = "The daemon on build box did not answer, so its version is not known.";
+const NOTHING_CHANGED: &str = "Nothing was changed on build box.";
+const MACHINE: &str = "Check the machine: done, Linux x86_64 · git 2.43.0 · Claude Code 2.1.332";
+
+/// Upgrade's and Reinstall's text where a daemon may run on `name`.
+fn replaced(name: &str) -> String {
+    format!(
+        "The daemon there stops while it is replaced. Agents working on {name} are cut off \
+         mid-turn and show as dead until they get their next message."
+    )
+}
+
+/// Restart's text.
+fn restarted(name: &str) -> String {
+    format!(
+        "The daemon there stops and starts again. Agents working on {name} are cut off mid-turn \
+         and show as dead until they get their next message."
+    )
+}
+
+/// What a question ends with when its run holds the link of the open
+/// Workspace `workspace`.
+fn tabs_close(workspace: &str) -> String {
+    format!(
+        " This window's chat tabs of {workspace} close, and this app connects to the daemon \
+         there again when the steps end."
+    )
+}
+
+/// The runtime id of Workspace `id`'s runtime, as the file has it.
+fn runtime_of(id: &WorkspaceId) -> RuntimeId {
+    RuntimeId::of_workspace(id)
+}
+
+/// Chooses `item` in the menu of Workspace `id`'s runtime.
+fn choose(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId, item: &str) {
+    open_runtime_menu(cx, window, id);
+    choose_in_menu(cx, window, item);
+}
+
+/// The question shown: its title and its text.
+fn question(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, String) {
+    assert!(dialog_open(cx, window), "a question is asked");
+    (
+        label(cx, window, DAEMON_QUESTION_TITLE_ID),
+        label(cx, window, DAEMON_QUESTION_TEXT_ID),
+    )
+}
+
+/// The question's own button: the only way on.
+fn confirm(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+}
+
+/// The question's Cancel.
+fn cancel(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+}
+
+/// Every row of the steps shown, each as its name says it, on a fresh frame.
+fn row_names(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut names = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for row in 0.. {
+            let Some(found) = window.try_find(step_row_id(row)) else {
+                break;
+            };
+            names.push(found.label().unwrap_or_default().to_owned());
+        }
+    })
+    .unwrap();
+    names
+}
+
+/// The warnings under the steps shown, each as its name says it.
+fn warnings(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut lines = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        if window.try_find(STEPS_WARNINGS_ID).is_some() {
+            lines = window
+                .within(STEPS_WARNINGS_ID)
+                .find_all_by_role(Role::ListItem)
+                .into_iter()
+                .map(|line| line.label().unwrap_or_default().to_owned())
+                .collect();
+        }
+    })
+    .unwrap();
+    lines
+}
+
+/// Whether the steps shown have ended: their Close is drawn.
+fn ended(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    drawn(cx, window, STEPS_ID) && drawn(cx, window, PANEL_CLOSE_ID)
+}
+
+/// Waits until the scripted machine was asked `asked` things in all and the
+/// steps shown have ended.
+fn until_ended(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    scripted: &Arc<ScriptedRemote>,
+    asked: usize,
+) {
+    until(cx, "the steps to end", |cx| {
+        scripted.asked().len() == asked && ended(cx, window)
+    });
+}
+
+/// `run_steps` for the runtime of Workspace `id`, as a question that said
+/// the daemon stops would have it asked.
+fn run_steps(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+    kind: InstallKind,
+) -> Result<(), String> {
+    let asked = RunAsked {
+        unanswered: Unanswered::Refuse,
+        nothing_runs: false,
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| {
+            root.run_steps(id, &runtime_of(id), kind, asked, window, cx)
+        })
+    })
+    .unwrap()
+}
+
+/// Says [`PageEvent::Ask`] for the runtime of Workspace `id`, as a menu
+/// left open over the page would.
+fn emit_ask(cx: &mut TestAppContext, root: &Entity<AppRoot>, id: &WorkspaceId, kind: InstallKind) {
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::Ask {
+            workspace: id.clone(),
+            runtime: runtime_of(id),
+            kind,
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// Opens Workspace `id` as the root does, the page staying shown.
+fn open_workspace(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.open_workspace(id, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn restart_asks_first_and_cancel_is_the_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // Lab's sibling Studio is not open: its runtime's menu has every item.
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    choose_in_menu(cx, window, "Restart daemon…");
+    assert_eq!(
+        question(cx, window),
+        (
+            "Restart the daemon on build box?".to_owned(),
+            format!("{}{LISTENS}", restarted("build box"))
+        )
+    );
+    assert_eq!(name(cx, window, DAEMON_QUESTION_CONFIRM_ID), "Restart");
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+    // Enter is Cancel: nothing is asked of the machine, and nothing shows.
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    assert_eq!(scripted.asked(), []);
+    assert!(!drawn(cx, window, STEPS_ID));
+
+    // Escape is Cancel too, and closes the question alone.
+    choose(cx, window, &studio(), "Restart daemon…");
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
+
+    // Its own button is the only way on.
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    assert_eq!(
+        label(cx, window, STEPS_TITLE_ID),
+        "Restarting the daemon on build box"
+    );
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert_eq!(
+        row_names(cx, window),
+        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+    );
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    assert!(!dialog_open(cx, window));
+
+    // Another runtime's question names that runtime, never its Workspace.
+    choose(cx, window, &far(), "Restart daemon…");
+    assert_eq!(
+        question(cx, window),
+        (
+            "Restart the daemon on far box?".to_owned(),
+            format!("{}{LISTENS}", restarted("far box"))
+        )
+    );
+    cancel(cx, window);
+
+    // On the open Workspace's runtime, the question says what happens to
+    // this window.
+    open_workspace(cx, window, &root, &studio());
+    choose(cx, window, &studio(), "Restart daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!(
+            "{}{LISTENS}{}",
+            restarted("build box"),
+            tabs_close("Studio")
+        )
+    );
+    cancel(cx, window);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 4);
+}
+
+#[gpui_kit::test]
+fn an_upgrade_runs_its_steps_and_says_what_each_did(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(older()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Ok(older())]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let release = scripted.hold(Asked::CheckMachine);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(
+        question(cx, window),
+        (
+            "Upgrade the daemon on build box?".to_owned(),
+            format!("{}{LISTENS}", replaced("build box"))
+        )
+    );
+    confirm(cx, window);
+    assert_eq!(
+        label(cx, window, STEPS_TITLE_ID),
+        "Upgrading the daemon on build box"
+    );
+    assert_eq!(
+        name(cx, window, STEPS_ID),
+        "Upgrading the daemon on build box"
+    );
+
+    // While a step runs, its row says so and the time passed, on GPUI's
+    // clock; neither Try again nor Close is offered.
+    until(cx, "the check runs", |cx| {
+        row_names(cx, window)[1] == "Check the machine: running, 0 s"
+    });
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done",
+            "Check the machine: running, 0 s",
+            "Copy the daemon: pending",
+            "Start the daemon: pending"
+        ]
+    );
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(row_names(cx, window)[1], "Check the machine: running, 3 s");
+    assert!(!drawn(cx, window, PANEL_CLOSE_ID));
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+
+    release();
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    let rows = row_names(cx, window);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "Connect over SSH: done");
+    assert_eq!(rows[1], MACHINE);
+    assert!(
+        rows[2].starts_with("Copy the daemon: done, ") && rows[2].ends_with(" MB"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[3], "Start the daemon: done");
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Upgrading the daemon on build box"
+    );
+    click(cx, window, PANEL_CLOSE_ID);
+    assert!(!drawn(cx, window, STEPS_ID));
+
+    // After a row's check that found no daemon there, neither an Upgrade's
+    // question nor a Reinstall's says that a daemon stops; a Restart's does.
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Missing, None))]);
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(question(cx, window).1, format!("{INSTALL}{LISTENS}"));
+    cancel(cx, window);
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!(
+            "SmithAgents puts its daemon in ~/.smithagents on dev@build.example, in place of any \
+             that is there, and starts it there.{LISTENS}"
+        )
+    );
+    cancel(cx, window);
+    choose(cx, window, &studio(), "Restart daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", restarted("build box"))
+    );
+    cancel(cx, window);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 5);
+}
+
+#[gpui_kit::test]
+fn the_record_of_no_daemon_goes_when_a_run_starts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+
+    // An Upgrade where none is installs and starts: asked with Install's
+    // text, it copies and activates.
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(question(cx, window).1, format!("{INSTALL}{LISTENS}"));
+    confirm(cx, window);
+    assert!(!found_none(cx, &root), "gone as the run starts");
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    assert!(!found_none(cx, &root));
+
+    // A daemon runs there now: the next question says that it stops.
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", replaced("build box"))
+    );
+    cancel(cx, window);
+
+    // And so after a check that began: its record is gone while it runs.
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Missing, None))]);
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+    let release = scripted.hold(Asked::CheckMachine);
+    click(cx, window, CHECK_AGAIN_ID);
+    until(cx, "the check runs", |_| {
+        scripted.times(Asked::CheckMachine) == 4
+    });
+    assert!(!found_none(cx, &root));
+    release();
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_daemon_found_running_after_all_is_asked_about_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert!(found_none(cx, &root));
+
+    // Since that check a daemon was started there, which does not answer.
+    scripted.answer_machine_checks(vec![Ok(machine_check(
+        DaemonFound::Found(older()),
+        Some(a_daemon_running()),
+    ))]);
+    scripted.answer_running(vec![Err(RemoteError::NotAnswering { in_a_row: 1 })]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+
+    // The question says nothing stops, so the run stops at the check.
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(question(cx, window).1, format!("{INSTALL}{LISTENS}"));
+    confirm(cx, window);
+    until(cx, "the question that a daemon runs there", |cx| {
+        scripted.asked().len() == 2 && ended(cx, window) && dialog_open(cx, window)
+    });
+    assert_eq!(scripted.asked(), [Asked::CheckMachine; 2]);
+    assert_eq!(
+        row_names(cx, window)[1],
+        format!("Check the machine: failed, {RUNS_NOW}")
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert!(!found_none(cx, &root));
+    assert_eq!(
+        question(cx, window),
+        (
+            "Upgrade the daemon on build box?".to_owned(),
+            format!("{RUNS_NOW} {}{LISTENS}", replaced("build box"))
+        )
+    );
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+
+    // Its confirm asks the daemon what it is, and stops before it would
+    // stop one that did not answer: a question of its own again, which
+    // holds what both endings said.
+    confirm(cx, window);
+    until(cx, "the question that it did not answer", |cx| {
+        scripted.asked().len() == 4 && ended(cx, window) && dialog_open(cx, window)
+    });
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::AskRunning
+        ],
+        "nothing was stopped, copied or put in place before its own question"
+    );
+    assert_eq!(
+        row_names(cx, window)[1],
+        format!("Check the machine: failed, {NO_ANSWER}")
+    );
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert_eq!(
+        question(cx, window).1,
+        format!("{RUNS_NOW} {NO_ANSWER} {}{LISTENS}", replaced("build box"))
+    );
+
+    // Only that question's confirm copies and activates.
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 8);
+    assert_eq!(
+        scripted.asked()[4..],
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    assert!(!dialog_open(cx, window));
+    let rows = row_names(cx, window);
+    assert!(rows.iter().all(|row| row.contains(": done")), "{rows:?}");
+    // The steps keep saying that it never answered.
+    let said = "The daemon on build box is running and did not answer, so its version is not \
+                known.";
+    let lines = warnings(cx, window);
+    assert!(lines.iter().any(|line| line.ends_with(said)), "{lines:?}");
+}
+
+#[gpui_kit::test]
+fn a_newer_running_daemon_is_refused_before_anything_stops(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Missing,
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Ok(newer())]);
+    let (window, _root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    assert_eq!(
+        question(cx, window),
+        (
+            "Reinstall the daemon on build box?".to_owned(),
+            format!("{}{LISTENS}", replaced("build box"))
+        )
+    );
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 2);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    let newer_text = remote_failure_text(
+        "build box",
+        "dev@build.example",
+        &RemoteError::Newer {
+            running: newer(),
+            needed: this(),
+        },
+    );
+    assert!(
+        newer_text.starts_with("build box runs a newer SmithAgents daemon (")
+            && newer_text.ends_with("Update this app to use it."),
+        "{newer_text}"
+    );
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done".to_owned(),
+            format!("Check the machine: failed, {newer_text}"),
+            "Copy the daemon: pending".to_owned(),
+            "Start the daemon: pending".to_owned(),
+        ]
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert!(!dialog_open(cx, window), "no second question");
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_daemon_that_does_not_answer_is_asked_about_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Missing,
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Err(RemoteError::NotAnswering { in_a_row: 1 })]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, _root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    confirm(cx, window);
+    until(cx, "the second question", |cx| {
+        scripted.asked().len() == 2 && ended(cx, window) && dialog_open(cx, window)
+    });
+    assert_eq!(scripted.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    assert_eq!(
+        row_names(cx, window)[1],
+        format!("Check the machine: failed, {NO_ANSWER}")
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert_eq!(
+        question(cx, window),
+        (
+            "Reinstall the daemon on build box?".to_owned(),
+            format!("{NO_ANSWER} {}{LISTENS}", replaced("build box"))
+        )
+    );
+
+    // Cancel, the default: nothing more is asked of the machine.
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 2);
+
+    // From the menu again: the first question, whose run stops again where
+    // it would stop the daemon; then the second question, and its own
+    // confirm, which alone goes on.
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", replaced("build box"))
+    );
+    confirm(cx, window);
+    until(cx, "the second question again", |cx| {
+        scripted.asked().len() == 4 && ended(cx, window) && dialog_open(cx, window)
+    });
+    assert_eq!(
+        scripted.asked()[2..],
+        [Asked::CheckMachine, Asked::AskRunning]
+    );
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 8);
+    assert_eq!(
+        scripted.asked()[4..],
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    assert!(!dialog_open(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_folder_that_is_not_smithagents_own_is_refused_before_a_byte_is_copied(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut not_ours = machine_check(DaemonFound::Missing, None);
+    not_ours.machine.bin = Some(BinFolder::NotOurs);
+    let scripted = machine(Ok(not_ours.clone()));
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+    let foreign = "Copy the daemon: failed, The daemon's folder on build box has a bin folder \
+                   that is not SmithAgents' own, so the daemon cannot be put there. Choose \
+                   another folder with Edit….";
+
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 1);
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done",
+            MACHINE,
+            foreign,
+            "Start the daemon: pending"
+        ]
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine], "no copy");
+
+    // A stray entry beside the daemon's program is named, and stays.
+    let mut stray = not_ours.clone();
+    stray.machine.bin_others = Some(BinOthers {
+        has_daemon: true,
+        names: vec![".DS_Store".into()],
+        count: 1,
+    });
+    scripted.answer_machine_checks(vec![Ok(stray)]);
+    click(cx, window, TRY_AGAIN_ID);
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 2);
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Copy the daemon: failed, The daemon's bin folder on build box also holds \
+         \".DS_Store\", which is not SmithAgents' own. Remove it there, then try again."
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine; 2]);
+
+    // The check saw a folder of SmithAgents' own, and the copy refuses it
+    // by itself: its sentence, word for word, and nothing is put in place.
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Found(older()), None))]);
+    scripted.answer_copies(vec![Err(RemoteError::CopyFailed {
+        last_line: "the folder bin there is not a SmithAgents daemon's, and was left as it is"
+            .into(),
+    })]);
+    click(cx, window, TRY_AGAIN_ID);
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Copy the daemon: failed, Copying the daemon to build box failed: the folder bin there \
+         is not a SmithAgents daemon's, and was left as it is"
+    );
+    assert_eq!(
+        label(cx, window, STEPS_ENDING_ID),
+        "Nothing was stopped or replaced on build box. A part of the copy may be left in the \
+         daemon's folder there; the next copy tries to remove it first."
+    );
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::Copy
+        ]
+    );
+
+    // On the open Workspace's runtime, the sentence that says "with Edit…"
+    // says where its SSH fields can be changed.
+    scripted.answer_machine_checks(vec![Ok(not_ours)]);
+    open_workspace(cx, window, &root, &studio());
+    click(cx, window, TRY_AGAIN_ID);
+    assert!(question(cx, window).1.ends_with(&tabs_close("Studio")));
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 5);
+    assert_eq!(
+        row_names(cx, window)[2],
+        format!("{foreign}{EDIT_ON_OPEN_TEXT}")
+    );
+    assert_eq!(scripted.times(Asked::Copy), 1);
+}
+
+#[gpui_kit::test]
+fn two_runs_never_meet_on_one_machine_and_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let release = scripted.hold(Asked::Copy);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // Studio's copy is under way.
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until(cx, "the copy runs", |cx| {
+        scripted.times(Asked::Copy) == 1
+            && row_names(cx, window)[2].starts_with("Copy the daemon: running, ")
+    });
+
+    // Lab's runtime is the same machine and folder: its items are disabled,
+    // and say why.
+    open_runtime_menu(cx, window, &lab());
+    assert_eq!(menu_lines(cx, window), busy_menu());
+    for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
+        choose_in_menu(cx, window, item);
+        assert!(
+            drawn(cx, window, "popup-menu"),
+            "a disabled item does nothing"
+        );
+        assert!(!dialog_open(cx, window));
+    }
+    press(cx, window, "escape");
+
+    // The root refuses a second run, and a question for one, before
+    // anything is asked of any machine.
+    assert_eq!(
+        run_steps(cx, window, &root, &lab(), InstallKind::Restart),
+        Err(ONE_OPERATION_TEXT.into())
+    );
+    emit_ask(cx, &root, &lab(), InstallKind::Restart);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(label(cx, window, OPERATION_ERROR_ID), ONE_OPERATION_TEXT);
+    assert_eq!(scripted.times(Asked::CheckMachine), 1);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine, Asked::Copy]);
+
+    // No Workspace whose runtime may reach that daemon opens meanwhile:
+    // Studio's and Lab's Open are disabled, Far's is not.
+    assert!(disabled(cx, window, workspace_open_id(&studio())));
+    assert!(disabled(cx, window, workspace_open_id(&lab())));
+    assert!(!disabled(cx, window, workspace_open_id(&far())));
+
+    release();
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+    assert!(!disabled(cx, window, workspace_open_id(&studio())));
+    assert!(!disabled(cx, window, workspace_open_id(&lab())));
+    open_runtime_menu(cx, window, &lab());
+    assert_eq!(menu_lines(cx, window), MENU);
+}
+
+#[gpui_kit::test]
+fn an_app_process_without_the_app_homes_lock_runs_no_steps(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, machines_list(Value::Null), remote, shells, true);
+    press(cx, window, "cmd-shift-o");
+
+    // The three items that change a machine are disabled, under the line
+    // that says where to run them; the check is not.
+    open_runtime_menu(cx, window, &studio());
+    let lines = menu_lines(cx, window);
+    assert!(
+        lines.ends_with(&[
+            "Check the machine".to_owned(),
+            RUNS_ELSEWHERE_TEXT.to_owned(),
+            "Upgrade…".to_owned(),
+            "Restart daemon…".to_owned(),
+            "Reinstall daemon…".to_owned(),
+        ]),
+        "{lines:?}"
+    );
+    for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
+        choose_in_menu(cx, window, item);
+        assert!(
+            drawn(cx, window, "popup-menu"),
+            "a disabled item does nothing"
+        );
+        assert!(!dialog_open(cx, window));
+    }
+    press(cx, window, "escape");
+
+    // The root refuses the run and the question, and asks nothing.
+    assert_eq!(
+        run_steps(cx, window, &root, &studio(), InstallKind::Upgrade),
+        Err(RUNS_ELSEWHERE_TEXT.into())
+    );
+    emit_ask(cx, &root, &studio(), InstallKind::Upgrade);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(label(cx, window, OPERATION_ERROR_ID), RUNS_ELSEWHERE_TEXT);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(scripted.asked(), []);
+
+    // Its Check the machine still runs.
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+}
+
+#[gpui_kit::test]
+fn try_again_asks_again_and_runs_every_step(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let failure = RemoteError::SshFailed {
+        last_line: "Connection refused".into(),
+    };
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(vec![
+        Err(failure.clone()),
+        Ok(machine_check(
+            DaemonFound::Found(this()),
+            Some(a_daemon_running()),
+        )),
+    ]);
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    let (window, _root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 1);
+    let said = remote_failure_text("build box", "dev@build.example", &failure);
+    assert!(said.ends_with("Connection refused"), "{said}");
+    assert_eq!(
+        row_names(cx, window),
+        [
+            format!("Connect over SSH: failed, {said}"),
+            "Check the machine: pending".to_owned(),
+            "Start the daemon: pending".to_owned(),
+        ]
+    );
+    assert_eq!(label(cx, window, STEPS_ENDING_ID), NOTHING_CHANGED);
+    assert_eq!(
+        name(cx, window, TRY_AGAIN_ID),
+        "Try again: Restarting the daemon on build box"
+    );
+
+    // Try again asks; by itself it runs nothing.
+    click(cx, window, TRY_AGAIN_ID);
+    assert_eq!(
+        question(cx, window),
+        (
+            "Restart the daemon on build box?".to_owned(),
+            format!("{}{LISTENS}", restarted("build box"))
+        )
+    );
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+    press(cx, window, "enter");
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+    assert!(
+        drawn(cx, window, TRY_AGAIN_ID),
+        "the steps stay as they ended"
+    );
+
+    // Asked and confirmed, every step runs again from the first.
+    click(cx, window, TRY_AGAIN_ID);
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 5);
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert_eq!(
+        row_names(cx, window),
+        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+    );
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+}
+
+/// A work that ends without an answer (here the scripted machine has no
+/// answer for the stop, so the work panics on the runner's thread): the
+/// steps say so, and no more than is known; the page is free.
+#[gpui_kit::test]
+fn steps_that_end_without_an_answer_say_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    let (window, _root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Stop]
+    );
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done",
+            MACHINE,
+            "Start the daemon: failed, The steps on build box ended without an answer."
+        ]
+    );
+    assert_eq!(
+        label(cx, window, STEPS_ENDING_ID),
+        "What runs on build box now is not known. Check the machine, on this runtime's row, \
+         says what is there."
+    );
+    assert!(drawn(cx, window, TRY_AGAIN_ID));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+}
+
+#[gpui_kit::test]
+fn the_steps_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Err(RemoteError::SshTimedOut));
+    let (window, _root) = open(cx, &home, studio_list(Value::Null), &scripted);
+
+    // The runtime's menu: Enter on its button, Down to "Upgrade…", Enter.
+    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    press(cx, window, "enter");
+    assert!(drawn(cx, window, "popup-menu"));
+    let selected = |cx: &mut TestAppContext| {
+        let mut chosen = false;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            chosen = window
+                .within("popup-menu")
+                .find_by_label("Upgrade…")
+                .selected()
+                == Some(true);
+        })
+        .unwrap();
+        chosen
+    };
+    for _ in 0..4 {
+        if selected(cx) {
+            break;
+        }
+        press(cx, window, "down");
+    }
+    assert!(selected(cx), "Down reaches Upgrade…");
+    press(cx, window, "enter");
+
+    // The question: Cancel has the focus; Tab reaches its own button, and
+    // the Space key presses it.
+    assert_eq!(
+        question(cx, window).0,
+        "Upgrade the daemon on build box?".to_owned()
+    );
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+    assert_eq!(scripted.asked(), []);
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CONFIRM_ID));
+    assert_eq!(name(cx, window, DAEMON_QUESTION_CONFIRM_ID), "Upgrade");
+    press(cx, window, "space");
+    assert!(!dialog_open(cx, window));
+    until_ended(cx, window, &scripted, 1);
+
+    // The steps are a list named by their title; each row's name says its
+    // state in words.
+    assert_eq!(
+        name(cx, window, STEPS_ID),
+        "Upgrading the daemon on build box"
+    );
+    let rows = row_names(cx, window);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows[0].starts_with("Connect over SSH: failed, "),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows[1..],
+        [
+            "Check the machine: pending",
+            "Copy the daemon: pending",
+            "Start the daemon: pending"
+        ]
+    );
+    let mut items = 0;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        items = window
+            .within(STEPS_ID)
+            .find_all_by_role(Role::ListItem)
+            .len();
+    })
+    .unwrap();
+    assert_eq!(items, 4, "each row is a list item");
+
+    // The panel took the focus as the question was confirmed: Tab reaches
+    // Try again, then Close, each named.
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, TRY_AGAIN_ID));
+    assert_eq!(
+        name(cx, window, TRY_AGAIN_ID),
+        "Try again: Upgrading the daemon on build box"
+    );
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, PANEL_CLOSE_ID));
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Upgrading the daemon on build box"
+    );
+
+    // Try again from the keyboard asks; Close takes the steps away.
+    press(cx, window, "shift-tab");
+    press(cx, window, "enter");
+    assert!(dialog_open(cx, window));
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    tab_to(cx, window, PANEL_CLOSE_ID);
+    press(cx, window, "enter");
+    assert!(!drawn(cx, window, STEPS_ID));
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+}
+
+#[gpui_kit::test]
+fn the_steps_and_the_new_forms_check_show_together(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, _root) = open(cx, &home, studio_list(Value::Null), &scripted);
+
+    // The New form's check, then a row's steps: two lists in the window.
+    new_ssh_form(cx, window);
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@far.example");
+    click(cx, window, CHECK_BUTTON_ID);
+    until_checked(cx, window);
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+
+    // Each is found by its own id, and each line and row by its own.
+    assert_eq!(name(cx, window, CHECK_ID), "Check the machine");
+    assert_eq!(
+        name(cx, window, STEPS_ID),
+        "Upgrading the daemon on build box"
+    );
+    assert!(name(cx, window, check_line_id(0, 0)).starts_with("Fine: dev@far.example answers"));
+    assert_eq!(name(cx, window, step_row_id(0)), "Connect over SSH: done");
+    assert!(!name(cx, window, check_line_id(1, 0)).is_empty());
+    assert_eq!(name(cx, window, step_row_id(1)), MACHINE);
+    let mut counts = (0, 0);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        counts = (
+            window
+                .within(STEPS_ID)
+                .find_all_by_role(Role::ListItem)
+                .len(),
+            window
+                .within(CHECK_ID)
+                .find_all_by_role(Role::Heading)
+                .len(),
+        );
+    })
+    .unwrap();
+    assert_eq!(counts, (4, 4), "four steps, and the check's four sections");
+}
+
+#[gpui_kit::test]
+fn the_open_runtimes_link_is_held_off_for_the_whole_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    // Studio is open, and its link never gets through: it asks again and
+    // again.
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(open_id(cx, &root), studio());
+    until(cx, "the link asks", |_| {
+        link_remote.times(Asked::Check) >= 2
+    });
+
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}{}", replaced("build box"), tabs_close("Studio"))
+    );
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_some()));
+    confirm(cx, window);
+    // At once, before the run's check has answered.
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.link().is_none()),
+        "held from the start"
+    );
+    assert_eq!(
+        banner_text(cx, window),
+        "Upgrading the daemon on build box: this app connects to the daemon there again when \
+         the steps end."
+    );
+    let before = link_remote.times(Asked::Check);
+    let held = current_shell(cx, &root);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        link_remote.times(Asked::Check),
+        before,
+        "no link asks while held"
+    );
+    assert!(current_shell(cx, &root) == held);
+    check();
+    until(cx, "the Workspace reopened", |cx| {
+        current_shell(cx, &root) != held
+    });
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_some()));
+    until(cx, "the new link asks", |_| {
+        link_remote.times(Asked::Check) > before
+    });
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+    assert!(
+        root.read_with(cx, |root, _| root.page_shown()),
+        "the page stays"
+    );
+
+    // Lab is not open, and its runtime is on the same machine and folder,
+    // typed another way: its run holds Studio's link and reopens Studio,
+    // whatever its ending (here SSH fails).
+    scripted.answer_machine_checks(vec![Err(RemoteError::SshTimedOut)]);
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &lab(), "Restart daemon…");
+    assert_eq!(
+        question(cx, window),
+        (
+            "Restart the daemon on spare box?".to_owned(),
+            format!(
+                "{}{LISTENS}{}",
+                restarted("spare box"),
+                tabs_close("Studio")
+            )
+        )
+    );
+    let held = current_shell(cx, &root);
+    confirm(cx, window);
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_none()));
+    assert_eq!(
+        banner_text(cx, window),
+        "Restarting the daemon on spare box: this app connects to the daemon there again when \
+         the steps end."
+    );
+    check();
+    until(cx, "Studio reopened", |cx| current_shell(cx, &root) != held);
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_some()));
+
+    // A run on a runtime on another machine holds nothing: the question
+    // says nothing of this window, the shell stays, and its link asks on.
+    choose(cx, window, &far(), "Restart daemon…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", restarted("far box"))
+    );
+    let shell = current_shell(cx, &root);
+    let check = scripted.hold(Asked::CheckMachine);
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 3
+    });
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_some()));
+    let during = link_remote.times(Asked::Check);
+    until(cx, "the link asks on", |_| {
+        link_remote.times(Asked::Check) > during
+    });
+    check();
+    until_ended(cx, window, &scripted, 5);
+    assert!(current_shell(cx, &root) == shell, "never reopened");
+}
+
+#[gpui_kit::test]
+fn a_switch_during_a_run_never_opens_the_held_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _, built) = offline_shells_asked(&home, |_| vec![]);
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(open_id(cx, &root), studio());
+
+    // Studio's run holds its link.
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    assert_eq!(built.borrow().len(), 1);
+    // The open Workspace's own button goes back to it, and opens nothing.
+    assert!(!disabled(cx, window, workspace_open_id(&studio())));
+
+    // Open on another Workspace switches, and the run goes on.
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(built.borrow().len(), 2);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+
+    // Studio does not open meanwhile: not by the root, which builds no
+    // shell for it,
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    open_workspace(cx, window, &root, &lab());
+    assert_eq!(
+        open_id(cx, &root),
+        WorkspaceId::local(),
+        "nor a Workspace whose runtime may be the same daemon's"
+    );
+    assert_eq!(built.borrow().len(), 2);
+    // not from the card's menu, where the status bar says why,
+    click(cx, window, CARD_ID);
+    click(cx, window, workspace_choice_id(&studio()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(built.borrow().len(), 2);
+    assert_eq!(label(cx, window, STATUS_MESSAGE_ID), ONE_OPERATION_TEXT);
+    // and not from the page, whose Open on its card is disabled.
+    press(cx, window, "cmd-shift-o");
+    assert!(disabled(cx, window, workspace_open_id(&studio())));
+    assert!(disabled(cx, window, workspace_open_id(&lab())));
+    assert!(!disabled(cx, window, workspace_open_id(&far())));
+    click(cx, window, workspace_open_id(&studio()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(scripted.asked(), [Asked::CheckMachine], "the run goes on");
+
+    // The run ends: Studio is not reopened over the Workspace switched to,
+    // and its Open is enabled again.
+    release();
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(built.borrow().len(), 2, "no shell was built for Studio");
+    assert!(!disabled(cx, window, workspace_open_id(&studio())));
+    assert!(!disabled(cx, window, workspace_open_id(&lab())));
+    click(cx, window, workspace_open_id(&studio()));
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(built.borrow().len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_runtime_changed_while_its_question_shows_runs_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    // Edited to another machine while its question shows: the confirm runs
+    // nothing, and the question is asked again, of the runtime as it is.
+    choose(cx, window, &studio(), "Upgrade…");
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}", replaced("build box"))
+    );
+    move_studio_to(cx, &root, "dev@other.example");
+    confirm(cx, window);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(
+        question(cx, window).0,
+        "Upgrade the daemon on build box?".to_owned()
+    );
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+
+    // Opened while its question shows, so that its run would now hold this
+    // window's link: asked again, with what happens to this window.
+    open_workspace(cx, window, &root, &studio());
+    confirm(cx, window);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
+    assert_eq!(
+        question(cx, window).1,
+        format!("{}{LISTENS}{}", replaced("build box"), tabs_close("Studio"))
+    );
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+
+    // Removed from the list while its question shows: nothing is asked of
+    // anyone, and the page says why.
+    root.update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .unwrap();
+    confirm(cx, window);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
+    assert!(!dialog_open(cx, window));
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(
+        label(cx, window, OPERATION_ERROR_ID),
+        "That Workspace is no longer in the list."
+    );
+}
+
+/// An Upgrade with nothing to copy beside a daemon that does not answer
+/// stops nothing and ends well: the steps still say that it never answered.
+#[gpui_kit::test]
+fn an_upgrade_beside_a_silent_daemon_says_that_it_never_answered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Err(RemoteError::NotAnswering { in_a_row: 1 })]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    let (window, _root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Upgrade…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Start],
+        "nothing was stopped or copied"
+    );
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done",
+            MACHINE,
+            "Copy the daemon: done, Already installed",
+            "Start the daemon: done"
+        ]
+    );
+    let said = "Warning: The daemon on build box is running and did not answer, so its version \
+                is not known.";
+    let lines = warnings(cx, window);
+    assert!(lines.contains(&said.to_owned()), "{lines:?}");
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    assert!(!dialog_open(cx, window), "no question: nothing would stop");
+}
+
+#[gpui_kit::test]
+fn the_steps_go_on_while_the_page_is_closed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    let held = current_shell(cx, &root);
+
+    // Escape closes the page while the steps run. The shell under it says,
+    // in its banner and its status bar, why it is not connected.
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    let note = "Restarting the daemon on build box: this app connects to the daemon there again \
+                when the steps end.";
+    assert_eq!(banner_text(cx, window), note);
+    assert_eq!(label(cx, window, STATUS_MESSAGE_ID), note);
+
+    // The run goes on to its end, and the Workspace is opened again under
+    // the closed page.
+    release();
+    until(cx, "the Workspace reopened", |cx| {
+        current_shell(cx, &root) != held
+    });
+    assert_eq!(
+        scripted.asked(),
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(banner_text(cx, window), "");
+
+    // Shown again, the page shows the steps as they ended, and is free.
+    press(cx, window, "cmd-shift-o");
+    assert!(ended(cx, window));
+    assert_eq!(
+        row_names(cx, window),
+        ["Connect over SSH: done", MACHINE, "Start the daemon: done"]
+    );
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+}
+
+/// Until the banner has buttons of its own, the banner of a link that
+/// stopped because no daemon is installed there points at the runtime's
+/// row, in an element of its own: neither the banner's name nor the status
+/// bar holds it.
+#[gpui_kit::test]
+fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    const STOPPED: &str = "SmithAgents is not installed on build box.";
+    let shells: ShellFactory = Box::new(move |workspace, folder| ShellOptions {
+        model: ShellModel::new(),
+        link_failure: Some(Rc::new(|| {
+            Some(LinkFailure::Stopped {
+                message: STOPPED.into(),
+                kind: LinkErrorKind::NotInstalled,
+            })
+        })),
+        ..offline(workspace, folder)
+    });
+    let list = studio_list(json!(STUDIO));
+    let (window, _root) = open_with(cx, &home, list, remote, shells, false);
+
+    assert_eq!(banner_text(cx, window), STOPPED);
+    assert_eq!(
+        name(cx, window, BANNER_HINT_ID),
+        "Upgrade… on this runtime's row, on the Workspaces page, puts this app's daemon there, \
+         after asking."
+    );
+    assert_eq!(label(cx, window, STATUS_MESSAGE_ID), STOPPED);
+    assert_eq!(scripted.asked(), []);
 }

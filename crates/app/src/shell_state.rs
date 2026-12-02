@@ -240,6 +240,10 @@ pub struct ShellState {
     /// The open runtime's name in a sentence, as its link started with it,
     /// which the banner and the status bar say.
     runtime_name: String,
+    /// What the banner and the status bar say while a run on the page holds
+    /// this shell's link off ([`ShellState::hold_link_off`]); it stays
+    /// until the shell goes.
+    held: Option<String>,
 }
 
 impl ShellState {
@@ -311,6 +315,7 @@ impl ShellState {
             update_task: None,
             right_dock_open: true,
             runtime_name: THIS_COMPUTER_IN_SENTENCE.to_owned(),
+            held: None,
         };
         state.link_error = state.current_link_error();
         state.sync_error_watch(cx);
@@ -998,13 +1003,40 @@ impl ShellState {
         self.link = None;
     }
 
+    /// Stops the link (as [`ShellState::stop_link`]), shows the connection as
+    /// Reconnecting, and makes `note` the banner's whole text (its headline,
+    /// S7) and the status's, until the shell goes.
+    ///
+    /// For a run that changes the daemon this shell is connected to: the
+    /// link's thread is stopped and joined before this returns, so nothing
+    /// of this shell asks that machine or starts a daemon there from then
+    /// on. The shell is never connected again: the root builds a new one
+    /// when the run has ended. What the link last said went wrong is no
+    /// longer said, the note taking its place.
+    pub(crate) fn hold_link_off(&mut self, note: String, cx: &mut Context<Self>) {
+        tracing::debug!("holding the daemon link off while steps run");
+        self.stop_link();
+        self.held = Some(note);
+        self.apply(Action::ConnectionChanged(Connection::Reconnecting), cx);
+        self.sync_error_watch(cx);
+        cx.notify();
+    }
+
     /// Positions the web tabs at the center's new rectangle.
     fn set_tab_bounds(&mut self, rect: PixelRect) {
         self.tabs.on_bounds(rect);
     }
 
-    /// The connection banner, or `None` while connected.
+    /// The connection banner, or `None` while connected. While a run holds
+    /// the link off, its note alone, as a warning.
     pub fn banner(&self) -> Option<BannerVm> {
+        if let Some(note) = &self.held {
+            return Some(BannerVm {
+                text: note.clone(),
+                severity: crate::view_models::BannerSeverity::Warning,
+                hint: None,
+            });
+        }
         connection_banner(
             &self.runtime_name,
             &self.model.connection(),
@@ -1013,8 +1045,12 @@ impl ShellState {
     }
 
     /// What the status bar's center shows: the connection's status while not
-    /// connected, else the transient message.
+    /// connected, else the transient message. While a run holds the link
+    /// off, its note.
     pub fn status_message(&self) -> Option<StatusMessage> {
+        if let Some(note) = &self.held {
+            return Some(StatusMessage::info(note));
+        }
         status_to_show(
             &self.runtime_name,
             &self.model.connection(),

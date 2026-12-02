@@ -340,6 +340,33 @@ impl StepsVm {
         };
     }
 
+    /// The run's work ended without saying how (it went with the runner,
+    /// or it panicked): `ended`, with `try_again`. The first step that is
+    /// not done reads failed, "The steps on <name> ended without an
+    /// answer.", and `ending` is what [`StepsVm::end`] says of a failure
+    /// there about which nothing more is known: at "Connect over SSH" or
+    /// "Check the machine" nothing was changed; at "Copy the daemon" nothing
+    /// was stopped or replaced, and a part of the copy may be left; at
+    /// "Start the daemon" what runs there now is not known. With every row
+    /// done, "Start the daemon" reads so: its answer never came.
+    pub fn ended_without_answer(&mut self, context: &StepsContext, kind: InstallKind) {
+        let step = kind
+            .steps()
+            .iter()
+            .copied()
+            .find(|step| !matches!(self.state_mut(*step), Some(StepState::Done(_)) | None))
+            .unwrap_or(Step::Start);
+        let unknown = RemoteError::BadAnswer(String::new());
+        self.end(context, kind, &Err((step, unknown)), false);
+        self.set(
+            step,
+            StepState::Failed(format!(
+                "The steps on {} ended without an answer.",
+                context.name
+            )),
+        );
+    }
+
     /// What a failed "Start the daemon" left (W2, as the coordinator
     /// narrowed it); see [`StepsVm::end`].
     fn start_ending(&self, name: &str, kind: InstallKind, error: &RemoteError) -> Option<String> {
@@ -663,8 +690,9 @@ fn says_nothing_runs(kind: InstallKind, context: &QuestionContext) -> bool {
 /// does not say the daemon stops, [`confirm_texts`]), so that the run stops
 /// at the check with `RunsThere` if a daemon runs there after all; `Proceed`
 /// exactly where the question said the daemon did not answer
-/// (`context.unanswered`), else `Refuse`. The next task passes this value
-/// and no other.
+/// (`context.unanswered`), else `Refuse`. The page takes this value as it
+/// builds the question and carries it to the run, which is asked with no
+/// other.
 pub fn asked(kind: InstallKind, context: &QuestionContext) -> Asked {
     Asked {
         unanswered: if context.unanswered {

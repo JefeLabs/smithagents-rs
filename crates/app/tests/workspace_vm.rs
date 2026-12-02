@@ -2223,6 +2223,7 @@ fn banner(text: &str, severity: BannerSeverity) -> BannerVm {
     BannerVm {
         text: text.into(),
         severity,
+        hint: None,
     }
 }
 

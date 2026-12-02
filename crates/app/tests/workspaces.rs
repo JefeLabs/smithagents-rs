@@ -1321,6 +1321,81 @@ fn one_place_and_folder_is_the_destination_port_and_folder_as_typed() {
     )));
 }
 
+#[test]
+fn what_may_be_the_same_daemon_is_compared_loosely() {
+    let runtime = |destination: &str, port: Option<u16>, home: &str| SshRuntime {
+        port,
+        home: RemoteHome::parse(home).unwrap(),
+        ..SshRuntime::new(Destination::parse(destination).unwrap())
+    };
+    let a = runtime("dev@build.example", None, "~/.smithagents");
+    let same = [
+        // As typed.
+        ("dev@build.example", None, "~/.smithagents"),
+        // The host in another case, and with a dot after it.
+        ("dev@Build.Example", None, "~/.smithagents"),
+        ("dev@build.example.", None, "~/.smithagents"),
+        // No user on one side: the one SSH takes by itself is not known.
+        ("build.example", None, "~/.smithagents"),
+        ("BUILD.example.", Some(22), "~/.smithagents/"),
+        // No SSH port is 22.
+        ("dev@build.example", Some(22), "~/.smithagents"),
+        // A `/` after the folder, or several.
+        ("dev@build.example", None, "~/.smithagents/"),
+        ("dev@build.example", None, "~/.smithagents//"),
+    ];
+    for (destination, port, home) in same {
+        let b = runtime(destination, port, home);
+        assert!(
+            a.may_be_the_same_daemon(&b) && b.may_be_the_same_daemon(&a),
+            "{destination} {port:?} {home}"
+        );
+    }
+    let other = [
+        // Another host.
+        ("dev@gpu.example", None, "~/.smithagents"),
+        // Another port.
+        ("dev@build.example", Some(2222), "~/.smithagents"),
+        // Another folder.
+        ("dev@build.example", None, "~/other"),
+        // Another user: both are named.
+        ("ops@build.example", None, "~/.smithagents"),
+        // A user name's case counts.
+        ("Dev@build.example", None, "~/.smithagents"),
+        // A folder's case counts, and `~/x` is not `/x`.
+        ("dev@build.example", None, "~/.SmithAgents"),
+        ("dev@build.example", None, "/.smithagents"),
+    ];
+    for (destination, port, home) in other {
+        let b = runtime(destination, port, home);
+        assert!(
+            !a.may_be_the_same_daemon(&b) && !b.may_be_the_same_daemon(&a),
+            "{destination} {port:?} {home}"
+        );
+    }
+
+    // How the daemon there is reached is not where it is.
+    assert!(a.may_be_the_same_daemon(&SshRuntime {
+        https_port: 7444,
+        data_path: DataPathChoice::PortForward,
+        https_address: Some("inner.build.example".into()),
+        ..a.clone()
+    }));
+    // The folder is never trimmed down to nothing, and a user with an `@`
+    // of its own is split at the last one.
+    let root = runtime("dev@build.example", None, "/");
+    assert!(root.may_be_the_same_daemon(&runtime("dev@build.example", None, "//")));
+    assert!(!root.may_be_the_same_daemon(&runtime("dev@build.example", None, "/srv")));
+    let two = runtime("a@b@build.example", None, "~/.smithagents");
+    assert!(two.may_be_the_same_daemon(&runtime("a@b@BUILD.example", None, "~/.smithagents")));
+    assert!(!two.may_be_the_same_daemon(&runtime("b@build.example", None, "~/.smithagents")));
+    // What was typed stays its own comparison: these two are one daemon's
+    // place here, and two places as typed.
+    let typed = runtime("dev@Build.example.", Some(22), "~/.smithagents/");
+    assert!(a.may_be_the_same_daemon(&typed));
+    assert!(!a.same_place_and_folder(&typed));
+}
+
 /// Every file under `dir`, with its path.
 fn every_file(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();

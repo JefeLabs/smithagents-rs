@@ -24,14 +24,24 @@
 //! whose `Edit…` opens the runtime's Edit form. A runtime on another
 //! machine's menu also has, after a separator, `Check the machine`, which
 //! shows the check in the page's panel ([`check`]), above the cards and
-//! under the form.
+//! under the form, then `Upgrade…`, `Restart daemon…` and `Reinstall
+//! daemon…`. Each of the three only says what was chosen
+//! ([`PageEvent::Ask`]): the root has the page ask its question
+//! ([`WorkspacesPage::ask_steps`]: Cancel is the default, and the
+//! question's own button the only way on), and what that button confirms
+//! runs as steps shown in the panel ([`steps`]), in the place of a check.
 //!
 //! The page runs one operation at a time, which the root says
 //! ([`WorkspacesPage::set_busy`]): while one runs, the New form's `Check the
-//! machine`, the runtimes' `Check the machine` and the panel's `Check again`
-//! are disabled, the form and the menus saying why
-//! ([`ONE_OPERATION_TEXT`]). Why the root refused an operation shows above
-//! the cards ([`WorkspacesPage::operation_failed`]).
+//! machine`, the runtimes' items, the panel's `Check again` and the steps'
+//! `Try again` are disabled, the form and the menus saying why
+//! ([`ONE_OPERATION_TEXT`]). While a run holds a machine and folder, `Open`
+//! is disabled on the card of every Workspace whose runtime may reach the
+//! same daemon ([`Busy::held`]). In an app process that does not hold the
+//! app home's lock, the three items that change a machine are disabled
+//! under [`RUNS_ELSEWHERE_TEXT`] ([`Busy::runs_elsewhere`]). Why the root
+//! refused an operation shows above the cards
+//! ([`WorkspacesPage::operation_failed`]).
 //!
 //! The Tab key goes through a card in that order: `Open`, the Workspace's
 //! menu button, then the runtime's menu button.
@@ -44,6 +54,7 @@ mod card;
 mod check;
 mod form;
 mod remove;
+mod steps;
 
 pub use card::{
     workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
@@ -64,21 +75,33 @@ pub use form::{
 };
 pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
+pub use steps::{
+    step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_NOTE_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID,
+    TRY_AGAIN_ID,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, Anchor, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity,
+    Window,
 };
 
 use crate::check_vm::{CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT};
+use crate::install_vm::{
+    asked, confirm_texts, QuestionContext, StepsVm, REINSTALL_LABEL, RESTART_LABEL,
+    RUNS_ELSEWHERE_TEXT, UPGRADE_LABEL,
+};
 use crate::views::pane_heading;
+use crate::views::question::{self, Question};
 use crate::workspace_vm::{
     back_label, runtime_menu_label, workspace_menu_label, RuntimeRowVm, WorkspaceRowVm, EDIT_LABEL,
     NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
@@ -87,6 +110,7 @@ use crate::workspaces::{Place, RuntimeId, WorkspaceId};
 use check::Panel;
 use form::{Part, WorkspaceForm};
 use remove::confirm_remove;
+use smithagents_client::remote::{Asked, InstallKind};
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -123,6 +147,11 @@ pub const NEW_WORKSPACE_ID: &str = "new-workspace";
 /// Element id of why the last operation was refused, above the cards (a
 /// status; absent when there is nothing to say).
 pub const OPERATION_ERROR_ID: &str = "workspace-operation-error";
+/// The questions' element ids (`views::question::Question`'s `title_id`, `description_id`, `cancel_id`, `confirm_id`).
+pub const DAEMON_QUESTION_TITLE_ID: &str = "workspace-daemon-question-title";
+pub const DAEMON_QUESTION_TEXT_ID: &str = "workspace-daemon-question-text";
+pub const DAEMON_QUESTION_CANCEL_ID: &str = "workspace-daemon-question-cancel";
+pub const DAEMON_QUESTION_CONFIRM_ID: &str = "workspace-daemon-question-confirm";
 
 /// Element id of Workspace `id`'s card.
 pub fn workspace_row_id(id: &WorkspaceId) -> ElementId {
@@ -188,6 +217,24 @@ pub enum PageEvent {
     Check(CheckTarget),
     /// A panel's `Close`: its operation has ended.
     ClosePanel,
+    /// A runtime menu's Upgrade…, Restart daemon… or Reinstall daemon…: the root asks its question.
+    Ask {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        kind: InstallKind,
+    },
+    /// A question confirmed: its own button was pressed, for the text it
+    /// showed. `asked` is what that text said, taken as the question was
+    /// built ([`asked`]), which the run is asked with.
+    Steps {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        kind: InstallKind,
+        asked: Asked,
+    },
+    /// The steps' `Try again`: the root asks the question of the run the
+    /// steps are of again. It runs nothing by itself.
+    TryAgain,
 }
 
 /// What the page disables things by: whether an operation runs, the
@@ -230,6 +277,8 @@ pub struct WorkspacesPage {
     busy: Busy,
     /// A row's check, while it is shown.
     panel: Option<Panel>,
+    /// A run's steps, while they are shown, in the place of a row's check.
+    steps: Option<StepsVm>,
     /// The panel's own focus, which it takes as it is shown.
     panel_focus: FocusHandle,
     /// The panel, scrolled into view as it is shown.
@@ -254,6 +303,7 @@ impl WorkspacesPage {
             remove_error: None,
             busy: Busy::default(),
             panel: None,
+            steps: None,
             panel_focus: cx.focus_handle(),
             panel_part: Part::new(window, cx),
             operation_error: None,
@@ -415,6 +465,7 @@ impl WorkspacesPage {
             // As a form just shown is: the first part the focus enters.
             self.reveal_shown_form = true;
         }
+        self.steps = None;
         self.panel = Some(Panel {
             target,
             title,
@@ -424,10 +475,114 @@ impl WorkspacesPage {
         cx.notify();
     }
 
+    /// The steps, in the panel; they take the place of another panel and stay until Close.
+    ///
+    /// Shown where none were, or as a run begins again (steps that have not
+    /// ended over ones that had), the panel is scrolled into view as it
+    /// takes the focus.
+    pub fn show_steps(&mut self, vm: StepsVm, cx: &mut Context<Self>) {
+        let new = self
+            .steps
+            .as_ref()
+            .is_none_or(|shown| shown.ended && !vm.ended);
+        if new {
+            // As a form just shown is: the first part the focus enters.
+            self.reveal_shown_form = true;
+        }
+        self.panel = None;
+        self.steps = Some(vm);
+        cx.notify();
+    }
+
+    /// Asks `confirm_texts(kind, .., context)`'s question for the runtime `runtime` of Workspace
+    /// `workspace` as the cards last given hold it (`views::question::ask`: Cancel focused, Enter
+    /// is Cancel, the confirm button the only way on), then says PageEvent::Steps with
+    /// `Unanswered::Proceed` when `context.unanswered`, else `Refuse`. A runtime no longer listed
+    /// asks nothing.
+    ///
+    /// The question's title, text and button are [`confirm_texts`]' and
+    /// nothing else, and what [`PageEvent::Steps`] carries is [`asked`] of
+    /// the same `context`, taken here, as the question is built: what a run
+    /// is asked with is what its question said. The event is said once the
+    /// question has closed, and the panel then takes the focus. Nothing but
+    /// the question's own button says it. A runtime on this computer asks
+    /// nothing either.
+    pub fn ask_steps(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        kind: InstallKind,
+        context: QuestionContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listed = self
+            .rows
+            .iter()
+            .filter(|row| &row.id == workspace)
+            .flat_map(|row| &row.runtimes)
+            .find_map(|row| {
+                let listed = row.runtime.as_ref().filter(|it| &it.id == runtime)?;
+                match &listed.place {
+                    Place::Ssh(ssh) => Some((row.shown.clone(), ssh.clone())),
+                    Place::ThisComputer => None,
+                }
+            });
+        let Some((name, ssh)) = listed else {
+            tracing::debug!(workspace = %workspace, "no runtime on another machine to ask about");
+            return;
+        };
+        tracing::debug!(workspace = %workspace, ?kind, "asking before a runtime's daemon is changed");
+        let (title, text, button) = confirm_texts(kind, &name, &ssh, &context);
+        let said = asked(kind, &context);
+        let page = cx.entity().downgrade();
+        let (workspace, runtime) = (workspace.clone(), runtime.clone());
+        question::ask(
+            Question {
+                title_id: DAEMON_QUESTION_TITLE_ID,
+                title: SharedString::from(title),
+                description_id: DAEMON_QUESTION_TEXT_ID,
+                description: SharedString::from(text),
+                cancel_id: DAEMON_QUESTION_CANCEL_ID,
+                confirm_id: DAEMON_QUESTION_CONFIRM_ID,
+                confirm: SharedString::from(button),
+            },
+            move |window, cx| {
+                let event = PageEvent::Steps {
+                    workspace: workspace.clone(),
+                    runtime: runtime.clone(),
+                    kind,
+                    asked: said,
+                };
+                let page = page.clone();
+                // Once the question has closed: what the root then shows,
+                // or asks, comes after it.
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |_, cx| {
+                        tracing::debug!(?kind, "a question was confirmed, on the start page");
+                        cx.emit(event);
+                    });
+                    // After the root has shown the steps, which the page's
+                    // event reaches first; never over a question the root
+                    // asked instead, whose Cancel keeps the focus.
+                    window.defer(cx, move |window, cx| {
+                        if window.has_active_dialog(cx) {
+                            return;
+                        }
+                        let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
+                    });
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Takes the panel away. When the focus was in it, the root gives it to
     /// the page (its focus-lost guard).
     pub fn close_panel(&mut self, cx: &mut Context<Self>) {
-        if self.panel.take().is_some() {
+        let steps = self.steps.take().is_some();
+        if self.panel.take().is_some() || steps {
             tracing::debug!("closing the start page's panel");
             cx.notify();
         }
@@ -452,9 +607,26 @@ impl WorkspacesPage {
         cx.emit(PageEvent::Check(target));
     }
 
+    /// An item of a runtime's menu that changes its daemon: the page says
+    /// [`PageEvent::Ask`], and asks nothing itself.
+    fn ask(
+        &mut self,
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        kind: InstallKind,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::debug!(workspace = %workspace, ?kind, "a runtime's daemon, from the start page");
+        cx.emit(PageEvent::Ask {
+            workspace,
+            runtime,
+            kind,
+        });
+    }
+
     /// The panel takes the focus, when it is shown.
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.is_some() {
+        if self.panel.is_some() || self.steps.is_some() {
             self.panel_focus.focus(window, cx);
         }
     }
@@ -558,6 +730,9 @@ impl WorkspacesPage {
     fn card(&self, row: &WorkspaceRowVm, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (foreground, muted) = (theme.foreground, theme.muted_foreground);
+        // While a run holds the machine and folder its runtime may reach:
+        // `Back to it`, on the open one, opens nothing and stays.
+        let held = !row.is_open && self.busy.held.contains(&row.id);
         let open = row.open_label.map(|label| {
             let id = row.id.clone();
             Button::new(workspace_open_id(&row.id))
@@ -565,6 +740,7 @@ impl WorkspacesPage {
                 // Named with its Workspace: "Open" alone is on every card.
                 .accessibility_label(format!("{label} {}", row.name))
                 .small()
+                .disabled(held)
                 .when(row.is_open, |button| button.outline())
                 .when(!row.is_open, |button| button.primary())
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -633,10 +809,10 @@ impl WorkspacesPage {
         let note = runtime
             .note
             .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
-        let running = self.busy.running;
+        let off = (self.busy.running, self.busy.runs_elsewhere);
         let menu = runtime
             .menu
-            .map(|_| runtime_menu_button(row, runtime, foreground, running, cx));
+            .map(|_| runtime_menu_button(row, runtime, foreground, off, cx));
         h_flex()
             .id(runtime_row_id(&row.id, runtime.index))
             .test_support()
@@ -728,12 +904,13 @@ fn workspace_menu_items(
 
 /// The button that opens the menu of `runtime`, of `row`'s Workspace, whose
 /// `Edit…` opens the runtime's Edit form after the menu has closed;
-/// `running` whether an operation runs.
+/// `off` whether an operation runs, and whether another app process holds
+/// the app home.
 fn runtime_menu_button(
     row: &WorkspaceRowVm,
     runtime: &RuntimeRowVm,
     foreground: Hsla,
-    running: bool,
+    off: (bool, bool),
     cx: &Context<WorkspacesPage>,
 ) -> impl IntoElement {
     let page = cx.entity().downgrade();
@@ -745,7 +922,7 @@ fn runtime_menu_button(
         .accessibility_label(runtime_menu_label(&runtime.shown, &row.name))
         // At the row's right end: the menu opens to the left.
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            runtime_menu_items(menu, &workspace, &runtime, running, &page)
+            runtime_menu_items(menu, &workspace, &runtime, off, &page)
         })
 }
 
@@ -754,12 +931,16 @@ fn runtime_menu_button(
 /// another machine, after a separator: while an operation runs (`running`)
 /// the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
 /// it, which shows the check in the panel and gives it the focus once the
-/// menu has closed.
+/// menu has closed; then `Upgrade…`, `Restart daemon…` and `Reinstall
+/// daemon…`, each of which says [`PageEvent::Ask`] once the menu has
+/// closed, disabled while an operation runs, and, in an app process that
+/// does not hold the app home's lock (`elsewhere`), disabled under the line
+/// [`RUNS_ELSEWHERE_TEXT`], which follows `Check the machine`.
 fn runtime_menu_items(
     mut menu: PopupMenu,
     workspace: &WorkspaceId,
     runtime: &RuntimeRowVm,
-    running: bool,
+    (running, elsewhere): (bool, bool),
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
     let Some(items) = runtime.menu else {
@@ -768,12 +949,16 @@ fn runtime_menu_items(
     if let Some(reason) = items.reason {
         menu = menu.label(reason);
     }
-    let checked = runtime.runtime.as_ref().map(|it| CheckTarget::Listed {
-        workspace: workspace.clone(),
-        runtime: it.id.clone(),
+    let checked = runtime.runtime.as_ref().map(|it| {
+        let target = CheckTarget::Listed {
+            workspace: workspace.clone(),
+            runtime: it.id.clone(),
+        };
+        (target, it.id.clone())
     });
     let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
     let check_page = page.clone();
+    let asks = (page.clone(), workspace.clone());
     menu = menu.item(
         PopupMenuItem::new(EDIT_LABEL)
             .disabled(!items.edit)
@@ -786,28 +971,50 @@ fn runtime_menu_items(
                 });
             }),
     );
-    let Some(target) = checked.filter(|_| items.daemon) else {
+    let Some((target, id)) = checked.filter(|_| items.daemon) else {
         return menu;
     };
     menu = menu.separator();
     if running {
         menu = menu.label(ONE_OPERATION_TEXT);
     }
-    menu.item(
-        PopupMenuItem::new(CHECK_LABEL)
-            .disabled(running)
-            .on_click(move |_, window, cx| {
-                let (page, target) = (check_page.clone(), target.clone());
+    menu = menu.item(PopupMenuItem::new(CHECK_LABEL).disabled(running).on_click(
+        move |_, window, cx| {
+            let (page, target) = (check_page.clone(), target.clone());
+            window.defer(cx, move |window, cx| {
+                let _ = page.update(cx, |page, cx| page.ask_check(target, cx));
+                // After the root has shown the panel, which the page's
+                // event reaches first.
                 window.defer(cx, move |window, cx| {
-                    let _ = page.update(cx, |page, cx| page.ask_check(target, cx));
-                    // After the root has shown the panel, which the page's
-                    // event reaches first.
-                    window.defer(cx, move |window, cx| {
-                        let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
-                    });
+                    let _ = page.update(cx, |page, cx| page.focus_panel(window, cx));
                 });
-            }),
-    )
+            });
+        },
+    ));
+    if elsewhere {
+        menu = menu.label(RUNS_ELSEWHERE_TEXT);
+    }
+    let (page, workspace) = asks;
+    for (label, kind) in [
+        (UPGRADE_LABEL, InstallKind::Upgrade),
+        (RESTART_LABEL, InstallKind::Restart),
+        (REINSTALL_LABEL, InstallKind::Reinstall),
+    ] {
+        let (page, workspace, id) = (page.clone(), workspace.clone(), id.clone());
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .disabled(running || elsewhere)
+                .on_click(move |_, window, cx| {
+                    let (page, workspace, id) = (page.clone(), workspace.clone(), id.clone());
+                    // Once the menu has closed and handed the focus back:
+                    // the question keeps the focus it takes.
+                    window.defer(cx, move |_, cx| {
+                        let _ = page.update(cx, |page, cx| page.ask(workspace, id, kind, cx));
+                    });
+                }),
+        );
+    }
+    menu
 }
 
 impl Focusable for WorkspacesPage {
@@ -863,6 +1070,10 @@ impl Render for WorkspacesPage {
         let panel = self.panel.as_ref().map(|panel| {
             self.panel_part
                 .wrap(panel.render(&self.panel_focus, running, now, cx))
+        });
+        let steps = self.steps.as_ref().map(|vm| {
+            self.panel_part
+                .wrap(steps::steps_panel(vm, &self.panel_focus, running, now, cx))
         });
         // The form takes the button's place while it is open.
         let new_workspace = self.form.is_none().then(|| {
@@ -926,6 +1137,7 @@ impl Render for WorkspacesPage {
                     .children(notice)
                     .children(form)
                     .children(panel)
+                    .children(steps)
                     .children(remove_error)
                     .children(operation_error)
                     .child(

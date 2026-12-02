@@ -1549,3 +1549,91 @@ fn the_module_is_pure_and_logs_nothing() {
         assert!(!code.contains(word), "install_vm's code names {word}");
     }
 }
+
+#[test]
+fn a_run_that_ended_without_an_answer_says_no_more_than_is_known() {
+    let with = bundles();
+    let context = context(false, &with);
+    let t = Instant::now();
+    const NO_ANSWER: &str = "The steps on build box ended without an answer.";
+    const NOTHING_CHANGED: &str = "Nothing was changed on build box.";
+    const NOT_KNOWN: &str = "What runs on build box now is not known. Check the machine, on this \
+                             runtime's row, says what is there.";
+    let check = || machine_check(DaemonFound::Found(older()), Some(info()));
+    // The steps of `kind` after `events`, their work then gone: the row of
+    // `step` reads failed, and every other row as it was.
+    let gone = |kind: InstallKind, events: &[InstallEvent], step: &str| {
+        let before = told(kind, &context, events, t);
+        let mut vm = before.clone();
+        vm.ended_without_answer(&context, kind);
+        assert!(vm.ended && vm.try_again && !vm.cancel);
+        for (was, is) in before.rows.iter().zip(&vm.rows) {
+            if is.label == step {
+                assert_eq!(is.state, failed(NO_ANSWER));
+            } else {
+                assert_eq!(was, is);
+            }
+        }
+        vm.ending
+    };
+
+    // Before anything was told, and while SSH or the check ran: only what
+    // reads the machine had run.
+    assert_eq!(
+        gone(Upgrade, &[], SSH_STEP).as_deref(),
+        Some(NOTHING_CHANGED)
+    );
+    assert_eq!(
+        gone(Upgrade, &[Running(Ssh)], SSH_STEP).as_deref(),
+        Some(NOTHING_CHANGED)
+    );
+    assert_eq!(
+        gone(
+            Restart,
+            &[Running(Ssh), Done(Ssh, StepNote::None), Running(Check)],
+            CHECK_LABEL
+        )
+        .as_deref(),
+        Some(NOTHING_CHANGED)
+    );
+
+    // While the copy ran: nothing was stopped or replaced, and a part of
+    // the copy may be left. The same once the check is done and the copy
+    // not yet told.
+    let mut copying = checked(check());
+    let left = gone(Upgrade, &copying, COPY_STEP);
+    assert_eq!(
+        left.as_deref(),
+        Some(
+            "Nothing was stopped or replaced on build box. A part of the copy may be left in \
+             the daemon's folder there; the next copy tries to remove it first."
+        )
+    );
+    copying.push(Running(Copy));
+    assert_eq!(gone(Upgrade, &copying, COPY_STEP), left);
+
+    // While the start ran, after a copy or of a restart: what runs there
+    // now is not known, whatever ran at the check.
+    copying.extend([
+        Done(Copy, StepNote::Copied { bytes: 48_000_000 }),
+        Running(Start),
+    ]);
+    assert_eq!(
+        gone(Upgrade, &copying, START_STEP).as_deref(),
+        Some(NOT_KNOWN)
+    );
+    let mut restarting = checked(check());
+    restarting.push(Running(Start));
+    assert_eq!(
+        gone(Restart, &restarting, START_STEP).as_deref(),
+        Some(NOT_KNOWN)
+    );
+
+    // Every step told done, and the run's own answer never came: the start
+    // reads so, and nothing is claimed of what runs there.
+    restarting.push(Done(Start, StepNote::Started(info())));
+    assert_eq!(
+        gone(Restart, &restarting, START_STEP).as_deref(),
+        Some(NOT_KNOWN)
+    );
+}
