@@ -30,6 +30,7 @@ pub use mise::{
     MISE_DOWNLOAD_BASE, MISE_PLACE, MISE_RELEASES, MISE_VERSION,
 };
 pub use runtime::{CallError, LoadError, PluginRuntime};
+pub use secrets::NO_AUTO_INSTALL;
 pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
     NOTHING_CONFIGURED, NOT_RESOLVED,

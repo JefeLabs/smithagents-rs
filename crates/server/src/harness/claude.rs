@@ -7,11 +7,13 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::{ProgramSignIn, SignInRules, CLAUDE_CODE_SIGN_IN};
 use tokio::process::{Child, Command};
 
 use super::claude_parser::parse_events;
@@ -22,6 +24,20 @@ use super::{
 };
 use crate::child_env::set_agent_env_from;
 use crate::secrets::AgentEnv;
+
+/// Claude Code's sign-in rule alone, from the built constant: the set the
+/// harness builds its environment with until the manifests' rules are
+/// handed to it.
+fn claude_code_rules() -> &'static SignInRules {
+    static RULES: OnceLock<SignInRules> = OnceLock::new();
+    RULES.get_or_init(|| {
+        SignInRules::new(vec![ProgramSignIn::from_rule(
+            AgentProgram::ClaudeCode,
+            &CLAUDE_CODE_SIGN_IN,
+        )])
+        .expect("one rule shares no name with itself")
+    })
+}
 
 /// What the runner's messages and log lines call Claude Code
 /// (`claude exited with …`).
@@ -224,7 +240,14 @@ impl ClaudeCodeHarness {
         snapshot: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Command {
         let mut cmd = run::command(&self.bin, args, cwd);
-        set_agent_env_from(&mut cmd, snapshot, env, &CLAUDE_CODE_SIGN_IN);
+        set_agent_env_from(
+            &mut cmd,
+            snapshot,
+            env,
+            AgentProgram::ClaudeCode,
+            claude_code_rules(),
+            &[],
+        );
         cmd
     }
 
@@ -562,6 +585,7 @@ mod tests {
         let want: HashMap<&OsStr, Option<&OsStr>> = [
             ("PATH", "/usr/bin"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+            crate::child_env::NO_MISE_INSTALL_ON_RUN,
         ]
         .into_iter()
         .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))

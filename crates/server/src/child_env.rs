@@ -6,10 +6,15 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::time::Duration;
 
-use smithagents_core::secrets::{assigns_sign_in, SignInRule};
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::SignInRules;
 use tokio::process::Command;
 
 use crate::secrets::AgentEnv;
+
+/// Set last on every agent program's process: a program that is a mise shim
+/// never installs. The plugin host's own pair, so the two cannot differ.
+pub(crate) const NO_MISE_INSTALL_ON_RUN: (&str, &str) = smithagents_plugin_host::NO_AUTO_INSTALL;
 
 /// The longest a process group that was asked to stop ([`GroupKiller::stop`])
 /// gets before it is killed: enough for git to remove its lock files and for
@@ -45,27 +50,39 @@ pub(crate) fn remove_plugin_secrets(cmd: &mut Command) -> &mut Command {
 /// 1. every variable of `snapshot`, but those that start with
 ///    `SMITHAGENTS_SECRET_` (an agent never needs a plugin's secret; the
 ///    daemon's other `SMITHAGENTS_*` variables, such as `SMITHAGENTS_HOME`,
-///    stay), and, when `given` names one that [`assigns_sign_in`] under
-///    `rule`, those of `rule.variables`: the sign-in `given` assigns is then
-///    the only one the process has. `rule.folder` stays unless named;
+///    stay), and, when `given` names one that `program`'s rule assigns, those
+///    of that rule's `variables`: the sign-in `given` assigns is then the
+///    only one the process has. The rule's `folder` stays unless named. A
+///    variable that is another program's stays too (an agent may run
+///    another program as a tool);
 /// 2. each variable of `given`, set to its value, replacing an inherited
-///    one of the same name.
+///    one of the same name, except one that `rules` give to another
+///    program: another program's sign-in never reaches this one;
+/// 3. `fixed`, the variables the daemon sets for this program (its
+///    binding's), which win over `given`;
+/// 4. [`NO_MISE_INSTALL_ON_RUN`], which wins over everything.
 ///
-/// Names are compared byte for byte. A variable of `snapshot` that is not
-/// UTF-8 is carried as it is. Each name comes once, sorted.
+/// A program with no rule in `rules` assigns nothing and drops nothing of
+/// its own. Names are compared byte for byte. A variable of `snapshot` that
+/// is not UTF-8 is carried as it is. Each name comes once, sorted.
 ///
-/// It knows no agent program: the harness of the agent's program passes
-/// that program's rule. This is the one place that takes the text of a
-/// value of `given` (`Secret::expose`); it goes only into what this returns.
+/// This is the one place that takes the text of a value of `given`
+/// (`Secret::expose`); it goes only into what this returns.
 pub(crate) fn agent_process_env(
     snapshot: impl IntoIterator<Item = (OsString, OsString)>,
     given: &AgentEnv,
-    rule: &SignInRule,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
 ) -> Vec<(OsString, OsString)> {
-    let assigned = given.names().any(|name| assigns_sign_in(rule, name));
+    let own = rules.rule(program);
+    let assigned = own.is_some_and(|rule| given.names().any(|name| rule.assigns(name)));
     let signs_in = |name: &OsString| {
-        let name = name.as_encoded_bytes();
-        rule.variables.iter().any(|v| v.as_bytes() == name)
+        own.is_some_and(|rule| {
+            rule.variables
+                .iter()
+                .any(|v| v.as_bytes() == name.as_encoded_bytes())
+        })
     };
     let mut env: BTreeMap<OsString, OsString> = snapshot
         .into_iter()
@@ -77,18 +94,27 @@ pub(crate) fn agent_process_env(
     env.extend(
         given
             .iter()
+            .filter(|(name, _)| rules.program_of(name).is_none_or(|owner| owner == program))
             .map(|(name, value)| (OsString::from(name), OsString::from(value.expose()))),
     );
+    env.extend(
+        fixed
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+    );
+    let (name, value) = NO_MISE_INSTALL_ON_RUN;
+    env.insert(OsString::from(name), OsString::from(value));
     env.into_iter().collect()
 }
 
 /// Gives `cmd` an agent's environment: `env_clear`, then
-/// [`agent_process_env`]`(std::env::vars_os(), given, rule)`, one `env` per
-/// variable (see [`set_agent_env_from`]).
+/// [`agent_process_env`]`(std::env::vars_os(), given, program, rules, fixed)`,
+/// one `env` per variable (see [`set_agent_env_from`]).
 ///
 /// For any process of an agent program, a turn or not: the caller passes
-/// that program's rule. Never put `cmd` in a log line or a message: its
-/// `Debug` shows the values.
+/// that program, the rules of the programs and its binding's `fixed`
+/// variables. Never put `cmd` in a log line or a message: its `Debug` shows
+/// the values.
 #[cfg_attr(
     not(test),
     expect(
@@ -100,9 +126,11 @@ pub(crate) fn agent_process_env(
 pub(crate) fn set_agent_env<'c>(
     cmd: &'c mut Command,
     given: &AgentEnv,
-    rule: &SignInRule,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
 ) -> &'c mut Command {
-    set_agent_env_from(cmd, std::env::vars_os(), given, rule)
+    set_agent_env_from(cmd, std::env::vars_os(), given, program, rules, fixed)
 }
 
 /// [`set_agent_env`] from `snapshot`, the daemon's environment as the
@@ -114,10 +142,12 @@ pub(crate) fn set_agent_env_from<'c>(
     cmd: &'c mut Command,
     snapshot: impl IntoIterator<Item = (OsString, OsString)>,
     given: &AgentEnv,
-    rule: &SignInRule,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
 ) -> &'c mut Command {
     cmd.env_clear();
-    for (name, value) in agent_process_env(snapshot, given, rule) {
+    for (name, value) in agent_process_env(snapshot, given, program, rules, fixed) {
         cmd.env(name, value);
     }
     cmd
@@ -214,7 +244,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use smithagents_core::secrets::{
-        SignInRule, CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES,
+        ProgramSignIn, SignInRule, CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES,
     };
     use smithagents_plugin_host::Secret;
 
@@ -238,17 +268,150 @@ mod tests {
         )
     }
 
-    /// What the process is given, by name; a name given twice would fail.
+    /// A set of rules of the test's own: `(program, variables, folder)`.
+    fn rules(rules: &[(AgentProgram, &[&str], Option<&str>)]) -> SignInRules {
+        SignInRules::new(
+            rules
+                .iter()
+                .map(|&(program, variables, folder)| ProgramSignIn {
+                    program,
+                    variables: variables.iter().map(|v| (*v).to_owned()).collect(),
+                    folder: folder.map(str::to_owned),
+                })
+                .collect(),
+        )
+        .expect("the test's rules share no name")
+    }
+
+    /// What the process of `program` is given, by name; a name given twice
+    /// would fail.
+    fn built_for(
+        snapshot: Vec<(OsString, OsString)>,
+        given: &AgentEnv,
+        program: AgentProgram,
+        rules: &SignInRules,
+        fixed: &[(String, String)],
+    ) -> HashMap<OsString, OsString> {
+        let vars = agent_process_env(snapshot, given, program, rules, fixed);
+        let count = vars.len();
+        let env: HashMap<_, _> = vars.into_iter().collect();
+        assert_eq!(env.len(), count, "a name is given once");
+        env
+    }
+
+    /// [`built_for`] Claude Code, whose rule alone is `rule`, with nothing
+    /// fixed.
     fn built(
         snapshot: Vec<(OsString, OsString)>,
         given: &AgentEnv,
         rule: &SignInRule,
     ) -> HashMap<OsString, OsString> {
-        let vars = agent_process_env(snapshot, given, rule);
-        let count = vars.len();
-        let env: HashMap<_, _> = vars.into_iter().collect();
-        assert_eq!(env.len(), count, "a name is given once");
-        env
+        let rules = rules(&[(AgentProgram::ClaudeCode, rule.variables, rule.folder)]);
+        built_for(snapshot, given, AgentProgram::ClaudeCode, &rules, &[])
+    }
+
+    fn three() -> SignInRules {
+        rules(&[
+            (
+                AgentProgram::ClaudeCode,
+                &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+                Some("CLAUDE_CONFIG_DIR"),
+            ),
+            (AgentProgram::Agy, &["GEMINI_API_KEY"], None),
+            (
+                AgentProgram::Codex,
+                &["CODEX_API_KEY", "OPENAI_API_KEY"],
+                Some("CODEX_HOME"),
+            ),
+        ])
+    }
+
+    #[test]
+    fn each_program_s_assigned_sign_in_reaches_its_own_agents_only() {
+        let daemon = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("OPENAI_API_KEY", "inherited-5ecret"),
+            ("ANTHROPIC_API_KEY", "inherited-5ecret"),
+        ]);
+        let given = given(&[
+            ("CLAUDE_CODE_OAUTH_TOKEN", "claude-5ecret"),
+            ("CODEX_API_KEY", "codex-5ecret"),
+            ("GH_TOKEN", "gh-5ecret"),
+        ]);
+        let claude = built_for(
+            daemon.clone(),
+            &given,
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert_eq!(
+            value(&claude, "CLAUDE_CODE_OAUTH_TOKEN"),
+            Some("claude-5ecret")
+        );
+        assert_eq!(
+            value(&claude, "CODEX_API_KEY"),
+            None,
+            "another program's assigned variable"
+        );
+        assert_eq!(value(&claude, "GH_TOKEN"), Some("gh-5ecret"));
+        assert_eq!(
+            value(&claude, "ANTHROPIC_API_KEY"),
+            None,
+            "its own inherited sign-in, assigned away"
+        );
+        assert_eq!(
+            value(&claude, "OPENAI_API_KEY"),
+            Some("inherited-5ecret"),
+            "another's inherited one stays"
+        );
+        let codex = built_for(daemon.clone(), &given, AgentProgram::Codex, &three(), &[]);
+        assert_eq!(value(&codex, "CODEX_API_KEY"), Some("codex-5ecret"));
+        assert_eq!(value(&codex, "CLAUDE_CODE_OAUTH_TOKEN"), None);
+        assert_eq!(
+            value(&codex, "OPENAI_API_KEY"),
+            None,
+            "its own, assigned away"
+        );
+        let agy = built_for(daemon, &given, AgentProgram::Agy, &three(), &[]);
+        assert_eq!(
+            (
+                value(&agy, "CLAUDE_CODE_OAUTH_TOKEN"),
+                value(&agy, "CODEX_API_KEY")
+            ),
+            (None, None)
+        );
+        assert_eq!(value(&agy, "GH_TOKEN"), Some("gh-5ecret"));
+    }
+
+    #[test]
+    fn the_daemon_s_own_variables_are_set_last() {
+        let given = given(&[
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", "false"),
+            ("MISE_NOT_FOUND_AUTO_INSTALL", "true"),
+        ]);
+        let fixed = [("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned())];
+        let env = built_for(
+            snapshot(&[("MISE_NOT_FOUND_AUTO_INSTALL", "true")]),
+            &given,
+            AgentProgram::Agy,
+            &three(),
+            &fixed,
+        );
+        assert_eq!(
+            value(&env, "AGY_CLI_DISABLE_AUTO_UPDATE"),
+            Some("true"),
+            "the binding's over [agent_env]"
+        );
+        assert_eq!(
+            value(&env, "MISE_NOT_FOUND_AUTO_INSTALL"),
+            Some("false"),
+            "over everything"
+        );
+        assert_eq!(
+            NO_MISE_INSTALL_ON_RUN,
+            ("MISE_NOT_FOUND_AUTO_INSTALL", "false")
+        );
     }
 
     fn value<'a>(env: &'a HashMap<OsString, OsString>, name: &str) -> Option<&'a str> {
@@ -314,7 +477,8 @@ mod tests {
                 "{kept}"
             );
         }
-        assert_eq!(env.len(), 8, "nothing else");
+        assert_eq!(value(&env, NO_MISE_INSTALL_ON_RUN.0), Some("false"));
+        assert_eq!(env.len(), 9, "nothing else");
 
         // No sign-in assigned: everything passes as it did, plugin secrets
         // aside.
@@ -335,7 +499,11 @@ mod tests {
             Some("inherited-5ecret")
         );
         assert_eq!(value(&env, "SMITHAGENTS_SECRET_X__TOKEN"), None);
-        assert_eq!(env.len(), DAEMON.len() - 1);
+        assert_eq!(
+            env.len(),
+            DAEMON.len(),
+            "the plugin secret gone, mise's variable added"
+        );
 
         // Named beside the sign-in, a variable of the rule is set again, to
         // the value given; the others of the rule stay gone.
@@ -382,6 +550,7 @@ mod tests {
         let want: HashMap<_, _> = snapshot(&DAEMON)
             .into_iter()
             .filter(|(k, _)| k != "SMITHAGENTS_SECRET_X__TOKEN")
+            .chain(snapshot(&[NO_MISE_INSTALL_ON_RUN]))
             .collect();
         assert_eq!(env, want);
     }
@@ -546,7 +715,13 @@ mod tests {
             &mut cmd,
             daemon,
             &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret")]),
-            &CLAUDE_CODE_SIGN_IN,
+            AgentProgram::ClaudeCode,
+            &rules(&[(
+                AgentProgram::ClaudeCode,
+                CLAUDE_CODE_SIGN_IN.variables,
+                CLAUDE_CODE_SIGN_IN.folder,
+            )]),
+            &[],
         );
         // Exactly this, each with its value: no plugin secret, none of the
         // rule's variables but the one given, and nothing set before (the
@@ -556,6 +731,7 @@ mod tests {
             ("SMITHAGENTS_HOME", "/path/to/sa"),
             ("A1_CHILD_ENV_ORDINARY", "ordinary"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+            NO_MISE_INSTALL_ON_RUN,
         ]
         .into_iter()
         .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
@@ -573,7 +749,9 @@ mod tests {
         set_agent_env(
             &mut cmd,
             &given(&[("A1_CHILD_ENV_GIVEN", "given-5ecret")]),
-            &CLAUDE_CODE_SIGN_IN,
+            AgentProgram::ClaudeCode,
+            &SignInRules::default(),
+            &[],
         );
         let envs = explicit(&cmd);
         assert!(

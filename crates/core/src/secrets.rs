@@ -9,6 +9,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::AgentProgram;
+
 /// Where a secret stands, as the last check or use found it. Kept in memory
 /// only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +253,69 @@ pub const CLAUDE_CODE_SIGN_IN: SignInRule = SignInRule {
 /// byte for byte, as variable names are.
 pub fn assigns_sign_in(rule: &SignInRule, name: &str) -> bool {
     rule.variables.contains(&name) || rule.folder == Some(name)
+}
+
+/// One agent program's sign-in rule, as its agent provider's manifest declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramSignIn {
+    pub program: AgentProgram,
+    pub variables: Vec<String>,
+    pub folder: Option<String>,
+}
+
+impl ProgramSignIn {
+    /// `program`'s rule from a constant [`SignInRule`].
+    pub fn from_rule(program: AgentProgram, rule: &SignInRule) -> ProgramSignIn {
+        ProgramSignIn {
+            program,
+            variables: rule.variables.iter().map(|v| (*v).to_owned()).collect(),
+            folder: rule.folder.map(str::to_owned),
+        }
+    }
+
+    /// Whether naming `name` in `[agent_env]` assigns this program a sign-in:
+    /// one of its variables, or its folder. Compared byte for byte.
+    pub fn assigns(&self, name: &str) -> bool {
+        self.variables.iter().any(|v| v == name) || self.folder.as_deref() == Some(name)
+    }
+}
+
+/// One rule per program a loaded agent provider provides; no name in two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignInRules {
+    rules: Vec<ProgramSignIn>,
+}
+
+impl SignInRules {
+    /// `Err` with the first name that is in two rules, or the adapter word of
+    /// a program that has two rules.
+    pub fn new(rules: Vec<ProgramSignIn>) -> Result<SignInRules, String> {
+        for (at, rule) in rules.iter().enumerate() {
+            for earlier in &rules[..at] {
+                if earlier.program == rule.program {
+                    return Err(rule.program.adapter().to_owned());
+                }
+                let names = rule.variables.iter().chain(rule.folder.as_ref());
+                if let Some(shared) = names.into_iter().find(|name| earlier.assigns(name)) {
+                    return Err(shared.clone());
+                }
+            }
+        }
+        Ok(SignInRules { rules })
+    }
+
+    /// `program`'s rule, if a provider of it declared one.
+    pub fn rule(&self, program: AgentProgram) -> Option<&ProgramSignIn> {
+        self.rules.iter().find(|r| r.program == program)
+    }
+
+    /// The program whose sign-in or folder variable `name` is.
+    pub fn program_of(&self, name: &str) -> Option<AgentProgram> {
+        self.rules
+            .iter()
+            .find(|r| r.assigns(name))
+            .map(|r| r.program)
+    }
 }
 
 #[cfg(test)]
@@ -550,5 +615,44 @@ mod tests {
         assert!(assigns_sign_in(&other, "OTHER_API_KEY"));
         assert!(!assigns_sign_in(&other, "CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!assigns_sign_in(&other, "CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn the_rules_of_the_programs_share_no_name() {
+        let claude = ProgramSignIn::from_rule(AgentProgram::ClaudeCode, &CLAUDE_CODE_SIGN_IN);
+        assert_eq!(
+            claude.variables,
+            CLAUDE_CODE_SIGN_IN_VARIABLES.map(String::from).to_vec()
+        );
+        assert!(claude.assigns("CLAUDE_CONFIG_DIR") && claude.assigns("ANTHROPIC_API_KEY"));
+        assert!(!claude.assigns("anthropic_api_key") && !claude.assigns("CODEX_API_KEY"));
+        let codex = ProgramSignIn {
+            program: AgentProgram::Codex,
+            variables: vec!["CODEX_API_KEY".into()],
+            folder: Some("CODEX_HOME".into()),
+        };
+        let rules = SignInRules::new(vec![claude.clone(), codex.clone()]).unwrap();
+        assert_eq!(rules.program_of("CODEX_HOME"), Some(AgentProgram::Codex));
+        assert_eq!(
+            rules.program_of("CLAUDE_CODE_OAUTH_TOKEN"),
+            Some(AgentProgram::ClaudeCode)
+        );
+        assert_eq!(
+            (rules.program_of("GH_TOKEN"), rules.rule(AgentProgram::Agy)),
+            (None, None)
+        );
+        let taken = ProgramSignIn {
+            program: AgentProgram::Agy,
+            variables: vec!["CODEX_HOME".into()],
+            folder: None,
+        };
+        assert_eq!(
+            SignInRules::new(vec![codex.clone(), taken]),
+            Err("CODEX_HOME".to_owned())
+        );
+        assert!(
+            SignInRules::new(vec![codex.clone(), codex]).is_err(),
+            "one rule per program"
+        );
     }
 }

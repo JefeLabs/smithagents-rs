@@ -1166,6 +1166,44 @@ async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secre
 }
 
 #[tokio::test]
+async fn the_agent_program_is_told_that_mise_installs_nothing() {
+    let records = tempfile::tempdir().unwrap();
+    let values = records.path().join("values");
+    let (env, _stdin, _files) = structured_env(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_ENV_VALUES", "MISE_NOT_FOUND_AUTO_INSTALL"),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.to_str().unwrap()),
+    ]);
+    let mut r = req(env.dir.path(), None);
+    r.env = AgentEnv::new(vec![(
+        "MISE_NOT_FOUND_AUTO_INSTALL".into(),
+        Secret::new("true"),
+    )]);
+    collect(&env, r).await;
+    assert_eq!(
+        std::fs::read_to_string(&values).unwrap(),
+        "MISE_NOT_FOUND_AUTO_INSTALL=false\n"
+    );
+    // A structured run: given nothing, then given `true` as the turn was.
+    for given in [None, Some("true")] {
+        std::fs::remove_file(&values).unwrap();
+        let mut s = sreq(env.dir.path(), "x", PATIENCE);
+        if let Some(value) = given {
+            s.env = AgentEnv::new(vec![(
+                "MISE_NOT_FOUND_AUTO_INSTALL".into(),
+                Secret::new(value),
+            )]);
+        }
+        env.harness.run_structured(s).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&values).unwrap(),
+            "MISE_NOT_FOUND_AUTO_INSTALL=false\n",
+            "{given:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_turn_gives_the_parser_s_events_of_each_line_in_order() {
     use smithagents_server::harness::claude_parser::parse_events;
     for fixture in [FIXTURE, TOOL_USE] {
@@ -1430,6 +1468,7 @@ async fn a_turn_and_a_structured_run_get_the_daemon_s_names_and_the_given_one_an
             "FAKE_CLAUDE_ARGS_FILE",
             "FAKE_CLAUDE_ENV_NAMES_FILE",
             "FAKE_CLAUDE_FIXTURE",
+            "MISE_NOT_FOUND_AUTO_INSTALL",
         ],
         &names,
         "a turn",
@@ -1447,6 +1486,7 @@ async fn a_turn_and_a_structured_run_get_the_daemon_s_names_and_the_given_one_an
             "FAKE_CLAUDE_ENV_NAMES_FILE",
             "FAKE_CLAUDE_STDIN_FILE",
             "FAKE_CLAUDE_STRUCTURED_FILE",
+            "MISE_NOT_FOUND_AUTO_INSTALL",
         ],
         &names,
         "a structured run",
