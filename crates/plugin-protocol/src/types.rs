@@ -477,7 +477,20 @@ pub trait Plugin: Send + Sync {
     /// order (contract 2), and says what came of the run. `responses` has
     /// one answer for each request handed to the service; the daemon stops
     /// at the first that is not 2xx, so after a refusal it is the last.
-    /// During this call the host allows only reads.
+    /// During this call the host allows only reads, and masks what it
+    /// added for the credential in each answer it hands on.
+    ///
+    /// It is not called when the daemon has no answer to give it for a
+    /// request it handed over: the request was answered with a redirect
+    /// (which is not followed), got no answer in time or over a connection
+    /// that broke, or was answered with more than the daemon reads. The
+    /// run then fails with the daemon's own sentence, which says that the
+    /// service may have acted on the request.
+    ///
+    /// Once every answer is 2xx the service accepted the plan: answer an
+    /// outcome, also for a 2xx status the plugin did not expect. An error
+    /// then would end the run `failed` after the write was done, which
+    /// invites sending it a second time.
     ///
     /// By default the plugin carries out no actions.
     ///

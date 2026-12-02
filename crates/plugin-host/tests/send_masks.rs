@@ -1,5 +1,7 @@
-//! The daemon's send masks what the host added for the credential in the
-//! answer, before anything is given it; a plugin's own call does not.
+//! Every answer the host hands on during an action is masked: the daemon's
+//! send masks what the host added for the credential in the answer, before
+//! anything is given it, and so does a plugin's own read while it plans an
+//! action or reads its answers. A sync's answer is handed on as it came.
 //!
 //! Nothing here leaves the machine: every request goes to a local axum
 //! server at `http://127.0.0.1:<port>` through `allow_insecure_loopback`.
@@ -32,6 +34,8 @@ const SHORT: &str = "7-bytes";
 const TINY: &str = "xyz";
 /// No header can carry it: it holds a line break.
 const NOT_A_HEADER: &str = "bad-5ecret\nvalue";
+/// A named header's value written with a scheme word of its own.
+const WITH_SCHEME: &str = "token sch-5ecret-value-5";
 
 const MANIFEST: &str = r#"
 id = "test-plug"
@@ -80,6 +84,11 @@ hosts = ["fixture.invalid"]
 key = "bad"
 label = "No header value"
 hosts = ["fixture.invalid"]
+
+[[secrets]]
+key = "scheme"
+label = "With a scheme word"
+hosts = ["fixture.invalid"]
 "#;
 
 fn services() -> Arc<HostServices> {
@@ -93,6 +102,7 @@ fn services() -> Arc<HostServices> {
         ("tiny", TINY),
         ("empty", ""),
         ("bad", NOT_A_HEADER),
+        ("scheme", WITH_SCHEME),
     ]
     .into_iter()
     .map(|(key, value)| (("test-plug".into(), key.into()), value.into()))
@@ -308,45 +318,170 @@ async fn the_send_masks_what_the_host_added_in_the_body_and_the_headers() {
 }
 
 #[tokio::test]
-async fn a_plugins_own_call_is_given_the_answer_as_it_came() {
-    let port = server().await.port;
+async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
+    let server = server().await;
+    let port = server.port;
     let services = services();
     let get = |auth| HttpRequest {
         method: HttpMethod::Get,
         body: None,
         ..post(port, "/echo", auth)
     };
+    let bearer = || Auth::Bearer {
+        secret: "token".into(),
+    };
+    let basic_auth = || Auth::Basic {
+        user_secret: "user".into(),
+        password_secret: "password".into(),
+    };
     let basic = format!("{USER}:{PASSWORD}");
     let basic = STANDARD.encode(basic);
-    for purpose in [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete] {
+
+    // A sync's answer, as it came: contract 1's read, byte for byte.
+    let call = services.begin_call(CallPurpose::Sync);
+    let answer = call.http(get(bearer())).await.unwrap();
+    assert_eq!(
+        answer.body,
+        body(&format!("Bearer {TOKEN}"), TOKEN, USER, PASSWORD)
+    );
+    assert_eq!(server.last("accept-encoding"), None);
+    let answer = call.http(get(basic_auth())).await.unwrap();
+    assert_eq!(
+        echoes(&answer),
+        (
+            Some(format!("Basic {basic}").as_str()),
+            Some(basic.as_str())
+        )
+    );
+
+    // A plan's and a completion's own read: masked as the send's answer
+    // is, asked for without an encoding, and never an encoded body.
+    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
         let call = services.begin_call(purpose);
-        let answer = call
-            .http(get(Auth::Bearer {
-                secret: "token".into(),
-            }))
-            .await
-            .unwrap();
+        let answer = call.http(get(bearer())).await.unwrap();
         assert_eq!(
-            answer.body,
-            body(&format!("Bearer {TOKEN}"), TOKEN, USER, PASSWORD),
+            server.last("accept-encoding").as_deref(),
+            Some(&b"identity"[..]),
             "{purpose:?}"
         );
-        let answer = call
-            .http(get(Auth::Basic {
-                user_secret: "user".into(),
-                password_secret: "password".into(),
-            }))
-            .await
-            .unwrap();
+        assert_eq!(
+            answer.body,
+            body("[secret]", "[secret]", USER, PASSWORD),
+            "{purpose:?}"
+        );
         assert_eq!(
             echoes(&answer),
-            (
-                Some(format!("Basic {basic}").as_str()),
-                Some(basic.as_str())
-            ),
+            (Some("[secret]"), Some("[secret]")),
+            "{purpose:?}"
+        );
+        let answer = call.http(get(basic_auth())).await.unwrap();
+        assert_eq!(
+            answer.body,
+            body("[secret]", "[secret]", "[secret]", "[secret]"),
+            "{purpose:?}"
+        );
+        assert_eq!(
+            echoes(&answer),
+            (Some("[secret]"), Some("[secret]")),
+            "{purpose:?}"
+        );
+        // A named header of three bytes: masked at any length.
+        let named = Auth::Header {
+            name: "X-Api-Key".into(),
+            secret: "tiny".into(),
+        };
+        let answer = call.http(get(named)).await.unwrap();
+        assert_eq!(
+            answer.body,
+            body("[secret]", "[secret]", USER, PASSWORD),
+            "{purpose:?}"
+        );
+        // An answer that says it is encoded: its headers, masked, no body.
+        let gzip = HttpRequest {
+            method: HttpMethod::Get,
+            body: None,
+            ..post(port, "/gzip", bearer())
+        };
+        let answer = call.http(gzip).await.unwrap();
+        assert!(answer.body.is_empty(), "{purpose:?}: {:?}", answer.body);
+        assert_eq!(
+            echoes(&answer),
+            (Some("[secret]"), Some("[secret]")),
             "{purpose:?}"
         );
     }
+}
+
+/// A named header whose secret is written with a scheme word of its own
+/// (`token <value>`): the value after its first blank is masked too.
+#[tokio::test]
+async fn a_named_headers_token_after_its_scheme_word_is_masked() {
+    let port = server().await.port;
+    let auth = Auth::Header {
+        name: "Authorization".into(),
+        secret: "scheme".into(),
+    };
+    let answer = services()
+        .begin_send()
+        .http(post(port, "/echo", auth))
+        .await
+        .unwrap();
+    // The server echoes the whole value and what follows its first blank.
+    assert_eq!(answer.body, body("[secret]", "[secret]", USER, PASSWORD));
+    assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
+}
+
+/// What a plan shows must be what is sent: a request of an action that
+/// sets the header its credential fills is refused, at the proposal and at
+/// the send, since the host's header would replace it. A sync's request is
+/// left as contract 1 had it: the host's header replaces the plugin's.
+#[tokio::test]
+async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
+    let server = server().await;
+    let services = services();
+    let named = || Auth::Header {
+        name: "X-Api-Key".into(),
+        secret: "api-key".into(),
+    };
+    let mut req = post(server.port, "/echo", named());
+    req.headers.push(("x-api-key".into(), "shown".into()));
+    let refused = denied("a request may not set the x-api-key header that its credential fills");
+    assert_eq!(services.check_request(&req), Err(refused.clone()));
+    assert_eq!(
+        services.begin_send().http(req.clone()).await,
+        Err(refused.clone())
+    );
+    let get = HttpRequest {
+        method: HttpMethod::Get,
+        body: None,
+        ..req
+    };
+    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
+        let call = services.begin_call(purpose);
+        assert_eq!(
+            call.http(get.clone()).await,
+            Err(refused.clone()),
+            "{purpose:?}"
+        );
+    }
+    assert_eq!(server.count(), 0);
+    // The same header beside another credential is the plan's own.
+    let mut other = post(
+        server.port,
+        "/echo",
+        Auth::Bearer {
+            secret: "token".into(),
+        },
+    );
+    other.headers.push(("X-Api-Key".into(), "shown".into()));
+    assert!(services.check_request(&other).is_ok());
+    // A sync: sent, with the host's value in the plugin's place.
+    let call = services.begin_call(CallPurpose::Sync);
+    assert_eq!(call.http(get).await.unwrap().status, 200);
+    assert_eq!(
+        server.last("x-api-key").as_deref(),
+        Some(API_KEY.as_bytes())
+    );
 }
 
 /// `req` with one header of the plan's own, `name: gzip`.
@@ -362,7 +497,7 @@ fn denied(reason: &str) -> HttpError {
 }
 
 #[tokio::test]
-async fn a_plans_own_accept_encoding_is_refused_in_the_send_and_nowhere_else() {
+async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_a_sync() {
     let server = server().await;
     let services = services();
     let bearer = || Auth::Bearer {
@@ -391,6 +526,19 @@ async fn a_plans_own_accept_encoding_is_refused_in_the_send_and_nowhere_else() {
     let refused = denied("auth may not set the accept-encoding header");
     assert_eq!(services.check_request(&req), Err(refused.clone()));
     assert_eq!(services.begin_send().http(req).await, Err(refused));
+    // A plan's and a completion's own read: refused as the send's is.
+    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
+        let get = HttpRequest {
+            method: HttpMethod::Get,
+            body: None,
+            ..with_header(post(server.port, "/echo", bearer()), "Accept-Encoding")
+        };
+        assert_eq!(
+            services.begin_call(purpose).http(get).await,
+            Err(denied("a plugin may not set the accept-encoding header")),
+            "{purpose:?}"
+        );
+    }
     assert_eq!(server.count(), 0);
 
     // A sync's request is sent as it was: its own encoding asked for.

@@ -723,10 +723,19 @@ struct Rewriting<'a> {
 }
 
 impl HostApi for Rewriting<'_> {
+    /// The plugin's own read, made at the fake. A request it could not
+    /// rewrite, and that is not at the fake already (a page's `next`
+    /// link, which the fake gives with its own address), would reach the
+    /// real API, which the manifest allows: it panics instead.
     fn http(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        if let Some(rest) = req.url.strip_prefix("https://api.github.com") {
-            req.url = format!("{}{rest}", self.base);
+        if let Some(rest) = req.url.strip_prefix("https://api.github.com/") {
+            req.url = format!("{}/{rest}", self.base);
         }
+        assert!(
+            req.url.starts_with(&format!("{}/", self.base)),
+            "a plugin's own request is not to the fake: {}",
+            req.url
+        );
         self.inner.http(req)
     }
 

@@ -1153,6 +1153,152 @@ fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
     assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
 }
 
+/// The rule "refused at the proposal and again at the send", held by a
+/// test at both layers: each request below is refused by `check_request`,
+/// which is asked as a plan is proposed, and by the daemon's send, with
+/// the same reason, under the default policy. No secret is resolved and
+/// the server sees no connection.
+#[tokio::test]
+async fn what_the_proposal_refuses_the_send_refuses_too() {
+    let server = TestServer::start().await;
+    let port = server.port;
+    // `nowhere` is declared with no host: a secret only a command is given.
+    let mut m = manifest();
+    let mut nowhere = m.secrets[0].clone();
+    nowhere.key = "nowhere".into();
+    nowhere.hosts.clear();
+    m.secrets.push(nowhere);
+    let asked = Arc::new(Counted::default());
+    let services = Arc::new(HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap());
+    let bearer = |secret: &str| {
+        Some(Auth::Bearer {
+            secret: secret.into(),
+        })
+    };
+    let post = || HttpRequest {
+        method: HttpMethod::Post,
+        url: "https://fixture.invalid/x".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(b"{}".to_vec()),
+        auth: bearer("api-key"),
+    };
+    assert!(services.check_request(&post()).is_ok());
+
+    let at_server = format!("https://127.0.0.1:{port}/x");
+    let plain = format!("http://127.0.0.1:{port}/x");
+    type Change<'a> = Box<dyn Fn(&mut HttpRequest) + 'a>;
+    let url = |to: &str| -> Change<'_> {
+        let to = to.to_owned();
+        Box::new(move |r| r.url = to.clone())
+    };
+    let header = |name: &'static str, value: &'static str| -> Change<'static> {
+        Box::new(move |r| r.headers.push((name.into(), value.into())))
+    };
+    let refused: Vec<(&str, Change<'_>, &str)> = vec![
+        (
+            "an undeclared host",
+            url("https://elsewhere.invalid/x"),
+            "host \"elsewhere.invalid\" is not declared in the plugin manifest",
+        ),
+        (
+            "http",
+            url("http://fixture.invalid/x"),
+            "only https URLs are allowed, not http",
+        ),
+        (
+            "http to the server's own address",
+            url(&plain),
+            "only https URLs are allowed, not http",
+        ),
+        (
+            "an IP literal",
+            url(&at_server),
+            "IP address hosts are not allowed",
+        ),
+        (
+            "an IP literal in another spelling",
+            url("https://2130706433/x"),
+            "IP address hosts are not allowed",
+        ),
+        (
+            "a user name",
+            url("https://someone@fixture.invalid/x"),
+            "a URL may not carry a user name or password",
+        ),
+        (
+            "a port",
+            url("https://fixture.invalid:8443/x"),
+            "port 8443 is not allowed; only 443",
+        ),
+        (
+            "Cookie",
+            header("Cookie", "session=1"),
+            "a plugin may not set the cookie header",
+        ),
+        (
+            "Host",
+            header("Host", "elsewhere.invalid"),
+            "a plugin may not set the host header",
+        ),
+        (
+            "Authorization",
+            header("Authorization", "Bearer plugin-made"),
+            "a plugin may not set the authorization header",
+        ),
+        (
+            "Content-Length",
+            header("Content-Length", "2"),
+            "a plugin may not set the content-length header",
+        ),
+        (
+            "an undeclared credential key",
+            Box::new(|r| r.auth = bearer("no-such-key")),
+            "secret \"no-such-key\" is not declared in the plugin manifest",
+        ),
+        (
+            "a key allowed nowhere",
+            Box::new(|r| r.auth = bearer("nowhere")),
+            "secret \"nowhere\" is not allowed in any request",
+        ),
+        (
+            "a key not allowed for the host",
+            Box::new(|r| r.auth = bearer("token")),
+            "secret \"token\" is not allowed for host \"other.invalid\"",
+        ),
+    ];
+    for (what, change, reason) in refused {
+        let mut req = post();
+        if what == "a key not allowed for the host" {
+            req.url = "https://other.invalid/x".into();
+        }
+        change(&mut req);
+        let want = Err(HttpError::Denied {
+            reason: reason.into(),
+        });
+        assert_eq!(
+            services.check_request(&req).map(|_| ()),
+            want,
+            "{what}: at the proposal"
+        );
+        assert_eq!(
+            services.begin_send().http(req).await.map(|_| ()),
+            want,
+            "{what}: at the send"
+        );
+    }
+    // The send only: a declared name whose every address is private. The
+    // proposal resolves nothing, so it cannot refuse it; the send does, as
+    // the name is resolved, before any connection.
+    let mut req = post();
+    req.url = "https://localhost/x".into();
+    req.auth = None;
+    assert!(services.check_request(&req).is_ok());
+    denied(services.begin_send().http(req).await, "resolves only to");
+
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
+    server.assert_untouched();
+}
+
 #[test]
 fn a_call_handle_shows_its_purpose_alone() {
     let call = services(loopback()).begin_call(CallPurpose::Plan);

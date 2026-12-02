@@ -193,11 +193,14 @@ fn accept_encoding(name: &HeaderName) -> bool {
 
 /// The headers no request checked by `rules` may carry, as a plugin's
 /// header or as the one `auth` fills: a method override in every call,
-/// since it would make the method checked or shown not the one done; and in
-/// the daemon's send, a path override and an `Accept-Encoding` too.
+/// since it would make the method checked or shown not the one done; in
+/// the daemon's send, a path override too; and in every request of an
+/// action ([`Rules::of_an_action`]: the send, and a plan's and a
+/// completion's own reads), an `Accept-Encoding`, which the host sets.
 fn overrides(name: &HeaderName, rules: Rules) -> bool {
     method_override(name)
-        || (rules == Rules::Send && (path_override(name) || accept_encoding(name)))
+        || (rules == Rules::Send && path_override(name))
+        || (rules.of_an_action() && accept_encoding(name))
 }
 
 /// Headers a plugin may not set itself: credentials (`Authorization`,

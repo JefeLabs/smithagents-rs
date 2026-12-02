@@ -266,7 +266,10 @@ pub enum CommandArg {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CommandOutput {
-    /// Not read.
+    /// Nothing is made of it: no message. The host reads it all the same,
+    /// to the end and within its bound for an action's output (256 KiB,
+    /// past which the command is killed and the run fails), since a
+    /// command whose output nobody reads would stall once its pipe filled.
     #[default]
     None,
     /// One JSON document, whose string `message`, if any, is shown.
