@@ -121,6 +121,10 @@ mod tests {
         for plugin in embedded_plugins() {
             assert_eq!(unguarded(&plugin.manifest), Vec::<String>::new());
         }
+        // workbrokr's is packed, not embedded: a command added to its
+        // manifest that the list lacks fails here too.
+        let workbrokr = Manifest::parse(smithagents_plugin_workbrokr::MANIFEST).unwrap();
+        assert_eq!(unguarded(&workbrokr), Vec::<String>::new());
         let manifest = |name: &str| {
             Manifest::parse(&format!(
                 r#"

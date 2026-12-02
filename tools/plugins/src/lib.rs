@@ -78,13 +78,13 @@ struct Spec {
     /// The plugin's crate directory, from the workspace root: the icon files
     /// its manifest names are copied from here.
     dir: &'static str,
-    /// The Cargo package that builds the entry file.
+    /// The Cargo package that builds the entry file; empty for `command`.
     package: &'static str,
     /// The package's library name: the entry file is `<lib>.wasm` for
     /// `wasm`, and the platform's library file name (`lib<lib>.dylib` on
-    /// macOS) for `dylib`.
+    /// macOS) for `dylib`; empty for `command`.
     lib: &'static str,
-    /// `Wasm` or `Dylib`.
+    /// `Wasm`, `Dylib` or `Command` (which builds nothing).
     host: HostMode,
     /// How the manifest is written.
     manifest: ManifestSource,
@@ -234,6 +234,18 @@ const PLUGINS: &[Spec] = &[
         manifest: ManifestSource::Source(include_str!("../../../plugins/github/plugin.toml")),
         fixture: false,
     },
+    // A plugin whose host is `command` has no code: nothing is built, and
+    // its folder holds its manifest alone.
+    Spec {
+        id: "workbrokr",
+        name: "workbrokr",
+        dir: "plugins/workbrokr",
+        package: "",
+        lib: "",
+        host: HostMode::Command,
+        manifest: ManifestSource::Source(include_str!("../../../plugins/workbrokr/plugin.toml")),
+        fixture: false,
+    },
 ];
 
 /// The workspace this tool was built in.
@@ -286,7 +298,8 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
     // What each plugin packs, read while the build is held.
     struct Built<'a> {
         spec: &'a Spec,
-        entry: String,
+        /// The entry file's name; none for a plugin with no code.
+        entry: Option<String>,
         mode: u32,
         manifest: String,
         parsed: Manifest,
@@ -305,26 +318,33 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
         let mut built = Vec::with_capacity(specs.len());
         for spec in specs {
             let (entry, out_dir, mode) = match spec.host {
+                // No code: no entry file, no library.
+                HostMode::Command => (None, build_dir(&root), FILE_MODE),
                 HostMode::Wasm => (
-                    format!("{}.wasm", spec.lib),
+                    Some(format!("{}.wasm", spec.lib)),
                     build_dir(&root).join(WASM_TARGET),
                     FILE_MODE,
                 ),
-                _ => (library_file(spec.lib), build_dir(&root), LIBRARY_MODE),
+                _ => (Some(library_file(spec.lib)), build_dir(&root), LIBRARY_MODE),
             };
-            let artifact = out_dir.join(profile(opts.release)).join(&entry);
-            let manifest = manifest_text(spec, &entry);
+            let manifest = manifest_text(spec, entry.as_deref());
             let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
                 id: spec.id.to_string(),
                 source,
             })?;
-            if parsed.entry.as_deref() != Some(entry.as_str()) {
+            if parsed.entry != entry {
                 return Err(PackError::Manifest {
                     id: spec.id.to_string(),
-                    source: ManifestError::BadEntry(entry),
+                    source: ManifestError::BadEntry(entry.unwrap_or_default()),
                 });
             }
-            let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
+            let bytes = match &entry {
+                Some(entry) => {
+                    let artifact = out_dir.join(profile(opts.release)).join(entry);
+                    fs::read(&artifact).map_err(io_at(&artifact))?
+                }
+                None => Vec::new(),
+            };
             built.push(Built {
                 spec,
                 entry,
@@ -344,7 +364,9 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
         // As for the plugins folder above: discovery refuses a plugin's
         // folder that others can write.
         keep_others_from_writing(&dir).map_err(io_at(&dir))?;
-        write_atomic(&dir.join(&b.entry), &b.bytes, b.mode)?;
+        if let Some(entry) = &b.entry {
+            write_atomic(&dir.join(entry), &b.bytes, b.mode)?;
+        }
         copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, b.mode)?;
         write_atomic(&dir.join("plugin.toml"), b.manifest.as_bytes(), FILE_MODE)?;
         ids.push(b.spec.id.to_string());
@@ -451,7 +473,17 @@ pub fn pack_library(crate_dir: &Path, lib: &str, out_dir: &Path) -> Result<PathB
     Ok(packed)
 }
 
-fn manifest_text(spec: &Spec, entry: &str) -> String {
+/// The manifest a plugin packs: `entry` is the file built for it, or none
+/// for a plugin with no code, whose source file is packed as it is.
+fn manifest_text(spec: &Spec, entry: Option<&str>) -> String {
+    let Some(entry) = entry else {
+        return match spec.manifest {
+            ManifestSource::Source(text) => text.to_string(),
+            ManifestSource::Generated(_) => {
+                unreachable!("a plugin with no code has a manifest of its own")
+            }
+        };
+    };
     match spec.manifest {
         ManifestSource::Generated(body) => format!(
             "id = \"{id}\"\nname = \"{name}\"\nversion = \"{version}\"\ncontract = {CONTRACT_VERSION}\nhost = \"{host}\"\nentry = \"{entry}\"\n{body}",
