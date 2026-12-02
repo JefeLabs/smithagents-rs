@@ -88,7 +88,7 @@ pub enum PageError {
     /// A line and a column are all a JSON error says here.
     #[error("the command's output is not JSON (line {line}, column {column})")]
     NotJson { line: usize, column: usize },
-    #[error("the page is not a JSON object with upserts, deletes, done and snapshot_complete, an optional next_cursor, and no other member")]
+    #[error("the page is not a JSON object with upserts, deletes, done and snapshot_complete, an optional next_cursor, and no other member, each member and each record of its type")]
     Shape,
     /// A fixed sentence per [`ContractError`], quoting no id, count or text
     /// from the page.
@@ -116,7 +116,7 @@ fn contract_sentence(error: &ContractError) -> &'static str {
         ContractError::FieldsNotObject(_) => "an item's fields is not an object",
         ContractError::TitleTooLong(_) => "an item's title is longer than 512 characters",
         ContractError::UrlTooLong(_) => "an item's url is longer than 4 KiB",
-        ContractError::BadUrl(_) => "an item's url is not an absolute http or https URL",
+        ContractError::BadUrl(_) => "an item's url is not an absolute http or https URL with a host, without spaces or control characters",
         ContractError::VersionTooLong(_) => "an item's version is longer than 4 KiB",
         ContractError::DuplicateId(_) => "an id is repeated in the page",
         ContractError::EmptyId => "an item has an empty id",

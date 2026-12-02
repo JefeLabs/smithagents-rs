@@ -62,6 +62,15 @@ fn every_way_a_page_can_be_wrong_has_a_sentence_that_quotes_nothing_it_printed()
             PageError::NotJson { line: 1, column: 1 },
         ),
         (b"[]".to_vec(), PageError::Shape),
+        // A record that is not an object.
+        (
+            OK.replace(
+                r#""upserts":[{"id":"e1","title":"checkout","url":null,"updated_at":"2026-12-01T10:00:00Z","version":"v1","fields":{"area":"checkout"}}]"#,
+                r#""upserts":[7]"#,
+            )
+            .into_bytes(),
+            PageError::Shape,
+        ),
         (
             OK.replace("\"done\":false", "\"done\":\"no\"").into_bytes(),
             PageError::Shape,
@@ -121,7 +130,7 @@ fn each_sentence_is_the_one_the_brief_gives() {
     );
     assert_eq!(
         PageError::Shape.to_string(),
-        "the page is not a JSON object with upserts, deletes, done and snapshot_complete, an optional next_cursor, and no other member"
+        "the page is not a JSON object with upserts, deletes, done and snapshot_complete, an optional next_cursor, and no other member, each member and each record of its type"
     );
     assert_eq!(
         PageError::Contract("x").to_string(),
@@ -189,7 +198,7 @@ fn every_contract_error_a_page_can_meet_has_a_fixed_sentence_naming_no_id_or_cou
         ),
         (
             page_of(&[item("zq9", "t", "\"ftp://example.com/x\"", "{}")]),
-            "an item's url is not an absolute http or https URL",
+            "an item's url is not an absolute http or https URL with a host, without spaces or control characters",
         ),
         (
             page_of(&[
@@ -281,6 +290,9 @@ args = ["sync", ["--cursor", "{cursor}"]]
         .command
         .clone()
         .unwrap();
+    // `""` is left out on purpose: `args_for` takes an empty cursor as none
+    // and drops its group (it is `Ok`), while `is_usable_cursor("")` is false
+    // because a page may not carry an empty `next_cursor` (ruled).
     for cursor in ["p2", "-p2", "a\nb", "a\0b", "a\u{2028}b", " ", "é"] {
         let given = c.args_for(Some(cursor), "{}").is_ok();
         assert_eq!(given, is_usable_cursor(cursor), "{cursor:?}");
