@@ -28,7 +28,10 @@ use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    AppContext as _, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, TestAppContext, WindowHandle,
+};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::{
     SheetRuns, APPROVAL_SILENT_TEXT, CANCEL_SILENT_TEXT, GONE_TEXT, HIDDEN_COMMAND_TEXT,
@@ -621,6 +624,9 @@ fn an_answer_that_comes_after_the_sheet_closed_is_a_notification(cx: &mut TestAp
         opened.tools.run_calls.borrow().last(),
         Some(&RunCall::Read(run_id(1)))
     );
+    // That read is answered, so it says nothing more.
+    opened.tools.answer_run(Ok(proposed(1, "i-1")));
+    frame(cx, window);
     clear_notices(cx, window);
     assert_eq!(text(cx, window, RUN_SHEET_NOTICE_ID), None);
 
@@ -633,6 +639,109 @@ fn an_answer_that_comes_after_the_sheet_closed_is_a_notification(cx: &mut TestAp
         text(cx, window, RUN_SHEET_NOTICE_ID).as_deref(),
         Some(APPROVAL_SILENT_TEXT)
     );
+}
+
+#[gpui_kit::test]
+fn a_read_that_fails_after_the_sheet_closed_replaces_the_earlier_notification(
+    cx: &mut TestAppContext,
+) {
+    let opened = open_with(cx, vec![proposed(1, "i-1")]);
+    let window = opened.window;
+    sheet(cx, &opened, SheetRuns::One(run_id(1)));
+    click(cx, window, RUN_SHEET_APPROVE_ID);
+    press(cx, window, "escape");
+    opened
+        .tools
+        .answer_run(Err(FakeTools::api_error(409, "plan_changed", REFUSAL)));
+    frame(cx, window);
+    assert_eq!(
+        text(cx, window, RUN_SHEET_NOTICE_ID).as_deref(),
+        Some(REFUSAL)
+    );
+    // The read after it is refused too: the last sentence is the one shown.
+    opened.tools.answer_run(Err(FakeTools::api_error(
+        404,
+        "not_found",
+        "there is no such run",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        text(cx, window, RUN_SHEET_NOTICE_ID).as_deref(),
+        Some("there is no such run")
+    );
+    clear_notices(cx, window);
+
+    // A read that gets no answer says so, in place of the silent approval.
+    let opened = open_with(cx, vec![proposed(1, "i-1")]);
+    sheet(cx, &opened, SheetRuns::One(run_id(1)));
+    click(cx, opened.window, RUN_SHEET_APPROVE_ID);
+    press(cx, opened.window, "escape");
+    advance(cx, &opened, TIMEOUT);
+    assert_eq!(
+        text(cx, opened.window, RUN_SHEET_NOTICE_ID).as_deref(),
+        Some(APPROVAL_SILENT_TEXT)
+    );
+    advance(cx, &opened, TIMEOUT);
+    assert_eq!(
+        text(cx, opened.window, RUN_SHEET_NOTICE_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn escape_with_the_focus_on_approve_closes_and_sends_nothing(cx: &mut TestAppContext) {
+    let opened = open_with(cx, vec![proposed(1, "i-1")]);
+    sheet(cx, &opened, SheetRuns::One(run_id(1)));
+    press(cx, opened.window, "tab");
+    press(cx, opened.window, "tab");
+    assert!(is_focused(cx, opened.window, RUN_SHEET_APPROVE_ID));
+    press(cx, opened.window, "escape");
+    assert!(!drawn(cx, opened.window, RUN_SHEET_ID));
+    assert!(opened.tools.sent().is_empty());
+    assert_eq!(awaiting(cx, &opened), 1);
+}
+
+#[gpui_kit::test]
+fn an_approve_that_is_reached_while_offline_sends_nothing(cx: &mut TestAppContext) {
+    let opened = open_with(cx, vec![proposed(1, "i-1")]);
+    let window = opened.window;
+    sheet(cx, &opened, SheetRuns::One(run_id(1)));
+    assert!(enabled(cx, window, RUN_SHEET_APPROVE_ID));
+    // The connection drops after the last frame and before the next: the
+    // button drawn then is still enabled, and the click reaches its handler.
+    // The press is sent as raw events: the test's own `click` draws a frame
+    // first, which would draw the button disabled.
+    let state = opened.state.clone();
+    with_window(cx, window, |window, cx| {
+        let position = window.find(RUN_SHEET_APPROVE_ID).bounds().center();
+        state.update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+        });
+        for pressed in [true, false] {
+            let event = if pressed {
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input()
+            } else {
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input()
+            };
+            window.dispatch_event(event, cx);
+        }
+    });
+    frame(cx, window);
+    assert!(opened.tools.sent().is_empty());
+    assert_eq!(awaiting(cx, &opened), 1);
 }
 
 #[gpui_kit::test]

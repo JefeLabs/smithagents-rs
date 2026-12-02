@@ -604,12 +604,12 @@ impl RunSheet {
         cx.notify();
     }
 
-    /// [`Self::say`] for a sentence that follows one already said: only in
-    /// the sheet, while it is open.
-    fn say_quietly(&mut self, text: String, _: &mut Window, _: &mut Context<Self>) {
-        if self.open {
-            self.said = Some(text.into());
-        }
+    /// [`Self::say`] for a sentence that follows one already said. Once the
+    /// sheet is closed it replaces that sentence's notification (the same
+    /// key), so the last thing the owner can read is the latest, and it
+    /// stays: the sheet is unsure of the run.
+    fn say_quietly(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.say(text, true, window, cx);
     }
 
     fn notify(&self, text: SharedString, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
