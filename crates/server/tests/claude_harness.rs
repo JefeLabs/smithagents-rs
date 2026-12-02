@@ -1393,10 +1393,17 @@ fn assert_exactly_the_daemon_s_names_and(added: &[&str], names_file: &Path, what
     }
     let missing = want.difference(&got).count();
     let extra = got.difference(&want).count();
+    // Names only, and only the test's own kinds: never a value, and never a
+    // name of the machine's own environment.
+    let unexpected: Vec<&String> = got
+        .difference(&want)
+        .filter(|name| name.starts_with("FAKE_") || name.starts_with("SMITHAGENTS_"))
+        .collect();
     assert_eq!(
         (missing, extra),
         (0, 0),
-        "{what}: names of the daemon's that are missing, and names nothing accounts for"
+        "{what}: names of the daemon's that are missing, and names nothing accounts for \
+         (of those, the ones that begin with FAKE_ or SMITHAGENTS_: {unexpected:?})"
     );
 }
 

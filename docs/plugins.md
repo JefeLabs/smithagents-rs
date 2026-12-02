@@ -2573,12 +2573,14 @@ HTTPS through the host.
   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. A candidate counts
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. One its group can write is
-  kept only when the current user owns it, others cannot write it, and that
-  group is the user's own private group (the group's id is the user's, as a
-  Linux with private groups gives: an npm that ran under a umask of 002
-  leaves its programs so). A shared group never counts: on macOS the group
-  is staff, which every account of the Mac is in, so any of them could
-  change such a program, and it is refused, as is root's. That holds for
+  kept only when the current user owns it and is not root, others cannot
+  write it, and that group is the user's own and a group whose id is the
+  user's id (taken as the user's private group, as a Linux with private
+  groups gives: an npm that ran under a umask of 002 leaves its programs
+  so). Only the id is compared, never who is in the group. A group with
+  another id never counts: on macOS the group is staff, which every account
+  of the Mac is in, so any of them could change such a program, and it is
+  refused, as is root's, also for a daemon that runs as root. That holds for
   every command the daemon runs, a secrets provider's too. Symbolic links
   are followed (a
   Homebrew or mise command is a link); their target must pass. Every

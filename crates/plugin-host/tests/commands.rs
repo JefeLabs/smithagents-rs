@@ -500,16 +500,21 @@ fn a_directory_others_can_write_is_not_searched() {
 }
 
 /// Whether a file of the test's own that its group can write is kept: only
-/// when its group is this process's own and that group's id is the user's (a
-/// private group, as a Linux with private groups gives). On a Mac, whose
-/// group is the shared `staff`, it is not.
+/// when the user is not root, its group is this process's own and that
+/// group's id is the user's id (taken as the user's private group, as a
+/// Linux with private groups gives). On a Mac, whose group is the shared
+/// `staff`, it is not.
+///
+/// The kept branch of the two tests that ask this runs only on a Linux with
+/// private groups (uid == gid) and never on a Mac: there only their refused
+/// branch runs, and the unit test of the rule holds the kept case.
 fn group_writable_is_kept(file: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (me, mine) = (
         rustix::process::geteuid().as_raw(),
         rustix::process::getegid().as_raw(),
     );
-    fs::metadata(file).unwrap().gid() == mine && mine == me
+    me != 0 && fs::metadata(file).unwrap().gid() == mine && mine == me
 }
 
 #[test]
@@ -517,8 +522,10 @@ fn an_executable_its_group_can_write_is_found_only_in_the_user_s_own_group() {
     let dir = TempDir::new().unwrap();
     let gh = script(dir.path(), "gh", "exit 0");
     set_mode(&gh, 0o775);
-    // Refused where the group is shared (a Mac); kept in a private group.
-    // The unit test of the rule holds both cases on every machine.
+    // Refused where the group is shared (a Mac); kept in a group whose id is
+    // the user's id, which runs on a Linux with private groups (uid == gid)
+    // and never on a Mac. The unit test of the rule holds both cases on
+    // every machine.
     let kept = group_writable_is_kept(&gh).then(|| gh.clone());
     assert_eq!(finder(&dir).find("gh"), kept);
     set_mode(&gh, 0o757);
@@ -626,10 +633,11 @@ async fn claude_that_npm_installed_under_a_umask_of_002_is_kept_only_in_the_user
     .unwrap();
     set_mode(&bin, 0o775);
     // The file is this process's own, with its own group. On a Linux with
-    // private groups (the group's id is the user's) it is kept, found and
-    // run. Where the group is shared (macOS's `staff`, which every account
-    // is in) it is refused, and nothing runs. The unit test of the rule
-    // holds the kept case on every machine.
+    // private groups (uid == gid: the group's id is the user's id) it is
+    // kept, found and run; that branch never runs on a Mac. Where the group
+    // is shared (macOS's `staff`, which every account is in) it is refused,
+    // and nothing runs. The unit test of the rule holds the kept case on
+    // every machine.
     if group_writable_is_kept(&target) {
         found_and_run(&bin, &target).await;
     } else {
