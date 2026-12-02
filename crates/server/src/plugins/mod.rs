@@ -2,6 +2,7 @@
 //! syncs; and the built-in plugins compiled into the daemon.
 
 mod agents;
+mod command_host;
 mod discovery;
 mod embedded;
 mod manager;
@@ -11,6 +12,7 @@ pub use agents::{guard_mise_lookup, mise_install_taken_away, MISE_TAKEN_AWAY, NO
 pub use agents::{
     guard_program_lookup, AgentProvider, ADAPTERS, AGENT_PROGRAM_COMMANDS, NO_PROGRAM_LOOKUP,
 };
+pub use command_host::CommandHost;
 pub use discovery::{
     builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
 };
