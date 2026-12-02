@@ -325,6 +325,15 @@ pub struct Ticket {
     pub repository: Option<String>,
 }
 
+/// What one check of a built-in plugin's commands found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandsChecked {
+    /// When the check ended, on the manager's wall clock.
+    pub checked_at: DateTime<Utc>,
+    /// Each command's state, by its `name`, in the manifest's order.
+    pub states: Vec<(String, CommandState)>,
+}
+
 /// Where the manager reads the time it stores and publishes.
 pub type WallClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
@@ -481,8 +490,8 @@ struct Live {
     running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
-    /// The last check of the plugin's commands; see
-    /// [`commands::missing_commands`].
+    /// The answer of the last check of the plugin's commands, and the check
+    /// that runs now; see [`commands::checked`].
     command_checks: commands::CommandChecks,
 }
 
@@ -1048,8 +1057,10 @@ impl PluginManager {
     /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
     /// while the plugin is disabled or cannot run (`Disabled`): a command that
     /// may not run is not reported ready. The command an agent provider's
-    /// binding names is checked with the binding's `fixed_env`; the state is
-    /// answered as found, `UnknownVersion` included.
+    /// binding names is checked with what every check of it is given (the
+    /// binding's `fixed_env`, and the Codex provider's `CODEX_HOME`, a
+    /// folder nothing can write); the state is answered as found,
+    /// `UnknownVersion` included.
     pub async fn command_state(
         &self,
         id: &str,
@@ -1062,7 +1073,7 @@ impl PluginManager {
         Ok(self
             .inner
             .commands
-            .check_with(decl, &commands::fixed_env(&plugin.manifest, decl))
+            .check_with(decl, &commands::check_env(&plugin.manifest, decl))
             .await)
     }
 
@@ -1362,6 +1373,43 @@ impl PluginManager {
     /// one's enabled state.
     pub fn agent_providers(&self) -> Vec<AgentProvider> {
         self.inner.agents.clone()
+    }
+
+    /// Plugin `id`'s commands as a check of them found them: the held
+    /// answer when it is younger than `max_age` (so `Duration::ZERO` takes
+    /// none); else the answer of the check of this plugin that runs now,
+    /// which it waits for, whatever its age; else a new check's.
+    /// `UnknownPlugin`, `NotAllowed` and `Disabled`, as `command_state`
+    /// refuses, before anything runs.
+    pub async fn checked_commands(
+        &self,
+        id: &str,
+        max_age: Duration,
+    ) -> Result<CommandsChecked, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        commands::builtin(plugin)?;
+        self.inner.commands_usable(plugin)?;
+        Ok(commands::checked(&self.inner, plugin, max_age)
+            .await
+            .answer())
+    }
+
+    /// The held answer, whatever its age; `None` before a check of the
+    /// plugin has ended (or after `forget`). Runs nothing, waits for nothing.
+    /// `UnknownPlugin` for an id the manager does not hold.
+    pub fn held_commands(&self, id: &str) -> Result<Option<CommandsChecked>, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let held = plugin
+            .live()
+            .command_checks
+            .held()
+            .map(commands::CommandCheck::answer);
+        Ok(held)
+    }
+
+    /// The finder the manager looks commands up with: its flags and guards.
+    pub fn finder(&self) -> &CommandFinder {
+        &self.inner.commands
     }
 }
 

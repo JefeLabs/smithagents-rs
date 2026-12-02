@@ -21,5 +21,6 @@ pub(crate) use manager::missing_command;
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};
 pub use manager::{
-    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginManager, PluginsView, Ticket,
+    CommandsChecked, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginManager,
+    PluginsView, Ticket,
 };

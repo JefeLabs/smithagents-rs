@@ -10,14 +10,18 @@
 //! a command printed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::{InstallItem, InstallPlan, MissingCommand, AGENT_COMMAND_LOOKED_UP};
 use smithagents_plugin_host::{CommandState, InstallError, MissingReason};
 use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{clean_message, Inner, Managed, ManagerError, Problem};
+use super::{clean_message, CommandsChecked, Inner, Managed, ManagerError, Problem};
 use crate::plugins::Origin;
 
 /// How long a check of a plugin's commands is trusted before a run (or a status
@@ -28,28 +32,75 @@ const COMMAND_CHECK_TTL: Duration = Duration::from_secs(60);
 /// The state of an installed plugin that declares commands.
 pub(super) const UNAPPROVED: &str = "command-line programs need approval, which is not built yet";
 
-/// What the last check of a plugin's commands found.
+/// What one check of a plugin's commands found.
 pub(super) struct CommandCheck {
+    /// When it ended, on the scheduling clock: its age is read from this.
     at: Instant,
+    /// When it ended, on the manager's wall clock.
+    checked_at: DateTime<Utc>,
+    /// Each command's state, by its name, in the manifest's order.
+    states: Vec<(String, CommandState)>,
+    /// The commands that cannot be used.
     missing: Vec<MissingCommand>,
 }
 
-/// The last check of a plugin's commands, and which checks may still replace
-/// it. Lives in the plugin's `Live`.
+impl CommandCheck {
+    /// The answer as the manager's callers read it.
+    pub(super) fn answer(&self) -> CommandsChecked {
+        CommandsChecked {
+            checked_at: self.checked_at,
+            states: self.states.clone(),
+        }
+    }
+}
+
+/// The answer of a check that runs, once it has one. Its sender is the
+/// check's: closed with no answer, the check was dropped before it ended.
+type Answer = watch::Receiver<Option<Arc<CommandCheck>>>;
+
+/// The check of a plugin's commands that runs now.
+struct RunningCheck {
+    /// Tells this check from a later one.
+    token: u64,
+    answer: Answer,
+}
+
+/// The answer of the last check of a plugin's commands, and the check that
+/// runs now, which every reader joins. Lives in the plugin's `Live`.
 #[derive(Default)]
 pub(super) struct CommandChecks {
-    last: Option<CommandCheck>,
-    /// Bumped whenever the last check is forgotten: a check that began
-    /// before keeps its answer for its own run but does not store it.
-    epoch: u64,
+    last: Option<Arc<CommandCheck>>,
+    /// The one check that may store its answer. `None` once it ended, was
+    /// dropped, or was forgotten.
+    running: Option<RunningCheck>,
+    /// The token of the next check.
+    next_token: u64,
 }
 
 impl CommandChecks {
-    /// `sync_now`, enabling, new settings and an install: the next run
-    /// checks again, and checks already running do not store their result.
+    /// `sync_now`, enabling, new settings and an install: the next reader
+    /// checks again. A check that runs is let go of: the readers that
+    /// joined it still get its answer, which is not stored.
     pub(super) fn forget(&mut self) {
-        self.epoch += 1;
         self.last = None;
+        self.running = None;
+    }
+
+    /// The held answer, whatever its age.
+    pub(super) fn held(&self) -> Option<&CommandCheck> {
+        self.last.as_deref()
+    }
+
+    /// Holds `check` as the last answer again: for an install, whose renewal
+    /// of the plugin forgets the answer of the check the install just ran.
+    fn hold(&mut self, check: Arc<CommandCheck>) {
+        self.last = Some(check);
+    }
+
+    /// Whether the check `token` is the one that runs: false once it ended
+    /// or was forgotten.
+    fn is_running(&self, token: u64) -> bool {
+        self.running.as_ref().is_some_and(|r| r.token == token)
     }
 }
 
@@ -58,47 +109,142 @@ pub(super) async fn missing_commands(inner: &Inner, plugin: &Managed) -> Vec<Mis
     if plugin.manifest.commands.is_empty() {
         return Vec::new();
     }
-    let cached = plugin
-        .live()
-        .command_checks
-        .last
-        .as_ref()
-        .filter(|check| check.at.elapsed() < COMMAND_CHECK_TTL)
-        .map(|check| check.missing.clone());
-    match cached {
-        Some(missing) => missing,
-        None => check_now(inner, plugin).await,
+    checked(inner, plugin, COMMAND_CHECK_TTL)
+        .await
+        .missing
+        .clone()
+}
+
+/// The plugin's commands that cannot be used, by a check no older than this
+/// call: the check of the plugin that runs now, which it waits for, else a
+/// new one ([`checked`] with no held answer taken). The answer is kept,
+/// unless the last check was forgotten meanwhile.
+pub(super) async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
+    checked(inner, plugin, Duration::ZERO).await.missing.clone()
+}
+
+/// What a reader of [`checked`] does next.
+enum Turn<'a> {
+    Join(Answer),
+    Check(Checking<'a>),
+}
+
+/// The plugin's commands as a check of them found them. A reader decides
+/// under the `Live` lock, each time it wakes, in this order: the held answer
+/// when it is younger than `max_age`, take it; a check that runs, join it,
+/// whatever its age; else become the one that checks. So one check of a
+/// plugin runs at a time. A reader whose check was dropped before it
+/// answered (its caller gave up, or the check panicked) decides again by the
+/// same order: of several readers left alone one checks and the others join
+/// it.
+pub(super) async fn checked(
+    inner: &Inner,
+    plugin: &Managed,
+    max_age: Duration,
+) -> Arc<CommandCheck> {
+    loop {
+        let turn = {
+            let mut live = plugin.live();
+            let checks = &mut live.command_checks;
+            if let Some(held) = &checks.last {
+                if held.at.elapsed() < max_age {
+                    return Arc::clone(held);
+                }
+            }
+            match &checks.running {
+                Some(running) => Turn::Join(running.answer.clone()),
+                None => {
+                    let (answer, joined) = watch::channel(None);
+                    let token = checks.next_token;
+                    checks.next_token += 1;
+                    checks.running = Some(RunningCheck {
+                        token,
+                        answer: joined,
+                    });
+                    Turn::Check(Checking {
+                        plugin,
+                        token,
+                        answer,
+                    })
+                }
+            }
+        };
+        match turn {
+            Turn::Check(checking) => return checking.run(inner).await,
+            Turn::Join(mut answer) => {
+                let found = answer
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|found| found.clone());
+                if let Some(check) = found {
+                    return check;
+                }
+                // Closed with no answer: its check let go of `running` as it
+                // was dropped, so this reader decides again.
+            }
+        }
     }
 }
 
-/// Checks every command of the plugin now and keeps the result, unless the
-/// last check was forgotten while this one ran. Each is checked with its
-/// [`fixed_env`]; the command an agent provider's binding names is not
-/// missing when its version cannot be read ([`is_agent_command`]).
-pub(super) async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
-    let epoch = plugin.live().command_checks.epoch;
-    let mut missing = Vec::new();
-    for decl in &plugin.manifest.commands {
-        note_lookup(inner, plugin, decl);
-        let state = inner
-            .commands
-            .check_with(decl, &fixed_env(&plugin.manifest, decl))
-            .await;
-        if matches!(state, CommandState::UnknownVersion { .. })
-            && is_agent_command(&plugin.manifest, decl)
-        {
-            continue;
+/// The reader that checks. However it ends (its answer, its caller giving
+/// up, a panic), it lets go of `running` if that is still its own, and its
+/// sender closes: a reader that joined it and got no answer decides again.
+struct Checking<'a> {
+    plugin: &'a Managed,
+    token: u64,
+    answer: watch::Sender<Option<Arc<CommandCheck>>>,
+}
+
+impl Checking<'_> {
+    /// Checks every command of the plugin, each with its [`check_env`]; the
+    /// command an agent provider's binding names is not missing when its
+    /// version cannot be read ([`is_agent_command`]). The answer is stored
+    /// unless the check was forgotten while it ran, and given to every
+    /// reader that joined.
+    async fn run(self, inner: &Inner) -> Arc<CommandCheck> {
+        let plugin = self.plugin;
+        let mut states = Vec::with_capacity(plugin.manifest.commands.len());
+        let mut missing = Vec::new();
+        for decl in &plugin.manifest.commands {
+            note_lookup(inner, plugin, decl);
+            let state = inner
+                .commands
+                .check_with(decl, &check_env(&plugin.manifest, decl))
+                .await;
+            let runs_anyway = matches!(state, CommandState::UnknownVersion { .. })
+                && is_agent_command(&plugin.manifest, decl);
+            if !runs_anyway {
+                missing.extend(missing_command(decl, &state));
+            }
+            states.push((decl.name.clone(), state));
         }
-        missing.extend(missing_command(decl, &state));
-    }
-    let mut live = plugin.live();
-    if live.command_checks.epoch == epoch {
-        live.command_checks.last = Some(CommandCheck {
+        let check = Arc::new(CommandCheck {
             at: Instant::now(),
-            missing: missing.clone(),
+            checked_at: inner.now(),
+            states,
+            missing,
         });
+        {
+            let mut live = plugin.live();
+            let checks = &mut live.command_checks;
+            if checks.is_running(self.token) {
+                checks.last = Some(Arc::clone(&check));
+                checks.running = None;
+            }
+        }
+        self.answer.send_replace(Some(Arc::clone(&check)));
+        check
     }
-    missing
+}
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        let mut live = self.plugin.live();
+        if live.command_checks.is_running(self.token) {
+            live.command_checks.running = None;
+        }
+    }
 }
 
 /// The manifest's `[provides.agent.command]` binding, when it names `decl`.
@@ -111,9 +257,8 @@ fn agent_binding<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Option<&'a A
         .filter(|binding| binding.command == decl.name)
 }
 
-/// What the daemon sets when it checks or installs `decl`: the agent
-/// binding's `fixed_env` when the binding names `decl`, else nothing. The
-/// only variables the manager passes to a check or an install:
+/// The agent binding's `fixed_env` when the binding names `decl`, else
+/// nothing: what a check, an install and a run of `decl` are all given.
 /// [`Manifest::parse`] has checked each name and value, and none comes from
 /// the daemon's own environment or its secrets.
 pub(super) fn fixed_env<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Vec<(&'a str, &'a str)> {
@@ -128,6 +273,24 @@ pub(super) fn fixed_env<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Vec<(
         .unwrap_or_default()
 }
 
+/// Where the Codex provider's version check is told its folder is: a path
+/// nothing can make, so the check writes nothing.
+pub(super) const CODEX_CHECK_HOME: (&str, &str) = ("CODEX_HOME", "/dev/null/codex");
+
+/// What the daemon sets when it CHECKS or installs `decl`: [`fixed_env`]'s
+/// pairs, then [`CODEX_CHECK_HOME`] when the binding that names `decl` names
+/// the adapter `codex`. Never given to a run of the program. The only
+/// variables the manager passes to a check or an install.
+pub(super) fn check_env<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Vec<(&'a str, &'a str)> {
+    let mut env = fixed_env(manifest, decl);
+    let codex = agent_binding(manifest, decl)
+        .is_some_and(|binding| binding.adapter == AgentProgram::Codex.adapter());
+    if codex {
+        env.push(CODEX_CHECK_HOME);
+    }
+    env
+}
+
 /// Whether `decl` is the command an agent provider's binding names: a
 /// version it cannot read is then no reason to set it up.
 fn is_agent_command(manifest: &Manifest, decl: &CommandDecl) -> bool {
@@ -136,10 +299,13 @@ fn is_agent_command(manifest: &Manifest, decl: &CommandDecl) -> bool {
 
 /// Logs AGENT_COMMAND_LOOKED_UP at `info` with `plugin = <id>` (no path, no
 /// flag's value) the first time in this run that `decl` is the plugin's
-/// agent command ([`is_agent_command`]) and no override names it.
+/// agent command ([`is_agent_command`]), no override names it and the finder
+/// looks it up: a name the finder never looks up logs nothing, and is asked
+/// before the once-flag is spent, so it never hides the first real look-up.
 pub(super) fn note_lookup(inner: &Inner, plugin: &Managed, decl: &CommandDecl) {
     if is_agent_command(&plugin.manifest, decl)
         && inner.commands.overridden(&decl.name).is_none()
+        && inner.commands.looks_up(&decl.name)
         && !plugin.looked_up.swap(true, Ordering::SeqCst)
     {
         tracing::info!(plugin = %plugin.id, "{AGENT_COMMAND_LOOKED_UP}");
@@ -262,7 +428,7 @@ pub(super) async fn install(
     // Whether the command now runs is the plugin's status, not this list.
     let installed = match inner
         .commands
-        .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
+        .install_all(decl, &check_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
         Ok(done) => cleaned(done.installed),
@@ -281,17 +447,19 @@ pub(super) async fn install(
     if plugin.manifest.resources.is_empty() {
         return Ok(installed);
     }
-    let missing = check_now(inner, plugin).await;
+    // As `check_now`: no held answer is taken, and the forgetting above let
+    // go of any check that began before the install.
+    let check = checked(inner, plugin, Duration::ZERO).await;
+    let missing = check.missing.clone();
     let renewed = {
         let mut live = plugin.live();
         if live.is_failed() {
             false
         } else if missing.is_empty() {
+            // The renewal forgets every answer; the one this install just
+            // found is held again, so the run it makes due checks nothing.
             live.reset(Instant::now(), inner.now());
-            live.command_checks.last = Some(CommandCheck {
-                at: Instant::now(),
-                missing: Vec::new(),
-            });
+            live.command_checks.hold(check);
             true
         } else {
             live.problem = Some(Problem::NeedsSetup {
@@ -352,4 +520,64 @@ fn cleaned(items: Vec<InstallItem>) -> Vec<InstallItem> {
             ..item
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::embedded_plugins;
+
+    #[test]
+    fn a_check_is_given_the_fixed_env_and_only_codex_s_a_home_nothing_can_write() {
+        let mut programs = Vec::new();
+        for plugin in embedded_plugins() {
+            let manifest = &plugin.manifest;
+            let Some(binding) = manifest
+                .provides
+                .agent
+                .as_ref()
+                .and_then(|role| role.command.as_ref())
+            else {
+                continue;
+            };
+            let decl = manifest
+                .commands
+                .iter()
+                .find(|c| c.name == binding.command)
+                .expect("the binding's command is declared");
+            let mut want = fixed_env(manifest, decl);
+            if binding.adapter == "codex" {
+                want.push(("CODEX_HOME", "/dev/null/codex"));
+            }
+            assert_eq!(check_env(manifest, decl), want, "{}", manifest.id);
+            // Never part of what a run is given.
+            assert!(
+                !fixed_env(manifest, decl)
+                    .iter()
+                    .any(|(name, _)| *name == "CODEX_HOME"),
+                "{}",
+                manifest.id
+            );
+            programs.push(binding.adapter.clone());
+        }
+        assert_eq!(programs, ["claude_code", "agy", "codex"]);
+        // A command no binding names is given nothing.
+        let feedback = &embedded_plugins()[0].manifest;
+        for decl in &feedback.commands {
+            assert!(check_env(feedback, decl).is_empty(), "{}", decl.name);
+        }
+    }
+
+    #[test]
+    fn no_built_in_manifest_holds_the_check_s_codex_home() {
+        for text in [
+            include_str!("../embedded/feedback.toml"),
+            include_str!("../embedded/claude-code.toml"),
+            include_str!("../embedded/agy.toml"),
+            include_str!("../embedded/codex.toml"),
+        ] {
+            assert!(!text.contains(CODEX_CHECK_HOME.1), "{text}");
+            assert!(!text.contains("/dev/null"), "{text}");
+        }
+    }
 }
