@@ -183,6 +183,28 @@ fn a_run_that_handed_something_over_says_to_look_first() {
 }
 
 #[test]
+fn a_sentence_that_ends_itself_is_joined_by_one_space() {
+    const HANDED: &str = "1 of 1 request was handed to the service. Look at the service before you start this action again.";
+    let sent = |error: &str| failed(running(approved(proposed(1, "i-1"))), error, 1);
+    // A sentence cut at its bound ends in an ellipsis: no stop is put after it.
+    let cut = said(&sent(&"b".repeat(2000))).unwrap();
+    assert_eq!(cut, format!("{}… {HANDED}", "b".repeat(1023)));
+    assert_eq!(
+        said(&sent("did the service take request 1 of 1?")).as_deref(),
+        Some("did the service take request 1 of 1? 1 of 1 request was handed to the service. Look at the service before you start this action again.")
+    );
+    assert_eq!(
+        said(&sent("the service answered 500!")).as_deref(),
+        Some("the service answered 500! 1 of 1 request was handed to the service. Look at the service before you start this action again.")
+    );
+    // Any other ending still gets the full stop.
+    assert_eq!(
+        said(&sent("the service answered: 500")).as_deref(),
+        Some("the service answered: 500. 1 of 1 request was handed to the service. Look at the service before you start this action again.")
+    );
+}
+
+#[test]
 fn a_run_that_is_open_or_planless_or_not_started_says_nothing_was_handed_over() {
     // Still open: nothing is said yet, however many requests went.
     let mut open = running(approved(proposed(1, "i-1")));

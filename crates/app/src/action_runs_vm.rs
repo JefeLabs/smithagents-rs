@@ -32,7 +32,7 @@ pub const RUNS_UNREAD_TEXT: &str = "The runs could not be read: ";
 pub const RESOURCE_TEXT: &str = "the whole list";
 /// What a run on no record is on, when it belongs to no resource.
 pub const PLUGIN_TEXT: &str = "the plugin";
-/// Between two sentences when the first does not end in a full stop.
+/// Between two sentences when the first does not end one itself.
 pub const SENTENCE_BREAK: &str = ". ";
 
 /// Where a run stands, as a person is told.
@@ -171,12 +171,14 @@ pub fn handed_over_text(run: &ActionRun) -> Option<String> {
     }
 }
 
-/// [`says`], then [`handed_over_text`]: joined by [`SENTENCE_BREAK`] when
-/// the first ends in no full stop, by one space when it does. The one place
-/// the two are joined.
+/// [`says`], then [`handed_over_text`]: joined by one space when the first
+/// ends a sentence itself (in `.`, `…`, `?` or `!`), by [`SENTENCE_BREAK`]
+/// when it does not. The one place the two are joined.
 pub fn said(run: &ActionRun) -> Option<String> {
     match (says(run), handed_over_text(run)) {
-        (Some(said), Some(handed)) if said.ends_with('.') => Some(format!("{said} {handed}")),
+        (Some(said), Some(handed)) if said.ends_with(['.', '…', '?', '!']) => {
+            Some(format!("{said} {handed}"))
+        }
         (Some(said), Some(handed)) => Some(format!("{said}{SENTENCE_BREAK}{handed}")),
         (said, handed) => said.or(handed),
     }
