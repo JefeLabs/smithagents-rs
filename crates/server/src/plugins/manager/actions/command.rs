@@ -149,8 +149,10 @@ pub(super) async fn prepare<'a>(
 /// Runs `decl`, the command of `binding`, with the approved `args` in
 /// `cwd` and `secrets` as its `env`, for at most its `timeout_secs`, as
 /// every command is run (no shell, stdin closed, stderr discarded, no
-/// `SMITHAGENTS_*` variable, its process group killed on a timeout or past
-/// 256 KiB of output), and judges how it ended: exit 0 is done; a code
+/// `SMITHAGENTS_*` variable, `MISE_NOT_FOUND_AUTO_INSTALL=false` so that a
+/// mise shim in `cwd`, a folder a record chose, installs nothing, its
+/// process group killed on a timeout or past 256 KiB of output), and
+/// judges how it ended: exit 0 is done; a code
 /// `refused_exit` lists is refused (`the command refused (exit status
 /// <n>)`); any other exit, or a signal, is failed
 /// (`CommandRunError::Failed`'s sentence). With `output = "json"`, the
