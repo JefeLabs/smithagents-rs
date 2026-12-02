@@ -75,7 +75,9 @@ use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Deserializer};
-use smithagents_core::agent::{is_model_name, AgentProgram, AgentState, Repo, INVALID_MODEL};
+use smithagents_core::agent::{
+    is_model_name, AgentProgram, AgentState, Effort, Repo, INVALID_MODEL,
+};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
@@ -1677,7 +1679,10 @@ impl IntentService {
             pass,
         };
         let mut masker = None;
-        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker))
+        // The pass's program, set once the pass has read the agent defaults;
+        // a failure before that names the default program.
+        let mut program = AgentProgram::default();
+        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker, &mut program))
             .catch_unwind()
             .await;
         let failed = match outcome {
@@ -1688,7 +1693,7 @@ impl IntentService {
                     None => e.logged().into_owned(),
                 };
                 tracing::warn!(intent_id = %id, pass, "polish pass failed: {logged}");
-                Some(e.user_message(pass))
+                Some(e.user_message(pass, program))
             }
             Err(_panic) => {
                 tracing::error!(intent_id = %id, pass, "polish pass panicked");
@@ -1702,18 +1707,38 @@ impl IntentService {
     }
 
     /// Runs `pass`, leaving in `masker` the masker of its environment once
-    /// that is resolved.
+    /// that is resolved, and in `program` the program it runs under once
+    /// the agent defaults are read.
     async fn run_pass(
         &self,
         id: IntentId,
         pass: u8,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         if pass == 2 {
-            self.run_pass2(id, masker).await
+            self.run_pass2(id, masker, program).await
         } else {
-            self.run_pass1(id, masker).await
+            self.run_pass1(id, masker, program).await
         }
+    }
+
+    /// The program a pass runs under, with its model and effort, read from
+    /// the agent defaults as the pass starts (so a change reaches the next
+    /// pass). `SMITHAGENTS_POLISH_MODEL` wins for Claude Code only. A model
+    /// that is not a model name is no model, logged by its kind alone.
+    async fn pass_program(
+        &self,
+    ) -> Result<(AgentProgram, Option<String>, Option<Effort>), PassFailure> {
+        let defaults = stored_agent_defaults(&self.inner.store).await?;
+        let program = defaults.program;
+        let settings = defaults.programs.of(program);
+        let model = match program {
+            AgentProgram::ClaudeCode => self.polish_model().or_else(|| settings.model.clone()),
+            _ => settings.model.clone(),
+        };
+        let model = crate::harness::programs::read_model(model, "a polish pass");
+        Ok((program, model, settings.effort))
     }
 
     /// The agent's environment for one pass, asked for again for each.
@@ -1730,6 +1755,7 @@ impl IntentService {
         &self,
         id: IntentId,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 1).await? else {
             return Ok(());
@@ -1737,7 +1763,9 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let env = self.pass_env().await?;
         let masker = masker.insert(Masker::new(&env));
-        let request = pass1_request(&intent, &root, self.polish_model(), env);
+        let (pass_program, model, effort) = self.pass_program().await?;
+        *program = pass_program;
+        let request = pass1_request(&intent, &root, pass_program, model, effort, env);
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
         // The program's output: masked before anything reads it.
@@ -1784,6 +1812,7 @@ impl IntentService {
         &self,
         id: IntentId,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 2).await? else {
             return Ok(());
@@ -1792,7 +1821,17 @@ impl IntentService {
         let ctx = self.dep_context(&intent).await?;
         let env = self.pass_env().await?;
         let masker = masker.insert(Masker::new(&env));
-        let request = pass2_request(&intent, &root, self.polish_model(), &ctx.candidates, env);
+        let (pass_program, model, effort) = self.pass_program().await?;
+        *program = pass_program;
+        let request = pass2_request(
+            &intent,
+            &root,
+            pass_program,
+            model,
+            effort,
+            &ctx.candidates,
+            env,
+        );
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
         // The program's output: masked before anything reads it.
@@ -2256,19 +2295,20 @@ impl PassFailure {
     /// A fixed, user-readable sentence: never prompt text or model output.
     /// A pass whose environment did not resolve says why, in its source's
     /// sentence.
-    fn user_message(&self, pass: u8) -> String {
+    fn user_message(&self, pass: u8, program: AgentProgram) -> String {
         match self {
             PassFailure::Harness(HarnessError::Timeout) => {
                 format!("polish pass {pass} timed out; retry")
             }
             PassFailure::Harness(HarnessError::Spawn(_)) => format!(
-                "polish pass {pass} could not start the claude CLI; check that it is installed, then retry"
+                "polish pass {pass} could not start {}; check that it is installed, then retry",
+                program.name()
             ),
             PassFailure::Harness(HarnessError::MissingCwd(_)) => format!(
                 "polish pass {pass} could not find the repository's folder; check that it is still there, then retry"
             ),
             PassFailure::Harness(HarnessError::Failed(_)) => {
-                format!("polish pass {pass} failed in the claude CLI; retry")
+                format!("polish pass {pass} failed in {}; retry", program.name())
             }
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
                 format!("polish pass {pass} got unreadable output from the model; retry")
@@ -2362,7 +2402,7 @@ mod tests {
         let other = PassFailure::Service(ServiceError::Git(GitError::NotInstalled));
         assert_eq!(other.logged(), "git failed: git_not_installed");
         assert_eq!(
-            other.user_message(1),
+            other.user_message(1, AgentProgram::ClaudeCode),
             "polish pass 1 could not start; retry"
         );
     }
@@ -2378,7 +2418,7 @@ mod tests {
             sentence: sentence.into(),
         });
         assert_eq!(
-            refused.user_message(2),
+            refused.user_message(2, AgentProgram::ClaudeCode),
             format!("polish pass 2 could not start: {sentence}")
         );
         assert_eq!(refused.logged(), "Claude Code cannot run here");

@@ -1060,13 +1060,18 @@ impl AgentService {
             intent_id: agent.intent_id,
             usage_reported: false,
         };
+        // Its program's model and effort, as they are now: a change of the
+        // agent defaults reaches the next turn. A stored model that is not
+        // a model name is no model, and is logged by its kind alone.
+        let defaults = crate::intents::stored_agent_defaults(&self.inner.store).await?;
+        let settings = defaults.programs.of(agent.program);
         let request = TurnRequest {
             program: agent.program,
             prompt,
             cwd: agent.worktree_path,
             resume_session_id: agent.harness_session_id,
-            model: None,
-            effort: None,
+            model: crate::harness::programs::read_model(settings.model.clone(), "a turn"),
+            effort: settings.effort,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
         };
@@ -1751,6 +1756,86 @@ mod tests {
         assert_eq!(reqs[0].program, AgentProgram::ClaudeCode);
         assert_eq!(reqs[1].program, AgentProgram::Codex);
         assert_eq!(reqs[0].effort, None);
+    }
+
+    fn claude_defaults(
+        model: &str,
+        effort: smithagents_core::agent::Effort,
+    ) -> smithagents_core::intent::AgentDefaults {
+        use smithagents_core::intent::{AgentDefaults, ProgramDefaults, ProgramSettings};
+        AgentDefaults {
+            programs: ProgramSettings {
+                claude_code: ProgramDefaults {
+                    model: Some(model.into()),
+                    effort: Some(effort),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_takes_its_program_s_model_and_effort_as_they_are_at_its_start() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s2", Some("two"))],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("opus", Effort::High),
+            )
+            .await
+            .unwrap();
+        fx.svc.send_message(agent.id, "one".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("sonnet", Effort::Low),
+            )
+            .await
+            .unwrap();
+        fx.svc.send_message(agent.id, "two".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        let seen: Vec<_> = fx
+            .harness
+            .requests()
+            .iter()
+            .map(|r| (r.model.clone(), r.effort))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("opus".into()), Some(Effort::High)),
+                (Some("sonnet".into()), Some(Effort::Low))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![vec![completed("s1", Some("one"))]]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("--dangerous flag", Effort::Low),
+            )
+            .await
+            .unwrap();
+        fx.svc.send_message(agent.id, "one".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        let reqs = fx.harness.requests();
+        assert_eq!(reqs[0].model, None);
+        assert_eq!(reqs[0].effort, Some(Effort::Low));
     }
 
     #[tokio::test]

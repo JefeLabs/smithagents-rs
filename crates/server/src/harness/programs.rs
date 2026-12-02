@@ -50,7 +50,7 @@ impl Programs {
 /// `model` as a run may be given it: only a model name ([`is_model_name`]).
 /// A stored model can be any text, so one that is not is no model at all, and
 /// is logged by its kind alone, never its value. `what` says whose request.
-fn read_model(model: Option<String>, what: &str) -> Option<String> {
+pub(crate) fn read_model(model: Option<String>, what: &str) -> Option<String> {
     let model = model?;
     if is_model_name(&model) {
         return Some(model);
@@ -71,7 +71,12 @@ impl Harness for Programs {
                 sentence: unusable.for_message(),
             }
         })?;
-        req.model = read_model(req.model.take(), "a turn");
+        // A request that names no model gets the provider's own, if it has
+        // one; either is read as a model name alone.
+        req.model = read_model(
+            req.model.take().or_else(|| run.default_model.clone()),
+            "a turn",
+        );
         match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_turn(req).await,
             program => Err(unsupported(program, |u| u.for_message())),
@@ -88,7 +93,10 @@ impl Harness for Programs {
                 sentence: unusable.for_polish(),
             }
         })?;
-        req.model = read_model(req.model.take(), "a polish pass");
+        req.model = read_model(
+            req.model.take().or_else(|| run.default_model.clone()),
+            "a polish pass",
+        );
         match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_structured(req).await,
             program => Err(unsupported(program, |u| u.for_polish())),

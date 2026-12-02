@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use smithagents_core::agent::{AgentProgram, ChatMessage, Role};
+use smithagents_core::agent::{AgentProgram, ChatMessage, Effort, Role};
 use smithagents_core::ids::{IntentId, ItemId, QuestionId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Question, QuestionOption,
@@ -180,17 +180,19 @@ fn kind_name(k: IntentKind) -> &'static str {
 fn request(
     prompt: String,
     repo_root: &Path,
+    program: AgentProgram,
     model: Option<String>,
+    effort: Option<Effort>,
     schema: Value,
     env: AgentEnv,
 ) -> StructuredRequest {
     StructuredRequest {
-        program: AgentProgram::default(),
+        program,
         prompt,
         cwd: repo_root.to_path_buf(),
         schema,
         model,
-        effort: None,
+        effort,
         system_prompt_append: None,
         timeout: Duration::from_secs(300),
         env,
@@ -268,7 +270,9 @@ pub fn pass2_schema() -> Value {
 pub fn pass1_request(
     intent: &Intent,
     repo_root: &Path,
+    program: AgentProgram,
     model: Option<String>,
+    effort: Option<Effort>,
     env: AgentEnv,
 ) -> StructuredRequest {
     let kind_line = match intent.seed.kind {
@@ -297,7 +301,15 @@ the code; return an empty list when nothing is unclear.",
     } else {
         prompt
     };
-    request(prompt, repo_root, model, pass1_schema(), env)
+    request(
+        prompt,
+        repo_root,
+        program,
+        model,
+        effort,
+        pass1_schema(),
+        env,
+    )
 }
 
 fn answer_text(q: &Question) -> String {
@@ -317,7 +329,9 @@ fn answer_text(q: &Question) -> String {
 pub fn pass2_request(
     intent: &Intent,
     repo_root: &Path,
+    program: AgentProgram,
     model: Option<String>,
+    effort: Option<Effort>,
     candidates: &[Candidate],
     env: AgentEnv,
 ) -> StructuredRequest {
@@ -392,7 +406,15 @@ list when there are none. Where a question has no answer, assume reasonable defa
     } else {
         prompt
     };
-    request(prompt, repo_root, model, pass2_schema(), env)
+    request(
+        prompt,
+        repo_root,
+        program,
+        model,
+        effort,
+        pass2_schema(),
+        env,
+    )
 }
 
 // ----------------------------------------------------------- normalization

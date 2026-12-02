@@ -2455,7 +2455,7 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     answers.push(body);
     let uri = format!("/v1/intents/{intent}");
     for failure in [
-        "polish pass 1 failed in the claude CLI; retry",
+        "polish pass 1 failed in Claude Code; retry",
         "polish pass 1 got output from the model that could not be used; retry",
     ] {
         let failed = fx

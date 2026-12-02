@@ -9,14 +9,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
-use smithagents_core::agent::{AddSourceControl, Agent, Repo, Role};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Effort, Repo, Role};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption,
-    ReviewAction, SeedInput, SeedSource, VersionAuthor,
+    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, ProgramDefaults, ProgramSettings,
+    Question, QuestionOption, ReviewAction, SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
@@ -1267,6 +1267,130 @@ async fn polish_model_is_passed_to_the_harness() {
 }
 
 #[tokio::test]
+async fn a_pass_runs_under_the_default_program_with_its_model_and_effort() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let svc = IntentService::new(
+        f.store.clone(),
+        f.bus.clone(),
+        f.h.clone(),
+        f.agents.clone(),
+        f.paths.clone(),
+    )
+    .with_polish_model(Some("haiku".into()));
+    // First: Claude Code with a model and an effort of its own; the polish
+    // model wins.
+    svc.set_agent_defaults(AgentDefaults {
+        programs: ProgramSettings {
+            claude_code: ProgramDefaults {
+                model: Some("opus".into()),
+                effort: Some(Effort::Max),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let first = svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(first.id, Phase::Review).await;
+    // Second: agy as the default program; its own model, and no polish model.
+    svc.set_agent_defaults(AgentDefaults {
+        program: AgentProgram::Agy,
+        programs: ProgramSettings {
+            agy: ProgramDefaults {
+                model: Some("example-model".into()),
+                effort: Some(Effort::Low),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let second = svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(second.id, Phase::Review).await;
+    let seen: Vec<_> =
+        f.h.calls()
+            .into_iter()
+            .map(|c| (c.program, c.model, c.effort))
+            .collect();
+    let claude = (
+        AgentProgram::ClaudeCode,
+        Some("haiku".to_owned()),
+        Some(Effort::Max),
+    );
+    let agy = (
+        AgentProgram::Agy,
+        Some("example-model".to_owned()),
+        Some(Effort::Low),
+    );
+    assert_eq!(
+        seen,
+        [claude.clone(), claude, agy.clone(), agy],
+        "both passes of each intent"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    // Stored as a hand-edited database could hold it: the PUT refuses it.
+    f.store
+        .set_setting(
+            "agent_defaults",
+            &AgentDefaults {
+                programs: ProgramSettings {
+                    claude_code: ProgramDefaults {
+                        model: Some("--dangerous flag".into()),
+                        effort: Some(Effort::Low),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let i = f.svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(i.id, Phase::Review).await;
+    let seen: Vec<_> =
+        f.h.calls()
+            .into_iter()
+            .map(|c| (c.model, c.effort))
+            .collect();
+    assert_eq!(seen, [(None, Some(Effort::Low)), (None, Some(Effort::Low))]);
+}
+
+#[tokio::test]
+async fn a_pass_s_failures_name_its_program() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let failed = |i: &Intent| matches!(i.phase, Phase::Failed { .. });
+    for (answer, sentence) in [
+        (
+            HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
+            "polish pass 1 could not start Claude Code; check that it is installed, then retry",
+        ),
+        (
+            HarnessError::Failed("x".into()),
+            "polish pass 1 failed in Claude Code; retry",
+        ),
+    ] {
+        f.h.script(vec![Err(answer)]);
+        let i = f.svc.create(text_request(&repo)).await.unwrap();
+        assert_eq!(
+            failure(&f.wait(i.id, failed).await),
+            (1, sentence.to_owned())
+        );
+    }
+}
+
+#[tokio::test]
 async fn each_polish_pass_records_its_usage_for_the_intent() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;
@@ -1462,7 +1586,7 @@ async fn a_pass_that_could_not_start_says_what_is_missing() {
     let cases = [
         (
             HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
-            "polish pass 1 could not start the claude CLI; check that it is installed, then retry",
+            "polish pass 1 could not start Claude Code; check that it is installed, then retry",
         ),
         (
             HarnessError::MissingCwd("/moved/repo".into()),
@@ -4314,10 +4438,7 @@ mod agent_env {
 
         assert_eq!(
             failure(&failed),
-            (
-                2,
-                "polish pass 2 failed in the claude CLI; retry".to_owned()
-            )
+            (2, "polish pass 2 failed in Claude Code; retry".to_owned())
         );
         // The title names the slug, so the branch and the folder of the
         // intent's agent: it names no variable. Every other part of the
@@ -4575,7 +4696,7 @@ mod agent_env {
             )))]);
         fx.intents.retry_polish(p.id).await.unwrap();
         fx.wait_intent(p.id, |i| {
-            failed_with(i) == Some("polish pass 1 failed in the claude CLI; retry")
+            failed_with(i) == Some("polish pass 1 failed in Claude Code; retry")
         })
         .await;
         fx.h.fake.script_structured(vec![

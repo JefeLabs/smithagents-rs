@@ -550,6 +550,11 @@ fn sh_quoted(value: &str) -> String {
 /// `exec`s fake-claude; `extra` is exported too. A `--version` is also
 /// counted, one line in `<records>/versions`.
 fn wrapped_claude_with(bin: &Path, records: &Path, extra: &[(&str, &str)]) -> PathBuf {
+    wrapped_named_with(bin, "claude", records, extra)
+}
+
+/// [`wrapped_claude_with`] under the command name `name`.
+fn wrapped_named_with(bin: &Path, name: &str, records: &Path, extra: &[(&str, &str)]) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
     let mut script = String::from("#!/bin/sh\n");
@@ -574,7 +579,7 @@ fn wrapped_claude_with(bin: &Path, records: &Path, extra: &[(&str, &str)]) -> Pa
         script.push_str(&format!("export {name}={}\n", sh_quoted(&value)));
     }
     script.push_str(&format!("exec {} \"$@\"\n", sh_quoted(fake)));
-    let path = bin.join("claude");
+    let path = bin.join(name);
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
@@ -783,6 +788,46 @@ async fn the_seam_gives_the_harness_the_version_its_status_read() {
     );
     let versions = std::fs::read_to_string(records.path().join("versions")).unwrap();
     assert_eq!(versions.lines().count(), 1, "one --version, for the status");
+}
+
+#[tokio::test]
+async fn a_provider_s_default_model_is_given_when_the_runtime_names_none() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_named_with(bin.path(), "modelled-cli", records.path(), &[]);
+    let text = agent("modelled", "claude_code", &["MODELLED_KEY"], None).replace(
+        "[provides.agent]\n",
+        "[provides.agent]\ndefault_model = \"example-model\"\n",
+    );
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager_of(
+            vec![builtin(&text)],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let first = args();
+    assert!(first.contains("--model\nexample-model"), "{first:?}");
+    let mut named = turn(AgentProgram::ClaudeCode, cwd.path());
+    named.model = Some("opus".into());
+    programs
+        .run_turn(named)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let second = args();
+    assert!(second.contains("--model\nopus"), "{second:?}");
+    assert!(!second.contains("example-model"), "{second:?}");
+    assert!(!first.contains("opus"), "{first:?}");
 }
 
 /// A model that is not a model name reaches no command line, for a turn and
