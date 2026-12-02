@@ -52,9 +52,10 @@
 //!   which follows the shell opened again without holding the page: done
 //!   once it is connected, failed once its link has stopped for good,
 //!   running until then; "Not followed" when another Workspace was opened
-//!   meanwhile, so that no shell was opened again, or when the followed
-//!   shell goes ([`AppRoot::shell_goes`], which whatever replaces or drops
-//!   the shell calls).
+//!   meanwhile, so that no shell was opened again, or when another
+//!   Workspace is opened in the followed shell's place
+//!   ([`AppRoot::shell_goes`], which whatever replaces or drops the shell
+//!   calls, saying why). The same Workspace opened again is followed on.
 //! - **Cancel**, while "Copy the daemon" runs and at no other time: the
 //!   run's remote is a [`CancelCopy`], whose copy the root ends
 //!   ([`AppRoot::cancel_copy`]). The run then ends as a failed copy does,
@@ -102,7 +103,7 @@ use crate::install_vm::{
     held_text, steps_vm, ConnectState, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
     UNLOCKED_TEXT,
 };
-use crate::link::{logged_remote_error, DaemonLink, LinkFailure};
+use crate::link::{logged_remote_error, LinkFailure};
 use crate::model::Connection;
 use crate::remote_runner::{CancelCopy, CopyCanceller};
 use crate::shell_state::ShellState;
@@ -201,6 +202,15 @@ struct Following {
     _watch: Subscription,
     /// Draws the page again each second, for the time the row has run.
     _ticks: Task<()>,
+}
+
+/// Why the open shell goes ([`AppRoot::shell_goes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellGoes {
+    /// Another Workspace is opened in its place.
+    AnotherWorkspace,
+    /// The same Workspace is opened again.
+    OpenedAgain,
 }
 
 /// A link held off for a run.
@@ -478,6 +488,12 @@ impl AppRoot {
             show(page, target, of.name, title, CheckState::Done(sections), cx);
             page.set_busy(busy, cx);
         });
+    }
+
+    /// Whether steps are under way on a runtime's machine: from a run's
+    /// start until its work has ended, or until the root shuts down.
+    pub fn steps_under_way(&self) -> bool {
+        self.runs.steps.is_some()
     }
 
     /// What the page disables things by, as it is now: whether an
@@ -1092,17 +1108,33 @@ impl AppRoot {
         self.page.update(cx, |page, cx| page.show_steps(vm, cx));
     }
 
-    /// The open shell is about to go (the root replaces it, for a switch of
-    /// Workspace or to open the same one again): steps whose "Connect" row
-    /// followed it say that it is no longer followed
-    /// ([`ConnectState::Left`]), and the following ends. The one place that
-    /// says so: whatever replaces or drops the shell calls this.
-    pub(super) fn shell_goes(&mut self, cx: &mut Context<Self>) {
-        let Some(following) = self.runs.following.take() else {
-            return;
-        };
-        tracing::debug!("the shell the steps' Connect row followed went");
-        self.not_followed(following.vm, cx);
+    /// The open shell is about to go, `why` saying what replaces it. The
+    /// one place that says what becomes of steps whose "Connect" row
+    /// followed it: whatever replaces or drops the shell calls this, with
+    /// its own reason.
+    ///
+    /// - [`ShellGoes::AnotherWorkspace`], a switch of Workspace: the row
+    ///   says that it is no longer followed ([`ConnectState::Left`], whose
+    ///   sentence says that another Workspace was opened), and the
+    ///   following ends.
+    /// - [`ShellGoes::OpenedAgain`], the same Workspace opened again
+    ///   ([`AppRoot::reopen`]): no other Workspace was opened, so that
+    ///   sentence is not said. The row stays as it stands, and `reopen`
+    ///   has it follow the shell it builds.
+    ///
+    /// The next plan's switch of the shown runtime passes a reason of its
+    /// own, with its own sentence: it is not a switch of Workspace either.
+    pub(super) fn shell_goes(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
+        match why {
+            ShellGoes::AnotherWorkspace => {
+                let Some(following) = self.runs.following.take() else {
+                    return;
+                };
+                tracing::debug!("the shell the steps' Connect row followed went");
+                self.not_followed(following.vm, cx);
+            }
+            ShellGoes::OpenedAgain => {}
+        }
     }
 
     /// The page's panel is closed: steps whose "Connect" row was still
@@ -1137,7 +1169,12 @@ impl AppRoot {
             return;
         };
         tracing::info!(workspace = %workspace.id, "opening the Workspace again");
-        self.replace_shell(&workspace, window, cx);
+        self.replace_shell(&workspace, ShellGoes::OpenedAgain, window, cx);
+        // Steps whose "Connect" row followed the shell that went follow
+        // this one: it is the same Workspace's, connecting again.
+        if let Some(following) = self.runs.following.take() {
+            self.follow(following.vm, cx);
+        }
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }
@@ -1194,15 +1231,29 @@ impl AppRoot {
 
 /// How the shell of `state` stands, for a "Connect" row that follows it,
 /// and whether that is the last thing the row says: connected, with the
-/// path its link took; stopped for good, with the link's own sentence;
-/// else waiting, with what its link last said went wrong, if anything.
+/// path its link took; stopped for good, with the headline of the link's
+/// own sentence; else waiting, with what its link last said went wrong, if
+/// anything.
+///
+/// What went wrong is read where the shell's banner reads it
+/// ([`ShellState::current_link_error`]), so the row and the banner never
+/// say two things. Of a stop's sentence the row takes the first line only,
+/// its headline: a row's text, and its accessible name, hold no line break.
 fn connect_state(state: &ShellState) -> (ConnectState, bool) {
     if state.model().connection() == Connection::Connected {
         let path = state.model().data_path().cloned();
         return (ConnectState::Connected(path), true);
     }
-    match state.link().and_then(DaemonLink::last_failure) {
-        Some(LinkFailure::Stopped { message, .. }) => (ConnectState::Stopped(message), true),
+    match state.current_link_error() {
+        Some(LinkFailure::Stopped { message, .. }) => {
+            let headline = message.lines().next().unwrap_or_default().trim().to_owned();
+            (ConnectState::Stopped(headline), true)
+        }
+        // A daemon of another version (`LinkFailure::VersionMismatch`) is
+        // said here as the link words it, not as the banner's sentence. It
+        // cannot reach a row today: only a link to a runtime on this
+        // computer says it, and a row exists only for a runtime on another
+        // machine, whose link says an older or a newer daemon as a stop.
         failure => {
             let text = failure
                 .map(|failure| failure.message().trim().to_owned())

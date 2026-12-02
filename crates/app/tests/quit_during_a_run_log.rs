@@ -86,11 +86,15 @@ fn quitting_during_a_run_logs_that_the_window_closed_and_no_name(cx: &mut TestAp
         [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
     );
     assert!(!captured.text().contains("because the window closed"));
+    assert!(root.read_with(cx, |root, _| root.steps_under_way()));
 
     // The app quits with the window open: the root shuts down, its runner
     // is dropped and the runner's thread joined.
-    drop(root);
     cx.quit();
+    // The root, which this test still holds, keeps no steps: they ended
+    // with the window, so nothing of them is left to end later.
+    assert!(!root.read_with(cx, |root, _| root.steps_under_way()));
+    drop(root);
 
     // The run went with the runner, and nothing was opened again or asked.
     release();

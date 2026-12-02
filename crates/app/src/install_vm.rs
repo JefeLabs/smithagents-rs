@@ -341,7 +341,7 @@ impl StepsVm {
         self.try_again = !matches!(error, RemoteError::DidNotAnswer | RemoteError::RunsThere);
         if cancelled && *step == Step::Copy && !stops_before_the_copy(error) {
             self.set(Step::Copy, StepState::Failed(CANCELLED_TEXT.to_owned()));
-            self.ending = Some(format!("The copy was cancelled. {}", copy_left_text(name)));
+            self.ending = Some(cancelled_text(name));
             return;
         }
         self.set(*step, StepState::Failed(step_failure_text(context, error)));
@@ -539,6 +539,16 @@ fn copy_left_text(name: &str) -> String {
     format!(
         "Nothing was stopped or replaced on {name}. A part of the copy may be left in the daemon's \
          folder there; the next copy tries to remove it first."
+    )
+}
+
+/// What a cancelled copy left. A cancel that lands as the copy completes
+/// can leave the whole copy there, checked, and not a part of it: nothing
+/// puts it in place, and the next copy tries to remove it first.
+fn cancelled_text(name: &str) -> String {
+    format!(
+        "The copy was cancelled. Nothing was stopped or replaced on {name}. The copy, or a part \
+         of it, may be left in the daemon's folder there; the next copy tries to remove it first."
     )
 }
 

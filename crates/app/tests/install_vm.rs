@@ -1305,9 +1305,9 @@ fn a_cancel_is_said_only_for_a_copy_it_ended() {
     assert_eq!(
         vm.ending.as_deref(),
         Some(
-            "The copy was cancelled. Nothing was stopped or replaced on build box. A part of the \
-             copy may be left in the daemon's folder there; the next copy tries to remove it \
-             first."
+            "The copy was cancelled. Nothing was stopped or replaced on build box. The copy, or a \
+             part of it, may be left in the daemon's folder there; the next copy tries to remove \
+             it first."
         )
     );
     assert!(!vm.cancel && vm.ended && vm.try_again);

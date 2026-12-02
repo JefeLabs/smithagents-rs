@@ -991,7 +991,7 @@ impl AppRoot {
         self.list.set_last_opened(id);
         let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
 
-        self.replace_shell(&workspace, window, cx);
+        self.replace_shell(&workspace, runs::ShellGoes::AnotherWorkspace, window, cx);
         self.open_id = workspace.id;
         if let Some(text) = status {
             say_lasting(&self.shell, text, cx);
@@ -1006,11 +1006,13 @@ impl AppRoot {
     fn replace_shell(
         &mut self,
         workspace: &Workspace,
+        why: runs::ShellGoes,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Steps whose "Connect" row follows this shell say that it went.
-        self.shell_goes(cx);
+        // Steps whose "Connect" row follows this shell are told why it
+        // goes.
+        self.shell_goes(why, cx);
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
         // Only the shells push notifications.

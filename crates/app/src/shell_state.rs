@@ -1312,7 +1312,9 @@ impl ShellState {
         Some(self.center_listener.clone())
     }
 
-    fn current_link_error(&self) -> Option<LinkFailure> {
+    /// What the link last said went wrong, from the one source the banner
+    /// is drawn from: a test's source when one was given, else the link.
+    pub(crate) fn current_link_error(&self) -> Option<LinkFailure> {
         match &self.link_failure {
             Some(source) => source(),
             None => self.link.as_ref().and_then(DaemonLink::last_failure),

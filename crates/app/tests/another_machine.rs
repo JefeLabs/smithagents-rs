@@ -17,7 +17,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -62,7 +62,7 @@ use smithagents_app::views::workspaces::{
     STEPS_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 use smithagents_app::views::workspaces::{
-    PageEvent, CANCEL_COPY_ID, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID,
+    PageEvent, CANCEL_COPY_ID, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID, PAGE_ID,
     WHERE_LOCAL_ID,
 };
 use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
@@ -2703,8 +2703,8 @@ fn a_held_run_whose_work_panics_still_reopens_the_workspace(cx: &mut TestAppCont
 
 /// What a cancelled copy leaves, under the rows.
 const CANCELLED_ENDING: &str = "The copy was cancelled. Nothing was stopped or replaced on build \
-                                box. A part of the copy may be left in the daemon's folder there; \
-                                the next copy tries to remove it first.";
+                                box. The copy, or a part of it, may be left in the daemon's folder \
+                                there; the next copy tries to remove it first.";
 /// The Connect row once its shell went.
 const NOT_FOLLOWED: &str = "Connect: done, Not followed: another Workspace was opened.";
 
@@ -2795,6 +2795,9 @@ fn cancel_is_offered_during_the_copy_only_and_says_what_it_leaves(cx: &mut TestA
         !drawn(cx, window, CANCEL_COPY_ID),
         "Cancel goes as it is pressed"
     );
+    // The button that had the focus is gone: the page takes it, so the
+    // keyboard is still on the page.
+    assert!(has_focus(cx, window, PAGE_ID));
     emit_cancel(cx, &root);
     until(cx, "the steps to end", |cx| ended(cx, window));
     let rows = row_names(cx, window);
@@ -3065,6 +3068,79 @@ fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
         "nothing was opened again"
     );
     assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+}
+
+/// The "Connect" row reads what went wrong where the shell's banner reads
+/// it, so the two never say two things; of a stop's sentence it takes the
+/// first line only; and the same Workspace opened again is followed on,
+/// never said to be another Workspace.
+#[gpui_kit::test]
+fn the_connect_row_reads_what_the_banner_reads(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine_to_restart();
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    // Studio's shells have no link: what went wrong is what this test says.
+    const TIMED_OUT: &str = "SSH to dev@build.example did not answer in time.";
+    let said = Rc::new(RefCell::new(LinkFailure::Other {
+        message: TIMED_OUT.into(),
+        kind: LinkErrorKind::Unreachable,
+    }));
+    let source = said.clone();
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |workspace, folder| {
+        let source = source.clone();
+        ShellOptions {
+            model: ShellModel::new(),
+            link_failure: Some(Rc::new(move || Some(source.borrow().clone()))),
+            ..offline(workspace, folder)
+        }
+    });
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 4);
+    assert_eq!(
+        row_names(cx, window)[3],
+        format!("Connect: running, {TIMED_OUT} · 0 s")
+    );
+
+    // Studio opened again while "Connect" runs: no other Workspace was
+    // opened, so the row does not say one was, and follows the new shell.
+    let before = current_shell(cx, &root);
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.reopen(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(current_shell(cx, &root) != before);
+    assert_eq!(
+        row_names(cx, window)[3],
+        format!("Connect: running, {TIMED_OUT} · 0 s")
+    );
+
+    // The link stops for good, with a sentence of two lines: the banner
+    // says both, the row its first, and neither holds a line break in a
+    // row's name.
+    *said.borrow_mut() = LinkFailure::Stopped {
+        message: "The daemon did not start on build box.\naddress already in use".into(),
+        kind: LinkErrorKind::StartFailed,
+    };
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        row_names(cx, window)[3],
+        "Connect: failed, The daemon did not start on build box."
+    );
+    press(cx, window, "escape");
+    assert_eq!(
+        banner_text(cx, window),
+        "The daemon did not start on build box.\naddress already in use"
+    );
 }
 
 /// A run whose steps have ended while "Connect" still runs: closing the

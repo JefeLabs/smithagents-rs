@@ -15,8 +15,8 @@ use smithagents_app::link::logged_remote_error;
 use smithagents_app::remote_runner::{CancelCopy, RemoteRunner};
 use smithagents_app::{remote_options, AppConfig};
 use smithagents_client::remote::{tar_len, Bundle, Remote, RemoteError};
-use smithagents_core::daemon::DaemonVersion;
-use smithagents_test_support::{scripted_config, Asked, ScriptedRemote};
+use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
+use smithagents_test_support::{scripted_config, Asked, Forwards, ScriptedRemote};
 
 #[test]
 fn a_works_answer_comes_back() {
@@ -192,6 +192,36 @@ fn every_call_but_the_copy_is_the_inner_remotes() {
         block_on(remote.check_machine(&|| {})).unwrap_err(),
         RemoteError::NoCheck
     );
+    // And the four the run itself does not make through the wrapper's own
+    // code: the route, a forward, the log and the question to a daemon
+    // that runs.
+    scripted.answer_routes(vec![Err(RemoteError::NoCheck)]);
+    scripted.forward_as(Forwards::Fails(RemoteError::DidNotStop));
+    scripted.answer_logs(vec![Err(RemoteError::NotInstalled)]);
+    scripted.answer_running(vec![Err(RemoteError::DidNotAnswer)]);
+    assert!(matches!(
+        block_on(remote.route()),
+        Err(RemoteError::NoCheck)
+    ));
+    assert!(matches!(
+        block_on(remote.forward(7000)),
+        Err(RemoteError::DidNotStop)
+    ));
+    assert!(matches!(
+        block_on(remote.log()),
+        Err(RemoteError::NotInstalled)
+    ));
+    let running = DaemonInfo {
+        pid: 4242,
+        port: 7000,
+        token: DaemonToken::new("a-token"),
+        version: "0.2.0".to_owned(),
+        tls: None,
+    };
+    assert_eq!(
+        block_on(remote.ask_running(&running)).unwrap_err(),
+        RemoteError::DidNotAnswer
+    );
     assert_eq!(
         scripted.asked(),
         [
@@ -199,7 +229,11 @@ fn every_call_but_the_copy_is_the_inner_remotes() {
             Asked::Check,
             Asked::Start,
             Asked::Activate,
-            Asked::CheckMachine
+            Asked::CheckMachine,
+            Asked::Route,
+            Asked::Forward(7000),
+            Asked::Log,
+            Asked::AskRunning
         ]
     );
     assert!(!canceller.cancelled());

@@ -5,7 +5,6 @@
 //! GPUI owns the main thread, so the runner keeps a Tokio runtime on a thread
 //! of its own, as the link does; the root owns the one runner and drops it as
 //! it shuts down. What the runner gives back is awaited on GPUI's foreground.
-
 //!
 //! [`CancelCopy`] is the `Remote` a run that copies is given: the page's
 //! Cancel ends its copy, and nothing else of the run.
