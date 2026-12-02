@@ -170,6 +170,15 @@ impl Effort {
     }
 }
 
+/// `AgentRole::is_model_name`: 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-`.
+pub fn is_model_name(text: &str) -> bool {
+    smithagents_plugin_protocol::AgentRole::is_model_name(text)
+}
+
+/// What a model that is not a model name ([`is_model_name`]) is refused with.
+pub const INVALID_MODEL: &str =
+    "A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -.";
+
 /// The most bytes of a `repository` (a record's identity of its repository)
 /// the daemon's match route reads.
 pub const MAX_REPOSITORY_BYTES: usize = 4096;
@@ -404,6 +413,21 @@ mod tests {
         .to_vec();
         assert_eq!(words, ["low", "medium", "high", "xhigh", "max"]);
         assert_eq!(serde_json::to_value(Effort::Xhigh).unwrap(), json!("xhigh"));
+    }
+
+    #[test]
+    fn a_model_is_the_agent_role_s_model_name() {
+        for ok in [
+            "opus",
+            "gemini-3.8-flash-medium",
+            "claude-sonnet-5-5[1m]",
+            "a/b:c@d.e_f",
+        ] {
+            assert!(is_model_name(ok), "{ok}");
+        }
+        for bad in ["", "-x", "with space", "modèle", &"m".repeat(101)] {
+            assert!(!is_model_name(bad), "{bad}");
+        }
     }
 
     #[test]

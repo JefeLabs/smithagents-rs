@@ -2257,6 +2257,7 @@ mod tests {
             IntentError::Polishing => "Polishing",
             IntentError::AlreadyAnswered => "AlreadyAnswered",
             IntentError::Invalid(_) => "Invalid",
+            IntentError::InvalidModel => "InvalidModel",
             IntentError::DependencyCycle => "DependencyCycle",
             IntentError::DependencyCrossRepo => "DependencyCrossRepo",
             IntentError::EvidenceInRepo => "EvidenceInRepo",
@@ -2268,7 +2269,7 @@ mod tests {
         }
     }
 
-    const VARIANTS: [&str; 15] = [
+    const VARIANTS: [&str; 16] = [
         "NotFound",
         "RepoNotFound",
         "AgentNotFound",
@@ -2276,6 +2277,7 @@ mod tests {
         "Polishing",
         "AlreadyAnswered",
         "Invalid",
+        "InvalidModel",
         "DependencyCycle",
         "DependencyCrossRepo",
         "EvidenceInRepo",
@@ -2341,6 +2343,7 @@ mod tests {
                 S::BAD_REQUEST,
                 "invalid",
             ),
+            (IntentError::InvalidModel, S::BAD_REQUEST, "invalid_model"),
             (
                 IntentError::DependencyCycle,
                 S::CONFLICT,

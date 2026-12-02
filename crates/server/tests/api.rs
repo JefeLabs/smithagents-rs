@@ -1960,6 +1960,64 @@ async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_
 }
 
 #[tokio::test]
+async fn a_model_that_is_not_a_model_name_is_refused_and_nothing_is_stored() {
+    let fx = fixture(FakeHarness::scripted(vec![]), 64).await;
+    let before = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await
+        .1;
+    for model in ["-x", "", "with space"] {
+        let body = json!({"queue_limit": null, "programs": {"codex": {"model": model}}});
+        let (status, answer) = fx
+            .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model:?}");
+        assert_eq!(answer["error"], "invalid_model");
+        assert_eq!(
+            answer["message"],
+            "A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -."
+        );
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        before
+    );
+    // A model name in every program is stored.
+    let body = json!({"queue_limit": null, "programs": {
+        "claude_code": {"model": "claude-sonnet-5-5[1m]"},
+        "agy": {"model": "gemini-3.8-flash-medium"},
+        "codex": {"model": "example-model"}}});
+    let (status, answer) = fx
+        .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer["programs"]["agy"]["model"],
+        "gemini-3.8-flash-medium"
+    );
+
+    // Each program's model is checked, not Codex's alone, and a body that
+    // is refused changes nothing of what the one before it stored.
+    for program in ["claude_code", "agy", "codex"] {
+        let body =
+            json!({"queue_limit": 3, "program": "agy", "programs": {program: {"model": "-x"}}});
+        let (status, refused) = fx
+            .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{program}");
+        assert_eq!(refused["error"], "invalid_model", "{program}");
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        answer
+    );
+}
+
+#[tokio::test]
 async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
     let fx = default_fx().await;
     let (status, body) = fx

@@ -75,7 +75,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Deserializer};
-use smithagents_core::agent::{AgentProgram, AgentState, Repo};
+use smithagents_core::agent::{is_model_name, AgentProgram, AgentState, Repo, INVALID_MODEL};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
@@ -160,6 +160,9 @@ pub enum IntentError {
     AlreadyAnswered,
     #[error("{0}")]
     Invalid(String),
+    /// A model of the agent defaults is not a model name (HTTP 400).
+    #[error("{INVALID_MODEL}")]
+    InvalidModel,
     #[error("dependency would create a cycle")]
     DependencyCycle,
     #[error("dependency is in a different repository")]
@@ -211,6 +214,7 @@ impl IntentError {
             IntentError::Polishing => "polishing",
             IntentError::AlreadyAnswered => "already_answered",
             IntentError::Invalid(_) => "invalid",
+            IntentError::InvalidModel => "invalid_model",
             IntentError::DependencyCycle => "dependency_cycle",
             IntentError::DependencyCrossRepo => "dependency_cross_repo",
             IntentError::EvidenceInRepo => "evidence_in_repo",
@@ -238,6 +242,7 @@ impl IntentError {
             | IntentError::Polishing
             | IntentError::AlreadyAnswered
             | IntentError::Invalid(_)
+            | IntentError::InvalidModel
             | IntentError::DependencyCycle
             | IntentError::DependencyCrossRepo
             | IntentError::EvidenceInRepo
@@ -266,7 +271,7 @@ impl IntentError {
             | IntentError::FixedDependency
             | IntentError::BaseBranchFailed
             | IntentError::NeedsSourceControl => S::CONFLICT,
-            IntentError::Invalid(_) => S::BAD_REQUEST,
+            IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
             IntentError::Store(_) => S::INTERNAL_SERVER_ERROR,
         };
         (status, self.code())
@@ -1565,7 +1570,8 @@ impl IntentService {
     /// at once, and wakes the scheduler (a limit turned off starts the
     /// intents it held without waiting for a sample). A queue limit or a
     /// limit of 0 is stored as none (off); a queue limit above
-    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
+    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid`, a
+    /// program's model that is not a model name is `InvalidModel`, and
     /// nothing is stored. The record is replaced whole. Returns what was
     /// stored.
     pub async fn set_agent_defaults(
@@ -1593,6 +1599,18 @@ impl IntentService {
                 )));
             }
             let limits = request.limits.validated().map_err(IntentError::Invalid)?;
+            // A model given is a model name, in every program, whichever
+            // one runs; one that stays as stored was checked when it came.
+            if let Some(given) = &request.programs {
+                let named = |p: AgentProgram| given.of(p).model.as_deref();
+                if AgentProgram::ALL
+                    .into_iter()
+                    .filter_map(named)
+                    .any(|model| !is_model_name(model))
+                {
+                    return Err(IntentError::InvalidModel);
+                }
+            }
             // The program and each program's model and effort: as given,
             // and what is stored for the one a request leaves out.
             let (program, programs) = match (request.program, request.programs) {

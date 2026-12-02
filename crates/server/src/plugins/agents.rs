@@ -11,13 +11,12 @@
 
 use std::ffi::OsStr;
 
+use smithagents_core::agent::AgentProgram;
 use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
 
 use super::LoadedPlugin;
 
-/// The daemon's compiled-in adapters, which an agent provider's binding names.
-pub const ADAPTERS: [&str; 3] = ["claude_code", "agy", "codex"];
 /// Discovery's reason for an installed plugin that declares `[provides.agent]`.
 pub(crate) const INSTALLED_AGENT_PROVIDER: &str = "plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built";
 /// The commands the embedded agent providers' bindings name: Claude Code's,
@@ -160,7 +159,8 @@ fn provider(manifest: &Manifest) -> Option<AgentProvider> {
 /// manager cleans each sentence as it does every note.
 fn refusal(candidate: &AgentProvider, honoured: &[AgentProvider]) -> Option<String> {
     let adapter = candidate.adapter();
-    if !ADAPTERS.contains(&adapter) {
+    // The daemon's adapters are its programs' ([`AgentProgram::adapter`]).
+    if AgentProgram::from_adapter(adapter).is_none() {
         return Some(format!(
             "[provides.agent.command] names the adapter {adapter:?}, which this daemon does not have, so it is unsupported here and provides no agent program"
         ));

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_core::secrets::{CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES};
 use smithagents_plugin_host::{
@@ -805,6 +806,33 @@ fn no_variable_is_in_two_agent_providers_rules() {
         }
     }
     assert_eq!(seen.len(), 20 + 3 + 5);
+}
+
+#[test]
+fn each_program_s_name_and_adapter_are_its_built_in_plugin_s() {
+    let mut programs = Vec::new();
+    for plugin in embedded_plugins() {
+        let Some(binding) = plugin
+            .manifest
+            .provides
+            .agent
+            .as_ref()
+            .and_then(|r| r.command.as_ref())
+        else {
+            continue;
+        };
+        let program = AgentProgram::from_adapter(&binding.adapter)
+            .expect("a built-in provider's adapter is a program's");
+        assert_eq!(
+            program.name(),
+            plugin.manifest.name,
+            "{}",
+            plugin.manifest.id
+        );
+        programs.push(program);
+    }
+    // Each program has its provider, so the loop above read all three.
+    assert_eq!(programs, AgentProgram::ALL);
 }
 
 #[tokio::test]
