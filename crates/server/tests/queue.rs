@@ -491,6 +491,27 @@ impl Fx {
         }
     }
 
+    /// Polls until the agent is `Done` and its turn's slot is free. The
+    /// service writes `Done` before it frees the slot, so a message sent on
+    /// the state alone can still be answered "turn in progress".
+    async fn wait_idle(&self, id: AgentId) -> Agent {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let a = self.agent(id).await;
+            let in_flight = self.agents.turn_in_flight(id);
+            if a.state == AgentState::Done && !in_flight {
+                return a;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out; agent {} is {:?}, turn in flight: {in_flight}",
+                a.name,
+                a.state
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// `IntentUpdated` payloads for `id` published after `seq`, in order.
     fn updates_since(&self, seq: u64, id: IntentId) -> Vec<Intent> {
         self.bus
@@ -1761,8 +1782,7 @@ async fn send_under_a_hold_queues_and_the_intent_starts_when_it_ends() {
     // turn is still Working, and its agent takes another message after it.
     assert_eq!(f.agent(manual.id).await.state, AgentState::Working);
     f.h.release(1);
-    f.wait_agent(manual.id, |a| a.state == AgentState::Done)
-        .await;
+    f.wait_idle(manual.id).await;
     f.agents
         .send_message(manual.id, "again".into())
         .await

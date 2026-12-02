@@ -1180,6 +1180,25 @@ async fn a_turn_gives_the_parser_s_events_of_each_line_in_order() {
         assert!(want.len() > 3, "{fixture}: {want:?}");
         assert_eq!(events, want, "{fixture}");
     }
+
+    // A blank line and one of blanks only, between events, give no event
+    // and end nothing: the events are those of the fixture without them.
+    let hello = std::fs::read_to_string(FIXTURE).unwrap();
+    let want: Vec<HarnessEvent> = hello
+        .lines()
+        .flat_map(|line| parse_events(line).unwrap())
+        .collect();
+    let mut lines: Vec<&str> = hello.lines().collect();
+    assert!(lines.iter().all(|line| !line.trim().is_empty()));
+    lines.insert(2, "   ");
+    lines.insert(1, "");
+    let dir = tempfile::tempdir().unwrap();
+    let blanks = dir.path().join("blanks.jsonl");
+    std::fs::write(&blanks, format!("{}\n", lines.join("\n"))).unwrap();
+    assert!(std::fs::read_to_string(&blanks).unwrap().contains("\n\n"));
+    let env = setup(&[("FAKE_CLAUDE_FIXTURE", blanks.to_str().unwrap())]);
+    let events = collect(&env, req(env.dir.path(), None)).await;
+    assert_eq!(events, want, "with blank lines");
 }
 
 /// What the move of the spawn (Task 6) could change and no other test reads:
@@ -1204,4 +1223,225 @@ async fn a_turn_runs_in_its_folder_with_the_prompt_on_standard_input() {
         std::fs::canonicalize(work.path()).unwrap()
     );
     assert_eq!(std::fs::read_to_string(&stdin_file).unwrap(), prompt);
+}
+
+// ---- more of what the move of the spawn and the environment could change ----
+
+/// `env`'s program behind a wrapper that, for a start whose arguments hold
+/// `--version`, writes into the returned folder what it was started with:
+/// `args` (one per line), `cwd`, `stdin-kind` (`a pipe` or `not a pipe`) and
+/// `stdin` (everything read from it).
+fn recording_the_version_probe(env: &Env) -> (ClaudeCodeHarness, tempfile::TempDir) {
+    let records = tempfile::tempdir().unwrap();
+    let at = |name: &str| sh_quoted(records.path().join(name).to_str().unwrap());
+    let wrapper = env.dir.path().join("probed-claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" --version \"*)\n\
+             printf '%s\\n' \"$@\" > {args}\npwd -P > {cwd}\n\
+             if [ -p /dev/stdin ]; then echo 'a pipe' > {kind}; else echo 'not a pipe' > {kind}; fi\n\
+             cat > {stdin}\n;;\nesac\nexec {bin} \"$@\"\n",
+            args = at("args"),
+            cwd = at("cwd"),
+            kind = at("stdin-kind"),
+            stdin = at("stdin"),
+            bin = sh_quoted(env.harness.bin.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (ClaudeCodeHarness { bin: wrapper }, records)
+}
+
+#[tokio::test]
+async fn the_version_is_read_with_version_alone_in_the_run_s_folder_and_no_standard_input() {
+    // The one way to the version read today: a structured run whose option
+    // the program refused.
+    let env = setup(&[
+        ("FAKE_CLAUDE_STDERR", "error: unknown option '--restricted'"),
+        ("FAKE_CLAUDE_EXIT", "1"),
+        ("FAKE_CLAUDE_VERSION", "2.1.200 (Claude Code)"),
+    ]);
+    let (harness, records) = recording_the_version_probe(&env);
+    let work = tempfile::tempdir().unwrap();
+    let err = harness
+        .run_structured(sreq(work.path(), "the run's prompt", PATIENCE))
+        .await
+        .unwrap_err();
+    // The version was read: only it says "older".
+    assert!(matches!(err, HarnessError::ProgramTooOld { .. }), "{err:?}");
+    let read = |name: &str| std::fs::read_to_string(records.path().join(name)).unwrap();
+    assert_eq!(read("args"), "--version\n");
+    assert_eq!(
+        std::fs::canonicalize(read("cwd").trim_end()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
+    );
+    assert_eq!(read("stdin-kind"), "not a pipe\n");
+    assert_eq!(read("stdin"), "");
+}
+
+#[tokio::test]
+async fn a_structured_run_runs_in_its_folder_with_the_prompt_on_standard_input() {
+    let records = tempfile::tempdir().unwrap();
+    let cwd_file = records.path().join("cwd");
+    let (env, stdin_file, _files) =
+        structured_env(&[("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap())]);
+    let work = tempfile::tempdir().unwrap();
+    // Nothing is added to the prompt and nothing taken from it: no newline
+    // at its end, none dropped inside it.
+    let prompt = "- first line\nsecond line: naïve\n\nlast, with no newline";
+    env.harness
+        .run_structured(sreq(work.path(), prompt, PATIENCE))
+        .await
+        .unwrap();
+    let ran_in = std::fs::read_to_string(&cwd_file).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(ran_in.trim_end()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stdin_file).unwrap(),
+        "- first line\nsecond line: naïve\n\nlast, with no newline"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_exit_says_claude_exited_with_its_status_and_the_tail_of_stderr() {
+    use smithagents_server::harness::claude_parser::parse_events;
+    let fails = [("FAKE_CLAUDE_EXIT", "3")];
+    let says = [("FAKE_CLAUDE_STDERR", "boom: auth expired\nsecond line")];
+
+    // A turn: every event of what it printed, then the failure.
+    let mut printed: Vec<HarnessEvent> = std::fs::read_to_string(FIXTURE)
+        .unwrap()
+        .lines()
+        .flat_map(|line| parse_events(line).unwrap())
+        .collect();
+    let mut vars = vec![("FAKE_CLAUDE_FIXTURE", FIXTURE)];
+    vars.extend(fails);
+    let quiet = setup(&vars);
+    vars.extend(says);
+    let loud = setup(&vars);
+    let events = collect_within(&loud, req(loud.dir.path(), None), PATIENCE).await;
+    let mut want = printed.clone();
+    want.push(HarnessEvent::Failed {
+        message: "claude exited with exit status: 3; stderr: boom: auth expired\nsecond line"
+            .into(),
+    });
+    assert_eq!(events, want);
+    // Nothing on stderr: the status alone.
+    let events = collect_within(&quiet, req(quiet.dir.path(), None), PATIENCE).await;
+    printed.push(HarnessEvent::Failed {
+        message: "claude exited with exit status: 3".into(),
+    });
+    assert_eq!(events, printed);
+
+    // A structured run that printed nothing usable.
+    let mut vars = fails.to_vec();
+    let quiet = setup(&vars);
+    vars.extend(says);
+    let loud = setup(&vars);
+    let failure = |env: Env| async move {
+        match env
+            .harness
+            .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+            .await
+        {
+            Err(HarnessError::Failed(message)) => message,
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        failure(loud).await,
+        "claude exited with exit status: 3; stderr: boom: auth expired\nsecond line"
+    );
+    assert_eq!(failure(quiet).await, "claude exited with exit status: 3");
+}
+
+/// Whether a variable's name is one `/bin/sh` hands on: a shell identifier.
+fn is_shell_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Fails unless the names fake-claude found (`names_file`) are exactly the
+/// daemon's own (this test process's, but a plugin secret's), `added` and
+/// those a shell sets by itself. No name of the developer's environment is
+/// printed: a failure says how many names are missing or not expected.
+fn assert_exactly_the_daemon_s_names_and(added: &[&str], names_file: &Path, what: &str) {
+    use std::collections::BTreeSet;
+
+    // What `/bin/sh` sets or changes by itself, here or in the daemon; and
+    // the loader's variables, which macOS takes from the environment of a
+    // system program such as `/bin/sh` (cargo sets one for its tests).
+    const SHELL_S_OWN: [&str; 4] = ["OLDPWD", "PWD", "SHLVL", "_"];
+    let own = |name: &String| !SHELL_S_OWN.contains(&name.as_str()) && !name.starts_with("DYLD_");
+    let text = std::fs::read_to_string(names_file).unwrap();
+    let got: BTreeSet<String> = text.lines().map(str::to_owned).filter(own).collect();
+    let want: BTreeSet<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| is_shell_name(name) && !name.starts_with("SMITHAGENTS_SECRET_"))
+        .chain(added.iter().map(|name| (*name).to_owned()))
+        .filter(own)
+        .collect();
+    for name in added {
+        assert!(got.contains(*name), "{what}: {name} is not there");
+    }
+    let missing = want.difference(&got).count();
+    let extra = got.difference(&want).count();
+    assert_eq!(
+        (missing, extra),
+        (0, 0),
+        "{what}: names of the daemon's that are missing, and names nothing accounts for"
+    );
+}
+
+/// The names only: the test above this section reads the given value and
+/// that no plugin secret is there; this one that nothing else is added and
+/// nothing of the daemon's is dropped, for a turn and for a structured run.
+#[tokio::test]
+async fn a_turn_and_a_structured_run_get_the_daemon_s_names_and_the_given_one_and_no_other() {
+    let given = AgentEnv::new(vec![("A1_GIVEN_VAR".into(), Secret::new(GIVEN))]);
+    let files = tempfile::tempdir().unwrap();
+    let names = files.path().join("names");
+    let asks = [("FAKE_CLAUDE_ENV_NAMES_FILE", names.to_str().unwrap())];
+
+    let mut vars = vec![("FAKE_CLAUDE_FIXTURE", FIXTURE)];
+    vars.extend(asks);
+    let env = setup(&vars);
+    let mut turn = req(env.dir.path(), None);
+    turn.env = given.clone();
+    collect_within(&env, turn, PATIENCE).await;
+    // The given one, and what `setup`'s wrapper exports for the fake.
+    assert_exactly_the_daemon_s_names_and(
+        &[
+            "A1_GIVEN_VAR",
+            "FAKE_CLAUDE_ARGS_FILE",
+            "FAKE_CLAUDE_ENV_NAMES_FILE",
+            "FAKE_CLAUDE_FIXTURE",
+        ],
+        &names,
+        "a turn",
+    );
+
+    std::fs::remove_file(&names).unwrap();
+    let (env, _stdin, _out) = structured_env(&asks);
+    let mut run = sreq(env.dir.path(), "p", PATIENCE);
+    run.env = given;
+    env.harness.run_structured(run).await.unwrap();
+    assert_exactly_the_daemon_s_names_and(
+        &[
+            "A1_GIVEN_VAR",
+            "FAKE_CLAUDE_ARGS_FILE",
+            "FAKE_CLAUDE_ENV_NAMES_FILE",
+            "FAKE_CLAUDE_STDIN_FILE",
+            "FAKE_CLAUDE_STRUCTURED_FILE",
+        ],
+        &names,
+        "a structured run",
+    );
 }
