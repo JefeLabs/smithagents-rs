@@ -120,6 +120,14 @@ impl StandIn {
         Some(text.lines().map(str::to_owned).collect())
     }
 
+    /// Forgets the runs so far: [`Self::runs`] counts from here, and no
+    /// arguments are left to take.
+    pub fn forget_runs(&self) {
+        for name in ["runs", "args"] {
+            let _ = std::fs::remove_file(self.out(name));
+        }
+    }
+
     /// How many times a listing ran (`--version` is not counted).
     pub fn runs(&self) -> usize {
         std::fs::read_to_string(self.out("runs")).map_or(0, |text| text.lines().count())
