@@ -10,6 +10,12 @@
 //!   Enter does nothing: only a click, or Space, starts. **A remote action
 //!   starts at once**: its start only plans, and the approval sheet it
 //!   opens is the decision.
+//! - **An action with inputs asks through a form** (`ActionForm`), remote
+//!   or local: its button reads `Review plan…` or `Run`, Enter starts
+//!   nothing, and a click outside the form does not close it. The values
+//!   sent are what the boxes hold when the button is pressed. A refusal, or
+//!   a start with no answer, is said in the form, which keeps every value;
+//!   after no answer its button stays off.
 //! - **An open run first.** The daemon refuses a start whose record has an
 //!   open run of the action, after the person went through the question or
 //!   a form. When the model holds such a run, one record's press opens that
@@ -26,14 +32,19 @@
 //! The log holds the plugin and action ids, how many records, and a
 //! refusal's status and code.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use futures::channel::oneshot;
 use futures::future::{select, Either};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit::{
-    Context, Entity, EventEmitter, IntoElement as _, SharedString, Styled as _, Subscription, Task,
-    Window,
+    px, AppContext as _, Context, Entity, EntityId, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window,
 };
 use smithagents_client::ClientError;
 use smithagents_core::action::{ActionBatch, RunState};
@@ -41,15 +52,20 @@ use smithagents_core::action::{ActionBatch, RunState};
 use crate::action_runs::NewsKind;
 use crate::action_runs_vm::{handed_over_text, run_notice};
 use crate::actions_vm::{
-    action_name, in_progress_text, is_remote, local_question, local_question_title, open_runs,
-    start_failed_title, start_request, started_text, Offer, RUN_LABEL, START_SILENT_TEXT,
+    action_name, form_subtitle, in_progress_text, is_remote, local_question, local_question_title,
+    local_runs_text, open_runs, start_failed_title, start_request, started_text, Offer,
+    FORM_CANCEL_LABEL, REMOTE_FORM_NOTE, REVIEW_PLAN_LABEL, RUN_LABEL, START_SILENT_TEXT,
 };
+use crate::form_vm::action_fields;
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
 use crate::sheet_vm::SheetRuns;
 use crate::shell_state::ShellState;
+use crate::theme_adapter::token_paint;
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, NOT_CONNECTED_TEXT};
+use crate::views::input_form::InputForm;
+use crate::views::keys::without_enter;
 use crate::views::question::{self, Question};
 use crate::views::{answered, run_sheet};
 
@@ -67,6 +83,18 @@ pub const LOCAL_QUESTION_TITLE_ID: &str = "action-question-title";
 pub const LOCAL_QUESTION_TEXT_ID: &str = "action-question-text";
 pub const LOCAL_QUESTION_CANCEL_ID: &str = "action-question-cancel";
 pub const LOCAL_QUESTION_RUN_ID: &str = "action-question-run";
+/// An action's form: the dialog's content, and its parts.
+pub const ACTION_FORM_ID: &str = "action-form";
+pub const ACTION_FORM_TITLE_ID: &str = "action-form-title";
+pub const ACTION_FORM_SUBTITLE_ID: &str = "action-form-subtitle";
+pub const ACTION_FORM_NOTE_ID: &str = "action-form-note";
+/// What was said last: a refusal, or that no answer came.
+pub const ACTION_FORM_SAID_ID: &str = "action-form-said";
+pub const ACTION_FORM_CANCEL_ID: &str = "action-form-cancel";
+pub const ACTION_FORM_SUBMIT_ID: &str = "action-form-submit";
+
+/// How wide a form is.
+const FORM_WIDTH: f32 = 480.;
 
 /// A start waiting for its answer.
 struct Waiting {
@@ -81,6 +109,8 @@ struct Waiting {
 pub struct ActionStarter {
     state: Entity<ShellState>,
     waiting: Option<Waiting>,
+    /// The form on screen, kept until its dialog closes.
+    form: Option<Entity<ActionForm>>,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     _observe: Subscription,
@@ -95,6 +125,7 @@ impl ActionStarter {
             connection: state.read(cx).model().connection(),
             state,
             waiting: None,
+            form: None,
             _observe: observe,
         }
     }
@@ -159,10 +190,123 @@ impl ActionStarter {
             notify_failure(&offer, &in_progress_text(open.len()), false, window, cx);
             return;
         }
-        if is_remote(&offer.action) {
-            self.start(offer, window, cx);
+        if !offer.action.inputs.is_empty() {
+            // Its form is the question, for a local action too.
+            self.open_form(offer, window, cx);
+        } else if is_remote(&offer.action) {
+            self.start(offer, serde_json::json!({}), window, cx);
         } else {
             self.ask_first(offer, window, cx);
+        }
+    }
+
+    /// Opens the form of an action with inputs. The boxes are made here,
+    /// before the dialog opens, and kept until it closes.
+    fn open_form(&mut self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
+        let (plugin, runtime) = {
+            let state = self.state.read(cx);
+            (
+                plugin_name(state.model().plugins(), &offer.plugin_id),
+                state.runtime_name().to_owned(),
+            )
+        };
+        tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, targets = offer.targets.len(), "an action's form opens");
+        let remote = is_remote(&offer.action);
+        let fields = action_fields(&offer.plugin_id, &offer.action.inputs);
+        let input = {
+            let state = self.state.clone();
+            cx.new(|cx| InputForm::new(state, fields, window, cx))
+        };
+        let title: SharedString = action_name(&offer.action).into();
+        let starter = cx.entity().downgrade();
+        let form = cx.new(|_| ActionForm {
+            state: self.state.clone(),
+            subtitle: form_subtitle(&offer, &plugin).into(),
+            note: if remote {
+                REMOTE_FORM_NOTE.into()
+            } else {
+                local_runs_text(&runtime).into()
+            },
+            submit_label: if remote { REVIEW_PLAN_LABEL } else { RUN_LABEL },
+            offer,
+            input,
+            said: None,
+            silent: false,
+            busy: false,
+            starter: starter.clone(),
+        });
+        self.form = Some(form.clone());
+        let first_build = Rc::new(Cell::new(true));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            // The builder runs again whenever the dialog layer rebuilds:
+            // focus the first box only on the first run.
+            if first_build.replace(false) {
+                let input = form.read(cx).input.clone();
+                input.update(cx, |input, cx| input.focus_first(window, cx));
+            }
+            let closed = |starter: &WeakEntity<ActionStarter>, form: &Entity<ActionForm>| {
+                let (starter, id) = (starter.clone(), form.entity_id());
+                move |cx: &mut gpui_kit::App| {
+                    let _ = starter.update(cx, |starter, _| starter.form_closed(id));
+                }
+            };
+            let (on_cancel, on_close) = (closed(&starter, &form), closed(&starter, &form));
+            let content = form.clone();
+            dialog
+                .width(px(FORM_WIDTH))
+                .close_button(false)
+                // A click outside the form does not close it: what was typed
+                // is not lost to a stray click. Escape and `Cancel` close it.
+                .overlay_closable(false)
+                // Enter, in a field or anywhere, dispatches the dialog's
+                // `Confirm`, which runs this: it starts nothing.
+                .on_ok(|_, _, _| false)
+                .on_cancel(move |_, _, cx| {
+                    on_cancel(cx);
+                    true
+                })
+                .on_close(move |_, _, cx| on_close(cx))
+                .title(
+                    Label::new(title.clone())
+                        .id(ACTION_FORM_TITLE_ID)
+                        .text_color(cx.theme().popover_foreground),
+                )
+                .content(move |body, _, _| body.child(content.clone()))
+        });
+    }
+
+    /// The form `id` closed: the starter no longer holds it.
+    fn form_closed(&mut self, id: EntityId) {
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|form| form.entity_id() == id)
+        {
+            self.form = None;
+        }
+    }
+
+    /// Says `text` in the form, when one is open; `silent` for good keeps its
+    /// button disabled. `false` when no form is open.
+    fn tell_form(&mut self, text: &str, silent: bool, cx: &mut Context<Self>) -> bool {
+        let Some(form) = &self.form else {
+            return false;
+        };
+        form.update(cx, |form, cx| {
+            form.said = Some(text.to_owned().into());
+            form.silent |= silent;
+            cx.notify();
+        });
+        true
+    }
+
+    /// The form's button waits while a start does.
+    fn form_waits(&mut self, waits: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &self.form {
+            form.update(cx, |form, cx| {
+                form.busy = waits;
+                cx.notify();
+            });
         }
     }
 
@@ -193,7 +337,9 @@ impl ActionStarter {
             asked,
             move |window, cx| {
                 let offer = offer.clone();
-                let _ = starter.update(cx, |starter, cx| starter.start(offer, window, cx));
+                let _ = starter.update(cx, |starter, cx| {
+                    starter.start(offer, serde_json::json!({}), window, cx)
+                });
             },
             window,
             cx,
@@ -202,7 +348,13 @@ impl ActionStarter {
 
     /// Sends the start for `offer` and waits for its answer, at most the
     /// shell's command timeout, raced against the connection dropping.
-    fn start(&mut self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
+    fn start(
+        &mut self,
+        offer: Offer,
+        inputs: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy() {
             tracing::debug!("a start is already in flight");
             return;
@@ -219,11 +371,13 @@ impl ActionStarter {
                 commands.start_action_runs(
                     &offer.plugin_id,
                     &offer.action.id,
-                    start_request(&offer, serde_json::json!({})),
+                    start_request(&offer, inputs),
                 )
             });
         let Some(command) = command else {
-            notify_failure(&offer, NOT_CONNECTED_TEXT, false, window, cx);
+            if !self.tell_form(NOT_CONNECTED_TEXT, false, cx) {
+                notify_failure(&offer, NOT_CONNECTED_TEXT, false, window, cx);
+            }
             return;
         };
         tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, targets = offer.targets.len(), "starting an action");
@@ -244,6 +398,7 @@ impl ActionStarter {
             give_up: Some(give_up),
             _wait: wait,
         });
+        self.form_waits(true, cx);
         cx.notify();
     }
 
@@ -257,10 +412,14 @@ impl ActionStarter {
         cx: &mut Context<Self>,
     ) {
         self.waiting = None;
+        self.form_waits(false, cx);
         match answer {
             None => {
                 tracing::warn!("the daemon did not answer a start in time");
-                notify_failure(&offer, START_SILENT_TEXT, true, window, cx);
+                // A form says it itself and keeps its button off for good.
+                if !self.tell_form(START_SILENT_TEXT, true, cx) {
+                    notify_failure(&offer, START_SILENT_TEXT, true, window, cx);
+                }
             }
             Some(Err(error)) => {
                 match &error {
@@ -272,9 +431,18 @@ impl ActionStarter {
                     other => tracing::warn!("cannot start an action: {other}"),
                 }
                 let text = shown_text(&command_error_text(&error), MAX_SHOWN_MESSAGE_CHARS);
-                notify_failure(&offer, &text, false, window, cx);
+                // A refused start keeps the form open with every value.
+                if !self.tell_form(&text, false, cx) {
+                    notify_failure(&offer, &text, false, window, cx);
+                }
             }
-            Some(Ok(batch)) => self.started(offer, batch, window, cx),
+            Some(Ok(batch)) => {
+                // The form closes first.
+                if self.form.take().is_some() {
+                    window.close_dialog(cx);
+                }
+                self.started(offer, batch, window, cx)
+            }
         }
         cx.notify();
     }
@@ -330,6 +498,111 @@ impl ActionStarter {
                 notify(kind, told.title, told.text, stays, window, cx);
             }
         }
+    }
+}
+
+/// An action's form: what the dialog draws. Its values are read from the
+/// boxes at the press of its button and nowhere else.
+struct ActionForm {
+    state: Entity<ShellState>,
+    offer: Offer,
+    subtitle: SharedString,
+    note: SharedString,
+    submit_label: &'static str,
+    input: Entity<InputForm>,
+    /// What was said last: a refusal, or that no answer came.
+    said: Option<SharedString>,
+    /// No answer came: the button stays off, as the start may have gone
+    /// through.
+    silent: bool,
+    /// A start waits for its answer.
+    busy: bool,
+    starter: WeakEntity<ActionStarter>,
+}
+
+impl ActionForm {
+    /// What the button's press sends: the offer and the form's values; or
+    /// nothing, when the form is waiting or not to be sent, or a problem is
+    /// drawn under its field.
+    fn collect(&mut self, cx: &mut Context<Self>) -> Option<(Offer, serde_json::Value)> {
+        if self.busy || self.silent {
+            return None;
+        }
+        match self.input.read(cx).values(cx) {
+            Ok(values) => {
+                self.said = None;
+                cx.notify();
+                Some((self.offer.clone(), values))
+            }
+            Err(problems) => {
+                self.input
+                    .update(cx, |input, cx| input.show_problems(problems, cx));
+                None
+            }
+        }
+    }
+}
+
+impl Render for ActionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let native = self.state.read(cx).shared_native_theme();
+        let destructive = token_paint(native.as_deref(), "destructive", cx);
+        let muted = cx.theme().muted_foreground;
+        let submittable = !self.busy && !self.silent && self.input.read(cx).can_submit();
+        let (form, starter) = (cx.entity().downgrade(), self.starter.clone());
+        // Enter never submits: only a click, or Space once the focus is on it.
+        let submit = without_enter(
+            Button::new(ACTION_FORM_SUBMIT_ID)
+                .label(self.submit_label)
+                .primary()
+                .disabled(!submittable)
+                .on_click(move |_, window, cx| {
+                    let taken = form.update(cx, |form, cx| form.collect(cx)).ok().flatten();
+                    if let Some((offer, values)) = taken {
+                        let _ = starter
+                            .update(cx, |starter, cx| starter.start(offer, values, window, cx));
+                    }
+                }),
+        );
+        let (starter, id) = (self.starter.clone(), cx.entity_id());
+        let cancel = Button::new(ACTION_FORM_CANCEL_ID)
+            .label(FORM_CANCEL_LABEL)
+            .outline()
+            .on_click(move |_, window, cx| {
+                let _ = starter.update(cx, |starter, _| starter.form_closed(id));
+                window.close_dialog(cx);
+            });
+        v_flex()
+            .id(ACTION_FORM_ID)
+            .test_support()
+            .w_full()
+            .gap_3()
+            .child(
+                Label::new(self.subtitle.clone())
+                    .id(ACTION_FORM_SUBTITLE_ID)
+                    .text_color(muted),
+            )
+            .child(
+                Label::new(self.note.clone())
+                    .id(ACTION_FORM_NOTE_ID)
+                    .text_sm()
+                    .text_color(muted),
+            )
+            .child(self.input.clone())
+            .children(self.said.clone().map(|said| {
+                Label::new(said)
+                    .id(ACTION_FORM_SAID_ID)
+                    .text_sm()
+                    .text_color(destructive)
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(cancel)
+                    .child(submit),
+            )
     }
 }
 

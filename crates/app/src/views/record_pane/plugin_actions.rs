@@ -1,8 +1,9 @@
 //! The Record panel's plugin actions: the row under the host actions' row
 //! with a button for each action of the record's plugin that applies to its
-//! resource and takes no input ([`record_actions`]). A press hands the offer
-//! its button was drawn for to the panel's [`ActionStarter`], which asks
-//! first for a local action and starts a remote one's plan.
+//! resource ([`record_actions`]), those that take inputs too. A press hands
+//! the offer its button was drawn for to the panel's [`ActionStarter`], which
+//! opens a form for an action with inputs, asks first for a local action
+//! with none and starts a remote one's plan.
 //! What each action offers is the module doc of [`super`].
 
 use std::collections::HashMap;
@@ -19,8 +20,7 @@ use crate::actions_vm::{button_label, record_actions, Offer, OfferTarget};
 use crate::shell_state::{SelectedRecord, ShellState};
 use crate::views::action_start::ActionStarter;
 
-/// The row of `record`'s plugin actions that take no input; `None` when
-/// there is none. `focus` holds a focus handle for each action's button
+/// The row of `record`'s plugin actions; `None` when there is none. `focus` holds a focus handle for each action's button
 /// (the kit gives the focus back to it when a question closes).
 pub(super) fn row(
     state: &Entity<ShellState>,
@@ -35,7 +35,6 @@ pub(super) fn row(
         let plugin = state.model().plugins().plugin(&record.plugin_id)?;
         record_actions(plugin, &record.resource)
             .into_iter()
-            .filter(|action| action.inputs.is_empty())
             .map(|action| Offer {
                 plugin_id: plugin.id.clone(),
                 action: action.clone(),

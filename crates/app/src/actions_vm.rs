@@ -13,7 +13,8 @@
 //! that name what a local action will do before it runs are in this file
 //! ([`local_question`], [`local_runs_text`]); a remote action says nothing
 //! before it starts, because its start only plans and its sheet is the
-//! decision.
+//! decision. An action with inputs asks through a form, whose texts
+//! ([`form_subtitle`], [`REMOTE_FORM_NOTE`]) are here too.
 //!
 //! GPUI-free.
 
@@ -214,6 +215,26 @@ pub fn local_question(offer: &Offer, plugin_name: &str, runtime: &str) -> String
 /// The question's title.
 pub fn local_question_title(label: &str) -> String {
     format!("Run {label}?")
+}
+
+/// What a remote action's form says under its subtitle: submitting only
+/// plans, and the next step is the decision.
+pub const REMOTE_FORM_NOTE: &str =
+    "Nothing is changed yet: the next step shows the plan for you to approve.";
+
+/// A remote action's form button.
+pub const REVIEW_PLAN_LABEL: &str = "Review plan…";
+
+/// A form's button that closes it.
+pub const FORM_CANCEL_LABEL: &str = "Cancel";
+
+/// A form's subtitle: the plugin and the records, `<plugin> · <records>`;
+/// the plugin alone when the action applies to no record.
+pub fn form_subtitle(offer: &Offer, plugin_name: &str) -> String {
+    match records_text(offer) {
+        Some(records) => format!("{plugin_name} · {records}"),
+        None => plugin_name.to_owned(),
+    }
 }
 
 /// The title of the notification of a start that failed.

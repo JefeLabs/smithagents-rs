@@ -8,10 +8,10 @@ use common::action_runs::{approved, proposed, running};
 use common::tools::{github_with_actions, needs_auth, with_state, work_status};
 use serde_json::json;
 use smithagents_app::actions_vm::{
-    button_label, in_progress_text, is_remote, local_question, local_question_title,
+    button_label, form_subtitle, in_progress_text, is_remote, local_question, local_question_title,
     local_runs_text, open_runs, record_actions, records_text, selection_actions,
     start_failed_title, start_request, started_text, toolbar_actions, Offer, OfferTarget,
-    RUN_LABEL, START_SILENT_TEXT,
+    FORM_CANCEL_LABEL, REMOTE_FORM_NOTE, REVIEW_PLAN_LABEL, RUN_LABEL, START_SILENT_TEXT,
 };
 use smithagents_app::model::{Action, ShellModel};
 use smithagents_core::action::{ActionInfo, AppliesToInfo, StartRunsRequest};
@@ -170,6 +170,26 @@ fn the_records_are_named_by_their_titles() {
         vec![target("octo-org/widgets#7", "\u{202e}\n")],
     );
     assert_eq!(records_text(&blank).as_deref(), Some("octo-org/widgets#7"));
+}
+
+#[test]
+fn a_forms_subtitle_names_the_plugin_and_the_records() {
+    let github = github_with_actions();
+    let subtitle = |count: usize| {
+        let targets = (1..=count)
+            .map(|n| target(&format!("i-{n}"), &format!("E{n}")))
+            .collect();
+        form_subtitle(&offer_of(&github, "add_labels", targets), "GitHub")
+    };
+    assert_eq!(subtitle(0), "GitHub");
+    assert_eq!(subtitle(1), "GitHub · E1");
+    assert_eq!(subtitle(6), "GitHub · E1, E2, E3, E4, E5 and 1 more");
+    assert_eq!(
+        REMOTE_FORM_NOTE,
+        "Nothing is changed yet: the next step shows the plan for you to approve."
+    );
+    assert_eq!(REVIEW_PLAN_LABEL, "Review plan…");
+    assert_eq!(FORM_CANCEL_LABEL, "Cancel");
 }
 
 #[test]

@@ -289,15 +289,21 @@ fn close_run(n: u32, record: &str) -> smithagents_core::action::ActionRun {
 fn a_records_detail_offers_its_plugins_actions_under_the_host_actions(cx: &mut TestAppContext) {
     let opened = issue_shown(cx);
     let window = opened.window;
-    // Only the actions that take no input: `close`. `comment` and
-    // `add_labels` ask for something first, which a later task offers.
+    // Those that take no input and those that ask for something first, a
+    // form: `close`, `comment` and `add_labels`, in the manifest's order.
     assert_eq!(
         text(cx, window, record_action_id("close")).as_deref(),
         Some("Close issue…")
     );
+    assert_eq!(
+        text(cx, window, record_action_id("comment")).as_deref(),
+        Some("Comment…")
+    );
+    assert_eq!(
+        text(cx, window, record_action_id("add_labels")).as_deref(),
+        Some("Add labels…")
+    );
     assert!(drawn(cx, window, RECORD_PLUGIN_ACTIONS_ID));
-    assert!(!drawn(cx, window, record_action_id("comment")));
-    assert!(!drawn(cx, window, record_action_id("add_labels")));
     // `refresh` applies to the resource, the plugin's own to none: a record's
     // detail offers neither.
     assert!(!drawn(cx, window, record_action_id("refresh")));
@@ -323,7 +329,7 @@ fn a_records_detail_offers_its_plugins_actions_under_the_host_actions(cx: &mut T
 }
 
 #[gpui_kit::test]
-fn a_detail_whose_actions_all_ask_for_input_has_no_row(cx: &mut TestAppContext) {
+fn a_detail_whose_actions_all_ask_for_input_has_a_row_of_them(cx: &mut TestAppContext) {
     // A pull request's only action is `comment`, which takes input.
     let opened = shown(
         cx,
@@ -336,7 +342,11 @@ fn a_detail_whose_actions_all_ask_for_input_has_no_row(cx: &mut TestAppContext) 
             json!({"reference": "#9", "status": "open"}),
         )],
     );
-    assert!(!drawn(cx, opened.window, RECORD_PLUGIN_ACTIONS_ID));
+    assert!(drawn(cx, opened.window, RECORD_PLUGIN_ACTIONS_ID));
+    assert_eq!(
+        text(cx, opened.window, record_action_id("comment")).as_deref(),
+        Some("Comment…")
+    );
 }
 
 #[gpui_kit::test]
@@ -377,9 +387,11 @@ fn a_local_action_asks_first_and_cancel_starts_nothing(cx: &mut TestAppContext) 
         text(cx, window, record_action_id("finish")).as_deref(),
         Some("Finish…")
     );
-    // `reap` takes input and `retire` is for a selection of several: neither
-    // is offered here.
-    assert!(!drawn(cx, window, record_action_id("reap")));
+    // `reap` takes input: it is offered too, and asks through its form.
+    assert_eq!(
+        text(cx, window, record_action_id("reap")).as_deref(),
+        Some("Reap…")
+    );
     click(cx, window, record_action_id("finish"));
     assert_eq!(
         text(cx, window, LOCAL_QUESTION_TITLE_ID).as_deref(),

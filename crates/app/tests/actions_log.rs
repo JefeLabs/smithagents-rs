@@ -10,8 +10,9 @@
 //! none either, then a sheet closed while a cancel waits, which is refused,
 //! and a record's plugin actions (a local one asked first, cancelled, asked
 //! again and run, its answer already failed; a remote one refused, one with
-//! no answer and one whose sheet opens), then the connection dropping. Later
-//! tasks of the plan add their steps.
+//! no answer and one whose sheet opens), a form on a record (submitted empty,
+//! a value typed and submitted, refused, submitted with no answer, closed),
+//! then the connection dropping. Later tasks of the plan add their steps.
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -34,6 +35,7 @@ use common::action_runs::{
 use common::tools::{item, work_status, FakeTools};
 use common::ui::{open_shell_options, scroll_changes_to_a_row};
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
@@ -41,17 +43,20 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, SelectedRecord, ShellState};
-use smithagents_app::views::action_start::{LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID};
+use smithagents_app::views::action_start::{
+    ACTION_FORM_CANCEL_ID, ACTION_FORM_SUBMIT_ID, LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID,
+};
 use smithagents_app::views::changes::{changes_open_id, CHANGES_OLDER_ID, CHANGES_TRY_AGAIN_ID};
+use smithagents_app::views::input_form::form_control_id;
 use smithagents_app::views::rail::RAIL_CHANGES_ID;
 use smithagents_app::views::record_pane::record_action_id;
 use smithagents_app::views::run_sheet::{
     self, RUN_SHEET_APPROVE_ID, RUN_SHEET_CANCEL_RUN_ID, RUN_SHEET_SHOW_NEW_ID,
 };
-use smithagents_core::action::{ActionBatch, ActionRun, RequestBody, RunPlan};
+use smithagents_core::action::{ActionBatch, ActionRun, InputInfo, RequestBody, RunPlan};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
-const NEVER: [&str; 10] = [
+const NEVER: [&str; 11] = [
     "Zebra-label-41",
     "Zebra title 42",
     "zebra-record-43",
@@ -62,6 +67,7 @@ const NEVER: [&str; 10] = [
     "zebra-body-48",
     "zebra-error-49",
     "zebra-runtime-50",
+    "zebra-typed-51",
 ];
 
 /// How long a command may go unanswered in this test.
@@ -136,6 +142,32 @@ fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.press(key, cx);
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+/// Closes the window's notifications.
+fn clear_notifications(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.clear_notifications(cx)
+    })
+    .unwrap();
+    frame(cx, window);
+}
+
+/// Clicks the field `id`, which gives it the focus, and types `typed`.
+fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+    typed: &str,
+) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.input(typed, cx);
     })
     .unwrap();
     frame(cx, window);
@@ -272,7 +304,21 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     let mut seal = work.actions[0].clone();
     seal.id = "seal".into();
     seal.effect = "remote".into();
+    // A remote action that asks for a value, its key and label built from
+    // the values.
+    let mut note = seal.clone();
+    note.id = "note".into();
+    note.inputs = vec![InputInfo {
+        key: NEVER[6].into(),
+        label: NEVER[6].into(),
+        ty: "text".into(),
+        multiline: false,
+        required: true,
+        values: Vec::new(),
+        options_from: None,
+    }];
     work.actions.push(seal);
+    work.actions.push(note);
     let tools_of_work = work.tools.clone();
     dispatch(
         cx,
@@ -308,17 +354,38 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     click(cx, window, record_action_id("seal"));
     cx.executor().advance_clock(TIMEOUT * 2);
     frame(cx, window);
+    // The notice that says to look first stays, over the button: it is
+    // closed before the button is pressed again.
+    clear_notifications(cx, window);
     click(cx, window, record_action_id("seal"));
     let mut planned = zebra(8);
     planned.plugin_id = "work".into();
     planned.action = "seal".into();
     planned.resource = Some("effort".into());
+    // The start that got no answer keeps its sender first in the queue: it
+    // is answered, to nobody, before the one that waits.
+    tools.answer_start(Err(FakeTools::api_error(409, "plugin_disabled", NEVER[8])));
     tools.answer_start(Ok(ActionBatch {
         id: batch_id(8),
         runs: vec![planned],
     }));
     frame(cx, window);
     press(cx, window, "escape");
+
+    // A form on that record: submitted empty (a problem), a value typed and
+    // submitted, refused with a sentence that names a value, submitted again
+    // with no answer, which leaves its button off, and closed.
+    clear_notifications(cx, window);
+    click(cx, window, record_action_id("note"));
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    type_into(cx, window, form_control_id(NEVER[6]), NEVER[10]);
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    tools.answer_start(Err(FakeTools::api_error(400, "invalid_inputs", NEVER[8])));
+    frame(cx, window);
+    click(cx, window, ACTION_FORM_SUBMIT_ID);
+    cx.executor().advance_clock(TIMEOUT * 2);
+    frame(cx, window);
+    click(cx, window, ACTION_FORM_CANCEL_ID);
 
     // The connection drops, and comes back.
     dispatch(
@@ -346,6 +413,8 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
         "starting an action",
         "a local action asks first",
         "plugin_disabled",
+        "an action's form opens",
+        "invalid_inputs",
     ] {
         assert!(log.contains(line), "the log has no line {line:?}");
     }

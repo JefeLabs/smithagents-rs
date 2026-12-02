@@ -21,14 +21,15 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, FontWeight,
     Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window,
 };
 use smithagents_client::PluginItemsParams;
 use smithagents_core::plugin::ItemsPage;
@@ -117,6 +118,8 @@ pub struct InputForm {
     slots: Vec<Slot>,
     problems: Vec<Problem>,
     focus: FocusHandle,
+    /// One for each box: an edit takes the problem under its field away.
+    _edits: Vec<Subscription>,
 }
 
 impl InputForm {
@@ -128,7 +131,7 @@ impl InputForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let slots = fields
+        let slots: Vec<Slot> = fields
             .into_iter()
             .map(|field| {
                 let control = match &field.kind {
@@ -153,11 +156,33 @@ impl InputForm {
                 }
             })
             .collect();
+        let mut edits = Vec::new();
+        for slot in &slots {
+            let key = slot.field.key.clone();
+            match &slot.control {
+                Control::Line(input) => {
+                    edits.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.edited(&key, cx);
+                        }
+                    }))
+                }
+                Control::Area(area) => {
+                    edits.push(cx.subscribe(area, move |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.edited(&key, cx);
+                        }
+                    }))
+                }
+                _ => {}
+            }
+        }
         let mut form = Self {
             state,
             slots,
             problems: Vec::new(),
             focus: cx.focus_handle(),
+            _edits: edits,
         };
         for index in 0..form.slots.len() {
             form.read_choices(index, cx);
@@ -293,17 +318,35 @@ impl InputForm {
         cx.notify();
     }
 
-    fn tick(&mut self, index: usize, ticked: bool, cx: &mut Context<Self>) {
-        if let Some(Control::Tick(held)) = self.slots.get_mut(index).map(|slot| &mut slot.control) {
-            *held = ticked;
+    /// The field `key` was edited: the problem shown under it, if any, is
+    /// taken away (the others stay until their fields are edited).
+    fn edited(&mut self, key: &str, cx: &mut Context<Self>) {
+        let before = self.problems.len();
+        self.problems.retain(|problem| problem.key != key);
+        if self.problems.len() != before {
             cx.notify();
         }
     }
 
+    fn tick(&mut self, index: usize, ticked: bool, cx: &mut Context<Self>) {
+        let key = self.slots.get(index).map(|slot| slot.field.key.clone());
+        if let Some(Control::Tick(held)) = self.slots.get_mut(index).map(|slot| &mut slot.control) {
+            *held = ticked;
+            cx.notify();
+        }
+        if let Some(key) = key {
+            self.edited(&key, cx);
+        }
+    }
+
     fn choose(&mut self, index: usize, value: Option<String>, cx: &mut Context<Self>) {
+        let key = self.slots.get(index).map(|slot| slot.field.key.clone());
         if let Some(Control::Pick(held)) = self.slots.get_mut(index).map(|slot| &mut slot.control) {
             *held = value;
             cx.notify();
+        }
+        if let Some(key) = key {
+            self.edited(&key, cx);
         }
     }
 }
