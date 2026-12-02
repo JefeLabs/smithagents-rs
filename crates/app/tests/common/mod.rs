@@ -7,6 +7,7 @@
 //! [`secrets`] has the daemon's secrets overviews, for the Secrets section's tests.
 #![allow(dead_code)]
 
+pub mod action_runs;
 pub mod feedback;
 pub mod feedback_submit;
 pub mod intents;
