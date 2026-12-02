@@ -38,8 +38,18 @@ fn loading_a_file_of_junk_values_logs_no_value() {
     let gpu = RuntimeId::parse(GPU).unwrap();
     AppStateStore::new(home.path()).load();
     AppStateStore::for_runtime(home.path(), &workspace, &gpu).load();
+    // A home with no file, and a file that is not JSON, read as nothing remembered.
+    let empty = tempfile::tempdir().unwrap();
+    AppStateStore::new(empty.path()).load();
+    let corrupt = tempfile::tempdir().unwrap();
+    std::fs::write(corrupt.path().join("app-state.json"), "{not json").unwrap();
+    AppStateStore::new(corrupt.path()).load();
 
     let log = captured.text();
+    for folder in [home.path(), empty.path(), corrupt.path()] {
+        let folder = folder.to_string_lossy();
+        assert!(!log.contains(folder.as_ref()), "{log}");
+    }
     for key in [
         "last_repo_id",
         "collapsed section",

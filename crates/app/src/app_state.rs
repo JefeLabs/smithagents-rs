@@ -161,19 +161,18 @@ impl AppStateStore {
     /// this version does not know are ignored. No log line holds a value of
     /// the file.
     pub fn load(&self) -> AppState {
-        let path = self.path();
-        let text = match fs::read_to_string(&path) {
+        let text = match fs::read_to_string(self.path()) {
             Ok(text) => text,
             Err(e) => {
-                tracing::debug!("no app state at {}: {e}", path.display());
+                tracing::debug!(kind = ?e.kind(), "no app state could be read");
                 return AppState::default();
             }
         };
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(e) => {
+            Err(_) => {
                 if !text.trim().is_empty() {
-                    tracing::warn!("ignoring corrupt app state {}: {e}", path.display());
+                    tracing::warn!("ignoring an app state that is not JSON");
                 }
                 return AppState::default();
             }
@@ -193,10 +192,7 @@ impl AppStateStore {
             .and_then(|id| match id.as_str().map(str::parse::<RepoId>) {
                 Some(Ok(id)) => Some(id),
                 _ => {
-                    tracing::warn!(
-                        "ignoring a last_repo_id that is not a repository's id in {}",
-                        path.display()
-                    );
+                    tracing::warn!("ignoring a last_repo_id that is not a repository's id");
                     None
                 }
             });
@@ -210,18 +206,14 @@ impl AppStateStore {
                         Some(_) => {}
                         // A section of a newer app, or junk.
                         None => tracing::debug!(
-                            "ignoring a collapsed section that is not a section's name in {}",
-                            path.display()
+                            "ignoring a collapsed section that is not a section's name"
                         ),
                     }
                 }
                 sections
             }
             Some(_) => {
-                tracing::warn!(
-                    "ignoring collapsed_settings_sections that is not a list in {}",
-                    path.display()
-                );
+                tracing::warn!("ignoring collapsed_settings_sections that is not a list");
                 Vec::new()
             }
         };
@@ -232,10 +224,7 @@ impl AppStateStore {
                 let entry = name.as_str().and_then(RailEntry::parse);
                 if entry.is_none() {
                     // An entry of a newer app, or junk.
-                    tracing::debug!(
-                        "ignoring a right_pane that is not a rail entry's name in {}",
-                        path.display()
-                    );
+                    tracing::debug!("ignoring a right_pane that is not a rail entry's name");
                 }
                 entry
             });
@@ -245,10 +234,7 @@ impl AppStateStore {
             .and_then(|id| match id.as_str() {
                 Some(text) if is_full_tool_id(text) => Some(text.to_owned()),
                 _ => {
-                    tracing::debug!(
-                        "ignoring a bottom_tool that is not a tool's full id in {}",
-                        path.display()
-                    );
+                    tracing::debug!("ignoring a bottom_tool that is not a tool's full id");
                     None
                 }
             });
@@ -276,7 +262,7 @@ impl AppStateStore {
     /// file that is missing, empty or not a JSON object is written anew, with
     /// that key alone.
     pub fn set_shown_runtime(&self, runtime: &RuntimeId) -> io::Result<()> {
-        let mut file = self.read_object();
+        let mut file = self.read_object()?;
         set_key(
             &mut file,
             SHOWN_RUNTIME_KEY,
@@ -290,7 +276,7 @@ impl AppStateStore {
     /// by key: the keys this version does not know, and `shown_runtime`, keep
     /// their places and values.
     pub fn save(&self, state: &AppState) -> io::Result<()> {
-        let mut file = self.read_object();
+        let mut file = self.read_object()?;
         let last_repo_id = serde_json::to_value(state.last_repo_id).map_err(io::Error::other)?;
         let sections: Vec<&str> = state
             .collapsed_sections
@@ -320,14 +306,22 @@ impl AppStateStore {
     }
 
     /// The file's top-level object, or an empty one when the file is missing,
-    /// empty, unreadable or not a JSON object.
-    fn read_object(&self) -> Map<String, Value> {
-        let value = fs::read_to_string(self.path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
-        match value {
-            Some(Value::Object(object)) => object,
-            _ => Map::new(),
+    /// empty or not a JSON object. A file that cannot be read for any other
+    /// reason is left as it is: the save that asked is skipped, and logged by
+    /// the error's kind, so another app's keys are never lost to a passing
+    /// error.
+    fn read_object(&self) -> io::Result<Map<String, Value>> {
+        let text = match fs::read_to_string(self.path()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "app state not saved: it could not be read");
+                return Err(e);
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(Value::Object(object)) => Ok(object),
+            _ => Ok(Map::new()),
         }
     }
 

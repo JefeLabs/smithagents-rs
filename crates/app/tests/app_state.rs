@@ -521,6 +521,45 @@ fn a_file_that_is_not_an_object_is_written_anew() {
     }
 }
 
+#[test]
+fn a_file_that_cannot_be_read_is_never_written_over() {
+    let home = tempfile::tempdir().unwrap();
+    // Not text: reading it fails with something other than "not found".
+    let bytes = [0xff_u8, 0xfe, 0x00, 0x7b];
+    fs::write(home.path().join("app-state.json"), bytes).unwrap();
+    let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+    assert!(gpu.save(&AppState::default()).is_err());
+    assert!(gpu.set_shown_runtime(&runtime(GPU)).is_err());
+    assert!(AppStateStore::new(home.path())
+        .save(&AppState::default())
+        .is_err());
+    assert_eq!(
+        fs::read(home.path().join("app-state.json")).unwrap(),
+        bytes,
+        "another app's keys are never lost to a passing error"
+    );
+}
+
+#[test]
+fn a_sibling_runtimes_object_survives_when_another_runtimes_value_is_junk() {
+    let home = tempfile::tempdir().unwrap();
+    let sibling = json!({"last_repo_id": REPO, "bottom_tool": "github:issues", "extra": 1});
+    fs::write(
+        home.path().join("app-state.json"),
+        serde_json::to_vec(&json!({"runtimes": {GPU: "junk", LAB: sibling}})).unwrap(),
+    )
+    .unwrap();
+    let gpu = AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU));
+    gpu.save(&AppState {
+        bottom_tool: Some("linear:issues".into()),
+        ..AppState::default()
+    })
+    .unwrap();
+    let runtimes = &file(home.path())["runtimes"];
+    assert_eq!(runtimes[LAB], sibling);
+    assert_eq!(runtimes[GPU]["bottom_tool"], "linear:issues");
+}
+
 // The older app's save is the literal of `older_save`: it proves that this version reads that shape, and cannot
 // fail if the older writer were to change. That writer is frozen in the builds people run (four fields, pretty).
 #[test]
