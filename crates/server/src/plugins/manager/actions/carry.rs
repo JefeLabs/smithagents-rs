@@ -47,8 +47,9 @@ const NO_PLAN: &str = "the daemon holds no plan to send for this run; nothing wa
 /// One run counted busy, or one start while it plans: it raises the count
 /// as it is made, and lowers it once as it drops, whatever ends the run, a
 /// panic included, or a task dropped before it first ran. A run's is also
-/// what says a task carries the run ([`ActionsState::is_carried`]): its id
-/// is among the carried runs from here until the guard drops.
+/// what says a task carries the run ([`ActionsState::is_carried`]): it is
+/// one holder of the run from here until the guard drops, and the run is
+/// carried while any guard holds it.
 pub(super) struct Busy {
     inner: Arc<Inner>,
     /// The run carried; none for a start that is planning.
@@ -60,7 +61,7 @@ impl Busy {
     /// `transitions`, so that no sweep reads the run as approved before a
     /// task is known to carry it.
     fn raised(inner: Arc<Inner>, run: ActionRunId) -> Busy {
-        inner.actions.carried().insert(run);
+        inner.actions.hold_carried(run);
         inner.actions.busy.send_modify(|n| *n += 1);
         Busy {
             inner,
@@ -78,7 +79,7 @@ impl Busy {
 impl Drop for Busy {
     fn drop(&mut self) {
         if let Some(run) = self.run {
-            self.inner.actions.carried().remove(&run);
+            self.inner.actions.let_go_carried(run);
         }
         self.inner
             .actions

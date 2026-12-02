@@ -31,7 +31,7 @@ mod command;
 pub(super) mod life;
 mod plan;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -77,12 +77,16 @@ pub(super) struct ActionsState {
     /// as a run is approved, by a guard that lowers it once, whatever ends
     /// the run ([`carry::carry_out_detached`]).
     busy: watch::Sender<usize>,
-    /// The runs some task is carrying out, or is to: each from its approval
-    /// until its task has ended, however it ended ([`carry::Busy`]). An
-    /// open run in flight that is not among them has no task behind it,
+    /// The runs some task is carrying out, or is to, each with how many
+    /// tasks hold it: from its approval until its task has ended, however
+    /// it ended ([`carry::Busy`]). One run can have two holders for a
+    /// moment: a conflict approved again gets a new task while the guard
+    /// of the task that made it a conflict has not yet dropped. So the
+    /// holders are counted, and a run is carried while any task holds it.
+    /// An open run in flight that is not among them has no task behind it,
     /// and the sweep ends it ([`life::sweep`]). Never held across an
     /// `.await`.
-    carried: Mutex<HashSet<ActionRunId>>,
+    carried: Mutex<HashMap<ActionRunId, usize>>,
     /// Runs that hold one of their plugin's places: `running`, or a moment
     /// from it or from stopping as they are. What a shutdown waits for
     /// ([`life::wait_for_running`]); a run approved and waiting for a place
@@ -116,7 +120,7 @@ impl ActionsState {
                 .map(|id| (id.clone(), Arc::new(Semaphore::new(PLACES))))
                 .collect(),
             busy: watch::channel(0).0,
-            carried: Mutex::new(HashSet::new()),
+            carried: Mutex::new(HashMap::new()),
             running: watch::channel(0).0,
             transitions: tokio::sync::Mutex::new(()),
             home: home.unwrap_or_else(|| PathBuf::from("/")),
@@ -153,14 +157,30 @@ impl ActionsState {
         })
     }
 
-    fn carried(&self) -> MutexGuard<'_, HashSet<ActionRunId>> {
-        // No code holding the lock leaves the set inconsistent if it panics.
+    fn carried(&self) -> MutexGuard<'_, HashMap<ActionRunId, usize>> {
+        // No code holding the lock leaves the map inconsistent if it panics.
         self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One more task holds `run` ([`carry::Busy`]).
+    fn hold_carried(&self, run: ActionRunId) {
+        *self.carried().entry(run).or_insert(0) += 1;
+    }
+
+    /// One task fewer holds `run`: it is carried no longer once none does.
+    fn let_go_carried(&self, run: ActionRunId) {
+        let mut carried = self.carried();
+        if let Some(holders) = carried.get_mut(&run) {
+            *holders -= 1;
+            if *holders == 0 {
+                carried.remove(&run);
+            }
+        }
     }
 
     /// Whether a task is carrying `run` out, or is to.
     fn is_carried(&self, run: ActionRunId) -> bool {
-        self.carried().contains(&run)
+        self.carried().contains_key(&run)
     }
 
     /// Gives back the claim `run` holds, if it holds one.
@@ -1397,6 +1417,29 @@ mod tests {
             cut_short(CutShort::DaemonStopped, &of_requests),
             "the daemon stopped while it ran; up to 2 of 3 requests had been handed to the service"
         );
+    }
+
+    /// A run is carried while any task holds it: a conflict approved again
+    /// has two holders for a moment, and the first one's end must not make
+    /// the sweep take the run for one with no task behind it.
+    #[test]
+    fn a_run_is_carried_until_its_last_holder_lets_go() {
+        let state = ActionsState::new(std::iter::empty::<&String>(), None);
+        let (run, other) = (ActionRunId::new(), ActionRunId::new());
+        assert!(!state.is_carried(run));
+        state.hold_carried(run);
+        state.hold_carried(run);
+        state.hold_carried(other);
+        state.let_go_carried(run);
+        assert!(state.is_carried(run), "the second task still holds it");
+        state.let_go_carried(run);
+        assert!(!state.is_carried(run));
+        assert!(state.is_carried(other));
+        // Letting go of a run nobody holds changes nothing.
+        state.let_go_carried(run);
+        assert!(!state.is_carried(run) && state.is_carried(other));
+        state.let_go_carried(other);
+        assert!(state.carried().is_empty());
     }
 
     /// A panic inside a change run on a task of its own is answered, not
