@@ -259,9 +259,8 @@ const MAX_ACTION_OUTPUT_BYTES: u64 = 256 * 1024;
 
 /// What an action's or a page's command left: its exit code (None: ended by a
 /// signal) and at most 256 KiB (an action's) or 5 MiB (a page's) of its
-/// standard output. A non-zero exit is not an
-/// error here. Its `Debug` shows the code and the output's size, never the
-/// output.
+/// standard output. A non-zero exit is not an error here. Its `Debug` shows
+/// the code and the output's size, never the output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ActionOutput {
     pub status: Option<i32>,

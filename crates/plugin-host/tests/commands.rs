@@ -2136,6 +2136,9 @@ async fn a_page_command_is_given_its_secrets_as_variables_only_and_what_it_print
         ("MISE_NOT_FOUND_AUTO_INSTALL", "true"),
     ];
     let args = ["leak".to_string()];
+    // Only a secret printed as it is gets masked here. One a JSON writer
+    // escaped (`\/`, `é`) is masked when the page is parsed, by the
+    // manager's `command_page`.
 
     let out = f
         .run_page("work", run_in(&args, work.path(), &own), &given)
