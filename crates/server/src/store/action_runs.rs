@@ -1400,6 +1400,29 @@ mod tests {
         }
     }
 
+    /// A second live dispatcher, held beside a test's own capture for as
+    /// long as it reads its log.
+    ///
+    /// `tracing` remembers per log line whether anyone listens. While one
+    /// dispatcher is alive in the whole process it asks only the thread
+    /// that reaches a line first, so a test running beside this one, with
+    /// no subscriber of its own, has the line remembered as unheard and
+    /// the capture then gets nothing. With two alive it asks every live
+    /// dispatcher, the capture among them.
+    fn second_dispatcher() -> tracing::Dispatch {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new())
+    }
+
+    /// Whether the store holds the run `id` as warned about: a later
+    /// unreadable read of it does not warn again.
+    fn warned_about(id: ActionRunId) -> bool {
+        let held = WARNED_RUNS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id.to_string());
+        held && !first_sight(&id.to_string())
+    }
+
     /// Inserts by hand an open row of plugin `fixture` for `id`, proposed
     /// at `when`, holding `run_json` as its record.
     async fn row_by_hand(store: &Store, id: ActionRunId, when: DateTime<Utc>, run_json: &str) {
@@ -1439,6 +1462,8 @@ mod tests {
             (elsewhere, good_json.as_str()),
         ] {
             row_by_hand(&store, id, at(2), run_json).await;
+            // Not read yet, so not warned about.
+            assert!(!warned_about(id));
         }
 
         let captured = Captured::default();
@@ -1448,8 +1473,14 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        let second = second_dispatcher();
         let logging = tracing::subscriber::set_default(subscriber);
-        for _ in 0..3 {
+        for round in 0..3 {
+            // After the first round each is held as warned about, so the
+            // reads of the later rounds warn of none again.
+            for id in [cut_short, not_a_record, elsewhere] {
+                assert_eq!(warned_about(id), round > 0, "round {round}");
+            }
             assert_eq!(list(&store, RunFilter::default()).await, [good.run.id]);
             assert_eq!(ids(&store.open_action_runs().await.unwrap()), [good.run.id]);
             assert_eq!(store.action_run(cut_short).await.unwrap(), None);
@@ -1473,11 +1504,13 @@ mod tests {
             [good.run.id]
         );
         drop(logging);
+        drop(second);
 
         // Each is named by its id, never by what it holds, and once,
         // however often it is read.
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         for id in [cut_short, not_a_record, elsewhere] {
+            assert!(warned_about(id));
             let warnings = logs
                 .lines()
                 .filter(|l| {
@@ -1638,10 +1671,12 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        let second = second_dispatcher();
         let logging = tracing::subscriber::set_default(subscriber);
         for _ in 0..2 {
             assert!(list(&store, RunFilter::default()).await.is_empty());
         }
+        assert!(warned_about(late.run.id));
         let latest = RunFilter {
             before: Some(late.run.id),
             ..Default::default()
@@ -1653,6 +1688,7 @@ mod tests {
         };
         assert_eq!(list(&store, others).await, [other.run.id]);
         drop(logging);
+        drop(second);
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         let warnings = logs
             .lines()

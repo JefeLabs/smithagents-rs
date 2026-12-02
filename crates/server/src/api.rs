@@ -60,7 +60,7 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::events::{BusError, EventBus, Subscription};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
-use crate::intents::{IntentError, IntentService};
+use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
@@ -1991,9 +1991,9 @@ async fn put_agent_defaults(
     State(s): State<AppState>,
     body: Bytes,
 ) -> Result<Json<AgentDefaults>, ApiError> {
-    let defaults: AgentDefaults = json_body(&body)?;
+    let request: AgentDefaultsRequest = json_body(&body)?;
     let svc = s.intents;
-    detached(async move { svc.set_agent_defaults(defaults).await })
+    detached(async move { svc.put_agent_defaults(request).await })
         .await
         .map(Json)
 }

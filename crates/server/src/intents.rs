@@ -74,6 +74,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
+use serde::{Deserialize, Deserializer};
 use smithagents_core::agent::{AgentProgram, AgentState, Repo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
@@ -82,9 +83,9 @@ use smithagents_core::intent::IntentOrigin;
 use smithagents_core::intent::{
     slugify, AgentDefaults, Answer, AnswerInput, Content, CreateIntentRequest, Intent,
     IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Patch, Phase,
-    ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
+    ProgramSettings, ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
 };
-use smithagents_core::limits::TurnUsage;
+use smithagents_core::limits::{Limits, TurnUsage};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 
@@ -290,6 +291,45 @@ pub struct CreateExtras {
     /// An intent of the same repository this one depends on (an
     /// implementation intent's idea intent); the item's text is its title.
     pub fixed_dependency: Option<IntentId>,
+}
+
+/// The agent defaults as a request gives them
+/// ([`IntentService::put_agent_defaults`]): the record, with the program and
+/// each program's model and effort optional. A body without one of them
+/// keeps what is stored (an app from before the programs sends the queue
+/// limit and the limits alone); a body with one replaces it whole. Neither
+/// may be null.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AgentDefaultsRequest {
+    pub queue_limit: Option<u32>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default, deserialize_with = "present")]
+    pub program: Option<AgentProgram>,
+    #[serde(default, deserialize_with = "present")]
+    pub programs: Option<ProgramSettings>,
+}
+
+impl From<AgentDefaults> for AgentDefaultsRequest {
+    /// The whole record: nothing stored is kept.
+    fn from(defaults: AgentDefaults) -> Self {
+        AgentDefaultsRequest {
+            queue_limit: defaults.queue_limit,
+            limits: defaults.limits,
+            program: Some(defaults.program),
+            programs: Some(defaults.programs),
+        }
+    }
+}
+
+/// A member that is in the body, read as its own type (so a null is refused
+/// as it is where the member is not optional).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Exclusive right to mutate one intent; released on drop.
@@ -1526,27 +1566,50 @@ impl IntentService {
     /// intents it held without waiting for a sample). A queue limit or a
     /// limit of 0 is stored as none (off); a queue limit above
     /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
-    /// nothing is stored. The record is replaced whole: a body without
-    /// `limits` turns every limit off. Returns what was stored.
+    /// nothing is stored. The record is replaced whole. Returns what was
+    /// stored.
     pub async fn set_agent_defaults(
         &self,
         defaults: AgentDefaults,
     ) -> Result<AgentDefaults, IntentError> {
+        self.put_agent_defaults(defaults.into()).await
+    }
+
+    /// [`set_agent_defaults`](Self::set_agent_defaults) for a request's
+    /// record: the queue limit and the limits are replaced whole (a body
+    /// without `limits` turns every limit off), and the program and the
+    /// programs' models and efforts each only when the request has them,
+    /// else what is stored stays.
+    pub async fn put_agent_defaults(
+        &self,
+        request: AgentDefaultsRequest,
+    ) -> Result<AgentDefaults, IntentError> {
         let svc = self.clone();
         detached(async move {
-            let queue_limit = defaults.queue_limit.filter(|&n| n > 0);
+            let queue_limit = request.queue_limit.filter(|&n| n > 0);
             if queue_limit.is_some_and(|n| n > QUEUE_LIMIT_MAX) {
                 return Err(IntentError::Invalid(format!(
                     "queue limit must be 0 to {QUEUE_LIMIT_MAX} (0 or none means no limit)"
                 )));
             }
-            let limits = defaults.limits.validated().map_err(IntentError::Invalid)?;
-            // The program and each program's model and effort: as given.
+            let limits = request.limits.validated().map_err(IntentError::Invalid)?;
+            // The program and each program's model and effort: as given,
+            // and what is stored for the one a request leaves out.
+            let (program, programs) = match (request.program, request.programs) {
+                (Some(program), Some(programs)) => (program, programs),
+                (program, programs) => {
+                    let stored = stored_agent_defaults(&svc.inner.store).await?;
+                    (
+                        program.unwrap_or(stored.program),
+                        programs.unwrap_or(stored.programs),
+                    )
+                }
+            };
             let defaults = AgentDefaults {
                 queue_limit,
                 limits,
-                program: defaults.program,
-                programs: defaults.programs,
+                program,
+                programs,
             };
             svc.inner
                 .store

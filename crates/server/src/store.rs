@@ -3188,6 +3188,11 @@ mod tests {
             insert_repo_as_before(&pool, &r).await;
             insert_agent_as_before(&pool, &a).await;
             insert_intent_as_before(&pool, &i).await;
+            // The filter held: this migration's column is not there yet.
+            assert!(sqlx::query("SELECT program FROM agents")
+                .fetch_all(&pool)
+                .await
+                .is_err());
             pool.close().await;
         }
         let store = Store::open(&db).await.unwrap();
@@ -3211,6 +3216,10 @@ mod tests {
             store.get_intent(i.id).await.unwrap().unwrap().program,
             Some(AgentProgram::Agy)
         );
+        // A save with no program clears it: back to the default program.
+        named.program = None;
+        store.save_intent(&named).await.unwrap();
+        assert_eq!(store.get_intent(i.id).await.unwrap().unwrap().program, None);
         // An intent that names a program when it is made reads back too.
         let mut made = intent(r.id, "made-for-codex");
         made.program = Some(AgentProgram::Codex);

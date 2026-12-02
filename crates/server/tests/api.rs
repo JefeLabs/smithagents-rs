@@ -1881,6 +1881,85 @@ async fn agent_defaults_round_trip() {
 }
 
 #[tokio::test]
+async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, set) = put(json!({
+        "queue_limit": null,
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": "opus", "effort": "xhigh" },
+            "agy": { "model": "example-model" },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+
+    // An app from before the programs sends the queue limit and the limits
+    // alone: the program and each program's model and effort stay.
+    let (status, answer) = put(json!({ "queue_limit": 2, "limits": limits_off() })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let kept = json!({
+        "queue_limit": 2,
+        "limits": limits_off(),
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": "opus", "effort": "xhigh" },
+            "agy": { "model": "example-model", "effort": null },
+            "codex": { "model": null, "effort": null },
+        },
+    });
+    assert_eq!(answer, kept);
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        kept
+    );
+
+    // `programs` in a body replaces them whole (agy's model is gone), and
+    // the program, which this body leaves out, stays.
+    let (status, answer) = put(json!({
+        "queue_limit": 2,
+        "programs": { "codex": { "effort": "low" } },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let replaced = json!({
+        "queue_limit": 2,
+        "limits": limits_off(),
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": null, "effort": null },
+            "agy": { "model": null, "effort": null },
+            "codex": { "model": null, "effort": "low" },
+        },
+    });
+    assert_eq!(answer, replaced);
+
+    // `program` alone replaces the program and keeps every model and effort.
+    let (status, answer) = put(json!({ "queue_limit": 2, "program": "agy" })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["program"], "agy");
+    assert_eq!(answer["programs"], replaced["programs"]);
+
+    // Neither is nullable, as before: a body that says null is not read.
+    for body in [
+        json!({ "queue_limit": 2, "program": null }),
+        json!({ "queue_limit": 2, "programs": null }),
+    ] {
+        let (status, answer) = put(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1["program"],
+        "agy"
+    );
+}
+
+#[tokio::test]
 async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
     let fx = default_fx().await;
     let (status, body) = fx
