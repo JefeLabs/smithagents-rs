@@ -4,6 +4,7 @@ pub mod claude;
 pub mod claude_parser;
 #[cfg(feature = "test-util")]
 pub mod fake;
+pub mod programs;
 pub(crate) mod run;
 pub mod structured;
 
@@ -103,17 +104,16 @@ pub enum HarnessError {
         program: &'static str,
         option: &'static str,
     },
-    /// The daemon runs no agent program: it was started under the program
-    /// guard (SMITHAGENTS_NO_PROGRAM_LOOKUP exactly `1`) with no
-    /// `--claude-bin`, so its harness is [`NoProgramHarness`]. Nothing was
-    /// started, and its sentence says how to run agents.
-    #[error(
-        "Agents do not run here: this daemon was started with \
-         SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-         variable for everything cargo runs). Start it with SMITHAGENTS_NO_PROGRAM_LOOKUP=0 \
-         to run agents."
-    )]
-    NoAgentProgram,
+    /// The program cannot run here now: which one, and the sentence that says
+    /// why ([`crate::programs::Unusable`]'s). Its `Display` is the sentence,
+    /// for a turn's message and a pass's; a log takes the program's name and
+    /// the class only, since the sentence of a flag's file that is gone names
+    /// that file.
+    #[error("{sentence}")]
+    ProgramUnavailable {
+        program: AgentProgram,
+        sentence: String,
+    },
 }
 
 /// A single non-streaming run whose answer must match a JSON schema. Its
@@ -171,74 +171,4 @@ pub trait Harness: Send + Sync {
         &self,
         req: StructuredRequest,
     ) -> Result<StructuredResult, HarnessError>;
-}
-
-/// The harness of a daemon that runs no agent program: one started under
-/// the program guard (SMITHAGENTS_NO_PROGRAM_LOOKUP exactly `1`) with no
-/// `--claude-bin`. It starts nothing, whatever the file system holds: every
-/// turn and every structured run (a polish pass) fails with
-/// [`HarnessError::NoAgentProgram`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoProgramHarness;
-
-#[async_trait]
-impl Harness for NoProgramHarness {
-    async fn run_turn(
-        &self,
-        _req: TurnRequest,
-    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        Err(HarnessError::NoAgentProgram)
-    }
-
-    async fn run_structured(
-        &self,
-        _req: StructuredRequest,
-    ) -> Result<StructuredResult, HarnessError> {
-        Err(HarnessError::NoAgentProgram)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn the_harness_of_no_program_fails_every_run_with_its_sentence() {
-        let turn = TurnRequest {
-            program: AgentProgram::ClaudeCode,
-            prompt: "hello".into(),
-            cwd: PathBuf::from("/path/to/nowhere"),
-            resume_session_id: None,
-            model: None,
-            effort: None,
-            system_prompt_append: None,
-            env: AgentEnv::default(),
-        };
-        let structured = StructuredRequest {
-            program: AgentProgram::ClaudeCode,
-            prompt: "hello".into(),
-            cwd: PathBuf::from("/path/to/nowhere"),
-            schema: serde_json::json!({}),
-            model: None,
-            effort: None,
-            system_prompt_append: None,
-            timeout: Duration::from_secs(1),
-            env: AgentEnv::default(),
-        };
-        assert!(matches!(
-            NoProgramHarness.run_turn(turn).await,
-            Err(HarnessError::NoAgentProgram)
-        ));
-        assert!(matches!(
-            NoProgramHarness.run_structured(structured).await,
-            Err(HarnessError::NoAgentProgram)
-        ));
-        assert_eq!(
-            HarnessError::NoAgentProgram.to_string(),
-            "Agents do not run here: this daemon was started with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-             variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
-        );
-    }
 }

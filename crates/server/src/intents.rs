@@ -2239,6 +2239,11 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
+            // The program and its class only: the sentence of a flag's file
+            // that is gone names that file.
+            PassFailure::Harness(HarnessError::ProgramUnavailable { program, .. }) => {
+                Cow::Owned(format!("{} cannot run here", program.name()))
+            }
             // By name, so that a new variant is logged only once someone
             // decides how; the caller masks these with the pass's masker.
             PassFailure::Harness(_)
@@ -2278,8 +2283,8 @@ impl PassFailure {
                      option SmithAgents needs ({option})"
                 )
             }
-            PassFailure::Harness(none @ HarnessError::NoAgentProgram) => {
-                format!("polish pass {pass} could not start: {none}")
+            PassFailure::Harness(HarnessError::ProgramUnavailable { sentence, .. }) => {
+                format!("polish pass {pass} could not start: {sentence}")
             }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
@@ -2363,15 +2368,22 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_of_a_daemon_that_runs_no_agent_program_says_why() {
-        let none = PassFailure::Harness(HarnessError::NoAgentProgram);
+    fn a_program_that_cannot_run_is_logged_by_class_and_never_with_its_sentence() {
+        // The sentence of a flag's file that is gone names that file.
+        let sentence = "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, \
+                        which the daemon was given with --claude-bin. Install it there, then Check again in \
+                        Settings, Agent defaults.";
+        let refused = PassFailure::Harness(HarnessError::ProgramUnavailable {
+            program: AgentProgram::ClaudeCode,
+            sentence: sentence.into(),
+        });
         assert_eq!(
-            none.user_message(2),
-            "polish pass 2 could not start: Agents do not run here: this daemon was started \
-             with SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets \
-             that variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+            refused.user_message(2),
+            format!("polish pass 2 could not start: {sentence}")
         );
-        assert_eq!(none.logged(), none.to_string());
+        assert_eq!(refused.logged(), "Claude Code cannot run here");
+        assert!(
+            !refused.logged().contains("/path/to") && !refused.logged().contains("--claude-bin")
+        );
     }
 }

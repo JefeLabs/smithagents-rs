@@ -1,0 +1,128 @@
+//! The daemon's harness: each request goes to the adapter of its program,
+//! which runs the file [`ProgramService::runnable`] names.
+//!
+//! A program that cannot run (missing, too old, turned off, guarded, not yet
+//! supported) fails the request with [`HarnessError::ProgramUnavailable`]
+//! before anything starts; its sentence is the program state's own.
+
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use smithagents_core::agent::{is_model_name, AgentProgram};
+
+use super::claude::ClaudeCodeHarness;
+use super::{
+    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
+};
+use crate::programs::{ProgramRun, ProgramService, Unusable};
+
+/// The daemon's harness: each request to the adapter of its `program`, which
+/// runs the file `runnable` names.
+#[derive(Clone, Default)]
+pub struct Programs {
+    /// Set once, after the plugins start ([`Programs::connect`]).
+    service: Arc<OnceLock<ProgramService>>,
+}
+
+impl Programs {
+    /// A harness that is not yet given the program status: every run answers
+    /// that this daemon cannot run its program yet.
+    pub fn new() -> Programs {
+        Programs::default()
+    }
+
+    /// Gives the harness the program status; the first call wins.
+    pub fn connect(&self, service: ProgramService) {
+        let _ = self.service.set(service);
+    }
+
+    /// What a run of `program` runs, or why it does not.
+    async fn runnable(&self, program: AgentProgram) -> Result<ProgramRun, Unusable> {
+        match self.service.get() {
+            Some(service) => service.runnable(program).await,
+            // A run before the connection: this daemon cannot run it (yet).
+            None => Err(Unusable::Unsupported { program }),
+        }
+    }
+}
+
+/// `model` as a run may be given it: only a model name ([`is_model_name`]).
+/// A stored model can be any text, so one that is not is no model at all, and
+/// is logged by its kind alone, never its value. `what` says whose request.
+fn read_model(model: Option<String>, what: &str) -> Option<String> {
+    let model = model?;
+    if is_model_name(&model) {
+        return Some(model);
+    }
+    tracing::warn!("a model that is not a model name was left out of {what}'s request");
+    None
+}
+
+#[async_trait]
+impl Harness for Programs {
+    async fn run_turn(
+        &self,
+        mut req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        let run = self.runnable(req.program).await.map_err(|unusable| {
+            HarnessError::ProgramUnavailable {
+                program: unusable.program(),
+                sentence: unusable.for_message(),
+            }
+        })?;
+        req.model = read_model(req.model.take(), "a turn");
+        match run.program {
+            AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_turn(req).await,
+            program => Err(unsupported(program, |u| u.for_message())),
+        }
+    }
+
+    async fn run_structured(
+        &self,
+        mut req: StructuredRequest,
+    ) -> Result<StructuredResult, HarnessError> {
+        let run = self.runnable(req.program).await.map_err(|unusable| {
+            HarnessError::ProgramUnavailable {
+                program: unusable.program(),
+                sentence: unusable.for_polish(),
+            }
+        })?;
+        req.model = read_model(req.model.take(), "a polish pass");
+        match run.program {
+            AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_structured(req).await,
+            program => Err(unsupported(program, |u| u.for_polish())),
+        }
+    }
+}
+
+/// A program `runnable` let through that this build has no adapter for
+/// (`can_run` and this match agree, so none today).
+fn unsupported(program: AgentProgram, sentence: fn(&Unusable) -> String) -> HarnessError {
+    let unusable = Unusable::Unsupported { program };
+    HarnessError::ProgramUnavailable {
+        program,
+        sentence: sentence(&unusable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_model_name_is_read_as_a_model() {
+        assert_eq!(
+            read_model(Some("example-model".into()), "a turn").as_deref(),
+            Some("example-model")
+        );
+        assert_eq!(read_model(None, "a turn"), None);
+        for bad in ["-p rm", "opus plan", "-x", "", "a\nb"] {
+            assert_eq!(
+                read_model(Some(bad.into()), "a polish pass"),
+                None,
+                "{bad:?}"
+            );
+        }
+    }
+}

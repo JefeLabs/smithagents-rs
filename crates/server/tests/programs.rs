@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
@@ -20,12 +21,17 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::{
+    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
+};
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager,
 };
 use smithagents_server::programs::{
     unknown_version_sentence, MissingWhy, ProgramService, Unusable, REFUSES_FOR, USABLE_FOR,
 };
+use smithagents_server::secrets::AgentEnv;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
 
@@ -525,4 +531,307 @@ async fn a_refusal_exactly_refuses_for_old_asks_again() {
         programs.runnable(AgentProgram::ClaudeCode).await.is_ok(),
         "exactly the limit: checks again"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The seam: `Programs`
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_stream_hello.jsonl"
+);
+
+fn sh_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Writes `<bin>/claude`, a wrapper that exports the fixture, the record
+/// files in `records` and `FAKE_CLAUDE_VERSION=2.1.332 (Claude Code)`, then
+/// `exec`s fake-claude; `extra` is exported too. A `--version` is also
+/// counted, one line in `<records>/versions`.
+fn wrapped_claude_with(bin: &Path, records: &Path, extra: &[(&str, &str)]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
+    let mut script = String::from("#!/bin/sh\n");
+    script.push_str(&format!(
+        "if [ \"$1\" = \"--version\" ]; then echo version >> {}; fi\n",
+        sh_quoted(records.join("versions").to_str().unwrap())
+    ));
+    let mut vars = vec![
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE.to_owned()),
+        (
+            "FAKE_CLAUDE_ARGS_FILE",
+            records.join("args").to_str().unwrap().to_owned(),
+        ),
+        (
+            "FAKE_CLAUDE_CWD_FILE",
+            records.join("cwd").to_str().unwrap().to_owned(),
+        ),
+        ("FAKE_CLAUDE_VERSION", "2.1.332 (Claude Code)".to_owned()),
+    ];
+    vars.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+    for (name, value) in vars {
+        script.push_str(&format!("export {name}={}\n", sh_quoted(&value)));
+    }
+    script.push_str(&format!("exec {} \"$@\"\n", sh_quoted(fake)));
+    let path = bin.join("claude");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wrapped_claude(bin: &Path, records: &Path) -> PathBuf {
+    wrapped_claude_with(bin, records, &[])
+}
+
+fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
+    TurnRequest {
+        program,
+        prompt: "hello".into(),
+        cwd: cwd.to_path_buf(),
+        resume_session_id: None,
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        env: AgentEnv::default(),
+    }
+}
+
+fn structured(program: AgentProgram, cwd: &Path) -> StructuredRequest {
+    StructuredRequest {
+        program,
+        prompt: "hello".into(),
+        cwd: cwd.to_path_buf(),
+        schema: serde_json::json!({"type": "object"}),
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        timeout: Duration::from_secs(10),
+        env: AgentEnv::default(),
+    }
+}
+
+#[tokio::test]
+async fn the_seam_runs_the_file_the_check_found_with_the_pinned_command_line() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let events: Vec<_> = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(HarnessEvent::TurnCompleted {
+                is_error: false,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    let argv = std::fs::read_to_string(records.path().join("args")).unwrap();
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--dangerously-skip-permissions"
+        ]
+    );
+    assert!(
+        records.path().join("cwd").exists(),
+        "the wrapper the check found ran"
+    );
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        let err = programs
+            .run_turn(turn(program, cwd.path()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("This daemon cannot run {} yet.", program.name())
+        );
+    }
+}
+
+#[tokio::test]
+async fn before_it_is_connected_a_run_says_this_daemon_cannot_run_the_program_yet() {
+    let programs = Programs::new();
+    let cwd = TempDir::new().unwrap();
+    let err = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        HarnessError::ProgramUnavailable {
+            program: AgentProgram::ClaudeCode,
+            ..
+        }
+    ));
+    assert_eq!(err.to_string(), "This daemon cannot run Claude Code yet.");
+    let err = programs
+        .run_structured(structured(AgentProgram::Codex, cwd.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "This daemon cannot run Codex yet.");
+}
+
+#[tokio::test]
+async fn under_the_guard_a_turn_and_a_pass_run_nothing_and_say_why() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude")).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let turn_err = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    let pass_err = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    for err in [turn_err, pass_err] {
+        assert!(
+            err.to_string().starts_with("Claude Code does not run here: this daemon was started with SMITHAGENTS_NO_PROGRAM_LOOKUP=1"),
+            "{err}"
+        );
+    }
+    assert!(runs_of(bin.path(), "claude").is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_says_its_polish_sentence_when_the_plugin_is_turned_off() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let m = manager(CommandFinder::new(vec![bin.path().into()])).await;
+    let service = ProgramService::new(m.clone());
+    let programs = Programs::new();
+    programs.connect(service);
+    let id = m
+        .agent_providers()
+        .into_iter()
+        .find(|p| p.program() == Some(AgentProgram::ClaudeCode))
+        .unwrap()
+        .plugin_id;
+    m.set_enabled(&id, false).await.unwrap();
+    let cwd = TempDir::new().unwrap();
+    let pass = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pass.to_string(),
+        format!("Claude Code is turned off on this runtime (its plugin, {id}, is disabled).")
+    );
+    let turn = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        turn.to_string()
+            .ends_with("Turn the plugin on, then send again."),
+        "{turn}"
+    );
+    assert!(!records.path().join("args").exists(), "nothing ran");
+}
+
+#[tokio::test]
+async fn the_seam_gives_the_harness_the_version_its_status_read() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude_with(
+        bin.path(),
+        records.path(),
+        &[
+            (
+                "FAKE_CLAUDE_STDERR",
+                "error: unknown option '--permission-prompts'",
+            ),
+            ("FAKE_CLAUDE_EXIT", "1"),
+        ],
+    );
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let err = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    // 2.1.332 is not older than 2.1.259.
+    assert!(
+        matches!(err, HarnessError::ProgramLacksOption { .. }),
+        "{err:?}"
+    );
+    let versions = std::fs::read_to_string(records.path().join("versions")).unwrap();
+    assert_eq!(versions.lines().count(), 1, "one --version, for the status");
+}
+
+/// A model that is not a model name reaches no command line, for a turn and
+/// for a polish pass alike, whichever way it was read.
+#[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pass() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    for bad in ["-p rm", "opus plan", "-x"] {
+        let mut t = turn(AgentProgram::ClaudeCode, cwd.path());
+        t.model = Some(bad.into());
+        programs
+            .run_turn(t)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let line = args();
+        assert!(
+            !line.lines().any(|a| a == "--model" || a == bad),
+            "{bad}: {line:?}"
+        );
+        // The run still ran with its own options.
+        assert!(line.lines().any(|a| a == "-p"), "{line:?}");
+
+        let mut s = structured(AgentProgram::ClaudeCode, cwd.path());
+        s.model = Some(bad.into());
+        let _ = programs.run_structured(s).await;
+        let line = args();
+        assert!(
+            !line.lines().any(|a| a == "--model" || a == bad),
+            "{bad}: {line:?}"
+        );
+        assert!(line.lines().any(|a| a == "--restricted"), "{line:?}");
+    }
+    // A real name still passes, through both.
+    let mut t = turn(AgentProgram::ClaudeCode, cwd.path());
+    t.model = Some("example-model".into());
+    programs
+        .run_turn(t)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(args().contains("--model\nexample-model"), "{}", args());
 }

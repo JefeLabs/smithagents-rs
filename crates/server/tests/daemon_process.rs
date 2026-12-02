@@ -2734,10 +2734,10 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
     assert_eq!(
         reply.last().map(|m| m.text.as_str()),
         Some(
-            "Agent process failed: Agents do not run here: this daemon was started with \
+            "Agent process failed: Claude Code does not run here: this daemon was started with \
              SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
              variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code."
         )
     );
     let log = daemon.log_text();

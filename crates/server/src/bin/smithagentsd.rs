@@ -26,8 +26,8 @@ use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
-use smithagents_server::harness::claude::ClaudeCodeHarness;
-use smithagents_server::harness::{Harness, NoProgramHarness};
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::Harness;
 use smithagents_server::intents::IntentService;
 use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
@@ -40,6 +40,7 @@ use smithagents_server::plugins::{
     LoadedPlugin, ManagerConfig, PluginManager, NO_PROGRAM_LOOKUP,
 };
 use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::Scheduler;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
@@ -316,7 +317,6 @@ async fn run(
     };
 
     let bus = EventBus::new(EVENT_BUFFER);
-    // Before `--claude-bin` is moved into what the harness runs (`harness_program`).
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
     if let Some(line) = guard_notice(no_lookup.as_deref()) {
         tracing::info!("{line}");
@@ -330,10 +330,9 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
-        TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness::new(bin)),
-        TurnProgram::NoneByTheGuard => Arc::new(NoProgramHarness),
-    };
+    // Connected to the program status once the plugins have started, below.
+    let programs = Programs::new();
+    let harness: Arc<dyn Harness> = Arc::new(programs.clone());
     let service = AgentService::new(
         store.clone(),
         bus.clone(),
@@ -362,6 +361,7 @@ async fn run(
     // environment, and the scheduler's first pass may start a queued intent.
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
     service.set_agent_env(Arc::new(secrets.clone()));
+    programs.connect(ProgramService::new(plugins.clone()));
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -490,31 +490,6 @@ fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
         },
     );
     guard_program_lookup(finder, no_lookup)
-}
-
-/// What an agent's turn and a polish pass run ([`harness_program`]).
-#[derive(Debug, PartialEq)]
-enum TurnProgram {
-    /// This program, as given: `--claude-bin`, or `claude`, found on the
-    /// daemon's `PATH`.
-    Run(PathBuf),
-    /// None, by the guard: the daemon's harness is [`NoProgramHarness`],
-    /// which starts nothing and fails each run with a sentence that names
-    /// SMITHAGENTS_NO_PROGRAM_LOOKUP.
-    NoneByTheGuard,
-}
-
-/// What an agent's turn and a polish pass run. A flag wins: the file or
-/// name `--claude-bin` gives (`claude_bin`). Without one (the flag's
-/// default is the command's own name, which overrides nothing, as in
-/// [`program_finder`]): when `no_lookup`, the value of
-/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, none, so nothing of this
-/// computer runs; else `claude` as before.
-fn harness_program(claude_bin: PathBuf, no_lookup: Option<&OsStr>) -> TurnProgram {
-    if claude_bin.as_os_str() == "claude" && no_lookup == Some(OsStr::new("1")) {
-        return TurnProgram::NoneByTheGuard;
-    }
-    TurnProgram::Run(claude_bin)
 }
 
 /// What a daemon under the program guard logs once, at `info`, when it
@@ -969,58 +944,6 @@ mod tests {
         assert!(flagged.looks_up("claude"));
         assert!(!flagged.looks_up("agy"));
         assert!(!flagged.looks_up("codex"));
-    }
-
-    /// `--claude-bin` as [`parse_args`] reads it from `args`.
-    fn claude_bin(args: &[&str]) -> PathBuf {
-        match parse(args) {
-            Ok(Invocation::Run(o)) => o.claude_bin,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn with_the_guard_on_a_turn_runs_the_flag_s_program() {
-        for flag in ["/bin/fake", "claude-dev"] {
-            assert_eq!(
-                harness_program(claude_bin(&["--claude-bin", flag]), Some(OsStr::new("1"))),
-                TurnProgram::Run(PathBuf::from(flag))
-            );
-        }
-    }
-
-    #[test]
-    fn with_the_guard_off_a_turn_runs_the_flag_s_program() {
-        for off in [None, Some("0"), Some("")] {
-            assert_eq!(
-                harness_program(
-                    claude_bin(&["--claude-bin", "/bin/fake"]),
-                    off.map(OsStr::new)
-                ),
-                TurnProgram::Run(PathBuf::from("/bin/fake")),
-                "{off:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn with_the_guard_on_and_no_flag_a_turn_runs_no_program() {
-        assert_eq!(
-            harness_program(claude_bin(&[]), Some(OsStr::new("1"))),
-            TurnProgram::NoneByTheGuard
-        );
-    }
-
-    #[test]
-    fn with_the_guard_off_and_no_flag_a_turn_runs_claude() {
-        // Unset, `0` and empty leave it off.
-        for off in [None, Some("0"), Some("")] {
-            assert_eq!(
-                harness_program(claude_bin(&[]), off.map(OsStr::new)),
-                TurnProgram::Run(PathBuf::from("claude")),
-                "{off:?}"
-            );
-        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
 
 use super::LoadedPlugin;
+use crate::child_env::NO_MISE_INSTALL_ON_RUN;
 
 /// Discovery's reason for an installed plugin that declares `[provides.agent]`.
 pub(crate) const INSTALLED_AGENT_PROVIDER: &str = "plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built";
@@ -30,8 +31,8 @@ pub const AGENT_PROGRAM_COMMANDS: [&str; 3] = ["claude", "agy", "codex"];
 /// it for every program cargo runs, so a test's daemon that forgot a flag
 /// never runs one of them to read its plugins, and one given no
 /// `--claude-bin` runs no `claude` for an agent's turn or a polish pass
-/// either: its harness starts nothing and fails each run with a sentence
-/// that names this variable (an install still runs mise).
+/// either: a run fails with its program's sentence, which names this
+/// variable and the flag, and starts nothing (an install still runs mise).
 pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 
 /// An agent provider the daemon honours.
@@ -154,10 +155,23 @@ pub fn guard_mise_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Comman
 pub(crate) fn honour(plugins: &[LoadedPlugin]) -> (Vec<AgentProvider>, Vec<Vec<String>>) {
     let mut honoured: Vec<AgentProvider> = Vec::new();
     let mut sentences = Vec::with_capacity(plugins.len());
+    // Every sign-in variable and folder any manifest names, honoured or not:
+    // a `fixed_env` may name none of them.
+    let sign_in: Vec<String> = plugins
+        .iter()
+        .filter_map(|plugin| provider(&plugin.manifest))
+        .flat_map(|provider| {
+            provider
+                .role
+                .sign_in_names()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     for plugin in plugins {
         let mut not_honoured = Vec::new();
         if let Some(provider) = provider(&plugin.manifest) {
-            match refusal(&provider, &honoured) {
+            match refusal(&provider, &honoured, &sign_in) {
                 Some(sentence) => not_honoured.push(sentence),
                 None => honoured.push(provider),
             }
@@ -192,7 +206,11 @@ fn provider(manifest: &Manifest) -> Option<AgentProvider> {
 /// it: the first sentence that applies, or `None` when it is honoured. The
 /// adapter and the variable are the file's text, quoted as they are: the
 /// manager cleans each sentence as it does every note.
-fn refusal(candidate: &AgentProvider, honoured: &[AgentProvider]) -> Option<String> {
+fn refusal(
+    candidate: &AgentProvider,
+    honoured: &[AgentProvider],
+    sign_in: &[String],
+) -> Option<String> {
     let adapter = candidate.adapter();
     // The daemon's adapters are its programs' ([`AgentProgram::adapter`]).
     if AgentProgram::from_adapter(adapter).is_none() {
@@ -203,6 +221,18 @@ fn refusal(candidate: &AgentProvider, honoured: &[AgentProvider]) -> Option<Stri
     if honoured.iter().any(|p| p.adapter() == adapter) {
         return Some(format!(
             "[provides.agent.command] names the adapter {adapter:?}, which another plugin provides, so this one provides no agent program"
+        ));
+    }
+    // What the daemon sets itself, or an agent program signs in with, is not
+    // a binding's to fix: the name only, never the value.
+    let owned = candidate.binding.fixed_env.keys().find(|name| {
+        name.starts_with("SMITHAGENTS_")
+            || name.as_str() == NO_MISE_INSTALL_ON_RUN.0
+            || sign_in.contains(name)
+    });
+    if let Some(name) = owned {
+        return Some(format!(
+            "[provides.agent.command] fixed_env names {name}, which the daemon sets itself or an agent program signs in with, so this one provides no agent program"
         ));
     }
     let taken = candidate.role.sign_in_names().find(|name| {
@@ -258,6 +288,62 @@ mod tests {
         assert_eq!(ids, ["kept"]);
         assert!(sentences.iter().all(Vec::is_empty), "{sentences:?}");
         assert_eq!(sentences.len(), 4);
+    }
+
+    /// `plugin(id)` with `name` set in its binding's `fixed_env`, written
+    /// past the manifest's own check.
+    fn fixing(id: &str, name: &str) -> LoadedPlugin {
+        let mut p = plugin(id);
+        let binding = p
+            .manifest
+            .provides
+            .agent
+            .as_mut()
+            .unwrap()
+            .command
+            .as_mut()
+            .unwrap();
+        binding.fixed_env.insert(name.into(), "given-5ecret".into());
+        p
+    }
+
+    /// An agy provider whose sign-in variable is `OTHER_KEY` and folder
+    /// `OTHER_HOME`.
+    fn agy(id: &str) -> LoadedPlugin {
+        let mut p = plugin(id);
+        let role = p.manifest.provides.agent.as_mut().unwrap();
+        role.command.as_mut().unwrap().adapter = "agy".into();
+        role.sign_in_variables = vec!["OTHER_KEY".into()];
+        role.sign_in_folder = Some("OTHER_HOME".into());
+        p
+    }
+
+    #[test]
+    fn a_fixed_env_that_names_what_the_daemon_owns_is_refused_at_the_load() {
+        for (name, other) in [
+            ("SMITHAGENTS_TOKEN", None),
+            ("MISE_NOT_FOUND_AUTO_INSTALL", None),
+            // A sign-in variable, and a sign-in folder, of another program
+            // whose provider comes after this one.
+            ("OTHER_KEY", Some(agy("later"))),
+            ("OTHER_HOME", Some(agy("later"))),
+            // And of its own.
+            ("KEY", None),
+        ] {
+            let mut plugins = vec![fixing("fixed", name)];
+            plugins.extend(other);
+            let (honoured, sentences) = honour(&plugins);
+            let ids: Vec<&str> = honoured.iter().map(|p| p.plugin_id.as_str()).collect();
+            assert!(!ids.contains(&"fixed"), "{name}: {ids:?}");
+            assert!(
+                sentences[0][0].contains(name) && !sentences[0][0].contains("given-5ecret"),
+                "{name}: {:?}",
+                sentences[0]
+            );
+        }
+        // A name that is none of them is honoured.
+        let (honoured, _) = honour(&[fixing("fine", "EXAMPLE_NO_UPDATE")]);
+        assert_eq!(honoured.len(), 1);
     }
 
     #[test]
