@@ -89,7 +89,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, WeakEntity, WeakFocusHandle, Window,
 };
-use smithagents_center_host::CenterTabHost;
+use smithagents_center_host::{CenterTabHost, HostError};
 use smithagents_client::remote::{parse_address, BundleRoots, Remote};
 
 use crate::engine::Engine;
@@ -262,7 +262,15 @@ impl AppRoot {
         let engine = Engine::new(host);
         // A failure is the shell's to say: its own attach answers the same.
         if let Err(e) = engine.attach(&*window) {
-            tracing::debug!("the web engine cannot attach to the window: {e}");
+            // The error's text can hold what the engine reports: its kind only.
+            let kind = match e {
+                HostError::InvalidPort => "invalid port",
+                HostError::Serialize(_) => "serialize",
+                HostError::InvalidOrigin => "invalid origin",
+                HostError::EmptyBootValue => "empty boot value",
+                HostError::Engine(_) => "engine",
+            };
+            tracing::debug!("the web engine cannot attach to the window: {kind}");
         }
 
         let mut store = if list_read_only {

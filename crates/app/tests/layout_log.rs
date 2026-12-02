@@ -1,0 +1,63 @@
+//! What the root and the shell log when the web engine cannot attach and when
+//! the dock layout is saved: fixed words, never a folder, a path or an
+//! error's text. Headless (`#[gpui_kit::test]`): no real window, no daemon.
+//! The app home is a scratch folder.
+//!
+//! A test binary of its own, with one test, for the reason
+//! `start_page_log.rs` gives: a log line a test of another binary reads
+//! without a subscriber could be lost to this one.
+//!
+//! Kit names are imported one by one: with `test-support` on, a glob import
+//! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
+
+mod common;
+
+use common::root::{engine_on, no_remote, offline_shells, open_root, NoWindowHost};
+use gpui_kit::TestAppContext;
+use smithagents_app::app_root::AppRootOptions;
+use smithagents_app::layout_store::LayoutStore;
+use smithagents_app::shell::Quit;
+use smithagents_app::view_models::LeftPaneMode;
+use smithagents_test_support::log_capture;
+
+#[gpui_kit::test]
+fn the_log_names_no_path_and_no_error_text_over_an_attach_and_a_layout_save(
+    cx: &mut TestAppContext,
+) {
+    let (_log, captured) = log_capture();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (tab_host, _host, _) = engine_on(NoWindowHost::default());
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let (_window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+            remote: no_remote(&home),
+        },
+    );
+    // A change whose save is still debounced when Quit comes.
+    let state = root.read_with(cx, |root, cx| root.shell().read(cx).state().clone());
+    state.update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    drop(root);
+    cx.update(|cx| cx.dispatch_action(&Quit));
+    cx.run_until_parked();
+
+    assert!(
+        LayoutStore::new(&home).load().is_some(),
+        "the layout was saved"
+    );
+    let log = captured.text();
+    assert!(log.contains("saved the dock layout"), "{log}");
+    assert!(log.contains("the web engine cannot attach"), "{log}");
+    assert!(
+        !log.contains(&home.display().to_string()),
+        "the app's folder is in the log"
+    );
+    assert!(!log.contains("no window"), "an error's text is in the log");
+}

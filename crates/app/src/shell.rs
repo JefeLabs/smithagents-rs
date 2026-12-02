@@ -1381,13 +1381,10 @@ impl Shell {
         if self.last_saved_layout.as_ref() != Some(&state) {
             match store.save(&state) {
                 Ok(()) => {
-                    tracing::debug!("saved the dock layout to {}", store.path().display());
+                    tracing::debug!("saved the dock layout");
                     self.last_saved_layout = Some(state);
                 }
-                Err(e) => tracing::warn!(
-                    "cannot save the dock layout to {}: {e}",
-                    store.path().display()
-                ),
+                Err(e) => tracing::warn!("cannot save the dock layout: {:?}", e.kind()),
             }
         }
         let Some(place) = &self.window_place else {
