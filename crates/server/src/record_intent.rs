@@ -30,7 +30,8 @@
 //!   repository's remote ([`repo_identity`]).
 //! - Making the intent starts the polish passes, as making any intent does.
 //!   They run the agent program on the ticket's text, fenced as untrusted
-//!   content, with its read-only tools (Read, Grep and Glob) and no others:
+//!   content, with the adapter's read-only tools (Claude Code's: Read, Grep,
+//!   Glob) and no others:
 //!   no command, no write, no web, no MCP server. Those tools read only
 //!   inside the intent's repository folder, as every intent's polish passes
 //!   do: a read anywhere else is refused

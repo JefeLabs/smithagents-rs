@@ -122,8 +122,8 @@ pub enum HarnessError {
 /// A structured run reads only inside `cwd`: the program's tools refuse a
 /// path outside that folder at once, without asking, whatever the prompt or
 /// a file it read says; it has no tool but the adapter's read-only ones and
-/// no folder but `cwd`. Every harness meets this, whatever its program; a program that
-/// cannot be held to it is given no structured run.
+/// no folder but `cwd`. Every harness meets this, whatever its program; a
+/// program that cannot be held to it is given no structured run.
 ///
 /// What real runs showed, and what nobody has tried. Real runs of Claude
 /// Code 2.1.332 under [`claude`]'s structured command line showed: a read

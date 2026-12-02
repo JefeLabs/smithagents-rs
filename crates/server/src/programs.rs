@@ -355,7 +355,9 @@ impl ProgramService {
     }
 
     /// [`Self::derive`] of the answer of a check; of what a refusal rests on,
-    /// only an answer younger than [`REFUSES_FOR`].
+    /// only an answer younger than [`REFUSES_FOR`]. The second read's `Err`
+    /// is untested: it is reachable only in a synchronous gap between two
+    /// reads.
     async fn derive_checked(&self, program: AgentProgram) -> Derived {
         let Some(provider) = self.provider(program) else {
             return self.derive(program, None);
