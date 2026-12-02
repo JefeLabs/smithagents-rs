@@ -477,6 +477,9 @@ pub struct RuntimeMenuVm {
     /// The line above the item, which says why it is disabled; set only
     /// when it is.
     pub reason: Option<&'static str>,
+    /// The install over SSH's items (a runtime on another machine): they
+    /// show after a separator.
+    pub daemon: bool,
 }
 
 /// One row of a Workspace's card: one of its runtimes.
@@ -606,6 +609,7 @@ fn runtime_row(
                 menu: in_use.then_some(RuntimeMenuVm {
                     edit: true,
                     reason: None,
+                    daemon: matches!(runtime.place, Place::Ssh(_)),
                 }),
                 shown,
                 others,
@@ -1113,6 +1117,51 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
             "The daemon's folder on {runtime} has a bin folder that is not SmithAgents' own, \
              so the daemon cannot be put there. Choose another folder with Edit…."
         ),
+        // The names were cleaned and cut by the library. They read
+        // `".DS_Store"`, `"a" and "b"`, `"a", "b" and "c"`; with more entries
+        // than names, `"a", "b", "c", "d", "e" and 2 more`; with no name,
+        // `1 entry` or `<count> entries`. The number of the verb and the
+        // pronoun is the count's, and the count is never below the names
+        // (the library's never is; an error built by hand may be). Inside
+        // the quotes a `"` is written `\"` and a backslash `\\`, so one name
+        // never reads as two.
+        RemoteError::StrayInBin { names, count } => {
+            let count = (*count).max(names.len() as u64);
+            let quoted: Vec<String> = names
+                .iter()
+                .map(|name| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            let rest = count - names.len() as u64;
+            let entries = match quoted.split_last() {
+                None if count == 1 => "1 entry".to_owned(),
+                None => format!("{count} entries"),
+                Some(_) if rest > 0 => format!("{} and {rest} more", quoted.join(", ")),
+                Some((last, [])) => last.clone(),
+                Some((last, first)) => format!("{} and {last}", first.join(", ")),
+            };
+            let (verb, pronoun) = if count == 1 {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
+            format!(
+                "The daemon's bin folder on {runtime} also holds {entries}, which {verb} not \
+                 SmithAgents' own. Remove {pronoun} there, then try again."
+            )
+        }
+        RemoteError::CannotTellMounts => format!(
+            "SmithAgents cannot tell what is mounted in the daemon's folder on {runtime}, so it \
+             does not put a daemon there."
+        ),
+        RemoteError::RunsWithoutProgram => format!(
+            "A SmithAgents daemon is running on {runtime}, but its program there is missing or \
+             cannot be used. Reinstall daemon… replaces it, after asking."
+        ),
+        RemoteError::DidNotAnswer => {
+            format!("The daemon on {runtime} did not answer, so its version is not known.")
+        }
+        RemoteError::NoLocalRelay => "SmithAgents could not open its local relay.".to_owned(),
+        RemoteError::RunsThere => format!("A SmithAgents daemon is running on {runtime} now."),
     }
 }
 

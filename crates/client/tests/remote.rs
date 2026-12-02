@@ -21,21 +21,27 @@
 //! in its `remote-bin`, first on its login shell's `PATH`, and git's in
 //! the shared tools folder; a tool a test leaves out is looked up in
 //! `/usr/bin` and `/bin` too, where the support crate makes sure no agent
-//! program or `mise` is. Each `--version` there
-//! is bounded by this machine's own programs: the real `perl` watch on
-//! macOS (no `timeout`), the real `timeout` on Linux, each of which ends
-//! the tool's whole process group.
+//! program or `mise` is, and, but for git, where the daemon's finder looks
+//! after that `PATH`: mise's shims and `.local/bin` under the fake remote's
+//! `HOME`, and the two fixed folders, which `fake-ssh` gives as the fake
+//! machine's (`FakeSsh::fixed_dir`), never this computer's. Each
+//! `--version` there is bounded by this machine's own programs: the real
+//! `perl` watch on macOS (no `timeout`), the real `timeout` on Linux, each
+//! of which ends the tool's whole process group.
 
 mod common;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Ssh, SshRemote, Tool, START_SCRIPT,
+    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Script, ShellWord, Ssh, SshRemote,
+    Tool, FINDER_FIXED_DIRS, START_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -597,7 +603,8 @@ async fn a_bundle_is_copied_checked_and_activated() {
     // The home was made for it, the daemon's alone.
     assert_eq!(mode(&home), 0o700);
     assert!(!home.join("bin").exists());
-    // One call, compressed, with the home and the line this app needs.
+    // One call, compressed, with the home, the line this app needs, the
+    // number of entries and the mount table to read.
     let calls = fake.ssh().calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].windows(2).any(|w| w == ["-o", "Compression=yes"]));
@@ -605,7 +612,7 @@ async fn a_bundle_is_copied_checked_and_activated() {
     let entries = bundle.files.len();
     assert!(
         calls[0].last().unwrap().ends_with(&format!(
-            "' smithagents '~/.smithagents' '{line}' '{entries}'"
+            "' smithagents '~/.smithagents' '{line}' '{entries}' '/proc/self/mountinfo'"
         )),
         "{:?}",
         calls[0].last()
@@ -869,7 +876,7 @@ async fn the_machine_check_changes_nothing_there() {
     fake.with_tools(&Tool::ALL);
     let before = tree(fake.remote_home());
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     assert_eq!(tree(fake.remote_home()), before);
@@ -907,7 +914,7 @@ async fn the_machine_check_changes_nothing_there() {
 async fn a_fake_remote_has_gits_stand_in_from_the_start() {
     let fake = FakeRemote::new();
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -927,7 +934,7 @@ async fn a_login_shell_that_prints_nothing_never_reaches_this_machines_git() {
     let silent = shell_script(&fake.scratch().join("silent-sh"), "exit 1");
     fake.ssh().login_shell(&silent);
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -944,13 +951,14 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     fake.with_tools(&[Tool::ClaudeCode]);
     // The login shell's own `printenv`, and neither the shared tools
     // folder (git's stand-in) nor the system's folders (this machine's
-    // git): no git there.
+    // git): no git there. The other places the finder adds are the fake
+    // machine's own, and empty.
     let own = fake.scratch().join("login-bin");
     std::fs::create_dir(&own).unwrap();
     std::os::unix::fs::symlink("/usr/bin/printenv", own.join("printenv")).unwrap();
     fake.login_path(&[&fake.remote_bin(), &own]);
     let check = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     let tools = check.tools.unwrap();
@@ -966,6 +974,73 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     for tool in [Tool::Git, Tool::Mise, Tool::Agy, Tool::Codex] {
         assert_eq!(tools.get(tool), None, "{tool:?}");
     }
+}
+
+/// `fake-ssh` gives a command the fake machine's folders in the place of
+/// both of the client's `FINDER_FIXED_DIRS`, quoted as the client quotes
+/// an argument: the tools' check run through it never looks in this
+/// computer's own. Nothing runs there but `printf` and `echo`.
+#[tokio::test]
+async fn the_fake_ssh_gives_its_own_folders_for_the_finders_fixed_ones() {
+    let fake = FakeRemote::without_daemon();
+    let script = Script::new("printf \"%s\" \"$1\"; echo; printf \"%s\" \"$2\"; echo").unwrap();
+    let words = FINDER_FIXED_DIRS.map(|dir| ShellWord::new(dir).unwrap());
+    let out = Ssh::new(&fake.config(None))
+        .run(&script, &words, PATIENCE)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout,
+        format!(
+            "{}\n{}\n",
+            text(&fake.ssh().fixed_dir(0)),
+            text(&fake.ssh().fixed_dir(1))
+        )
+    );
+}
+
+/// A tool the login shell's `PATH` does not reach, in the first of the two
+/// fixed folders the daemon's finder searches, is found there, as the
+/// daemon there would find it. The call holds the two folders as they were
+/// sent; `fake-ssh` gave the check the fake machine's folders in their
+/// place, so none of this computer's was searched.
+#[tokio::test]
+async fn the_check_finds_a_tool_only_the_daemon_would_find() {
+    let fake = FakeRemote::new();
+    let codex = fake.ssh().fixed_dir(0).join("codex");
+    shell_script(
+        &codex,
+        "[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n\
+         if [ \"$*\" = --version ]; then echo \"codex-cli 0.151.0\"; exit 0; fi\nexit 1",
+    );
+    // Its first run, here where nothing is bounded: macOS looks at a new
+    // program the first time it runs, which can take seconds.
+    let warmed = Command::new(&codex)
+        .env_clear()
+        .env("STAND_IN_WARM_UP", "1")
+        .status()
+        .unwrap();
+    assert!(warmed.success(), "{warmed:?}");
+    let check = SshRemote::new(fake.config(None))
+        .check_machine(&|| {})
+        .await
+        .unwrap();
+    let tools = check.tools.unwrap();
+    let found = tools.get(Tool::Codex).unwrap();
+    assert_eq!(found.path, text(&codex));
+    assert_eq!(
+        found.version_line.as_deref(),
+        Some(stand_in_line(Tool::Codex))
+    );
+    for tool in [Tool::Mise, Tool::ClaudeCode, Tool::Agy] {
+        assert_eq!(tools.get(tool), None, "{tool:?}");
+    }
+    let calls = fake.ssh().calls();
+    let sent = calls[1].last().unwrap();
+    assert!(
+        sent.ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"),
+        "{sent}"
+    );
 }
 
 #[tokio::test]
@@ -995,7 +1070,7 @@ async fn a_program_that_never_answers_its_version_costs_five_seconds() {
     // each took seconds. A check runs both, and asks no tool.
     remote.check().await.unwrap();
     let began = Instant::now();
-    let check = remote.check_machine().await.unwrap();
+    let check = remote.check_machine(&|| {}).await.unwrap();
     let took = began.elapsed();
     assert!(
         took >= Duration::from_secs(5) && took < Duration::from_secs(15),
@@ -1029,7 +1104,7 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
     let fake = FakeRemote::new();
     fake.with_tools(&Tool::ALL);
     let check = SshRemote::new(fake.config(https_on(7443)))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap();
     assert_eq!(check.own_connection, Ok(()));
@@ -1052,14 +1127,17 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
             "{call:?}"
         );
     }
-    // The machine's call takes the home and the HTTPS port (a value only:
-    // nothing binds it); the others take nothing.
+    // The machine's call takes the home, the HTTPS port (a value only:
+    // nothing binds it) and the mount table; the tools' call the two fixed
+    // folders the daemon's finder searches; the last takes nothing.
     assert!(
-        calls[0][calls[0].len() - 1].ends_with("' smithagents '~/.smithagents' '7443'"),
+        calls[0][calls[0].len() - 1]
+            .ends_with("' smithagents '~/.smithagents' '7443' '/proc/self/mountinfo'"),
         "{:?}",
         calls[0].last()
     );
-    assert!(calls[1][calls[1].len() - 1].ends_with("' smithagents"));
+    assert!(calls[1][calls[1].len() - 1]
+        .ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"));
     assert_eq!(
         calls[2][calls[2].len() - 1],
         "sh -c 'echo smithagents_alone=1' smithagents"
@@ -1072,7 +1150,7 @@ async fn a_check_that_ssh_cannot_make_runs_nothing_more() {
     let line = "dev@build.example: Permission denied (publickey).";
     fake.ssh().fail(255, line);
     let err = SshRemote::new(fake.config(None))
-        .check_machine()
+        .check_machine(&|| {})
         .await
         .unwrap_err();
     assert_eq!(
@@ -1082,4 +1160,34 @@ async fn a_check_that_ssh_cannot_make_runs_nothing_more() {
         }
     );
     assert_eq!(fake.ssh().calls().len(), 1);
+}
+
+/// The check tells `connected` once, when the machine's first call answered
+/// and was read: before the tools' call and the connection of its own. A
+/// first call that fails tells it nothing.
+#[tokio::test]
+async fn the_machine_check_says_when_ssh_got_through() {
+    let fake = FakeRemote::new();
+    let remote = SshRemote::new(fake.config(None));
+    let calls_then = Mutex::new(Vec::new());
+    remote
+        .check_machine(&|| calls_then.lock().unwrap().push(fake.ssh().calls().len()))
+        .await
+        .unwrap();
+    assert_eq!(
+        *calls_then.lock().unwrap(),
+        [1],
+        "told once, after the machine's call, before the tools'"
+    );
+    assert_eq!(fake.ssh().calls().len(), 3);
+    fake.ssh().fail(
+        255,
+        "ssh: connect to host build.example port 22: Connection refused",
+    );
+    let told = AtomicBool::new(false);
+    assert!(remote
+        .check_machine(&|| told.store(true, SeqCst))
+        .await
+        .is_err());
+    assert!(!told.load(SeqCst));
 }

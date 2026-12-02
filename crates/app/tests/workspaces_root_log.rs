@@ -17,16 +17,16 @@ mod common;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
-use common::root::{offline_shells, open_root_sized, recording_engine};
+use common::root::{no_remote, offline_shells, open_root_sized, recording_engine};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, Entity, MouseButton, TestAppContext, WindowHandle};
 use serde_json::Value;
 use smithagents_app::app_root::{AppRoot, AppRootOptions};
 use smithagents_app::views::workspaces::{
-    runtime_menu_id, workspace_menu_id, workspace_open_id, CREATE_ID, DESTINATION_INPUT_ID,
-    FORM_ID, HOME_INPUT_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID,
-    WHERE_SSH_ID,
+    runtime_menu_id, workspace_menu_id, workspace_open_id, CREATE_ID, DAEMON_QUESTION_CANCEL_ID,
+    DESTINATION_INPUT_ID, FORM_ID, HOME_INPUT_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID,
+    RUNTIME_NAME_INPUT_ID, SAVE_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{EDIT_LABEL, RENAME_LABEL};
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
@@ -169,6 +169,7 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(&home),
         },
         (1200., 1600.),
     );
@@ -184,7 +185,15 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
     click(cx, window, WHERE_SSH_ID);
     fill(cx, window, DESTINATION_INPUT_ID, DESTINATION);
     fill(cx, window, HOME_INPUT_ID, FOLDER);
+    // First a file where the Workspaces' folders go: the folder cannot be
+    // made, which the root logs without the folder or the error's text.
+    fs::write(home.join("app-workspaces"), "").unwrap();
     click(cx, window, CREATE_ID);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    fs::remove_file(home.join("app-workspaces")).unwrap();
+    click(cx, window, CREATE_ID);
+    // Install's question follows the create: Cancel leaves it as built.
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
     let id = open_id(cx, &root);
     assert!(!id.is_local(), "the new Workspace is open");
 
@@ -231,9 +240,22 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
         "renaming a Workspace",
         "editing a runtime",
         "opening the Workspace",
+        "cannot create the Workspace's folder",
     ] {
         assert!(log.contains(line), "{line} in:\n{log}");
     }
+    // The folder that could not be made, and what the error said of it, are
+    // not in the root's line of it.
+    let folder = home.to_string_lossy().into_owned();
+    let failed = log
+        .lines()
+        .find(|line| line.contains("cannot create the Workspace's folder"))
+        .unwrap();
+    assert!(!failed.contains(&folder), "the folder in:\n{failed}");
+    assert!(
+        !failed.contains("something that is not a folder"),
+        "the error's text in:\n{failed}"
+    );
     assert!(log.contains(id.as_str()), "the Workspace's id in:\n{log}");
     // And nothing typed is.
     let lower = log.to_lowercase();

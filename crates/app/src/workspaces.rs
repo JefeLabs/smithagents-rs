@@ -379,6 +379,60 @@ impl SshRuntime {
             https_address: self.https_address.clone(),
         }
     }
+
+    /// The same destination, SSH port and folder as typed: one daemon's
+    /// place (D11 compares the same).
+    pub fn same_place_and_folder(&self, other: &SshRuntime) -> bool {
+        self.destination == other.destination && self.port == other.port && self.home == other.home
+    }
+
+    /// Whether `other` may reach the same daemon as this one: the same
+    /// machine, SSH port and folder, compared loosely over what was typed,
+    /// for what a run on one holds off of the other (S1). A match that is
+    /// not one only holds a link back for one run; a miss would let a link
+    /// start a daemon in the middle of an activation, so what cannot be
+    /// told apart here matches:
+    /// - the host (what follows the destination's last `@`, or all of it)
+    ///   without regard to ASCII case and without one dot at its end;
+    /// - the user before that `@` exactly, and a destination with none
+    ///   matches any user: the user SSH takes by itself is not known here;
+    /// - the SSH port, none being 22;
+    /// - the folder without the `/` at its end (never down to nothing).
+    ///
+    /// Two limits, where one daemon's place does not match itself: it does
+    /// not read the SSH configuration, so a Host named there and the
+    /// machine it stands for do not match; and it does not know where `~`
+    /// is on that machine, so `~/.smithagents` and the same folder written
+    /// as an absolute path (`/home/<user>/.smithagents`) do not match.
+    /// [`SshRuntime::same_place_and_folder`] stays the comparison of what
+    /// was typed.
+    pub fn may_be_the_same_daemon(&self, other: &SshRuntime) -> bool {
+        fn user_and_host(destination: &str) -> (Option<&str>, &str) {
+            let (user, host) = match destination.rsplit_once('@') {
+                Some((user, host)) => (Some(user), host),
+                None => (None, destination),
+            };
+            (user, host.strip_suffix('.').unwrap_or(host))
+        }
+        fn folder(home: &str) -> &str {
+            let trimmed = home.trim_end_matches('/');
+            if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
+            }
+        }
+        let (user, host) = user_and_host(self.destination.as_str());
+        let (other_user, other_host) = user_and_host(other.destination.as_str());
+        let same_user = match (user, other_user) {
+            (Some(user), Some(other_user)) => user == other_user,
+            _ => true,
+        };
+        same_user
+            && host.eq_ignore_ascii_case(other_host)
+            && self.port.unwrap_or(22) == other.port.unwrap_or(22)
+            && folder(self.home.as_str()) == folder(other.home.as_str())
+    }
 }
 
 /// A runtime this version can use.

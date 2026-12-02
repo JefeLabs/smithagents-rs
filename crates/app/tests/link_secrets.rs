@@ -147,7 +147,7 @@ async fn the_link_logs_no_token_no_fingerprint_and_no_lockfile() {
         "event stream ended; reconnecting",
         "the daemon did not answer as at the last connect",
         "another daemon runs there now",
-        "daemon link stopped: SmithAgents is not installed on build box.",
+        "daemon link stopped",
     ] {
         assert!(log.contains(line), "the capture missed {line:?}");
     }

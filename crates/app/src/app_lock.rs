@@ -32,6 +32,20 @@ pub enum AppLock {
     Unavailable,
 }
 
+/// What an [`AppLock`] is, without its file: what `run` tells the window's
+/// root once, as it builds it
+/// ([`AppRoot::lock_is`](crate::app_root::AppRoot::lock_is)). A root that
+/// was never told holds no lock as far as it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// This process holds the lock.
+    Held,
+    /// Another process holds it.
+    Elsewhere,
+    /// It could not be taken for another reason: this process holds none.
+    Unavailable,
+}
+
 impl AppLock {
     /// Takes the lock of `app_home` without waiting. A missing app home is
     /// made (mode 0700), the lock file too (mode 0600). A lock that cannot
@@ -42,8 +56,9 @@ impl AppLock {
             Ok(file) => file,
             Err(e) => {
                 tracing::warn!(
-                    "cannot open {}: {e}; another app process could change the list of Workspaces",
-                    path.display()
+                    kind = ?e.kind(),
+                    "cannot open the app home's lock file; \
+                     another app process could change the list of Workspaces"
                 );
                 return Self::Unavailable;
             }
@@ -52,15 +67,16 @@ impl AppLock {
             Ok(()) => Self::Mine(file),
             Err(TryLockError::WouldBlock) => {
                 tracing::info!(
-                    "another app process holds {}; the list of Workspaces is read-only here",
-                    path.display()
+                    "another app process holds the app home's lock; \
+                     the list of Workspaces is read-only here"
                 );
                 Self::Elsewhere
             }
             Err(TryLockError::Error(e)) => {
                 tracing::warn!(
-                    "cannot lock {}: {e}; another app process could change the list of Workspaces",
-                    path.display()
+                    kind = ?e.kind(),
+                    "cannot lock the app home's lock file; \
+                     another app process could change the list of Workspaces"
                 );
                 Self::Unavailable
             }
@@ -71,6 +87,25 @@ impl AppLock {
     /// list.
     pub fn list_read_only(&self) -> bool {
         matches!(self, Self::Elsewhere)
+    }
+
+    /// Which of the three this is: only a process whose lock is
+    /// [`LockState::Held`] changes a daemon on another machine.
+    pub fn state(&self) -> LockState {
+        match self {
+            Self::Mine(_) => LockState::Held,
+            Self::Elsewhere => LockState::Elsewhere,
+            Self::Unavailable => LockState::Unavailable,
+        }
+    }
+
+    /// Whether the lock could not be taken for another reason than another
+    /// process holding it: this process holds no lock, and nothing tells
+    /// whether another one works on the same app home. It still saves the
+    /// list, as before there was a lock, but changes no daemon on another
+    /// machine ([`AppRoot::lock_is`](crate::app_root::AppRoot::lock_is)).
+    pub fn unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable)
     }
 }
 

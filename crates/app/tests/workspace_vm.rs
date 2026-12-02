@@ -111,20 +111,25 @@ fn menu(rename: bool, remove: Option<bool>, reason: Option<&'static str>) -> Wor
 
 /// The one runtime of a Workspace, which this version uses: shown as
 /// `shown`, its line `line`, and its menu's `Edit…` (enabled or not) under
-/// `reason`.
+/// `reason`, with the daemon's items when it is on another machine.
 fn in_use(
     shown: &str,
     line: &str,
     runtime: Runtime,
     (edit, reason): (bool, Option<&'static str>),
 ) -> RuntimeRowVm {
+    let daemon = matches!(runtime.place, Place::Ssh(_));
     RuntimeRowVm {
         index: 0,
         shown: shown.to_owned(),
         line: line.to_owned(),
         note: None,
         runtime: Some(runtime),
-        menu: Some(RuntimeMenuVm { edit, reason }),
+        menu: Some(RuntimeMenuVm {
+            edit,
+            reason,
+            daemon,
+        }),
         others: Vec::new(),
     }
 }
@@ -504,9 +509,14 @@ fn a_name_that_shows_as_nothing_shows_the_id() {
     );
 }
 
-/// A runtime's menu: `Edit…` (enabled or not) under `reason`.
-fn runtime_menu(edit: bool, reason: Option<&'static str>) -> Option<RuntimeMenuVm> {
-    Some(RuntimeMenuVm { edit, reason })
+/// A runtime's menu: `Edit…` (enabled or not) under `reason`, and the
+/// daemon's items when `daemon`.
+fn runtime_menu(edit: bool, reason: Option<&'static str>, daemon: bool) -> Option<RuntimeMenuVm> {
+    Some(RuntimeMenuVm {
+        edit,
+        reason,
+        daemon,
+    })
 }
 
 #[test]
@@ -556,9 +566,9 @@ fn the_workspace_menu_and_the_runtime_menu() {
     assert_eq!(
         runtime_menus,
         [
-            runtime_menu(true, None),
-            runtime_menu(true, None),
-            runtime_menu(true, None),
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, true),
             None,
         ]
     );
@@ -577,7 +587,10 @@ fn the_workspace_menu_and_the_runtime_menu() {
     let rows = workspace_rows(&list, &local_id, home);
     assert_eq!(
         (rows[0].runtimes[0].menu, rows[1].runtimes[0].menu),
-        (runtime_menu(true, None), runtime_menu(true, None))
+        (
+            runtime_menu(true, None, false),
+            runtime_menu(true, None, false)
+        )
     );
 
     // What the buttons are called by assistive technology.
@@ -586,6 +599,37 @@ fn the_workspace_menu_and_the_runtime_menu() {
         runtime_menu_label("This computer", "Studio"),
         "This computer menu, a runtime of Studio"
     );
+}
+
+#[test]
+fn only_a_runtime_on_another_machine_has_the_daemons_items() {
+    // build box: one runtime on another machine; Studio: this computer,
+    // then one on another machine it does not use; a Workspace whose
+    // runtime this version cannot use.
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"},
+         "more_runtimes": [build_box_runtime()]},
+        {"id": BLANK, "name": "build box", "runtime": ssh_runtime("dev@build.example")},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
+    ]));
+    for open in [WorkspaceId::local(), id(BLANK)] {
+        let rows = workspace_rows(&list, &open, Path::new(HOME));
+        let menus: Vec<Vec<_>> = rows
+            .iter()
+            .map(|row| row.runtimes.iter().map(|runtime| runtime.menu).collect())
+            .collect();
+        assert_eq!(
+            menus,
+            [
+                vec![runtime_menu(true, None, false)],
+                vec![runtime_menu(true, None, false), None],
+                vec![runtime_menu(true, None, true)],
+                vec![None],
+            ],
+            "{open} open"
+        );
+    }
 }
 
 #[test]
@@ -1337,6 +1381,11 @@ fn every_install_stop_has_its_sentence() {
         "The daemon's folder on build box has a bin folder that is not SmithAgents' own, so the \
          daemon cannot be put there. Choose another folder with Edit…."
     );
+    assert_eq!(
+        t(RemoteError::CannotTellMounts),
+        "SmithAgents cannot tell what is mounted in the daemon's folder on build box, so it does \
+         not put a daemon there."
+    );
     // The other machine's words for its kind, bounded and cleaned.
     let hostile = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(100));
     let text = t(no_bundle(&hostile, "arch\nnext", None));
@@ -1362,12 +1411,113 @@ fn every_install_stop_has_its_sentence() {
             needed: 148_000_000,
         },
         RemoteError::ForeignBin,
+        RemoteError::StrayInBin {
+            names: vec!["logged-entry".into()],
+            count: 1,
+        },
+        RemoteError::CannotTellMounts,
+        RemoteError::NoLocalRelay,
+        RemoteError::RunsThere,
     ] {
         let log = e.to_string();
-        for word in ["/path", "plugins", "linux", "x86_64"] {
+        for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
             assert!(!log.contains(word), "{word} in {log}");
         }
     }
+}
+
+/// An install that finds a daemon running whose program is missing or
+/// cannot be used, a daemon that does not answer what it is, and a daemon
+/// running where the question said none ran: each is said of the runtime
+/// by its name.
+#[test]
+fn an_install_that_finds_a_daemon_running_says_how_to_replace_it() {
+    assert_eq!(
+        remote_failure_text(
+            "build box",
+            "dev@build.example",
+            &RemoteError::RunsWithoutProgram
+        ),
+        "A SmithAgents daemon is running on build box, but its program there is missing or \
+         cannot be used. Reinstall daemon… replaces it, after asking."
+    );
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::DidNotAnswer),
+        "The daemon on build box did not answer, so its version is not known."
+    );
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::RunsThere),
+        "A SmithAgents daemon is running on build box now."
+    );
+}
+
+/// A relay this computer could not open is said of this computer: no name,
+/// no destination.
+#[test]
+fn a_relay_that_cannot_open_here_is_said_of_this_computer() {
+    assert_eq!(
+        remote_failure_text("build box", "dev@build.example", &RemoteError::NoLocalRelay),
+        "SmithAgents could not open its local relay."
+    );
+}
+
+#[test]
+fn a_stray_entry_in_the_daemons_bin_is_named_and_left_for_the_owner() {
+    let stray = |names: &[&str], count| RemoteError::StrayInBin {
+        names: names.iter().map(|n| n.to_string()).collect(),
+        count,
+    };
+    let text = |e| remote_failure_text("build box", "dev@build.example", &e);
+    assert_eq!(
+        text(stray(&[".DS_Store"], 1)),
+        "The daemon's bin folder on build box also holds \".DS_Store\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a", "b"], 2)),
+        "The daemon's bin folder on build box also holds \"a\" and \"b\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a", "b", "c", "d", "e"], 7)),
+        "The daemon's bin folder on build box also holds \"a\", \"b\", \"c\", \"d\", \"e\" and 2 \
+         more, which are not SmithAgents' own. Remove them there, then try again."
+    );
+    assert_eq!(
+        text(stray(&[], 1)),
+        "The daemon's bin folder on build box also holds 1 entry, which is not SmithAgents' own. \
+         Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&[], 2)),
+        "The daemon's bin folder on build box also holds 2 entries, which are not SmithAgents' \
+         own. Remove them there, then try again."
+    );
+    // Three names: commas, and "and" before the last.
+    assert_eq!(
+        text(stray(&["a", "b", "c"], 3)),
+        "The daemon's bin folder on build box also holds \"a\", \"b\" and \"c\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+    // A count below the names (an error built by hand: the library's is
+    // never) is the names': two names are never "it".
+    assert_eq!(
+        text(stray(&["a", "b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\" and \"b\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+    // One name that holds a quote, a comma and a backslash never reads as
+    // two: inside the quotes a `"` is `\"` and a backslash `\\`.
+    assert_eq!(
+        text(stray(&["a\", \"b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\\\", \\\"b\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a\\\"b"], 1)),
+        "The daemon's bin folder on build box also holds \"a\\\\\\\"b\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
 }
 
 #[test]
@@ -2073,6 +2223,7 @@ fn banner(text: &str, severity: BannerSeverity) -> BannerVm {
     BannerVm {
         text: text.into(),
         severity,
+        hint: None,
     }
 }
 

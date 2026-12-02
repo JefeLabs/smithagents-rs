@@ -39,7 +39,10 @@
 //!
 //! The page's New form creates a Workspace whose runtime is this computer or
 //! another machine ([`AppRoot::create_workspace`]): its folder on this
-//! computer is made, then the list is saved with it, then it opens.
+//! computer is made, then the list is saved with it, then it opens. After
+//! one whose runtime is another machine is created from the form, the root
+//! asks whether to install the daemon there ([`runs`]); nothing is installed
+//! there before that question's own button is pressed.
 //!
 //! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
 //! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
@@ -66,9 +69,18 @@
 //! ([`AppRoot::show_page`]). The menu lists what the root's list holds as
 //! it opens. A switch takes the notifications of the shell it drops off
 //! the window.
+//!
+//! The page's operations over SSH run on the root's runner, one at a time
+//! ([`runs`]): "Check the machine" ([`AppRoot::run_check`]), and an upgrade,
+//! a reinstall or a restart of a runtime's daemon, each asked first
+//! ([`AppRoot::run_steps`]). While such a run holds a machine and folder,
+//! no Workspace whose runtime may reach the same daemon is opened.
+
+mod runs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -78,10 +90,11 @@ use gpui_kit::{
     Subscription, WeakEntity, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
-use smithagents_client::remote::parse_address;
+use smithagents_client::remote::{parse_address, BundleRoots, Remote};
 
 use crate::engine::Engine;
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
+use crate::remote_runner::RemoteRunner;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
@@ -94,7 +107,7 @@ use crate::workspace_vm::{
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
-    RuntimeEntry, RuntimeId, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
     LIST_READ_ONLY_TEXT,
 };
 
@@ -152,6 +165,18 @@ pub fn init(cx: &mut App) {
 /// computer, that runtime's daemon home).
 pub type ShellFactory = Box<dyn FnMut(&Workspace, &Path) -> ShellOptions>;
 
+/// Builds the Remote of a runtime on another machine (or of the New form's values).
+pub type RemoteFactory = Box<dyn Fn(&SshRuntime) -> Arc<dyn Remote>>;
+
+/// How the root reaches another machine.
+pub struct RemoteOptions {
+    /// The [`Remote`] of each runtime on another machine; `run`'s is over the
+    /// system's `ssh` ([`crate::remote_options`]), tests bring their own.
+    pub remotes: RemoteFactory,
+    /// Where the daemon's bundles are found, for a copy to another machine.
+    pub bundles: BundleRoots,
+}
+
 /// How to build an [`AppRoot`].
 pub struct AppRootOptions {
     /// Where the app keeps its files: the list of Workspaces, and every
@@ -170,6 +195,8 @@ pub struct AppRootOptions {
     /// [`crate::app_lock`]): the list is read and shown as always but never
     /// saved, and the shells and the page say so.
     pub list_read_only: bool,
+    /// How the root reaches another machine.
+    pub remote: RemoteOptions,
 }
 
 /// The main window's root view: the engine, the list of Workspaces, the
@@ -203,6 +230,14 @@ pub struct AppRoot {
     /// The open shell's Workspace card, which the shell owns: a saved
     /// change to the open Workspace gives it the Workspace anew.
     card: WeakEntity<WorkspaceCard>,
+    /// How the root reaches another machine.
+    remote: RemoteOptions,
+    /// Where the page's operations over SSH run: started as the root is
+    /// built, dropped as it shuts down, which cancels what still runs there.
+    runner: Option<RemoteRunner>,
+    /// The page's operation under way, and what the root keeps of the
+    /// operations that ended.
+    runs: runs::Runs,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,6 +253,7 @@ impl AppRoot {
             tab_host,
             mut shells,
             list_read_only,
+            remote,
         } = options;
         let host = match tab_host {
             Some(factory) => factory(cx),
@@ -314,6 +350,9 @@ impl AppRoot {
             launch_notice,
             open_id: workspace.id,
             card,
+            remote,
+            runner: Some(RemoteRunner::start()),
+            runs: runs::Runs::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -339,6 +378,11 @@ impl AppRoot {
     /// The start page.
     pub fn page(&self) -> &Entity<WorkspacesPage> {
         &self.page
+    }
+
+    /// How the root reaches another machine.
+    pub fn remote(&self) -> &RemoteOptions {
+        &self.remote
     }
 
     /// Whether the start page is drawn over the shell.
@@ -394,6 +438,10 @@ impl AppRoot {
     /// removed on the page since is no longer a Workspace this version
     /// opens, and choosing it does nothing at all, so the page and a form
     /// open on it, with what was typed, stay.
+    ///
+    /// A Workspace that steps under way keep from opening
+    /// ([`AppRoot::open_workspace`]) is not opened either, and the status
+    /// bar says to wait for them.
     pub(crate) fn open_from_card(
         &mut self,
         id: &WorkspaceId,
@@ -402,6 +450,20 @@ impl AppRoot {
     ) {
         if self.list.workspace(id).is_none() {
             tracing::debug!(workspace = %id, "chosen in the card's menu, but no longer listed");
+            return;
+        }
+        // Not while steps under way hold its runtime's machine and folder
+        // (S1); the status bar says why.
+        let held = self
+            .list
+            .workspace(id)
+            .is_some_and(|chosen| self.held_by_a_run(chosen));
+        if held && *id != self.open_id {
+            tracing::debug!(workspace = %id, "chosen in the card's menu while steps hold its runtime");
+            let state = self.shell.read(cx).state().clone();
+            state.update(cx, |state, cx| {
+                state.set_status(StatusMessage::info(crate::check_vm::ONE_OPERATION_TEXT), cx)
+            });
             return;
         }
         if self.page_shown {
@@ -418,6 +480,9 @@ impl AppRoot {
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
+        // What a run holds is of the list as it is now.
+        let busy = self.busy();
+        self.page.update(cx, |page, cx| page.set_busy(busy, cx));
     }
 
     /// Shows the chat pages again and gives the focus back to what had it
@@ -427,6 +492,8 @@ impl AppRoot {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
         self.page.update(cx, |page, cx| page.close_form(cx));
+        // A daemon's log is kept only while the page shows it.
+        self.log_hidden(cx);
         self.engine.set_hidden(false);
         let before = self
             .focus_before_page
@@ -442,12 +509,25 @@ impl AppRoot {
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
-    /// form says, the page and the form staying. `Rename` and `EditRuntime`
+    /// form says, the page and the form staying; a new Workspace whose
+    /// runtime is another machine is saved and opened as any other, and
+    /// then Install's question is asked for its runtime
+    /// ([`AppRoot::ask_install`]). `Rename` and `EditRuntime`
     /// close their form once saved, else the form says why; `Remove` leaves the page
-    /// shown, which says why when it failed. This runs after the page's
+    /// shown, which says why when it failed. `Check` checks a machine
+    /// ([`AppRoot::run_check`]), the page saying why when it is refused;
+    /// `ClosePanel` takes the page's panel away. This runs after the page's
     /// update, never inside the shell's, so the switch may drop the shell.
     /// After a switch the new shell has the focus: what had it before was
     /// the old shell's.
+    ///
+    /// `Ask` asks the question before a runtime's daemon is changed, `Steps`
+    /// runs what the question's own button confirmed, and `TryAgain` asks
+    /// that question again ([`runs`]). `CancelCopy` ends the copy of the
+    /// steps under way, and nothing else of them. `ShowLog` reads the log
+    /// of a runtime's daemon and shows it ([`AppRoot::show_daemon_log`]),
+    /// the page saying why when it is refused; `StepsLog` does so for the
+    /// runtime the steps shown are of.
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
@@ -471,6 +551,11 @@ impl AppRoot {
                     window,
                     cx,
                 );
+                // A new Workspace whose runtime is another machine is saved
+                // and open: Install's question follows.
+                if let (Ok(id), Place::Ssh(_)) = (&created, place) {
+                    self.ask_install(id, window, cx);
+                }
                 if let Err(text) = created {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
                 }
@@ -500,6 +585,41 @@ impl AppRoot {
                         .update(cx, |page, cx| page.remove_failed(text, cx));
                 }
             }
+            PageEvent::Check(target) => {
+                if let Err(text) = self.run_check(target.clone(), window, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.operation_failed(text, cx));
+                }
+            }
+            PageEvent::ClosePanel => {
+                // Steps whose "Connect" row was still followed go with it;
+                // steps that come back from under a log they were left for
+                // are still shown, and followed on.
+                let steps_back = self.page.update(cx, |page, cx| page.close_panel(cx));
+                if !steps_back {
+                    self.panel_goes();
+                }
+            }
+            PageEvent::CancelCopy => self.cancel_copy(cx),
+            PageEvent::Ask {
+                workspace,
+                runtime,
+                kind,
+            } => self.ask_about(workspace, runtime, *kind, window, cx),
+            PageEvent::Steps {
+                workspace,
+                runtime,
+                kind,
+                asked,
+            } => self.question_confirmed(workspace, runtime, *kind, *asked, window, cx),
+            PageEvent::TryAgain => self.try_again(window, cx),
+            PageEvent::ShowLog { workspace, runtime } => {
+                if let Err(text) = self.show_daemon_log(workspace, runtime, window, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.operation_failed(text, cx));
+                }
+            }
+            PageEvent::StepsLog => self.steps_log(window, cx),
         }
     }
 
@@ -541,7 +661,7 @@ impl AppRoot {
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
         if let Err(e) = self.store.writable() {
-            tracing::info!("not creating a Workspace: {e}");
+            tracing::info!(kind = ?e.kind(), "not creating a Workspace: the list cannot be written");
             return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
@@ -562,7 +682,7 @@ impl AppRoot {
         let made = match make_workspace_folder(&self.app_home, &id) {
             Ok(made) => made,
             Err((folder, e)) => {
-                tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
+                tracing::warn!(workspace = %id, kind = ?e.kind(), "cannot create the Workspace's folder");
                 self.list.remove(&id);
                 return Err(folder_failed_text(&folder, &e));
             }
@@ -570,15 +690,19 @@ impl AppRoot {
         if let Err(e) = self.store.save(&self.list) {
             tracing::warn!(
                 workspace = %id,
-                "cannot save the list of Workspaces to {}: {e}",
-                self.store.path().display()
+                kind = ?e.kind(),
+                "cannot save the list of Workspaces"
             );
             self.list.remove(&id);
             if made {
                 let folder = workspace_folder(&self.app_home, &id);
                 // `remove_dir` refuses a folder that is no longer empty.
                 if let Err(e) = fs::remove_dir(&folder) {
-                    tracing::warn!("cannot remove the folder {} again: {e}", folder.display());
+                    tracing::warn!(
+                        workspace = %id,
+                        kind = ?e.kind(),
+                        "cannot remove the Workspace's folder again"
+                    );
                 }
             }
             return Err(save_failed_text(&e));
@@ -783,10 +907,7 @@ impl AppRoot {
         let saved = self.store.save(&self.list);
         match &saved {
             Err(e) => {
-                tracing::warn!(
-                    "cannot save the list of Workspaces to {}: {e}",
-                    self.store.path().display()
-                );
+                tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
             }
             Ok(()) => {
@@ -856,6 +977,10 @@ impl AppRoot {
     /// then builds the new one from the factory with its folder and name (a shell takes the
     /// focus as it is built).
     ///
+    /// While steps under way hold the machine and folder its runtime may
+    /// reach (S1), nothing is opened either: nothing is built or saved, and
+    /// the open Workspace stays.
+    ///
     /// A list the store refuses to save (it could not be read or set aside,
     /// or another app process holds it) is not saved: the new shell says
     /// its notice instead, once. Both texts are lasting statuses, which the
@@ -884,10 +1009,38 @@ impl AppRoot {
             tracing::debug!(workspace = %id, "the Workspace is already open");
             return;
         }
+        // Not while steps under way hold its runtime's machine and folder
+        // (S1): nothing is built, and the open Workspace stays.
+        if self.held_by_a_run(&workspace) {
+            tracing::debug!(workspace = %id, "not opening: steps under way hold its runtime");
+            return;
+        }
         tracing::info!(workspace = %id, "opening the Workspace");
         self.list.set_last_opened(id);
         let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
 
+        self.replace_shell(&workspace, runs::ShellGoes::AnotherWorkspace, window, cx);
+        self.open_id = workspace.id;
+        if let Some(text) = status {
+            say_lasting(&self.shell, text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shuts the current shell down, takes its notifications off the window
+    /// and builds the shell of `workspace` in its place, with its card: what
+    /// a switch ([`AppRoot::open_workspace`]) and opening the open Workspace
+    /// again ([`AppRoot::reopen`]) share.
+    fn replace_shell(
+        &mut self,
+        workspace: &Workspace,
+        why: runs::ShellGoes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Steps whose "Connect" row follows this shell are told why it
+        // goes.
+        self.shell_goes(why, cx);
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
         // Only the shells push notifications.
@@ -898,22 +1051,26 @@ impl AppRoot {
             &mut self.shells,
             &self.engine,
             &self.app_home,
-            &workspace,
+            workspace,
             window,
             cx,
         );
-        self.open_id = workspace.id;
-        if let Some(text) = status {
-            say_lasting(&self.shell, text, cx);
-        }
-        cx.notify();
+        // Steps whose "Connect" row followed the shell that went follow
+        // this one, when it is the same Workspace's.
+        self.shell_built(why, cx);
     }
 
-    /// Shuts the shell down (its tabs close on the engine), then the engine;
+    /// Shuts the shell down (its tabs close on the engine), then the engine,
+    /// then drops the runner: what still runs there is cancelled (an `ssh`
+    /// under way is killed with its process group) and its thread joined;
     /// each happens once, whichever of quit and close comes first.
     fn shut_down(&mut self, cx: &mut App) {
         self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
+        // Steps under way end here, with the runner: none is left without
+        // an owner, and nothing is opened again or asked.
+        self.runs_end_with_the_window();
+        drop(self.runner.take());
     }
 }
 
