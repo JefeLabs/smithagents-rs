@@ -298,6 +298,8 @@ struct Counting {
     most_planning: AtomicUsize,
     /// While set, every sync answers `Auth`.
     syncs_refused: AtomicBool,
+    /// While set, a plan of `ordered` does not end.
+    plans_held: AtomicBool,
 }
 
 /// Counts a plan's call out when it ends, however it ends.
@@ -320,6 +322,7 @@ impl Counting {
             planning: AtomicUsize::new(0),
             most_planning: AtomicUsize::new(0),
             syncs_refused: AtomicBool::new(false),
+            plans_held: AtomicBool::new(false),
         }
     }
 
@@ -346,6 +349,9 @@ impl Counting {
             "ordered" => {
                 let ms = if target == "item-1" { 300 } else { 100 };
                 std::thread::sleep(Duration::from_millis(ms));
+                while self.plans_held.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 Ok(one_post(
                     format!("Note {target}"),
                     Vec::new(),
@@ -1396,6 +1402,83 @@ async fn a_first_plan_that_fails_is_recorded_not_proposed() {
     assert_eq!(status.state, PluginState::Ready);
 }
 
+/// The wiring of "refused at the proposal": a plan whose request the send
+/// would refuse is never proposed. Here the request names a host the
+/// manifest does not declare; nothing is resolved, and nothing is sent.
+#[tokio::test]
+async fn a_plan_to_a_host_the_manifest_does_not_declare_is_never_proposed() {
+    let fx = fixture().await;
+    fx.set_settings(json!({"url": "https://elsewhere.invalid/x", "ms": "300"}))
+        .await;
+    fx.events();
+    let run = fx.run_of("note", "item-1").await;
+    assert_eq!(
+        (run.state, run.awaits_decision, run.error.as_deref()),
+        (
+            RunState::Failed,
+            false,
+            Some(
+                "request 1 of 1 could not be sent: denied: host \"elsewhere.invalid\" is not \
+                 declared in the plugin manifest"
+            )
+        )
+    );
+    assert_eq!((&run.plan, &run.plan_digest), (&None, &None));
+    assert_eq!(steps(&run), [StepKind::Failed]);
+    assert_eq!(fx.announced(), std::slice::from_ref(&run));
+    // Stored so, and nothing to approve.
+    let stored = fx.manager.action_run(run.id).await.unwrap();
+    assert_eq!((&stored.plan, &stored.plan_digest), (&None, &None));
+    assert!(matches!(
+        fx.manager.approve_run(run.id, Some(&"5e".repeat(32))).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    // The record is free, and nothing reached the server.
+    assert_eq!(fx.run_of("note", "item-1").await.state, RunState::Failed);
+    assert!(fx.server.methods().is_empty(), "nothing was sent");
+}
+
+/// A start is counted busy while it plans, so that an idle daemon does not
+/// exit under it; and it asks before each record's plan whether its plugin
+/// may still be called.
+#[tokio::test]
+async fn a_start_is_busy_while_it_plans_and_plans_no_further_once_its_plugin_is_off() {
+    let fx = fixture().await;
+    assert_eq!(fx.manager.busy_runs(), 0);
+    // Four records are planned at a time, and their plans are held here
+    // until the plugin has been turned off.
+    let counting = &fx.setup.counting;
+    counting.plans_held.store(true, Ordering::SeqCst);
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"];
+    let (batch, busy) = tokio::join!(fx.start("ordered", &ids, json!({})), async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while counting.planning.load(Ordering::SeqCst) < 4 {
+            assert!(Instant::now() < deadline, "four plans never began");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let busy = fx.manager.busy_runs();
+        fx.manager.set_enabled("fixture", false).await.unwrap();
+        counting.plans_held.store(false, Ordering::SeqCst);
+        busy
+    });
+    assert_eq!(busy, 1, "the start was counted while it planned");
+    assert_eq!(fx.manager.busy_runs(), 0);
+    let batch = batch.unwrap();
+    let states: Vec<RunState> = batch.runs.iter().map(|run| run.state).collect();
+    assert_eq!(states[..4], [RunState::Proposed; 4]);
+    for run in &batch.runs[4..] {
+        assert_eq!(
+            (run.state, run.error.as_deref(), &run.plan),
+            (
+                RunState::Failed,
+                Some("the plugin was turned off before the run started; nothing was sent"),
+                &None
+            )
+        );
+    }
+    assert_eq!(counting.plans.load(Ordering::SeqCst), 4);
+}
+
 #[tokio::test]
 async fn every_error_a_start_composes_is_one_bounded_line() {
     let fx = fixture().await;
@@ -2387,6 +2470,65 @@ async fn two_approvals_at_once_send_once() {
     assert_eq!(fx.server.posts().len(), rounds.len() + 2);
 }
 
+// An approval and a cancel of one run at the same moment end in one of two
+// ways, and nothing between: the cancel is answered and nothing is sent
+// (whether it came before the approval, or after it while the run waited
+// for its place); or the run had started, the cancel is refused, and
+// exactly one request is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_and_a_cancel_at_once_cancel_or_send_once() {
+    let dir = TempDir::new().unwrap();
+    let fx = fixture_on(
+        Store::open(&dir.path().join("daemon.db")).await.unwrap(),
+        &[FIXTURE],
+    )
+    .await;
+    let mut sent = 0;
+    for round in 0..24 {
+        let id = format!("item-{}", round % 6 + 1);
+        let run = fx.run_of("note", &id).await;
+        // Either may be asked first, and the cancel a moment later.
+        let cancel = async {
+            if round % 3 == 2 {
+                tokio::task::yield_now().await;
+            }
+            fx.manager.cancel_run(run.id).await
+        };
+        let (approved, cancelled) = if round % 2 == 0 {
+            tokio::join!(fx.approve(&run), cancel)
+        } else {
+            let (cancelled, approved) = tokio::join!(cancel, fx.approve(&run));
+            (approved, cancelled)
+        };
+        fx.manager.settle_runs().await;
+        let ended = read(&fx, &run).await;
+        let posts = fx.server.posts().len();
+        match (&approved, &cancelled) {
+            (Ok(_) | Err(ManagerError::NotApprovable), Ok(answered)) => {
+                assert_eq!(answered.state, RunState::Cancelled, "round {round}");
+                assert_eq!(
+                    (ended.state, ended.requests_sent),
+                    (RunState::Cancelled, 0),
+                    "round {round}"
+                );
+                assert_eq!(posts, sent, "round {round}: a cancelled run sent nothing");
+            }
+            (Ok(_), Err(ManagerError::NotCancellable)) => {
+                assert_eq!(
+                    (ended.state, ended.requests_sent),
+                    (RunState::Done, 1),
+                    "round {round}"
+                );
+                sent += 1;
+                assert_eq!(posts, sent, "round {round}: sent exactly once");
+            }
+            other => panic!("round {round}: {other:?}"),
+        }
+        // Its record is free again either way.
+        assert_eq!(fx.manager.busy_runs(), 0);
+    }
+}
+
 #[tokio::test]
 async fn an_approval_repeated_after_a_lost_answer_sends_nothing_more() {
     let fx = fixture().await;
@@ -2499,9 +2641,17 @@ async fn a_plan_that_changed_since_it_was_proposed_sends_nothing_and_asks_again(
         (conflict.state, conflict.awaits_decision),
         (RunState::Conflict, true)
     );
+    // The new plan sends the same request and differs only in what it was
+    // made from, which is not shown: the run says so, since the two plans
+    // look the same.
+    assert_eq!(conflict.plan, run.plan);
     assert_eq!(
         conflict.error.as_deref(),
-        Some("the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+        Some(
+            "the plan changed since it was approved, in what is not shown here (what it was \
+             made from, or a part past what is shown); nothing was sent: approve the new plan \
+             or cancel"
+        )
     );
     assert_eq!(
         (
@@ -2542,6 +2692,12 @@ async fn a_plan_that_changed_since_it_was_proposed_sends_nothing_and_asks_again(
         (RunState::Conflict, true)
     );
     assert_eq!(first_path(&conflict), "/elsewhere");
+    // What changed is shown: the plain sentence.
+    assert_ne!(conflict.plan, run.plan);
+    assert_eq!(
+        conflict.error.as_deref(),
+        Some("the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+    );
     assert_eq!(fx.server.posts().len(), 1);
 }
 
@@ -2647,8 +2803,9 @@ async fn each_way_a_carried_out_run_can_end() {
         (
             RunState::Failed,
             Some(
-                "the service answered request 1 of 2 with a redirect (302), which is not \
-                 followed; 0 before it had been handed to the service"
+                "the service answered request 1 of 2 with status 302, which the daemon does \
+                 not follow; request 1 was answered with a redirect, so the service may have \
+                 acted on it"
             ),
             1
         )
@@ -2977,12 +3134,39 @@ async fn a_run_that_panics_still_gives_back_its_place() {
     fx.setup.secrets.panics.store(false, Ordering::SeqCst);
     assert_eq!(fx.manager.busy_runs(), 0);
     assert!(fx.server.posts().is_empty(), "nothing was sent");
-    // Left as last stored, for a restart to end.
+    // Each is ended at once, as it was last stored: its count of requests
+    // was saved before the panic, so the run says one may have left.
+    let ended = fx.runs_of(batch.id).await;
+    assert_eq!(ended.len(), 5);
+    for run in &ended {
+        assert_eq!(
+            (run.state, run.error.as_deref(), run.requests_sent),
+            (
+                RunState::Failed,
+                Some(
+                    "the daemon could not finish this run; up to 1 of 1 requests had been \
+                     handed to the service"
+                ),
+                1
+            )
+        );
+        assert_eq!(steps(run).last(), Some(&StepKind::Failed));
+    }
+    // Announced, and its record given back: a new run may start on it.
+    let announced = fx.announced();
+    for run in &ended {
+        assert!(
+            announced
+                .iter()
+                .any(|a| a.id == run.id && a.state == RunState::Failed),
+            "{}",
+            run.id
+        );
+    }
     assert!(fx
-        .runs_of(batch.id)
+        .start("note", &["item-1"], json!({"text": "again"}))
         .await
-        .iter()
-        .all(|r| r.state == RunState::Running && r.requests_sent == 1));
+        .is_ok());
     // The places are free for the next run.
     let next = fx.run_of("checked-note", "item-6").await;
     fx.approve(&next).await.unwrap();
@@ -2991,7 +3175,7 @@ async fn a_run_that_panics_still_gives_back_its_place() {
 }
 
 #[tokio::test]
-async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
+async fn a_save_that_fails_sends_nothing_unrecorded_and_the_sweep_ends_the_run() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("daemon.db");
     let fx = fixture_on(Store::open(&path).await.unwrap(), &[FIXTURE]).await;
@@ -3027,8 +3211,9 @@ async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
         .unwrap();
 
     // The ending cannot be saved: the run is left as last stored, nothing
-    // is announced that was not stored, and its place, its count and its
-    // record are given back all the same.
+    // is announced that was not stored, and its place and its count are
+    // given back. It keeps its record: the stored run is open, and no
+    // second run may start beside it.
     sqlx::query(
         "CREATE TRIGGER refuse_endings BEFORE UPDATE ON action_runs WHEN NEW.state = 'done' \
          BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
@@ -3050,20 +3235,71 @@ async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
         [RunState::Proposed, RunState::Running]
     );
     assert_eq!(fx.server.posts().len(), 1);
-    assert!(fx
-        .start("checked-note", &["item-2"], json!({"text": "again"}))
-        .await
-        .is_ok());
+    assert!(matches!(
+        fx.start("checked-note", &["item-2"], json!({"text": "again"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
     let log = logged();
     assert!(
         log.lines()
             .any(|l| l.contains(&run.id.to_string()) && l.contains("could not be saved")),
         "{log}"
     );
-    sqlx::query("DROP TRIGGER refuse_endings")
-        .execute(&mut conn)
+    // A run with no task behind it is ended by the sweep, with no restart.
+    // While the store still refuses endings, it is left as it is.
+    sqlx::query(
+        "CREATE TRIGGER refuse_failures BEFORE UPDATE ON action_runs WHEN NEW.state = 'failed' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    fx.manager.expire_runs_now().await;
+    assert_eq!(read(&fx, &run).await.state, RunState::Running);
+    assert!(matches!(
+        fx.start("checked-note", &["item-2"], json!({"text": "again"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
+    for trigger in ["refuse_endings", "refuse_failures"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    // Once the store answers again: failed, saying what was handed over,
+    // announced, a sync of its resource asked for, its record given back.
+    let syncs = fx.syncs();
+    fx.events();
+    fx.manager.expire_runs_now().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some(
+                "the daemon could not finish this run; up to 1 of 1 requests had been handed \
+                 to the service"
+            ),
+            1
+        )
+    );
+    assert_eq!(
+        fx.announced().iter().map(|r| r.state).collect::<Vec<_>>(),
+        [RunState::Failed]
+    );
+    assert_eq!(fx.server.posts().len(), 1, "nothing is sent again");
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
+    // A second sweep finds nothing to end.
+    fx.events();
+    fx.manager.expire_runs_now().await;
+    assert!(fx.announced().is_empty());
+    assert!(fx
+        .start("checked-note", &["item-2"], json!({"text": "again"}))
         .await
-        .unwrap();
+        .is_ok());
     conn.close().await.unwrap();
 }
 
@@ -3306,7 +3542,10 @@ async fn the_send_counts_what_was_handed_over_each_way_it_ends() {
         (ended.state, ended.error.as_deref(), ended.requests_sent),
         (
             RunState::Failed,
-            Some("request 1 of 1 got no answer (response too large); it may have reached the service"),
+            Some(
+                "the service answered request 1, but its answer was too large to read; it may \
+                 have acted on the request"
+            ),
             1
         )
     );
@@ -5939,6 +6178,154 @@ async fn the_sweep_runs_once_a_minute_on_tokios_clock() {
     }
 }
 
+/// A run in flight that no task carries (its task could not read it, or
+/// could not save how it went) is ended by the sweep, with no restart: one
+/// `running` failed, one approved and not started cancelled, each saying
+/// what was handed over. A run a task still carries is left to it.
+#[tokio::test]
+async fn a_run_in_flight_with_no_task_behind_it_is_ended_by_the_sweep() {
+    let fx = fixture().await;
+    let url = fx.server.url("/note");
+    let at = fx.advance(0);
+    let stored =
+        |target: &str, plan: PlanToSend| left("fixture", "note", "items", target, at, plan);
+    let records = [
+        approved(stored("item-1", posting(&url))),
+        running(stored("item-2", posting(&url)), 0),
+        running(stored("item-3", posting(&url)), 1),
+        running(
+            stored("item-4", command_line(&["finish"], "/path/to/project")),
+            0,
+        ),
+        approved(stored(
+            "item-5",
+            command_line(&["finish"], "/path/to/project"),
+        )),
+    ];
+    let ids: Vec<ActionRunId> = records.iter().map(|record| record.run.id).collect();
+    fx.store.insert_action_runs(&records).await.unwrap();
+    // One a task carries: approved, running, its request held unanswered.
+    fx.server.hold_posts();
+    let carried = fx.run_of("note", "item-6").await;
+    fx.approve(&carried).await.unwrap();
+    fx.server.wait_for_posts(1).await;
+    assert_eq!(read(&fx, &carried).await.state, RunState::Running);
+    // One that awaits a decision is not in flight.
+    let awaiting = fx.run_of("two-notes", "item-6").await;
+
+    let syncs = fx.synced().len();
+    fx.events();
+    fx.manager.expire_runs_now().await;
+
+    let mut ended = Vec::new();
+    for id in &ids {
+        ended.push(fx.manager.action_run(*id).await.unwrap());
+    }
+    let ends: Vec<(RunState, Option<&str>)> = ended
+        .iter()
+        .map(|run| (run.state, run.error.as_deref()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            (
+                RunState::Cancelled,
+                Some("the daemon could not finish this run; nothing was sent")
+            ),
+            (
+                RunState::Failed,
+                Some("the daemon could not finish this run; nothing was sent")
+            ),
+            (
+                RunState::Failed,
+                Some(
+                    "the daemon could not finish this run; up to 1 of 1 requests had been \
+                     handed to the service"
+                )
+            ),
+            (
+                RunState::Failed,
+                Some("the daemon could not finish this run; the command may have run part way")
+            ),
+            (
+                RunState::Cancelled,
+                Some("the daemon could not finish this run; nothing was run")
+            ),
+        ]
+    );
+    // Each announced once, as it ended, without its inputs (oldest
+    // proposal first; these were proposed at the same moment).
+    let announced = fx.announced();
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        sorted(announced.iter().map(|run| run.id.to_string()).collect()),
+        sorted(ids.iter().map(ActionRunId::to_string).collect())
+    );
+    assert!(announced.iter().all(|run| run.inputs.is_none()));
+    // The two that had started ask for a sync of their resource, each as
+    // it ended: one sync, or two when the first began between them.
+    fx.manager.run_due().await;
+    let asked = &fx.synced()[syncs..];
+    assert!(
+        matches!(asked.len(), 1 | 2) && asked.iter().all(|kind| kind == "items"),
+        "{asked:?}"
+    );
+    // The carried run and the one awaiting a decision are as they were.
+    assert_eq!(read(&fx, &carried).await.state, RunState::Running);
+    let waiting = read(&fx, &awaiting).await;
+    assert_eq!(
+        (waiting.state, waiting.awaits_decision),
+        (RunState::Proposed, true)
+    );
+    // Nothing was sent for a run the sweep ended; the carried one ends by
+    // its own task.
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    assert_eq!(read(&fx, &carried).await.state, RunState::Done);
+    assert_eq!(fx.server.posts().len(), 1);
+    // The log names the run, never what it held.
+    let log = logged();
+    assert!(
+        log.lines().any(|l| l.contains(&ids[2].to_string())
+            && l.contains("with no task carrying it out was ended")),
+        "{log}"
+    );
+    assert!(!log.contains(LEFT_INPUT), "{log}");
+}
+
+/// A run whose second plan ends while the daemon stops says the daemon
+/// stopped, never that its plugin was turned off.
+#[tokio::test]
+async fn a_run_that_goes_no_further_because_the_daemon_stops_says_so() {
+    let fx = fixture().await;
+    // `checked-note` reads the service as it plans: its second plan is
+    // held there until the shutdown has begun.
+    let run = fx.run_of("checked-note", "item-1").await;
+    fx.server.hold_reads();
+    fx.approve(&run).await.unwrap();
+    fx.server.wait_for_reads(2).await;
+    let shared = Arc::clone(&fx.server.shared);
+    let released = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        shared.holding_reads.send_replace(false);
+    });
+    fx.manager.shutdown().await;
+    released.await.unwrap();
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("the daemon stopped while it ran; nothing was sent"),
+            0
+        )
+    );
+    assert!(fx.server.posts().is_empty());
+}
+
 #[tokio::test]
 async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
     let mut fx = fixture().await;
@@ -6014,7 +6401,14 @@ async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
             sending.error.as_deref(),
             sending.requests_sent
         ),
-        (RunState::Failed, Some("the daemon stopped while it ran"), 1)
+        (
+            RunState::Failed,
+            Some(
+                "the daemon stopped while it ran; up to 1 of 1 requests had been handed to the \
+                 service"
+            ),
+            1
+        )
     );
     assert_eq!(
         (ended[1].state, ended[1].error.as_deref()),
@@ -6036,7 +6430,11 @@ async fn a_restart_ends_what_was_in_flight_and_sends_nothing_again() {
             ended[3].error.as_deref(),
             ended[3].requests_sent
         ),
-        (RunState::Failed, Some("the daemon stopped while it ran"), 0)
+        (
+            RunState::Failed,
+            Some("the daemon stopped while it ran; nothing was sent"),
+            0
+        )
     );
     let waiting = &ended[4];
     assert_eq!(
@@ -6297,7 +6695,14 @@ async fn a_run_still_running_when_the_grace_ends_is_left_so_and_failed_at_the_ne
     let ended = read(&fx, &run).await;
     assert_eq!(
         (ended.state, ended.error.as_deref(), ended.requests_sent),
-        (RunState::Failed, Some("the daemon stopped while it ran"), 1)
+        (
+            RunState::Failed,
+            Some(
+                "the daemon stopped while it ran; up to 1 of 1 requests had been handed to the \
+                 service"
+            ),
+            1
+        )
     );
     assert_eq!(fx.server.posts().len(), 1);
 }

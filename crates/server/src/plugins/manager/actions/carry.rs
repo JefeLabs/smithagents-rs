@@ -34,6 +34,7 @@ use smithagents_plugin_protocol::{
 };
 
 use super::command::{self, Ended};
+use super::life;
 use super::plan::{self, could_not_be_sent, Planned};
 use super::{end, hold_plan, step, within_bounds, ActionsState, NothingDone};
 use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
@@ -43,21 +44,43 @@ use crate::store::{PlanToSend, RunRecord, StoreError};
 /// An approved run that holds no plan of requests: none the daemon makes.
 const NO_PLAN: &str = "the daemon holds no plan to send for this run; nothing was sent";
 
-/// One run counted busy: it raises the count as it is made, and lowers it
-/// once as it drops, whatever ends the run, a panic included, or a task
-/// dropped before it first ran.
-pub(super) struct Busy(Arc<Inner>);
+/// One run counted busy, or one start while it plans: it raises the count
+/// as it is made, and lowers it once as it drops, whatever ends the run, a
+/// panic included, or a task dropped before it first ran. A run's is also
+/// what says a task carries the run ([`ActionsState::is_carried`]): its id
+/// is among the carried runs from here until the guard drops.
+pub(super) struct Busy {
+    inner: Arc<Inner>,
+    /// The run carried; none for a start that is planning.
+    run: Option<ActionRunId>,
+}
 
 impl Busy {
-    fn raised(inner: Arc<Inner>) -> Busy {
+    /// For the run `run`, approved and saved. The caller holds
+    /// `transitions`, so that no sweep reads the run as approved before a
+    /// task is known to carry it.
+    fn raised(inner: Arc<Inner>, run: ActionRunId) -> Busy {
+        inner.actions.carried().insert(run);
         inner.actions.busy.send_modify(|n| *n += 1);
-        Busy(inner)
+        Busy {
+            inner,
+            run: Some(run),
+        }
+    }
+
+    /// For a start, for as long as it plans its runs.
+    pub(super) fn planning(inner: Arc<Inner>) -> Busy {
+        inner.actions.busy.send_modify(|n| *n += 1);
+        Busy { inner, run: None }
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0
+        if let Some(run) = self.run {
+            self.inner.actions.carried().remove(&run);
+        }
+        self.inner
             .actions
             .busy
             .send_modify(|n| *n = n.saturating_sub(1));
@@ -86,17 +109,20 @@ impl Drop for Placed<'_> {
 /// Counts `run`, approved and saved, busy, and carries it out on a task of
 /// its own ([`carry_out`]). The count's guard is made here and moved into
 /// the task, so that even a task dropped before it first runs lowers it.
+/// The caller holds `transitions` ([`Busy::raised`]).
 pub(super) fn carry_out_detached(inner: &Arc<Inner>, run: ActionRunId) {
-    let busy = Busy::raised(Arc::clone(inner));
+    let busy = Busy::raised(Arc::clone(inner), run);
     tokio::spawn(carry_out(Arc::clone(inner), run, busy));
 }
 
 /// Carries out the approved run `run`, as the module says. It alone gives
 /// back the place the run takes, and `busy`, held to its end, lowers the
 /// count its approval raised, each once, whatever ended the run: an ending,
-/// a cancel while it waited, a store that failed, or a panic (logged by the
-/// run's id only; the run is then left as it was last stored, which a
-/// restart ends).
+/// a cancel while it waited, a store that failed, or a panic. A panic is
+/// logged by the run's id only, and the run, left in flight as it was last
+/// stored, is ended at once as the sweep ends a run no task carries
+/// ([`life::end_unfinished`]); a run left in flight any other way (a read
+/// or a save that failed) is ended by the sweep, within a minute.
 async fn carry_out(inner: Arc<Inner>, run: ActionRunId, busy: Busy) {
     let _busy = busy;
     if AssertUnwindSafe(carry(&inner, run))
@@ -105,7 +131,8 @@ async fn carry_out(inner: Arc<Inner>, run: ActionRunId, busy: Busy) {
         .is_err()
     {
         // A panic's text can hold anything the run held: never logged.
-        tracing::error!(run_id = %run, "carrying out an action run panicked; it is left as it was last stored");
+        tracing::error!(run_id = %run, "carrying out an action run panicked; it is ended as it was last stored");
+        life::end_unfinished(&inner, run, life::LeftBy::ItsTask).await;
     }
 }
 
@@ -148,7 +175,8 @@ async fn carry(inner: &Inner, id: ActionRunId) {
 /// ended by its plan's kind. While the daemon shuts down it
 /// is left approved, for the next start to end with its own sentence. A run
 /// whose `running` cannot be saved is left approved and holds its record:
-/// it can be cancelled.
+/// it can be cancelled, and the sweep ends it, as it ends one whose
+/// cancellation here cannot be saved (it keeps its record until then).
 async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunRecord)> {
     let _one_change = inner.actions.transitions.lock().await;
     let mut record = match inner.store.action_run(id).await {
@@ -186,10 +214,11 @@ async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunR
             Some(error),
             inner.now(),
         );
-        // Should the save fail, the stored run is approved, which a restart
-        // ends; it holds its record no longer either way.
-        save_and_announce(inner, &record).await;
-        inner.actions.release(&record.run);
+        // Should the save fail, the stored run is approved and open: it
+        // keeps its record, and the sweep ends it.
+        if save_and_announce(inner, &record).await {
+            inner.actions.release(&record.run);
+        }
         return None;
     };
     record.run.state = RunState::Running;
@@ -292,8 +321,8 @@ impl Run<'_> {
 
         // The plugin asked about once more, while nothing has left: turned
         // off or stopped during the second plan, nothing is sent.
-        if !inner.usable(plugin) {
-            let error = NothingDone::OffBeforeStart.sentence(self.record.plan.as_ref());
+        if let Some(why) = off_before_start(inner, plugin) {
+            let error = why.sentence(self.record.plan.as_ref());
             return self.end(RunState::Failed, error).await;
         }
 
@@ -326,9 +355,13 @@ impl Run<'_> {
                         .end(RunState::Failed, could_not_be_sent(n, m, &e))
                         .await;
                 }
-                Err(
-                    e @ (HttpError::Timeout | HttpError::TooLarge | HttpError::Transport { .. }),
-                ) => return self.end(RunState::Failed, got_no_answer(n, m, &e)).await,
+                // An answer came, and was more than the daemon reads.
+                Err(HttpError::TooLarge) => {
+                    return self.end(RunState::Failed, answer_too_large(n)).await
+                }
+                Err(e @ (HttpError::Timeout | HttpError::Transport { .. })) => {
+                    return self.end(RunState::Failed, got_no_answer(n, m, &e)).await
+                }
             }
         }
 
@@ -413,15 +446,24 @@ impl Run<'_> {
     /// The plan asked for again does not send the same: the run holds the
     /// new plan, as it is shown and as it would be sent, with its new
     /// digest, its approval cleared, and awaits a decision on it; its
-    /// sentence is ended by the kind of the plan it was approved with. It
-    /// keeps its record. The new plan is kept as a start keeps one
-    /// ([`within_bounds`]): a member over a bound of what is stored fails
-    /// the run with the over-bound sentence, and its record is given back.
+    /// sentence is ended by the kind of the plan it was approved with, and
+    /// says so when the new plan is shown the same as the approved one
+    /// ([`NothingDone::PlanChangedUnseen`]): what differs is then sent and
+    /// not shown. It keeps its record. The new plan is kept as a start
+    /// keeps one ([`within_bounds`]): a member over a bound of what is
+    /// stored fails the run with the over-bound sentence, and its record
+    /// is given back. A conflict that cannot be saved keeps its record
+    /// too: the stored run is `running`, and the sweep ends it.
     async fn conflict(self, send: PlanToSend, shown: RunPlan, digest: String) {
         let inner = self.inner;
         let _one_change = inner.actions.transitions.lock().await;
         let mut record = self.record;
-        let error = NothingDone::PlanChanged.sentence(record.plan.as_ref());
+        let why = if record.run.plan.as_ref() == Some(&shown) {
+            NothingDone::PlanChangedUnseen
+        } else {
+            NothingDone::PlanChanged
+        };
+        let error = why.sentence(record.plan.as_ref());
         hold_plan(&mut record, shown, send, digest);
         record.run.approved_by = None;
         record.run.approved_at = None;
@@ -430,9 +472,8 @@ impl Run<'_> {
         record.run.awaits_decision = true;
         let record = within_bounds(record, at);
         let saved = save_and_announce(inner, &record).await;
-        if !saved || !record.run.is_open() {
-            // Not stored (it is `running`, which a restart ends), or ended:
-            // nothing holds its record.
+        if saved && !record.run.is_open() {
+            // Ended, and stored so: nothing holds its record.
             inner.actions.release(&record.run);
         }
     }
@@ -503,8 +544,8 @@ impl Run<'_> {
         };
         // Resolving secrets can take a while: turned off or stopped
         // meanwhile, nothing runs.
-        if !inner.usable(plugin) {
-            let error = NothingDone::OffBeforeStart.sentence(self.record.plan.as_ref());
+        if let Some(why) = off_before_start(inner, plugin) {
+            let error = why.sentence(self.record.plan.as_ref());
             return self.end(RunState::Failed, error).await;
         }
         // A command that started may have changed what the plugin lists,
@@ -538,15 +579,18 @@ impl Run<'_> {
     /// gives its record back; then asks for a sync of each of `also` the
     /// plugin declares, and, when a request was handed to the service, of
     /// the run's resource. A save that fails is logged, nothing is
-    /// announced, and the record is given back all the same: the stored run
-    /// is `running`, which a restart ends.
+    /// announced, and the run keeps its record: the stored run is `running`
+    /// and open, so no second run may start beside it. The sweep ends it,
+    /// within a minute, once the store answers again
+    /// ([`life::end_unfinished`]), and gives its record back then.
     async fn finish(mut self, state: RunState, error: Option<String>, also: &[String]) {
         let inner = self.inner;
         {
             let _one_change = inner.actions.transitions.lock().await;
             end(&mut self.record.run, state, error, inner.now());
-            save_and_announce(inner, &self.record).await;
-            inner.actions.release(&self.record.run);
+            if save_and_announce(inner, &self.record).await {
+                inner.actions.release(&self.record.run);
+            }
         }
         let run = &self.record.run;
         let mut kinds: BTreeSet<&str> = also.iter().map(String::as_str).collect();
@@ -579,13 +623,35 @@ fn got_no_answer(n: usize, m: usize, reason: &HttpError) -> String {
     ))
 }
 
-/// Request `n` of `m` was answered with a redirect, `status`.
+/// Request `n` of `m` was answered with a redirect, `status`, which the
+/// daemon does not follow. The request reached the service, and a redirect
+/// after a write often means the write was done: the sentence says so.
 fn redirected(n: usize, m: usize, status: u16) -> String {
     clean_message(&format!(
-        "the service answered request {n} of {m} with a redirect ({status}), which is not \
-         followed; {} before it had been handed to the service",
-        n - 1
+        "the service answered request {n} of {m} with status {status}, which the daemon does \
+         not follow; request {n} was answered with a redirect, so the service may have acted \
+         on it"
     ))
+}
+
+/// Request `n` was answered, with more than the daemon reads of an answer:
+/// the service had the request, and may have acted on it.
+fn answer_too_large(n: usize) -> String {
+    clean_message(&format!(
+        "the service answered request {n}, but its answer was too large to read; it may have \
+         acted on the request"
+    ))
+}
+
+/// Why a run that is `running` goes no further, asked before its first
+/// request is handed over or its command runs; `None` when it may go on.
+/// The daemon's own stop is read first: a stopping daemon makes every
+/// plugin unusable, and the run must not say its plugin was turned off.
+fn off_before_start(inner: &Inner, plugin: &Managed) -> Option<NothingDone> {
+    if inner.stopping.load(Ordering::SeqCst) {
+        return Some(NothingDone::StoppedBeforeStart);
+    }
+    (!inner.usable(plugin)).then_some(NothingDone::OffBeforeStart)
 }
 
 /// Request `n` of `m` was answered `status`, 4xx or 5xx, and the plugin's
@@ -669,8 +735,9 @@ mod tests {
             "request 1 of 1 got no answer (timeout); it may have reached the service"
         );
         assert_eq!(
-            got_no_answer(2, 3, &HttpError::TooLarge),
-            "request 2 of 3 got no answer (response too large); it may have reached the service"
+            answer_too_large(2),
+            "the service answered request 2, but its answer was too large to read; it may have \
+             acted on the request"
         );
         assert_eq!(
             could_not_be_sent(
@@ -684,8 +751,8 @@ mod tests {
         );
         assert_eq!(
             redirected(2, 2, 307),
-            "the service answered request 2 of 2 with a redirect (307), which is not followed; \
-             1 before it had been handed to the service"
+            "the service answered request 2 of 2 with status 307, which the daemon does not \
+             follow; request 2 was answered with a redirect, so the service may have acted on it"
         );
         assert_eq!(
             service_answered(404, 1, 3),

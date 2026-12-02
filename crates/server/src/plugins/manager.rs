@@ -223,6 +223,10 @@ pub enum ManagerError {
     /// its fixed sentences.
     #[error("{0}")]
     BadApprovals(&'static str),
+    /// A task the manager ran a change of an action run on panicked. What
+    /// it had saved is saved; the sweep ends a run it left in flight.
+    #[error("internal error")]
+    Panicked,
     /// An install found no mise with a finder that never looks `mise` up:
     /// the daemon's under SMITHAGENTS_NO_MISE_INSTALL=1
     /// ([`agents::guard_mise_lookup`]), whose installer installs none either.
@@ -275,6 +279,7 @@ impl fmt::Debug for ManagerError {
             ManagerError::BadApprovals(message) => {
                 f.debug_tuple("BadApprovals").field(message).finish()
             }
+            ManagerError::Panicked => f.write_str("Panicked"),
             ManagerError::MiseTakenAway => f.write_str("MiseTakenAway"),
         }
     }

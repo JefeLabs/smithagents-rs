@@ -479,6 +479,10 @@ impl From<ManagerError> for ApiError {
             ManagerError::BadApprovals(message) => {
                 Self::new(S::BAD_REQUEST, "bad_request", message)
             }
+            // Logged where it was caught, without the panic's text.
+            ManagerError::Panicked => {
+                Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
+            }
             // The daemon was started with SMITHAGENTS_NO_MISE_INSTALL=1: its
             // sentence says so, and how to install mise.
             ManagerError::MiseTakenAway => {
@@ -831,6 +835,7 @@ async fn sync_plugin_resource(
             | ManagerError::NotApprovable
             | ManagerError::PlanChanged
             | ManagerError::BadApprovals(_)
+            | ManagerError::Panicked
             | ManagerError::MiseTakenAway),
         ) => Err(e.into()),
     }
@@ -2645,6 +2650,21 @@ mod tests {
         assert_eq!(
             ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
             "the command failed (exit status 1)"
+        );
+    }
+
+    // A panic inside the manager's own detached work for an action run is
+    // answered as a panic of a route's detached work is.
+    #[test]
+    fn a_managers_task_that_panicked_is_an_internal_error() {
+        let api = ApiError::from(ManagerError::Panicked);
+        assert_eq!(
+            (api.status, api.code.as_ref(), api.message.as_str()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error"
+            )
         );
     }
 

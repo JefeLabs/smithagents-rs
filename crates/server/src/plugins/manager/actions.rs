@@ -31,7 +31,7 @@ mod command;
 pub(super) mod life;
 mod plan;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -77,6 +77,12 @@ pub(super) struct ActionsState {
     /// as a run is approved, by a guard that lowers it once, whatever ends
     /// the run ([`carry::carry_out_detached`]).
     busy: watch::Sender<usize>,
+    /// The runs some task is carrying out, or is to: each from its approval
+    /// until its task has ended, however it ended ([`carry::Busy`]). An
+    /// open run in flight that is not among them has no task behind it,
+    /// and the sweep ends it ([`life::sweep`]). Never held across an
+    /// `.await`.
+    carried: Mutex<HashSet<ActionRunId>>,
     /// Runs that hold one of their plugin's places: `running`, or a moment
     /// from it or from stopping as they are. What a shutdown waits for
     /// ([`life::wait_for_running`]); a run approved and waiting for a place
@@ -110,6 +116,7 @@ impl ActionsState {
                 .map(|id| (id.clone(), Arc::new(Semaphore::new(PLACES))))
                 .collect(),
             busy: watch::channel(0).0,
+            carried: Mutex::new(HashSet::new()),
             running: watch::channel(0).0,
             transitions: tokio::sync::Mutex::new(()),
             home: home.unwrap_or_else(|| PathBuf::from("/")),
@@ -144,6 +151,16 @@ impl ActionsState {
             state: self,
             held: wanted,
         })
+    }
+
+    fn carried(&self) -> MutexGuard<'_, HashSet<ActionRunId>> {
+        // No code holding the lock leaves the set inconsistent if it panics.
+        self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a task is carrying `run` out, or is to.
+    fn is_carried(&self, run: ActionRunId) -> bool {
+        self.carried().contains(&run)
     }
 
     /// Gives back the claim `run` holds, if it holds one.
@@ -203,7 +220,10 @@ impl PluginManager {
     /// stored (`UnknownRecord`); no open run of the action on any of them
     /// (`ActionInProgress`), each claimed at once, all or none.
     ///
-    /// Then each target is planned, four at a time. A remote run with a plan
+    /// Then each target is planned, four at a time; before each, the plugin
+    /// is asked about again, and once it was turned off or stopped the
+    /// targets not yet planned are `failed` with why, the plugin called no
+    /// further. A remote run with a plan
     /// is `proposed` and awaits a decision, with the plan as shown and its
     /// digest; a local run with a plan (a command line) is `proposed` and
     /// approved in the same moment, since pressing it is the decision; a
@@ -214,7 +234,8 @@ impl PluginManager {
     /// places is free.
     ///
     /// It runs detached: a caller that gives up leaves the start to finish,
-    /// its runs stored and its records held as if it had waited.
+    /// its runs stored and its records held as if it had waited. While it
+    /// plans it is counted busy ([`Self::busy_runs`]).
     pub async fn start_runs(
         &self,
         id: &str,
@@ -416,19 +437,21 @@ impl PluginManager {
         .await
     }
 
-    /// Runs approved and not ended: waiting for a place or running.
+    /// Runs approved and not ended (waiting for a place or running), and
+    /// starts still planning their runs: what the daemon must not exit
+    /// under while it is idle.
     pub fn busy_runs(&self) -> usize {
         *self.inner.actions.busy.borrow()
     }
 
     /// Until [`Self::busy_runs`] is 0: every run approved so far has ended,
-    /// or stopped as it was.
-    #[cfg(feature = "test-util")]
+    /// or stopped as it was, and no start is planning.
     ///
     /// # Panics
     ///
     /// After 30 seconds, naming how many are still busy, so that a run
     /// that never ends fails a test rather than hangs it.
+    #[cfg(feature = "test-util")]
     pub async fn settle_runs(&self) {
         let mut busy = self.inner.actions.busy.subscribe();
         let settled = tokio::time::timeout(
@@ -444,15 +467,21 @@ impl PluginManager {
     }
 
     /// The sweep, now, at the manager's wall clock: each run that has
-    /// awaited a decision for 24 hours is cancelled ([`life::sweep`]). It
-    /// runs detached, as a start does.
+    /// awaited a decision for 24 hours is cancelled, and each run in flight
+    /// that no task carries is ended ([`life::sweep`]). It runs detached,
+    /// as a start does.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep panicked.
     #[cfg(feature = "test-util")]
     pub async fn expire_runs_now(&self) {
-        detached(
-            &self.inner,
-            |inner| async move { life::sweep(&inner).await },
-        )
+        let swept = detached(&self.inner, |inner| async move {
+            life::sweep(&inner).await;
+            Ok(())
+        })
         .await;
+        assert!(swept.is_ok(), "the sweep panicked");
     }
 }
 
@@ -495,16 +524,34 @@ fn carry_approved(inner: &Arc<Inner>, run: &ActionRun) {
 /// Runs `work` on a task of its own, given the manager, and answers what
 /// it answers: a caller that gives up drops only its wait, and `work` goes
 /// on to its end, so no call into a plugin is dropped and no change is cut
-/// between what it changes and what it saves. A panic in `work` goes on in
-/// the caller, as it would have without the task.
-async fn detached<T, F>(inner: &Arc<Inner>, work: impl FnOnce(Arc<Inner>) -> F) -> T
+/// between what it changes and what it saves. A panic in `work` is
+/// answered as [`ManagerError::Panicked`], which a route answers 500
+/// `internal` as it answers a panic of its own detached work; it is logged
+/// here without its text, which can hold anything the task held.
+async fn detached<T, F>(
+    inner: &Arc<Inner>,
+    work: impl FnOnce(Arc<Inner>) -> F,
+) -> Result<T, ManagerError>
 where
     T: Send + 'static,
-    F: Future<Output = T> + Send + 'static,
+    F: Future<Output = Result<T, ManagerError>> + Send + 'static,
 {
-    match tokio::spawn(work(Arc::clone(inner))).await {
+    on_a_task_of_its_own(work(Arc::clone(inner))).await
+}
+
+/// [`detached`]'s task: `work` run on a task of its own to its end, and a
+/// panic of it answered as [`ManagerError::Panicked`].
+async fn on_a_task_of_its_own<T, F>(work: F) -> Result<T, ManagerError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ManagerError>> + Send + 'static,
+{
+    match tokio::spawn(work).await {
         Ok(answer) => answer,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) if e.is_panic() => {
+            tracing::error!("a task changing an action run panicked");
+            Err(ManagerError::Panicked)
+        }
         // Only a runtime that shuts down cancels the task, and it drops
         // this caller with it: there is nothing to answer.
         Err(_) => std::future::pending().await,
@@ -520,6 +567,10 @@ impl Inner {
         req: StartRunsRequest,
     ) -> Result<ActionBatch, ManagerError> {
         let inner = self;
+        // Counted busy for its whole length: planning fifty records against
+        // a slow service can outlast the daemon's idle time, and a daemon
+        // that exited under it would answer a broken connection.
+        let _planning = carry::Busy::planning(Arc::clone(inner));
         let plugin = inner.plugin(id)?;
         let decl = plugin
             .manifest
@@ -550,15 +601,26 @@ impl Inner {
             .targets
             .iter()
             .map(|target| {
-                plan::plan_target(
-                    inner,
-                    plugin,
-                    decl,
-                    start.resource.as_deref(),
-                    target.as_ref(),
-                    &start.inputs,
-                    &start.settings,
-                )
+                let (start, target) = (&start, target.as_ref());
+                async move {
+                    // Asked before each target's plan, as a sync asks
+                    // between pages: a plugin turned off or stopped while
+                    // the start plans is called no further, and the runs
+                    // not yet planned fail with why.
+                    if let Some(why) = inner.why_unusable(plugin) {
+                        return Planned::Failed(why.sentence_for(decl.command.is_some()));
+                    }
+                    plan::plan_target(
+                        inner,
+                        plugin,
+                        decl,
+                        start.resource.as_deref(),
+                        target,
+                        &start.inputs,
+                        &start.settings,
+                    )
+                    .await
+                }
             })
             .collect();
         let planned: Vec<Planned> = futures::stream::iter(plans)
@@ -648,6 +710,24 @@ impl Inner {
         self.commands_usable(plugin).is_ok()
     }
 
+    /// Why `plugin` may not be called for a run that has not started, or
+    /// `None` when it may ([`Self::usable`]): the daemon is stopping (read
+    /// first, since a stopping daemon makes every plugin unusable), the
+    /// plugin was turned off, or it cannot run for another reason.
+    fn why_unusable(&self, plugin: &Managed) -> Option<NothingDone> {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(NothingDone::DaemonStopped);
+        }
+        if self.usable(plugin) {
+            return None;
+        }
+        Some(if plugin.live().enabled {
+            NothingDone::Stopped
+        } else {
+            NothingDone::TurnedOff
+        })
+    }
+
     /// Ends `record`'s run as `cancelled`, saves it, gives its record back
     /// and announces it. The caller holds `transitions` and has read it as
     /// cancellable. Whatever cancels a run, only carrying it out gives back
@@ -708,8 +788,12 @@ struct NewRun<'a> {
 
 /// A new run, proposed by the user at `new.at`, as `planned` leaves it: a
 /// plan is held ([`hold_plan`]) and awaits a decision, or, for a local
-/// action, is approved by the user in the same moment (pressing it is the
-/// decision); a refusal or a failure ends the run at once, with no plan.
+/// action whose plan is a command line, is approved by the user in the
+/// same moment (pressing it is the decision); a refusal or a failure ends
+/// the run at once, with no plan. A manifest is refused unless its local
+/// actions are bound to a command; should a local action ever plan
+/// requests all the same, they await a decision as a remote action's do,
+/// and are never sent unapproved.
 fn new_record(new: NewRun<'_>, planned: Planned) -> RunRecord {
     let NewRun {
         id,
@@ -761,7 +845,8 @@ fn new_record(new: NewRun<'_>, planned: Planned) -> RunRecord {
             hold_plan(&mut record, shown, send, digest);
             record.run.awaits_decision = true;
             step(&mut record.run, StepKind::Proposed, at);
-            if decl.effect == Effect::Local {
+            let command = matches!(record.plan, Some(PlanToSend::Command { .. }));
+            if decl.effect == Effect::Local && command {
                 record_approval(&mut record.run, at);
             }
         }
@@ -824,9 +909,20 @@ enum NothingDone {
     /// A conflict found when the plan is asked for again: it awaits a
     /// decision on the new plan.
     PlanChanged,
+    /// A conflict whose new plan is shown the same as the approved one:
+    /// what differs is sent and not shown (what the plan was made from, a
+    /// body past its first 8 KiB, a header's value or an argument past what
+    /// is shown of it).
+    PlanChangedUnseen,
     /// The plugin was turned off or stopped after the run started, before
     /// its first request was handed over or its command ran.
     OffBeforeStart,
+    /// The daemon began to stop after the run started, before its first
+    /// request was handed over or its command ran.
+    StoppedBeforeStart,
+    /// No task carries the run any more, and it had not started
+    /// ([`life::sweep`]).
+    NotFinished,
     /// A member over a bound of what is stored ([`within_bounds`]).
     OverBound(&'static str),
     /// A plan the daemon could not write down as JSON.
@@ -844,7 +940,12 @@ impl NothingDone {
     /// plan), its first clause the same either way but before a command
     /// would have run.
     fn sentence(self, plan: Option<&PlanToSend>) -> String {
-        let command = matches!(plan, Some(PlanToSend::Command { .. }));
+        self.sentence_for(matches!(plan, Some(PlanToSend::Command { .. })))
+    }
+
+    /// [`Self::sentence`], for a run that has no plan yet: `command` is
+    /// whether its action is bound to a command.
+    fn sentence_for(self, command: bool) -> String {
         let nothing = if command {
             "nothing was run"
         } else {
@@ -864,6 +965,17 @@ impl NothingDone {
             NothingDone::PlanChanged => format!(
                 "the plan changed since it was approved; {nothing}: approve the new plan or cancel"
             ),
+            NothingDone::PlanChangedUnseen => format!(
+                "the plan changed since it was approved, in what is not shown here (what it was \
+                 made from, or a part past what is shown); {nothing}: approve the new plan or \
+                 cancel"
+            ),
+            NothingDone::StoppedBeforeStart => {
+                format!("the daemon stopped while it ran; {nothing}")
+            }
+            NothingDone::NotFinished => {
+                format!("the daemon could not finish this run; {nothing}")
+            }
             NothingDone::OffBeforeStart if command => {
                 format!("the plugin was turned off or stopped before the command ran; {nothing}")
             }
@@ -880,16 +992,45 @@ impl NothingDone {
     }
 }
 
-/// The sentence of a run that was `running` when the daemon stopped, by the
-/// kind of its plan, as [`NothingDone::sentence`] decides it: for a command
-/// line, that the command may have run part way; for requests (or no
-/// plan), that the daemon stopped while it ran, its `requests_sent`, an
-/// upper bound, telling how far it went.
-fn stopped_while_it_ran(plan: Option<&PlanToSend>) -> &'static str {
-    if matches!(plan, Some(PlanToSend::Command { .. })) {
-        "the daemon stopped while it ran; the command may have run part way"
-    } else {
-        "the daemon stopped while it ran"
+/// Why a run that was `running` is ended by something other than its own
+/// carrying-out: the first clause of its sentence ([`cut_short`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutShort {
+    /// The daemon stopped while it ran; ended at the next start.
+    DaemonStopped,
+    /// No task carries it any more: its task panicked, or could not save
+    /// how it ended.
+    NotFinished,
+}
+
+/// The sentence of a run that was `running` when it was cut short, which
+/// always says what may have been done, by the kind of its plan as
+/// [`NothingDone::sentence`] decides it. For a command line: that the
+/// command may have run part way. For requests (or no plan): `nothing was
+/// sent` when `requests_sent` is 0, else `up to <k> of <m> requests had
+/// been handed to the service`, `k` being `requests_sent`, an upper bound
+/// (it is saved before each request is handed over).
+fn cut_short(why: CutShort, record: &RunRecord) -> String {
+    let first = match why {
+        CutShort::DaemonStopped => "the daemon stopped while it ran",
+        CutShort::NotFinished => "the daemon could not finish this run",
+    };
+    let sent = record.run.requests_sent;
+    match &record.plan {
+        Some(PlanToSend::Command { .. }) => {
+            format!("{first}; the command may have run part way")
+        }
+        Some(PlanToSend::Requests { .. }) | None if sent == 0 => {
+            format!("{first}; nothing was sent")
+        }
+        plan => {
+            // A run that sent a request holds the plan it sent.
+            let m = match plan {
+                Some(PlanToSend::Requests { plan }) => plan.requests.len(),
+                Some(PlanToSend::Command { .. }) | None => sent as usize,
+            };
+            format!("{first}; up to {sent} of {m} requests had been handed to the service")
+        }
     }
 }
 
@@ -1153,9 +1294,24 @@ mod tests {
                 "the plan changed since it was approved; nothing was sent: approve the new plan or cancel",
             ),
             (
+                NothingDone::PlanChangedUnseen,
+                "the plan changed since it was approved, in what is not shown here (what it was made from, or a part past what is shown); nothing was run: approve the new plan or cancel",
+                "the plan changed since it was approved, in what is not shown here (what it was made from, or a part past what is shown); nothing was sent: approve the new plan or cancel",
+            ),
+            (
                 NothingDone::OffBeforeStart,
                 "the plugin was turned off or stopped before the command ran; nothing was run",
                 "the plugin was turned off or stopped before anything was sent; nothing was sent",
+            ),
+            (
+                NothingDone::StoppedBeforeStart,
+                "the daemon stopped while it ran; nothing was run",
+                "the daemon stopped while it ran; nothing was sent",
+            ),
+            (
+                NothingDone::NotFinished,
+                "the daemon could not finish this run; nothing was run",
+                "the daemon could not finish this run; nothing was sent",
             ),
             (
                 NothingDone::OverBound("arguments"),
@@ -1182,20 +1338,123 @@ mod tests {
             assert_eq!(why.sentence(Some(&command)), run, "{why:?}");
             assert_eq!(why.sentence(Some(&requests)), sent, "{why:?}");
             assert_eq!(why.sentence(None), sent, "{why:?}");
+            assert_eq!(why.sentence_for(true), run, "{why:?}");
+            assert_eq!(why.sentence_for(false), sent, "{why:?}");
         }
-        // A run the daemon stopped while it ran: a command may have run
-        // part way; requests say no more, `requests_sent` tells.
+    }
+
+    /// A run cut short while it was `running` always says what may have
+    /// been done: a command may have run part way; requests say how many
+    /// had been handed over, an upper bound, or that nothing was sent.
+    #[test]
+    fn a_run_cut_short_says_what_was_handed_over() {
+        let (decl, item, inputs) = (note(), item(), json!({}));
+        let (shown, requests) = shown_and_sent();
+        let planned = plan::planned(shown, requests);
+        let mut of_requests = new_record(new_run(&decl, &item, &inputs), planned);
+        of_requests.run.state = RunState::Running;
+        let mut of_command = of_requests.clone();
+        of_command.plan = Some(PlanToSend::Command {
+            program: "work".into(),
+            args: vec!["finish".into()],
+            cwd: "/path/to/project".into(),
+        });
+        let mut of_none = of_requests.clone();
+        of_none.plan = None;
+        for (why, first) in [
+            (CutShort::DaemonStopped, "the daemon stopped while it ran"),
+            (
+                CutShort::NotFinished,
+                "the daemon could not finish this run",
+            ),
+        ] {
+            assert_eq!(
+                cut_short(why, &of_command),
+                format!("{first}; the command may have run part way")
+            );
+            of_requests.run.requests_sent = 0;
+            assert_eq!(
+                cut_short(why, &of_requests),
+                format!("{first}; nothing was sent")
+            );
+            assert_eq!(
+                cut_short(why, &of_none),
+                format!("{first}; nothing was sent")
+            );
+            of_requests.run.requests_sent = 1;
+            assert_eq!(
+                cut_short(why, &of_requests),
+                format!("{first}; up to 1 of 1 requests had been handed to the service")
+            );
+        }
+        // A plan of three requests, two handed over.
+        if let Some(PlanToSend::Requests { plan }) = &mut of_requests.plan {
+            let request = plan.requests[0].clone();
+            plan.requests.extend([request.clone(), request]);
+        }
+        of_requests.run.requests_sent = 2;
         assert_eq!(
-            stopped_while_it_ran(Some(&command)),
-            "the daemon stopped while it ran; the command may have run part way"
+            cut_short(CutShort::DaemonStopped, &of_requests),
+            "the daemon stopped while it ran; up to 2 of 3 requests had been handed to the service"
+        );
+    }
+
+    /// A panic inside a change run on a task of its own is answered, not
+    /// thrown on into the caller: a route then answers 500 `internal`.
+    #[tokio::test]
+    async fn a_panic_in_detached_work_is_answered_as_an_internal_error() {
+        let answer: Result<(), ManagerError> = on_a_task_of_its_own(async {
+            panic!("the test's work panics");
+        })
+        .await;
+        assert!(matches!(answer, Err(ManagerError::Panicked)), "{answer:?}");
+        assert_eq!(ManagerError::Panicked.to_string(), "internal error");
+        assert_eq!(format!("{:?}", ManagerError::Panicked), "Panicked");
+        let answer = on_a_task_of_its_own(async { Ok::<_, ManagerError>(7) }).await;
+        assert!(matches!(answer, Ok(7)));
+    }
+
+    /// A local action's plan is approved as it is proposed only when it
+    /// is a command line: requests are never approved by the declaration
+    /// alone.
+    #[test]
+    fn a_local_action_is_approved_at_once_only_for_a_command_line() {
+        let (mut decl, item, inputs) = (note(), item(), json!({}));
+        decl.effect = Effect::Local;
+        let (shown, requests) = shown_and_sent();
+        let record = new_record(
+            new_run(&decl, &item, &inputs),
+            plan::planned(shown, requests),
         );
         assert_eq!(
-            stopped_while_it_ran(Some(&requests)),
-            "the daemon stopped while it ran"
+            (
+                record.run.state,
+                record.run.awaits_decision,
+                record.run.approved_at
+            ),
+            (RunState::Proposed, true, None)
         );
+        assert_eq!(steps_of(&record.run), [StepKind::Proposed]);
+        let shown = RunPlan::Command {
+            program: "work".into(),
+            args: vec!["finish".into()],
+            cwd: "/path/to/project".into(),
+            hidden_characters: false,
+        };
+        let send = PlanToSend::Command {
+            program: "work".into(),
+            args: vec!["finish".into()],
+            cwd: "/path/to/project".into(),
+        };
+        let record = new_record(new_run(&decl, &item, &inputs), plan::planned(shown, send));
         assert_eq!(
-            stopped_while_it_ran(None),
-            "the daemon stopped while it ran"
+            (record.run.state, record.run.awaits_decision),
+            (RunState::Proposed, false)
+        );
+        assert!(record.run.approved_at.is_some());
+        assert_eq!(
+            steps_of(&record.run),
+            [StepKind::Proposed, StepKind::Approved]
         );
     }
 

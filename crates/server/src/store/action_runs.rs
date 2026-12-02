@@ -289,6 +289,22 @@ impl Store {
         .await?;
         Ok(rows.iter().filter_map(id_of).collect())
     }
+
+    /// The ids of the open runs that are in flight, oldest first: `running`,
+    /// or `proposed` with an approval recorded (waiting for a place). What
+    /// the sweep reads to find a run no task carries any more; only ids,
+    /// never a record. A row whose id cannot be read is left out.
+    pub async fn action_runs_in_flight(&self) -> Result<Vec<ActionRunId>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM action_runs WHERE open = 1 AND (state = ? \
+             OR (state = ? AND approved_at IS NOT NULL)) ORDER BY proposed_at, id",
+        )
+        .bind(RunState::Running.name())
+        .bind(RunState::Proposed.name())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().filter_map(id_of).collect())
+    }
 }
 
 /// The id a row holds, or `None` when it is not a run's id (edited by
@@ -2089,6 +2105,7 @@ mod tests {
         approved.run.awaits_decision = false;
         approved.run.approved_at = Some(at(1));
         approved.run.approved_by = Some(Actor::User);
+        let approved_id = approved.run.id;
         let ended = record("fixture", RunState::Cancelled, at(0));
         let mut conflict = record("fixture", RunState::Conflict, at(1));
         conflict.run.awaits_decision = true;
@@ -2110,6 +2127,15 @@ mod tests {
         assert_eq!(
             store.action_runs_awaiting_since(at(0)).await.unwrap(),
             [old.run.id]
+        );
+        // In flight: approved and waiting for a place, or running.
+        let mut going = record("fixture", RunState::Running, at(4));
+        going.run.approved_at = Some(at(4));
+        going.run.approved_by = Some(Actor::User);
+        store.insert_action_runs(&[going.clone()]).await.unwrap();
+        assert_eq!(
+            store.action_runs_in_flight().await.unwrap(),
+            [approved_id, going.run.id]
         );
         // A row whose id is no id is left out, as an unreadable row is.
         sqlx::query("UPDATE action_runs SET id = 'not-an-id' WHERE id = ?")

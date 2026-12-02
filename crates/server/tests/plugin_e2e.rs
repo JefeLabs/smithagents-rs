@@ -2071,9 +2071,10 @@ const ISSUE_1_COMMENTS: &str = "/repos/octo-org/widgets/issues/1/comments";
 const ISSUE_3: &str = "/repos/octo-org/widgets/issues/3";
 const ISSUE_3_COMMENTS: &str = "/repos/octo-org/widgets/issues/3/comments";
 /// The sentence of a run whose plan changed between its approval and its
-/// send.
-const PLAN_CHANGED: &str =
-    "the plan changed since it was approved; nothing was sent: approve the new plan or cancel";
+/// send, when the new plan is shown the same as the approved one.
+const PLAN_CHANGED: &str = "the plan changed since it was approved, in what is not shown here \
+     (what it was made from, or a part past what is shown); nothing was sent: approve the new \
+     plan or cancel";
 
 /// Issue `n` of the repository, as GitHub's `GET` of it answers.
 fn issue_entry(n: u64, state: &str, reason: Option<&str>) -> Reply {
