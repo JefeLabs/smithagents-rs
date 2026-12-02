@@ -651,6 +651,81 @@ mod tests {
         }
     }
 
+    fn turn(resume: Option<&str>, model: Option<&str>, append: Option<&str>) -> TurnRequest {
+        TurnRequest {
+            prompt: "p".into(),
+            cwd: PathBuf::from("."),
+            resume_session_id: resume.map(str::to_owned),
+            model: model.map(str::to_owned),
+            system_prompt_append: append.map(str::to_owned),
+            env: AgentEnv::default(),
+        }
+    }
+
+    /// A structured request as the polish passes make it.
+    fn polish_like(model: Option<&str>, append: Option<&str>) -> StructuredRequest {
+        let mut req = structured(model);
+        req.allowed_tools = ["Read", "Grep", "Glob"].map(String::from).to_vec();
+        req.system_prompt_append = append.map(str::to_owned);
+        req
+    }
+
+    #[test]
+    fn a_turn_s_command_line_is_what_it_was() {
+        let plain = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--dangerously-skip-permissions",
+        ];
+        assert_eq!(build_args(&turn(None, None, None)), plain);
+        let mut full = plain.to_vec();
+        full.extend([
+            "--resume",
+            "s-1",
+            "--model",
+            "opus",
+            "--append-system-prompt",
+            "be brief",
+        ]);
+        assert_eq!(
+            build_args(&turn(Some("s-1"), Some("opus"), Some("be brief"))),
+            full
+        );
+    }
+
+    #[test]
+    fn a_structured_command_line_is_what_it_was() {
+        let schema = serde_json::json!({"type": "object"}).to_string();
+        let plain = [
+            "-p",
+            "--output-format",
+            "json",
+            "--json-schema",
+            schema.as_str(),
+            "--restricted",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--settings",
+            r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#,
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--tools",
+            "Read,Grep,Glob",
+        ];
+        assert_eq!(build_structured_args(&polish_like(None, None)), plain);
+        let mut full = plain.to_vec();
+        full.extend(["--model", "haiku", "--append-system-prompt", "terse"]);
+        assert_eq!(
+            build_structured_args(&polish_like(Some("haiku"), Some("terse"))),
+            full
+        );
+    }
+
     #[test]
     fn only_the_recorded_refusal_of_one_of_its_own_options_is_an_unknown_option() {
         let args = build_structured_args(&structured(None));

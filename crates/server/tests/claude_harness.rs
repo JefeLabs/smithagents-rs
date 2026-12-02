@@ -21,6 +21,11 @@ const RATE_LIMITED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/claude_stream_rate_limited.jsonl"
 );
+/// A turn that reads, writes and runs a command.
+const TOOL_USE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_stream_tool_use.jsonl"
+);
 
 /// How long a test waits for what it is about to happen: a file the fake
 /// writes, a process gone, a turn's stream ended. Generous, so a busy machine
@@ -1158,4 +1163,45 @@ async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secre
     assert_names_only([format!("{run:?}"), format!("{run:#?}")]);
     env.harness.run_structured(run).await.unwrap();
     assert_given_and_no_plugin_secret(&names, &values, "FAKE_CLAUDE_STRUCTURED_FILE");
+}
+
+#[tokio::test]
+async fn a_turn_gives_the_parser_s_events_of_each_line_in_order() {
+    use smithagents_server::harness::claude_parser::parse_events;
+    for fixture in [FIXTURE, TOOL_USE] {
+        let env = setup(&[("FAKE_CLAUDE_FIXTURE", fixture)]);
+        let events = collect(&env, req(env.dir.path(), None)).await;
+        let want: Vec<HarnessEvent> = std::fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| parse_events(line).unwrap_or_default())
+            .collect();
+        assert!(want.len() > 3, "{fixture}: {want:?}");
+        assert_eq!(events, want, "{fixture}");
+    }
+}
+
+/// What the move of the spawn (Task 6) could change and no other test reads:
+/// the folder a turn runs in. The prompt on standard input is read by
+/// `turn_with_prompt`'s tests too; it is held here beside the folder.
+#[tokio::test]
+async fn a_turn_runs_in_its_folder_with_the_prompt_on_standard_input() {
+    let records = tempfile::tempdir().unwrap();
+    let (cwd_file, stdin_file) = (records.path().join("cwd"), records.path().join("stdin"));
+    let env = setup(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap()),
+        ("FAKE_CLAUDE_STDIN_FILE", stdin_file.to_str().unwrap()),
+    ]);
+    let work = tempfile::tempdir().unwrap();
+    let r = req(work.path(), None);
+    let prompt = r.prompt.clone();
+    collect(&env, r).await;
+    let ran_in = std::fs::read_to_string(&cwd_file).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(ran_in.trim_end()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&stdin_file).unwrap(), prompt);
 }
