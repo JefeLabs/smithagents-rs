@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
+use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
 use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
 use smithagents_plugin_host::{
     CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, StaticSecrets,
@@ -483,6 +484,193 @@ async fn a_program_installed_after_a_refusal_runs_once_ten_seconds_have_passed()
     tokio::time::advance(REFUSES_FOR + Duration::from_secs(1)).await;
     tokio::time::resume();
     assert!(programs.runnable(AgentProgram::ClaudeCode).await.is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// The status, and the check that fills it
+
+/// `service.check()` with git run by a stand-in of the test's own, never
+/// this computer's: `<dir>/git`, whose `--version` prints `git version 2.47.1`.
+async fn checked(service: &ProgramService, dir: &Path) -> ProgramsStatus {
+    let git = stand_in(dir, "git", "git version 2.47.1");
+    smithagents_server::git::with_git_program(git, service.check()).await
+}
+
+#[tokio::test]
+async fn the_status_runs_nothing_and_says_unchecked_until_a_check_ends() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    // A stand-in codex too: a program this build cannot run is still checked
+    // on request, and shown with what was found.
+    let codex = stand_in(bin.path(), "codex", "codex-cli 0.151.0");
+    let service = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    let read = service.status().await;
+    assert_eq!(
+        read.programs
+            .iter()
+            .map(|p| (p.program, p.state))
+            .collect::<Vec<_>>(),
+        [
+            (AgentProgram::ClaudeCode, ProgramState::Unchecked),
+            (AgentProgram::Agy, ProgramState::Unsupported),
+            (AgentProgram::Codex, ProgramState::Unsupported)
+        ]
+    );
+    assert_eq!(read.git.state, GitState::Unchecked);
+    assert!(
+        runs_of(bin.path(), "claude").is_empty(),
+        "a status read runs nothing"
+    );
+    let checked = checked(&service, bin.path()).await;
+    let found = &checked.programs[2];
+    assert_eq!(
+        (
+            found.state,
+            found.path.as_deref(),
+            found.version.as_deref(),
+            found.message.as_deref()
+        ),
+        (
+            ProgramState::Unsupported,
+            codex.to_str(),
+            Some("0.151.0"),
+            Some("This daemon cannot run Codex yet.")
+        )
+    );
+    assert_eq!(
+        (checked.git.state, checked.git.version.as_deref()),
+        (GitState::Ok, Some("2.47.1"))
+    );
+    assert_eq!(checked.git.path.as_deref(), bin.path().join("git").to_str());
+    let claude = &checked.programs[0];
+    assert_eq!(
+        (
+            claude.state,
+            claude.version.as_deref(),
+            claude.minimum.as_deref()
+        ),
+        (ProgramState::Ok, Some("2.1.332"), Some("2.1.331"))
+    );
+    assert_eq!(
+        claude.path.as_deref(),
+        Some(bin.path().join("claude").to_str().unwrap())
+    );
+    assert_eq!(
+        (
+            claude.plugin_id.as_deref(),
+            claude.command.as_deref(),
+            claude.message.as_deref()
+        ),
+        (Some("claude-code"), Some("claude"), None)
+    );
+    assert!(claude.installable && claude.checked_at.is_some());
+    assert_eq!(
+        service.status().await.programs[0],
+        checked.programs[0],
+        "the held answer"
+    );
+}
+
+#[tokio::test]
+async fn installable_is_false_under_a_flag_or_the_guard() {
+    let bin = TempDir::new().unwrap();
+    let flagged = CommandFinder::new(vec![bin.path().into()]).with_override(
+        "claude",
+        CommandOverride {
+            flag: "--claude-bin".into(),
+            to: OverrideTo::Path(bin.path().join("nothing")),
+        },
+    );
+    let status = checked(&ProgramService::new(manager(flagged).await), bin.path()).await;
+    assert_eq!(
+        (status.programs[0].state, status.programs[0].installable),
+        (ProgramState::Missing, false)
+    );
+    let guarded = CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude");
+    let status = checked(&ProgramService::new(manager(guarded).await), bin.path()).await;
+    assert_eq!(
+        (
+            status.programs[0].state,
+            status.programs[0].installable,
+            status.programs[0].checked_at
+        ),
+        (ProgramState::Missing, false, None)
+    );
+    assert!(status.programs[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .starts_with("Claude Code does not run here:"));
+}
+
+#[tokio::test]
+async fn git_is_checked_only_on_request_and_never_this_computer_s() {
+    let bin = TempDir::new().unwrap();
+    let service = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    assert_eq!(service.status().await.git.state, GitState::Unchecked);
+
+    // A git that nothing made: missing, with the sentence and nothing else.
+    let nothing = bin.path().join("nothing-here");
+    let missing = smithagents_server::git::with_git_program(nothing, service.check())
+        .await
+        .git;
+    assert_eq!(missing.state, GitState::Missing);
+    assert_eq!(
+        missing.message.as_deref(),
+        Some("git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.")
+    );
+    assert_eq!((&missing.path, &missing.version), (&None, &None));
+    assert!(missing.checked_at.is_some());
+    assert_eq!(service.status().await.git, missing, "what the check found");
+
+    // A git that says its version.
+    let ok = checked(&service, bin.path()).await.git;
+    assert_eq!(
+        (ok.state, ok.version.as_deref(), ok.message.as_deref()),
+        (GitState::Ok, Some("2.47.1"), None)
+    );
+    assert_eq!(ok.path.as_deref(), bin.path().join("git").to_str());
+    assert_eq!(service.status().await.git, ok);
+    assert_eq!(
+        runs_of(bin.path(), "git"),
+        ["version"],
+        "one check, one run"
+    );
+
+    // A git that ran and printed a line with no version in it still runs.
+    let own = TempDir::new().unwrap();
+    let odd = stand_in(own.path(), "git", "git, a build of its own");
+    let found = smithagents_server::git::with_git_program(odd.clone(), service.check())
+        .await
+        .git;
+    assert_eq!(
+        (found.state, found.version, found.message),
+        (GitState::Ok, None, None)
+    );
+    assert_eq!(found.path.as_deref(), odd.to_str());
+    assert_eq!(runs_of(own.path(), "git"), ["version"]);
+    // The status after it runs nothing more.
+    service.status().await;
+    assert_eq!(runs_of(own.path(), "git"), ["version"]);
+    assert_eq!(runs_of(bin.path(), "git"), ["version"]);
+
+    // `program_file`: a value that holds `/` is that path; a relative one
+    // comes back absolute.
+    let given = bin.path().join("some").join("git");
+    let seen = smithagents_server::git::with_git_program(given.clone(), async {
+        smithagents_server::git::program_file()
+    })
+    .await;
+    assert_eq!(seen, Some(given));
+    let relative = smithagents_server::git::with_git_program(PathBuf::from("bin/git"), async {
+        smithagents_server::git::program_file()
+    })
+    .await
+    .unwrap();
+    assert!(
+        relative.is_absolute() && relative.ends_with("bin/git"),
+        "{relative:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

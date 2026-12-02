@@ -24,7 +24,8 @@ use smithagents_server::harness::HarnessEvent;
 use smithagents_server::intents::IntentService;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{ManagerConfig, PluginManager};
+use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::AgentService;
@@ -82,6 +83,14 @@ struct Fx {
     probe: ScriptedProbe,
     limits: LimitsMonitor,
     clock: Arc<FixedClock>,
+    /// The manager the program status reads (`Setup::programs`); the
+    /// fixture's `state.plugins` is another manager and knows no
+    /// `claude-code`.
+    #[allow(dead_code)]
+    program_plugins: Option<PluginManager>,
+    /// The empty folder that manager looks commands up in.
+    #[allow(dead_code)]
+    program_bin: std::path::PathBuf,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
 }
@@ -95,6 +104,10 @@ struct Setup {
     /// The limits monitor is not connected, as in a router a test builds by
     /// hand.
     no_limits: bool,
+    /// A program status is connected to the agent service, over a manager of
+    /// its own with no program found. Without it the router is built as a
+    /// test builds one by hand, with none.
+    programs: bool,
 }
 
 async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
@@ -137,6 +150,26 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     if !setup.no_limits {
         service.set_limits(limits.clone());
     }
+    let program_bin = tmp.path().join("program-bin");
+    std::fs::create_dir_all(&program_bin).unwrap();
+    let program_plugins = if setup.programs {
+        let manager = PluginManager::start(
+            store.clone(),
+            bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![program_bin.clone()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        service.set_programs(ProgramService::new(manager.clone()));
+        Some(manager)
+    } else {
+        None
+    };
     let env = SwitchedEnv::new();
     service.set_agent_env(Arc::new(env.clone()));
     let intents = IntentService::new(
@@ -185,6 +218,8 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         probe,
         limits,
         clock,
+        program_plugins,
+        program_bin,
         _sched: sched,
     }
 }
@@ -2284,6 +2319,44 @@ async fn limits_are_unavailable_where_no_monitor_is_connected() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_error(&body, "limits_unavailable");
     assert_eq!(body["message"], "this daemon does not measure limits");
+}
+
+#[tokio::test]
+async fn the_programs_are_read_without_a_check_and_in_order() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let (status, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let programs = body["programs"].as_array().unwrap();
+    assert_eq!(
+        programs
+            .iter()
+            .map(|p| (p["program"].as_str().unwrap(), p["state"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("claude_code", "unchecked"),
+            ("agy", "unsupported"),
+            ("codex", "unsupported")
+        ]
+    );
+    assert_eq!(body["git"]["state"], "unchecked");
+}
+
+#[tokio::test]
+async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
+    let fx = default_fx().await;
+    for (method, uri, body) in [
+        (Method::GET, "/v1/programs", None),
+        (Method::POST, "/v1/programs/check", Some(json!({}))),
+    ] {
+        let (status, body) = fx.call(method, uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_error(&body, "programs_unavailable");
+        assert_eq!(body["message"], "the program status is not connected");
+    }
 }
 
 #[tokio::test]

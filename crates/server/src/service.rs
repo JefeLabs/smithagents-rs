@@ -43,6 +43,7 @@ use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
+use crate::programs::ProgramService;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
 
@@ -244,6 +245,8 @@ struct Inner {
     reserved: Mutex<Reserved>,
     /// The limits monitor; `None` until one is connected.
     limits: Mutex<Option<LimitsMonitor>>,
+    /// The programs' status; `None` until one is connected.
+    programs: Mutex<Option<ProgramService>>,
     /// The source of agent environments; `None` until one is connected.
     agent_env: Mutex<Option<Arc<dyn AgentEnvSource>>>,
     /// A message refused for its environment was logged at `warn`, and no
@@ -261,6 +264,11 @@ impl Inner {
     fn limits(&self) -> MutexGuard<'_, Option<LimitsMonitor>> {
         // Only ever replaced whole.
         self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn programs(&self) -> MutexGuard<'_, Option<ProgramService>> {
+        // Only ever replaced whole.
+        self.programs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn agent_env(&self) -> MutexGuard<'_, Option<Arc<dyn AgentEnvSource>>> {
@@ -440,6 +448,7 @@ impl AgentService {
                 repos_lock: tokio::sync::Mutex::new(()),
                 reserved: Mutex::default(),
                 limits: Mutex::default(),
+                programs: Mutex::default(),
                 agent_env: Mutex::default(),
                 refusal_warned: AtomicBool::new(false),
             }),
@@ -455,6 +464,16 @@ impl AgentService {
     /// The limits monitor, once one is connected.
     pub fn limits(&self) -> Option<LimitsMonitor> {
         self.inner.limits().clone()
+    }
+
+    /// Connects the programs' status (the daemon does this before it serves).
+    pub fn set_programs(&self, programs: ProgramService) {
+        *self.inner.programs() = Some(programs);
+    }
+
+    /// The programs' status, once one is connected.
+    pub fn programs(&self) -> Option<ProgramService> {
+        self.inner.programs().clone()
     }
 
     /// Connects the source of agent environments (the daemon does this before

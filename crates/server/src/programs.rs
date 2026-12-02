@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::{GitState, GitStatus, ProgramState, ProgramStatus, ProgramsStatus};
 use smithagents_core::secrets::SignInRules;
 use smithagents_plugin_host::{CommandState, OverrideTo};
 use smithagents_plugin_protocol::CommandDecl;
@@ -209,7 +211,23 @@ pub struct ProgramService {
     rules: Arc<SignInRules>,
     /// The programs whose unknown-version warning was logged.
     warned: Arc<Mutex<HashSet<AgentProgram>>>,
+    /// What the last check of git found: `unchecked` until one ends.
+    git: Arc<Mutex<GitStatus>>,
 }
+
+/// git's status before any check.
+fn git_unchecked() -> GitStatus {
+    GitStatus {
+        state: GitState::Unchecked,
+        path: None,
+        version: None,
+        message: None,
+        checked_at: None,
+    }
+}
+
+/// `git is not installed on this runtime: ...`: git's missing sentence.
+const GIT_MISSING: &str = "git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.";
 
 impl ProgramService {
     /// Its providers and rules from `plugins.agent_providers()`, once.
@@ -231,6 +249,7 @@ impl ProgramService {
             providers: Arc::new(providers),
             rules: Arc::new(rules),
             warned: Arc::default(),
+            git: Arc::new(Mutex::new(git_unchecked())),
         }
     }
 
@@ -379,6 +398,187 @@ impl ProgramService {
             Ok(held) => self.derive(program, Some(&held)),
             Err(_) => self.derive(program, None),
         }
+    }
+
+    /// Every program, in [`AgentProgram::ALL`]'s order, and git, from the
+    /// held answers: runs nothing and waits for nothing.
+    pub async fn status(&self) -> ProgramsStatus {
+        ProgramsStatus {
+            programs: AgentProgram::ALL
+                .into_iter()
+                .map(|program| self.program_status(program))
+                .collect(),
+            git: self.git_status(),
+        }
+    }
+
+    /// Checks every program whose plugin may run and that is looked up (each
+    /// joining a check of its plugin that runs), and git, at once; then
+    /// [`Self::status`].
+    pub async fn check(&self) -> ProgramsStatus {
+        self.check_programs(false, true).await;
+        self.status().await
+    }
+
+    /// The one check behind [`Self::check`]: each program whose plugin may
+    /// run and that is looked up, only those [`can_run`] when
+    /// `only_runnable`; git too when `with_git`. All at once, in the
+    /// caller's task (never spawned), so a caller's task-local git, the
+    /// tests' hook, reaches git's check.
+    async fn check_programs(&self, only_runnable: bool, with_git: bool) {
+        let view = self.plugins.view();
+        let finder = self.plugins.finder();
+        let checks = self
+            .providers
+            .iter()
+            .filter(|(program, provider)| {
+                (!only_runnable || can_run(*program))
+                    && view.commands_usable(&provider.plugin_id)
+                    && {
+                        let name = &provider.command().name;
+                        finder.overridden(name).is_some() || finder.looks_up(name)
+                    }
+            })
+            .map(|(_, provider)| async move {
+                // A plugin turned off since the filter ends in an error: it
+                // has nothing to check.
+                let _ = self
+                    .plugins
+                    .checked_commands(&provider.plugin_id, Duration::ZERO)
+                    .await;
+            });
+        let git = async {
+            if with_git {
+                self.check_git().await;
+            }
+        };
+        futures::future::join(futures::future::join_all(checks), git).await;
+    }
+
+    /// Runs git as the daemon runs it, through the plugin host's check, and
+    /// keeps what it found.
+    async fn check_git(&self) {
+        let found = match crate::git::program_file() {
+            None => None,
+            Some(file) => smithagents_plugin_host::version_of_file(&file)
+                .await
+                .map(|version| (file, version)),
+        };
+        let status = match found {
+            None => GitStatus {
+                state: GitState::Missing,
+                path: None,
+                version: None,
+                message: Some(GIT_MISSING.to_owned()),
+                checked_at: Some(Utc::now()),
+            },
+            Some((file, version)) => GitStatus {
+                state: GitState::Ok,
+                path: Some(file.display().to_string()),
+                version: version.map(|v| v.to_string()),
+                message: None,
+                checked_at: Some(Utc::now()),
+            },
+        };
+        *self
+            .git
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+    }
+
+    fn git_status(&self) -> GitStatus {
+        self.git
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// One program's status from its held answer, through [`Self::derive`]:
+    /// the one derivation a run asks too.
+    fn program_status(&self, program: AgentProgram) -> ProgramStatus {
+        let provider = self.provider(program);
+        let held = provider.and_then(|p| self.plugins.held_commands(&p.plugin_id).ok().flatten());
+        let decl = provider.map(AgentProvider::command);
+        let state_of_command = |held: &CommandsChecked| {
+            let name = decl.as_ref().map(|d| d.name.as_str())?;
+            held.states
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, state)| state.clone())
+        };
+        let mut status = ProgramStatus {
+            program,
+            plugin_id: provider.map(|p| p.plugin_id.clone()),
+            name: program.name().to_owned(),
+            command: decl.as_ref().map(|d| d.name.clone()),
+            state: ProgramState::Unchecked,
+            path: None,
+            version: None,
+            minimum: decl
+                .as_ref()
+                .and_then(|d| d.min_version.as_ref())
+                .map(|v| v.to_string()),
+            installable: false,
+            install_url: decl.as_ref().and_then(|d| d.install_url.clone()),
+            message: None,
+            checked_at: held.as_ref().map(|h| h.checked_at),
+        };
+        if let Some(decl) = &decl {
+            let finder = self.plugins.finder();
+            status.installable = decl
+                .install
+                .get("mise")
+                .is_some_and(|spec| CommandDecl::is_valid_spec(spec))
+                && finder.overridden(&decl.name).is_none()
+                && finder.looks_up(&decl.name);
+        }
+        match self.derive(program, held.as_ref()) {
+            Derived::Run(run) => {
+                status.path = Some(run.file.display().to_string());
+                status.state = match run.version {
+                    Some(version) => {
+                        status.version = Some(version.to_string());
+                        ProgramState::Ok
+                    }
+                    None => {
+                        status.message = Some(unknown_version_sentence(program));
+                        ProgramState::UnknownVersion
+                    }
+                };
+            }
+            Derived::Unchecked => {}
+            Derived::Refused(unusable) => {
+                status.message = Some(unusable.for_message());
+                match &unusable {
+                    Unusable::TurnedOff { .. } => status.state = ProgramState::TurnedOff,
+                    Unusable::Unsupported { .. } => {
+                        status.state = ProgramState::Unsupported;
+                        // Not run by this build, still shown as found.
+                        match held.as_ref().and_then(state_of_command) {
+                            Some(CommandState::Ready { path, version }) => {
+                                status.path = Some(path.display().to_string());
+                                status.version = version.map(|v| v.to_string());
+                            }
+                            Some(CommandState::UnknownVersion { path }) => {
+                                status.path = Some(path.display().to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Unusable::Missing { why, .. } => {
+                        status.state = ProgramState::Missing;
+                        if matches!(why, MissingWhy::Guarded { .. }) {
+                            status.checked_at = None;
+                        }
+                    }
+                    Unusable::TooOld { found, .. } => {
+                        status.state = ProgramState::TooOld;
+                        status.version = Some(found.to_string());
+                    }
+                }
+            }
+        }
+        status
     }
 
     /// Logs the unknown-version sentence at `warn` the first time in this

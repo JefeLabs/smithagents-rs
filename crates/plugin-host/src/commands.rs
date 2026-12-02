@@ -969,6 +969,14 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
     .flatten()
 }
 
+/// `<path> --version` as every check runs it ([`version_line`], with none of
+/// the caller's variables): `None` when it failed or printed nothing, else
+/// the first version of its first line, if there is one.
+pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
+    let line = version_line(path, &[]).await?;
+    Some(first_version(&line))
+}
+
 // What the daemon runs must not be something another user could have put
 // there: a search directory others can write (or a group can, unless the
 // current user or root owns it) is skipped, and an executable must belong to

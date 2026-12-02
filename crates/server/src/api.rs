@@ -48,6 +48,7 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
+use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -62,6 +63,7 @@ use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
+use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
@@ -147,6 +149,8 @@ fn routes(state: &AppState) -> Router<AppState> {
             get(get_agent_defaults).put(put_agent_defaults),
         )
         .route("/v1/limits", get(get_limits))
+        .route("/v1/programs", get(get_programs))
+        .route("/v1/programs/check", post(check_programs))
         .route(
             "/v1/settings/feedback",
             get(get_feedback_settings).put(put_feedback_settings),
@@ -2011,6 +2015,32 @@ async fn get_limits(State(s): State<AppState>) -> Result<Json<LimitsStatus>, Api
         )
     })?;
     Ok(Json(monitor.status().await?))
+}
+
+/// The program status the daemon connects before it serves; a router built
+/// without one (tests only) answers 503.
+fn program_status(s: &AppState) -> Result<ProgramService, ApiError> {
+    s.service.programs().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "programs_unavailable",
+            "the program status is not connected",
+        )
+    })
+}
+
+/// Every program's status and git's, from the held answers: runs nothing.
+async fn get_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>, ApiError> {
+    Ok(Json(program_status(&s)?.status().await))
+}
+
+/// Checks every program and git, then answers the status. Detached: a client
+/// that gives up must not end the checks before their answers are kept.
+async fn check_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>, ApiError> {
+    let programs = program_status(&s)?;
+    detached(async move { Ok::<_, ApiError>(programs.check().await) })
+        .await
+        .map(Json)
 }
 
 async fn get_feedback_settings(

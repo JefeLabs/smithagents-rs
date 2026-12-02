@@ -361,7 +361,9 @@ async fn run(
     // environment, and the scheduler's first pass may start a queued intent.
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
     service.set_agent_env(Arc::new(secrets.clone()));
-    programs.connect(ProgramService::new(plugins.clone()));
+    let program_service = ProgramService::new(plugins.clone());
+    programs.connect(program_service.clone());
+    service.set_programs(program_service.clone());
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
