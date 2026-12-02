@@ -59,7 +59,7 @@ use smithagents_app::views::workspaces::{
 use smithagents_app::views::workspaces::{
     step_row_id, workspace_choice_id, workspace_open_id, CARD_ID, DAEMON_QUESTION_CANCEL_ID,
     DAEMON_QUESTION_CONFIRM_ID, DAEMON_QUESTION_TEXT_ID, DAEMON_QUESTION_TITLE_ID, STEPS_ENDING_ID,
-    STEPS_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
+    STEPS_ID, STEPS_NOTE_ID, STEPS_TITLE_ID, STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 use smithagents_app::views::workspaces::{
     PageEvent, CANCEL_COPY_ID, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID, PAGE_ID,
@@ -69,7 +69,7 @@ use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
 use smithagents_client::remote::{
     Asked as RunAsked, BinFolder, BinOthers, DaemonFound, Destination, InstallEvent, InstallKind,
-    MachineCheck, PathInUse, RemoteError, Step, StepNote, Unanswered,
+    MachineCheck, PathInUse, RemoteError, Step, StepNote, Tool, ToolFound, Tools, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
@@ -3288,4 +3288,386 @@ fn quitting_during_a_run_ends_its_ssh_and_activates_nothing(cx: &mut TestAppCont
         [Asked::CheckMachine, Asked::AskRunning, Asked::Copy]
     );
     assert_eq!(built.borrow().len(), 1, "nothing was opened again");
+}
+
+// ---- A new Workspace whose runtime is another machine ------------------------
+
+/// Install's question for the new Workspace "Studio", whose runtime "build
+/// box" is at dev@build.example: the module's sentence, written out.
+const INSTALL_QUESTION: &str = "SmithAgents puts its daemon in ~/.smithagents on \
+                                dev@build.example, unless this app's is there already, and \
+                                starts it there. The daemon listens on port 7443 on every address \
+                                there and keeps running after this app quits. This window's chat \
+                                tabs of Studio close, and this app connects to the daemon there \
+                                again when the steps end.";
+/// The banner of the new Workspace's shell while its install holds its link.
+const INSTALL_HELD: &str = "Installing on build box: this app connects to the daemon there again \
+                            when the steps end.";
+
+/// A list of Local alone, which nothing was opened from yet.
+fn local_list() -> Value {
+    json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}}]})
+}
+
+/// The New form filled in for a Workspace `name` whose runtime `runtime` is
+/// at `destination`, then `Create Workspace`.
+fn create_on_another_machine(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    name: &str,
+    runtime: &str,
+    destination: &str,
+) {
+    new_ssh_form(cx, window);
+    fill(cx, window, NAME_INPUT_ID, name);
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, runtime);
+    fill(cx, window, DESTINATION_INPUT_ID, destination);
+    click(cx, window, CREATE_ID);
+}
+
+/// What the open shell's banner says; `None` when it has none.
+fn banner_of_the_open_shell(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Option<String> {
+    shell_state(cx, root).read_with(cx, |state, _| state.banner().map(|banner| banner.text))
+}
+
+/// The Workspaces the list's file holds, by name.
+fn saved_names(home: &Path) -> Vec<String> {
+    let file: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap()).unwrap();
+    file["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| workspace["name"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_new_workspace_on_another_machine_asks_then_installs_then_connects(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, root) = open(cx, &home, local_list(), &scripted);
+
+    // Create saves the Workspace and opens it, as built: the page closes
+    // over its shell. Then the question, and nothing asked of the machine.
+    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    let new = open_id(cx, &root);
+    assert!(!new.is_local(), "created and opened");
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(
+        question(cx, window),
+        (
+            "Install the daemon on build box?".to_owned(),
+            INSTALL_QUESTION.to_owned()
+        )
+    );
+    assert_eq!(name(cx, window, DAEMON_QUESTION_CONFIRM_ID), "Install");
+    assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+    assert_eq!(scripted.asked(), []);
+    // Its link is its own until the person says yes: nothing holds it.
+    assert_eq!(banner_of_the_open_shell(cx, &root), None);
+    let opened = current_shell(cx, &root);
+
+    // Install: the page shows the steps, and the new Workspace's link is
+    // held off from here to their end.
+    let check = scripted.hold(Asked::CheckMachine);
+    confirm(cx, window);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(label(cx, window, STEPS_TITLE_ID), "Installing on build box");
+    assert_eq!(
+        banner_of_the_open_shell(cx, &root).as_deref(),
+        Some(INSTALL_HELD)
+    );
+    until(cx, "the check runs", |cx| {
+        row_names(cx, window)[1] == "Check the machine: running, 0 s"
+    });
+    let rows = row_names(cx, window);
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows[4], "Connect: pending");
+    assert!(!drawn(cx, window, STEPS_NOTE_ID), "no note while it runs");
+    check();
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+    let rows = row_names(cx, window);
+    assert_eq!(rows[0], "Connect over SSH: done");
+    assert_eq!(rows[1], MACHINE);
+    assert!(
+        rows[2].starts_with("Copy the daemon: done, ") && rows[2].ends_with(" MB"),
+        "{rows:?}"
+    );
+    assert_eq!(rows[3], "Start the daemon: done");
+    // The new Workspace was opened again, and the row follows its shell.
+    assert!(current_shell(cx, &root) != opened);
+    assert_eq!(open_id(cx, &root), new);
+    assert_eq!(rows[4], "Connect: done, Connected");
+    assert_eq!(banner_of_the_open_shell(cx, &root), None);
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    assert!(!drawn(cx, window, TRY_AGAIN_ID));
+    // The keyboard is on the page: Tab reaches the steps' Close.
+    tab_to(cx, window, PANEL_CLOSE_ID);
+    assert_eq!(
+        name(cx, window, PANEL_CLOSE_ID),
+        "Close: Installing on build box"
+    );
+    // Claude Code was found there: how to sign in, once.
+    assert_eq!(
+        name(cx, window, STEPS_NOTE_ID),
+        "SmithAgents does not check that Claude Code is signed in. To sign in: ssh \
+         dev@build.example, then run claude."
+    );
+
+    // No other kind of run says it: a Restart of the same runtime, with
+    // Claude Code found there all the same.
+    scripted.answer_machine_checks(vec![Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    ))]);
+    scripted.answer_stops(vec![Ok(())]);
+    scripted.answer_starts(vec![Ok(a_daemon_running())]);
+    choose(cx, window, &new, "Restart daemon…");
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 7);
+    assert_eq!(
+        scripted.asked()[3..],
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Stop,
+            Asked::Start
+        ]
+    );
+    assert_eq!(row_names(cx, window)[1], MACHINE);
+    assert!(!drawn(cx, window, STEPS_NOTE_ID));
+}
+
+/// The question after Create is the only way to an install: Cancel has the
+/// focus, Enter and Escape are Cancel, and each leaves the new Workspace
+/// saved and open, as built, with nothing asked of the machine.
+#[gpui_kit::test]
+fn cancelling_the_install_question_leaves_the_new_workspace_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    let (window, root) = open(cx, &home, local_list(), &scripted);
+
+    let mut made = vec!["Local".to_owned()];
+    for (name, runtime, destination, key) in [
+        ("Studio", "build box", "dev@build.example", Some("enter")),
+        ("Lab", "spare box", "dev@spare.example", Some("escape")),
+        ("Far", "far box", "dev@far.example", None),
+    ] {
+        create_on_another_machine(cx, window, name, runtime, destination);
+        assert_eq!(
+            question(cx, window).0,
+            format!("Install the daemon on {runtime}?")
+        );
+        assert!(has_focus(cx, window, DAEMON_QUESTION_CANCEL_ID));
+        match key {
+            Some(key) => press(cx, window, key),
+            None => click(cx, window, DAEMON_QUESTION_CANCEL_ID),
+        }
+        assert!(!dialog_open(cx, window));
+        // Saved and open, the page closed over its shell, no steps.
+        made.push(name.to_owned());
+        assert_eq!(saved_names(&home), made);
+        let open = open_id(cx, &root);
+        let listed = root.read_with(cx, |root, _| root.list().get(&open).unwrap().name.clone());
+        assert_eq!(listed, name);
+        assert!(!root.read_with(cx, |root, _| root.page_shown()));
+        assert!(!root.read_with(cx, |root, _| root.steps_under_way()));
+        assert_eq!(banner_of_the_open_shell(cx, &root), None);
+        press(cx, window, "cmd-shift-o");
+        assert!(!drawn(cx, window, STEPS_ID));
+    }
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
+}
+
+#[gpui_kit::test]
+fn a_failed_install_leaves_the_new_workspace_open_and_offers_try_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // A machine where Claude Code is not found.
+    let mut check = machine_check(DaemonFound::Missing, None);
+    check.tools = Ok(Tools::default().with(
+        Tool::Git,
+        ToolFound {
+            path: "/usr/bin/git".to_owned(),
+            version_line: Some("git version 2.43.0".to_owned()),
+        },
+    ));
+    let scripted = machine(Ok(check));
+    scripted.answer_copies(vec![
+        Err(RemoteError::CopyFailed {
+            last_line: "tar: write error".into(),
+        }),
+        Ok(()),
+    ]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, root) = open(cx, &home, local_list(), &scripted);
+
+    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    let new = open_id(cx, &root);
+    let opened = current_shell(cx, &root);
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 2);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine, Asked::Copy]);
+
+    // The Workspace is listed and open, opened again as the hold ended.
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert_eq!(open_id(cx, &root), new);
+    assert!(current_shell(cx, &root) != opened);
+    assert_eq!(
+        row_names(cx, window),
+        [
+            "Connect over SSH: done",
+            "Check the machine: done, Linux x86_64 · git 2.43.0",
+            "Copy the daemon: failed, Copying the daemon to build box failed: tar: write error",
+            "Start the daemon: pending",
+            "Connect: done, Connected"
+        ]
+    );
+    assert_eq!(
+        label(cx, window, STEPS_ENDING_ID),
+        "Nothing was stopped or replaced on build box. A part of the copy may be left in the \
+         daemon's folder there; the next copy tries to remove it first."
+    );
+    assert!(!drawn(cx, window, STEPS_NOTE_ID));
+    assert_eq!(
+        name(cx, window, TRY_AGAIN_ID),
+        "Try again: Installing on build box"
+    );
+
+    // Try again asks Install's question again, and runs nothing by itself.
+    click(cx, window, TRY_AGAIN_ID);
+    assert_eq!(
+        question(cx, window),
+        (
+            "Install the daemon on build box?".to_owned(),
+            INSTALL_QUESTION.to_owned()
+        )
+    );
+    cx.run_until_parked();
+    assert_eq!(scripted.asked().len(), 2);
+    confirm(cx, window);
+    until_ended(cx, window, &scripted, 5);
+    assert_eq!(
+        scripted.asked()[2..],
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+    let rows = row_names(cx, window);
+    assert_eq!(rows[3], "Start the daemon: done");
+    assert_eq!(rows[4], "Connect: done, Connected");
+    assert!(!drawn(cx, window, STEPS_ENDING_ID));
+    // Claude Code was not found there: no note about signing in.
+    assert!(!drawn(cx, window, STEPS_NOTE_ID));
+}
+
+#[gpui_kit::test]
+fn create_on_another_machine_waits_for_an_operation_under_way(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    let release = scripted.hold(Asked::CheckMachine);
+    let (window, root) = open(cx, &home, studio_list(Value::Null), &scripted);
+
+    // A row's check, held.
+    choose(cx, window, &studio(), "Check the machine");
+    until(cx, "the check runs", |cx| {
+        drawn(cx, window, CHECK_RUNNING_ID)
+    });
+
+    // With "Another machine, over SSH" chosen, Create Workspace is disabled
+    // under the line that says why: neither a click nor Enter in a field
+    // creates anything.
+    new_ssh_form(cx, window);
+    fill(cx, window, NAME_INPUT_ID, "Lab");
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@spare.example");
+    assert!(disabled(cx, window, CREATE_ID));
+    assert_eq!(label(cx, window, FORM_BUSY_ID), ONE_OPERATION_TEXT);
+    assert_eq!(ONE_OPERATION_TEXT, "Wait for the steps under way to end.");
+    click(cx, window, CREATE_ID);
+    click(cx, window, NAME_INPUT_ID);
+    press(cx, window, "enter");
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert!(!dialog_open(cx, window));
+    assert!(drawn(cx, window, CREATE_ID), "the form stays");
+
+    // With "This computer" chosen it is enabled, and creates as built: no
+    // question follows.
+    click(cx, window, WHERE_LOCAL_ID);
+    assert!(!disabled(cx, window, CREATE_ID));
+    assert!(!drawn(cx, window, FORM_BUSY_ID));
+    click(cx, window, CREATE_ID);
+    assert_eq!(saved_names(&home), ["Local", "Studio", "Lab"]);
+    let lab = open_id(cx, &root);
+    assert!(!lab.is_local() && lab != studio(), "created and opened");
+    assert!(!dialog_open(cx, window));
+
+    // A create for another machine that reaches the root all the same (the
+    // form never sends one now) is saved and opened as built, and asks
+    // nothing: the page says why.
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    let mut far = studio_place(cx, &root);
+    far.destination = Destination::parse("dev@far.example").unwrap();
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::Create {
+            name: "Far".into(),
+            runtime_name: Some("far box".into()),
+            place: Place::Ssh(far),
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(saved_names(&home), ["Local", "Studio", "Lab", "Far"]);
+    assert!(open_id(cx, &root) != lab, "created and opened");
+    assert!(!dialog_open(cx, window));
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(label(cx, window, OPERATION_ERROR_ID), ONE_OPERATION_TEXT);
+
+    // The machine was asked for the one check, and nothing else.
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+    release();
+    until_checked(cx, window);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+    assert!(!dialog_open(cx, window));
+}
+
+/// A window that could not take the app home's lock installs nothing: its
+/// Create saves and opens the new Workspace as built, asks no question, and
+/// the page says why.
+#[gpui_kit::test]
+fn a_window_without_the_app_homes_lock_creates_and_asks_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    let (window, root) = open(cx, &home, local_list(), &scripted);
+    root.update(cx, |root, cx| root.lock_is(LockState::Unavailable, cx));
+    cx.run_until_parked();
+
+    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    let new = open_id(cx, &root);
+    assert!(!new.is_local(), "created and opened");
+    assert_eq!(saved_names(&home), ["Local", "Studio"]);
+    assert!(!dialog_open(cx, window), "no question");
+    assert!(!root.read_with(cx, |root, _| root.steps_under_way()));
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(
+        label(cx, window, OPERATION_ERROR_ID),
+        "This window could not lock SmithAgents' folder on this computer, so it does not \
+         install, upgrade, reinstall or restart: another window could be changing the same \
+         daemon."
+    );
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(banner_of_the_open_shell(cx, &root), None);
+    cx.run_until_parked();
+    assert_eq!(scripted.asked(), []);
 }

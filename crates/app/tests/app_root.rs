@@ -75,6 +75,7 @@ use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
 use smithagents_app::views::workspaces::CHECK_BUTTON_ID;
+use smithagents_app::views::workspaces::DAEMON_QUESTION_CANCEL_ID;
 use smithagents_app::views::workspaces::{
     runtime_menu_id, runtime_row_id, PageEvent, ROW_NOTE_ID, RUNTIMES_CAPTION_ID,
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID,
@@ -5144,6 +5145,8 @@ fn a_new_workspace_whose_runtime_is_another_machine_is_saved_then_opened(cx: &mu
         (String::new(), Some("dev@build.example".to_owned()))
     );
     click(cx, window, CREATE_ID);
+    // Install's question follows the create: Cancel leaves it as built.
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
 
     let id = open_id(cx, &root);
     assert!(!id.is_local());

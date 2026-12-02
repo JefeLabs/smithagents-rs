@@ -24,9 +24,9 @@ use gpui_kit::{AppContext as _, ElementId, Entity, MouseButton, TestAppContext, 
 use serde_json::Value;
 use smithagents_app::app_root::{AppRoot, AppRootOptions};
 use smithagents_app::views::workspaces::{
-    runtime_menu_id, workspace_menu_id, workspace_open_id, CREATE_ID, DESTINATION_INPUT_ID,
-    FORM_ID, HOME_INPUT_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID,
-    WHERE_SSH_ID,
+    runtime_menu_id, workspace_menu_id, workspace_open_id, CREATE_ID, DAEMON_QUESTION_CANCEL_ID,
+    DESTINATION_INPUT_ID, FORM_ID, HOME_INPUT_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID,
+    RUNTIME_NAME_INPUT_ID, SAVE_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{EDIT_LABEL, RENAME_LABEL};
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
@@ -186,6 +186,8 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
     fill(cx, window, DESTINATION_INPUT_ID, DESTINATION);
     fill(cx, window, HOME_INPUT_ID, FOLDER);
     click(cx, window, CREATE_ID);
+    // Install's question follows the create: Cancel leaves it as built.
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
     let id = open_id(cx, &root);
     assert!(!id.is_local(), "the new Workspace is open");
 

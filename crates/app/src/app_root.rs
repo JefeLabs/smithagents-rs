@@ -39,7 +39,10 @@
 //!
 //! The page's New form creates a Workspace whose runtime is this computer or
 //! another machine ([`AppRoot::create_workspace`]): its folder on this
-//! computer is made, then the list is saved with it, then it opens.
+//! computer is made, then the list is saved with it, then it opens. After
+//! one whose runtime is another machine is created from the form, the root
+//! asks whether to install the daemon there ([`runs`]); nothing is changed
+//! on that machine before that question's own button is pressed.
 //!
 //! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
 //! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
@@ -504,7 +507,10 @@ impl AppRoot {
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
-    /// form says, the page and the form staying. `Rename` and `EditRuntime`
+    /// form says, the page and the form staying; a new Workspace whose
+    /// runtime is another machine is saved and opened as any other, and
+    /// then Install's question is asked for its runtime
+    /// ([`AppRoot::ask_install`]). `Rename` and `EditRuntime`
     /// close their form once saved, else the form says why; `Remove` leaves the page
     /// shown, which says why when it failed. `Check` checks a machine
     /// ([`AppRoot::run_check`]), the page saying why when it is refused;
@@ -540,6 +546,11 @@ impl AppRoot {
                     window,
                     cx,
                 );
+                // A new Workspace whose runtime is another machine is saved
+                // and open: Install's question follows.
+                if let (Ok(id), Place::Ssh(_)) = (&created, place) {
+                    self.ask_install(id, window, cx);
+                }
                 if let Err(text) = created {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
                 }

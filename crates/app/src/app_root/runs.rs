@@ -36,6 +36,16 @@
 //!   ending of that chain said; none runs by itself, and each ending asks
 //!   at most one.
 //!
+//! An install is asked the same way, after the page's New form created a
+//! Workspace whose runtime is another machine ([`AppRoot::ask_install`]):
+//! the Workspace is saved and open first, as built; Install's question
+//! follows, and its own button is the only way to the run, which then
+//! holds the new Workspace's link as any run holds the open one's. Until
+//! that confirm nothing holds the link. Cancel leaves the Workspace open.
+//! After such a first install that ended well, and after no other kind of
+//! run, the steps say how to sign in to Claude Code there, when the run's
+//! check found it.
+//!
 //! For the whole run, from before its first call to the machine until its
 //! work has ended (told by the channel: its answer, or its closing when the
 //! work went without one), the open Workspace's link is held off when its
@@ -89,7 +99,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use smithagents_client::remote::{
     run_install, Asked, DaemonFound, InstallEvent, InstallKind, MachineCheck, RemoteError, Step,
-    Unanswered,
+    StepNote, Tool, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::sync::mpsc;
@@ -188,6 +198,9 @@ struct Stepping {
     /// Whether the steps have a "Connect" row: the run holds the open
     /// Workspace's link, which is opened again as it ends.
     connect: bool,
+    /// Whether the run's check found Claude Code there: after a first
+    /// install that ended well, the steps then say how to sign in.
+    claude_found: bool,
     /// Drains what the work tells; dropped as the run ends.
     _news: Task<()>,
     /// Draws the page again each second, for the time passed.
@@ -593,6 +606,52 @@ impl AppRoot {
         }
     }
 
+    /// A Workspace whose runtime is another machine was just created: it is
+    /// saved and open, as built, and its link runs as any open Workspace's
+    /// does (until a daemon is there it says that none is installed, which
+    /// is true). Install's question is asked for its runtime now, and
+    /// nothing else is done: the question's own button is the only way to
+    /// the install, whose run holds the new Workspace's link off from that
+    /// confirm to its end, and Cancel leaves the Workspace open as it is.
+    ///
+    /// Where the question cannot be asked (an operation runs; this window
+    /// does not hold the app home's lock), nothing is asked: the Workspace
+    /// stays saved and open, and the page is shown and says why, with the
+    /// sentence a refused run says.
+    pub(super) fn ask_install(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = self
+            .list
+            .workspace(workspace)
+            .and_then(Workspace::runtime)
+            .map(|runtime| runtime.id.clone());
+        let Some(runtime) = runtime else {
+            tracing::debug!(workspace = %workspace, "no runtime to ask an install about");
+            return;
+        };
+        let said = QuestionContext::default();
+        let kind = InstallKind::Install;
+        if let Err(text) = self.ask_question(workspace, &runtime, kind, said, window, cx) {
+            self.refused_on_page(text, window, cx);
+        }
+    }
+
+    /// Says `text` above the page's cards: why a question was not asked, or
+    /// why what it confirmed did not run. The page is shown first when it is
+    /// hidden (a question asked after a Create is asked over the new
+    /// Workspace's shell), so the sentence is read.
+    fn refused_on_page(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_shown {
+            self.show_page(window, cx);
+        }
+        self.page
+            .update(cx, |page, cx| page.operation_failed(text, cx));
+    }
+
     /// The steps' `Try again`: the question of the run the steps shown are
     /// of is asked again, as from the menu. It runs nothing by itself.
     pub(super) fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -687,8 +746,7 @@ impl AppRoot {
                 return;
             }
             Err(text) => {
-                self.page
-                    .update(cx, |page, cx| page.operation_failed(text, cx));
+                self.refused_on_page(text, window, cx);
                 return;
             }
         };
@@ -697,7 +755,7 @@ impl AppRoot {
             && now.name == question.name
             && holds == question.context.holds_open;
         let done = if as_asked {
-            self.start_steps(
+            let started = self.start_steps(
                 workspace,
                 runtime,
                 kind,
@@ -705,15 +763,21 @@ impl AppRoot {
                 question.context,
                 window,
                 cx,
-            )
+            );
+            if started.is_ok() && !self.page_shown {
+                // Confirmed over the shell (the question after a Create, or
+                // one asked as a run ended under the closed page): the page
+                // is shown on the steps.
+                self.show_page(window, cx);
+            }
+            started
         } else {
             tracing::info!(workspace = %workspace, runtime = %runtime,
                 "the runtime changed while its question showed: asking again");
             self.ask_question(workspace, runtime, kind, question.context, window, cx)
         };
         if let Err(text) = done {
-            self.page
-                .update(cx, |page, cx| page.operation_failed(text, cx));
+            self.refused_on_page(text, window, cx);
         }
     }
 
@@ -897,6 +961,7 @@ impl AppRoot {
             said,
             canceller,
             connect: holds,
+            claude_found: false,
             _news: news,
             _ticks: ticks,
         });
@@ -924,6 +989,12 @@ impl AppRoot {
                 // ([`StepsVm::end`]), and comes right after.
                 run.vm.cancel = false;
                 continue;
+            }
+            if let InstallEvent::Done(Step::Check, StepNote::Machine(check)) = event {
+                run.claude_found = check
+                    .tools
+                    .as_ref()
+                    .is_ok_and(|tools| tools.get(Tool::ClaudeCode).is_some());
             }
             run.vm.apply(&run.context, event, now);
         }
@@ -967,6 +1038,14 @@ impl AppRoot {
                     }
                 }
                 run.vm.end(&run.context, kind, result, cancelled);
+                // After a first install, and no other kind of run (only a
+                // new Workspace's question, and its Try again, run an
+                // Install): how to sign in to Claude Code there, when the
+                // check found it.
+                if kind == InstallKind::Install && result.is_ok() {
+                    let destination = run.context.ssh.destination.as_str();
+                    run.vm.finished_install(destination, run.claude_found);
+                }
             }
             None => {
                 tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,

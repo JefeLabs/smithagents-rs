@@ -11,7 +11,10 @@
 //!   stands between them: it checks the runtime's fields as Create does,
 //!   then asks the root to check that machine, whose list shows under the
 //!   SSH fields until a field changes. It saves and makes nothing. While an
-//!   operation runs it is disabled, under [`ONE_OPERATION_TEXT`].
+//!   operation runs it is disabled, under [`ONE_OPERATION_TEXT`]. So is
+//!   `Create Workspace` then, with the SSH fields only: the root follows
+//!   that create with Install's question, which an operation under way
+//!   would not let run. With `This computer` chosen it stays enabled.
 //! - The Rename form of a Workspace: `Rename <name>`, its name filled in,
 //!   and `Save` and `Cancel`.
 //! - The Edit form of a runtime: `Edit <its shown name>`, its `Runtime name`
@@ -1015,6 +1018,11 @@ impl WorkspaceForm {
                                         .label(primary_label)
                                         .primary()
                                         .small()
+                                        // A create for another machine asks
+                                        // Install's question next, which no
+                                        // operation under way would let run:
+                                        // the line under the buttons says so.
+                                        .disabled(checks && running)
                                         .on_click(cx.listener(|page, _, window, cx| {
                                             page.submit_form(window, cx)
                                         })),
@@ -1199,10 +1207,20 @@ impl WorkspacesPage {
     ///
     /// On a refusal the first field refused, top to bottom, takes the focus
     /// and is scrolled into view with room for its refusal below it.
+    ///
+    /// The New form with "Another machine, over SSH" chosen sends nothing
+    /// while an operation runs, by its button (disabled then) or by Enter in
+    /// a field: its create is followed by Install's question, and the line
+    /// under the buttons says to wait ([`ONE_OPERATION_TEXT`]).
     pub(super) fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.busy.running;
         let Some(form) = self.form.as_mut() else {
             return;
         };
+        if running && form.is_new() && form.ssh {
+            tracing::debug!("not creating a Workspace: another operation runs");
+            return;
+        }
         form.error = None;
         let event = form.read(cx);
         match &event {
