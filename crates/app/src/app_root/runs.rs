@@ -1198,8 +1198,8 @@ impl AppRoot {
     ///   following ends.
     /// - [`ShellGoes::OpenedAgain`], the same Workspace opened again
     ///   ([`AppRoot::reopen`]): no other Workspace was opened, so that
-    ///   sentence is not said. The row stays as it stands, and `reopen`
-    ///   has it follow the shell it builds.
+    ///   sentence is not said. The row stays as it stands, and follows the
+    ///   shell built in its place ([`AppRoot::shell_built`]).
     ///
     /// The next plan's switch of the shown runtime passes a reason of its
     /// own, with its own sentence: it is not a switch of Workspace either.
@@ -1213,6 +1213,25 @@ impl AppRoot {
                 self.not_followed(following.vm, cx);
             }
             ShellGoes::OpenedAgain => {}
+        }
+    }
+
+    /// The shell that replaces the one that went is built, `why` as
+    /// [`AppRoot::shell_goes`] was told. After the same Workspace was
+    /// opened again ([`ShellGoes::OpenedAgain`]), steps whose "Connect" row
+    /// followed the shell that went follow this one: it is the same
+    /// Workspace's, connecting again. Whatever replaces the shell calls
+    /// this once it has built the new one, so no caller can leave a row
+    /// following a shell that is gone.
+    pub(super) fn shell_built(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
+        match why {
+            // [`AppRoot::shell_goes`] ended the following.
+            ShellGoes::AnotherWorkspace => {}
+            ShellGoes::OpenedAgain => {
+                if let Some(following) = self.runs.following.take() {
+                    self.follow(following.vm, cx);
+                }
+            }
         }
     }
 
@@ -1248,12 +1267,9 @@ impl AppRoot {
             return;
         };
         tracing::info!(workspace = %workspace.id, "opening the Workspace again");
-        self.replace_shell(&workspace, ShellGoes::OpenedAgain, window, cx);
         // Steps whose "Connect" row followed the shell that went follow
-        // this one: it is the same Workspace's, connecting again.
-        if let Some(following) = self.runs.following.take() {
-            self.follow(following.vm, cx);
-        }
+        // the one built here ([`AppRoot::shell_built`]).
+        self.replace_shell(&workspace, ShellGoes::OpenedAgain, window, cx);
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }
@@ -1316,8 +1332,9 @@ impl AppRoot {
 ///
 /// What went wrong is read where the shell's banner reads it
 /// ([`ShellState::current_link_error`]), so the row and the banner never
-/// say two things. Of a stop's sentence the row takes the first line only,
-/// its headline: a row's text, and its accessible name, hold no line break.
+/// say two things. Of a stop's sentence the row takes its first line that
+/// is not empty only, its headline ([`stop_headline`]): a row's text, and
+/// its accessible name, hold no line break.
 fn connect_state(state: &ShellState) -> (ConnectState, bool) {
     if state.model().connection() == Connection::Connected {
         let path = state.model().data_path().cloned();
@@ -1325,8 +1342,7 @@ fn connect_state(state: &ShellState) -> (ConnectState, bool) {
     }
     match state.current_link_error() {
         Some(LinkFailure::Stopped { message, .. }) => {
-            let headline = message.lines().next().unwrap_or_default().trim().to_owned();
-            (ConnectState::Stopped(headline), true)
+            (ConnectState::Stopped(stop_headline(&message)), true)
         }
         // A daemon of another version (`LinkFailure::VersionMismatch`) is
         // said here as the link words it, not as the banner's sentence. It
@@ -1340,6 +1356,19 @@ fn connect_state(state: &ShellState) -> (ConnectState, bool) {
             (ConnectState::Waiting(text), false)
         }
     }
+}
+
+/// The headline of a stop's sentence `message`: its first line that holds
+/// something, trimmed, so a message that begins with an empty line gives
+/// the row its sentence all the same. Empty only for a message that says
+/// nothing at all, whose row then reads failed with no text.
+fn stop_headline(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Whether the runtime `workspace` uses is on another machine and may reach

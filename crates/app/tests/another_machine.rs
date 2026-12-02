@@ -3123,11 +3123,12 @@ fn the_connect_row_reads_what_the_banner_reads(cx: &mut TestAppContext) {
         format!("Connect: running, {TIMED_OUT} · 0 s")
     );
 
-    // The link stops for good, with a sentence of two lines: the banner
-    // says both, the row its first, and neither holds a line break in a
-    // row's name.
+    // The link stops for good, with a sentence of two lines after an empty
+    // one: the banner says both, the row the first that holds something
+    // (never an empty text), and neither holds a line break in a row's
+    // name.
     *said.borrow_mut() = LinkFailure::Stopped {
-        message: "The daemon did not start on build box.\naddress already in use".into(),
+        message: "\nThe daemon did not start on build box.\naddress already in use".into(),
         kind: LinkErrorKind::StartFailed,
     };
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -3139,7 +3140,7 @@ fn the_connect_row_reads_what_the_banner_reads(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert_eq!(
         banner_text(cx, window),
-        "The daemon did not start on build box.\naddress already in use"
+        "\nThe daemon did not start on build box.\naddress already in use"
     );
 }
 
@@ -3312,7 +3313,7 @@ fn local_list() -> Value {
 
 /// The New form filled in for a Workspace `name` whose runtime `runtime` is
 /// at `destination`, then `Create Workspace`.
-fn create_on_another_machine(
+fn create_with_another_machine_chosen(
     cx: &mut TestAppContext,
     window: WindowHandle<Root>,
     name: &str,
@@ -3344,7 +3345,9 @@ fn saved_names(home: &Path) -> Vec<String> {
 }
 
 #[gpui_kit::test]
-fn a_new_workspace_on_another_machine_asks_then_installs_then_connects(cx: &mut TestAppContext) {
+fn a_new_workspace_whose_runtime_is_another_machine_asks_then_installs_then_connects(
+    cx: &mut TestAppContext,
+) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
@@ -3354,7 +3357,7 @@ fn a_new_workspace_on_another_machine_asks_then_installs_then_connects(cx: &mut 
 
     // Create saves the Workspace and opens it, as built: the page closes
     // over its shell. Then the question, and nothing asked of the machine.
-    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    create_with_another_machine_chosen(cx, window, "Studio", "build box", "dev@build.example");
     let new = open_id(cx, &root);
     assert!(!new.is_local(), "created and opened");
     assert_eq!(saved_names(&home), ["Local", "Studio"]);
@@ -3464,7 +3467,7 @@ fn cancelling_the_install_question_leaves_the_new_workspace_open(cx: &mut TestAp
         ("Lab", "spare box", "dev@spare.example", Some("escape")),
         ("Far", "far box", "dev@far.example", None),
     ] {
-        create_on_another_machine(cx, window, name, runtime, destination);
+        create_with_another_machine_chosen(cx, window, name, runtime, destination);
         assert_eq!(
             question(cx, window).0,
             format!("Install the daemon on {runtime}?")
@@ -3514,7 +3517,7 @@ fn a_failed_install_leaves_the_new_workspace_open_and_offers_try_again(cx: &mut 
     scripted.answer_activates(vec![Ok(a_daemon_running())]);
     let (window, root) = open(cx, &home, local_list(), &scripted);
 
-    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    create_with_another_machine_chosen(cx, window, "Studio", "build box", "dev@build.example");
     let new = open_id(cx, &root);
     let opened = current_shell(cx, &root);
     confirm(cx, window);
@@ -3572,7 +3575,7 @@ fn a_failed_install_leaves_the_new_workspace_open_and_offers_try_again(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn create_on_another_machine_waits_for_an_operation_under_way(cx: &mut TestAppContext) {
+fn create_with_another_machine_chosen_waits_for_an_operation_under_way(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
@@ -3653,7 +3656,7 @@ fn a_window_without_the_app_homes_lock_creates_and_asks_nothing(cx: &mut TestApp
     root.update(cx, |root, cx| root.lock_is(LockState::Unavailable, cx));
     cx.run_until_parked();
 
-    create_on_another_machine(cx, window, "Studio", "build box", "dev@build.example");
+    create_with_another_machine_chosen(cx, window, "Studio", "build box", "dev@build.example");
     let new = open_id(cx, &root);
     assert!(!new.is_local(), "created and opened");
     assert_eq!(saved_names(&home), ["Local", "Studio"]);
@@ -3670,4 +3673,70 @@ fn a_window_without_the_app_homes_lock_creates_and_asks_nothing(cx: &mut TestApp
     assert_eq!(banner_of_the_open_shell(cx, &root), None);
     cx.run_until_parked();
     assert_eq!(scripted.asked(), []);
+}
+
+/// A run that ends under the closed page because the daemon there did not
+/// answer asks its second question over the shell. Confirmed there, the
+/// page is shown on the steps of the run that question confirmed.
+#[gpui_kit::test]
+fn a_second_question_confirmed_under_a_closed_page_shows_the_page_on_its_steps(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Missing,
+        Some(a_daemon_running()),
+    )));
+    scripted.answer_running(vec![Err(RemoteError::NotAnswering { in_a_row: 1 })]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let release = scripted.hold(Asked::CheckMachine);
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+
+    choose(cx, window, &studio(), "Reinstall daemon…");
+    confirm(cx, window);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+
+    // Escape closes the page while the steps run; the run ends under it,
+    // and its second question is asked over the shell.
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    release();
+    until(cx, "the second question", |cx| {
+        scripted.asked().len() == 2 && dialog_open(cx, window)
+    });
+    assert_eq!(scripted.asked(), [Asked::CheckMachine, Asked::AskRunning]);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(
+        question(cx, window),
+        (
+            "Reinstall the daemon on build box?".to_owned(),
+            format!("{NO_ANSWER} {}{LISTENS}", replaced("build box"))
+        )
+    );
+
+    // Its own button: the page comes up over the shell, on the steps of
+    // the run it confirmed, which goes on to its end.
+    confirm(cx, window);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(
+        label(cx, window, STEPS_TITLE_ID),
+        "Reinstalling the daemon on build box"
+    );
+    until_ended(cx, window, &scripted, 6);
+    assert_eq!(
+        scripted.asked()[2..],
+        [
+            Asked::CheckMachine,
+            Asked::AskRunning,
+            Asked::Copy,
+            Asked::Activate
+        ]
+    );
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(row_names(cx, window)[0], "Connect over SSH: done");
+    assert!(!dialog_open(cx, window));
 }

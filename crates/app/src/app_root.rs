@@ -41,8 +41,8 @@
 //! another machine ([`AppRoot::create_workspace`]): its folder on this
 //! computer is made, then the list is saved with it, then it opens. After
 //! one whose runtime is another machine is created from the form, the root
-//! asks whether to install the daemon there ([`runs`]); nothing is changed
-//! on that machine before that question's own button is pressed.
+//! asks whether to install the daemon there ([`runs`]); nothing is installed
+//! there before that question's own button is pressed.
 //!
 //! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
 //! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
@@ -1038,6 +1038,9 @@ impl AppRoot {
             window,
             cx,
         );
+        // Steps whose "Connect" row followed the shell that went follow
+        // this one, when it is the same Workspace's.
+        self.shell_built(why, cx);
     }
 
     /// Shuts the shell down (its tabs close on the engine), then the engine,
