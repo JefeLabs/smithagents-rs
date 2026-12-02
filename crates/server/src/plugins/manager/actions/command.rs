@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde_json::Value;
 use smithagents_core::action::{
     command_line_bytes, RunPlan, MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES,
+    MAX_SHOWN_ARG_CHARS, MAX_SHOWN_CWD_CHARS,
 };
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{
@@ -27,11 +28,6 @@ use smithagents_plugin_protocol::{ActionCommand, CommandDecl, CommandOutput};
 use super::plan::{self, Planned};
 use crate::plugins::manager::{clean_message, commands, Inner, Managed};
 use crate::store::PlanToSend;
-
-/// Each argument is shown as one line of at most this many characters.
-const MAX_SHOWN_ARG_CHARS: usize = 512;
-/// The directory is shown as one line of at most this many characters.
-const MAX_SHOWN_CWD_CHARS: usize = 1024;
 
 /// A command line over [`MAX_COMMAND_LINE_BYTES`], as
 /// [`command_line_bytes`] measures it.

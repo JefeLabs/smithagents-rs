@@ -58,7 +58,8 @@ pub mod wasm_guest;
 
 pub use actions::{
     ActionCommand, ActionDecl, AppliesTo, ArgError, CommandArg, CommandOutput, Effect, InputDecl,
-    InputError, OptionsFrom, Scope, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_SELECTION,
+    InputError, OptionsFrom, Scope, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_COMMAND_ARGS,
+    MAX_COMMAND_ARG_CHARS, MAX_COMMAND_CWD_CHARS, MAX_INPUTS_BYTES, MAX_SELECTION,
 };
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use fields::{

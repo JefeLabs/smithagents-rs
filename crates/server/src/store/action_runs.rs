@@ -7,18 +7,22 @@
 //! each text before it makes a run; the store does not trust that it did,
 //! and refuses a record with a member over its bound ([`over_bound`]). It
 //! never cuts one: a stored plan is exactly what was shown and what will be
-//! sent, so that its digest computed again is the same.
+//! sent, so that its digest computed again is the same while a run is open;
+//! once it has ended, the bodies it would have sent are dropped
+//! (`as_kept`).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use smithagents_core::action::{
-    command_line_bytes, ActionRun, PlannedRequest, RunFilter, RunPlan, RunState,
-    MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES, MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS,
-    MAX_MESSAGE_BYTES, MAX_TARGET_ID_BYTES,
+    command_line_bytes, ActionRun, PlannedRequest, RunFilter, RunPlan, RunState, MAX_COMMAND_ARGS,
+    MAX_COMMAND_CWD_BYTES, MAX_COMMAND_LINE_BYTES, MAX_CREDENTIAL_HEADER_BYTES, MAX_HISTORY,
+    MAX_INPUTS_BYTES, MAX_LINE_CHARS, MAX_MESSAGE_BYTES, MAX_SHOWN_ARG_CHARS, MAX_SHOWN_BODY_BYTES,
+    MAX_SHOWN_CWD_CHARS, MAX_TARGET_ID_BYTES,
 };
 use smithagents_core::ids::ActionRunId;
 use smithagents_plugin_protocol::{
@@ -45,19 +49,6 @@ const MAX_LIMIT: u32 = 200;
 /// unreadable rows in a row.
 const MAX_ROWS_READ: usize = 5 * MAX_LIMIT as usize;
 
-/// A shown body is its first 8 KiB, each byte at most one character once
-/// read (a byte that is not UTF-8 reads as U+FFFD).
-const MAX_SHOWN_BODY_CHARS: usize = 8 * 1024;
-/// A command line's arguments, counted as the action declares them.
-const MAX_ARGS: usize = 64;
-/// Each argument shown as one line of at most this many characters.
-const MAX_ARG_CHARS: usize = 512;
-/// The directory shown as one line of at most this many characters.
-const MAX_CWD_CHARS: usize = 1024;
-/// A run's history: its first step and its last 63.
-const MAX_HISTORY: usize = 64;
-/// The inputs as compact JSON.
-const MAX_INPUTS_BYTES: usize = 256 * 1024;
 /// How many runs with a record that cannot be read are remembered as
 /// warned about: the rows four listings can read.
 const MAX_WARNED_RUNS: usize = 4 * MAX_ROWS_READ;
@@ -279,6 +270,31 @@ impl Store {
             .filter(|r| r.run.is_open())
             .collect())
     }
+
+    /// The ids of the open runs that await a decision and were proposed at
+    /// `by` or earlier, oldest first: what the sweep reads, each run then
+    /// read whole and judged one at a time. Only ids are read, never a
+    /// record, so a minute's sweep parses no plan and no body. A row whose
+    /// id cannot be read is left out.
+    pub async fn action_runs_awaiting_since(
+        &self,
+        by: DateTime<Utc>,
+    ) -> Result<Vec<ActionRunId>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id FROM action_runs WHERE open = 1 AND proposed_at <= ? \
+             AND awaits_decision = 1 ORDER BY proposed_at, id",
+        )
+        .bind(ts(by))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().filter_map(id_of).collect())
+    }
+}
+
+/// The id a row holds, or `None` when it is not a run's id (edited by
+/// hand).
+fn id_of(row: &SqliteRow) -> Option<ActionRunId> {
+    row.try_get::<String, _>("id").ok()?.parse().ok()
 }
 
 /// Writes `row` over the stored run of its id; `Conflict` when there is
@@ -330,8 +346,20 @@ fn place_of(row: &SqliteRow) -> Option<(String, String)> {
 /// At most `n` rows of the listing `filter` asks for, newest proposal
 /// first, ties by id descending, after the row standing at `after`.
 fn listing(filter: &RunFilter, after: Option<&(String, String)>, n: usize) -> QueryBuilder<Sqlite> {
-    let mut sql =
-        QueryBuilder::<Sqlite>::new("SELECT id, proposed_at, run_json FROM action_runs WHERE 1");
+    listing_as("SELECT", filter, after, n)
+}
+
+/// [`listing`], its statement begun with `select`: `SELECT`, or what asks
+/// the database how it would run that `SELECT`.
+fn listing_as(
+    select: &str,
+    filter: &RunFilter,
+    after: Option<&(String, String)>,
+    n: usize,
+) -> QueryBuilder<Sqlite> {
+    let mut sql = QueryBuilder::<Sqlite>::new(format!(
+        "{select} id, proposed_at, run_json FROM action_runs WHERE 1"
+    ));
     if let Some(state) = filter.state {
         sql.push(" AND state = ").push_bind(state.name());
     }
@@ -341,6 +369,9 @@ fn listing(filter: &RunFilter, after: Option<&(String, String)>, n: usize) -> Qu
     if let Some(action) = &filter.action {
         sql.push(" AND action = ").push_bind(action.as_str());
     }
+    if let Some(resource) = &filter.resource {
+        sql.push(" AND resource = ").push_bind(resource.as_str());
+    }
     if let Some(target) = &filter.target {
         sql.push(" AND target = ").push_bind(target.as_str());
     }
@@ -348,9 +379,10 @@ fn listing(filter: &RunFilter, after: Option<&(String, String)>, n: usize) -> Qu
         sql.push(" AND batch_id = ").push_bind(batch.to_string());
     }
     match filter.approved {
-        // `ActionRun::approvable`, in SQL.
+        // `ActionRun::approvable`, in SQL. An approvable run is always
+        // open, and saying so lets the index of the open runs serve it.
         Some(false) => {
-            sql.push(" AND awaits_decision = 1 AND state IN (")
+            sql.push(" AND open = 1 AND awaits_decision = 1 AND state IN (")
                 .push_bind(RunState::Proposed.name())
                 .push(", ")
                 .push_bind(RunState::Conflict.name())
@@ -362,14 +394,13 @@ fn listing(filter: &RunFilter, after: Option<&(String, String)>, n: usize) -> Qu
         None => {}
     }
     if let Some((proposed_at, id)) = after {
-        // Proposed earlier, or at the same moment with a smaller id.
-        sql.push(" AND (proposed_at < ")
+        // Proposed earlier, or at the same moment with a smaller id: as a
+        // comparison of the two together, the form an index's range serves.
+        sql.push(" AND (proposed_at, id) < (")
             .push_bind(proposed_at.as_str())
-            .push(" OR (proposed_at = ")
-            .push_bind(proposed_at.as_str())
-            .push(" AND id < ")
+            .push(", ")
             .push_bind(id.as_str())
-            .push("))");
+            .push(")");
     }
     sql.push(" ORDER BY proposed_at DESC, id DESC LIMIT ")
         .push_bind(i64::try_from(n).unwrap_or(i64::MAX));
@@ -440,10 +471,12 @@ fn as_kept(record: &RunRecord) -> Cow<'_, RunRecord> {
 }
 
 /// The record a row of `id` and `run_json` holds, or `None` when it cannot
-/// be read (edited by hand, or written by a later build) or is the record
-/// of another run than the row's, so that one such row neither fails a
-/// listing nor stops the daemon's start, and is never read as another
-/// run. The warning names the run by its id, never by what the row holds,
+/// be read (edited by hand, or written by a later build), is the record
+/// of another run than the row's, or holds a member over a bound of what
+/// is stored ([`over_bound`]: a record this store could never save again,
+/// so a run that could never be changed or ended), so that one such row
+/// neither fails a listing nor stops the daemon's start, and is never read
+/// as another run. The warning names the run by its id, never by what the row holds,
 /// once while the daemon runs ([`WARNED_RUNS`]).
 fn record_of(row: &SqliteRow) -> Option<RunRecord> {
     let id = row.try_get::<String, _>("id").unwrap_or_default();
@@ -451,7 +484,7 @@ fn record_of(row: &SqliteRow) -> Option<RunRecord> {
         .try_get::<String, _>("run_json")
         .ok()
         .and_then(|json| serde_json::from_str::<RunRecord>(&json).ok())
-        .filter(|record| record.run.id.to_string() == id);
+        .filter(|record| record.run.id.to_string() == id && over_bound(record).is_none());
     if record.is_none() {
         warn_unreadable(&id);
     }
@@ -528,10 +561,11 @@ fn over_bound(record: &RunRecord) -> Option<&'static str> {
             }
         }
         Some(RunPlan::Command { args, cwd, .. }) => {
-            if args.len() > MAX_ARGS || args.iter().any(|a| longer(a, MAX_ARG_CHARS)) {
+            if args.len() > MAX_COMMAND_ARGS || args.iter().any(|a| longer(a, MAX_SHOWN_ARG_CHARS))
+            {
                 return Some("arguments");
             }
-            if longer(cwd, MAX_CWD_CHARS) {
+            if longer(cwd, MAX_SHOWN_CWD_CHARS) {
                 return Some("directory");
             }
         }
@@ -570,7 +604,7 @@ fn over_bound(record: &RunRecord) -> Option<&'static str> {
     match &record.plan {
         Some(PlanToSend::Requests { plan }) if plan.validate().is_err() => Some("plan to send"),
         Some(PlanToSend::Command { args, cwd, .. }) => {
-            if args.len() > MAX_ARGS || command_line_bytes(args) > MAX_COMMAND_LINE_BYTES {
+            if args.len() > MAX_COMMAND_ARGS || command_line_bytes(args) > MAX_COMMAND_LINE_BYTES {
                 Some("command line")
             } else if cwd.as_os_str().len() > MAX_COMMAND_CWD_BYTES {
                 Some("command folder")
@@ -616,7 +650,7 @@ fn shown_request_over_bound(request: &PlannedRequest) -> Option<&'static str> {
     if request
         .body
         .as_ref()
-        .is_some_and(|b| longer(&b.text, MAX_SHOWN_BODY_CHARS))
+        .is_some_and(|b| longer(&b.text, MAX_SHOWN_BODY_BYTES))
     {
         return Some("request body");
     }
@@ -1883,5 +1917,235 @@ mod tests {
             StoreError::OverBound("error").to_string(),
             "an action run's error is over its bound, so it is not stored"
         );
+    }
+
+    /// How the database would run the listing `filter` asks for, after
+    /// `after` when one is given: each step's text, as `EXPLAIN QUERY PLAN`
+    /// gives it.
+    async fn how(
+        store: &Store,
+        filter: &RunFilter,
+        after: Option<&(String, String)>,
+    ) -> Vec<String> {
+        listing_as("EXPLAIN QUERY PLAN SELECT", filter, after, 50)
+            .build()
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    }
+
+    /// The migration's indexes serve every listing the daemon and the app
+    /// ask for: none reads the whole table without an index, and each that
+    /// names a plugin, a record, a batch, a state or "awaiting a decision"
+    /// goes straight to its rows through the index made for it, with
+    /// `before` as a range of that index and not a test of every row.
+    #[tokio::test]
+    async fn every_listing_is_served_by_an_index() {
+        let store = Store::open_in_memory().await.unwrap();
+        let none = RunFilter::default();
+        let plugin = RunFilter {
+            plugin: Some("fixture".into()),
+            ..RunFilter::default()
+        };
+        let record = RunFilter {
+            plugin: Some("fixture".into()),
+            resource: Some("items".into()),
+            target: Some("item-1".into()),
+            ..RunFilter::default()
+        };
+        let batch = RunFilter {
+            batch: Some(ActionBatchId::new()),
+            ..RunFilter::default()
+        };
+        let state = RunFilter {
+            state: Some(RunState::Done),
+            ..RunFilter::default()
+        };
+        let awaiting = RunFilter {
+            approved: Some(false),
+            ..RunFilter::default()
+        };
+        let shapes: [(&str, &RunFilter, &[&str]); 6] = [
+            ("no filter", &none, &["action_runs_order"]),
+            ("plugin", &plugin, &["action_runs_plugin"]),
+            ("a record", &record, &["action_runs_record"]),
+            ("batch", &batch, &["action_runs_batch"]),
+            ("state", &state, &["action_runs_state"]),
+            // Either serves it: the open runs, or the two states it names.
+            (
+                "awaiting a decision",
+                &awaiting,
+                &["action_runs_open", "action_runs_state"],
+            ),
+        ];
+        let place = (ts(at(3)), ActionRunId::new().to_string());
+        for (what, filter, indexes) in shapes {
+            for after in [None, Some(&place)] {
+                let steps = how(&store, filter, after).await;
+                let reads: Vec<&String> =
+                    steps.iter().filter(|s| s.contains("action_runs")).collect();
+                assert!(!reads.is_empty(), "{what}: {steps:?}");
+                for read in reads {
+                    assert!(
+                        indexes
+                            .iter()
+                            .any(|index| read.contains(&format!("USING INDEX {index} "))
+                                || read.ends_with(&format!("USING INDEX {index}"))),
+                        "{what}, before {after:?}: {steps:?}"
+                    );
+                    // Only the listing with no filter and no `before` walks
+                    // its index from the end; every other goes to a range.
+                    let whole = *filter == none && after.is_none();
+                    assert_eq!(read.starts_with("SCAN"), whole, "{what}: {steps:?}");
+                    assert_eq!(read.starts_with("SEARCH"), !whole, "{what}: {steps:?}");
+                }
+            }
+        }
+        // `before` is a range of the order's index, on both its columns.
+        let steps = how(&store, &none, Some(&place)).await;
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("(proposed_at,id)<(?,?)") || s.contains("proposed_at<?")),
+            "{steps:?}"
+        );
+        // The sweep's read and the read of the open runs use the open runs'
+        // index.
+        for sql in [
+            "SELECT id FROM action_runs WHERE open = 1 AND proposed_at <= ? \
+             AND awaits_decision = 1 ORDER BY proposed_at, id",
+            "SELECT id, run_json FROM action_runs WHERE open = 1 ORDER BY proposed_at, id",
+        ] {
+            let steps: Vec<String> =
+                sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(&store.pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get::<String, _>("detail"))
+                    .collect();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.starts_with("SEARCH action_runs USING INDEX action_runs_open ")),
+                "{steps:?}"
+            );
+        }
+    }
+
+    /// A listing can name a record whole: its plugin, its resource and its
+    /// id. Two resources of one plugin can hold a record of the same id.
+    #[tokio::test]
+    async fn a_listing_names_a_record_by_its_resource_too() {
+        let store = Store::open_in_memory().await.unwrap();
+        let of_items = record("fixture", RunState::Proposed, at(0));
+        let mut of_notes = record("fixture", RunState::Proposed, at(1));
+        of_notes.run.resource = Some("notes".into());
+        let mut of_none = record("fixture", RunState::Proposed, at(2));
+        of_none.run.resource = None;
+        of_none.run.target = None;
+        store
+            .insert_action_runs(&[of_items.clone(), of_notes.clone(), of_none.clone()])
+            .await
+            .unwrap();
+        let by = |resource: Option<&str>, target: Option<&str>| RunFilter {
+            plugin: Some("fixture".into()),
+            resource: resource.map(str::to_owned),
+            target: target.map(str::to_owned),
+            ..RunFilter::default()
+        };
+        assert_eq!(
+            list(&store, by(Some("items"), Some("item-1"))).await,
+            [of_items.run.id]
+        );
+        assert_eq!(
+            list(&store, by(Some("notes"), Some("item-1"))).await,
+            [of_notes.run.id]
+        );
+        assert_eq!(
+            list(&store, by(Some("notes"), None)).await,
+            [of_notes.run.id]
+        );
+        assert_eq!(
+            list(&store, by(None, Some("item-1"))).await,
+            [of_notes.run.id, of_items.run.id]
+        );
+        assert_eq!(list(&store, by(Some("other"), Some("item-1"))).await, []);
+    }
+
+    /// The sweep's read: the ids of the open runs that await a decision,
+    /// proposed at the moment named or earlier, oldest first.
+    #[tokio::test]
+    async fn the_runs_awaiting_since_a_moment_are_read_by_id_alone() {
+        let store = Store::open_in_memory().await.unwrap();
+        let old = record("fixture", RunState::Proposed, at(0));
+        let at_it = record("fixture", RunState::Proposed, at(2));
+        let newer = record("fixture", RunState::Proposed, at(3));
+        // Approved and waiting for a place: open, awaiting no decision.
+        let mut approved = record("fixture", RunState::Proposed, at(1));
+        approved.run.awaits_decision = false;
+        approved.run.approved_at = Some(at(1));
+        approved.run.approved_by = Some(Actor::User);
+        let ended = record("fixture", RunState::Cancelled, at(0));
+        let mut conflict = record("fixture", RunState::Conflict, at(1));
+        conflict.run.awaits_decision = true;
+        store
+            .insert_action_runs(&[
+                newer.clone(),
+                at_it.clone(),
+                old.clone(),
+                approved,
+                ended,
+                conflict.clone(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.action_runs_awaiting_since(at(2)).await.unwrap(),
+            [old.run.id, conflict.run.id, at_it.run.id]
+        );
+        assert_eq!(
+            store.action_runs_awaiting_since(at(0)).await.unwrap(),
+            [old.run.id]
+        );
+        // A row whose id is no id is left out, as an unreadable row is.
+        sqlx::query("UPDATE action_runs SET id = 'not-an-id' WHERE id = ?")
+            .bind(old.run.id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.action_runs_awaiting_since(at(1)).await.unwrap(),
+            [conflict.run.id]
+        );
+    }
+
+    /// A row whose record is over a bound (written by a build with larger
+    /// bounds, or by hand) could never be saved again, so never changed or
+    /// ended: it is unreadable, like a row that does not parse.
+    #[tokio::test]
+    async fn a_stored_record_over_a_bound_is_unreadable() {
+        let store = Store::open_in_memory().await.unwrap();
+        let kept = record("fixture", RunState::Proposed, at(0));
+        let over = record("fixture", RunState::Proposed, at(1));
+        store
+            .insert_action_runs(&[kept.clone(), over.clone()])
+            .await
+            .unwrap();
+        let mut past = over.clone();
+        past.run.error = Some("e".repeat(MAX_MESSAGE_BYTES + 1));
+        assert_eq!(past.over_bound(), Some("error"));
+        sqlx::query("UPDATE action_runs SET run_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&past).unwrap())
+            .bind(over.run.id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(store.action_run(over.run.id).await.unwrap(), None);
+        assert_eq!(list(&store, RunFilter::default()).await, [kept.run.id]);
+        assert_eq!(ids(&store.open_action_runs().await.unwrap()), [kept.run.id]);
     }
 }

@@ -39,7 +39,7 @@ const MAX_APPLIES_TO: usize = 16;
 // Each limit below that a fixed sentence names is written once, as a macro
 // that gives its number, so that the constant and the sentence cannot
 // differ: `concat!` takes a literal, not a constant.
-macro_rules! max_input_values {
+macro_rules! max_enum_values {
     () => {
         64
     };
@@ -55,20 +55,21 @@ macro_rules! max_arg_chars {
     };
 }
 
-/// The most values an `enum` input lists, as an `enum` field: the twin of
-/// `MAX_ENUM_VALUES` in `manifest.rs`, which says it again.
-const MAX_INPUT_VALUES: usize = max_input_values!();
+/// The most values an `enum` field lists, and an `enum` input: the one
+/// constant both checks read.
+pub(crate) const MAX_ENUM_VALUES: usize = max_enum_values!();
 /// The most bytes of a `text` input's value.
 const MAX_TEXT_BYTES: usize = 65_536;
 /// The most bytes of the inputs together, as compact JSON.
-const MAX_INPUTS_BYTES: usize = 256 * 1024;
+pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 /// The most arguments of a command binding, each word and each member of a
-/// group counted, since each is one argument the program is handed; and
-/// the most characters of each word and of each group member.
-const MAX_ARGS: usize = max_args!();
-const MAX_ARG_CHARS: usize = max_arg_chars!();
+/// group counted, since each is one argument the program is handed.
+pub const MAX_COMMAND_ARGS: usize = max_args!();
+/// The most characters of each word and of each group member of a command
+/// binding.
+pub const MAX_COMMAND_ARG_CHARS: usize = max_arg_chars!();
 /// The most characters of a literal `cwd`.
-pub(crate) const MAX_CWD_CHARS: usize = 1024;
+pub const MAX_COMMAND_CWD_CHARS: usize = 1024;
 /// The exit codes a command binding may give the meaning "refused": any
 /// but 0, which is success.
 const REFUSED_EXIT_CODES: RangeInclusive<i32> = 1..=255;
@@ -631,7 +632,7 @@ const INPUT_TWICE: &str = "its key is declared twice";
 const INPUT_REF: &str = "an input cannot be a ref";
 const VALUES_ONLY_ENUM: &str = "only an enum input may list values";
 const ENUM_NEEDS_VALUES: &str = "an enum input must list its values";
-const TOO_MANY_VALUES: &str = concat!("it lists more than ", max_input_values!(), " values");
+const TOO_MANY_VALUES: &str = concat!("it lists more than ", max_enum_values!(), " values");
 const VALUE_TWICE: &str = "it lists a value twice";
 const NO_TONE_OR_CATEGORY: &str = "an input's value takes neither a tone nor a category";
 const MULTILINE_ONLY_TEXT: &str = "only a text input may be multiline";
@@ -742,7 +743,7 @@ fn check_input_decls(a: &ActionDecl, m: &Manifest) -> Result<(), ManifestError> 
         if i.values.is_empty() && i.ty == FieldType::Enum {
             return Err(bad(ENUM_NEEDS_VALUES));
         }
-        if i.values.len() > MAX_INPUT_VALUES {
+        if i.values.len() > MAX_ENUM_VALUES {
             return Err(bad(TOO_MANY_VALUES));
         }
         let mut values = HashSet::new();
@@ -792,7 +793,7 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
             CommandArg::Group(members) => members.len(),
         })
         .sum();
-    if handed > MAX_ARGS {
+    if handed > MAX_COMMAND_ARGS {
         return Err(bad_args(TOO_MANY_ARGS));
     }
     for arg in &c.args {
@@ -805,7 +806,7 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
         };
         for word in words {
             let chars = word.chars().count();
-            if !(1..=MAX_ARG_CHARS).contains(&chars) || word.chars().any(hidden) {
+            if !(1..=MAX_COMMAND_ARG_CHARS).contains(&chars) || word.chars().any(hidden) {
                 return Err(bad_args(BAD_WORD));
             }
             if word.contains(['{', '}']) {
@@ -819,7 +820,7 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
             Some(p) => check_placeholder(p, a, m).is_ok(),
             None => {
                 is_absolute(cwd)
-                    && cwd.chars().count() <= MAX_CWD_CHARS
+                    && cwd.chars().count() <= MAX_COMMAND_CWD_CHARS
                     && !cwd.contains(['{', '}'])
                     && !cwd.chars().any(hidden)
             }
@@ -925,7 +926,7 @@ mod tests {
             ),
             (
                 ManifestError::BadActionCwd { action: action() },
-                format!("at most {MAX_CWD_CHARS} characters"),
+                format!("at most {MAX_COMMAND_CWD_CHARS} characters"),
                 None,
             ),
             (

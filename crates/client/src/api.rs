@@ -1000,6 +1000,7 @@ impl Client {
             ("state", filter.state.map(RunState::name)),
             ("plugin", filter.plugin.as_deref()),
             ("action", filter.action.as_deref()),
+            ("resource", filter.resource.as_deref()),
             ("target", filter.target.as_deref()),
             ("batch", batch.as_deref()),
             ("approved", approved),

@@ -19,5 +19,6 @@ CREATE TABLE action_runs (
 CREATE INDEX action_runs_order  ON action_runs (proposed_at, id);
 CREATE INDEX action_runs_open   ON action_runs (open, proposed_at);
 CREATE INDEX action_runs_plugin ON action_runs (plugin_id, proposed_at);
-CREATE INDEX action_runs_target ON action_runs (plugin_id, action, target);
+CREATE INDEX action_runs_record ON action_runs (plugin_id, resource, target, proposed_at);
+CREATE INDEX action_runs_state  ON action_runs (state, proposed_at);
 CREATE INDEX action_runs_batch  ON action_runs (batch_id);

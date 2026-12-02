@@ -138,28 +138,30 @@ fn left_in_flight(run: &ActionRun) -> bool {
 /// before is left. Once the manager begins to stop, no further run is
 /// cancelled. A run approved and waiting for a place, and a conflict that
 /// awaits no decision, are never expired.
+///
+/// It reads only the ids of the runs that can have expired: the open runs
+/// that await a decision and were proposed 24 hours ago or earlier, which
+/// holds every expired one, since a conflict's wait began no earlier than
+/// its proposal. No run is read whole but those.
 pub(in crate::plugins::manager) async fn sweep(inner: &Inner) {
-    let open = match inner.store.open_action_runs().await {
-        Ok(open) => open,
+    let by = inner.now() - TimeDelta::seconds(DECISION_WAIT_SECS);
+    let waiting = match inner.store.action_runs_awaiting_since(by).await {
+        Ok(waiting) => waiting,
         Err(e) => {
             tracing::error!("the open action runs could not be read, so none was expired: {e}");
             return;
         }
     };
-    for found in open {
+    for id in waiting {
         if inner.stopping.load(Ordering::SeqCst) {
             return;
         }
-        if !expired(&found.run, inner.now()) {
-            continue;
-        }
         let _one_change = inner.actions.transitions.lock().await;
-        let mut record = match inner.store.action_run(found.run.id).await {
+        let mut record = match inner.store.action_run(id).await {
             Ok(Some(record)) => record,
             Ok(None) => continue,
             Err(e) => {
-                let run = &found.run;
-                tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run could not be read, so it was not expired: {e}");
+                tracing::error!(run_id = %id, "an action run could not be read, so it was not expired: {e}");
                 continue;
             }
         };

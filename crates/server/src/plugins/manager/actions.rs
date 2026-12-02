@@ -40,7 +40,7 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use smithagents_core::action::{
     ActionBatch, ActionRun, Actor, RunApproval, RunFilter, RunPlan, RunState, RunStep, RunTarget,
-    StartRunsRequest, StepKind, MAX_LINE_CHARS,
+    StartRunsRequest, StepKind, MAX_HISTORY, MAX_LINE_CHARS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
@@ -58,8 +58,6 @@ use crate::store::{PlanToSend, RunRecord};
 const PLACES: usize = 4;
 /// Targets of one start planned at once.
 const PLANNED_AT_ONCE: usize = 4;
-/// A run's history: its first step and its last 63.
-const MAX_HISTORY: usize = 64;
 /// The most runs one batch has: a selection's most records.
 const MAX_BATCH: u32 = smithagents_plugin_protocol::MAX_SELECTION as u32;
 

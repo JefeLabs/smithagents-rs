@@ -5,7 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS};
+use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_ENUM_VALUES};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
@@ -121,8 +121,6 @@ const MAX_FIELDS: usize = 64;
 /// each costs storage and an index.
 const MAX_SORTABLE: usize = 8;
 const MAX_FILTERABLE: usize = 8;
-/// The most values an enum field lists.
-const MAX_ENUM_VALUES: usize = 64;
 
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
 /// characters, and no [`hidden`](crate::text::hidden) character (which could
@@ -1007,7 +1005,7 @@ pub enum ManifestError {
     /// `why` is a fixed sentence that quotes nothing from the file.
     #[error("action {action:?}: [actions.command] args: {why}")]
     BadActionArgs { action: String, why: &'static str },
-    #[error("action {action:?}: [actions.command] cwd must be exactly one placeholder the action can fill, or a plain absolute path of at most {max} characters", max = actions::MAX_CWD_CHARS)]
+    #[error("action {action:?}: [actions.command] cwd must be exactly one placeholder the action can fill, or a plain absolute path of at most {max} characters", max = actions::MAX_COMMAND_CWD_CHARS)]
     BadActionCwd { action: String },
     #[error("action {action:?}: [actions.command] timeout_secs {secs} is outside 1 to {max}", max = actions::ACTION_TIMEOUT_SECS.end())]
     ActionTimeout { action: String, secs: u32 },

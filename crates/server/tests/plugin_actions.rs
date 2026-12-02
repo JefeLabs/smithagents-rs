@@ -4740,6 +4740,15 @@ async fn the_run_routes_answer_with_runs_and_their_refusals() {
         .read("/v1/action-runs?approved=false&plugin=fixture&action=checked-note&target=item-1")
         .await;
     assert_eq!(ids_of(&listed), [id]);
+    // A record is named whole: its plugin, its resource and its id.
+    let of_record = api
+        .read("/v1/action-runs?plugin=fixture&resource=items&target=item-1")
+        .await;
+    assert_eq!(ids_of(&of_record), [id]);
+    let of_another = api
+        .read("/v1/action-runs?plugin=fixture&resource=other&target=item-1")
+        .await;
+    assert!(ids_of(&of_another).is_empty(), "{of_another}");
     assert!(listed[0].get("inputs").is_none(), "{listed}");
     // Its event is the run without its inputs.
     let announced = fx.announced();
@@ -5096,6 +5105,22 @@ async fn each_refusal_of_the_run_routes_is_its_code_and_sentence_quoting_nothing
             format!("/v1/action-runs?plugin=fixture&plugin={SENT}"),
             None,
             (400, "bad_request", "a key of the query is given twice"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?resource=items&resource={SENT}"),
+            None,
+            (400, "bad_request", "a key of the query is given twice"),
+        ),
+        (
+            get.clone(),
+            format!("/v1/action-runs?resource={long}"),
+            None,
+            (
+                400,
+                "bad_request",
+                "a value of the query is longer than 4 KiB",
+            ),
         ),
     ];
     for (method, uri, body, want) in cases {

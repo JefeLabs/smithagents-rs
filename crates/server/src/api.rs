@@ -1080,7 +1080,8 @@ async fn cancel_action_batch(
 }
 
 /// The runs' listing query, read by hand: `state`, `plugin`, `action`,
-/// `target`, `batch`, `approved`, `before` and `limit`, each at most once;
+/// `resource`, `target`, `batch`, `approved`, `before` and `limit`, each at
+/// most once;
 /// a key it does not know is passed over, as every route passes one over.
 /// Every value, decoded, is at most [`MAX_RUNS_QUERY_VALUE_BYTES`]. Each
 /// refusal is a fixed sentence: an unknown `state`, an `approved` other
@@ -1120,6 +1121,7 @@ fn run_filter(uri: &Uri) -> Result<RunFilter, ApiError> {
             }
             "plugin" => once(&mut filter.plugin, value)?,
             "action" => once(&mut filter.action, value)?,
+            "resource" => once(&mut filter.resource, value)?,
             "target" => once(&mut filter.target, value)?,
             "batch" => once(&mut filter.batch, path_id(&value, "action batch")?)?,
             "approved" => {

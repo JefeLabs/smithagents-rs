@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use smithagents_core::action::{
     Credential, PlannedRequest, RequestBody, RunPlan, StartRunsRequest,
-    MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS, MAX_TARGET_ID_BYTES,
+    MAX_CREDENTIAL_HEADER_BYTES, MAX_LINE_CHARS, MAX_SHOWN_BODY_BYTES, MAX_TARGET_ID_BYTES,
 };
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose, HostServices, PlannedTarget};
@@ -24,9 +24,6 @@ use super::super::{clean_message, Inner, Managed, ManagerError};
 use super::{command, NothingDone};
 use crate::plugins::settings;
 use crate::store::PlanToSend;
-
-/// A body is shown as at most its first 8 KiB.
-const MAX_SHOWN_BODY_BYTES: usize = 8 * 1024;
 
 const ONE_RECORD: &str = "this action applies to one record";
 const SELECTION: &str = "this action applies to 1 to 50 records";

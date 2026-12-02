@@ -45,6 +45,30 @@ pub const MAX_CREDENTIAL_HEADER_BYTES: usize = 256;
 /// line: the bound the daemon cuts a message to, and the store keeps.
 pub const MAX_MESSAGE_BYTES: usize = 1024;
 
+/// The most arguments of a command line, as an action declares them (each
+/// word, and each member of a group): the contract's own bound.
+pub const MAX_COMMAND_ARGS: usize = smithagents_plugin_protocol::MAX_COMMAND_ARGS;
+
+/// Each argument of a command line is shown as one line of at most this
+/// many characters: the most an argument written in a manifest holds.
+pub const MAX_SHOWN_ARG_CHARS: usize = smithagents_plugin_protocol::MAX_COMMAND_ARG_CHARS;
+
+/// A command's directory is shown as one line of at most this many
+/// characters: the most a directory written in a manifest holds.
+pub const MAX_SHOWN_CWD_CHARS: usize = smithagents_plugin_protocol::MAX_COMMAND_CWD_CHARS;
+
+/// A request's body is shown as the text of its first 8 KiB. Each byte
+/// reads as at most one character (a byte that is not UTF-8 as U+FFFD), so
+/// what is shown holds at most this many characters too.
+pub const MAX_SHOWN_BODY_BYTES: usize = 8 * 1024;
+
+/// The most steps of a run's history: its first step and its last 63.
+pub const MAX_HISTORY: usize = 64;
+
+/// The most bytes of a run's inputs together, as compact JSON: the
+/// contract's own bound.
+pub const MAX_INPUTS_BYTES: usize = smithagents_plugin_protocol::MAX_INPUTS_BYTES;
+
 /// The size of a command line in bytes, as [`MAX_COMMAND_LINE_BYTES`]
 /// bounds it: the bytes of every argument summed, each whole. No separator
 /// between them is counted, and the program is not counted.
@@ -382,6 +406,9 @@ pub struct RunFilter {
     pub state: Option<RunState>,
     pub plugin: Option<String>,
     pub action: Option<String>,
+    /// The resource a `target` belongs to: a record is named by its
+    /// plugin, its resource and its id together.
+    pub resource: Option<String>,
     /// A record's id.
     pub target: Option<String>,
     pub batch: Option<ActionBatchId>,
@@ -620,6 +647,7 @@ mod tests {
                 state: None,
                 plugin: None,
                 action: None,
+                resource: None,
                 target: None,
                 batch: None,
                 approved: None,

@@ -177,6 +177,20 @@ async fn a_wasm_plugins_action_is_proposed_approved_and_stopped_before_any_conne
             .collect::<Vec<_>>(),
         [(run.id, true)]
     );
+    // A record is named whole: its plugin, its resource and its id.
+    let record = |resource: &str| RunFilter {
+        plugin: Some("fixture-wasm".into()),
+        resource: Some(resource.into()),
+        target: run.target.as_ref().map(|target| target.id.clone()),
+        ..RunFilter::default()
+    };
+    let of_record = client.action_runs(&record("items")).await.unwrap();
+    assert_eq!(of_record.iter().map(|r| r.id).collect::<Vec<_>>(), [run.id]);
+    assert!(client
+        .action_runs(&record("no-such-resource"))
+        .await
+        .unwrap()
+        .is_empty());
 
     // Another digest approves nothing; the one shown does.
     let other = client
