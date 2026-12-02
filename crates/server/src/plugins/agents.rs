@@ -78,6 +78,8 @@ pub(crate) fn default_finder() -> CommandFinder {
         CommandFinder::default(),
         std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
     );
+    let finder =
+        super::guard_command_plugin_lookup(finder, std::env::var_os(NO_PROGRAM_LOOKUP).as_deref());
     guard_mise_lookup(finder, std::env::var_os(NO_MISE_INSTALL).as_deref())
 }
 
