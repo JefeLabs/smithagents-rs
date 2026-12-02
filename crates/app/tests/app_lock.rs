@@ -20,10 +20,12 @@ fn a_second_lock_on_one_home_is_refused_until_the_first_is_dropped() {
     let first = AppLock::take(home);
     assert!(matches!(first, AppLock::Mine(_)), "{first:?}");
     assert!(!first.list_read_only());
+    assert!(!first.unavailable());
 
     let second = AppLock::take(home);
     assert!(matches!(second, AppLock::Elsewhere), "{second:?}");
     assert!(second.list_read_only());
+    assert!(!second.unavailable());
 
     drop(first);
     let third = AppLock::take(home);
@@ -62,4 +64,5 @@ fn a_lock_that_cannot_be_taken_guards_nothing_and_refuses_nothing() {
 
     assert!(matches!(lock, AppLock::Unavailable), "{lock:?}");
     assert!(!lock.list_read_only());
+    assert!(lock.unavailable(), "it holds no lock: it changes no daemon");
 }

@@ -397,12 +397,15 @@ impl SshRuntime {
     /// - the user before that `@` exactly, and a destination with none
     ///   matches any user: the user SSH takes by itself is not known here;
     /// - the SSH port, none being 22;
-    /// - the folder without the `/` at its end (never down to nothing),
-    ///   a leading `$HOME/` read as `~/`.
+    /// - the folder without the `/` at its end (never down to nothing).
     ///
-    /// It does not read the SSH configuration: a Host named there and the
-    /// machine it stands for do not match. [`SshRuntime::same_place_and_folder`]
-    /// stays the comparison of what was typed.
+    /// Two limits, where one daemon's place does not match itself: it does
+    /// not read the SSH configuration, so a Host named there and the
+    /// machine it stands for do not match; and it does not know where `~`
+    /// is on that machine, so `~/.smithagents` and the same folder written
+    /// as an absolute path (`/home/<user>/.smithagents`) do not match.
+    /// [`SshRuntime::same_place_and_folder`] stays the comparison of what
+    /// was typed.
     pub fn may_be_the_same_daemon(&self, other: &SshRuntime) -> bool {
         fn user_and_host(destination: &str) -> (Option<&str>, &str) {
             let (user, host) = match destination.rsplit_once('@') {
@@ -411,12 +414,12 @@ impl SshRuntime {
             };
             (user, host.strip_suffix('.').unwrap_or(host))
         }
-        fn folder(home: &str) -> String {
+        fn folder(home: &str) -> &str {
             let trimmed = home.trim_end_matches('/');
-            let folder = if trimmed.is_empty() { "/" } else { trimmed };
-            match folder.strip_prefix("$HOME/") {
-                Some(rest) => format!("~/{rest}"),
-                None => folder.to_owned(),
+            if trimmed.is_empty() {
+                "/"
+            } else {
+                trimmed
             }
         }
         let (user, host) = user_and_host(self.destination.as_str());

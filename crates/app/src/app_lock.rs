@@ -72,6 +72,15 @@ impl AppLock {
     pub fn list_read_only(&self) -> bool {
         matches!(self, Self::Elsewhere)
     }
+
+    /// Whether the lock could not be taken for another reason than another
+    /// process holding it: this process holds no lock, and nothing tells
+    /// whether another one works on the same app home. It still saves the
+    /// list, as before there was a lock, but changes no daemon on another
+    /// machine ([`AppRoot::lock_unavailable`](crate::app_root::AppRoot::lock_unavailable)).
+    pub fn unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
 }
 
 fn open_lock_file(app_home: &Path, path: &Path) -> io::Result<File> {

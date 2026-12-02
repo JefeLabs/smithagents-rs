@@ -985,6 +985,24 @@ impl AppRoot {
         self.list.set_last_opened(id);
         let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
 
+        self.replace_shell(&workspace, window, cx);
+        self.open_id = workspace.id;
+        if let Some(text) = status {
+            say_lasting(&self.shell, text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shuts the current shell down, takes its notifications off the window
+    /// and builds the shell of `workspace` in its place, with its card: what
+    /// a switch ([`AppRoot::open_workspace`]) and opening the open Workspace
+    /// again ([`AppRoot::reopen`]) share.
+    fn replace_shell(
+        &mut self,
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
         // Only the shells push notifications.
@@ -995,15 +1013,10 @@ impl AppRoot {
             &mut self.shells,
             &self.engine,
             &self.app_home,
-            &workspace,
+            workspace,
             window,
             cx,
         );
-        self.open_id = workspace.id;
-        if let Some(text) = status {
-            say_lasting(&self.shell, text, cx);
-        }
-        cx.notify();
     }
 
     /// Shuts the shell down (its tabs close on the engine), then the engine,

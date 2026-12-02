@@ -52,7 +52,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Context, Task, Window};
 use smithagents_client::remote::{
     run_install, Asked, DaemonFound, InstallEvent, InstallKind, MachineCheck, RemoteError, Step,
@@ -61,12 +60,12 @@ use smithagents_client::remote::{
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::sync::mpsc;
 
-use super::{build_shell, say_lasting, AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
+use super::{say_lasting, AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
 use crate::check_vm::{
     check_sections, check_title, no_answer_sections, CheckState, CheckTarget, ONE_OPERATION_TEXT,
 };
 use crate::install_vm::{
-    held_text, steps_vm, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT,
+    held_text, steps_vm, QuestionContext, StepsContext, StepsVm, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT,
 };
 use crate::link::logged_remote_error;
 use crate::views::workspaces::Busy;
@@ -104,6 +103,9 @@ pub(super) struct Runs {
     /// The open Workspace whose link the run under way holds off, until
     /// [`AppRoot::reconnect`] takes it.
     held: Option<Held>,
+    /// The app home's lock could not be taken, for another reason than
+    /// another process holding it ([`AppRoot::lock_unavailable`]).
+    unlocked: bool,
 }
 
 impl Runs {
@@ -419,10 +421,12 @@ impl AppRoot {
 
     /// What the page disables things by, as it is now: whether an
     /// operation runs; the Workspaces whose runtime may reach the daemon
-    /// the steps under way change, as the list is now; and whether this app
-    /// process does not hold the app home's lock (the store is read-only
-    /// for that reason and no other: a list that could not be read is held,
-    /// not read-only).
+    /// the steps under way change, as the list is now; and why this app
+    /// process holds no lock on the app home, when it holds none: another
+    /// process holds it (the store is read-only then, and for no other
+    /// reason: a list that could not be read is held, not read-only), or
+    /// the lock could not be taken at all ([`AppRoot::lock_unavailable`];
+    /// the store saves the list all the same).
     pub(super) fn busy(&self) -> Busy {
         let held = match &self.runs.steps {
             Some(run) => self
@@ -438,6 +442,34 @@ impl AppRoot {
             running: self.runs.running(),
             held,
             runs_elsewhere: self.store.is_read_only(),
+            unlocked: self.runs.unlocked,
+        }
+    }
+
+    /// This app process could not take the app home's lock, for another
+    /// reason than another process holding it (`AppLock::Unavailable`: a
+    /// file system without locks, a lock file that cannot be opened). It
+    /// holds no lock, so from now on it asks no question for, and runs, no
+    /// upgrade, reinstall or restart ([`UNLOCKED_TEXT`]): another window
+    /// could be changing the same daemon. Its check still runs, and the
+    /// list is saved as before. `run` says it once, as the root is built.
+    pub fn lock_unavailable(&mut self, cx: &mut Context<Self>) {
+        tracing::info!("the app home's lock could not be taken: no steps run in this window");
+        self.runs.unlocked = true;
+        let busy = self.busy();
+        self.page.update(cx, |page, cx| page.set_busy(busy, cx));
+    }
+
+    /// Why this app process changes no daemon, when it holds no lock on
+    /// the app home: [`RUNS_ELSEWHERE_TEXT`] when another process holds it,
+    /// [`UNLOCKED_TEXT`] when it could not be taken at all.
+    fn no_lock(&self) -> Option<&'static str> {
+        if self.store.is_read_only() {
+            Some(RUNS_ELSEWHERE_TEXT)
+        } else if self.runs.unlocked {
+            Some(UNLOCKED_TEXT)
+        } else {
+            None
         }
     }
 
@@ -485,7 +517,8 @@ impl AppRoot {
     /// chain said (`unanswered`, `runs_now`); what the run would hold of
     /// this window and the record of the last check are read here, now.
     /// Refused, nothing asked of anyone: an operation runs
-    /// ([`ONE_OPERATION_TEXT`]); no app home lock ([`RUNS_ELSEWHERE_TEXT`]);
+    /// ([`ONE_OPERATION_TEXT`]); no app home lock ([`RUNS_ELSEWHERE_TEXT`],
+    /// or [`UNLOCKED_TEXT`] when it could not be taken at all);
     /// a Workspace or a runtime no longer listed. A runtime that is not on
     /// another machine is asked nothing, without a word.
     fn ask_question(
@@ -501,9 +534,9 @@ impl AppRoot {
             tracing::info!("not asking about a daemon: another operation runs");
             return Err(ONE_OPERATION_TEXT.to_owned());
         }
-        if self.store.is_read_only() {
-            tracing::info!("not asking about a daemon: another app process holds the app home");
-            return Err(RUNS_ELSEWHERE_TEXT.to_owned());
+        if let Some(why) = self.no_lock() {
+            tracing::info!("not asking about a daemon: this app process holds no app home lock");
+            return Err(why.to_owned());
         }
         let Some(of) = self.check_of(&listed(workspace, runtime))? else {
             tracing::debug!("not asking about a daemon: not a runtime on another machine");
@@ -604,8 +637,10 @@ impl AppRoot {
     /// ([`asked`](crate::install_vm::asked) of its context), which the page
     /// carries in its event: the run is asked with it and nothing else. An
     /// end with `RunsThere` (a daemon runs there after a question that said
-    /// none did) asks again too, with a question that says so. Also
-    /// refused: once the root has shut down. "The same machine and folder"
+    /// none did) asks again too, with a question that says so. "No app
+    /// home lock" is a process that does not hold it: another holds it
+    /// (RUNS_ELSEWHERE_TEXT), or it could not be taken at all
+    /// ([`UNLOCKED_TEXT`]). Also refused: once the root has shut down. "The same machine and folder"
     /// is [`SshRuntime::may_be_the_same_daemon`]. The record of the last
     /// check of this runtime goes as the run begins. The steps have no
     /// "Connect" row yet.
@@ -649,18 +684,20 @@ impl AppRoot {
             tracing::info!("not running steps: another operation runs");
             return Err(ONE_OPERATION_TEXT.to_owned());
         }
-        if self.store.is_read_only() {
-            tracing::info!("not running steps: another app process holds the app home");
-            return Err(RUNS_ELSEWHERE_TEXT.to_owned());
+        if let Some(why) = self.no_lock() {
+            tracing::info!("not running steps: this app process holds no app home lock");
+            return Err(why.to_owned());
         }
         let Some(of) = self.check_of(&listed(workspace, runtime))? else {
             tracing::debug!("not running steps: not a runtime on another machine");
             return Err(NOT_ANOTHER_MACHINE_TEXT.to_owned());
         };
-        if self.runner.is_none() {
+        // Borrowed to where the work is run: nothing between takes the
+        // root as a whole.
+        let Some(runner) = self.runner.as_ref() else {
             tracing::debug!("not running steps: the root has shut down");
             return Err(SHUT_DOWN_TEXT.to_owned());
-        }
+        };
         tracing::info!(workspace = %workspace, runtime = %runtime, ?kind,
             "running steps on a runtime's machine");
         // What the last check found is no longer known to hold.
@@ -702,12 +739,8 @@ impl AppRoot {
                 run_install(remote.as_ref(), kind, &bundles, &expected, asked, &events).await;
             let _ = tell.send(StepsNews::Done(Box::new(result)));
         };
-        // Not awaited: the news say how it ends. A work that is never run
-        // (no runner) is dropped here, which closes its channel: the run
-        // then ends without an answer, and its hold with it.
-        if let Some(runner) = self.runner.as_ref() {
-            drop(runner.run(Box::pin(work)));
-        }
+        // Not awaited: the news say how it ends.
+        drop(runner.run(Box::pin(work)));
         let news = cx.spawn_in(window, async move |root, cx| {
             let mut done = None;
             while let Some(first) = news.recv().await {
@@ -859,17 +892,7 @@ impl AppRoot {
             return;
         };
         tracing::info!(workspace = %workspace.id, "opening the Workspace again");
-        self.shell
-            .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
-        window.clear_notifications(cx);
-        (self.shell, self.card) = build_shell(
-            &mut self.shells,
-            &self.engine,
-            &self.app_home,
-            &workspace,
-            window,
-            cx,
-        );
+        self.replace_shell(&workspace, window, cx);
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }

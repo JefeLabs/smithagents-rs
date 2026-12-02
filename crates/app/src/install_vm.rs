@@ -62,6 +62,13 @@ pub const CANCELLED_TEXT: &str = "Cancelled.";
 /// lock (S21).
 pub const RUNS_ELSEWHERE_TEXT: &str = "SmithAgents is already open on this computer. Install, \
                                        upgrade, reinstall and restart in the window opened first.";
+/// Over the run items of an app process that could not take the app home's
+/// lock for another reason than another process holding it (a file system
+/// without locks, a lock file that cannot be opened): it holds no lock
+/// either.
+pub const UNLOCKED_TEXT: &str = "This window could not lock SmithAgents' folder on this computer, \
+                                 so it does not install, upgrade, reinstall or restart: another \
+                                 window could be changing the same daemon.";
 /// The Copy row's done text when this app's daemon was there already.
 pub const ALREADY_INSTALLED_TEXT: &str = "Already installed";
 /// The Connect row's text when the shell it followed went (S20).

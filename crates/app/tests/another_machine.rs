@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
-use smithagents_app::install_vm::RUNS_ELSEWHERE_TEXT;
+use smithagents_app::install_vm::{RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::ShellOptions;
@@ -2464,4 +2464,126 @@ fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mu
     );
     assert_eq!(label(cx, window, STATUS_MESSAGE_ID), STOPPED);
     assert_eq!(scripted.asked(), []);
+}
+
+/// An app process whose lock on the app home could not be taken (a file
+/// system without locks, say) holds no lock: it changes no daemon, under a
+/// sentence of its own, and still checks a machine.
+#[gpui_kit::test]
+fn a_window_that_could_not_lock_the_app_home_runs_no_steps(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(DaemonFound::Missing, None)));
+    // The list is not read-only: only the lock is missing.
+    let (window, root) = open(cx, &home, machines_list(Value::Null), &scripted);
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
+    press(cx, window, "escape");
+    root.update(cx, |root, cx| root.lock_unavailable(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        UNLOCKED_TEXT,
+        "This window could not lock SmithAgents' folder on this computer, so it does not \
+         install, upgrade, reinstall or restart: another window could be changing the same \
+         daemon."
+    );
+
+    // The three items that change a machine are disabled, under the line
+    // that says why; the check is not.
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Edit…",
+            "Check the machine",
+            UNLOCKED_TEXT,
+            "Upgrade…",
+            "Restart daemon…",
+            "Reinstall daemon…"
+        ]
+    );
+    for item in ["Upgrade…", "Restart daemon…", "Reinstall daemon…"] {
+        choose_in_menu(cx, window, item);
+        assert!(
+            drawn(cx, window, "popup-menu"),
+            "a disabled item does nothing"
+        );
+        assert!(!dialog_open(cx, window));
+    }
+    press(cx, window, "escape");
+
+    // The root refuses the run and the question, and asks nothing.
+    for kind in [
+        InstallKind::Upgrade,
+        InstallKind::Restart,
+        InstallKind::Reinstall,
+    ] {
+        assert_eq!(
+            run_steps(cx, window, &root, &studio(), kind),
+            Err(UNLOCKED_TEXT.into())
+        );
+    }
+    emit_ask(cx, &root, &studio(), InstallKind::Upgrade);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(label(cx, window, OPERATION_ERROR_ID), UNLOCKED_TEXT);
+    assert!(!drawn(cx, window, STEPS_ID));
+    assert_eq!(scripted.asked(), []);
+
+    // Its Check the machine still runs, and the list is still saved.
+    choose(cx, window, &studio(), "Check the machine");
+    until_checked(cx, window);
+    assert_eq!(scripted.asked(), [Asked::CheckMachine]);
+    move_studio_to(cx, &root, "dev@other.example");
+}
+
+/// A run that holds the open Workspace's link, and whose work panics (the
+/// scripted machine has no answer for the stop): the steps say that it
+/// ended without an answer, and the held Workspace is opened again.
+#[gpui_kit::test]
+fn a_held_run_whose_work_panics_still_reopens_the_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = machine(Ok(machine_check(
+        DaemonFound::Found(this()),
+        Some(a_daemon_running()),
+    )));
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let list = machines_list(json!(STUDIO));
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    until(cx, "the link asks", |_| {
+        link_remote.times(Asked::Check) >= 2
+    });
+
+    let check = scripted.hold(Asked::CheckMachine);
+    choose(cx, window, &studio(), "Restart daemon…");
+    confirm(cx, window);
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_none()));
+    let held = current_shell(cx, &root);
+    let before = link_remote.times(Asked::Check);
+    check();
+    until(cx, "the Workspace reopened", |cx| {
+        current_shell(cx, &root) != held
+    });
+    assert_eq!(
+        scripted.asked(),
+        [Asked::CheckMachine, Asked::AskRunning, Asked::Stop]
+    );
+    assert!(ended(cx, window));
+    assert_eq!(
+        row_names(cx, window)[2],
+        "Start the daemon: failed, The steps on build box ended without an answer."
+    );
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.link().is_some()));
+    until(cx, "the new link asks", |_| {
+        link_remote.times(Asked::Check) > before
+    });
+    assert!(!dialog_open(cx, window));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), MENU);
 }

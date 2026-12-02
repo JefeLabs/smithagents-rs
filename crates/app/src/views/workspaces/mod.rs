@@ -39,7 +39,9 @@
 //! is disabled on the card of every Workspace whose runtime may reach the
 //! same daemon ([`Busy::held`]). In an app process that does not hold the
 //! app home's lock, the three items that change a machine are disabled
-//! under [`RUNS_ELSEWHERE_TEXT`] ([`Busy::runs_elsewhere`]). Why the root
+//! under [`RUNS_ELSEWHERE_TEXT`] when another process holds it
+//! ([`Busy::runs_elsewhere`]), and under [`UNLOCKED_TEXT`] when it could not
+//! be taken at all ([`Busy::unlocked`]). Why the root
 //! refused an operation shows above the cards
 //! ([`WorkspacesPage::operation_failed`]).
 //!
@@ -98,7 +100,7 @@ use gpui_kit::{
 use crate::check_vm::{CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT};
 use crate::install_vm::{
     asked, confirm_texts, QuestionContext, StepsVm, REINSTALL_LABEL, RESTART_LABEL,
-    RUNS_ELSEWHERE_TEXT, UPGRADE_LABEL,
+    RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT, UPGRADE_LABEL,
 };
 use crate::views::pane_heading;
 use crate::views::question::{self, Question};
@@ -245,6 +247,10 @@ pub struct Busy {
     pub running: bool,
     pub held: Vec<WorkspaceId>,
     pub runs_elsewhere: bool,
+    /// This app process could not take the app home's lock, for another
+    /// reason than another process holding it: it holds none, so it runs
+    /// nothing that changes a machine either.
+    pub unlocked: bool,
 }
 
 /// The room kept around a part of the form scrolled into view.
@@ -497,8 +503,7 @@ impl WorkspacesPage {
     /// Asks `confirm_texts(kind, .., context)`'s question for the runtime `runtime` of Workspace
     /// `workspace` as the cards last given hold it (`views::question::ask`: Cancel focused, Enter
     /// is Cancel, the confirm button the only way on), then says PageEvent::Steps with
-    /// `Unanswered::Proceed` when `context.unanswered`, else `Refuse`. A runtime no longer listed
-    /// asks nothing.
+    /// `asked(kind, &context)`. A runtime no longer listed asks nothing.
     ///
     /// The question's title, text and button are [`confirm_texts`]' and
     /// nothing else, and what [`PageEvent::Steps`] carries is [`asked`] of
@@ -809,10 +814,9 @@ impl WorkspacesPage {
         let note = runtime
             .note
             .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
-        let off = (self.busy.running, self.busy.runs_elsewhere);
         let menu = runtime
             .menu
-            .map(|_| runtime_menu_button(row, runtime, foreground, off, cx));
+            .map(|_| runtime_menu_button(row, runtime, foreground, &self.busy, cx));
         h_flex()
             .id(runtime_row_id(&row.id, runtime.index))
             .test_support()
@@ -904,17 +908,18 @@ fn workspace_menu_items(
 
 /// The button that opens the menu of `runtime`, of `row`'s Workspace, whose
 /// `Edit…` opens the runtime's Edit form after the menu has closed;
-/// `off` whether an operation runs, and whether another app process holds
-/// the app home.
+/// `busy` what the root runs, and whether this app process holds the app
+/// home's lock.
 fn runtime_menu_button(
     row: &WorkspaceRowVm,
     runtime: &RuntimeRowVm,
     foreground: Hsla,
-    off: (bool, bool),
+    busy: &Busy,
     cx: &Context<WorkspacesPage>,
 ) -> impl IntoElement {
     let page = cx.entity().downgrade();
     let (workspace, runtime) = (row.id.clone(), runtime.clone());
+    let busy = busy.clone();
     Button::new(runtime_menu_id(&workspace, runtime.index))
         .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
         .ghost()
@@ -922,27 +927,29 @@ fn runtime_menu_button(
         .accessibility_label(runtime_menu_label(&runtime.shown, &row.name))
         // At the row's right end: the menu opens to the left.
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            runtime_menu_items(menu, &workspace, &runtime, off, &page)
+            runtime_menu_items(menu, &workspace, &runtime, &busy, &page)
         })
 }
 
 /// `runtime`'s menu: the line that says why its item is disabled, when it
 /// is, then `Edit…` as [`RuntimeRowVm::menu`] has it. For a runtime on
-/// another machine, after a separator: while an operation runs (`running`)
-/// the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
+/// another machine, after a separator: while an operation runs
+/// (`busy.running`) the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
 /// it, which shows the check in the panel and gives it the focus once the
 /// menu has closed; then `Upgrade…`, `Restart daemon…` and `Reinstall
 /// daemon…`, each of which says [`PageEvent::Ask`] once the menu has
 /// closed, disabled while an operation runs, and, in an app process that
-/// does not hold the app home's lock (`elsewhere`), disabled under the line
-/// [`RUNS_ELSEWHERE_TEXT`], which follows `Check the machine`.
+/// does not hold the app home's lock, disabled under a line that follows
+/// `Check the machine`: [`RUNS_ELSEWHERE_TEXT`] when another process holds
+/// it, [`UNLOCKED_TEXT`] when it could not be taken at all.
 fn runtime_menu_items(
     mut menu: PopupMenu,
     workspace: &WorkspaceId,
     runtime: &RuntimeRowVm,
-    (running, elsewhere): (bool, bool),
+    busy: &Busy,
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
+    let running = busy.running;
     let Some(items) = runtime.menu else {
         return menu;
     };
@@ -991,8 +998,13 @@ fn runtime_menu_items(
             });
         },
     ));
-    if elsewhere {
-        menu = menu.label(RUNS_ELSEWHERE_TEXT);
+    let no_lock = match (busy.runs_elsewhere, busy.unlocked) {
+        (true, _) => Some(RUNS_ELSEWHERE_TEXT),
+        (false, true) => Some(UNLOCKED_TEXT),
+        (false, false) => None,
+    };
+    if let Some(why) = no_lock {
+        menu = menu.label(why);
     }
     let (page, workspace) = asks;
     for (label, kind) in [
@@ -1003,7 +1015,7 @@ fn runtime_menu_items(
         let (page, workspace, id) = (page.clone(), workspace.clone(), id.clone());
         menu = menu.item(
             PopupMenuItem::new(label)
-                .disabled(running || elsewhere)
+                .disabled(running || no_lock.is_some())
                 .on_click(move |_, window, cx| {
                     let (page, workspace, id) = (page.clone(), workspace.clone(), id.clone());
                     // Once the menu has closed and handed the focus back:

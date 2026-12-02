@@ -194,6 +194,7 @@ pub fn run(
     // Held to the end of `run`, which is the end of the process.
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
+    let lock_unavailable = app_lock.unavailable();
     // The one read of it.
     let daemons_dir_env = std::env::var_os(DAEMONS_DIR_ENV);
     gpui_kit::application()
@@ -209,9 +210,13 @@ pub fn run(
             quit_on_termination_signals(cx);
             // The shell applies the saved theme as it opens, before the first
             // frame (the Kit's forced light default never paints).
-            if let Err(e) =
-                open_main_window(app, list_read_only, daemons_dir_env, Box::new(tab_host), cx)
-            {
+            if let Err(e) = open_main_window(
+                app,
+                (list_read_only, lock_unavailable),
+                daemons_dir_env,
+                Box::new(tab_host),
+                cx,
+            ) {
                 eprintln!("smithagents: cannot open the main window: {e:#}");
                 std::process::exit(1);
             }
@@ -226,7 +231,7 @@ pub fn run(
 
 fn open_main_window(
     app: AppConfig,
-    list_read_only: bool,
+    (list_read_only, lock_unavailable): (bool, bool),
     daemons_dir_env: Option<OsString>,
     tab_host: TabHostFactory,
     cx: &mut App,
@@ -269,7 +274,7 @@ fn open_main_window(
     });
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| {
-            AppRoot::new(
+            let mut root = AppRoot::new(
                 AppRootOptions {
                     app_home,
                     tab_host: Some(tab_host),
@@ -279,7 +284,11 @@ fn open_main_window(
                 },
                 window,
                 cx,
-            )
+            );
+            if lock_unavailable {
+                root.lock_unavailable(cx);
+            }
+            root
         })
     })?;
     Ok(())
