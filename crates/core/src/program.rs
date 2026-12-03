@@ -81,9 +81,9 @@ mod tests {
        "installable": true, "install_url": null,
        "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z"},
       {"program": "codex", "plugin_id": null, "name": "Codex", "command": null,
-       "state": "missing", "path": null, "version": null, "minimum": null,
+       "state": "unsupported", "path": null, "version": null, "minimum": null,
        "installable": false, "install_url": null,
-       "message": "a sentence", "checked_at": null}],
+       "message": "This daemon cannot run Codex yet.", "checked_at": null}],
      "git": {"state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
              "checked_at": "2026-11-29T10:00:00Z"}}"#;
 

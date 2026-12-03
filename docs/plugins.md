@@ -3079,8 +3079,8 @@ and its sign-in. An Install through the route
 [commands](#commands)), then runs `mise use --global claude` (or `agy`, or
 `codex`): mise's own name for the program, a native program that needs no
 Node.js. The route's `GET` names beforehand what it would install.
-Running an agent with agy or Codex, and choosing a new agent's program, are
-planned.
+Running an agent with agy or Codex, and choosing a program in the app, are
+planned; the API to choose a new agent's program is built.
 
 ## Host modes and discovery
 
@@ -4079,7 +4079,8 @@ Be aware before relying on these; they do not exist today.
   own, planned.
 - More agent providers: an agent provider fulfilled by a plugin's own code
   (it needs a newer contract) or from a third party (an installed plugin).
-- An agent run by agy or Codex, and choosing a new agent's program: planned.
+- An agent run by agy or Codex, and choosing a program in the app: planned
+  (the API to choose a new agent's program is built).
   Today every agent runs Claude Code (see
   [agent providers](#agent-providers) and
   [agent programs](agent-programs.md)).

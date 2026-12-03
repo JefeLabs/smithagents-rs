@@ -24,6 +24,7 @@ Contents: [what an agent's program is](#what-an-agents-program-is), [where a pro
 One case of a group-writable file is kept: the daemon's user owns it, that user is not root, others cannot write it, and its group is the user's own group, one whose id is the user's id (a private group, as a Linux gives: an npm that ran under a `umask` of `002` leaves its programs so). Only the ids are compared, never who is in the group. A group-writable file of root's (also for a daemon that runs as root), or in a group with another id, is refused: on macOS the group is `staff`, which every account of the Mac is in, so any of them could change the file, and an npm under a `umask` of `002` there is not found.
 
 - **The rule holds for every command the daemon runs**, not for `claude` alone: `gh`, a secrets provider's command (which runs with secrets), `node` and a placed mise too.
+- **The narrow case above is the daemon's.** The remote "Check the machine" runs its own script, which still refuses every group-writable file, so it can say a program is not found that the daemon there would run.
 - **A folder its group can write is kept** when root or the daemon's user owns it, so where the group is shared, a member of that group can replace what is in such a folder. The rule accepts that for a folder and not for a file.
 - **A refusal has no sentence.** The file is passed over and a later one in the lookup's order, if any, runs instead. With none, the program reads `not installed` although its file is there, and the sentence says nothing of the rule.
 - **Not found at all:** a `claude` that is a shell alias or function, or that is only in the `PATH` a login shell builds. A daemon that the app starts has the app's environment, whose `PATH` may lack what a login shell adds. It finds `claude` in mise's shims folder, in `/opt/homebrew/bin`, in `/usr/local/bin` or in `~/.local/bin` whatever its `PATH` is, so put or link the program in one of them (with the modes above), or start the daemon with a flag.
@@ -51,7 +52,7 @@ One case of a group-writable file is kept: the daemon's user owns it, that user 
 - **The minimum is its manifest's:** the `min_version` of the program's command, `2.1.331` for Claude Code (`0.151.0` for Codex, `1.5.18` for agy). The first version in the first line of `<command> --version` is compared with it. An older one does not run: a turn or a pass says `Claude Code 2.1.200 is older than 2.1.331, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults.` (the versions are the found one's and the minimum). A `claude` older than 2.1.331 ran before this build and does not now.
 - **A version that cannot be read** (no version in the first line, a check that takes more than 10 seconds, or one that prints more than 64 KiB) still runs, and the daemon logs once per run, at `warn`, `Claude Code did not say its version; SmithAgents runs it anyway.`, naming the program and its plugin and no path. A program's version line can change without notice, and that must never stop every agent.
 - **An answer is used for 60 seconds.** A program that is usable is used on an answer less than 60 seconds old. One is refused as missing or too old only on an answer less than 10 seconds old, and else it is checked again first, so a program installed by hand runs at the next message once the refusal is 10 seconds old, with no Check again. The consequences:
-  - a turn's start can wait for one `--version`, at most 10 seconds, whenever the last answer is 60 seconds old or more, and a `--version` that hangs costs every such start 10 seconds;
+  - a turn's start can wait for one `--version`, at most 10 seconds, whenever the last answer is 60 seconds old or more, and a `--version` that hangs costs one such start 10 seconds: the check that timed out is held as a version that cannot be read, which runs, so the next starts are not made to wait for 60 seconds;
   - a program removed inside the minute is still read as usable, so the turn fails when the daemon starts it: the agent's message is `Agent process failed: failed to spawn harness process: ` and the system's error, and a pass says `polish pass N could not start Claude Code; check that it is installed, then retry`.
 - **Codex's check** is given `CODEX_HOME=/dev/null/codex`, a folder nothing can make, so that asking Codex its version writes nothing under the home. It is a setting of the check alone: a run of Codex is never given it, and neither the manifest nor the binding's `fixed_env` names it.
 
@@ -85,7 +86,7 @@ The model and the effort of each program are part of a runtime's agent defaults,
 - **`--effort`'s words** are `low`, `medium`, `high`, `xhigh` and `max`. Claude Code is given `--effort WORD` after its `--model`, in a turn and in a polish pass.
 - **`SMITHAGENTS_POLISH_MODEL`**, set in the daemon's environment (blank means none), wins over the model of the defaults for Claude Code's polish passes, and for Claude Code only.
 - **A `PUT` keeps what it leaves out.** It replaces `queue_limit` and `limits` whole (a body without `limits` turns every limit off). `program` and `programs` each replace what is stored only when the body has them: a body without them keeps what is stored, so an older app's save, which sends the queue limit and the limits alone, keeps the default program and each program's model and effort (decision 119). A body with `programs` replaces all three entries whole, and a program it leaves out goes back to its own. The read of what is stored and the write are one step, so two saves at once never lose one's settings. `"program": null` and `"programs": null` are refused with `400`: leave the member out to keep it.
-- **A default program this build cannot run, `codex` or `agy`, is stored as given.** Every polish pass of that runtime then fails with `polish pass N could not start: This daemon cannot run Codex yet.` while new agents are still Claude Code's, until that program is built. A person reaches it through the API only.
+- **A default program this build cannot run, `codex` or `agy`, is stored as given.** Every polish pass of that runtime then fails with `polish pass N could not start: This daemon cannot run Codex yet.` and a New agent that names no program and an intent's start that names none are refused too, with 409 `program_unavailable` and `This daemon cannot run Codex yet.`. Agents already made keep running Claude Code. A person reaches it through the API only.
 
 ## Each program's sign-in
 
@@ -93,7 +94,7 @@ An agent program's sign-in is the variables that pick its account or where its r
 
 An agent's process is given, in this order, the later winning: the daemon's environment, minus the program's own sign-in variables when `[agent_env]` assigns it a sign-in; each variable of `[agent_env]`; the binding's `fixed_env`; and `MISE_NOT_FOUND_AUTO_INSTALL=false`.
 
-- **A variable of another program named in `[agent_env]` reaches that program's agents only.** So these eight, which were given to every agent from `[agent_env]` before, no longer reach Claude Code's agents: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_HOME`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` and `AGY_ADC_AUTH`. One that the daemon's own environment holds still reaches every agent, since an agent may run another program as a tool.
+- **A variable of another program named in `[agent_env]` reaches that program's agents only.** So these eight, which were given to every agent from `[agent_env]` before, no longer reach Claude Code's agents: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_HOME`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` and `AGY_ADC_AUTH`. Such a variable is not resolved for another program's agent at all: its command or reference never runs for it, and one that cannot resolve refuses nothing there. One that the daemon's own environment holds still reaches every agent, since an agent may run another program as a tool.
 - **The binding's `fixed_env` wins over `[agent_env]`.** Today only agy's binding has one (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), and agy is not run by this build.
 - **`MISE_NOT_FOUND_AUTO_INSTALL=false` is on every agent's process**, wins over everything, and is the same variable the plugin host gives every command it runs. A program that is a mise shim never starts an install of a pinned version that is missing: it fails, and the version has to be installed beforehand (an Install through the route, or mise itself).
 
@@ -102,7 +103,7 @@ An agent's process is given, in this order, the later winning: the daemon's envi
 A runtime's daemon says what each program is and whether it runs there, in two routes (both need the daemon's token, as every route does; they are part of `PROTOCOL` 9):
 
 - **`GET /v1/programs`** answers from the answers the daemon already holds. It runs nothing and waits for nothing, so it answers at once.
-- **`POST /v1/programs/check`** (no body) is "Check again". It checks every program whose plugin may run and that is looked up (agy and Codex too, as listing the plugins does), and git ([git](#git)), all at once. A program whose plugin already has a check running joins that check; else it starts one that takes no held answer. It answers after all of them, each at most 10 seconds, with the same body as the `GET`. A client that gives up does not end the checks: their answers are kept.
+- **`POST /v1/programs/check`** (the client sends `{}`, which the daemon ignores) is "Check again". It checks every program whose plugin may run and that is looked up (agy and Codex too, as listing the plugins does), and git ([git](#git)), all at once. A program whose plugin already has a check running joins that check; else it starts one that takes no held answer. It answers after all of them, each at most 10 seconds, with the same body as the `GET`. A client that gives up does not end the checks: their answers are kept.
 
 Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Codex, and `git`:
 
@@ -118,9 +119,9 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
       "installable": true, "install_url": null,
       "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z" },
     { "program": "codex", "plugin_id": null, "name": "Codex", "command": null,
-      "state": "missing", "path": null, "version": null, "minimum": null,
+      "state": "unsupported", "path": null, "version": null, "minimum": null,
       "installable": false, "install_url": null,
-      "message": "a sentence", "checked_at": null }
+      "message": "This daemon cannot run Codex yet.", "checked_at": null }
   ],
   "git": { "state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
            "checked_at": "2026-11-29T10:00:00Z" }
