@@ -715,6 +715,9 @@ mod no_code_tests {
 
     #[test]
     fn a_source_manifest_that_names_an_entry_for_a_plugin_with_no_code_says_so() {
+        // Its host is `wasm`, not `command`: the manifest must parse (a
+        // `command` host refuses `entry` in `Manifest::parse`), so that the
+        // packer's own comparison finds the entry the spec does not have.
         const NAMES_AN_ENTRY: Spec = Spec {
             manifest: ManifestSource::Source(
                 "id = \"nocode\"\nname = \"No code\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"wasm\"\nentry = \"nocode.wasm\"\n",

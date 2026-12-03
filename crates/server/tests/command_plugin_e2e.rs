@@ -155,6 +155,8 @@ async fn a_real_daemon_lists_the_work_tool_s_records_through_a_stand_in_work() {
 
     // The daemon's log holds no record text and no page.
     let log = d.log();
+    // A line the daemon always writes is there, so an empty read cannot pass.
+    assert!(log.contains("marked agents left working"), "{log}");
     for text in [
         "eff-7f3a",
         "lease-1b2c",
@@ -186,7 +188,10 @@ async fn with_no_work_the_plugin_reads_needs_setup_and_the_daemon_runs_nothing_e
         status.resources.iter().all(|r| r.last_error.is_none()),
         "{status:?}"
     );
-    assert!(!d.log().contains("plugin sync"), "{}", d.log());
+    let log = d.log();
+    // A line the daemon always writes is there, so an empty read cannot pass.
+    assert!(log.contains("marked agents left working"), "{log}");
+    assert!(!log.contains("plugin sync"), "{log}");
 }
 
 #[tokio::test]
