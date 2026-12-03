@@ -522,10 +522,10 @@ async fn nothing_a_command_prints_or_is_given_reaches_the_log_or_a_record() {
         .page("leak", None, &page(&plain, Some("c2"), false, false));
     // The secret as a JSON writer may have escaped it, in the id, the title,
     // the version, a field and the cursor, in each of its forms: `/` as
-    // `\/`, `é` as `é`, and both.
-    let both = r"w0rk\/5ecret-pagé-value";
+    // `\/`, `é` as `\u00e9`, and both.
+    let both = r"w0rk\/5ecret-pag\u00e9-value";
     let slash = r"w0rk\/5ecret-pagé-value";
-    let accent = r"w0rk/5ecret-pagé-value";
+    let accent = r"w0rk/5ecret-pag\u00e9-value";
     let records: Vec<String> = [("a", both), ("b", slash), ("c", accent)]
         .iter()
         .map(|(id, form)| {

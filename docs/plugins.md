@@ -3080,7 +3080,9 @@ nothing else, in the shape of the contract's `SyncPage`:
   each member and each record of its type`. (A misspelt member would
   otherwise be dropped without a word.)
 - An item is the contract's `Item`: `id`, `title`, `url`, `updated_at`,
-  `version` and `fields`, which is a JSON object. See [the contract](#the-contract).
+  `version` and `fields`, which is a JSON object, and no other member: an
+  item with one (`updatedAt`, `link`) refuses the page with the same
+  sentence. See [the contract](#the-contract).
 - **Every check a sync has** is made: the page's limits ([limits](#limits)),
   no repeated id, the declared-field check of the resource's `[[resources.fields]]`,
   and the rule that a page that is not `done` must not return the cursor it
