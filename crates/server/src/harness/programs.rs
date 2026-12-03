@@ -50,12 +50,37 @@ impl Programs {
 /// `model` as a run may be given it: only a model name ([`is_model_name`]).
 /// A stored model can be any text, so one that is not is no model at all, and
 /// is logged by its kind alone, never its value. `what` says whose request.
+///
+/// The line is a `warn` the first time this text is seen for `what`, and a
+/// `debug` after, so a stored value that stays does not warn at every turn;
+/// a different one warns again. Only a hash of the text is kept, never the
+/// text, and the table is emptied when it holds 64.
 pub(crate) fn read_model(model: Option<String>, what: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
     let model = model?;
     if is_model_name(&model) {
         return Some(model);
     }
-    tracing::warn!("a model that is not a model name was left out of {what}'s request");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (what, &model).hash(&mut hasher);
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashSet::new);
+        if seen.len() >= 64 {
+            seen.clear();
+        }
+        seen.insert(hasher.finish())
+    };
+    if first {
+        tracing::warn!("a model that is not a model name was left out of {what}'s request");
+    } else {
+        tracing::debug!("a model that is not a model name was left out of {what}'s request");
+    }
     None
 }
 

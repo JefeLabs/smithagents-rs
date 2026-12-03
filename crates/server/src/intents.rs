@@ -1627,9 +1627,24 @@ impl IntentService {
         Ok(intent)
     }
 
-    /// The stored agent defaults (see [`stored_agent_defaults`]).
+    /// The stored agent defaults (see [`stored_agent_defaults`]), with a
+    /// stored model that is not a model name reported as absent: the app's
+    /// whole-record save sends it back, which then writes it away instead of
+    /// being refused with 400 `invalid_model`. A run still reads the stored
+    /// value itself (and logs it once).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        Ok(stored_agent_defaults(&self.inner.store).await?)
+        let mut defaults = stored_agent_defaults(&self.inner.store).await?;
+        let settings = &mut defaults.programs;
+        for model in [
+            &mut settings.claude_code.model,
+            &mut settings.agy.model,
+            &mut settings.codex.model,
+        ] {
+            if model.as_deref().is_some_and(|m| !is_model_name(m)) {
+                *model = None;
+            }
+        }
+        Ok(defaults)
     }
 
     /// Stores the agent defaults, has the limits monitor publish its status

@@ -1379,6 +1379,63 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
 }
 
 #[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_reads_as_absent_and_a_whole_save_writes_it_away() {
+    let f = real_fx().await;
+    f.store
+        .set_setting(
+            "agent_defaults",
+            &AgentDefaults {
+                queue_limit: Some(3),
+                programs: ProgramSettings {
+                    claude_code: ProgramDefaults {
+                        model: Some("--stored bad".into()),
+                        effort: Some(Effort::Low),
+                    },
+                    agy: ProgramDefaults {
+                        model: Some("example-model".into()),
+                        effort: None,
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // What the API reports: no model for the one that is not a name; every
+    // other member as stored.
+    let read = f.svc.agent_defaults().await.unwrap();
+    assert_eq!(read.programs.claude_code.model, None);
+    assert_eq!(read.programs.claude_code.effort, Some(Effort::Low));
+    assert_eq!(
+        read.programs.agy.model.as_deref(),
+        Some("example-model"),
+        "a model name is kept"
+    );
+    // The app's whole-record save sends what it read back: it is accepted
+    // and the bad text is gone.
+    let saved = f
+        .svc
+        .put_agent_defaults(smithagents_server::intents::AgentDefaultsRequest::from(
+            AgentDefaults {
+                queue_limit: Some(4),
+                ..read
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.programs.claude_code.model, None);
+    let stored: AgentDefaults = f
+        .store
+        .get_setting("agent_defaults")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.programs.claude_code.model, None);
+    assert_eq!(stored.queue_limit, Some(4));
+}
+
+#[tokio::test]
 async fn a_pass_s_failures_name_its_program() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;

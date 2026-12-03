@@ -1965,6 +1965,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stored_model_that_is_not_a_model_name_warns_once_until_it_changes() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s1", Some("two"))],
+            vec![completed("s1", Some("three"))],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let (log, _capturing) = Log::capture();
+        let warned = |log: &Log| {
+            log.lines("a model that is not a model name was left out of a turn's request")
+                .iter()
+                .filter(|line| line.contains("WARN"))
+                .count()
+        };
+        for (stored, text, warns) in [
+            ("--first flag", "one", 1),
+            ("--first flag", "two", 1),
+            ("--second flag", "three", 2),
+        ] {
+            fx.store
+                .set_setting(
+                    crate::intents::AGENT_DEFAULTS_KEY,
+                    &claude_defaults(stored, Effort::Low),
+                )
+                .await
+                .unwrap();
+            run_one_turn(&fx, &fx.svc, agent.id).await;
+            assert_eq!(warned(&log), warns, "after the turn {text}");
+        }
+        assert!(log.lines("flag").is_empty(), "the value was logged");
+    }
+
+    #[tokio::test]
     async fn existing_branch_is_branch_exists_and_leaves_nothing_behind() {
         let fx = fixture(vec![]).await;
         git(&fx.repo_dir, &["branch", "intent/taken"]);
@@ -4359,7 +4394,10 @@ mod tests {
             .send_message(agent.id, "hi".into())
             .await
             .unwrap_err();
-        assert!(matches!(err, ServiceError::ProgramUnavailable(_)), "{err:?}");
+        assert!(
+            matches!(err, ServiceError::ProgramUnavailable(_)),
+            "{err:?}"
+        );
         // ... and does not hide the environment's first warning after it.
         manager.set_enabled("claude-code", true).await.unwrap();
         let err = fx
@@ -4367,7 +4405,10 @@ mod tests {
             .send_message(agent.id, "hi".into())
             .await
             .unwrap_err();
-        assert!(matches!(err, ServiceError::AgentEnvUnresolved(_)), "{err:?}");
+        assert!(
+            matches!(err, ServiceError::AgentEnvUnresolved(_)),
+            "{err:?}"
+        );
         let id = agent.id.to_string();
         let warned = |class: &str| {
             log.lines(class)
