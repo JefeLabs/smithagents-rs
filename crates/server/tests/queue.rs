@@ -655,6 +655,23 @@ async fn send_under_a_program_turned_off_is_refused_and_the_intent_stays_complet
 }
 
 #[tokio::test]
+async fn an_intents_start_error_under_an_unusable_program_is_logged_by_its_class() {
+    let (fx, plugins) = fx_with_programs().await;
+    plugins.set_enabled("claude-code", false).await.unwrap();
+    let intent = fx.intent("ready", &[]).await;
+    let log = Logged::capture();
+    fx.svc.send(intent.id).await.unwrap_err();
+    // The sentence goes to the answer and to the stored error; the log holds
+    // the class alone.
+    assert_eq!(
+        log.lines("could not start the intent's agent: the program cannot run here"),
+        1
+    );
+    assert_eq!(log.lines("turned off"), 0);
+    assert_eq!(log.lines("claude-code"), 0);
+}
+
+#[tokio::test]
 async fn send_starts_an_agent_with_the_brief() {
     let f = fx().await;
     let x = f.intent("fix-login", &[]).await;
