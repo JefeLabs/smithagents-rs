@@ -498,12 +498,23 @@ impl AgentService {
     ///
     /// The source is asked each time: nothing of an environment is kept from
     /// one call to the next. Without a source, no variables.
-    pub(crate) async fn agent_env(&self) -> Result<AgentEnv, ServiceError> {
+    ///
+    /// Resolved for `program`'s agents: a variable the sign-in rules give to
+    /// ANOTHER program is not resolved at all (its command or reference
+    /// never runs, and its failure refuses nothing here).
+    pub(crate) async fn agent_env(&self, program: AgentProgram) -> Result<AgentEnv, ServiceError> {
         let source = self.inner.agent_env().clone();
         let Some(source) = source else {
             return Ok(AgentEnv::default());
         };
-        match source.agent_env().await {
+        let rules = self.programs().map(|programs| programs.rules());
+        let skip = move |name: &str| {
+            rules
+                .as_ref()
+                .and_then(|rules| rules.program_of(name))
+                .is_some_and(|owner| owner != program)
+        };
+        match source.agent_env_except(&skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)
@@ -944,7 +955,7 @@ impl AgentService {
                 return Err(refused);
             }
         }
-        let env = match self.agent_env().await {
+        let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
             Err(e) => {
                 self.log_refusal(id, &e);
@@ -3920,6 +3931,67 @@ mod tests {
             ]
         );
         assert_eq!(source.asked(), 2);
+    }
+
+    /// A source that refuses unless the caller skips `CODEX_API_KEY`, as a
+    /// secrets file whose command for it fails does.
+    #[derive(Clone, Default)]
+    struct CodexKeyFails {
+        asked: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for CodexKeyFails {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            Err("CODEX_API_KEY (its command failed)".into())
+        }
+
+        async fn agent_env_except(
+            &self,
+            skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+        ) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            if skip("CODEX_API_KEY") {
+                Ok(AgentEnv::default())
+            } else {
+                Err("CODEX_API_KEY (its command failed)".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_program_s_unresolved_variable_does_not_refuse_this_agent() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![a_turn()]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager));
+        fx.svc.set_agent_env(Arc::new(CodexKeyFails::default()));
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        assert!(fx.harness.requests()[0].env.is_empty());
     }
 
     #[tokio::test]

@@ -537,7 +537,15 @@ impl AgentEnvSource for SecretsService {
     /// gives, never by its name. Each at `warn` when it is new, else at
     /// `debug`.
     async fn agent_env(&self) -> Result<AgentEnv, String> {
-        self.inner.agent_env().await
+        self.inner.agent_env(&|_| false).await
+    }
+
+    /// The same, with the variables `skip` says yes to never resolved.
+    async fn agent_env_except(
+        &self,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
+        self.inner.agent_env(skip).await
     }
 }
 
@@ -840,11 +848,16 @@ impl Inner {
 
     /// Every variable of `[agent_env]`, resolved four at a time, or the
     /// sentence that names each that did not resolve, or the file's.
-    async fn agent_env(self: &Arc<Self>) -> Result<AgentEnv, String> {
+    /// A variable `skip` says yes to is left out before anything resolves.
+    async fn agent_env(
+        self: &Arc<Self>,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
         let variables = self.variables();
         self.env_by_the_file(variables.as_ref().err());
-        let variables =
+        let mut variables =
             variables.map_err(|unusable| agent_env::file_unusable(unusable.sentence()))?;
+        variables.retain(|variable| !skip(&variable.name));
         let resolved: Vec<(String, Result<Secret, Unresolved>)> = stream::iter(variables)
             .map(move |variable| async move {
                 let name = variable.name.clone();

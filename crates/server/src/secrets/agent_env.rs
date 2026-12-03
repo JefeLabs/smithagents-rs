@@ -154,6 +154,25 @@ pub trait AgentEnvSource: Send + Sync {
     /// `the agent's environment could not be put together: secrets.toml cannot be used: REASON. See Settings, Secrets.`
     /// No file, or no table: an empty `AgentEnv`.
     async fn agent_env(&self) -> Result<AgentEnv, String>;
+
+    /// [`agent_env`](Self::agent_env) for an agent whose program is not given
+    /// the variables `skip` says yes to (another program's sign-in or folder
+    /// variables): such a variable is not resolved at all, so its command or
+    /// reference never runs and its failure refuses nothing. The default
+    /// resolves every variable and then drops the skipped ones; the secrets
+    /// service overrides it to skip before resolving.
+    async fn agent_env_except(
+        &self,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
+        let env = self.agent_env().await?;
+        Ok(AgentEnv::new(
+            env.iter()
+                .filter(|(name, _)| !skip(name))
+                .map(|(name, value)| (name.to_owned(), value.clone()))
+                .collect(),
+        ))
+    }
 }
 
 /// The sentence for the variables of `failed` that did not resolve, each

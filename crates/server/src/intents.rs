@@ -1428,7 +1428,7 @@ impl IntentService {
                 return Err(IntentError::ProgramUnavailable(unusable.for_start()));
             }
         }
-        let env = self.inner.agents.agent_env().await?;
+        let env = self.inner.agents.agent_env(program).await?;
         let base = if in_place {
             None
         } else {
@@ -1800,14 +1800,19 @@ impl IntentService {
         Ok((program, model, settings.effort))
     }
 
-    /// The agent's environment for one pass, asked for again for each.
-    async fn pass_env(&self) -> Result<AgentEnv, PassFailure> {
-        self.inner.agents.agent_env().await.map_err(|e| match e {
-            ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
-            // `agent_env` answers no other error today; one would keep the
-            // pass from starting and be logged as itself.
-            other => PassFailure::Service(other),
-        })
+    /// The agent's environment for one pass under `program`, asked for again
+    /// for each.
+    async fn pass_env(&self, program: AgentProgram) -> Result<AgentEnv, PassFailure> {
+        self.inner
+            .agents
+            .agent_env(program)
+            .await
+            .map_err(|e| match e {
+                ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
+                // `agent_env` answers no other error today; one would keep the
+                // pass from starting and be logged as itself.
+                other => PassFailure::Service(other),
+            })
     }
 
     async fn run_pass1(
@@ -1820,9 +1825,9 @@ impl IntentService {
             return Ok(());
         };
         let root = self.repo_root(&intent).await?;
-        let env = self.pass_env().await?;
-        let masker = masker.insert(Masker::new(&env));
         let (pass_program, model, effort) = self.pass_program().await?;
+        let env = self.pass_env(pass_program).await?;
+        let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
         let request = pass1_request(&intent, &root, pass_program, model, effort, env);
         let result = self.inner.harness.run_structured(request).await?;
@@ -1878,9 +1883,9 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
-        let env = self.pass_env().await?;
-        let masker = masker.insert(Masker::new(&env));
         let (pass_program, model, effort) = self.pass_program().await?;
+        let env = self.pass_env(pass_program).await?;
+        let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
         let request = pass2_request(
             &intent,

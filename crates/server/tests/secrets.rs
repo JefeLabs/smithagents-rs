@@ -835,6 +835,29 @@ async fn an_agent_environment_entry_is_never_unused() {
 }
 
 #[tokio::test]
+async fn a_variable_the_caller_skips_is_never_resolved_and_never_refuses() {
+    let fx = Fixture::new(&[]);
+    let marker = fx.scratch.join("skipped-command-ran");
+    fx.write(
+        &format!(
+            "[agent_env]\nA_ONE = {{ command = [\"sh\", \"-c\", \"echo one-5ecret\"] }}\n\
+             A1_OTHER_KEY = {{ command = [\"sh\", \"-c\", \"touch {}; exit 3\"] }}\n",
+            marker.display()
+        ),
+        0o600,
+    );
+    let skip = |name: &str| name == "A1_OTHER_KEY";
+    let env = fx.svc.agent_env_except(&skip).await.unwrap();
+    assert_eq!(env.names().collect::<Vec<_>>(), ["A_ONE"]);
+    assert!(!marker.exists(), "a skipped variable's command never runs");
+
+    // Asked for everything, the same entry refuses, and its command runs.
+    let sentence = fx.svc.agent_env().await.unwrap_err();
+    assert!(sentence.contains("A1_OTHER_KEY"), "{sentence}");
+    assert!(marker.exists());
+}
+
+#[tokio::test]
 async fn the_agent_environment_is_every_variable_resolved_or_why_not() {
     let fx = Fixture::new(&[]);
     let _unset = set_var("A1_AGENT_ENV_V1", "one-5ecret");
