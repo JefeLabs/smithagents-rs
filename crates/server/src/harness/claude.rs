@@ -25,8 +25,9 @@ use crate::programs::ProgramRun;
 use crate::secrets::AgentEnv;
 
 /// Claude Code's sign-in rule alone, from the built constant: what
-/// [`ClaudeCodeHarness::new`] is given, for the tests and the daemon until it
-/// hands the manifests' rules over ([`ClaudeCodeHarness::from_run`]).
+/// [`ClaudeCodeHarness::new`] is given, for the tests that make a harness by
+/// hand. The daemon never calls `new`: it builds every harness through
+/// [`ClaudeCodeHarness::from_run`], with the manifests' rules.
 fn claude_code_rules() -> Arc<SignInRules> {
     static RULES: OnceLock<Arc<SignInRules>> = OnceLock::new();
     RULES
@@ -74,7 +75,8 @@ pub struct ClaudeCodeHarness {
 
 impl ClaudeCodeHarness {
     /// `bin`, no version read, Claude Code's built rule alone, no fixed
-    /// variables (tests, and the daemon until it is given a status).
+    /// variables: for tests that make a harness by hand. The daemon builds
+    /// through [`from_run`](Self::from_run) and the manifests' rules.
     pub fn new(bin: PathBuf) -> ClaudeCodeHarness {
         ClaudeCodeHarness {
             bin,

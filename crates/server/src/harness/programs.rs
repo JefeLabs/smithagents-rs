@@ -115,9 +115,23 @@ impl Harness for Programs {
     }
 }
 
+/// Whether the arms of `run_turn` and `run_structured` run `program`. No
+/// wildcard: a program added to the enum is decided here, and a test holds
+/// this equal to [`can_run`](crate::programs::can_run).
+fn has_adapter(program: AgentProgram) -> bool {
+    match program {
+        AgentProgram::ClaudeCode => true,
+        AgentProgram::Agy | AgentProgram::Codex => false,
+    }
+}
+
 /// A program `runnable` let through that this build has no adapter for
 /// (`can_run` and this match agree, so none today).
 fn unsupported(program: AgentProgram, sentence: fn(&Unusable) -> String) -> HarnessError {
+    debug_assert!(
+        !has_adapter(program),
+        "an adapter exists for {program:?} but no arm runs it"
+    );
     let unusable = Unusable::Unsupported { program };
     HarnessError::ProgramUnavailable {
         program,
@@ -128,6 +142,17 @@ fn unsupported(program: AgentProgram, sentence: fn(&Unusable) -> String) -> Harn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_run_and_the_adapters_agree() {
+        for program in AgentProgram::ALL {
+            assert_eq!(
+                has_adapter(program),
+                crate::programs::can_run(program),
+                "{program:?}: `can_run` and the adapter arms must name the same programs"
+            );
+        }
+    }
 
     #[test]
     fn only_a_model_name_is_read_as_a_model() {
