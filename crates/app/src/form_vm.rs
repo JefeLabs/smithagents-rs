@@ -181,9 +181,16 @@ pub fn form_values(fields: &[FormField], entries: &[Entry]) -> Result<Value, Vec
             (FieldKind::Number, entry) => match typed(entry).trim() {
                 "" => None,
                 text => match number(text) {
-                    Some(number) => Some(Value::Number(number)),
-                    None => {
-                        problems.push(problem(format!("{} must be a number.", field.label)));
+                    Ok(number) => Some(Value::Number(number)),
+                    Err(why) => {
+                        problems.push(problem(match why {
+                            NumberProblem::NotANumber => {
+                                format!("{} must be a number.", field.label)
+                            }
+                            NumberProblem::TooLarge => {
+                                format!("{} is too large a whole number to send.", field.label)
+                            }
+                        }));
                         continue;
                     }
                 },
@@ -226,12 +233,28 @@ fn typed(entry: Entry) -> String {
     }
 }
 
-/// An integer when `text` is one, else a finite number.
-fn number(text: &str) -> Option<Number> {
+/// A number as typed that cannot be sent.
+enum NumberProblem {
+    /// Not a number the app can send.
+    NotANumber,
+    /// A whole number past `i64`: sent as a float it would be rounded.
+    TooLarge,
+}
+
+/// An integer when `text` is one, else a finite number. A whole number past
+/// `i64` is a problem, never rounded.
+fn number(text: &str) -> Result<Number, NumberProblem> {
     if let Ok(whole) = text.parse::<i64>() {
-        return Some(Number::from(whole));
+        return Ok(Number::from(whole));
     }
-    text.parse::<f64>().ok().and_then(Number::from_f64)
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(NumberProblem::TooLarge);
+    }
+    text.parse::<f64>()
+        .ok()
+        .and_then(Number::from_f64)
+        .ok_or(NumberProblem::NotANumber)
 }
 
 /// The records of `page` as choices: each one's id is what is sent, its

@@ -208,6 +208,29 @@ fn a_required_field_left_empty_and_a_number_that_is_none_are_problems() {
         let problems = form_values(fields, &entries).unwrap_err();
         assert_eq!(problems[1].text, "Count must be a number.", "{typed}");
     }
+    // A whole number past `i64` is never rounded: it is a problem that
+    // names the field and never the value.
+    for typed in [
+        "9223372036854775808",
+        "18446744073709551615",
+        "-9223372036854775809",
+        "+99999999999999999999",
+    ] {
+        entries[2] = Entry::Text(typed.into());
+        let problems = form_values(fields, &entries).unwrap_err();
+        assert_eq!(problems[1].key, "count", "{typed}");
+        assert_eq!(problems[1].text, "Count is too large a whole number to send.");
+        assert!(!problems[1].text.contains(typed));
+    }
+    // The bounds themselves go through, as numbers.
+    entries[0] = Entry::Text("x".into());
+    entries[5] = Entry::Choice(Some("open".into()));
+    for typed in ["9223372036854775807", "-9223372036854775808"] {
+        entries[2] = Entry::Text(typed.into());
+        assert!(form_values(fields, &entries).is_ok(), "{typed}");
+    }
+    entries[0] = Entry::Text(String::new());
+    entries[5] = Entry::Choice(None);
     // A required field of spaces only is a text, and sent.
     entries[0] = Entry::Text("  ".into());
     entries[2] = Entry::Text(String::new());
