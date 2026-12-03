@@ -674,7 +674,7 @@ inputs = [
   record at a time), `selection` (1 to 50 records at once, each to be a
   run of its own) or `resource` (the list as a whole, no record). An
   action without `applies_to` is the plugin's own, for the toolbar of its
-  tools once the app offers actions.
+  tools.
 - **`inputs`** are what a person gives the action, at most 16, for the app
   to draw as it draws settings. Each has a `key` in a field key's form
   (`^[a-z][a-z0-9_]{0,63}$`, once in the action), a `label` and a field
@@ -834,8 +834,9 @@ open = proposed, running, or conflict that awaits a decision
   command line its binding makes, and the plugin is not called
   ([an action's command](#commands)). A local action's run is proposed and
   approved in the same moment, since pressing it is the decision; only a
-  command line is ever approved so, never requests. Before each record's
-  plan the plugin is asked about again, as a sync asks between pages: once
+  command line is ever approved so, never requests. The app asks before it
+  starts one ([in the app](#in-the-app)); the API does not. Before each
+  record's plan the plugin is asked about again, as a sync asks between pages: once
   it was turned off or stopped, the plugin is called no further, and each
   record not yet planned is a run that `failed` with why (`the plugin was
   turned off before the run started; nothing was sent`, `the plugin
@@ -1093,8 +1094,8 @@ This build reads and checks the declaration, plans a run of an action its
 plugin's code fulfils or of one bound to a command, proposes it with its
 digest, approves it, carries it out and cancels it, through the routes
 of [the API](#the-api); a proposal is cancelled after 24 hours, and what a
-restart interrupted is ended. It does not yet offer a run in the app
-([not built yet](#not-built-yet)).
+restart interrupted is ended. The app offers them where their records are,
+and approves a run only by the plan it showed ([in the app](#in-the-app)).
 
 ## Icons
 
@@ -1205,10 +1206,19 @@ answers 200 with its plugin's file when that loaded.
 ## In the app
 
 What the desktop app shows of a plugin comes from the daemon on the open
-Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools` and the items and
-values routes). Nothing of it is drawn in another Workspace: switching Workspaces
-drops the tools, their records, the bottom pane's tool and the selected
-record with the shell that showed them.
+Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools`, the items and
+values routes and, for actions, the run routes: a start, `GET
+/v1/action-runs`, `GET /v1/action-runs/{id}`, and the approve and cancel
+routes of a run and of a batch). Nothing of it is drawn in another
+Workspace: switching Workspaces drops the tools, their records, the bottom
+pane's tool and the selected record with the shell that showed them.
+
+The runs the app lists, counts and decides are those of the daemon on the
+open Workspace's runtime, and only those: a run belongs to the daemon that
+holds it, and the app never lists, counts or approves the runs of two
+daemons together. Nothing of them is kept when the shell is rebuilt: the
+runs, Changes, an open approval sheet and the marks of a selection go with
+the shell, and the next one reads its own daemon's runs.
 
 **The rail.** Below the built-in entries, after a divider, each tool the
 daemon lists has a button, in the daemon's order, in a group that scrolls
@@ -1385,6 +1395,304 @@ author wrote: with Claude Code, its `CLAUDE.md` files, and its
 servers it starts; they can instruct the agent and run commands on the
 Workspace's runtime (this computer, or another machine). The agent runs on
 the program a new agent gets.
+
+**A plugin's actions.** A plugin's [actions](#actions) are offered where
+their records are, and only while the plugin is `ready` and the action's
+`effect` is `remote` or `local` and its scope `row`, `selection` or
+`resource`, the words this app knows: an action the app cannot place is not
+drawn. A record's detail has a row of its own under the host actions' row,
+with a button for each action of its plugin of scope `row` or `selection`
+that applies to the record's resource (a selection of one), in the
+manifest's order. A tool's table offers those of scope `selection` for the
+records marked (**Marks**, below). A tool's toolbar, under its
+heading, offers those of scope `resource` for the view's resource, then the
+plugin's own (the actions with no `applies_to`), each group in the
+manifest's order. Buttons wrap onto more lines; there is no menu for the
+ones that do not fit. Each button is labelled by the plugin's own label, as
+one line of at most 128 characters (the action's id when nothing is left),
+and every label ends in `…`, since each opens something first: a sheet, a
+form or a question. Each view has its own starter (the Record panel, and
+each tool's toolbar and selection bar): while one of its starts waits for
+its answer, that view's action buttons are disabled, and while its form or
+question is open a second press asks nothing more. A press acts only on
+what its button was drawn for. Enter on a toolbar's or a record's action
+button presses it, as a click does: it opens a form or a question, or starts
+a run the daemon plans, and nothing is sent before the approval sheet's
+Approve.
+
+A remote action's press starts a plan and changes nothing: the daemon
+proposes, and the approval sheet opens on the run it proposed (on the batch,
+for a selection of several records), also when every run failed its first
+plan, since the sheet says why. Nothing is sent before the sheet's Approve.
+An action with inputs asks through its form first.
+
+**A local action asks first.** The daemon approves a local run in the moment
+it is proposed, so pressing it is the decision, and the app asks before it
+starts one, once. An action with no inputs asks through a question titled
+`Run <label>?` that says `<label> of <plugin>, on <records>. The daemon on
+<runtime> runs the plugin's command there; the command line it ran is shown
+in Changes.` (for an action on no record, `<label> of <plugin>. ` and the
+same last sentence). `<records>` is the records' titles joined by `, `, the
+first five and then ` and <n> more`, and `<runtime>` is the open
+Workspace's runtime, as its name is shown elsewhere. `Cancel` has the focus
+when the question opens, and Enter and Escape are `Cancel`; the question's
+other button, `Run`, goes ahead only on a click, or on Space once the focus
+was moved to it, and Enter with the focus on `Run` does nothing. An action
+with inputs asks through its form, whose button reads `Run`, and whose note
+under the plugin and the records is that same last sentence. The command line
+is not shown before the run: no route gives a binding's command line to a
+client before the run exists, so it is shown in Changes once it does.
+
+An action that already has an open run on a record does not start a second:
+with one record, the press opens that run's sheet and no form or question;
+with several records and such a run on any of them, a notification says `A
+run of this action on <n> of these records has not ended. Open Changes to
+approve or cancel it first.` and nothing starts. A run the app does not hold
+is still refused by the daemon after the person typed, and the form then
+keeps its values and says why. A local action's start opens no sheet: a
+notification says `<label> started`, a run that ended at once any way but
+`done` has a notification of its own, and the end of the others is told when
+it comes (**Notifications**, below). A start that is
+refused is a notification, `Could not start <label>` over the daemon's
+sentence, or the form's line when a form is open. A start waits at most the
+app's command timeout, and is given up at once when the connection drops;
+one that got no answer says `The daemon did not answer in time. The runs may
+still have been started, and a local one may have run: look in Changes
+before you start this again.` and nothing is sent twice by itself.
+
+**The form.** An action with inputs opens a form in a dialog over the
+window: the plugin and the records under the title, a note (for a remote
+action `Nothing is changed yet: the next step shows the plan for you to
+approve.`, whose button reads `Review plan…`; for a local one the sentence
+above, whose button reads `Run`), one control for each input in its order,
+and `Cancel`. What the form sends is what the boxes hold when the button is
+pressed:
+
+| Input | Control | Sent |
+| --- | --- | --- |
+| `text` | a one-line box, or a box that grows with its text when `multiline` | the text as typed; the key is left out when the box is empty |
+| `text` with `options_from` | a menu of the first 200 records of that resource of the plugin, by title | the chosen record's id; left out when none |
+| `number` | a one-line box | an integer, else a finite number, of the text trimmed; `<label> must be a number.` otherwise, and `<label> is too large a whole number to send.` for digits past what an integer holds (64 bits), never rounded; left out when empty |
+| `bool` | a checkbox | always `true` or `false` |
+| `datetime`, `link` | a one-line box | the text as typed, for the daemon to judge; left out when empty |
+| `tags` | a one-line box of tags separated by `,` | an array of the tags trimmed, the empty ones dropped; left out when none |
+| `enum` | a menu of the declared values by label (`None` first when the input is optional) | the chosen value; left out when none |
+| a type this version does not know | none | nothing: the form says `This version of the app cannot ask for <label>.` and cannot be sent |
+
+A required input with nothing in it says `<label> is required.` under its
+field and nothing is sent; the daemon judges every other rule, and its
+sentence is shown in the form as it gave it. Enter starts nothing, in a
+field or on the button: only a click on the button, or Space once the focus
+is on it. A click outside the form does not close it, so a stray click loses
+nothing; Escape and `Cancel` close it. A refusal is said in the form, which
+stays open and keeps every value typed; a start with no answer says so
+there, and the form's button stays off, since the start may have gone
+through. A record field's choices say `Loading…` while they are read (at
+most the command timeout), `Only the first 200 are listed.` when the
+resource has more, and `The choices could not be read: <reason>` with a
+button to read them again when they could not be, the field then offering
+nothing rather than an empty list.
+
+**Marks.** While the view's resource has an action of scope `selection`,
+the first cell of each record row of a tool's table (not of a child row) has
+a checkbox. Its click neither selects the row nor shows its detail; the
+keyboard's way is Space on the selected row. At most 50 records are marked:
+a 51st says `An action takes at most 50 records. Clear some to select
+another.` in a notification. While a record is marked, a bar between the
+filter chips and the table says `<n> selected` (`<n> selected, the most one
+action takes` at 50), offers the plugin's actions of scope `selection` for
+the records marked, in the table's order, and has `Clear`. The marks are
+cleared when the table starts over (a sort, a filter, a retry), and a mark
+whose record the table no longer holds is dropped, so an action never
+applies to a record the person cannot see. They are cleared once the runs
+exist; a question that was cancelled keeps them.
+
+**The approval sheet.** A remote run's plan is approved in a sheet over the
+window, and the sheet is also a run's detail: a run that awaits no decision
+opens the same sheet with nothing to approve. It is titled `<label>:
+<record>` (`<label>: <n> runs` for a batch) over `Carried out by the daemon
+on <runtime>.` and draws a copy of each run taken when it opened. Each run
+shows its record (its title, else its id; `the whole list` for a run on no
+record of a resource, `the plugin` for one on none), its status, what the
+run says, the page its outcome names when that is an address the app opens
+exactly as written, its plan, `Plan digest <digest>` and its history, a line
+`<Kind> · <time>` each. Only the status, what it says, the history and the
+link follow the run as the app holds it, so the sheet tells how a run went;
+the plan and the digest are always the copy's. A plan shows:
+
+| Part | Shown |
+| --- | --- |
+| A request plan | `Summary`, then `Details` (at most 20), then each request |
+| A request | `Request <n> of <m>`, `<METHOD> <host><path>`, each header as `<Name>: <value>` (at most 64), its credential, its body |
+| A credential | only the header the daemon fills and the key of each secret: `<header> is filled by the daemon from the secret <key>` (`…the secrets <key>, <key>`, or `<header> is filled by the daemon` when it names none); never a value |
+| A body | `Body, <size> bytes`, its first 8 KiB in the mono font with its line breaks; a longer one says `Only the first 8 KiB are shown. Approving sends all <size> bytes.` |
+| A command plan | `Command`, the program and each argument drawn apart, and `Folder` |
+
+The app never shows a credential: a plan names one by its header and its
+secrets' keys, and the sheet draws those two and nothing else. It never
+shows what was typed into a form after it was sent: a run's inputs are not
+read back.
+
+While a run awaits a decision and its plan has not changed, a line above
+the plans, `Nothing has been sent. Approve sends the requests below
+exactly as planned, each with the credential it names.`, says what Approve
+does (`Nothing has been run. Approve runs the command below exactly as
+shown.` for a command); a plan that is not drawn whole or as it is sent is
+said there instead, and a plan that changed says so (below). Approve is
+also off while the app is offline, while a command waits, and while the
+sheet is unsure of its runs (below). **Approve is offered only for a plan
+the app drew whole and as it is sent**, and in a batch one plan that is not
+loses Approve for all of the batch's runs. A body cut at 8 KiB keeps
+Approve: its whole size is said, and the digest binds every byte. A request the daemon flags
+`hidden_characters` (what is shown of a header, a body or an argument is not
+what is sent) says `Part of this request cannot be shown as it is sent: a
+hidden character, trimmed or cut text, or bytes that are not text. What is
+sent is what the plugin planned.` (for a command, `An argument or the folder
+holds text that cannot be shown as it is passed to the command.`), and the
+plan says `Part of this plan cannot be shown as it is sent, so it cannot be
+approved here. Cancel it, or approve it through the API after reading it
+there.` Such a plan cannot be approved in the app: it can be cancelled
+there, or approved through [the API](#the-api). A plan with more members or
+longer texts than the app draws says `This plan is larger than the app can
+show, so it cannot be approved here.` and has no Approve either. The
+bounds are 10 requests; 20 details; 64 headers a request; 200 characters for
+a summary, a detail and a header's value; 256 for a header's name and a
+credential's header; 16 secrets a credential, each key 128 characters; 16
+for a method; 300 for a host; 4,096 for a path; 8,192 for a body's text; 64
+arguments, each 512 characters; 128 for a program; 1,024 for a folder. A
+text that cleaning would change (a hidden character, a line break outside a
+body, white space at an end or doubled) is drawn cleaned, and the plan is
+then not whole.
+
+The sheet draws the plan as it was when it opened. When the run's plan is
+another (an event, another client, a conflict), the sheet keeps drawing what
+it showed and says, at its top, `This plan changed while it was open.
+Nothing was approved. Read the new plan before you decide.` with `Show the
+new plan`; it offers no Approve until that button takes new copies, and
+then approves by the digest of what it shows, and only while the run still
+awaits a decision on that very plan. A run that does not await one is not
+approved. For a batch there is one decision naming each run shown with its
+digest, all of them or none (`Approve <n> runs`). A sheet opened on runs
+the app does not hold says `These runs are not known any more. Open Changes
+to read them again.`
+
+`Close` has the focus when the sheet opens. Enter and Escape close the sheet
+and approve nothing, with the focus on `Close`, on nothing or anywhere else
+in it, and so does a click outside it; Enter does nothing on Approve or on
+the cancel button, and only a click, or Space once the focus was moved
+there, goes ahead. The three buttons never move: each is drawn always, and
+is disabled when it is not offered (a sheet that holds none of its runs any
+more has `Close` only). Closing leaves the run awaiting, for the daemon's 24
+hours; the cancel button, `Cancel run`, cancels one run that has not
+started, and for a batch `Cancel the runs not started (<n>)` cancels the
+batch's runs that have not started: `<n>` counts the runs the sheet holds
+that can be cancelled, and the daemon cancels every run of the batch that
+has not started, also one the sheet does not hold. A second press while a
+command waits sends nothing more. The command waits at most the app's
+command timeout and is given up when the connection drops; offline, the
+sheet says `Not connected to the daemon` on a line of its own.
+
+A refusal is the daemon's sentence, in the sheet, and the run is read again.
+An approval that got no answer says `The daemon did not answer in time. The
+approval may still have reached it: look at the status here or in Changes
+before you approve anything again.` (a cancel that got none, `The daemon did
+not answer in time. Look at the status here or in Changes.`) and nothing is
+approved by itself. When the run cannot be read again after that, the sheet
+says `The run could not be read again, so nothing can be approved here. Open
+it from Changes once it is listed.` and offers no Approve until a newer copy
+of each run it was unsure of arrives; it says the same when the runs are not
+known any more and a copy it drew still awaited a decision. The sheet's
+doubt lasts only while it is open: a sheet opened again does not remember
+it, and the daemon refuses an approval of a run that no longer awaits a
+decision or whose plan changed. A refusal, or a missing answer, that
+comes after the sheet was closed is a notification, `<label>: <record>` over
+that sentence, so it is never lost.
+
+**Changes.** The rail has a button for it after the built-in entries, named
+`Changes`, and `Changes (<n> awaiting your approval)` with a dot while `<n>`
+is above 0 and the runs are known. It opens the runs in the bottom pane in
+the place of the pane's tool, and the button again, or Changes' `Close`,
+closes the pane; the button of the pane's own tool shows that tool again.
+Changes has a heading, `Runs of plugin actions, carried out by the daemon on
+<runtime>.` and the runs, newest proposal first, one row each. The runs are
+those of the daemon on the shown runtime and no other: a proposal waiting on
+a runtime that is not the one shown is neither listed nor counted there, and
+expires after its 24 hours. A row says its status, its action, its record,
+its plugin, its age (`now`, `5m`, `4h`, `3d`) and what the run says, and has
+`Review…` while the run awaits a decision, else `Details…`, which opens the
+sheet; a run of a batch with two or more runs that await a decision also has
+`Review all <n>…`. Changes approves nothing itself: only the sheet does.
+The status is one of nine:
+
+| Status | When |
+| --- | --- |
+| `Awaiting your approval` | proposed, and nobody has decided |
+| `Approved, waiting` | approved, and waiting for one of its plugin's places to run |
+| `Running` | being carried out |
+| `Done` | it ended well |
+| `Refused` | its plugin refused it |
+| `Failed` | it failed |
+| `Plan changed: awaiting your approval` | the plan changed after the approval: nothing was sent, and the new plan awaits a decision |
+| `Conflict` | the plugin reported a conflict after something was handed over |
+| `Cancelled` | cancelled |
+
+What a run says is the daemon's sentence, its error or else its outcome's
+message, as given (one line, at most 1,024 characters). A run that ended any
+way but `done` after something was handed over says so, and to look first,
+after the daemon's sentence: for requests, `<k> of <m> requests were handed
+to the service. Look at the service before you start this action again.`
+(`1 of 1 request was handed to the service.` for one), when `<k>` is above 0;
+for a command, `The command was started. Look at what it did before you
+start this action again.`, when the daemon says it started. A run that sent
+nothing says neither. Nothing in the app starts a run again: no button
+repeats a run or a start, and a new run is the person pressing the action
+again, after looking.
+
+While the runs are not known Changes says `Loading…`, or `Not connected to
+the daemon`; it never says there are none until it knows. At each connect
+the app reads two listings, at once, each given up after the command
+timeout: the runs that await a decision, and the newest 200. If either is
+refused or gets no answer, Changes drops what it held and says `The runs
+could not be read: <reason>` with `Try again`, which reads the two listings
+again and starts no run. With none, `No runs yet.` `Show older` reads the
+next page of 50 after the last run the listings reached, until a page comes
+back empty; a page that is refused or gets no answer says `The runs could
+not be read: <reason>` under the rows, which stay, and `Show older` is
+pressed again to try it. At each connect the listings replace what was
+awaiting: a run held as awaiting a decision that is in neither listing ended
+while the app did not know, and is no longer shown (one proposed after the
+newest listing's newest run stays). The runs listed follow the daemon's events, and a reconnect
+reads the two listings again. Changes has no filter and no sort. It is not
+saved as the bottom pane's tool: `app-layout.json` keeps whether the pane is
+open, so an app quit with Changes shown opens, at the next launch, the pane's
+own saved tool (none saved: the pane is not drawn).
+
+**Notifications.** The app tells a run's news in the window's own
+notifications, never in the operating system's. One tells that a run the app
+knew as open has ended, titled `<label> is done`, `<label> failed`, `<label>
+was refused`, `<label> met a conflict` or `<label> was cancelled`, and one
+that a run's plan changed after its approval, titled `<label>: the plan
+changed`; the text is `<record>: <what the run says>`, so a notification
+shows a record's title in the window, which is the owner's own data on
+their own screen; the log never holds it. A cancel the person
+pressed (no error from the daemon) tells nothing, and a newly proposed run
+tells nothing: the app's own opens its sheet, and any other shows as the dot
+on Changes. What was read at connect is told to nobody, a reconnect tells
+of a run that ended while the link was down, and nothing is told while the
+app does not know its runs. Of one batch at most five `done` notices are
+shown, then one, `and <n> more, in Changes`. A later notice of a run
+replaces its earlier one. One that says to look first stays until it is
+closed; the others hide by themselves. A notification never approves, and
+offers no button for it.
+
+**The app's log.** The app's log holds a run's id, its batch's, its plugin's
+and its action's id, a run's state, a count, and a failure's kind: a
+refusal's status and code, or a fixed sentence (the request timed out, the
+connection could not be made), never the text the error carries; it never
+holds a credential, a record's title or id, a value typed into a form, a
+plan's summary, detail, path, header, body or argument, an outcome's message
+or a run's error, a plugin's label or name, a runtime's or a Workspace's
+name, a destination or a folder.
 
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
 chip, a filter's text and a title are drawn on one line, with each
@@ -4281,10 +4589,12 @@ Be aware before relying on these; they do not exist today.
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes
   later.
-- The app's side of actions: the "Changes" tool, the approval sheet, a
-  record's action buttons and their input form. They are the next plan;
-  today a run is started, approved and cancelled through
-  [the API](#the-api) ([actions](#actions)).
+- In the app, for actions: a local action's command line shown before it
+  runs (the app asks first, naming the action and its records; the line is
+  in Changes afterwards), a filter or a sort in Changes, a run's inputs
+  shown back, a notification of the operating system, a menu for the
+  actions that do not fit a row, approving a plan with hidden characters,
+  and starting a run again from Changes.
 - Pruning old runs of actions: every run is kept
   ([actions](#actions), *what is kept*).
 - Agents proposing actions, a monitor's follow-up, and the provider role

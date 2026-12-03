@@ -41,9 +41,22 @@
 //! that rests on a record that offers a start reads its match once (the
 //! right pane asks it); an expansion reads its children, as the
 //! disclosure's click does.
+//!
+//! **Marks.** While the tool's view is offered an action that takes a
+//! selection ([`ToolTable::set_marks_offered`]), the first cell of each record
+//! row (never of a child row or a children note) starts with a checkbox
+//! ([`mark_id`]). It is no tab stop, and its click neither selects the row nor
+//! shows the detail: the keyboard's way is Space on the selected row
+//! ([`ToolTable::toggle_mark`]). At most [`MAX_SELECTION`] records are
+//! marked. The marks are record ids: they are cleared when the model starts
+//! over (a sort, a filter, a retry with no rows), and after any other change
+//! a mark whose record the model no longer holds is dropped. A selection
+//! never holds a record the person cannot see.
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -57,6 +70,7 @@ use smithagents_client::ClientError;
 use smithagents_core::plugin::{FieldInfo, ItemsPage, ResourceItem, SortInfo, ToolInfo, ViewInfo};
 use smithagents_theme::native::NativeTheme;
 
+use crate::actions_vm::{OfferTarget, MAX_SELECTION, SELECTION_FULL_TEXT};
 use crate::link::LinkError;
 use crate::plugins_model::PluginsModel;
 use crate::shell_state::ShellState;
@@ -67,6 +81,7 @@ use crate::table_vm::{
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
+use crate::views::action_start::notify_text;
 use crate::views::answered;
 
 /// Element id of the frame the table is drawn in.
@@ -80,14 +95,34 @@ pub const TOOL_TRY_AGAIN_ID: &str = "tool-try-again";
 /// Element id of a number in its cell, drawn on the cell's right.
 pub const TOOL_FIGURE_ID: &str = "tool-figure";
 const DISCLOSURE_ID: &str = "tool-disclosure";
+const MARK_ID: &str = "tool-mark";
 /// The first word of a disclosure's name, by what its click does.
 const EXPAND_LABEL: &str = "Expand";
 const COLLAPSE_LABEL: &str = "Collapse";
+/// The first word of a mark's name.
+const SELECT_LABEL: &str = "Select";
 
 /// The disclosure of record row `row`: the record at that index of the
 /// model's records, whatever rows of children are drawn above it.
 pub fn disclosure_id(row: usize) -> ElementId {
     (DISCLOSURE_ID, row).into()
+}
+
+/// The mark (checkbox) of the record at index `record` of the model's
+/// records, counted as [`disclosure_id`] counts.
+pub fn mark_id(record: usize) -> ElementId {
+    (MARK_ID, record).into()
+}
+
+/// What a mark's toggle did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOutcome {
+    Marked,
+    Unmarked,
+    /// [`MAX_SELECTION`] records are marked already: nothing changed.
+    Full,
+    /// The row is no record row, or no marks are offered: nothing changed.
+    NotARecord,
 }
 
 /// The width a column starts at: the title's wider than the others (the
@@ -141,6 +176,10 @@ pub struct ToolTable {
     widths: Vec<Option<Pixels>>,
     in_flight: Vec<InFlight>,
     reads: u64,
+    /// The first cell of each record row has a mark.
+    marks_offered: bool,
+    /// The ids of the records marked.
+    marks: Vec<String>,
 }
 
 /// A drawn row by what it shows, which a change of the rows does not move.
@@ -234,6 +273,8 @@ impl ToolTable {
             rows_answered: false,
             in_flight: Vec::new(),
             reads: 0,
+            marks_offered: false,
+            marks: Vec::new(),
         };
         (table, tool.is_some().then_some(first))
     }
@@ -499,6 +540,104 @@ impl ToolTable {
         self.changed_model(vec![fetch], cx);
     }
 
+    /// Whether the records have marks: the tool's view is offered an action
+    /// that takes a selection. Turning them off clears them.
+    pub(crate) fn set_marks_offered(&mut self, offered: bool, cx: &mut Context<TableState<Self>>) {
+        if self.marks_offered == offered {
+            return;
+        }
+        self.marks_offered = offered;
+        if !offered {
+            self.marks.clear();
+        }
+        cx.notify();
+    }
+
+    /// Toggles the mark of the record in drawn row `row`. A child row, a
+    /// children note, a row that is not drawn and a table with no marks
+    /// offered are no record: nothing changes. At [`MAX_SELECTION`] marks a
+    /// new one is refused ([`MarkOutcome::Full`]).
+    pub fn toggle_mark(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> MarkOutcome {
+        let Some(&RowRef::Record(record)) = self.rows.get(row) else {
+            return MarkOutcome::NotARecord;
+        };
+        self.toggle_record_mark(record, cx)
+    }
+
+    /// Toggles the mark of the record at index `record` of the model's
+    /// records.
+    fn toggle_record_mark(
+        &mut self,
+        record: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) -> MarkOutcome {
+        let Some(id) = self.record_id(record).map(str::to_owned) else {
+            return MarkOutcome::NotARecord;
+        };
+        if !self.marks_offered {
+            return MarkOutcome::NotARecord;
+        }
+        let outcome = match self.marks.iter().position(|marked| *marked == id) {
+            Some(at) => {
+                self.marks.remove(at);
+                MarkOutcome::Unmarked
+            }
+            None if self.marks.len() >= MAX_SELECTION => MarkOutcome::Full,
+            None => {
+                self.marks.push(id);
+                MarkOutcome::Marked
+            }
+        };
+        if outcome != MarkOutcome::Full {
+            cx.notify();
+        }
+        outcome
+    }
+
+    /// The records marked, in the table's order: each one's id and title.
+    pub fn marked(&self) -> Vec<OfferTarget> {
+        self.model
+            .records()
+            .iter()
+            .filter(|item| self.marks.contains(&item.id))
+            .map(|item| OfferTarget {
+                id: item.id.clone(),
+                title: item.title.clone(),
+            })
+            .collect()
+    }
+
+    /// Unmarks every record.
+    pub(crate) fn clear_marks(&mut self, cx: &mut Context<TableState<Self>>) {
+        if !self.marks.is_empty() {
+            self.marks.clear();
+            cx.notify();
+        }
+    }
+
+    /// The mark of record `record`: a checkbox named `Select <title>`, no tab
+    /// stop, whose click toggles the mark and stops there, so it neither
+    /// selects the row nor shows the detail. A fifty-first mark is said.
+    fn mark(&self, record: usize, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let item = self.model.records().get(record);
+        let title = item
+            .map(|item| shown_text(&item.title, MAX_SHOWN_LABEL_CHARS))
+            .unwrap_or_default();
+        let marked = item.is_some_and(|item| self.marks.contains(&item.id));
+        let name = format!("{SELECT_LABEL} {title}").trim_end().to_owned();
+        Checkbox::new(mark_id(record))
+            .small()
+            .tab_stop(false)
+            .checked(marked)
+            .accessibility_label(name)
+            .on_click(cx.listener(move |table, _: &bool, window, cx| {
+                cx.stop_propagation();
+                if table.delegate_mut().toggle_record_mark(record, cx) == MarkOutcome::Full {
+                    say_selection_full(window, cx);
+                }
+            }))
+    }
+
     fn toggle(&mut self, record: usize, cx: &mut Context<TableState<Self>>) {
         let fetch = self.model.toggle(record);
         self.changed_model(fetch.into_iter().collect(), cx);
@@ -559,10 +698,15 @@ impl ToolTable {
             Some(fetch) => {
                 self.generation = fetch.generation;
                 self.selected = None;
+                self.marks.clear();
                 true
             }
             None => false,
         };
+        // A mark whose record the model no longer holds is dropped.
+        let model = &self.model;
+        self.marks
+            .retain(|id| model.records().iter().any(|item| item.id == *id));
         self.rows = self.model.rows();
         self.send(fetches, cx);
         if started_over || self.selected.is_some() {
@@ -775,6 +919,12 @@ impl ToolTable {
                 table.delegate_mut().toggle(record, cx);
             }))
     }
+}
+
+/// Says that a selection holds the most records one action takes, in a
+/// notification of the window's own.
+pub(crate) fn say_selection_full(window: &mut Window, cx: &mut App) {
+    notify_text(NotificationType::Warning, SELECTION_FULL_TEXT, window, cx);
 }
 
 /// The colours a cell is drawn in, from the theme's tokens.
@@ -1027,13 +1177,20 @@ impl TableDelegate for ToolTable {
             .map(|cell| cell_element(cell, native.as_deref(), &paint, cx));
         let frame = div().w_full().min_w_0().overflow_hidden();
         match drawn {
-            RowRef::Record(record) if col == 0 && self.view.children.is_some() => frame
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(self.disclosure(record, paint.muted_foreground, cx))
-                .children(content)
-                .into_any_element(),
+            RowRef::Record(record)
+                if col == 0 && (self.marks_offered || self.view.children.is_some()) =>
+            {
+                frame
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(self.marks_offered, |cell| cell.child(self.mark(record, cx)))
+                    .when(self.view.children.is_some(), |cell| {
+                        cell.child(self.disclosure(record, paint.muted_foreground, cx))
+                    })
+                    .children(content)
+                    .into_any_element()
+            }
             RowRef::Child { .. } if col == 0 => frame.pl_5().children(content).into_any_element(),
             RowRef::ChildNote { .. } => frame
                 .pl_5()

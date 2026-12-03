@@ -20,6 +20,19 @@
 //! offers a start reads its match once (the right pane's); an expansion
 //! reads its children.
 //!
+//! **Actions.** Under the heading, the toolbar offers the plugin's actions for
+//! the view's resource, then its own ([`toolbar_actions`]). While the
+//! view's resource has an action of scope `selection`, the records have marks
+//! ([`ToolTable::set_marks_offered`]), Space on the table's selected row
+//! toggles its mark, and while a record is marked a bar between the filter
+//! chips and the table says how many and offers those actions for the
+//! records marked, in the table's order ([`selection_actions`]). Every press
+//! goes through the view's [`ActionStarter`], as a record's detail does: a
+//! local action asks first and names the records. A press acts only on what
+//! was drawn: when the marks or the plugin's actions changed since, it does
+//! nothing. The marks are cleared once the runs exist; a question that was
+//! cancelled keeps them.
+//!
 //! The table reads its first page when the view is made, and reads again
 //! when the data revision of its resource, or of its children's resource,
 //! moves (looked at while the model is connected: the plugins a reconnect
@@ -44,16 +57,20 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window,
+    div, AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window,
 };
+use smithagents_core::action::ActionInfo;
 use smithagents_core::plugin::ToolInfo;
 
+use crate::actions_vm::{
+    button_label, selection_actions, selection_count_text, toolbar_actions, Offer, CLEAR_LABEL,
+};
 use crate::model::Connection;
 use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
@@ -63,10 +80,13 @@ use crate::tools_vm::{
     placement, plugin_name, plugin_state_text, sync_error_text, tool_label, waits_for_a_secret,
     Placement,
 };
+use crate::views::action_start::{ActionStarter, StarterEvent};
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::pane_heading;
 use crate::views::settings::open_secrets_button;
-use crate::views::tool_table::{note_line, KeyMove, Retry, ToolTable, TOOL_TABLE_ID};
+use crate::views::tool_table::{
+    note_line, say_selection_full, KeyMove, MarkOutcome, Retry, ToolTable, TOOL_TABLE_ID,
+};
 
 /// Element id of a tool view's frame, which holds its focus.
 pub const TOOL_VIEW_ID: &str = "tool-view";
@@ -83,6 +103,25 @@ pub const TOOL_SECRETS_ID: &str = "tool-secrets";
 /// Element id of the Close button (in the bottom pane only).
 pub const TOOL_CLOSE_ID: &str = "tool-close";
 const CLOSE_LABEL: &str = "Close";
+/// Element id of the toolbar's row of buttons.
+pub const TOOL_ACTIONS_ID: &str = "tool-actions";
+/// Element id of the selection bar, drawn while a record is marked.
+pub const TOOL_SELECTION_ID: &str = "tool-selection";
+/// Element id of how many records are marked (a status).
+pub const TOOL_SELECTION_COUNT_ID: &str = "tool-selection-count";
+/// Element id of the button that unmarks every record.
+pub const TOOL_SELECTION_CLEAR_ID: &str = "tool-selection-clear";
+
+/// The toolbar's button for the action `action`: `tool-action-<action id>`.
+pub fn tool_action_id(action: &str) -> ElementId {
+    ElementId::Name(format!("tool-action-{action}").into())
+}
+
+/// The selection bar's button for the action `action`:
+/// `selection-action-<action id>`.
+pub fn selection_action_id(action: &str) -> ElementId {
+    ElementId::Name(format!("selection-action-{action}").into())
+}
 
 /// What a [`ToolView`] tells the pane it is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,10 +144,24 @@ pub struct ToolView {
     seen: (u64, u64),
     /// The model was connected when the view last looked.
     connected: bool,
+    /// Starts the plugin's actions this view offers, one at a time.
+    starter: Entity<ActionStarter>,
+    /// A focus handle for each action's button (the kit gives the focus back
+    /// to it when a question closes), by the row it is in and its id.
+    action_focus: HashMap<(Row, String), FocusHandle>,
     _observe: Subscription,
     _observe_table: Subscription,
     _selection: Subscription,
     _filters: Subscription,
+    _observe_starter: Subscription,
+    _started: Subscription,
+}
+
+/// A row of action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Row {
+    Toolbar,
+    Selection,
 }
 
 impl ToolView {
@@ -175,7 +228,19 @@ impl ToolView {
                 table.delegate_mut().set_filter(filter.clone(), cx)
             });
         });
-        Self {
+        let starter = cx.new({
+            let state = state.clone();
+            |cx| ActionStarter::new(state, cx)
+        });
+        // The buttons follow a start; the marks are cleared once the runs
+        // exist.
+        let observe_starter = cx.observe(&starter, |_, _, cx| cx.notify());
+        let started = cx.subscribe(&starter, |this, _, event: &StarterEvent, cx| {
+            let StarterEvent::Started = event;
+            this.table
+                .update(cx, |table, cx| table.delegate_mut().clear_marks(cx));
+        });
+        let mut view = Self {
             state,
             tool_id,
             placement,
@@ -184,11 +249,34 @@ impl ToolView {
             filter_bar,
             seen,
             connected,
+            starter,
+            action_focus: HashMap::new(),
             _observe: observe,
             _observe_table: observe_table,
             _selection: selection,
             _filters: filters,
-        }
+            _observe_starter: observe_starter,
+            _started: started,
+        };
+        view.offer_marks(cx);
+        view
+    }
+
+    /// The marks are offered while the view's resource has an action that
+    /// takes a selection.
+    fn offer_marks(&mut self, cx: &mut Context<Self>) {
+        let offered = {
+            let table = self.table.read(cx).delegate();
+            self.state
+                .read(cx)
+                .model()
+                .plugins()
+                .plugin(table.plugin())
+                .is_some_and(|plugin| !selection_actions(plugin, &table.view().resource).is_empty())
+        };
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_marks_offered(offered, cx)
+        });
     }
 
     /// The table's state, for tests (`TableState::dump`, `scroll_to_row`).
@@ -208,6 +296,7 @@ impl ToolView {
     /// usable while the table is failed (it may have been made, and failed,
     /// between the reconnect's load and the link being usable).
     fn follow_state(&mut self, cx: &mut Context<Self>) {
+        self.offer_marks(cx);
         let (connected, revisions) = {
             let model = self.state.read(cx).model();
             (
@@ -261,6 +350,284 @@ impl ToolView {
                 cx.notify();
             }
         });
+    }
+}
+
+impl ToolView {
+    /// The id of the plugin that declares this view's tool, and its resource.
+    fn plugin_and_resource(&self, cx: &App) -> (String, String) {
+        let table = self.table.read(cx).delegate();
+        (table.plugin().to_owned(), table.view().resource.clone())
+    }
+
+    /// The toolbar's row of buttons; `None` when the plugin offers none.
+    /// Each button is off while a start waits.
+    fn toolbar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let busy = self.starter.read(cx).busy();
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        let actions: Vec<ActionInfo> = self
+            .state
+            .read(cx)
+            .model()
+            .plugins()
+            .plugin(&plugin_id)
+            .map(|plugin| {
+                toolbar_actions(plugin, &resource)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.action_focus
+            .retain(|(row, id), _| *row != Row::Toolbar || actions.iter().any(|a| a.id == *id));
+        if actions.is_empty() {
+            return None;
+        }
+        let buttons: Vec<AnyElement> = actions
+            .into_iter()
+            .map(|action| {
+                let handle = self
+                    .action_focus
+                    .entry((Row::Toolbar, action.id.clone()))
+                    .or_insert_with(|| cx.focus_handle())
+                    .clone();
+                Button::new(tool_action_id(&action.id))
+                    .label(button_label(&action))
+                    .outline()
+                    .small()
+                    .track_focus(&handle)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.press_toolbar(&action, &handle, window, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            h_flex()
+                .id(TOOL_ACTIONS_ID)
+                .test_support()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .children(buttons)
+                .into_any_element(),
+        )
+    }
+
+    /// A toolbar button, drawn for `action`, pressed: nothing unless the
+    /// plugin still offers that very action there; otherwise the starter
+    /// begins it. An action of scope `resource` applies to the view's
+    /// resource, the plugin's own to none; neither applies to a record.
+    fn press_toolbar(
+        &mut self,
+        action: &ActionInfo,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        let still = self
+            .state
+            .read(cx)
+            .model()
+            .plugins()
+            .plugin(&plugin_id)
+            .is_some_and(|plugin| {
+                toolbar_actions(plugin, &resource)
+                    .into_iter()
+                    .any(|offered| offered == action)
+            });
+        if !still {
+            tracing::debug!(
+                "the plugin's actions changed since the button was drawn; nothing started"
+            );
+            return;
+        }
+        let offer = Offer {
+            plugin_id,
+            resource: action.applies_to.is_some().then_some(resource),
+            action: action.clone(),
+            targets: Vec::new(),
+        };
+        focus.focus(window, cx);
+        self.starter
+            .update(cx, |starter, cx| starter.begin(offer, window, cx));
+    }
+
+    /// The selection bar: how many records are marked, a button for each
+    /// action that takes a selection, and `Clear`; `None` while no record is
+    /// marked. Each button is off while a start waits.
+    fn selection_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let marked: Vec<String> = self
+            .table
+            .read(cx)
+            .delegate()
+            .marked()
+            .into_iter()
+            .map(|target| target.id)
+            .collect();
+        if marked.is_empty() {
+            return None;
+        }
+        let busy = self.starter.read(cx).busy();
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        let actions: Vec<ActionInfo> = self
+            .state
+            .read(cx)
+            .model()
+            .plugins()
+            .plugin(&plugin_id)
+            .map(|plugin| {
+                selection_actions(plugin, &resource)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.action_focus
+            .retain(|(row, id), _| *row != Row::Selection || actions.iter().any(|a| a.id == *id));
+        let count = SharedString::from(selection_count_text(marked.len()));
+        let buttons: Vec<AnyElement> = actions
+            .into_iter()
+            .map(|action| {
+                let handle = self
+                    .action_focus
+                    .entry((Row::Selection, action.id.clone()))
+                    .or_insert_with(|| cx.focus_handle())
+                    .clone();
+                let drawn = marked.clone();
+                Button::new(selection_action_id(&action.id))
+                    .label(button_label(&action))
+                    .outline()
+                    .small()
+                    .track_focus(&handle)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.press_selection(&action, &drawn, &handle, window, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            h_flex()
+                .id(TOOL_SELECTION_ID)
+                .test_support()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .pb_2()
+                .child(
+                    div()
+                        .id(TOOL_SELECTION_COUNT_ID)
+                        .role(Role::Status)
+                        .test_support()
+                        .aria_label(count.clone())
+                        .text_xs()
+                        .child(count),
+                )
+                .children(buttons)
+                .child(
+                    Button::new(TOOL_SELECTION_CLEAR_ID)
+                        .label(CLEAR_LABEL)
+                        .ghost()
+                        .small()
+                        .accessibility_label(CLEAR_LABEL)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.table
+                                .update(cx, |table, cx| table.delegate_mut().clear_marks(cx))
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A selection bar's button, drawn for `action` and the records `drawn`
+    /// (ids, in the table's order), pressed: nothing unless exactly those
+    /// records are still marked and the plugin still offers that very
+    /// action for them (a press never acts on a record the person did not
+    /// see marked); otherwise the starter begins it with the records as
+    /// they are marked.
+    fn press_selection(
+        &mut self,
+        action: &ActionInfo,
+        drawn: &[String],
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        let targets = self.table.read(cx).delegate().marked();
+        let same = targets.len() == drawn.len()
+            && targets
+                .iter()
+                .zip(drawn)
+                .all(|(target, id)| target.id == *id);
+        let still = self
+            .state
+            .read(cx)
+            .model()
+            .plugins()
+            .plugin(&plugin_id)
+            .is_some_and(|plugin| {
+                selection_actions(plugin, &resource)
+                    .into_iter()
+                    .any(|offered| offered == action)
+            });
+        if targets.is_empty() || !same || !still {
+            tracing::debug!(
+                "the marks or the plugin's actions changed since the button was drawn; nothing started"
+            );
+            return;
+        }
+        let offer = Offer {
+            plugin_id,
+            resource: Some(resource),
+            action: action.clone(),
+            targets,
+        };
+        focus.focus(window, cx);
+        self.starter
+            .update(cx, |starter, cx| starter.begin(offer, window, cx));
+    }
+
+    /// Space on the table's selected row toggles its mark. A fifty-first
+    /// mark is said. It takes the key only while the table has the focus and
+    /// a record row is selected; no other key, and no modifier. Nothing
+    /// focusable sits inside the table, so `contains_focused` is the table.
+    fn table_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "space" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        if !self
+            .table
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx)
+        {
+            return;
+        }
+        let outcome = self.table.update(cx, |table, cx| {
+            let row = table.selected_row()?;
+            Some(table.delegate_mut().toggle_mark(row, cx))
+        });
+        match outcome {
+            None | Some(MarkOutcome::NotARecord) => {}
+            Some(MarkOutcome::Full) => {
+                cx.stop_propagation();
+                say_selection_full(window, cx);
+            }
+            Some(MarkOutcome::Marked | MarkOutcome::Unmarked) => cx.stop_propagation(),
+        }
     }
 }
 
@@ -377,6 +744,8 @@ impl Render for ToolView {
                 .py_2()
                 .child(note_line(text, color, retry))
         });
+        let toolbar = self.toolbar(cx);
+        let selection_bar = self.selection_bar(cx);
         v_flex()
             .id(TOOL_VIEW_ID)
             .test_support()
@@ -415,6 +784,7 @@ impl Render for ToolView {
                             )
                         }),
                 )
+                .children(toolbar)
                 .when_some(said.state, |this, text| {
                     this.child(status_line(TOOL_STATE_ID, text, foreground, self.placement))
                 })
@@ -436,10 +806,15 @@ impl Render for ToolView {
                     ))
                 })
                 .child(self.filter_bar.clone())
+                .children(selection_bar)
                 .child(
                     div()
                         .id(TOOL_TABLE_ID)
                         .test_support()
+                        // Space marks the selected row; the kit binds none.
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            this.table_key(event, window, cx)
+                        }))
                         // Before the kit's table, which is inside: its own
                         // Right and Left select a column, even with column
                         // selection off. They stop here.

@@ -685,6 +685,7 @@ impl WorkspacesPage {
                 cancel_id: DAEMON_QUESTION_CANCEL_ID,
                 confirm_id: DAEMON_QUESTION_CONFIRM_ID,
                 confirm: SharedString::from(button),
+                confirm_ignores_enter: false,
             },
             move |window, cx| {
                 let event = PageEvent::Steps {

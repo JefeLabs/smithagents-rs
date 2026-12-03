@@ -814,6 +814,7 @@ fn confirm_create_intent(
         cancel_id: CREATE_INTENT_CANCEL_ID,
         confirm_id: CREATE_INTENT_CONFIRM_ID,
         confirm: CREATE_INTENT_CONFIRM_LABEL.into(),
+        confirm_ignores_enter: false,
     };
     question::ask(
         asked,
@@ -844,6 +845,7 @@ fn confirm_start_agent(
         cancel_id: START_AGENT_CANCEL_ID,
         confirm_id: START_AGENT_CONFIRM_ID,
         confirm: START_AGENT_CONFIRM_LABEL.into(),
+        confirm_ignores_enter: false,
     };
     question::ask(
         asked,

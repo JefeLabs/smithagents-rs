@@ -996,6 +996,7 @@ impl SettingsPane {
                 cancel_id: SECRET_REMOVE_CANCEL_ID,
                 confirm_id: SECRET_REMOVE_CONFIRM_ID,
                 confirm: REMOVE_LABEL.into(),
+                confirm_ignores_enter: false,
             },
             move |window, cx| {
                 let (target, focused) = (target.clone(), focused.clone());

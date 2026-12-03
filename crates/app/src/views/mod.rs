@@ -3,16 +3,22 @@
 //! theme (`cx.theme()`) and, for regions, tokens and agent accents, from
 //! [`crate::theme_adapter`]; nothing here writes a literal color.
 
+pub mod action_runs_watch;
+pub mod action_start;
 pub mod agents;
 pub mod banner;
 pub mod bottom_pane;
 pub mod center;
+pub mod changes;
 pub mod feedback;
 pub mod filter_bar;
+pub mod input_form;
 pub mod intents;
+pub(crate) mod keys;
 pub(crate) mod question;
 pub mod rail;
 pub mod record_pane;
+pub mod run_sheet;
 pub mod settings;
 pub mod status_bar;
 pub mod tabs;
