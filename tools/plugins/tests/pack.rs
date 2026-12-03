@@ -69,7 +69,10 @@ fn assert_not_writable_by_others(_path: &Path) {}
 #[test]
 fn the_fixtures_are_packed_with_valid_manifests() {
     let packed = pack_fixtures_once();
-    assert_eq!(packed.ids, [&FIXTURES[..], &["github"]].concat());
+    assert_eq!(
+        packed.ids,
+        [&FIXTURES[..], &["github", "workbrokr"]].concat()
+    );
     for id in FIXTURES {
         check_fixture(&packed.dir, id);
     }
@@ -215,6 +218,41 @@ fn without_fixtures_only_the_real_plugins_are_packed() {
         fixtures: false,
     })
     .unwrap();
-    assert_eq!(packed.ids, ["github"]);
+    assert_eq!(packed.ids, ["github", "workbrokr"]);
     check_github(out.path());
+    check_workbrokr(out.path());
+}
+
+/// workbrokr's plugin has no code: its folder holds its manifest, the
+/// source file's text, and nothing else.
+fn check_workbrokr(dir: &Path) {
+    let dir = dir.join("workbrokr");
+    let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
+    assert_eq!(text, include_str!("../../../plugins/workbrokr/plugin.toml"));
+    let manifest = Manifest::parse(&text).unwrap();
+    assert_eq!(manifest.id.as_ref(), "workbrokr");
+    assert_eq!(manifest.host, HostMode::Command);
+    assert_eq!(manifest.entry, None);
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["plugin.toml"]);
+    assert_not_writable_by_others(&dir);
+    assert_not_writable_by_others(&dir.join("plugin.toml"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("plugin.toml"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+}
+
+#[test]
+fn workbrokr_is_packed_with_its_manifest_and_nothing_else() {
+    check_workbrokr(&pack_fixtures_once().dir);
 }

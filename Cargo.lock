@@ -8060,6 +8060,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smithagents-plugin-workbrokr"
+version = "0.1.0"
+dependencies = [
+ "smithagents-plugin-protocol",
+]
+
+[[package]]
 name = "smithagents-plugins-tool"
 version = "0.1.0"
 dependencies = [
@@ -8094,6 +8101,7 @@ dependencies = [
  "smithagents-plugin-github",
  "smithagents-plugin-host",
  "smithagents-plugin-protocol",
+ "smithagents-plugin-workbrokr",
  "smithagents-plugins-tool",
  "smithagents-server",
  "smithagents-test-support",

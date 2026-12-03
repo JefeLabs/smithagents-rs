@@ -1863,3 +1863,20 @@ fn the_accepted_side_of_an_agent_provider_s_limits() {
         assert!(m.notes.is_empty(), "{word}");
     }
 }
+
+/// The guide's command plugin manifest example is the fenced `host = "command"`
+/// block of `docs/plugins.md`; a later edit of the guide that breaks it fails
+/// here.
+#[test]
+fn the_guides_command_manifest_example_parses() {
+    let guide = include_str!("../../../docs/plugins.md");
+    let mut blocks = guide.split("```toml\n").skip(1).filter_map(|rest| {
+        let block = rest.split("```").next()?;
+        block.contains("host = \"command\"").then_some(block)
+    });
+    let example = blocks.next().expect("the guide has a command manifest");
+    assert!(blocks.next().is_none(), "one command manifest example");
+    let manifest = Manifest::parse(example).unwrap();
+    assert_eq!(format!("{}", manifest.id), "efforts");
+    assert!(manifest.notes.is_empty(), "{:?}", manifest.notes);
+}
