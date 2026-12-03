@@ -265,6 +265,10 @@ struct Inner {
     /// environment has resolved since: the next refusal is a `debug` line.
     /// One for the service, not one for each agent.
     refusal_warned: AtomicBool,
+    /// The same for a message refused for its program: its own flag, so
+    /// neither refusal hides the other's first warning. Reset when a program
+    /// was usable for a message.
+    program_refusal_warned: AtomicBool,
 }
 
 impl Inner {
@@ -463,6 +467,7 @@ impl AgentService {
                 programs: Mutex::default(),
                 agent_env: Mutex::default(),
                 refusal_warned: AtomicBool::new(false),
+                program_refusal_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -954,6 +959,9 @@ impl AgentService {
                 self.log_refusal(id, &refused);
                 return Err(refused);
             }
+            self.inner
+                .program_refusal_warned
+                .store(false, Ordering::Relaxed);
         }
         let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
@@ -1012,7 +1020,11 @@ impl AgentService {
     /// an environment last resolved, else at `debug`.
     fn log_refusal(&self, id: AgentId, e: &ServiceError) {
         let logged = e.logged();
-        if self.inner.refusal_warned.swap(true, Ordering::Relaxed) {
+        let flag = match e {
+            ServiceError::ProgramUnavailable(_) => &self.inner.program_refusal_warned,
+            _ => &self.inner.refusal_warned,
+        };
+        if flag.swap(true, Ordering::Relaxed) {
             tracing::debug!(agent_id = %id, "{logged}");
         } else {
             tracing::warn!(agent_id = %id, "{logged}");
@@ -4308,6 +4320,65 @@ mod tests {
     // runtime); `crate::test_log` captures `info` and above, so the `debug`
     // line of a repeated refusal is not seen here: `tests/api.rs` counts
     // both levels.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![a_turn()]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager.clone()));
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.fail(UNRESOLVED);
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let (log, _capturing) = Log::capture();
+
+        // The program's refusal warns first ...
+        manager.set_enabled("claude-code", false).await.unwrap();
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::ProgramUnavailable(_)), "{err:?}");
+        // ... and does not hide the environment's first warning after it.
+        manager.set_enabled("claude-code", true).await.unwrap();
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::AgentEnvUnresolved(_)), "{err:?}");
+        let id = agent.id.to_string();
+        let warned = |class: &str| {
+            log.lines(class)
+                .iter()
+                .filter(|line| line.contains("WARN") && line.contains(&id))
+                .count()
+        };
+        assert_eq!(warned(PROGRAM_UNAVAILABLE_CLASS), 1);
+        assert_eq!(warned(CLASS), 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_refusal_is_logged_by_its_class_at_warn_once_until_the_environment_resolves() {
         let fx = fixture(vec![a_turn()]).await;
