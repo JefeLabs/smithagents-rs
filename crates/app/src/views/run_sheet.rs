@@ -869,7 +869,8 @@ impl Render for RunSheet {
             note_text(&self.shown, model)
         };
         let unsure = self.unsure(model);
-        let unread = unsure && self.doubt.as_ref().is_some_and(|doubt| doubt.unread);
+        let unread = (unsure && self.doubt.as_ref().is_some_and(|doubt| doubt.unread))
+            || self.shown.unheld(model);
         let approvals = self.shown.approvals(model).len();
         let approvable = self.shown.decision(model).is_some() && !unsure && connected && !self.busy;
         let cancellable = self.shown.cancellable(model).len();

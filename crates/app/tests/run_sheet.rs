@@ -587,6 +587,54 @@ fn a_read_that_fails_after_no_answer_leaves_no_approve(cx: &mut TestAppContext) 
     assert_eq!(opened.tools.sent().len(), 1);
 }
 
+/// Whether the sheet gives a reason: any of its lines that say why Approve
+/// is off or what it is for.
+fn a_reason_is_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    [
+        RUN_SHEET_NOTE_ID,
+        RUN_SHEET_CHANGED_ID,
+        RUN_SHEET_OFFLINE_ID,
+        RUN_SHEET_UNSURE_ID,
+        RUN_SHEET_SAID_ID,
+    ]
+    .into_iter()
+    .any(|id| drawn(cx, window, id))
+}
+
+#[gpui_kit::test]
+fn a_sheet_that_awaits_with_approve_off_always_says_why(cx: &mut TestAppContext) {
+    // The runs are no longer known (a failed read at a connect): the copy
+    // still says "Awaiting your approval", and the sheet says it is unsure.
+    let opened = open_with(cx, vec![proposed(1, "i-1")]);
+    let window = opened.window;
+    sheet(cx, &opened, SheetRuns::One(run_id(1)));
+    assert!(enabled(cx, window, RUN_SHEET_APPROVE_ID));
+    dispatch(cx, &opened, Action::ActionRunsUnknown);
+    assert!(!enabled(cx, window, RUN_SHEET_APPROVE_ID));
+    assert_eq!(
+        text(cx, window, RUN_SHEET_UNSURE_ID).as_deref(),
+        Some(UNSURE_TEXT)
+    );
+    assert!(a_reason_is_drawn(cx, window));
+
+    // Offline: Approve is off and the sheet says so, on a sheet whose run
+    // is held.
+    let opened = open_with(cx, vec![proposed(2, "i-2")]);
+    let window = opened.window;
+    sheet(cx, &opened, SheetRuns::One(run_id(2)));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert!(!enabled(cx, window, RUN_SHEET_APPROVE_ID));
+    assert_eq!(
+        text(cx, window, RUN_SHEET_OFFLINE_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    assert!(a_reason_is_drawn(cx, window));
+}
+
 #[gpui_kit::test]
 fn a_read_that_is_refused_after_a_refusal_says_so_and_leaves_no_approve(cx: &mut TestAppContext) {
     let opened = open_with(cx, vec![proposed(1, "i-1")]);

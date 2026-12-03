@@ -187,6 +187,15 @@ impl Shown {
         })
     }
 
+    /// Some copy was awaiting a decision and the model no longer holds its
+    /// run (the runs were forgotten after a read that failed): the copy is
+    /// drawn as it was, and nothing can be approved for it.
+    pub fn unheld(&self, model: &ActionRunsModel) -> bool {
+        self.runs
+            .iter()
+            .any(|copy| copy.approvable() && model.run(copy.id).is_none())
+    }
+
     /// The copies whose run the model holds as awaiting a decision, each
     /// with what was said of its plan.
     fn awaiting<'a>(
