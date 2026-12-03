@@ -34,7 +34,8 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 
 use crate::action_runs::NewsKind;
 use crate::action_runs_vm::{
-    action_label, handed_over_text, more_done_text, more_done_title, notice, MAX_DONE_NOTICES,
+    action_label, handed_over_text, more_done_text, more_done_title, notice, RunNotice,
+    MAX_DONE_NOTICES,
 };
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
@@ -77,6 +78,26 @@ pub fn run_notice_id(run: ActionRunId) -> ElementId {
 /// The text of a batch's count notification, a `Label`.
 pub fn more_done_id(batch: ActionBatchId) -> ElementId {
     ElementId::Name(format!("run-notice-more-{batch}").into())
+}
+
+/// A notification of one run, keyed by the run as the watch's own are: a
+/// later notice of the run replaces it and no other run's does. A start
+/// that answered with a run already ended uses it.
+pub(crate) fn notify_run(
+    run: ActionRunId,
+    told: RunNotice,
+    stays: bool,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    Push::Run {
+        run,
+        title: told.title,
+        text: told.text,
+        error: told.error,
+        stays,
+    }
+    .send(window, cx);
 }
 
 /// A listing's answer: the runs, or why not; `None` when none came in time.

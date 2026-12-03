@@ -64,6 +64,7 @@ use crate::shell_state::ShellState;
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, NOT_CONNECTED_TEXT};
+use crate::views::action_runs_watch::notify_run;
 use crate::views::input_form::InputForm;
 use crate::views::keys::without_enter;
 use crate::views::question::{self, Question};
@@ -483,14 +484,10 @@ impl ActionStarter {
                 continue;
             }
             if let Some(told) = run_notice(run, NewsKind::Ended) {
-                let kind = if told.error {
-                    NotificationType::Error
-                } else {
-                    NotificationType::Success
-                };
-                // What says to look first stays until it is closed.
+                // What says to look first stays until it is closed. The
+                // notice is the run's own, so a batch of failures shows each.
                 let stays = handed_over_text(run).is_some();
-                notify(kind, told.title, told.text, stays, window, cx);
+                notify_run(run.id, told, stays, window, cx);
             }
         }
     }

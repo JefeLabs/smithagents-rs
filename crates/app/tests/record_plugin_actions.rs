@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::DateTime;
-use common::action_runs::{batch_id, failed, local_command, proposed};
+use common::action_runs::{batch_id, failed, local_command, proposed, run_id};
 use common::tools::{
     github_with_actions, item, needs_auth, page, with_state, work_status, FakeTools, RunCall,
 };
@@ -40,6 +40,7 @@ use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::NOT_CONNECTED_TEXT;
+use smithagents_app::views::action_runs_watch::run_notice_id;
 use smithagents_app::views::action_start::{
     ACTION_NOTICE_ID, LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID, LOCAL_QUESTION_TEXT_ID,
     LOCAL_QUESTION_TITLE_ID,
@@ -483,11 +484,13 @@ fn a_local_run_that_already_failed_is_a_notification_of_its_own(cx: &mut TestApp
         )],
     }));
     frame(cx, window);
-    let said = notice(cx, window).unwrap();
+    // The run's own notice, beside the one that says the start went through.
+    let said = text(cx, window, run_notice_id(run_id(3))).unwrap();
     assert!(
         said.starts_with("Effort e-1: ") && said.contains("the command could not start"),
         "{said}"
     );
+    assert_eq!(notice(cx, window).as_deref(), Some("Finish started"));
     assert!(!drawn(cx, window, RUN_SHEET_ID));
 }
 

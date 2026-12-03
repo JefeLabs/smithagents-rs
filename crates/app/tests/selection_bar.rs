@@ -19,7 +19,7 @@ mod common;
 use std::rc::Rc;
 
 use chrono::DateTime;
-use common::action_runs::{batch_id, in_batch, local_command, proposed};
+use common::action_runs::{batch_id, failed, in_batch, local_command, proposed, run_id};
 use common::tools::{
     github_with_actions, item, needs_auth, page, with_state, work_status, FakeTools, RunCall,
 };
@@ -40,6 +40,7 @@ use smithagents_app::views::action_start::{
     ACTION_FORM_CANCEL_ID, ACTION_FORM_ID, ACTION_FORM_SUBMIT_ID, ACTION_FORM_SUBTITLE_ID,
     ACTION_NOTICE_ID, LOCAL_QUESTION_CANCEL_ID, LOCAL_QUESTION_RUN_ID, LOCAL_QUESTION_TEXT_ID,
 };
+use smithagents_app::views::action_runs_watch::run_notice_id;
 use smithagents_app::views::filter_bar::{filter_chip_id, filter_item_id};
 use smithagents_app::views::run_sheet::{RUN_SHEET_ID, RUN_SHEET_TITLE_ID};
 use smithagents_app::views::tool_table::{disclosure_id, mark_id};
@@ -765,4 +766,43 @@ fn the_toolbar_offers_the_resources_actions_then_the_plugins_own(cx: &mut TestAp
         vec![with_state(github_with_actions(), needs_auth())],
     );
     assert!(!drawn(cx, window, TOOL_ACTIONS_ID));
+}
+
+#[gpui_kit::test]
+fn each_failed_run_of_a_local_start_has_its_own_notice(cx: &mut TestAppContext) {
+    let efforts: Vec<ResourceItem> = (1..=3)
+        .map(|n| item(&format!("e-{n}"), &format!("E{n}"), json!({})))
+        .collect();
+    let (opened, view) = shown(cx, work_status(), "work:efforts", efforts);
+    let window = opened.window;
+    for row in 0..3 {
+        mark_row(cx, &view, row);
+    }
+    frame(cx, window);
+    click(cx, window, selection_action_id("retire"));
+    click(cx, window, LOCAL_QUESTION_RUN_ID);
+    let runs: Vec<ActionRun> = (1..=3)
+        .map(|n| {
+            let mut run = failed(local_command(n, &format!("e-{n}")), "it failed", 0);
+            run.action = "retire".into();
+            run.label = "Retire".into();
+            run.batch_id = batch_id(1);
+            run
+        })
+        .collect();
+    opened.tools.answer_start(Ok(ActionBatch {
+        id: batch_id(1),
+        runs,
+    }));
+    frame(cx, window);
+    for n in 1..=3 {
+        assert!(
+            drawn(cx, window, run_notice_id(run_id(n))),
+            "run {n} has a notice of its own"
+        );
+    }
+    assert!(
+        drawn(cx, window, ACTION_NOTICE_ID),
+        "the started notice is not replaced by a failure"
+    );
 }
