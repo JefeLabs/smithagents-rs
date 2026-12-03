@@ -4367,6 +4367,19 @@ mod tests {
             assert_eq!(agent.program, AgentProgram::ClaudeCode);
             assert_eq!(fx.agent(agent.id).await.program, AgentProgram::ClaudeCode);
         }
+        // A program other than the default is kept too: with no program
+        // status connected nothing is refused, so a Codex agent is made and
+        // its stored row names Codex.
+        let bare = fixture(vec![]).await;
+        for base in [None, Some("main")] {
+            let agent = bare
+                .svc
+                .create_agent_with_program(bare.repo.id, base, Some(AgentProgram::Codex))
+                .await
+                .unwrap();
+            assert_eq!(agent.program, AgentProgram::Codex);
+            assert_eq!(bare.agent(agent.id).await.program, AgentProgram::Codex);
+        }
         // A program this build cannot run is refused before anything is made.
         let before = fx.store.list_agents(true).await.unwrap().len();
         let err = fx

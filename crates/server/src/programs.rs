@@ -337,8 +337,9 @@ impl ProgramService {
     /// A run found no file at `file`, which `program`'s answer named: when
     /// the held answer still names that file, it is forgotten; then its
     /// commands are checked again (a new check after the forget; one that
-    /// runs is joined only when nothing was held), and a change is published. A held answer that is newer and names another file, or
-    /// none, was made by a check since: nothing more is asked of it.
+    /// runs is joined only when nothing was held), and a change is published.
+    /// A held answer that is newer and names another file, or none, was made
+    /// by a check since: nothing more is asked of it.
     pub async fn found_nothing(&self, program: AgentProgram, file: &Path) {
         let Some(provider) = self.provider(program) else {
             return;

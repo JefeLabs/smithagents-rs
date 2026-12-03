@@ -894,8 +894,13 @@ async fn base_after_the_start_check(client: &Client) -> u64 {
     within("the check at the start", async {
         loop {
             let status = client.programs().await.unwrap();
+            // The answer can be held a moment before its event is published:
+            // read the base only once the event is there.
             if status.programs[0].state != ProgramState::Unchecked {
-                return client.health().await.unwrap().latest_seq;
+                let seq = client.health().await.unwrap().latest_seq;
+                if seq >= 1 {
+                    return seq;
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
