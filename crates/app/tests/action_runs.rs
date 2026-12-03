@@ -48,16 +48,10 @@ fn loaded() -> ShellModel {
 fn a_connects_listings_replace_what_was_awaiting() {
     let mut model = loaded();
     // A run proposed after the newest listing was read, told by an event.
-    model.apply(Action::ActionRunsUpserted(vec![at(
-        proposed(5, "i-5"),
-        10,
-    )]));
+    model.apply(Action::ActionRunsUpserted(vec![at(proposed(5, "i-5"), 10)]));
     // A run held as awaiting that ended while the app was offline, and a
     // run that ended: neither is in the new listings.
-    model.apply(Action::ActionRunsUpserted(vec![at(
-        proposed(7, "i-7"),
-        -1,
-    )]));
+    model.apply(Action::ActionRunsUpserted(vec![at(proposed(7, "i-7"), -1)]));
     let ended = at(done(running(approved(proposed(8, "i-8"))), None), -2);
     model.apply(Action::ActionRunsUpserted(vec![ended.clone()]));
     assert_eq!(model.action_runs().awaiting(), 5);

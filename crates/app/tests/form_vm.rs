@@ -219,7 +219,10 @@ fn a_required_field_left_empty_and_a_number_that_is_none_are_problems() {
         entries[2] = Entry::Text(typed.into());
         let problems = form_values(fields, &entries).unwrap_err();
         assert_eq!(problems[1].key, "count", "{typed}");
-        assert_eq!(problems[1].text, "Count is too large a whole number to send.");
+        assert_eq!(
+            problems[1].text,
+            "Count is too large a whole number to send."
+        );
         assert!(!problems[1].text.contains(typed));
     }
     // The bounds themselves go through, as numbers.
