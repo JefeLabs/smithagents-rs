@@ -71,6 +71,15 @@ fn every_way_a_page_can_be_wrong_has_a_sentence_that_quotes_nothing_it_printed()
             .into_bytes(),
             PageError::Shape,
         ),
+        // A misspelt member of a record, which would be dropped unseen.
+        (
+            OK.replace("\"updated_at\"", "\"updatedAt\"").into_bytes(),
+            PageError::Shape,
+        ),
+        (
+            OK.replace("\"url\"", "\"link\"").into_bytes(),
+            PageError::Shape,
+        ),
         (
             OK.replace("\"done\":false", "\"done\":\"no\"").into_bytes(),
             PageError::Shape,

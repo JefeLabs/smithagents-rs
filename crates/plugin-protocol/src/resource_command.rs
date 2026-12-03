@@ -106,6 +106,8 @@ const PAGE_MEMBERS: [&str; 5] = [
     "snapshot_complete",
 ];
 
+const ITEM_MEMBERS: [&str; 6] = ["id", "title", "url", "updated_at", "version", "fields"];
+
 /// The fixed sentence for a contract error; it never carries the error's
 /// own text, which names an id or a count.
 fn contract_sentence(error: &ContractError) -> &'static str {
@@ -155,6 +157,19 @@ impl SyncPage {
                 .iter()
                 .any(|m| *m != "next_cursor" && !members.contains_key(*m))
         {
+            return Err(PageError::Shape);
+        }
+        // A misspelt member of a record would be dropped without a word.
+        let records_known = members
+            .get("upserts")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|upserts| {
+                upserts.iter().all(|u| {
+                    u.as_object()
+                        .is_some_and(|o| o.keys().all(|k| ITEM_MEMBERS.contains(&k.as_str())))
+                })
+            });
+        if !records_known {
             return Err(PageError::Shape);
         }
         let page: SyncPage = serde_json::from_value(value).map_err(|_| PageError::Shape)?;
