@@ -14,19 +14,21 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use common::intents::intent;
 use common::page::{
     choose_in_menu, click, current_shell, dialog_open, disabled, drawn, fill, frame, has_focus,
-    label, menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, press, read_json,
-    shell_state, status_text, until,
+    label, menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, open_with_host,
+    press, read_json, shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
-use common::ui::allow_link_threads;
+use common::ui::{agent, allow_link_threads};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
@@ -59,6 +61,7 @@ use smithagents_app::workspace_vm::{
 use smithagents_app::workspaces::{
     workspace_folder, Place, RuntimeId, RuntimeRef, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
 };
+use smithagents_center_host::{HostCall, RecordingHost};
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_core::intent::{IntentState, Phase};
@@ -780,7 +783,7 @@ fn a_runtime_the_shell_does_not_show_is_edited_freely(cx: &mut TestAppContext) {
     let scripted = ScriptedRemote::new(scripted_config(None, None));
     let (window, root) = open_page(cx, &home, two_runtimes(), &scripted);
     let list_file = home.join("app-workspaces.json");
-    assert_eq!(shown(cx, &root), STUDIO, "Studio is open at Laptop");
+    assert_eq!(shown(cx, &root), STUDIO, "Studio is shown at Laptop");
 
     // Build box's menu: Edit…, Remove…, then the daemon's items.
     open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
@@ -1093,7 +1096,7 @@ fn ask_remove(
 fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // Studio, open at Laptop, with build box and gpu box.
+    // Studio, shown at its runtime Laptop, with build box and gpu box.
     let mut gpu = build_box_runtime(GPU_RUNTIME);
     gpu["name"] = json!("gpu box");
     gpu["destination"] = json!("dev@gpu.example");
@@ -2498,13 +2501,25 @@ fn hold_the_queue(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
     });
 }
 
+/// How many tabs the engine was told to close.
+fn closes(host: &Rc<RefCell<RecordingHost>>) -> usize {
+    host.borrow()
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, HostCall::Close(_)))
+        .count()
+}
+
 #[gpui_kit::test]
 fn the_runtime_selector_switches_the_runtime_shown(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
-    // Studio is open at Laptop, with build box and a runtime this version
-    // cannot use, "far".
+    // Studio's agent "Mercury", whose chat tab is open while Laptop is shown.
+    let mercury = agent("Mercury");
+    let agents = vec![mercury.clone()];
+    let (shells, asked) = offline_shells_at(&home, move |_| agents.clone());
+    // Studio is shown at its runtime Laptop, with build box and a runtime
+    // this version cannot use, "far".
     let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
         {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
@@ -2513,12 +2528,18 @@ fn the_runtime_selector_switches_the_runtime_shown(cx: &mut TestAppContext) {
                 {"id": ORBITAL_RUNTIME, "kind": "orbital", "name": "far"},
             ]},
     ]});
-    let (window, root) = open_with(cx, &home, list, no_remote(&home), shells, false);
+    let (window, root, host) = open_with_host(cx, &home, list, no_remote(&home), shells, false);
     let studio_folder = workspace_folder(&home, &studio());
     assert_eq!(
         name(cx, window, CARD_RUNTIME_ID),
         "Runtime: Laptop, connected"
     );
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+    let closed_before = closes(&host);
     let first_shell = current_shell(cx, &root);
 
     click(cx, window, CARD_RUNTIME_ID);
@@ -2549,7 +2570,13 @@ fn the_runtime_selector_switches_the_runtime_shown(cx: &mut TestAppContext) {
     assert_eq!(shown(cx, &root), STUDIO);
     assert!(current_shell(cx, &root) == first_shell);
     assert!(drawn(cx, window, "popup-menu"), "the menu stays open");
+    assert_eq!(closes(&host), closed_before, "no chat was closed yet");
     click(cx, window, runtime_choice_id(BUILD_BOX_RUNTIME));
+    assert_eq!(
+        closes(&host),
+        closed_before + 1,
+        "the chat tab opened while Laptop was shown is closed on the engine"
+    );
     assert_eq!(
         asked_last(&asked),
         (STUDIO.into(), BUILD_BOX_RUNTIME.into())
@@ -2803,4 +2830,100 @@ fn a_runtime_added_to_or_removed_from_the_open_workspace_changes_its_line_and_it
         name(cx, window, CARD_RUNTIME_ID),
         "Runtime: gpu box, connected"
     );
+}
+
+#[gpui_kit::test]
+fn the_selectors_add_runtime_is_disabled_under_its_reason_at_sixteen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Annex, shown at this computer, has sixteen runtimes: this computer and
+    // fifteen other machines.
+    let mut more: Vec<Value> = Vec::new();
+    for n in 0..15 {
+        let mut runtime = first_ssh(None, &format!("dev@box{n}.example"));
+        runtime["id"] = json!(format!("00000000-0000-4000-8000-{n:012}"));
+        more.push(runtime);
+    }
+    let list = json!({"version": 1, "last_opened": ANNEX, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": ANNEX, "name": "Annex", "runtime": {"kind": "local", "name": "Laptop 3"},
+            "more_runtimes": more},
+    ]});
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, list, no_remote(&home), shells, false);
+    assert_eq!(open_id(cx, &root), annex());
+
+    // The line that says why is in the menu, above "Add runtime…", which
+    // comes before "Runtimes…".
+    click(cx, window, CARD_RUNTIME_ID);
+    let lines = menu_lines(cx, window);
+    assert!(
+        lines.contains(&"A Workspace has at most 16 runtimes.".to_owned()),
+        "{lines:?}"
+    );
+    let items = menu_items(cx, window);
+    assert_eq!(
+        items[items.len() - 2..],
+        [item("Add runtime…", false), item("Runtimes…", false)]
+    );
+    // A click on the disabled item changes nothing: no page, no form, no
+    // shell built, and the menu stays open.
+    let built_so_far = built(&asked);
+    click(cx, window, ADD_RUNTIME_ITEM_ID);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(built(&asked), built_so_far);
+    assert!(drawn(cx, window, "popup-menu"), "the menu stays open");
+    // "Runtimes…" is not disabled.
+    click(cx, window, RUNTIMES_ITEM_ID);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+}
+
+#[gpui_kit::test]
+fn the_selector_cannot_switch_to_a_runtime_that_steps_hold(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = upgrades(1);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, held_machine_list(STUDIO), remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    // Studio is shown at its runtime Laptop.
+    assert_eq!(shown(cx, &root), STUDIO);
+    let built_so_far = built(&asked);
+    let shell = current_shell(cx, &root);
+    let state_file = workspace_folder(&home, &studio()).join("app-state.json");
+
+    // Lab's run on build box's machine and folder is under way.
+    ask_upgrade(cx, window, &lab());
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+
+    // The selector, with the page put away, chooses build box: the status
+    // bar says to wait, and the shell, the runtime shown and the file are as
+    // they were.
+    click(cx, window, BACK_ID);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(drawn(cx, window, "popup-menu"));
+    click(cx, window, runtime_choice_id(BUILD_BOX_RUNTIME));
+    assert_eq!(status_text(cx, window), ONE_OPERATION_TEXT);
+    assert_eq!(shown(cx, &root), STUDIO);
+    assert!(current_shell(cx, &root) == shell, "no reopen");
+    assert_eq!(built(&asked), built_so_far);
+    assert!(!state_file.exists(), "nothing was remembered");
+
+    // The run ended: the selector switches.
+    press(cx, window, "cmd-shift-o");
+    release();
+    until_ended(cx, window, &scripted, 3);
+    press(cx, window, "escape");
+    click(cx, window, CARD_RUNTIME_ID);
+    click(cx, window, runtime_choice_id(BUILD_BOX_RUNTIME));
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    assert_eq!(read_json(&state_file)["shown_runtime"], BUILD_BOX_RUNTIME);
 }

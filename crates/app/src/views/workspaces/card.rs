@@ -117,8 +117,8 @@ use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
 use crate::workspace_vm::{
-    card_choices, card_dot, card_vm, selector_vm, CardChoiceVm, CardStatus, CardVm, SelectorRowVm,
-    ADD_RUNTIME_ITEM, NEW_WORKSPACE_ITEM, RUNTIMES_ITEM, WORKSPACES_ITEM,
+    card_choices, card_dot, card_vm, selector_vm, workspace_menu, CardChoiceVm, CardStatus, CardVm,
+    SelectorRowVm, ADD_RUNTIME_ITEM, NEW_WORKSPACE_ITEM, RUNTIMES_ITEM, WORKSPACES_ITEM,
 };
 use crate::workspaces::{RuntimeId, Workspace, WorkspaceId};
 
@@ -482,14 +482,17 @@ impl Render for WorkspaceCard {
         // The Runtime selector's menu, read as it opens like the card's.
         let selector_root = self.root.clone();
         let selector_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
-            let rows = selector_root.upgrade().map_or_else(Vec::new, |root| {
-                let root = root.read(cx);
-                root.list()
-                    .get(root.open_id())
-                    .and_then(|workspace| selector_vm(workspace, root.shown_runtime()))
-                    .map_or_else(Vec::new, |selector| selector.rows)
-            });
-            build_selector_menu(menu, rows, &selector_root)
+            let (rows, add_reason) = selector_root
+                .upgrade()
+                .and_then(|root| {
+                    let root = root.read(cx);
+                    let workspace = root.list().get(root.open_id())?;
+                    let rows = selector_vm(workspace, root.shown_runtime())
+                        .map_or_else(Vec::new, |selector| selector.rows);
+                    Some((rows, workspace_menu(workspace, root.open_id()).add_reason))
+                })
+                .unwrap_or_default();
+            build_selector_menu(menu, rows, add_reason, &selector_root)
         };
         // A line under the card sets it off from the agents.
         let frame = div()
@@ -1074,10 +1077,12 @@ fn card_menu(menu: PopupMenu, choices: Vec<CardChoiceVm>, root: &WeakEntity<AppR
 /// The Runtime selector's menu: one item per row (the runtime shown
 /// checked, one this version cannot use disabled), then
 /// [`ADD_RUNTIME_ITEM`] and [`RUNTIMES_ITEM`]. Each item's text is a `Label`
-/// with the item's id.
+/// with the item's id. With `add_reason`, [`ADD_RUNTIME_ITEM`] is disabled
+/// under that line, as the Workspace menu's is.
 fn build_selector_menu(
     menu: PopupMenu,
     rows: Vec<SelectorRowVm>,
+    add_reason: Option<&'static str>,
     root: &WeakEntity<AppRoot>,
 ) -> PopupMenu {
     let menu = rows.into_iter().fold(menu, |menu, row| {
@@ -1089,15 +1094,21 @@ fn build_selector_menu(
             None => entry,
         })
     });
-    menu.separator()
-        .item(
-            item(ADD_RUNTIME_ITEM_ID.into(), ADD_RUNTIME_ITEM.to_owned())
-                .on_click(choose(root, Choice::AddRuntime)),
-        )
-        .item(
-            item(RUNTIMES_ITEM_ID.into(), RUNTIMES_ITEM.to_owned())
-                .on_click(choose(root, Choice::Page)),
-        )
+    let menu = menu.separator();
+    // Directly above the item it is about.
+    let menu = match add_reason {
+        Some(reason) => menu.label(reason),
+        None => menu,
+    };
+    menu.item(
+        item(ADD_RUNTIME_ITEM_ID.into(), ADD_RUNTIME_ITEM.to_owned())
+            .disabled(add_reason.is_some())
+            .on_click(choose(root, Choice::AddRuntime)),
+    )
+    .item(
+        item(RUNTIMES_ITEM_ID.into(), RUNTIMES_ITEM.to_owned())
+            .on_click(choose(root, Choice::Page)),
+    )
 }
 
 /// A menu item reading `text`, in a `Label` with id `id`.
@@ -1115,7 +1126,10 @@ fn choose(
     let root = root.clone();
     move |_, window, cx| {
         let (root, choice) = (root.clone(), choice.clone());
-        tracing::debug!(?choice, "chosen in the Workspace card's menu");
+        tracing::debug!(
+            ?choice,
+            "chosen in the Workspace selector or the Runtime selector"
+        );
         window.defer(cx, move |window, cx| {
             let _ = root.update(cx, |root, cx| match &choice {
                 Choice::Open(id) => root.open_from_card(id, window, cx),

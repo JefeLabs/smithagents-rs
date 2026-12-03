@@ -5,7 +5,9 @@
 //! Written after `app_root.rs`'s own helpers of the same names, which stay
 //! where they are.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
@@ -22,6 +24,7 @@ use smithagents_app::views::banner::BANNER_ID;
 use smithagents_app::views::status_bar::STATUS_MESSAGE_ID;
 use smithagents_app::views::workspaces::runtime_menu_id;
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
+use smithagents_center_host::RecordingHost;
 
 use super::remote::READY_PATIENCE;
 use super::root::{open_root_sized, recording_engine};
@@ -39,10 +42,27 @@ pub fn open_with(
     shells: ShellFactory,
     list_read_only: bool,
 ) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    let (window, root, _) = open_with_host(cx, home, list, remote, shells, list_read_only);
+    (window, root)
+}
+
+/// [`open_with`], and the recording engine the shells' tabs are opened on.
+pub fn open_with_host(
+    cx: &mut TestAppContext,
+    home: &Path,
+    list: Value,
+    remote: RemoteOptions,
+    shells: ShellFactory,
+    list_read_only: bool,
+) -> (
+    WindowHandle<Root>,
+    Entity<AppRoot>,
+    Rc<RefCell<RecordingHost>>,
+) {
     if !list.is_null() {
         std::fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     }
-    let (tab_host, _, _) = recording_engine();
+    let (tab_host, host, _) = recording_engine();
     let (window, root) = open_root_sized(
         cx,
         AppRootOptions {
@@ -60,7 +80,7 @@ pub fn open_with(
         .unwrap();
     cx.run_until_parked();
     frame(cx, window);
-    (window, root)
+    (window, root, host)
 }
 
 /// Draws a frame.
