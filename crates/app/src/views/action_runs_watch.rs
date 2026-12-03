@@ -29,7 +29,6 @@ use gpui_kit::{
     Context, ElementId, Entity, IntoElement as _, SharedString, Styled as _, Subscription, Task,
     Window,
 };
-use smithagents_client::ClientError;
 use smithagents_core::action::{ActionRun, RunFilter, RunState};
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
 
@@ -368,12 +367,7 @@ impl ActionRunsWatch {
 /// A refusal as a person reads it, logged by its status and code only: the
 /// daemon's message can quote what a run is about.
 fn reason_text(error: &LinkError) -> String {
-    match error {
-        LinkError::Client(ClientError::Api { status, code, .. }) => {
-            tracing::warn!(status, %code, "the daemon refused a listing of runs")
-        }
-        _ => tracing::warn!("a listing of runs could not be read: the link is not usable"),
-    }
+    tracing::warn!(error = %error.logged(), "a listing of runs could not be read");
     shown_text(&command_error_text(error), MAX_SHOWN_MESSAGE_CHARS)
 }
 

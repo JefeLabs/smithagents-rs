@@ -47,7 +47,6 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
     TestSupportExt as _, WeakEntity, Window,
 };
-use smithagents_client::ClientError;
 use smithagents_core::action::{ActionBatch, RunState};
 
 use crate::action_runs::NewsKind;
@@ -423,14 +422,9 @@ impl ActionStarter {
                 }
             }
             Some(Err(error)) => {
-                match &error {
-                    // The status and the code only: the daemon's message can
-                    // quote a record.
-                    LinkError::Client(ClientError::Api { status, code, .. }) => {
-                        tracing::warn!(status, %code, "the daemon refused a start")
-                    }
-                    other => tracing::warn!("cannot start an action: {other}"),
-                }
+                // The error's fixed kind: its text can quote a record or
+                // hold an address.
+                tracing::warn!(error = %error.logged(), "cannot start an action");
                 let text = shown_text(&command_error_text(&error), MAX_SHOWN_MESSAGE_CHARS);
                 // A refused start keeps the form open with every value.
                 if !self.tell_form(&text, false, cx) {

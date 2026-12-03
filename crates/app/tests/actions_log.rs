@@ -44,6 +44,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
+use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::sheet_vm::SheetRuns;
 use smithagents_app::shell::ShellOptions;
@@ -63,10 +64,11 @@ use smithagents_app::views::tool_table::mark_id;
 use smithagents_app::views::tool_view::{
     selection_action_id, tool_action_id, TOOL_SELECTION_CLEAR_ID,
 };
+use smithagents_client::ClientError;
 use smithagents_core::action::{ActionBatch, ActionRun, InputInfo, RequestBody, RunPlan};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
-const NEVER: [&str; 11] = [
+const NEVER: [&str; 12] = [
     "Zebra-label-41",
     "Zebra title 42",
     "zebra-record-43",
@@ -78,6 +80,7 @@ const NEVER: [&str; 11] = [
     "zebra-error-49",
     "zebra-runtime-50",
     "zebra-typed-51",
+    "api.example.invalid/zebra-address-52",
 ];
 
 /// How long a command may go unanswered in this test.
@@ -379,6 +382,16 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     click(cx, window, record_action_id("seal"));
     tools.answer_start(Err(FakeTools::api_error(409, "plugin_disabled", NEVER[8])));
     frame(cx, window);
+    // A start that fails with an error that is not the daemon's, whose text
+    // holds an address: the log says neither.
+    clear_notifications(cx, window);
+    click(cx, window, record_action_id("seal"));
+    tools.answer_start(Err(LinkError::Client(ClientError::File {
+        path: NEVER[11].into(),
+        source: io::Error::other(NEVER[11]),
+    })));
+    frame(cx, window);
+    clear_notifications(cx, window);
     click(cx, window, record_action_id("seal"));
     cx.executor().advance_clock(TIMEOUT * 2);
     frame(cx, window);
