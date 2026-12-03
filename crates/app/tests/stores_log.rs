@@ -43,7 +43,8 @@ fn the_stores_log_no_path_and_no_error_text_for_a_file_they_cannot_use() {
 
     let log = captured.text().to_lowercase();
     assert!(
-        log.contains("dock layout") && log.contains("app settings"),
+        log.contains("ignoring corrupt dock layout file")
+            && log.contains("ignoring corrupt app settings file"),
         "the lines were reached: {log}"
     );
     assert!(!log.contains(&folder), "no path in the log: {log}");

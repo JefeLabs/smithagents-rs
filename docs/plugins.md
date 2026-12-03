@@ -1434,8 +1434,8 @@ starts one, once. An action with no inputs asks through a question titled
 <runtime> runs the plugin's command there; the command line it ran is shown
 in Changes.` (for an action on no record, `<label> of <plugin>. ` and the
 same last sentence). `<records>` is the records' titles joined by `, `, the
-first five and then ` and <n> more`, and `<runtime>` is the open
-Workspace's runtime, as its name is shown elsewhere. `Cancel` has the focus
+first five and then ` and <n> more`, and `<runtime>` is the runtime
+shown, by its name as it is shown elsewhere. `Cancel` has the focus
 when the question opens, and Enter and Escape are `Cancel`; the question's
 other button, `Run`, goes ahead only on a click, or on Space once the focus
 was moved to it, and Enter with the focus on `Run` does nothing. An action
