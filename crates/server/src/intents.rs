@@ -102,7 +102,7 @@ use crate::polish::{
 };
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
-use crate::service::{AgentService, CreateAgentOptions, ServiceError};
+use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};
 use crate::store::{Store, StoreError};
 
 /// Settings key of [`AgentDefaults`].
@@ -188,6 +188,10 @@ pub enum IntentError {
     /// repository has no source control (HTTP 409).
     #[error("This intent needs a repository with source control.")]
     NeedsSourceControl,
+    /// The intent's program cannot run on this runtime (HTTP 409); the
+    /// message is the program's sentence for a start. Nothing is made.
+    #[error("{0}")]
+    ProgramUnavailable(String),
     #[error(transparent)]
     Service(ServiceError),
     #[error(transparent)]
@@ -223,6 +227,7 @@ impl IntentError {
             IntentError::FixedDependency => "fixed_dependency",
             IntentError::BaseBranchFailed => "base_branch_failed",
             IntentError::NeedsSourceControl => "needs_source_control",
+            IntentError::ProgramUnavailable(_) => "program_unavailable",
             IntentError::Service(_) => "service_error",
             IntentError::Store(_) => "store_error",
         }
@@ -235,6 +240,8 @@ impl IntentError {
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             IntentError::Service(inner) => inner.logged(),
+            // Its sentence can name a file a flag gave: the class only.
+            IntentError::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how.
             IntentError::NotFound
@@ -272,7 +279,8 @@ impl IntentError {
             | IntentError::EvidenceInRepo
             | IntentError::FixedDependency
             | IntentError::BaseBranchFailed
-            | IntentError::NeedsSourceControl => S::CONFLICT,
+            | IntentError::NeedsSourceControl
+            | IntentError::ProgramUnavailable(_) => S::CONFLICT,
             IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
             IntentError::Store(_) => S::INTERNAL_SERVER_ERROR,
         };
@@ -815,6 +823,44 @@ impl IntentService {
         touch(&mut intent);
         store.save_intent(&intent).await?;
         self.publish_updated(&intent);
+        Ok(intent)
+    }
+
+    /// Sets the intent's program (`None`: the runtime's default one) while it
+    /// is a draft that is not being polished, Complete or Queued; else
+    /// `InvalidState`. Publishes the intent and wakes the scheduler (a Queued
+    /// intent that waited on a program is tried again). A polish pass is not
+    /// the intent's: it runs under the runtime's default program.
+    pub async fn set_program(
+        &self,
+        id: IntentId,
+        program: Option<AgentProgram>,
+    ) -> Result<Intent, IntentError> {
+        let reservation = self.reserve(id).await;
+        let mut intent = self.get(id).await?;
+        match intent.state {
+            IntentState::Draft => {
+                if matches!(intent.phase, Phase::Polishing { .. }) {
+                    return Err(IntentError::Polishing);
+                }
+            }
+            IntentState::Complete | IntentState::Queued => {}
+            actual => {
+                return Err(IntentError::InvalidState {
+                    expected: "draft, complete or queued",
+                    actual,
+                    phase: None,
+                })
+            }
+        }
+        if intent.program != program {
+            intent.program = program;
+            touch(&mut intent);
+            self.inner.store.save_intent(&intent).await?;
+            self.publish_updated(&intent);
+        }
+        drop(reservation);
+        self.kick_scheduler();
         Ok(intent)
     }
 
@@ -1369,6 +1415,19 @@ impl IntentService {
         if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
+        // The intent's program, else the runtime's default one. Asked before
+        // the environment resolves and before git runs, so a program that
+        // cannot run makes nothing. With no program status connected nothing
+        // is refused.
+        let program = match intent.program {
+            Some(program) => program,
+            None => stored_agent_defaults(&self.inner.store).await?.program,
+        };
+        if let Some(programs) = self.inner.agents.programs() {
+            if let Err(unusable) = programs.runnable(program).await {
+                return Err(IntentError::ProgramUnavailable(unusable.for_start()));
+            }
+        }
         let env = self.inner.agents.agent_env().await?;
         let base = if in_place {
             None
@@ -1382,7 +1441,7 @@ impl IntentService {
             intent_id: Some(intent.id),
             system_prompt_append: Some(brief.system_append.clone()),
             base: base.clone(),
-            program: AgentProgram::ClaudeCode,
+            program,
         };
         let created = if in_place {
             agents.create_agent_with(repo.id, options(None)).await

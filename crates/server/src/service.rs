@@ -4330,6 +4330,12 @@ mod tests {
             IntentError::from(refused).logged(),
             "the program cannot run here"
         );
+        // An intent's own refusal is logged by its class too.
+        let start = IntentError::ProgramUnavailable(
+            "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev."
+                .into(),
+        );
+        assert_eq!(start.logged(), "the program cannot run here");
     }
 
     #[tokio::test]

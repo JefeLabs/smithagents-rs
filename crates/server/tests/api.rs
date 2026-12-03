@@ -2480,6 +2480,63 @@ async fn new_agent_takes_the_program_named_or_the_default_and_refuses_one_not_us
 }
 
 #[tokio::test]
+async fn an_intent_s_program_is_set_by_a_route_and_its_send_is_refused_when_it_cannot_run() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    let program_path = format!("/v1/intents/{id}/program");
+    let program_uri = program_path.as_str();
+    let set = |body: Value| fx.call(Method::PUT, program_uri, Some(body));
+
+    let (status, body) = set(json!({"program": "codex"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["program"], "codex");
+    // The member must be there: a body without it is no request to clear it.
+    let (status, body) = set(json!({})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+    assert_eq!(fx.get_intent(id).await["program"], "codex");
+    let (status, body) = set(json!({"program": "copilot"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(fx.get_intent(id).await["program"], "codex");
+
+    // Send under a program that cannot run: refused with its sentence.
+    let send_path = format!("/v1/intents/{id}/send");
+    let send_uri = send_path.as_str();
+    let send = || fx.call(Method::POST, send_uri, None);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "program_unavailable");
+    assert_eq!(body["message"], "This daemon cannot run Codex yet.");
+    let (status, body) = set(json!({"program": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["program"], Value::Null);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "program_unavailable");
+    assert_eq!(body["message"], CLAUDE_MISSING);
+    assert_eq!(fx.get_intent(id).await["state"], "complete");
+
+    // Usable: it starts, and once Sent the program is no longer the intent's to set.
+    let plugins = fx.program_plugins.clone().unwrap();
+    write_stand_in_claude(&fx.program_bin);
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "sent");
+    let (status, body) = set(json!({"program": "claude_code"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "invalid_state");
+}
+
+#[tokio::test]
 async fn send_under_a_hold_queues_the_intent_with_no_start_error() {
     let fx = default_fx().await;
     let repo = fx.add_repo().await;

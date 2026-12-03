@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use smithagents_core::agent::{
@@ -25,6 +26,7 @@ use smithagents_core::limits::{
     DiskReading, Hold, Limits, MemoryReading, PlanStatus, PlanWindow, RateLimitReading, TurnUsage,
     GIB,
 };
+use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::brief::{compose, DepSummary, OUTSIDE_TICKET_MARK};
 use smithagents_server::events::EventBus;
 use smithagents_server::git::GitError;
@@ -35,6 +37,8 @@ use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
 use smithagents_server::limits::rules::Cadence;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
+use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::service::{AgentService, CreateAgentOptions, ServiceError};
 use smithagents_server::store::{RunKind, RunUsageRow, Store};
@@ -258,6 +262,50 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         clock,
         limits,
     }
+}
+
+/// `fx()` with a program status connected: a manager over the embedded
+/// plugins whose finder looks only in a folder of the fixture's own, which
+/// holds a stand-in `claude` (`--version` prints `2.1.332 (Claude Code)`),
+/// publishing on `fx.bus`, the bus the scheduler follows.
+async fn fx_with_programs() -> (Fx, PluginManager) {
+    let fx = fx().await;
+    let bin = fx.tmp.path().join("program-bin");
+    std::fs::create_dir(&bin).unwrap();
+    stand_in_claude(&bin);
+    let plugins = program_manager(&fx, CommandFinder::new(vec![bin])).await;
+    let service = ProgramService::new(plugins.clone());
+    fx.agents.set_programs(service.clone());
+    service.start(fx.bus.clone());
+    (fx, plugins)
+}
+
+/// A `claude` that answers `--version` and does nothing else.
+fn stand_in_claude(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A manager over the embedded plugins that publishes on the fixture's bus.
+async fn program_manager(fx: &Fx, finder: CommandFinder) -> PluginManager {
+    PluginManager::start(
+        fx.store.clone(),
+        fx.bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: finder,
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap()
 }
 
 /// The time of the limits monitor's clock when a test starts.
@@ -547,6 +595,64 @@ fn is_invalid_state(err: &IntentError, actual: IntentState) -> bool {
 }
 
 // --------------------------------------------------------------------- send
+
+#[tokio::test]
+async fn a_queued_intent_under_a_program_turned_off_makes_nothing_and_starts_when_it_is_turned_on()
+{
+    let (f, plugins) = fx_with_programs().await;
+    // Queued as the file's other tests queue one: it waits on a dependency,
+    // so its Send asks no program yet.
+    let base = f.intent("base", &[]).await;
+    let x = f.intent("dependent", &[base.id]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    plugins.set_enabled("claude-code", false).await.unwrap();
+    // The dependency resolves: the next pass reaches the intent, and is refused.
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    let stored = f.get(x.id).await;
+    assert_eq!(stored.last_start_error.as_deref(), Some("could not start the agent: Claude Code is turned off on this runtime (its plugin, claude-code, is disabled). The intent starts once the plugin is turned on."));
+    assert_eq!(stored.state, IntentState::Queued);
+    assert!(f.all_agents().await.is_empty(), "no agent");
+    assert!(f.worktree_dirs().is_empty(), "no worktree");
+    // The error is said once while it repeats: another pass publishes nothing of the intent.
+    let seq = f.bus.latest_seq();
+    f.sched().run_pass().await;
+    assert!(f.updates_since(seq, x.id).is_empty());
+    // Turned on: `programs_updated` wakes the scheduler; nobody touches the intent.
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    let sent = f.wait_sent(x.id).await;
+    let agent = f.agent(sent.agent_id.unwrap()).await;
+    assert_eq!(
+        (agent.intent_id, agent.program),
+        (Some(x.id), AgentProgram::ClaudeCode)
+    );
+}
+
+#[tokio::test]
+async fn send_under_a_program_turned_off_is_refused_and_the_intent_stays_complete() {
+    let (fx, plugins) = fx_with_programs().await;
+    plugins.set_enabled("claude-code", false).await.unwrap();
+    let intent = fx.intent("ready", &[]).await; // Complete, no dependency
+    let err = fx.svc.send(intent.id).await.unwrap_err();
+    assert_eq!(
+        err.status_and_code(),
+        (StatusCode::CONFLICT, "program_unavailable")
+    );
+    assert_eq!(err.to_string(), "Claude Code is turned off on this runtime (its plugin, claude-code, is disabled). The intent starts once the plugin is turned on.");
+    let stored = fx.get(intent.id).await;
+    assert_eq!(stored.state, IntentState::Complete);
+    assert!(stored
+        .last_start_error
+        .as_deref()
+        .unwrap()
+        .starts_with("could not start the agent: Claude Code is turned off"));
+    assert!(fx.all_agents().await.is_empty() && fx.worktree_dirs().is_empty());
+    // Turning it on starts nothing: a Complete intent is no pass's to start.
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    fx.sched().run_pass().await;
+    assert_eq!(fx.state(intent.id).await, IntentState::Complete);
+    assert!(fx.all_agents().await.is_empty());
+}
 
 #[tokio::test]
 async fn send_starts_an_agent_with_the_brief() {

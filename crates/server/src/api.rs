@@ -141,6 +141,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/intents/{id}/items/{iid}/edit", post(edit_item))
         .route("/v1/intents/{id}/send", post(send_intent))
         .route("/v1/intents/{id}/resolve", post(resolve_intent))
+        .route("/v1/intents/{id}/program", put(set_intent_program))
         .route("/v1/intents/{id}/pull-request", post(open_pull_request))
         .route(
             "/v1/intents/{id}/implementation",
@@ -1938,6 +1939,28 @@ async fn resolve_intent(
         .map(Json)
 }
 
+/// The body of "Set an intent's program": the member must be there, a
+/// program's word or `null` (the runtime's default). Serde reads a missing
+/// `Option` member as `None`, which would clear the program.
+#[derive(Deserialize)]
+struct SetProgramBody {
+    #[serde(deserialize_with = "Option::deserialize")]
+    program: Option<AgentProgram>,
+}
+
+async fn set_intent_program(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Intent>, ApiError> {
+    let id: IntentId = path_id(&id, "intent")?;
+    let SetProgramBody { program } = json_body(&body)?;
+    let svc = s.intents;
+    detached(async move { svc.set_program(id, program).await })
+        .await
+        .map(Json)
+}
+
 /// The body of "Open pull request" and "Create implementation intent": none,
 /// or `{"public_acknowledged": …}`.
 #[derive(Default, Deserialize)]
@@ -2302,12 +2325,13 @@ mod tests {
             IntentError::FixedDependency => "FixedDependency",
             IntentError::BaseBranchFailed => "BaseBranchFailed",
             IntentError::NeedsSourceControl => "NeedsSourceControl",
+            IntentError::ProgramUnavailable(_) => "ProgramUnavailable",
             IntentError::Service(_) => "Service",
             IntentError::Store(_) => "Store",
         }
     }
 
-    const VARIANTS: [&str; 16] = [
+    const VARIANTS: [&str; 17] = [
         "NotFound",
         "RepoNotFound",
         "AgentNotFound",
@@ -2322,6 +2346,7 @@ mod tests {
         "FixedDependency",
         "BaseBranchFailed",
         "NeedsSourceControl",
+        "ProgramUnavailable",
         "Service",
         "Store",
     ];
@@ -2407,6 +2432,11 @@ mod tests {
                 IntentError::NeedsSourceControl,
                 S::CONFLICT,
                 "needs_source_control",
+            ),
+            (
+                IntentError::ProgramUnavailable("sentence".into()),
+                S::CONFLICT,
+                "program_unavailable",
             ),
             // A wrapped agent-service error keeps that error's own mapping.
             (

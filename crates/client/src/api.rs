@@ -539,6 +539,19 @@ impl Client {
             .await
     }
 
+    /// Names the program an intent's agent runs under (`None`: the daemon's
+    /// default one), while the intent is a draft, Complete or Queued. Fails
+    /// with code `invalid_state` (409) once it is Sent or Resolved.
+    pub async fn set_intent_program(
+        &self,
+        id: IntentId,
+        program: Option<AgentProgram>,
+    ) -> Result<Intent, ClientError> {
+        let url = self.url(&format!("/v1/intents/{id}/program"));
+        self.fetch(self.http.put(url).json(&json!({ "program": program })))
+            .await
+    }
+
     /// Checks every program and git on the daemon's machine, then answers
     /// the status. Each check takes at most 10 seconds.
     pub async fn check_programs(&self) -> Result<ProgramsStatus, ClientError> {
