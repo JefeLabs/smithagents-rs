@@ -1196,9 +1196,9 @@ impl WorkspacesStore {
             }
             Err(e) => {
                 tracing::warn!(
-                    "cannot read the list of Workspaces {}: {e}; \
-                     it is left where it is and not written over",
-                    path.display()
+                    kind = ?e.kind(),
+                    "cannot read the list of Workspaces; \
+                     it is left where it is and not written over"
                 );
                 self.held = true;
                 return LoadedList {
@@ -1211,10 +1211,7 @@ impl WorkspacesStore {
             Ok(list) => return LoadedList { list, notice: None },
             Err(reason) => reason,
         };
-        tracing::warn!(
-            "the list of Workspaces {} is unreadable: {reason}",
-            path.display()
-        );
+        tracing::warn!(reason = %reason, "the list of Workspaces is unreadable");
         let notice = match self.set_aside(disk) {
             Ok(()) => LIST_SET_ASIDE_TEXT.to_owned(),
             Err(e) => {
@@ -1236,18 +1233,18 @@ impl WorkspacesStore {
         let list = match fs::read(&path) {
             Ok(bytes) => parse_list(&bytes).unwrap_or_else(|reason| {
                 tracing::warn!(
-                    "the list of Workspaces {} is unreadable: {reason}; \
-                     another app process holds it, so it is left where it is",
-                    path.display()
+                    reason = %reason,
+                    "the list of Workspaces is unreadable; \
+                     another app process holds it, so it is left where it is"
                 );
                 WorkspaceList::local_only()
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => WorkspaceList::local_only(),
             Err(e) => {
                 tracing::warn!(
-                    "the list of Workspaces {} cannot be read: {e}; \
-                     another app process holds it, so it is left where it is",
-                    path.display()
+                    kind = ?e.kind(),
+                    "the list of Workspaces cannot be read; \
+                     another app process holds it, so it is left where it is"
                 );
                 WorkspaceList::local_only()
             }
@@ -1357,10 +1354,7 @@ pub fn save_for_switch(
         return Some(notice.to_owned());
     }
     let e = store.save(list).err()?;
-    tracing::warn!(
-        "cannot save the list of Workspaces to {}: {e}",
-        store.path().display()
-    );
+    tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
     Some(format!("Could not save the list of Workspaces: {e}"))
 }
 
@@ -1404,7 +1398,8 @@ impl Disk for RealDisk {
 /// The error is logged, so it names an entry by its place and its id text,
 /// never by what else it holds: an entry may say how to reach another machine.
 fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+    // The parser's own text can quote what the file holds, so it is dropped.
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "not JSON".to_owned())?;
     let Value::Object(file) = value else {
         return Err("not a JSON object".to_owned());
     };
@@ -1491,7 +1486,7 @@ fn parse_entry(place: String, item: &Value) -> Result<ReadEntry<'_>, String> {
     };
     let id = match fields.get("id") {
         Some(Value::String(text)) => WorkspaceId::parse(text)
-            .ok_or_else(|| format!("{place} has the id {text:?}, which is not a Workspace id"))?,
+            .ok_or_else(|| format!("{place} has an id that is not a Workspace id"))?,
         _ => return Err(format!("{place} has no id")),
     };
     let kind = fields
