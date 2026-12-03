@@ -45,6 +45,43 @@ fn loaded() -> ShellModel {
 }
 
 #[test]
+fn a_connects_listings_replace_what_was_awaiting() {
+    let mut model = loaded();
+    // A run proposed after the newest listing was read, told by an event.
+    model.apply(Action::ActionRunsUpserted(vec![at(
+        proposed(5, "i-5"),
+        10,
+    )]));
+    // A run held as awaiting that ended while the app was offline, and a
+    // run that ended: neither is in the new listings.
+    model.apply(Action::ActionRunsUpserted(vec![at(
+        proposed(7, "i-7"),
+        -1,
+    )]));
+    let ended = at(done(running(approved(proposed(8, "i-8"))), None), -2);
+    model.apply(Action::ActionRunsUpserted(vec![ended.clone()]));
+    assert_eq!(model.action_runs().awaiting(), 5);
+    // The next connect: run 9 and run 7 are in neither listing.
+    model.apply(Action::ActionRunsLoaded {
+        newest: vec![at(proposed(2, "i-2"), 2), at(proposed(1, "i-1"), 1)],
+        awaiting: vec![at(proposed(1, "i-1"), 1)],
+    });
+    assert!(model.action_runs().run(run_id(9)).is_none());
+    assert!(model.action_runs().run(run_id(7)).is_none());
+    // Run 5 is newer than the listing's newest run: it stays, as does a
+    // run that is not awaiting.
+    assert!(model.action_runs().run(run_id(5)).is_some());
+    assert!(model.action_runs().run(run_id(8)).is_some());
+    assert_eq!(model.action_runs().awaiting(), 3);
+    // Nothing was told of what was dropped.
+    assert!(model
+        .action_runs()
+        .news()
+        .iter()
+        .all(|news| news.run != run_id(9) && news.run != run_id(7)));
+}
+
+#[test]
 fn the_runs_are_kept_newest_first_and_the_later_copy_wins() {
     let mut model = ShellModel::new();
     assert!(!model.action_runs().known());
@@ -144,7 +181,8 @@ fn older_pages_follow_the_newest_listing_not_an_old_run_that_awaits() {
     });
     assert!(!model.action_runs().complete());
     assert_eq!(model.action_runs().older_before(), Some(run_id(1)));
-    assert_eq!(ids(&model), [run_id(1), run_id(9)]);
+    // Run 9 awaited and is in neither listing: it ended in the meantime.
+    assert_eq!(ids(&model), [run_id(1)]);
 }
 
 #[test]
@@ -307,7 +345,7 @@ fn an_older_page_asked_for_earlier_listings_is_dropped() {
     let asked = model.action_runs().epoch();
     model.apply(Action::ActionRunsLoaded {
         newest: vec![at(proposed(2, "i-2"), 2), at(proposed(1, "i-1"), 1)],
-        awaiting: Vec::new(),
+        awaiting: vec![at(proposed(9, "i-9"), -600)],
     });
     assert!(model.action_runs().epoch() > asked);
     let revision = model.revision();

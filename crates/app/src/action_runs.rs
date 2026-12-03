@@ -129,25 +129,35 @@ impl ActionRunsModel {
         &self.news
     }
 
-    /// Which reading of the listings the model holds: it rises with each
-    /// `ActionRunsLoaded` and each `ActionRunsUnknown`, so at each connect
-    /// once the watch loads the runs.
-    /// Whoever asks for an older page takes it when it asks and gives it
-    /// with the answer (`ActionRunsOlderLoaded`): a page asked for an
-    /// earlier reading, answered after the link connected again or after
-    /// the runs were dropped, is not applied.
+    /// Which reading of the listings the model holds, a count that rises
+    /// with each `ActionRunsLoaded` and each `ActionRunsUnknown`; an older
+    /// page is asked for at one and answered with it, and is not applied
+    /// when the count has risen since.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
     /// The two listings read at connect: the newest runs, and the runs
     /// that await a decision. Runs held from before stay, each unless a
-    /// listing has a later copy. Returns whether anything held changed.
+    /// listing has a later copy; but a run held as awaiting a decision that
+    /// is in neither listing is dropped (it ended while the app did not
+    /// know), unless it was proposed after the newest listing's newest run
+    /// (an event told of it since the listings were read). Returns whether
+    /// anything held changed.
     pub(crate) fn load(&mut self, newest: Vec<ActionRun>, awaiting: Vec<ActionRun>) -> bool {
         let older_before = newest.last().map(|run| run.id);
         let complete = newest.is_empty();
         self.epoch += 1;
-        let mut changed = self.upsert(newest);
+        let head = newest.first().map(order);
+        let before = self.runs.len();
+        self.runs.retain(|held| {
+            !held.approvable()
+                || newest.iter().chain(&awaiting).any(|run| run.id == held.id)
+                || head.is_some_and(|head| order(held) > head)
+        });
+        let dropped = self.runs.len() != before;
+        let mut changed = dropped;
+        changed |= self.upsert(newest);
         changed |= self.upsert(awaiting);
         changed |= !std::mem::replace(&mut self.known, true);
         changed |= std::mem::replace(&mut self.older_before, older_before) != older_before;
