@@ -1165,9 +1165,12 @@ fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut Test
     );
     choose_in_menu(cx, window, "Remove…");
     assert!(!dialog_open(cx, window), "disabled");
-    if drawn(cx, window, "popup-menu") {
-        press(cx, window, "escape");
-    }
+    assert!(
+        drawn(cx, window, "popup-menu"),
+        "the menu stays open over a disabled item"
+    );
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, "popup-menu"), "Escape closes it");
 
     // Once gpu box is shown, Laptop's Remove… removes the first runtime:
     // gpu box takes its place with its own id, and Studio's folder and
@@ -1347,9 +1350,12 @@ fn what_must_stay_is_not_removed_whatever_asks(cx: &mut TestAppContext) {
     unchanged(cx);
     ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
     assert!(!dialog_open(cx, window), "build box's Remove… is disabled");
-    if drawn(cx, window, "popup-menu") {
-        press(cx, window, "escape");
-    }
+    assert!(
+        drawn(cx, window, "popup-menu"),
+        "the menu stays open over a disabled item"
+    );
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, "popup-menu"), "Escape closes it");
     ask_remove(cx, window, &studio(), GPU_RUNTIME);
     assert!(dialog_open(cx, window), "gpu box's Remove… is not");
     click(cx, window, REMOVE_CANCEL_ID);
@@ -1380,6 +1386,67 @@ fn what_must_stay_is_not_removed_whatever_asks(cx: &mut TestAppContext) {
         "{said}"
     );
     assert_eq!(root.read_with(cx, |root, _| root.list().clone()), listed);
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_remove_question_and_removes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, two_runtimes(), &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(dialog_open(cx, window));
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window), "Escape closes the question");
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert!(drawn(
+        cx,
+        window,
+        runtime_row_id(&studio(), BUILD_BOX_RUNTIME)
+    ));
+    assert!(scripted.asked().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_remove_while_steps_run_on_that_runtime_is_refused_as_during_a_check(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = upgrades(1);
+    let release = scripted.hold(Asked::CheckMachine);
+    let (window, root) = open_page(cx, &home, two_runtimes(), &scripted);
+    let list_file = home.join("app-workspaces.json");
+
+    // Build box's upgrade is under way, held at its check.
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Upgrade…");
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until(cx, "the run's check", |_| scripts_checked(&scripted) == 1);
+
+    // The root refuses, and the menu's Remove… is disabled meanwhile.
+    let written = fs::read(&list_file).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &RuntimeRef::Id(build_box())),
+        Err(ONE_OPERATION_TEXT.to_owned())
+    );
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(!dialog_open(cx, window), "Remove… is disabled");
+    press(cx, window, "escape");
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+
+    // Once the steps ended it is removed.
+    release();
+    until_ended(cx, window, &scripted, 3);
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &RuntimeRef::Id(build_box())),
+        Ok(())
+    );
 }
 
 #[gpui_kit::test]
