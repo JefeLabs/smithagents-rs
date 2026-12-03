@@ -178,7 +178,7 @@ fn read_json<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            tracing::debug!("no {what} at {}: {e}", path.display());
+            tracing::debug!(kind = ?e.kind(), "no {what} could be read");
             return None;
         }
     };
