@@ -29,9 +29,9 @@ use smithagents_app::workspace_vm::{
     remove_runtime_text, remove_runtime_title, remove_ssh_text, remove_text, remove_title,
     rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
     runtime_name_refused, runtime_name_taken, runtime_name_to_store, runtime_shown_name,
-    runtime_to_show, save_failed_text, shown_name, shown_name_or_id, shown_names, validate_address,
-    validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
-    validate_runtime_name, workspace_menu, workspace_menu_label,
+    runtime_to_show, save_failed_text, selector_vm, shown_name, shown_name_or_id, shown_names,
+    validate_address, validate_destination, validate_listen, validate_name, validate_port,
+    validate_remote_home, validate_runtime_name, workspace_menu, workspace_menu_label,
     workspace_rows as workspace_rows_at, CardChoiceVm, CardStatus, RuntimeMenuVm, RuntimeRowVm,
     WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
     ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL, CONNECTION_LABEL,
@@ -42,8 +42,8 @@ use smithagents_app::workspace_vm::{
     LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL, RUNTIMES_CAPTION,
-    RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL,
-    THIS_COMPUTER, THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
+    RUNTIMES_ITEM, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST,
+    SSH_PORT_LABEL, THIS_COMPUTER, THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
 };
 use smithagents_app::workspace_vm::{
     connected_text, daemon_version_text, CardVm, CARD_NOT_CONNECTED_TEXT, CONNECTED_TEXT,
@@ -3209,4 +3209,90 @@ fn a_workspaces_menu_adds_a_runtime_until_it_has_sixteen() {
         THIS_COMPUTER_TAKEN_TEXT,
         "This computer is already a runtime of this Workspace."
     );
+}
+
+#[test]
+fn the_selector_is_a_line_for_one_usable_runtime_and_a_menu_for_several() {
+    // Main: this computer alone. Lab: gpu box and one it cannot use (a kind
+    // this version does not know). Studio: Laptop; a runtime of an unknown
+    // kind named "far"; build box; an SSH item whose port is refused, with
+    // no name (kept, "Runtime 4").
+    let mut refused = ssh_runtime("dev@spare.example");
+    refused["port"] = json!(70000);
+    let mut gpu = ssh_runtime("dev@gpu.example");
+    gpu["name"] = json!("gpu box");
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": LAB, "name": "Lab", "runtime": gpu,
+            "more_runtimes": [{"kind": "orbital"}]},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [
+                {"id": ORBITAL_RUNTIME, "kind": "orbital", "name": "far"},
+                build_box_runtime(),
+                refused,
+            ]},
+    ]));
+    let (main, lab, studio) = (
+        list.get(&WorkspaceId::local()).unwrap(),
+        list.get(&id(LAB)).unwrap(),
+        list.get(&id(STUDIO)).unwrap(),
+    );
+    assert_eq!(selector_vm(main, &first_shown(main)), None);
+    assert_eq!(
+        selector_vm(lab, &first_shown(lab)),
+        None,
+        "one it can use: a runtime it cannot use does not make a menu"
+    );
+    let build_box = RuntimeId::parse(BUILD_BOX_RUNTIME).unwrap();
+    let rows = selector_vm(studio, &build_box).unwrap().rows;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.label.as_str(), row.runtime.is_some(), row.checked))
+            .collect::<Vec<_>>(),
+        [
+            ("Laptop", true, false),
+            ("build box", true, true),
+            ("far · Needs a newer SmithAgents", false, false),
+            (
+                "Runtime 4 · This version of SmithAgents cannot read this runtime.",
+                false,
+                false
+            ),
+        ]
+    );
+    assert_eq!(rows[1].key, BUILD_BOX_RUNTIME);
+    assert_eq!(rows[1].runtime, Some(build_box.clone()));
+    assert_eq!(rows[2].key, ORBITAL_RUNTIME);
+    assert!(
+        rows[3].key.starts_with("kept-"),
+        "a kept runtime that took no id: {}",
+        rows[3].key
+    );
+    assert_eq!(RUNTIMES_ITEM, "Runtimes…");
+    let vm = card_vm_at(
+        studio,
+        &build_box,
+        "build box",
+        &Connection::Connected,
+        None,
+        None,
+        true,
+    );
+    assert!(vm.selector.is_some());
+    assert_eq!(vm.runtime_initial, "B");
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: build box, connected, queue held"
+    );
+    assert_eq!(vm.a11y_label, "Workspace Studio, connected");
+    // One usable runtime: no selector.
+    let one = card_vm(
+        main,
+        "This computer",
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(one.selector, None);
 }

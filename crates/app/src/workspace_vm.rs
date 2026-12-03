@@ -1050,6 +1050,77 @@ pub struct CardVm {
     /// beside it): "Workspace {name}, Runtime: {shown name}, {state}", and
     /// ", queue held" while [`Self::held`].
     pub compact_a11y_label: String,
+    /// The Runtime selector as a menu ([`selector_vm`]): `Some` when the
+    /// Workspace has two or more runtimes this version can use; `None`: the
+    /// runtime's line stays a line.
+    pub selector: Option<SelectorVm>,
+    /// The compact card's runtime marker: [`agent_initial`] of the shown
+    /// runtime's shown name.
+    pub runtime_initial: String,
+}
+
+/// The Runtime selector's last item: it shows the page.
+pub const RUNTIMES_ITEM: &str = "Runtimes…";
+
+/// One runtime in the Runtime selector's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorRowVm {
+    /// As the page's row of it ([`RuntimeRowVm::key`]): what its element id
+    /// carries.
+    pub key: String,
+    /// A usable runtime: its shown name. One this version cannot use:
+    /// "<shown name> · <its sentence>" ([`NEWER_KIND_TEXT`] or
+    /// [`UNREADABLE_TEXT`]).
+    pub label: String,
+    /// The runtime it switches to; `None`: drawn disabled, not choosable.
+    pub runtime: Option<RuntimeId>,
+    /// It is the runtime shown.
+    pub checked: bool,
+}
+
+/// The Runtime selector as a menu: the Workspace's usable runtimes in their
+/// order, then its other runtimes in theirs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorVm {
+    pub rows: Vec<SelectorRowVm>,
+}
+
+/// `Some` when `workspace` has two or more runtimes this version can use;
+/// `None`: the selector is the line, as built. `shown` is the runtime the
+/// shell shows.
+pub fn selector_vm(workspace: &Workspace, shown: &RuntimeId) -> Option<SelectorVm> {
+    if workspace.usable().count() < 2 {
+        return None;
+    }
+    let (names, keys) = (shown_names(workspace), row_keys(workspace));
+    let entries = workspace.runtimes();
+    let row = |index: usize| match &entries[index] {
+        RuntimeEntry::Known(runtime) => SelectorRowVm {
+            key: keys[index].clone(),
+            label: names[index].clone(),
+            checked: runtime.id == *shown,
+            runtime: Some(runtime.id.clone()),
+        },
+        RuntimeEntry::Kept { why, .. } => SelectorRowVm {
+            key: keys[index].clone(),
+            label: format!("{} · {}", names[index], kept_text(why)),
+            runtime: None,
+            checked: false,
+        },
+    };
+    let (usable, kept): (Vec<usize>, Vec<usize>) =
+        (0..entries.len()).partition(|index| matches!(entries[*index], RuntimeEntry::Known(_)));
+    Some(SelectorVm {
+        rows: usable.into_iter().chain(kept).map(row).collect(),
+    })
+}
+
+/// What a runtime this version cannot use says of itself.
+fn kept_text(why: &Kept) -> &'static str {
+    match why {
+        Kept::NewerKind => NEWER_KIND_TEXT,
+        Kept::Unreadable => UNREADABLE_TEXT,
+    }
 }
 
 /// The connection's first line while connected to a daemon on this
@@ -1155,6 +1226,8 @@ pub fn card_vm(
     let held_text = if held { HELD_TEXT } else { "" };
     CardVm {
         initial: agent_initial(&name),
+        selector: selector_vm(workspace, shown),
+        runtime_initial: agent_initial(&first.map(runtime_shown_name).unwrap_or_default()),
         tooltip: format!("{name}\n{runtime_line}"),
         a11y_label: format!("Workspace {name}, {state}"),
         runtime_a11y_label: format!("{runtime_line}, {state}{held_text}"),

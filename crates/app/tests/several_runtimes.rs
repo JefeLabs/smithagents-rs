@@ -18,6 +18,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use common::intents::intent;
 use common::page::{
     choose_in_menu, click, current_shell, dialog_open, disabled, drawn, fill, frame, has_focus,
     label, menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, press, read_json,
@@ -26,24 +27,29 @@ use common::page::{
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
 use common::ui::allow_link_threads;
-use gpui_kit::base::Root;
+use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::check_vm::ONE_OPERATION_TEXT;
 use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
+use smithagents_app::model::Action;
+use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::status_bar::STATUS_BAR_ID;
 use smithagents_app::views::workspaces::{
-    check_line_id, runtime_menu_id, runtime_row_id, step_row_id, workspace_menu_id,
-    workspace_open_id, PageEvent, ADD_RUNTIME_ID, CANCEL_FORM_ID, CARD_RUNTIME_ID, CHECK_BUTTON_ID,
-    CHECK_RUNNING_ID, CREATE_ID, DAEMON_QUESTION_CANCEL_ID, DAEMON_QUESTION_CONFIRM_ID,
-    DAEMON_QUESTION_TEXT_ID, DAEMON_QUESTION_TITLE_ID, DESTINATION_ERROR_ID, DESTINATION_INPUT_ID,
-    FORM_BUSY_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HOME_ERROR_ID, HOME_INPUT_ID,
-    HTTPS_PORT_INPUT_ID, INTRO_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, PANEL_CLOSE_ID,
-    REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID,
-    RUNTIMES_CAPTION_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID, RUNTIME_NAME_ERROR_ID,
+    check_line_id, runtime_choice_id, runtime_menu_id, runtime_row_id, step_row_id,
+    workspace_choice_id, workspace_menu_id, workspace_open_id, PageEvent, ADD_RUNTIME_ID,
+    ADD_RUNTIME_ITEM_ID, BACK_ID, CANCEL_FORM_ID, CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID,
+    CARD_RUNTIME_MARKER_ID, CARD_RUNTIME_MARK_ID, CHECK_BUTTON_ID, CHECK_RUNNING_ID, CREATE_ID,
+    DAEMON_QUESTION_CANCEL_ID, DAEMON_QUESTION_CONFIRM_ID, DAEMON_QUESTION_TEXT_ID,
+    DAEMON_QUESTION_TITLE_ID, DESTINATION_ERROR_ID, DESTINATION_INPUT_ID, FORM_BUSY_ID,
+    FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HOME_ERROR_ID, HOME_INPUT_ID, HTTPS_PORT_INPUT_ID,
+    INTRO_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, PANEL_CLOSE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID,
+    REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID, RUNTIMES_CAPTION_ID, RUNTIMES_ITEM_ID,
+    RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID, RUNTIME_INFO_ID, RUNTIME_NAME_ERROR_ID,
     RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
     STEPS_ID, STEPS_TITLE_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
 };
@@ -55,6 +61,8 @@ use smithagents_app::workspaces::{
 };
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
+use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::limits::LimitsStatus;
 use smithagents_test_support::machine_check;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -2376,4 +2384,423 @@ fn a_name_the_form_would_have_refused_is_refused_under_the_name_by_the_root(
     );
     assert!(drawn(cx, window, FORM_ID), "the form stays");
     assert_eq!(fs::read(&list_file).unwrap(), written, "nothing was added");
+}
+
+// ---- The Runtime selector ------------------------------------------------------
+
+/// How long the pointer rests on the selector before its popover shows, and
+/// how long after it has left the popover goes: the card's own delays.
+const OPEN_DELAY: Duration = Duration::from_millis(600);
+const CLOSE_DELAY: Duration = Duration::from_millis(300);
+
+/// Each item of the open menu as `(text, checked)`, top to bottom; a
+/// separator reads nothing and is left out.
+fn menu_items(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+    let mut items = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let texts = test_support::texts(window);
+        items = window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .filter_map(|item| {
+                let text: Vec<&str> = texts
+                    .iter()
+                    .filter(|text| text.path().starts_with(item.path()))
+                    .map(|text| text.text())
+                    .collect();
+                let text = text.join(" ");
+                (!text.is_empty()).then(|| (text, item.checked() == Some(true)))
+            })
+            .collect();
+    })
+    .unwrap();
+    items
+}
+
+/// One line of a menu, as [`menu_items`] reads it.
+fn item(text: &str, checked: bool) -> (String, bool) {
+    (text.to_owned(), checked)
+}
+
+/// The texts of the runtime's popover, top to bottom, on a fresh frame;
+/// `None` while it is not drawn.
+fn popover(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<String>> {
+    let mut found = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.try_find(RUNTIME_INFO_ID).map(|popover| {
+            let within = popover.path().to_vec();
+            test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().starts_with(&within))
+                .map(|text| text.text().to_owned())
+                .collect()
+        });
+    })
+    .unwrap();
+    found
+}
+
+/// Lets `time` pass on the test's clock, then draws a frame.
+fn wait(cx: &mut TestAppContext, window: WindowHandle<Root>, time: Duration) {
+    cx.executor().advance_clock(time);
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Moves the pointer to the middle of the element `id`.
+fn point_at(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Presses Tab until the element `id` has the focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    for _ in 0..40 {
+        if has_focus(cx, window, id) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id}");
+}
+
+/// The shell's model says its queue is held (CPU use over its limit).
+fn hold_the_queue(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
+    let status: LimitsStatus = serde_json::from_value(json!({
+        "at": "2026-11-28T15:04:05Z",
+        "machine": {"cpu_percent": 91.3,
+            "memory": {"available_bytes": 6549825126u64, "total_bytes": 17179869184u64},
+            "disks": []},
+        "usage": {
+            "day": {"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+                "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                "cache_creation_tokens": 0, "cache_read_tokens": 0, "cost_usd": 0.0, "runs": 0},
+            "week": {"from": "2026-11-23T05:00:00Z", "to": "2026-11-30T05:00:00Z",
+                "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                "cache_creation_tokens": 0, "cache_read_tokens": 0, "cost_usd": 0.0, "runs": 0}
+        },
+        "plan": [],
+        "holds": [{"kind": "cpu", "percent": 91.3, "max_percent": 85}]
+    }))
+    .unwrap();
+    shell_state(cx, root).update(cx, |state, cx| {
+        // A hold shows on a queued intent.
+        state.dispatch(
+            Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+            cx,
+        );
+        state.dispatch(Action::LimitsLoaded(status), cx)
+    });
+}
+
+#[gpui_kit::test]
+fn the_runtime_selector_switches_the_runtime_shown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    // Studio is open at Laptop, with build box and a runtime this version
+    // cannot use, "far".
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [
+                build_box_runtime(BUILD_BOX_RUNTIME),
+                {"id": ORBITAL_RUNTIME, "kind": "orbital", "name": "far"},
+            ]},
+    ]});
+    let (window, root) = open_with(cx, &home, list, no_remote(&home), shells, false);
+    let studio_folder = workspace_folder(&home, &studio());
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: Laptop, connected"
+    );
+    let first_shell = current_shell(cx, &root);
+
+    click(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(
+        menu_items(cx, window),
+        [
+            item("Laptop", true),
+            item("build box", false),
+            item("far · Needs a newer SmithAgents", false),
+            item("Add runtime…", false),
+            item("Runtimes…", false),
+        ]
+    );
+    for id in [
+        runtime_choice_id(STUDIO),
+        runtime_choice_id(BUILD_BOX_RUNTIME),
+        runtime_choice_id(ORBITAL_RUNTIME),
+        ADD_RUNTIME_ITEM_ID.into(),
+        RUNTIMES_ITEM_ID.into(),
+    ] {
+        assert!(drawn(cx, window, id.clone()), "{id:?}");
+    }
+    // A runtime this version cannot use is not choosable: a click on it
+    // changes nothing and builds nothing, and the menu stays open.
+    let built_so_far = built(&asked);
+    click(cx, window, runtime_choice_id(ORBITAL_RUNTIME));
+    assert_eq!(built(&asked), built_so_far);
+    assert_eq!(shown(cx, &root), STUDIO);
+    assert!(current_shell(cx, &root) == first_shell);
+    assert!(drawn(cx, window, "popup-menu"), "the menu stays open");
+    click(cx, window, runtime_choice_id(BUILD_BOX_RUNTIME));
+    assert_eq!(
+        asked_last(&asked),
+        (STUDIO.into(), BUILD_BOX_RUNTIME.into())
+    );
+    assert!(
+        current_shell(cx, &root) != first_shell,
+        "the shell is built again"
+    );
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: build box, connected"
+    );
+    assert_eq!(name(cx, window, CARD_ID), "Workspace Studio, connected");
+    assert_eq!(
+        read_json(&studio_folder.join("app-state.json"))["shown_runtime"],
+        BUILD_BOX_RUNTIME
+    );
+
+    // The menu again: build box is the one checked.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(
+        menu_items(cx, window)[..2],
+        [item("Laptop", false), item("build box", true)]
+    );
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, "popup-menu"));
+
+    // Main, opened from the Workspace's menu, has one runtime: the line
+    // again, and a click on it opens no menu.
+    click(cx, window, CARD_ID);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, connected"
+    );
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(!drawn(cx, window, "popup-menu"), "a line opens no menu");
+}
+
+#[gpui_kit::test]
+fn the_selector_is_worked_by_the_keyboard_and_carries_the_popover(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+
+    // Tab reaches the Workspace's button, then the selector. While the
+    // selector has the focus the popover shows, with the runtime's line
+    // first.
+    tab_to(cx, window, CARD_ID);
+    assert!(!has_focus(cx, window, CARD_RUNTIME_ID));
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, CARD_RUNTIME_ID));
+    assert!(drawn(cx, window, RUNTIME_INFO_ID));
+    assert_eq!(popover(cx, window).unwrap()[0], "Runtime: Laptop");
+    // Escape closes it and nothing else; the focus stays.
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(has_focus(cx, window, CARD_RUNTIME_ID));
+    assert!(!drawn(cx, window, "popup-menu"));
+    // Enter opens the menu; the popover is not drawn over it.
+    press(cx, window, "enter");
+    assert!(drawn(cx, window, "popup-menu"), "Enter opens the menu");
+    assert_eq!(popover(cx, window), None, "nothing over the menu");
+    // The arrow keys and Enter choose build box.
+    press(cx, window, "down");
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    cx.run_until_parked();
+    frame(cx, window);
+    assert_eq!(
+        asked_last(&asked),
+        (STUDIO.into(), BUILD_BOX_RUNTIME.into()),
+        "the shell is built again at build box"
+    );
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+
+    // With the pointer: the popover shows after the delay and goes after the
+    // pointer has left.
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap()[0], "Runtime: build box");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None);
+
+    // A held queue: the mark is on the selector and its name says so.
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    hold_the_queue(cx, &root);
+    frame(cx, window);
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: build box, connected, queue held"
+    );
+}
+
+#[gpui_kit::test]
+fn the_compact_pane_has_a_marker_for_the_runtime_shown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    let compact = |cx: &mut TestAppContext, root: &Entity<AppRoot>| {
+        shell_state(cx, root).update(cx, |state, cx| {
+            state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+        });
+        frame(cx, window);
+    };
+
+    // Studio has two usable runtimes: a second marker, for the runtime
+    // shown, under the Workspace's.
+    compact(cx, &root);
+    assert_eq!(
+        name(cx, window, CARD_MARKER_ID),
+        "Workspace Studio, connected"
+    );
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_MARKER_ID),
+        "Runtime: Laptop, connected"
+    );
+    assert!(!drawn(cx, window, CARD_RUNTIME_ID), "no line when compact");
+    // A held queue marks the runtime's marker and not the Workspace's.
+    hold_the_queue(cx, &root);
+    frame(cx, window);
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_MARKER_ID),
+        "Runtime: Laptop, connected, queue held"
+    );
+    assert_eq!(
+        name(cx, window, CARD_MARKER_ID),
+        "Workspace Studio, connected"
+    );
+    // The popover is the runtime marker's.
+    point_at(cx, window, CARD_RUNTIME_MARKER_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert!(popover(cx, window).is_some());
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    point_at(cx, window, CARD_MARKER_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window), None, "not the Workspace's marker's");
+
+    // The runtime marker opens the selector's menu; choosing build box
+    // switches.
+    click(cx, window, CARD_RUNTIME_MARKER_ID);
+    assert_eq!(
+        menu_items(cx, window)[..2],
+        [item("Laptop", true), item("build box", false)]
+    );
+    click(cx, window, runtime_choice_id(BUILD_BOX_RUNTIME));
+    assert_eq!(
+        asked_last(&asked),
+        (STUDIO.into(), BUILD_BOX_RUNTIME.into())
+    );
+
+    // Main has one runtime: no runtime marker, and its one marker is named
+    // as it was.
+    click(cx, window, CARD_ID);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    compact(cx, &root);
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARKER_ID));
+    assert_eq!(
+        name(cx, window, CARD_MARKER_ID),
+        "Workspace Main, Runtime: This computer, connected"
+    );
+}
+
+#[gpui_kit::test]
+fn the_selector_reaches_add_runtime_and_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+
+    // Add runtime…: the page shows with the form "Add a runtime to Studio"
+    // focused; Escape closes the form, and Escape again returns.
+    click(cx, window, CARD_RUNTIME_ID);
+    click(cx, window, ADD_RUNTIME_ITEM_ID);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Add a runtime to Studio");
+    assert!(has_focus(cx, window, RUNTIME_NAME_INPUT_ID));
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID), "the first Escape closes it");
+    press(cx, window, "escape");
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+
+    // Runtimes…: the page shows, with no form.
+    click(cx, window, CARD_RUNTIME_ID);
+    click(cx, window, RUNTIMES_ITEM_ID);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert!(!drawn(cx, window, FORM_ID));
+    click(cx, window, BACK_ID);
+    assert!(!root.read_with(cx, |root, _| root.page_shown()));
+}
+
+#[gpui_kit::test]
+fn a_runtime_added_to_or_removed_from_the_open_workspace_changes_its_line_and_its_menu(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Lab is open, its one runtime "gpu box".
+    let list = json!({"version": 1, "last_opened": LAB, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": LAB, "name": "Lab", "runtime": first_ssh(Some("gpu box"), "dev@gpu.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let page_shown = |cx: &mut TestAppContext| root.read_with(cx, |root, _| root.page_shown());
+
+    // One runtime: a line. A runtime added on the page, and Back: a menu
+    // button listing both.
+    add_form(cx, window, &lab());
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "Laptop");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    let added = read_json(&home.join("app-workspaces.json"))["workspaces"][1]["more_runtimes"][0]
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    click(cx, window, BACK_ID);
+    assert!(!page_shown(cx));
+    click(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(
+        menu_items(cx, window)[..2],
+        [item("gpu box", true), item("Laptop", false)]
+    );
+    press(cx, window, "escape");
+
+    // The added one removed again: a line again.
+    press(cx, window, "cmd-shift-o");
+    let removed = remove_runtime_of(
+        cx,
+        window,
+        &root,
+        &lab(),
+        &RuntimeRef::Id(RuntimeId::parse(&added).unwrap()),
+    );
+    assert_eq!(removed, Ok(()));
+    click(cx, window, BACK_ID);
+    assert!(!page_shown(cx));
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(!drawn(cx, window, "popup-menu"), "a line opens no menu");
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: gpu box, connected"
+    );
 }

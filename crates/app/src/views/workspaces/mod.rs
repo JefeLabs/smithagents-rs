@@ -71,8 +71,9 @@ mod remove;
 mod steps;
 
 pub use card::{
-    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
-    CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIME_INFO_ID,
+    runtime_choice_id, workspace_choice_id, WorkspaceCard, ADD_RUNTIME_ITEM_ID, CARD_DOT_ID,
+    CARD_ID, CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID,
+    CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIMES_ITEM_ID, RUNTIME_INFO_ID,
     WORKSPACES_ITEM_ID,
 };
 pub use check::{

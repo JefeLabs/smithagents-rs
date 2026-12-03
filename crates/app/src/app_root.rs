@@ -478,6 +478,18 @@ impl AppRoot {
         self.page.update(cx, |page, cx| page.open_form(window, cx));
     }
 
+    /// The page, with the Add form of the open Workspace (the Runtime
+    /// selector's "Add runtime…"). An Add form of that Workspace already
+    /// open stays, with what was typed in it; where the Workspace may have
+    /// no more runtimes, or is no longer listed, the page shows with no
+    /// form.
+    pub fn show_page_with_add_runtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_page(window, cx);
+        let workspace = self.open_id.clone();
+        self.page
+            .update(cx, |page, cx| page.open_add_runtime(&workspace, window, cx));
+    }
+
     /// A Workspace chosen in the card's menu: [`AppRoot::open_workspace`],
     /// which does nothing for the open one. The card is under the start
     /// page, but its menu, opened before ⇧⌘O showed the page, stays drawn
