@@ -1203,11 +1203,12 @@ answers 200 with its plugin's file when that loaded.
 
 ## In the app
 
-What the desktop app shows of a plugin comes from the daemon on the open
-Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools` and the items and
-values routes). Nothing of it is drawn in another Workspace: switching Workspaces
-drops the tools, their records, the bottom pane's tool and the selected
-record with the shell that showed them.
+What the desktop app shows of a plugin comes from the daemon on the runtime
+the open Workspace shows (`GET /v1/plugins`, `GET /v1/tools` and the items and
+values routes). Nothing of it is drawn in another Workspace or for another
+runtime: switching Workspaces, or the runtime shown, drops the tools, their
+records, the bottom pane's tool and the selected record with the shell that
+showed them.
 
 **The rail.** Below the built-in entries, after a divider, each tool the
 daemon lists has a button, in the daemon's order, in a group that scrolls
@@ -1349,7 +1350,7 @@ said, for that record, that one of its source repositories whose
 `origin` names the record's repository has a local branch of exactly that
 name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a
 remote-tracking branch or a commit id. The match, the checkout and the
-agent's commands all happen on the open Workspace's runtime (this computer,
+agent's commands all happen on the runtime shown (this computer,
 or another machine); the question says which: "on this computer", or "in
 the repository on \<runtime\>", the runtime's name as the banner says it,
 and then "on that machine". It asks
@@ -1382,7 +1383,7 @@ reads the branch's own instruction and settings files, which the branch's
 author wrote: with Claude Code, its `CLAUDE.md` files, and its
 `.claude/settings.json`, whose hooks run commands, and `.mcp.json`, whose
 servers it starts; they can instruct the agent and run commands on the
-Workspace's runtime (this computer, or another machine). The agent runs on
+runtime shown (this computer, or another machine). The agent runs on
 the program a new agent gets.
 
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
@@ -2449,7 +2450,7 @@ sends `secrets_updated`, which wakes the queue (above).
 
 <a id="secrets-in-the-app"></a>**In the app.** Settings → Secrets, between
 Agent defaults and Source repositories, shows where the secrets of the
-daemon on the open Workspace's runtime point (a runtime on another machine
+daemon on the runtime shown point (a runtime on another machine
 is read through the same connection as the rest of the app). Nothing of a
 value reaches the app: the overview carries none. Under its first line, top
 to bottom: `Check now`; while `secrets.toml` cannot be used, the file's
