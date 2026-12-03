@@ -1086,7 +1086,9 @@ impl AppRoot {
     /// (its chat tabs close, its link stops and is joined, no daemon is
     /// stopped), and draws. While the start page is shown, what had the
     /// focus keeps it. Nothing, with a debug log: the runtime shown already;
-    /// a runtime that is not a usable one of the open Workspace.
+    /// a runtime that is not a usable one of the open Workspace. Refused
+    /// while steps under way hold the machine and folder the runtime may
+    /// reach: the status bar says so, and nothing else changes.
     ///
     /// The shell it drops "went", as at a switch of Workspaces: a steps
     /// panel's "Connect" row that followed it ends
@@ -1110,6 +1112,17 @@ impl AppRoot {
             tracing::debug!(runtime = %runtime, "not a usable runtime of the open Workspace");
             return;
         };
+        // Not while steps under way hold the machine and folder this
+        // runtime may reach (S1): nothing is written or built, and the
+        // status bar says why.
+        if self.runtime_held_by_a_run(&target) {
+            tracing::debug!(runtime = %runtime, "not showing: steps under way hold its machine");
+            let state = self.shell.read(cx).state().clone();
+            state.update(cx, |state, cx| {
+                state.set_status(StatusMessage::info(crate::check_vm::ONE_OPERATION_TEXT), cx)
+            });
+            return;
+        }
         tracing::info!(workspace = %workspace.id, runtime = %target.id, "showing another runtime");
         let folder = workspace_folder(&self.app_home, &workspace.id);
         if let Err(e) = AppStateStore::new(&folder).set_shown_runtime(&target.id) {

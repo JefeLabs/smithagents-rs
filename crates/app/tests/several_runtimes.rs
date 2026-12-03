@@ -19,8 +19,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::page::{
-    choose_in_menu, click, current_shell, drawn, frame, label, name, open_id, open_runtime_menu,
-    open_with, press, read_json, shell_state, until,
+    choose_in_menu, click, current_shell, disabled, drawn, frame, label, name, open_id,
+    open_runtime_menu, open_with, press, read_json, shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
@@ -30,10 +30,12 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
+use smithagents_app::check_vm::ONE_OPERATION_TEXT;
 use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     step_row_id, workspace_open_id, CARD_RUNTIME_ID, DAEMON_QUESTION_CONFIRM_ID,
+    DAEMON_QUESTION_TEXT_ID, PANEL_CLOSE_ID, STEPS_ID,
 };
 use smithagents_app::workspace_vm::card_choices;
 use smithagents_app::workspaces::{workspace_folder, RuntimeId, WorkspaceId};
@@ -453,4 +455,236 @@ fn a_switch_of_the_runtime_shown_ends_the_connect_row_as_a_switch_of_workspaces_
         1,
         "the switch stopped no daemon"
     );
+}
+
+/// What the question of a run that holds this window's link ends with.
+const TABS_CLOSE: &str = " This window's chat tabs of Studio close, and this app connects to \
+                          the daemon there again when the steps end.";
+
+/// Lab's runtime: the machine and folder of build box, as another Workspace
+/// has them.
+fn spare_box() -> Value {
+    json!({"kind": "ssh", "name": "spare box", "destination": "dev@build.example",
+        "port": null, "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+        "https_listen": "0.0.0.0", "https_address": null})
+}
+
+/// Main; Lab, whose runtime is build box's machine and folder; Studio, with
+/// "Laptop" then "build box" (BUILD_BOX_RUNTIME). `last` was opened last.
+fn held_machine_list(last: &str) -> Value {
+    json!({"version": 1, "last_opened": last, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": LAB, "name": "Lab", "runtime": spare_box()},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME)]},
+    ]})
+}
+
+fn lab() -> WorkspaceId {
+    WorkspaceId::parse(LAB).unwrap()
+}
+
+/// A machine that answers `runs` upgrades: no daemon there, a copy, a start.
+fn upgrades(runs: usize) -> std::sync::Arc<ScriptedRemote> {
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(
+        (0..runs)
+            .map(|_| Ok(machine_check(DaemonFound::Missing, None)))
+            .collect(),
+    );
+    scripted.answer_copies((0..runs).map(|_| Ok(())).collect());
+    scripted.answer_activates((0..runs).map(|_| Ok(a_daemon_running())).collect());
+    scripted
+}
+
+/// The Upgrade… of the first runtime of Workspace `id`, asked on the page.
+fn ask_upgrade(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_runtime_menu(cx, window, id);
+    choose_in_menu(cx, window, "Upgrade…");
+}
+
+/// Waits until the machine was asked `asked` things in all and the steps
+/// shown have ended: their Close is drawn.
+fn until_ended(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    scripted: &std::sync::Arc<ScriptedRemote>,
+    asked: usize,
+) {
+    until(cx, "the steps to end", |cx| {
+        scripted.asked().len() == asked
+            && drawn(cx, window, STEPS_ID)
+            && drawn(cx, window, PANEL_CLOSE_ID)
+    });
+}
+
+#[gpui_kit::test]
+fn a_workspace_remembered_at_a_runtime_that_steps_hold_is_not_opened(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio's first runtime is Laptop, which reaches nothing there, but it
+    // remembers build box: that is where it would open.
+    write_studio_state(&home, &json!({"shown_runtime": BUILD_BOX_RUNTIME}));
+    let scripted = upgrades(1);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let list = held_machine_list("local");
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let built_so_far = built(&asked);
+    let shell = current_shell(cx, &root);
+
+    // Lab's run on that machine and folder is under way.
+    ask_upgrade(cx, window, &lab());
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+
+    // Studio is not opened meanwhile: not by the root, and not from the
+    // page, whose Open is disabled. No shell is built, so no link starts.
+    assert!(disabled(cx, window, workspace_open_id(&studio())));
+    open_workspace(cx, window, &root, &studio());
+    click(cx, window, workspace_open_id(&studio()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(built(&asked), built_so_far, "no shell was built");
+    assert!(current_shell(cx, &root) == shell);
+
+    // The run ends: Studio opens, at build box.
+    release();
+    until_ended(cx, window, &scripted, 3);
+    assert!(!disabled(cx, window, workspace_open_id(&studio())));
+    click(cx, window, workspace_open_id(&studio()));
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(
+        asked_last(&asked),
+        (STUDIO.into(), BUILD_BOX_RUNTIME.into())
+    );
+}
+
+#[gpui_kit::test]
+fn a_switch_to_a_runtime_that_steps_hold_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = upgrades(1);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, asked) = offline_shells_at(&home, |_| vec![]);
+    let list = held_machine_list(STUDIO);
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    // Studio is open at Laptop, its first runtime.
+    assert_eq!(shown(cx, &root), STUDIO);
+    let built_so_far = built(&asked);
+    let shell = current_shell(cx, &root);
+    let state_file = workspace_folder(&home, &studio()).join("app-state.json");
+
+    // Lab's run on build box's machine and folder is under way.
+    ask_upgrade(cx, window, &lab());
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+
+    // Build box cannot be shown meanwhile: the status bar says why, and the
+    // shell, the runtime shown and the file are as they were. (The page is
+    // put away, so the status bar shows.)
+    press(cx, window, "cmd-shift-o");
+    show(cx, window, &root, &build_box());
+    assert_eq!(status_text(cx, window), ONE_OPERATION_TEXT);
+    assert_eq!(shown(cx, &root), STUDIO);
+    assert!(current_shell(cx, &root) == shell, "no reopen");
+    assert_eq!(built(&asked), built_so_far);
+    assert!(!state_file.exists(), "nothing was remembered");
+
+    // The run ended: build box is shown.
+    press(cx, window, "cmd-shift-o");
+    release();
+    until_ended(cx, window, &scripted, 3);
+    show(cx, window, &root, &build_box());
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    assert!(current_shell(cx, &root) != shell);
+    assert_eq!(read_json(&state_file)["shown_runtime"], BUILD_BOX_RUNTIME);
+}
+
+#[gpui_kit::test]
+fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio: build box first, then Laptop, which it remembers: it opens at
+    // Laptop.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {
+            "kind": "ssh", "name": "build box", "destination": "dev@build.example",
+            "port": null, "home": "~/.smithagents", "data_path": "auto",
+            "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null},
+            "more_runtimes": [{"id": LAPTOP_RUNTIME, "kind": "local", "name": "Laptop"}]},
+    ]});
+    write_studio_state(&home, &json!({"shown_runtime": LAPTOP_RUNTIME}));
+    let scripted = upgrades(2);
+    let link_remote = ScriptedRemote::new(scripted_config(None, None));
+    link_remote.answer_checks(vec![Err(RemoteError::SshTimedOut)]);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let shells = linked_shells(&home, link_remote.clone());
+    let (window, root) = open_with(cx, &home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
+
+    // An upgrade of build box, which is not shown: its question does not
+    // end with the chat tabs' clause, and the shell is the same entity
+    // before and after the run.
+    let shell = current_shell(cx, &root);
+    ask_upgrade(cx, window, &studio());
+    let text = label(cx, window, DAEMON_QUESTION_TEXT_ID);
+    assert!(!text.ends_with(TABS_CLOSE), "{text}");
+    assert!(!text.contains("chat tabs"), "{text}");
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until_ended(cx, window, &scripted, 3);
+    assert!(current_shell(cx, &root) == shell, "never built again");
+    assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
+
+    // Build box is shown, with its link; the same run holds it from its
+    // start, and its question says what happens to this window.
+    show(cx, window, &root, &RuntimeId::of_workspace(&studio()));
+    assert_eq!(shown(cx, &root), STUDIO);
+    let link = link_remote.times(Asked::Check);
+    ask_upgrade(cx, window, &studio());
+    let text = label(cx, window, DAEMON_QUESTION_TEXT_ID);
+    assert!(text.ends_with(TABS_CLOSE), "{text}");
+    let check = scripted.hold(Asked::CheckMachine);
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.link().is_none()),
+        "held from the start"
+    );
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 2
+    });
+
+    // Laptop is shown during the run (it reaches nothing there: allowed).
+    // When the run ends, the shell is not built again: the runtime shown
+    // changed, and the row says so, not that another Workspace was opened.
+    let laptop = RuntimeId::parse(LAPTOP_RUNTIME).unwrap();
+    show(cx, window, &root, &laptop);
+    assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
+    let laptop_shell = current_shell(cx, &root);
+    let asks = link_remote.times(Asked::Check);
+    assert!(asks >= link);
+    check();
+    until_ended(cx, window, &scripted, 6);
+    assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
+    assert!(current_shell(cx, &root) == laptop_shell, "not built again");
+    assert_eq!(
+        link_remote.times(Asked::Check),
+        asks,
+        "no link of build box asked again"
+    );
+    let rows = row_names(cx, window);
+    assert_eq!(rows.last().unwrap(), &not_followed());
 }

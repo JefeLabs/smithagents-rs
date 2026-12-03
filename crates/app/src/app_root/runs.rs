@@ -126,7 +126,7 @@ use crate::shell_state::ShellState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
 use crate::workspace_vm::{remote_failure_text, runtime_shown_name};
-use crate::workspaces::{Place, RuntimeId, SshRuntime, Workspace, WorkspaceId};
+use crate::workspaces::{Place, Runtime, RuntimeId, SshRuntime, Workspace, WorkspaceId};
 
 /// How often the time a check or a step has run is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -271,6 +271,9 @@ struct Held {
     /// The run it is held for.
     workspace: WorkspaceId,
     runtime: RuntimeId,
+    /// The runtime the shell showed as the hold began: a runtime shown
+    /// meanwhile is never opened over.
+    shown: RuntimeId,
 }
 
 /// What a run's work tells GPUI's foreground.
@@ -736,7 +739,7 @@ impl AppRoot {
         let context = QuestionContext {
             unanswered: said.unanswered,
             runs_now: said.runs_now,
-            holds_open: self.open_reaches(&of.ssh).then(|| self.open_name()),
+            holds_open: self.shown_reaches(&of.ssh).then(|| self.open_name()),
             none_there: self.found_no_daemon(runtime, &of.ssh),
         };
         self.runs.question = Some(Questioned {
@@ -790,7 +793,7 @@ impl AppRoot {
                 return;
             }
         };
-        let holds = self.open_reaches(&now.ssh).then(|| self.open_name());
+        let holds = self.shown_reaches(&now.ssh).then(|| self.open_name());
         let as_asked = now.ssh == question.ssh
             && now.name == question.name
             && holds == question.context.holds_open;
@@ -924,7 +927,7 @@ impl AppRoot {
         self.runs.following = None;
         // A run that holds the open Workspace's link opens it again as it
         // ends: its steps end with "Connect".
-        let holds = self.open_reaches(&context.ssh);
+        let holds = self.shown_reaches(&context.ssh);
         let vm = steps_vm(kind, &context.name, holds);
 
         // Held before the work exists: no link of this window asks that
@@ -938,6 +941,7 @@ impl AppRoot {
                 open: self.open_id.clone(),
                 workspace: workspace.clone(),
                 runtime: runtime.clone(),
+                shown: self.shown.clone(),
             });
         }
 
@@ -1113,12 +1117,18 @@ impl AppRoot {
             return;
         }
         let before = self.shell.entity_id();
+        let held_open = self.runs.held.as_ref().map(|held| held.open.clone());
         self.reconnect(&workspace, &runtime, window, cx);
         if run.connect {
             if self.shell.entity_id() != before {
                 // The Workspace was opened again: the row follows its
                 // shell, and holds nothing of the page.
                 self.follow(vm, cx);
+            } else if held_open.as_ref() == Some(&self.open_id) {
+                // The Workspace is the one that was open, so another
+                // runtime of it was shown while the steps ran: nothing was
+                // opened again.
+                self.not_followed(vm, ConnectState::LeftForRuntime, cx);
             } else {
                 // Another Workspace was opened while the steps ran, so
                 // nothing was opened again.
@@ -1526,7 +1536,8 @@ impl AppRoot {
     ///
     /// Nothing while steps are under way. The hold of the run of `runtime`
     /// of Workspace `workspace` is taken either way; a Workspace switched
-    /// to meanwhile is never reopened over. While the page is shown, what
+    /// to meanwhile, or another runtime of it shown meanwhile, is never
+    /// reopened over. While the page is shown, what
     /// had the focus keeps it: a shell takes the focus as it is built.
     pub fn reconnect(
         &mut self,
@@ -1551,6 +1562,11 @@ impl AppRoot {
                 "another Workspace was opened while its link was held: not opened again");
             return;
         }
+        if held.shown != self.shown {
+            tracing::info!(workspace = %held.open, runtime = %held.shown,
+                "another runtime was shown while its link was held: not opened again");
+            return;
+        }
         let focused = self.page_shown.then(|| window.focused(cx)).flatten();
         self.reopen(window, cx);
         if let Some(focused) = focused {
@@ -1560,13 +1576,20 @@ impl AppRoot {
 
     /// Whether the runtime the shell shows may reach the daemon at `ssh`:
     /// a run there holds this window's link off.
-    fn open_reaches(&self, ssh: &SshRuntime) -> bool {
+    fn shown_reaches(&self, ssh: &SshRuntime) -> bool {
         self.list
             .workspace(&self.open_id)
             .and_then(|open| open.find(&self.shown))
-            .is_some_and(
-                |shown| matches!(&shown.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
-            )
+            .is_some_and(|shown| runtime_reaches(shown, ssh))
+    }
+
+    /// Whether steps under way hold the machine and folder that `runtime`
+    /// may reach (S1): it is not shown meanwhile.
+    pub(super) fn runtime_held_by_a_run(&self, runtime: &Runtime) -> bool {
+        self.runs
+            .steps
+            .as_ref()
+            .is_some_and(|run| runtime_reaches(runtime, &run.context.ssh))
     }
 }
 
@@ -1617,13 +1640,20 @@ fn stop_headline(message: &str) -> String {
         .to_owned()
 }
 
-/// Whether the first runtime of `workspace` this version can use is on
-/// another machine and may reach the daemon at `ssh`
-/// ([`SshRuntime::may_be_the_same_daemon`]).
+/// Whether any runtime of `workspace` this version can use is on another
+/// machine and may reach the daemon at `ssh`
+/// ([`SshRuntime::may_be_the_same_daemon`]): whichever of them it would be
+/// opened at, it is held with the run.
 fn reaches(workspace: &Workspace, ssh: &SshRuntime) -> bool {
-    workspace.first_usable().is_some_and(
-        |runtime| matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
-    )
+    workspace
+        .usable()
+        .any(|runtime| runtime_reaches(runtime, ssh))
+}
+
+/// Whether `runtime` is on another machine and may reach the daemon at
+/// `ssh` ([`SshRuntime::may_be_the_same_daemon`]).
+fn runtime_reaches(runtime: &Runtime, ssh: &SshRuntime) -> bool {
+    matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh))
 }
 
 /// The listed runtime `runtime` of Workspace `workspace`, as a target.
