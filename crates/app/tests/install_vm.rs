@@ -889,7 +889,8 @@ fn a_failed_step_says_why_and_what_the_run_left() {
     assert_eq!(
         vm.rows[2].state,
         failed(&format!(
-            "{} To change its SSH fields, open another Workspace first.",
+            "{} To change its SSH fields, show another runtime of this Workspace first, or \
+             open another Workspace.",
             said(&RemoteError::ForeignBin)
         ))
     );
@@ -929,7 +930,8 @@ fn a_failed_step_says_why_and_what_the_run_left() {
     assert_eq!(
         step_failure_text(&open, &could_not_listen),
         "The daemon on build box could not listen on port 7443. Choose another HTTPS port for \
-         this runtime. To change its SSH fields, open another Workspace first.\nsmithagentsd: \
+         this runtime. To change its SSH fields, show another runtime of this Workspace first, \
+         or open another Workspace.\nsmithagentsd: \
          could not listen on 0.0.0.0:7443: Address already in use"
     );
     assert_eq!(

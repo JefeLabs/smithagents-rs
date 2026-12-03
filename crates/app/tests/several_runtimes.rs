@@ -19,13 +19,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::page::{
-    choose_in_menu, click, current_shell, disabled, drawn, frame, label, name, open_id,
-    open_runtime_menu, open_with, press, read_json, shell_state, status_text, until,
+    choose_in_menu, click, current_shell, disabled, drawn, fill, frame, has_focus, label,
+    menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, press, read_json,
+    shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
@@ -34,12 +36,15 @@ use smithagents_app::check_vm::ONE_OPERATION_TEXT;
 use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
-    step_row_id, workspace_open_id, CARD_RUNTIME_ID, DAEMON_QUESTION_CONFIRM_ID,
-    DAEMON_QUESTION_TEXT_ID, PANEL_CLOSE_ID, STEPS_ID,
+    check_line_id, runtime_menu_id, runtime_row_id, step_row_id, workspace_menu_id,
+    workspace_open_id, CARD_RUNTIME_ID, CHECK_RUNNING_ID, DAEMON_QUESTION_CONFIRM_ID,
+    DAEMON_QUESTION_TEXT_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID, RUNTIME_NAME_ERROR_ID,
+    RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
+    STEPS_ID,
 };
-use smithagents_app::workspace_vm::card_choices;
-use smithagents_app::workspaces::{workspace_folder, RuntimeId, WorkspaceId};
-use smithagents_client::remote::{DaemonFound, RemoteError};
+use smithagents_app::workspace_vm::{card_choices, SHOW_ANOTHER_FIRST};
+use smithagents_app::workspaces::{workspace_folder, Place, RuntimeId, SshRuntime, WorkspaceId};
+use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
 
@@ -675,7 +680,10 @@ fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &m
     assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
     let laptop_shell = current_shell(cx, &root);
     let asks = link_remote.times(Asked::Check);
-    assert_eq!(asks, link, "the held link asks nothing while the run is under way");
+    assert_eq!(
+        asks, link,
+        "the held link asks nothing while the run is under way"
+    );
     check();
     until_ended(cx, window, &scripted, 6);
     assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
@@ -687,4 +695,323 @@ fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &m
     );
     let rows = row_names(cx, window);
     assert_eq!(rows.last().unwrap(), &not_followed());
+}
+
+/// Studio's other machine, as a hand wrote it.
+const GPU_RUNTIME: &str = "2f4e6a8c-1b3d-4f5a-9c7e-0d2b4f6a8c1e";
+
+/// Every line of the check shown, by section, each as its name says it, on a
+/// fresh frame.
+fn check_lines(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut names = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for section in 0.. {
+            if window.try_find(check_line_id(section, 0)).is_none() {
+                break;
+            }
+            for line in 0.. {
+                let Some(found) = window.try_find(check_line_id(section, line)) else {
+                    break;
+                };
+                names.push(found.label().unwrap_or_default().to_owned());
+            }
+        }
+    })
+    .unwrap();
+    names
+}
+
+/// Waits until the check shown has ended: its lines are drawn.
+fn until_checked(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    until(cx, "the check's lines", |cx| {
+        drawn(cx, window, check_line_id(0, 0)) && !drawn(cx, window, CHECK_RUNNING_ID)
+    });
+}
+
+/// The window's root on `list`, the page shown.
+fn open_page(
+    cx: &mut TestAppContext,
+    home: &Path,
+    list: Value,
+    scripted: &std::sync::Arc<ScriptedRemote>,
+) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(home, scripted.clone());
+    let (shells, _) = offline_shells_at(home, |_| vec![]);
+    let (window, root) = open_with(cx, home, list, remote, shells, false);
+    press(cx, window, "cmd-shift-o");
+    (window, root)
+}
+
+/// The Edit form of the row `key` of Studio, from its menu.
+fn edit_row(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    workspace: &WorkspaceId,
+    key: &str,
+) {
+    open_menu_of(cx, window, workspace, key);
+    choose_in_menu(cx, window, "Edit…");
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
+}
+
+#[gpui_kit::test]
+fn a_runtime_the_shell_does_not_show_is_edited_freely(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, two_runtimes(), &scripted);
+    let list_file = home.join("app-workspaces.json");
+    assert_eq!(shown(cx, &root), STUDIO, "Studio is open at Laptop");
+
+    // Build box's menu: Edit…, then the daemon's items.
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Edit…",
+            "Check the machine",
+            "Upgrade…",
+            "Restart daemon…",
+            "Reinstall daemon…",
+            "Show daemon log"
+        ]
+    );
+    press(cx, window, "escape");
+
+    // Its SSH fields are enabled: HTTPS port 8443 is saved, and the shell
+    // is the same entity.
+    let shell = current_shell(cx, &root);
+    edit_row(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(!disabled(cx, window, HTTPS_PORT_INPUT_ID));
+    assert!(!drawn(cx, window, SSH_FIELDS_REASON_ID));
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["more_runtimes"][0]["https_port"],
+        8443
+    );
+    assert!(current_shell(cx, &root) == shell, "the shell is the same");
+
+    // The root shows build box: its Edit… has the SSH fields disabled, under
+    // the design's sentence.
+    show(cx, window, &root, &build_box());
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    edit_row(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert_eq!(label(cx, window, SSH_FIELDS_REASON_ID), SHOW_ANOTHER_FIRST);
+    // Its runtime name still saves: the card's line reads it at once.
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert!(
+        label(cx, window, CARD_RUNTIME_ID).starts_with("Runtime: gpu box"),
+        "{}",
+        label(cx, window, CARD_RUNTIME_ID)
+    );
+
+    // The root refuses another place for it, whatever asks, and the list is
+    // as it was.
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    let written = fs::read(&list_file).unwrap();
+    let elsewhere = Place::Ssh(SshRuntime::new(
+        Destination::parse("dev@other.example").unwrap(),
+    ));
+    let refused = cx
+        .update_window(window.into(), |_, _, cx| {
+            root.update(cx, |root, cx| {
+                root.edit_runtime(&studio(), &build_box(), None, elsewhere, cx)
+            })
+        })
+        .unwrap();
+    assert_eq!(refused, Err(SHOW_ANOTHER_FIRST.to_owned()));
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+
+    // Laptop's Edit… while build box is shown: only its name field; Save
+    // works.
+    edit_row(cx, window, &studio(), STUDIO);
+    assert!(
+        !drawn(cx, window, SSH_FIELDS_ID),
+        "no SSH fields on this computer"
+    );
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "Desk");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["runtime"]["name"],
+        "Desk"
+    );
+}
+
+#[gpui_kit::test]
+fn only_the_runtime_shown_is_told_to_show_another_before_its_ssh_fields_change(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The machine's bin folder is not SmithAgents' own: a Blocker whose
+    // sentence ends "Choose another folder with Edit…", in the check and in
+    // the steps' "Copy the daemon" row; four answers in all.
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(
+        (0..4)
+            .map(|_| {
+                let mut not_ours = machine_check(DaemonFound::Missing, None);
+                not_ours.machine.bin = Some(BinFolder::NotOurs);
+                Ok(not_ours)
+            })
+            .collect(),
+    );
+    let (window, root) = open_page(cx, &home, two_runtimes(), &scripted);
+    let clause = " To change its SSH fields, show another runtime of this Workspace first, or open another Workspace.";
+    assert_eq!(shown(cx, &root), STUDIO);
+
+    // Check the machine on build box's row, which the shell does not show.
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Check the machine");
+    until_checked(cx, window);
+    let lines = check_lines(cx, window);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.ends_with("Choose another folder with Edit….")),
+        "the Blocker is there: {lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .all(|line| !line.contains("To change its SSH fields")));
+    click(cx, window, PANEL_CLOSE_ID);
+
+    // Upgrade… → Upgrade on it: the failed row does not say it either.
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Upgrade…");
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until_ended(cx, window, &scripted, 2);
+    let rows = row_names(cx, window);
+    assert!(
+        rows[2].ends_with("Choose another folder with Edit…."),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains("To change its SSH fields")),
+        "{rows:?}"
+    );
+    click(cx, window, PANEL_CLOSE_ID);
+
+    // The root shows build box: the same check's Blocker ends with the
+    // clause, and so does the same Upgrade's row.
+    show(cx, window, &root, &build_box());
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Check the machine");
+    until_checked(cx, window);
+    assert!(check_lines(cx, window)
+        .iter()
+        .any(|line| line.ends_with(clause)));
+    click(cx, window, PANEL_CLOSE_ID);
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Upgrade…");
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until_ended(cx, window, &scripted, 4);
+    assert!(row_names(cx, window)[2].ends_with(clause));
+}
+
+#[gpui_kit::test]
+fn an_edit_that_leaves_a_shared_name_as_it_was_is_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Lab (not open): two unnamed runtimes on dev@build.example, the second
+    // on SSH port 2222, as a hand wrote the list. Both read as the
+    // destination.
+    let lab_first = json!({"kind": "ssh", "destination": "dev@build.example",
+        "port": null, "home": "~/.smithagents", "data_path": "auto",
+        "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null});
+    let mut lab_second = lab_first.clone();
+    lab_second["id"] = json!(GPU_RUNTIME);
+    lab_second["port"] = json!(2222);
+    let list = json!({"version": 1, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": LAB, "name": "Lab", "runtime": lab_first, "more_runtimes": [lab_second]},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let second = || read_json(&list_file)["workspaces"][1]["more_runtimes"][0].clone();
+
+    // The second: SSH port 2200, saved, with no refusal under the name.
+    edit_row(cx, window, &lab(), GPU_RUNTIME);
+    fill(cx, window, SSH_PORT_INPUT_ID, "2200");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert_eq!(second()["port"], 2200);
+
+    // The name left blank, the destination unchanged: saved again.
+    edit_row(cx, window, &lab(), GPU_RUNTIME);
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved again");
+
+    // Renamed "one": saved.
+    edit_row(cx, window, &lab(), GPU_RUNTIME);
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "one");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "renamed");
+    assert_eq!(second()["name"], "one");
+
+    // The first, renamed "ONE": it is not what it was shown by, and the
+    // second is shown as one.
+    edit_row(cx, window, &lab(), LAB);
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "ONE");
+    click(cx, window, SAVE_ID);
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "Another runtime of this Workspace is shown as one. Give this one another name."
+    );
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+}
+
+#[gpui_kit::test]
+fn a_rows_element_ids_carry_its_runtimes_id(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio: Laptop, build box and gpu box.
+    let mut gpu = build_box_runtime(GPU_RUNTIME);
+    gpu["name"] = json!("gpu box");
+    gpu["destination"] = json!("dev@gpu.example");
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME), gpu]},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, list, &scripted);
+    for key in [STUDIO, BUILD_BOX_RUNTIME, GPU_RUNTIME] {
+        assert!(drawn(cx, window, runtime_row_id(&studio(), key)), "{key}");
+        assert!(drawn(cx, window, runtime_menu_id(&studio(), key)), "{key}");
+    }
+    assert_eq!(
+        name(cx, window, runtime_menu_id(&studio(), GPU_RUNTIME)),
+        "gpu box menu, a runtime of Studio"
+    );
+
+    // Tab from Studio's Open: its Workspace menu, then Laptop's, build box's
+    // and gpu box's menu buttons, in that order.
+    for _ in 0..30 {
+        if has_focus(cx, window, workspace_open_id(&studio())) {
+            break;
+        }
+        press(cx, window, "tab");
+    }
+    assert!(has_focus(cx, window, workspace_open_id(&studio())));
+    for stop in [
+        workspace_menu_id(&studio()),
+        runtime_menu_id(&studio(), STUDIO),
+        runtime_menu_id(&studio(), BUILD_BOX_RUNTIME),
+        runtime_menu_id(&studio(), GPU_RUNTIME),
+    ] {
+        press(cx, window, "tab");
+        assert!(has_focus(cx, window, stop.clone()), "Tab to {stop:?}");
+    }
 }

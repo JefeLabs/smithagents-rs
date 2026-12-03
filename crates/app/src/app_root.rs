@@ -105,10 +105,11 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence, runtime_name_taken,
-    runtime_name_to_store, runtime_shown_name, runtime_to_show, save_failed_text, shown_name_or_id,
-    validate_name, validate_runtime_name, workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT,
-    OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
+    entry_shown_name, folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence,
+    runtime_name_refused, runtime_name_to_store, runtime_shown_name, runtime_to_show,
+    save_failed_text, shown_name_or_id, validate_name, validate_runtime_name, workspace_rows,
+    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, SHOW_ANOTHER_FIRST,
+    UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place, Runtime,
@@ -515,7 +516,7 @@ impl AppRoot {
     /// Gives the page the cards of the list as it is now: they are a
     /// snapshot, taken again after every change to the list while it shows.
     fn list_on_page(&mut self, cx: &mut Context<Self>) {
-        let rows = workspace_rows(&self.list, &self.open_id, &self.app_home);
+        let rows = workspace_rows(&self.list, &self.open_id, &self.shown, &self.app_home);
         let open_name = self.open_name();
         self.page
             .update(cx, |page, cx| page.set_list(rows, open_name, cx));
@@ -803,16 +804,17 @@ impl AppRoot {
     /// are); and saves the list through the store that loaded it; the page
     /// lists the Workspaces again. The Workspace's name, its other runtimes
     /// and every other entry are not touched. Nothing on disk but
-    /// `app-workspaces.json` is touched. On the open Workspace only the
-    /// name changes, which its card and the page show at once, once saved;
-    /// its link goes on as it was started. Refused, the list as it was:
+    /// `app-workspaces.json` is touched. For the runtime the shell shows only
+    /// the name changes, which its card and the page show at once, once
+    /// saved; its link goes on as it was started. A runtime the shell does
+    /// not show takes any place of its kind. Refused, the list as it was:
     ///
     /// - in an app process that does not hold the app home's lock, with
     ///   [`LIST_READ_ONLY_TEXT`];
-    /// - on the open Workspace, any place but the one its runtime has,
-    ///   whatever a form sends, with [`OPEN_ANOTHER_FIRST`]: how the
+    /// - for the runtime the shell shows, any place but the one it has,
+    ///   whatever a form sends, with [`SHOW_ANOTHER_FIRST`]: how the
     ///   runtime the shell is connected to is reached does not change while
-    ///   it is open;
+    ///   it is shown;
     /// - a name or a value the checks refuse, with its sentence;
     /// - a Workspace or a runtime that is no longer listed;
     /// - a runtime this version cannot use, which is never edited, with
@@ -820,7 +822,8 @@ impl AppRoot {
     /// - a place of the other kind: a runtime never moves between this
     ///   computer and another machine;
     /// - a name another runtime of the Workspace is shown by
-    ///   ([`runtime_name_taken`]'s sentence).
+    ///   ([`runtime_name_refused`]'s sentence), unless it is the name the
+    ///   runtime was shown by already.
     ///
     /// A save that fails (it always does on a list that could not be read
     /// or set aside) takes the change back and answers [`save_failed_text`].
@@ -836,7 +839,7 @@ impl AppRoot {
             tracing::info!(workspace = %workspace, "not editing a runtime: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
-        if *workspace == self.open_id {
+        if *workspace == self.open_id && *runtime == self.shown {
             // Found by its id; one that is not listed, or that this
             // version cannot use, is refused below.
             let listed = self
@@ -849,7 +852,7 @@ impl AppRoot {
                 })
                 .and_then(RuntimeEntry::known);
             if listed.is_some_and(|listed| listed.place != place) {
-                return Err(OPEN_ANOTHER_FIRST.to_owned());
+                return Err(SHOW_ANOTHER_FIRST.to_owned());
             }
         }
         let name = match name {
@@ -881,6 +884,8 @@ impl AppRoot {
             .known()
             .and_then(|known| known.name.as_deref());
         let name = runtime_name_to_store(stored, name);
+        // The name it was shown by until now.
+        let was = entry_shown_name(listed, index);
         let before = self.list.clone();
         if !self.list.update_runtime(workspace, runtime, name, place) {
             return Err(SAME_RUNTIME_TEXT.to_owned());
@@ -891,7 +896,7 @@ impl AppRoot {
                 .known()
                 .map(runtime_shown_name)
                 .unwrap_or_default();
-            runtime_name_taken(&other_shown_names(edited, index), &shown)
+            runtime_name_refused(&other_shown_names(edited, index), was.as_deref(), &shown)
         });
         if let Some(text) = taken {
             self.list = before;
@@ -1138,6 +1143,8 @@ impl AppRoot {
             cx,
         );
         self.shown = target.id;
+        // The page's rows say which runtime is shown.
+        self.list_on_page(cx);
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }

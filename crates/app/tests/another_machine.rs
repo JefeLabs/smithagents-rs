@@ -851,7 +851,11 @@ fn the_check_is_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
 
     // The runtime's menu: Enter on its button, Down to "Check the machine",
     // Enter: the panel, which takes the focus.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {
@@ -1994,7 +1998,11 @@ fn the_steps_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
     let (window, _root) = open(cx, &home, studio_list(Value::Null), &scripted);
 
     // The runtime's menu: Enter on its button, Down to "Upgrade…", Enter.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {
@@ -3985,7 +3993,11 @@ fn the_logs_lines_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) 
 
     // The runtime's menu: Enter on its button, Down to "Show daemon log",
     // Enter.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {

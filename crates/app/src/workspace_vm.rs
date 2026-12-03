@@ -17,6 +17,8 @@
 //! so that its two figures never read the same), and the label of the
 //! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -31,8 +33,8 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    workspace_folder, Kept, Place, Runtime, RuntimeEntry, RuntimeId, SshRuntime, Workspace,
-    WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime,
+    Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
@@ -137,10 +139,14 @@ pub const RENAME_LABEL: &str = "Rename…";
 pub const EDIT_LABEL: &str = "Edit…";
 /// A Workspace menu's item that asks before removing the Workspace.
 pub const REMOVE_LABEL: &str = "Remove…";
-/// The line above the open Workspace's menu items when one is disabled, and
-/// over its runtime's SSH fields, which are: a name is a label, but the open
-/// Workspace is not removed, and how its runtime is reached does not change.
+/// The line above the open Workspace's menu items when one is disabled: a
+/// name is a label, but the open Workspace is not removed.
 pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
+/// Over the SSH fields of the Edit form of the runtime the shell shows, and
+/// (later) over its disabled Remove…: how the runtime the app is connected
+/// to is reached does not change.
+pub const SHOW_ANOTHER_FIRST: &str =
+    "Show another runtime of this Workspace first, or open another Workspace.";
 /// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";
 /// The Edit form's field of the runtime's own name, which may be blank.
@@ -242,8 +248,8 @@ pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
 /// control character or any other hidden character ([`text::hidden`]: one
 /// that draws nothing or reorders the text, the zero-width joiner and the
 /// variation selectors among them) ends a line too, and blank lines are
-/// left out. So two names never read the same and differ, and a joined
-/// emoji is shown as its parts.
+/// left out. So no character that draws nothing makes two names differ that
+/// read the same, and a joined emoji is shown as its parts.
 fn one_line(text: &str) -> String {
     text.split(text::hidden)
         .map(str::trim)
@@ -410,23 +416,33 @@ pub fn kept_shown_name(name: Option<&str>, index: usize) -> String {
     own_shown_name(name).unwrap_or_else(|| format!("Runtime {}", index + 1))
 }
 
-/// The shown name of the runtime at `index` of `workspace`, usable
-/// ([`runtime_shown_name`]) or kept ([`kept_shown_name`]). `index` is one of
-/// its runtimes'.
-pub fn entry_shown_name(workspace: &Workspace, index: usize) -> String {
-    match &workspace.runtimes()[index] {
-        RuntimeEntry::Known(runtime) => runtime_shown_name(runtime),
-        RuntimeEntry::Kept { name, .. } => kept_shown_name(name.as_deref(), index),
-    }
+/// The shown name of each runtime of `workspace`, in order (usable:
+/// [`runtime_shown_name`]; kept: [`kept_shown_name`] by its place now).
+pub fn shown_names(workspace: &Workspace) -> Vec<String> {
+    workspace
+        .runtimes()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| match entry {
+            RuntimeEntry::Known(runtime) => runtime_shown_name(runtime),
+            RuntimeEntry::Kept { name, .. } => kept_shown_name(name.as_deref(), index),
+        })
+        .collect()
 }
 
-/// The shown names of `workspace`'s runtimes but the one at `index`, in
-/// order.
+/// `shown_names(workspace)[index]`; `None` when `index` is no place of it.
+pub fn entry_shown_name(workspace: &Workspace, index: usize) -> Option<String> {
+    shown_names(workspace).into_iter().nth(index)
+}
+
+/// [`shown_names`] but the one at `index`; all of them when `index` is no
+/// place of `workspace`.
 pub fn other_shown_names(workspace: &Workspace, index: usize) -> Vec<String> {
-    (0..workspace.runtimes().len())
-        .filter(|&other| other != index)
-        .map(|other| entry_shown_name(workspace, other))
-        .collect()
+    let mut names = shown_names(workspace);
+    if index < names.len() {
+        names.remove(index);
+    }
+    names
 }
 
 /// The runtime name typed: `Ok(None)` when blank; else the name on one
@@ -454,6 +470,22 @@ pub fn runtime_name_taken(others: &[String], shown: &str) -> Option<String> {
                  name."
             )
         })
+}
+
+/// [`runtime_name_taken`]`(others, shown)`, unless `before` is the name the
+/// runtime was shown by until now and `shown` is still that name (compared
+/// ignoring letter case): a name it already shared with another is not
+/// refused again, so that the rest of an Edit is saved. `before` is `None`
+/// for a runtime being added.
+pub fn runtime_name_refused(
+    others: &[String],
+    before: Option<&str>,
+    shown: &str,
+) -> Option<String> {
+    if before.is_some_and(|before| before.to_lowercase() == shown.to_lowercase()) {
+        return None;
+    }
+    runtime_name_taken(others, shown)
 }
 
 /// The items of a Workspace's menu.
@@ -486,10 +518,13 @@ pub fn workspace_menu(workspace: &Workspace, open: &WorkspaceId) -> WorkspaceMen
 /// The items of a runtime's menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeMenuVm {
-    /// [`EDIT_LABEL`], always in the menu: whether it is enabled.
+    /// Whether [`EDIT_LABEL`] is in the menu: a runtime this version can
+    /// use. It is never disabled.
     pub edit: bool,
-    /// The line above the item, which says why it is disabled; set only
-    /// when it is.
+    /// [`REMOVE_LABEL`]: `None`, not in the menu; `Some(enabled)`.
+    pub remove: Option<bool>,
+    /// The line above the items, which says why `Remove…` is disabled; set
+    /// only when it is.
     pub reason: Option<&'static str>,
     /// The install over SSH's items (a runtime on another machine): they
     /// show after a separator.
@@ -499,10 +534,16 @@ pub struct RuntimeMenuVm {
 /// One row of a Workspace's card: one of its runtimes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeRowVm {
-    /// Its place among its Workspace's runtimes, from 0, which the row's
-    /// element ids carry.
-    pub index: usize,
-    /// Its shown name ([`entry_shown_name`]).
+    /// What its element ids carry, never reused by another runtime of the
+    /// list: the runtime's id, or, for a kept one that took none,
+    /// "kept-<16 hex digits>-<n>": a hash of what it holds
+    /// (`std::hash::DefaultHasher` over its value written out) and its
+    /// number, from 0, among the Workspace's kept runtimes without an id
+    /// that hold exactly the same.
+    pub key: String,
+    /// How it is found again ([`RuntimeEntry::reference`]).
+    pub target: RuntimeRef,
+    /// Its shown name ([`shown_names`]).
     pub shown: String,
     /// What the row says of it. Alone in its Workspace: "Runtime: {shown}",
     /// and for a named runtime this version can use " · {its default}"
@@ -517,9 +558,10 @@ pub struct RuntimeRowVm {
     /// The runtime, when this version can use it; its Edit form starts with
     /// it. `None` for one it cannot.
     pub runtime: Option<Runtime>,
-    /// Its menu; `None`: no menu button (every row but the first, until
-    /// every row has one).
-    pub menu: Option<RuntimeMenuVm>,
+    /// It is the runtime the open Workspace's shell shows.
+    pub is_shown: bool,
+    /// Its menu. A row whose menu has no item draws no button.
+    pub menu: RuntimeMenuVm,
     /// The other runtimes' shown names ([`other_shown_names`]), which the
     /// Edit form checks against.
     pub others: Vec<String>,
@@ -554,9 +596,11 @@ pub struct WorkspaceRowVm {
 /// One card per Workspace of `list`, in its order, `open` being the open
 /// Workspace and `app_home` the app's home, where every Workspace's folder
 /// is ([`workspace_folder`]), which the question before a remove names.
+/// `shown` is the runtime the open Workspace's shell shows.
 pub fn workspace_rows(
     list: &WorkspaceList,
     open: &WorkspaceId,
+    shown: &RuntimeId,
     app_home: &Path,
 ) -> Vec<WorkspaceRowVm> {
     list.workspaces()
@@ -566,11 +610,21 @@ pub fn workspace_rows(
             let usable = workspace.first_usable().is_some();
             let is_open = usable && &workspace.id == open;
             let several = workspace.runtimes().len() > 1;
+            let names = shown_names(workspace);
+            let keys = row_keys(workspace);
             let runtimes = workspace
                 .runtimes()
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| runtime_row(workspace, index, entry, several))
+                .map(|(index, entry)| {
+                    let is_shown = is_open && entry.id() == Some(shown);
+                    runtime_row(
+                        entry,
+                        (index, several, is_shown),
+                        keys[index].clone(),
+                        &names,
+                    )
+                })
                 .collect();
             WorkspaceRowVm {
                 name: shown_name_or_id(&workspace.name, &id),
@@ -591,16 +645,52 @@ pub fn workspace_rows(
         .collect()
 }
 
-/// The row of `entry`, the runtime at `index` of `workspace`, which has
-/// `several` runtimes when it does.
+/// The key of each runtime of `workspace`'s row, in order: its id, or for a
+/// kept runtime that took none "kept-<16 hex digits>-<n>" ([`RuntimeRowVm::key`]).
+fn row_keys(workspace: &Workspace) -> Vec<String> {
+    let mut seen: Vec<(u64, usize)> = Vec::new();
+    workspace
+        .runtimes()
+        .iter()
+        .map(|entry| match entry {
+            RuntimeEntry::Kept { id: None, raw, .. } => {
+                let mut hasher = DefaultHasher::new();
+                raw.to_string().hash(&mut hasher);
+                let hash = hasher.finish();
+                let number = match seen.iter_mut().find(|(other, _)| *other == hash) {
+                    Some((_, count)) => {
+                        *count += 1;
+                        *count
+                    }
+                    None => {
+                        seen.push((hash, 0));
+                        0
+                    }
+                };
+                format!("kept-{hash:016x}-{number}")
+            }
+            known_or_with_id => known_or_with_id
+                .id()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The row of `entry`: `(index, several, is_shown)` are its place among its
+/// Workspace's runtimes, whether it has several, and whether the open
+/// Workspace's shell shows it; `key` is [`RuntimeRowVm::key`] and `names`
+/// the shown names of all the Workspace's runtimes ([`shown_names`]).
 fn runtime_row(
-    workspace: &Workspace,
-    index: usize,
     entry: &RuntimeEntry,
-    several: bool,
+    (index, several, is_shown): (usize, bool, bool),
+    key: String,
+    names: &[String],
 ) -> RuntimeRowVm {
-    let shown = entry_shown_name(workspace, index);
-    let others = other_shown_names(workspace, index);
+    let shown = names[index].clone();
+    let mut others = names.to_vec();
+    others.remove(index);
+    let target = entry.reference(index);
     match entry {
         RuntimeEntry::Known(runtime) => {
             // A named runtime also says its default, where a row has room.
@@ -609,7 +699,8 @@ fn runtime_row(
                 None => shown.clone(),
             };
             RuntimeRowVm {
-                index,
+                key,
+                target,
                 line: if several {
                     line
                 } else {
@@ -617,14 +708,15 @@ fn runtime_row(
                 },
                 note: None,
                 runtime: Some(runtime.clone()),
-                // Also on the open Workspace, whose runtime's Edit form
-                // changes its name and keeps how it is reached. Only the
-                // first row has a menu until every row is given one.
-                menu: (index == 0).then_some(RuntimeMenuVm {
+                is_shown,
+                // Also the runtime the shell shows, whose Edit form changes
+                // its name and keeps how it is reached.
+                menu: RuntimeMenuVm {
                     edit: true,
+                    remove: None,
                     reason: None,
                     daemon: matches!(runtime.place, Place::Ssh(_)),
-                }),
+                },
                 shown,
                 others,
             }
@@ -640,12 +732,19 @@ fn runtime_row(
                 (said.to_owned(), None)
             };
             RuntimeRowVm {
-                index,
+                key,
+                target,
                 shown,
                 line,
                 note,
                 runtime: None,
-                menu: None,
+                is_shown: false,
+                menu: RuntimeMenuVm {
+                    edit: false,
+                    remove: None,
+                    reason: None,
+                    daemon: false,
+                },
                 others,
             }
         }
@@ -669,10 +768,8 @@ pub fn remove_text(workspace: &Workspace, app_home: &Path) -> String {
         [one] => said(one),
         several => several
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                format!("{}: {}", entry_shown_name(workspace, index), said(entry))
-            })
+            .zip(shown_names(workspace))
+            .map(|(entry, shown)| format!("{shown}: {}", said(entry)))
             .collect::<Vec<_>>()
             .join("\n"),
     }

@@ -523,10 +523,9 @@ impl AppRoot {
                 self.runs.found_none.remove(runtime);
             }
         }
-        let open = of
-            .listed
-            .as_ref()
-            .is_some_and(|(workspace, _)| *workspace == self.open_id);
+        let open = of.listed.as_ref().is_some_and(|(workspace, runtime)| {
+            *workspace == self.open_id && *runtime == self.shown
+        });
         let sections = match &done {
             Some(result) => check_sections(
                 &of.name,
@@ -919,7 +918,7 @@ impl AppRoot {
         let context = StepsContext {
             name: of.name,
             ssh: of.ssh,
-            open: *workspace == self.open_id,
+            open: *workspace == self.open_id && *runtime == self.shown,
             bundles: self.remote.bundles.clone(),
             expected: DaemonVersion::this_build(),
         };
@@ -1030,7 +1029,7 @@ impl AppRoot {
             return;
         };
         let now = cx.background_executor().now();
-        run.context.open = run.workspace == self.open_id;
+        run.context.open = run.workspace == self.open_id && run.runtime == self.shown;
         for event in told {
             if matches!(event, InstallEvent::Failed(Step::Copy, _)) && run.canceller.cancelled() {
                 // The failure a cancelled copy answers is not a sentence
@@ -1068,7 +1067,7 @@ impl AppRoot {
             return;
         };
         let (workspace, runtime, kind) = (run.workspace, run.runtime, run.kind);
-        run.context.open = workspace == self.open_id;
+        run.context.open = workspace == self.open_id && runtime == self.shown;
         // Whether a cancel ended the copy while it ran: the copy then
         // answered a failure, and the run ended there.
         let cancelled = run.canceller.cancelled();

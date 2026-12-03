@@ -20,7 +20,7 @@
 //! the Workspace's folder, of one on another machine its daemon and its home
 //! there. Under them, `Runtimes` when there are two or more, then one row
 //! per runtime: its line, a note under it in words when this version does
-//! not use it or cannot, and, on the runtime this version uses, its menu,
+//! not use it or cannot, and, on a runtime this version uses, its menu,
 //! whose `Edit…` opens the runtime's Edit form. A runtime on another
 //! machine's menu also has, after a separator, `Check the machine`, which
 //! shows the check in the page's panel ([`check`]), above the cards and
@@ -56,7 +56,7 @@
 //! ([`WorkspacesPage::operation_failed`]).
 //!
 //! The Tab key goes through a card in that order: `Open`, the Workspace's
-//! menu button, then the runtime's menu button.
+//! menu button, then each runtime's menu button, in order.
 //!
 //! Every shell has a Workspace card at the top of its left pane
 //! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
@@ -190,16 +190,17 @@ pub fn workspace_menu_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-menu-{id}").into())
 }
 
-/// Element id of the row of the runtime at `index` (from 0) of Workspace
-/// `workspace`, inside its card.
-pub fn runtime_row_id(workspace: &WorkspaceId, index: usize) -> ElementId {
-    ElementId::Name(format!("workspace-runtime-{workspace}-{index}").into())
+/// Element id of the row of the runtime whose row key is `key`
+/// ([`RuntimeRowVm::key`]: its id, never reused by another runtime) of
+/// Workspace `workspace`, inside its card.
+pub fn runtime_row_id(workspace: &WorkspaceId, key: &str) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-{workspace}-{key}").into())
 }
 
-/// Element id of the button that opens the menu of the runtime at `index`
-/// of Workspace `workspace`.
-pub fn runtime_menu_id(workspace: &WorkspaceId, index: usize) -> ElementId {
-    ElementId::Name(format!("workspace-runtime-menu-{workspace}-{index}").into())
+/// Element id of the button that opens the menu of the runtime whose row key
+/// is `key` of Workspace `workspace`.
+pub fn runtime_menu_id(workspace: &WorkspaceId, key: &str) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-menu-{workspace}-{key}").into())
 }
 
 /// What the owner chose on the page.
@@ -408,9 +409,9 @@ impl WorkspacesPage {
     /// runtime's id, its kind, and the other runtimes' shown names. It takes
     /// the place of another form already open; the Edit form of that
     /// runtime already open stays, with what was typed in it, and takes the
-    /// focus. A row with no runtime this version uses opens nothing. On the
-    /// open Workspace, as the cards last given say it is, the form changes
-    /// the name only: its SSH fields are drawn disabled.
+    /// focus. A row with no runtime this version uses opens nothing. For the
+    /// runtime the shell shows (`row.is_shown`) the form changes the name
+    /// only: its SSH fields are drawn disabled.
     pub fn open_edit_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -432,11 +433,8 @@ impl WorkspacesPage {
             return;
         }
         tracing::debug!(workspace = %workspace, "opening a runtime's Edit form");
-        let open = self
-            .rows
-            .iter()
-            .any(|listed| &listed.id == workspace && listed.is_open);
-        let form = WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, open, window, cx);
+        let form =
+            WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, row.is_shown, window, cx);
         self.show_form(form, window, cx);
     }
 
@@ -964,11 +962,11 @@ impl WorkspacesPage {
         let note = runtime
             .note
             .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
-        let menu = runtime
-            .menu
-            .map(|_| runtime_menu_button(row, runtime, foreground, &self.busy, cx));
+        let items = runtime.menu;
+        let menu = (items.edit || items.remove.is_some())
+            .then(|| runtime_menu_button(row, runtime, foreground, &self.busy, cx));
         h_flex()
-            .id(runtime_row_id(&row.id, runtime.index))
+            .id(runtime_row_id(&row.id, &runtime.key))
             .test_support()
             .w_full()
             .items_center()
@@ -1070,7 +1068,7 @@ fn runtime_menu_button(
     let page = cx.entity().downgrade();
     let (workspace, runtime) = (row.id.clone(), runtime.clone());
     let busy = busy.clone();
-    Button::new(runtime_menu_id(&workspace, runtime.index))
+    Button::new(runtime_menu_id(&workspace, &runtime.key))
         .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
         .ghost()
         .small()
@@ -1103,9 +1101,7 @@ fn runtime_menu_items(
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
     let running = busy.running;
-    let Some(items) = runtime.menu else {
-        return menu;
-    };
+    let items = runtime.menu;
     if let Some(reason) = items.reason {
         menu = menu.label(reason);
     }
@@ -1119,10 +1115,10 @@ fn runtime_menu_items(
     let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
     let check_page = page.clone();
     let asks = (page.clone(), workspace.clone());
-    menu = menu.item(
-        PopupMenuItem::new(EDIT_LABEL)
-            .disabled(!items.edit)
-            .on_click(move |_, window, cx| {
+    if items.edit {
+        let (page, workspace) = (page.clone(), workspace.clone());
+        menu = menu.item(
+            PopupMenuItem::new(EDIT_LABEL).on_click(move |_, window, cx| {
                 let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
@@ -1130,7 +1126,8 @@ fn runtime_menu_items(
                     });
                 });
             }),
-    );
+        );
+    }
     let Some((target, id)) = checked.filter(|_| items.daemon) else {
         return menu;
     };

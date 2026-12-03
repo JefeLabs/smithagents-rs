@@ -221,9 +221,19 @@ pub fn choose_in_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, label
 }
 
 /// Opens the menu of Workspace `id`'s first runtime, by its button on the
-/// runtime's row.
+/// runtime's row (its key is the Workspace's id while it has that id).
 pub fn open_runtime_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
-    click(cx, window, runtime_menu_id(id, 0));
+    open_menu_of(cx, window, id, &id.to_string());
+}
+
+/// Opens the menu of the row `key` of Workspace `id`, by its button.
+pub fn open_menu_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &WorkspaceId,
+    key: &str,
+) {
+    click(cx, window, runtime_menu_id(id, key));
 }
 
 /// Whether a dialog is open over the window, on a fresh frame.

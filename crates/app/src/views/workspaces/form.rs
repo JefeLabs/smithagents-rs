@@ -21,9 +21,9 @@
 //!   filled in (blank when it has none, the default it would have in grey),
 //!   its kind as a line, `Runtime: <choice>` (a runtime never moves to
 //!   another kind), the SSH fields filled in for one on another machine, and
-//!   `Save` and `Cancel`. On the open Workspace only the name changes: the
-//!   SSH fields and the Connection choice are drawn disabled under the line
-//!   [`OPEN_ANOTHER_FIRST`] ([`SSH_FIELDS_REASON_ID`]), are no Tab stops and
+//!   `Save` and `Cancel`. For the runtime the shell shows only the name
+//!   changes: the SSH fields and the Connection choice are drawn disabled
+//!   under the line [`SHOW_ANOTHER_FIRST`] ([`SSH_FIELDS_REASON_ID`]), are no Tab stops and
 //!   are not checked, and the form sends the place the runtime has.
 //!
 //! In the New and Edit forms the runtime name's placeholder is the default
@@ -43,7 +43,7 @@
 //! ([`validate_name`] for a Workspace's name, the same check for both forms;
 //! [`validate_runtime_name`] for a runtime's, then, in the Edit form, that
 //! no other runtime of its Workspace is shown by the name it would have
-//! ([`runtime_name_taken`]);
+//! ([`runtime_name_refused`], which lets a name it already shared stand);
 //! and the checks of [`crate::workspace_vm`] for the SSH fields, each the
 //! client's own rule): each refusal shows under its field, and nothing is
 //! sent while one shows; else the page says [`PageEvent::Create`],
@@ -104,14 +104,14 @@ use crate::check_vm::{
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
-    edit_title, rename_title, runtime_name_taken, runtime_shown_name, shown_name,
+    edit_title, rename_title, runtime_name_refused, runtime_shown_name, shown_name,
     shown_runtime_line, validate_address, validate_destination, validate_listen, validate_name,
     validate_port, validate_remote_home, validate_runtime_name, RuntimeRowVm, WorkspaceRowVm,
     ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, CANCEL_LABEL,
     CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER,
     FORWARD_CHOICE, FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP,
-    HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST,
-    PORT_INVALID, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
+    HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL, NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL,
+    RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL, THIS_COMPUTER,
 };
 use crate::workspaces::{
     DataPathChoice, Place, Runtime, RuntimeId, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN,
@@ -190,8 +190,8 @@ pub const CANCEL_FORM_ID: &str = "workspace-form-cancel";
 /// Element id of why the last create or save failed, under the buttons (a
 /// status; absent when there is nothing to say).
 pub const FORM_ERROR_ID: &str = "workspace-form-error";
-/// Element id of the line over the SSH fields of the open Workspace's
-/// runtime, which says why they are disabled (absent on any other form).
+/// Element id of the line over the SSH fields of the runtime the shell
+/// shows, which says why they are disabled (absent on any other form).
 pub const SSH_FIELDS_REASON_ID: &str = "workspace-ssh-fields-reason";
 /// Element id of the group of the SSH fields, with that line: on the open
 /// Workspace's runtime its description says why they are disabled.
@@ -213,15 +213,17 @@ enum FormKind {
     },
     /// The Edit form of the runtime `runtime` of Workspace `workspace`;
     /// `title` is [`edit_title`] of its shown name when the form opened, and
-    /// `others` the other runtimes' shown names, as last listed. `kept` is
-    /// the place the runtime had when the form opened on the open
-    /// Workspace, whose runtime is reached as it is while it is open: the
-    /// SSH fields are drawn disabled, and the form sends that place.
+    /// `others` the other runtimes' shown names, as last listed. `was` is
+    /// the name it was shown by as the form opened. `kept` is the place the
+    /// runtime had when the form opened on the runtime the shell shows,
+    /// which is reached as it is while it is shown: the SSH fields are drawn
+    /// disabled, and the form sends that place.
     EditRuntime {
         workspace: WorkspaceId,
         runtime: RuntimeId,
         title: String,
         others: Vec<String>,
+        was: String,
         kept: Option<Place>,
     },
 }
@@ -480,10 +482,11 @@ impl WorkspaceForm {
     /// `row` shows it: its title names it by its shown name, its runtime
     /// name field is filled in with its own name as shown (empty when it has
     /// none), and for another machine the SSH fields with what it holds. Its
-    /// name is checked against the others `row` lists. On the open
-    /// Workspace (`open`) only the name can change: the SSH fields and the
-    /// Connection choice are drawn disabled, under [`OPEN_ANOTHER_FIRST`],
-    /// and the form sends the place the runtime has now.
+    /// name is checked against the others `row` lists, unless it stays the
+    /// name the runtime was shown by. For the runtime the shell shows
+    /// (`open`) only the name can change: the SSH fields and the Connection
+    /// choice are drawn disabled, under [`SHOW_ANOTHER_FIRST`], and the form
+    /// sends the place the runtime has now.
     pub(super) fn edit_runtime(
         workspace: WorkspaceId,
         row: &RuntimeRowVm,
@@ -497,6 +500,7 @@ impl WorkspaceForm {
             runtime: runtime.id.clone(),
             title: edit_title(&row.shown),
             others: row.others.clone(),
+            was: row.shown.clone(),
             kept: open.then(|| runtime.place.clone()),
         };
         let ssh = match &runtime.place {
@@ -612,7 +616,7 @@ impl WorkspaceForm {
     }
 
     /// Whether the runtime is reached as it is, whatever its fields hold:
-    /// the Edit form of the open Workspace's runtime.
+    /// the Edit form of the runtime the shell shows.
     fn keeps_place(&self) -> bool {
         matches!(self.kind, FormKind::EditRuntime { kept: Some(_), .. })
     }
@@ -808,18 +812,20 @@ impl WorkspaceForm {
                 workspace,
                 runtime,
                 others,
+                was,
                 kept,
                 ..
             } => {
-                let (workspace, runtime, others, kept) = (
+                let (workspace, runtime, others, was, kept) = (
                     workspace.clone(),
                     runtime.clone(),
                     others.clone(),
+                    was.clone(),
                     kept.clone(),
                 );
                 let name = self.runtime_name.checked(validate_runtime_name, cx);
-                // On the open Workspace, the place it has: its fields are
-                // disabled and never checked.
+                // For the runtime the shell shows, the place it has: its
+                // fields are disabled and never checked.
                 let place = match kept {
                     Some(place) => Some(place),
                     None => self.place(cx),
@@ -831,7 +837,7 @@ impl WorkspaceForm {
                     connect: true,
                     place: place.clone(),
                 });
-                if let Some(taken) = runtime_name_taken(&others, &shown) {
+                if let Some(taken) = runtime_name_refused(&others, Some(&was), &shown) {
                     self.runtime_name.error = Some(taken.into());
                     return None;
                 }
@@ -1065,7 +1071,7 @@ impl WorkspaceForm {
 
     /// The SSH fields of a runtime on another machine, in the design's
     /// order, as a group ([`SSH_FIELDS_ID`]) named as the choice above it
-    /// ([`ANOTHER_MACHINE`]); on the open Workspace drawn disabled, under
+    /// ([`ANOTHER_MACHINE`]); for the runtime the shell shows drawn disabled, under
     /// the line that says why, which also describes the group: the kit's
     /// text field does not tell assistive technology that it is disabled,
     /// and here it is no Tab stop, so entering the group says why.
@@ -1077,8 +1083,8 @@ impl WorkspaceForm {
             .test_support()
             .gap_3()
             .when(self.keeps_place(), |this| {
-                this.aria_description(OPEN_ANOTHER_FIRST).child(
-                    Label::new(OPEN_ANOTHER_FIRST)
+                this.aria_description(SHOW_ANOTHER_FIRST).child(
+                    Label::new(SHOW_ANOTHER_FIRST)
                         .id(SSH_FIELDS_REASON_ID)
                         .text_sm()
                         .text_color(paint.muted),
@@ -1137,7 +1143,7 @@ impl WorkspaceForm {
     }
 
     /// HTTPS, with its port while it is chosen, or always the port-forward;
-    /// each choice with its text under it. On the open Workspace neither
+    /// each choice with its text under it. For the runtime the shell shows neither
     /// can be chosen, nor is a Tab stop.
     fn connection_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let (https, forward) = (cx.entity().downgrade(), cx.entity().downgrade());

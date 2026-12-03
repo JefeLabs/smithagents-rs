@@ -103,7 +103,7 @@ use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
     HTTPS_HELP, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO,
-    PORT_INVALID, REMOVE_LABEL, UNREADABLE_TEXT,
+    PORT_INVALID, REMOVE_LABEL, SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
     workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
@@ -1639,7 +1639,7 @@ fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Workspace
     let mut texts = Vec::new();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let mut card = window.within(workspace_row_id(id));
+        let card = window.within(workspace_row_id(id));
         let name = card.try_find(ROW_NAME_ID).map(reads);
         texts.extend(name.clone());
         // The button is named "<label> <name>" (`open_buttons_name_their_workspace`):
@@ -1652,15 +1652,14 @@ fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Workspace
                 .unwrap_or_else(|| panic!("{said:?} does not end with {suffix:?}"));
             texts.push(label.to_owned());
         }
-        for index in 0.. {
-            if card.try_find(runtime_row_id(id, index)).is_none() {
-                break;
-            }
-            let row = card.within(runtime_row_id(id, index));
-            for part in [ROW_LINE_ID, ROW_NOTE_ID] {
-                texts.extend(row.try_find(part).map(reads));
-            }
-        }
+        // Rows are found by their runtime's id, which this helper does not
+        // know: the lines and notes of the card, top to bottom, are the rows'.
+        let mut parts: Vec<_> = [ROW_LINE_ID, ROW_NOTE_ID]
+            .into_iter()
+            .flat_map(|part| card.find_all(part))
+            .collect();
+        parts.sort_by(|a, b| a.bounds().top().partial_cmp(&b.bounds().top()).unwrap());
+        texts.extend(parts.into_iter().map(reads));
     })
     .unwrap();
     texts
@@ -2993,7 +2992,29 @@ fn open_row_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Works
 /// Opens the menu of Workspace `id`'s first runtime, by its button on the
 /// runtime's row.
 fn open_runtime_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
-    click(cx, window, runtime_menu_id(id, 0));
+    click(cx, window, runtime_menu_id(id, &id.to_string()));
+}
+
+/// The key of each runtime row of Workspace `id`, in order, as the root's
+/// list gives them ([`RuntimeRowVm::key`]).
+fn row_keys_of(
+    root: &Entity<AppRoot>,
+    cx: &mut TestAppContext,
+    home: &Path,
+    id: &WorkspaceId,
+) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
+    })
+    .into_iter()
+    .find(|row| &row.id == id)
+    .map(|row| {
+        row.runtimes
+            .into_iter()
+            .map(|runtime| runtime.key)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// What the open menu reads, top to bottom: its line above the items, when
@@ -3643,7 +3664,9 @@ fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut Test
             Some("Studio north menu")
         );
         assert_eq!(
-            window.find(runtime_menu_id(&studio(), 0)).label(),
+            window
+                .find(runtime_menu_id(&studio(), &studio().to_string()))
+                .label(),
             Some("Laptop menu, a runtime of Studio north")
         );
     })
@@ -3667,8 +3690,10 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
         ["build box", "Needs a newer SmithAgents"],
         "no Open"
     );
+    let key = row_keys_of(&root, cx, &home, &newer).remove(0);
+    assert!(drawn(cx, window, runtime_row_id(&newer, &key)), "its row");
     assert!(
-        !drawn(cx, window, runtime_menu_id(&newer, 0)),
+        !drawn(cx, window, runtime_menu_id(&newer, &key)),
         "its runtime has no menu"
     );
 
@@ -5990,7 +6015,11 @@ fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppC
     let last = WorkspaceId::parse(ids.last().unwrap()).unwrap();
     let forms: [(OpenForm, ElementId, &'static str); 2] = [
         (rename, workspace_menu_id(&last), NAME_INPUT_ID),
-        (edit, runtime_menu_id(&last, 0), RUNTIME_NAME_INPUT_ID),
+        (
+            edit,
+            runtime_menu_id(&last, &last.to_string()),
+            RUNTIME_NAME_INPUT_ID,
+        ),
     ];
     for (open, menu, first) in forms {
         wheel(cx, window, -100_000.);
@@ -7801,8 +7830,10 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
     assert!(page_shown(cx, &root), "Escape closed the menus only");
 
     // Several: the caption, then every row in the file's order, each note
-    // in words; only the first row, the runtime this version uses, has a
-    // menu button.
+    // in words; every row of a runtime this version uses has a menu
+    // button, the one of a kind it does not know has none.
+    let keys = row_keys_of(&root, cx, &home, &lab);
+    assert_eq!(keys.len(), 3);
     assert_eq!(
         row_texts(cx, window, &lab),
         [
@@ -7826,8 +7857,8 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         let caption = card.find(RUNTIMES_CAPTION_ID);
         assert_eq!(reads(caption.clone()), "Runtimes");
         tops.push(caption.bounds().top());
-        for index in 0..3 {
-            tops.push(card.find(runtime_row_id(&lab, index)).bounds().top());
+        for key in &keys {
+            tops.push(card.find(runtime_row_id(&lab, key)).bounds().top());
         }
     })
     .unwrap();
@@ -7835,9 +7866,9 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         tops.windows(2).all(|pair| pair[0] < pair[1]),
         "top to bottom: {tops:?}"
     );
-    assert!(drawn(cx, window, runtime_menu_id(&lab, 0)));
-    assert!(!drawn(cx, window, runtime_menu_id(&lab, 1)));
-    assert!(!drawn(cx, window, runtime_menu_id(&lab, 2)));
+    assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[0])));
+    assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[1])));
+    assert!(!drawn(cx, window, runtime_menu_id(&lab, &keys[2])));
     open_runtime_menu(cx, window, &lab);
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
     choose_in_menu(cx, window, EDIT_LABEL);
@@ -7859,10 +7890,10 @@ fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mu
         NEW_WORKSPACE_ID.into(),
         workspace_open_id(&local),
         workspace_menu_id(&local),
-        runtime_menu_id(&local, 0),
+        runtime_menu_id(&local, &local.to_string()),
         workspace_open_id(&studio()),
         workspace_menu_id(&studio()),
-        runtime_menu_id(&studio(), 0),
+        runtime_menu_id(&studio(), &studio().to_string()),
     ];
     for stop in &stops {
         press(cx, window, "tab");
@@ -7877,13 +7908,21 @@ fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mu
     for _ in 0..4 {
         press(cx, window, "tab");
     }
-    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(
+        cx,
+        window,
+        runtime_menu_id(&local, &local.to_string())
+    ));
     press(cx, window, "enter");
     assert!(menu_open(cx, window));
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
-    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(
+        cx,
+        window,
+        runtime_menu_id(&local, &local.to_string())
+    ));
 }
 
 #[gpui_kit::test]
@@ -8244,7 +8283,9 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
         (newer.clone(), "Far away", NEWER_KIND_TEXT),
     ] {
         assert_eq!(row_texts(cx, window, &id), [name, line], "no Open");
-        assert!(!drawn(cx, window, runtime_menu_id(&id, 0)), "{name}");
+        let key = row_keys_of(&root, cx, &home, &id).remove(0);
+        assert!(drawn(cx, window, runtime_row_id(&id, &key)), "{name}: row");
+        assert!(!drawn(cx, window, runtime_menu_id(&id, &key)), "{name}");
         open_row_menu(cx, window, &id);
         assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
         press(cx, window, "escape");
@@ -8336,15 +8377,19 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         let file = json!({"version": 1, "workspaces": all});
         fs::write(other.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
         let list = WorkspacesStore::new(other.path()).load().list;
-        let rows = workspace_rows(&list, &WorkspaceId::local(), &home);
+        let local = WorkspaceId::local();
+        let rows = workspace_rows(&list, &local, &RuntimeId::of_workspace(&local), &home);
         page.update(cx, |page, cx| page.set_list(rows, "Local".into(), cx));
         frame(cx, window);
     };
     let studio_with = |first: &Value, more: Value| json!([{"id": STUDIO, "name": "Studio", "runtime": first, "more_runtimes": more}]);
 
     // The other runtimes change: the Edit form stays, with what was typed,
-    // and checks its name against them as they are now.
-    edit(cx, window, &studio());
+    // and checks its name against them as they are now. Laptop is the first
+    // row, found by the id it has.
+    click(cx, window, runtime_menu_id(&studio(), LAPTOP_RUNTIME));
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
     type_text(cx, window, "laptop");
     let mut renamed = build_box_runtime();
     renamed["name"] = json!("Laptop");
@@ -8375,8 +8420,10 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
     assert!(page_shown(cx, &root));
 
     // The runtime it edits is gone, Studio staying: the same. Here the
-    // Edit form of build box, the runtime the cards say Studio uses.
-    edit(cx, window, &studio());
+    // Edit form of build box, the first row now, found by its id.
+    click(cx, window, runtime_menu_id(&studio(), BUILD_BOX_RUNTIME));
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
     give(cx, studio_with(&laptop, json!([])));
     assert!(!drawn(cx, window, FORM_ID), "the form closed");
@@ -8625,7 +8672,7 @@ fn a_runtime_renamed_while_its_link_fails_shows_its_new_name_where_it_is_a_label
         let reason = node(cx, window, SSH_FIELDS_REASON_ID);
         assert_eq!(
             (reason.role(), reason.value()),
-            (Some(Role::Label), Some(OPEN_ANOTHER_FIRST))
+            (Some(Role::Label), Some(SHOW_ANOTHER_FIRST))
         );
         assert!(top(cx, window, SSH_FIELDS_REASON_ID) < top(cx, window, DESTINATION_INPUT_ID));
         for id in [CONNECTION_HTTPS_ID, CONNECTION_FORWARD_ID] {
@@ -8820,7 +8867,7 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
         let edited = root.update(cx, |root, cx| {
             root.edit_runtime(&far(), &runtime, Some("gpu box".into()), other.clone(), cx)
         });
-        assert_eq!(edited, Err(OPEN_ANOTHER_FIRST.to_owned()), "{other:?}");
+        assert_eq!(edited, Err(SHOW_ANOTHER_FIRST.to_owned()), "{other:?}");
         assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
         assert_eq!(
             fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
@@ -8903,7 +8950,7 @@ fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut 
         (
             Some(Role::Group),
             Some(ANOTHER_MACHINE),
-            Some(OPEN_ANOTHER_FIRST)
+            Some(SHOW_ANOTHER_FIRST)
         )
     );
     for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {
