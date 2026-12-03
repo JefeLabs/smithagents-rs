@@ -12,7 +12,7 @@ use smithagents_theme::state::ThemeChoice;
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::link::{LinkError, LinkFailure};
+use crate::link::{LinkError, LinkErrorKind, LinkFailure};
 use crate::model::{Connection, ShellModel};
 use crate::tabs::TabError;
 use crate::update::UpdateState;
@@ -32,7 +32,20 @@ pub struct BannerVm {
     /// The headline, then any detail lines.
     pub text: String,
     pub severity: BannerSeverity,
+    /// Under the text, until the next plan's buttons (W4): where the way
+    /// out is.
+    pub hint: Option<&'static str>,
 }
+
+/// The banner's hint when the link stopped because no daemon is installed
+/// on the other machine, or the one there cannot be used (W4).
+pub const NOT_INSTALLED_HINT: &str =
+    "Upgrade… on this runtime's row, on the Workspaces page, puts \
+                                      this app's daemon there, after asking.";
+/// The banner's hint when the link stopped because the daemon on the other
+/// machine is older than this app's (W4).
+pub const OLDER_HINT: &str =
+    "Upgrade… on this runtime's row, on the Workspaces page, replaces it, after asking.";
 
 /// What the banner and the status bar say when a daemon of another version
 /// runs: the link keeps retrying, but only quitting that daemon helps.
@@ -53,6 +66,11 @@ pub fn version_mismatch_text(running: &str, expected: &str) -> String {
 /// says what the link is doing, naming the daemon on the runtime; a
 /// non-blank failure (the link's last connect error) follows, trimmed, on a
 /// second line, as a warning.
+///
+/// A link stopped because the daemon on the other machine is not installed
+/// or cannot be used ([`LinkErrorKind::NotInstalled`]), or is older
+/// ([`LinkErrorKind::Older`]), also has a hint ([`BannerVm::hint`]): where
+/// the way out is. No other banner has one.
 pub fn connection_banner(
     runtime: &str,
     connection: &Connection,
@@ -67,12 +85,18 @@ pub fn connection_banner(
         return Some(BannerVm {
             text: version_mismatch_text(running, expected),
             severity: BannerSeverity::Error,
+            hint: None,
         });
     }
-    if let Some(LinkFailure::Stopped { message, .. }) = failure {
+    if let Some(LinkFailure::Stopped { message, kind }) = failure {
         return Some(BannerVm {
             text: message.clone(),
             severity: BannerSeverity::Error,
+            hint: match kind {
+                LinkErrorKind::NotInstalled => Some(NOT_INSTALLED_HINT),
+                LinkErrorKind::Older => Some(OLDER_HINT),
+                _ => None,
+            },
         });
     }
     let error = failure.map(LinkFailure::message);
@@ -83,6 +107,7 @@ pub fn connection_banner(
     Some(BannerVm {
         text,
         severity: BannerSeverity::Warning,
+        hint: None,
     })
 }
 
@@ -135,7 +160,8 @@ impl StatusMessage {
 /// `Connected` that is the connection's own status (the banner's wording on
 /// one line, the link's error after a colon; an error when the banner is
 /// one, its lines joined by a space), which a transient message never
-/// replaces; otherwise the transient message, if any.
+/// replaces; otherwise the transient message, if any. The banner's hint is
+/// never part of it.
 pub fn status_to_show(
     runtime: &str,
     connection: &Connection,

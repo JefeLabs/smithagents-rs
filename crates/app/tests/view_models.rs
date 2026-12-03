@@ -146,6 +146,70 @@ fn the_banner_names_the_daemon_on_the_runtime() {
 }
 
 #[test]
+fn until_the_banners_buttons_the_banner_points_at_the_row() {
+    let stopped = |kind| LinkFailure::Stopped {
+        message: "x".into(),
+        kind,
+    };
+    let hint = |kind| {
+        connection_banner("build box", &Connection::Reconnecting, Some(&stopped(kind)))
+            .unwrap()
+            .hint
+    };
+    assert_eq!(
+        hint(LinkErrorKind::NotInstalled),
+        Some(
+            "Upgrade… on this runtime's row, on the Workspaces page, puts this app's daemon \
+             there, after asking."
+        )
+    );
+    assert_eq!(
+        hint(LinkErrorKind::Older),
+        Some("Upgrade… on this runtime's row, on the Workspaces page, replaces it, after asking.")
+    );
+    for kind in [
+        LinkErrorKind::Newer,
+        LinkErrorKind::StartFailed,
+        LinkErrorKind::Unreachable,
+        LinkErrorKind::VersionMismatch,
+        LinkErrorKind::Other,
+    ] {
+        assert_eq!(hint(kind), None, "{kind:?}");
+    }
+    // A failure the link retries has none, whatever its kind, nor has a
+    // banner that only says what the link is doing.
+    let retried = LinkFailure::Other {
+        message: "x".into(),
+        kind: LinkErrorKind::NotInstalled,
+    };
+    for failure in [Some(&retried), None] {
+        let banner = connection_banner("build box", &Connection::Connecting, failure).unwrap();
+        assert_eq!(banner.hint, None);
+    }
+
+    // The banner's text is as built, and the status bar never shows the
+    // hint.
+    let not_installed = LinkFailure::Stopped {
+        message: "SmithAgents is not installed on build box.".into(),
+        kind: LinkErrorKind::NotInstalled,
+    };
+    let banner =
+        connection_banner("build box", &Connection::Connecting, Some(&not_installed)).unwrap();
+    assert_eq!(banner.text, "SmithAgents is not installed on build box.");
+    assert_eq!(
+        status_to_show(
+            "build box",
+            &Connection::Connecting,
+            Some(&not_installed),
+            None
+        ),
+        Some(StatusMessage::error(
+            "SmithAgents is not installed on build box."
+        ))
+    );
+}
+
+#[test]
 fn a_stopped_link_is_an_error_banner_with_its_sentence() {
     let stopped = LinkFailure::Stopped {
         message: "SmithAgents is not installed on build box.".into(),

@@ -2,9 +2,12 @@
 //! of `ssh` and in no log line through an install with `fake-ssh` and the
 //! daemon's bundle on a fake remote: the copy (`Ssh::run_with_input`), the
 //! activation, the log, the check of the machine, a restart run in order
-//! (`run_install`) and the stop (`Ssh::run`). Neither is in what the log
-//! answers, nor in the `Debug` of what the check of the machine answers and
-//! of each event a run tells.
+//! (`run_install`), which asks the daemon running there what it is over
+//! pinned HTTPS, the same question over a port-forward of its own
+//! (`Remote::ask_running`), and the stop (`Ssh::run`). Neither is in what
+//! the log answers, nor in the `Debug` of what the check of the machine
+//! answers and of each event a run tells, the one it tells of a daemon that
+//! did not answer among them.
 //!
 //! Alone in its test binary on purpose, as `connect_secrets.rs` is: tracing
 //! keeps whether a log statement is enabled in one cache for the whole
@@ -21,7 +24,8 @@ mod common;
 use std::sync::Mutex;
 
 use smithagents_client::remote::{
-    run_install, BundleRoots, InstallEvent, InstallKind, Remote, RemoteError, SshRemote,
+    run_install, Asked, BundleRoots, InstallEvent, InstallKind, Remote, RemoteError, SshRemote,
+    Unanswered,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -46,7 +50,7 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
     };
     let log = remote.log().await.unwrap();
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
-    let check = remote.check_machine().await.unwrap();
+    let check = remote.check_machine(&|| {}).await.unwrap();
     assert_eq!(check.check.running.as_ref(), Some(&info));
     let mut shown = vec![format!("{check:?}"), format!("{check:#?}")];
 
@@ -62,6 +66,10 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
         InstallKind::Restart,
         &bundles,
         &DaemonVersion::this_build(),
+        Asked {
+            unanswered: Unanswered::Refuse,
+            nothing_runs: false,
+        },
         &tell,
     )
     .await
@@ -73,6 +81,14 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
     let events = told.into_inner().unwrap();
     assert!(events.len() >= 6, "{} events", events.len());
     shown.extend(events.iter().map(|event| format!("{event:?}")));
+    // The daemon here answers: the event a run tells of one that did not,
+    // which holds nothing.
+    shown.push(format!("{:?}", InstallEvent::Unanswered));
+    // The same question over a port-forward of its own.
+    let over_the_forward = SshRemote::new(fake.config(None));
+    let asked = over_the_forward.ask_running(&restarted).await;
+    assert_eq!(asked, Ok(DaemonVersion::this_build()));
+    shown.push(format!("{asked:?}"));
     remote.stop().await.unwrap();
     assert_eq!(read_lockfile(&home).unwrap(), None);
 
@@ -97,6 +113,16 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
         logged.contains("Compression=yes"),
         "the copy's line was not captured"
     );
+    // The question's, on both its paths.
+    for line in [
+        "the relay uses HTTPS",
+        "the relay uses the SSH port-forward",
+    ] {
+        assert!(
+            logged.contains(line),
+            "the question's lines were not captured"
+        );
+    }
     for (token, digits) in &secrets {
         assert!(!logged.contains(token), "a log line holds the token");
         assert!(!logged.contains(digits), "a log line holds the fingerprint");
@@ -108,9 +134,13 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
 
     // The copy, the activation (and any start asked while it was starting),
     // the log, the check of the machine's three calls, the restart's three
-    // and more, and the stop.
+    // and more, the question's port-forward, and the stop.
     let calls = fake.ssh().calls();
-    assert!(calls.len() >= 12, "{} calls", calls.len());
+    assert!(calls.len() >= 13, "{} calls", calls.len());
+    assert!(
+        calls.iter().any(|call| call.iter().any(|arg| arg == "-N")),
+        "the question's port-forward was not recorded"
+    );
     for call in &calls {
         for arg in call {
             for (token, digits) in &secrets {

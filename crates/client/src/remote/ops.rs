@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -12,6 +13,7 @@ use smithagents_core::text;
 use super::bundle::{write_tar, Bundle};
 use super::check::{parse_check, read_lock, CheckReport};
 use super::config::RemoteConfig;
+use super::connect::Connector;
 use super::error::RemoteError;
 use super::machine::{parse_machine, parse_own_connection, parse_tools, MachineCheck};
 use super::scripts::{
@@ -19,6 +21,20 @@ use super::scripts::{
     START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
+
+/// The two fixed folders the daemon's own finder searches after the login `PATH` and mise's
+/// shims (`CommandFinder::default`), which the tools script is given as its two arguments.
+pub const FINDER_FIXED_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// The mount table the scripts that test a folder there as SmithAgents' own read (MACHINE,
+/// COPY and ACTIVATE take it as their last argument): the table of the shell `ssh` starts
+/// there, as the daemon there sees its folder.
+const MOUNT_TABLE: &str = "/proc/self/mountinfo";
+
+/// [`MOUNT_TABLE`] as an argument: an absolute path of plain characters, always a word.
+fn mount_table() -> ShellWord {
+    ShellWord::new(MOUNT_TABLE).expect("the mount table's path is a shell word")
+}
 
 /// How long the check gets, `ssh` included.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
@@ -156,11 +172,30 @@ pub trait Remote: Send + Sync + 'static {
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
     /// LOG_LIMIT, 20 s.
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
-    /// MACHINE_SCRIPT (home, the HTTPS port or empty; MACHINE_LIMIT 30 s), then TOOLS_SCRIPT
-    /// (TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection of its own
-    /// (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck, BadAnswer), and
-    /// nothing more is run.
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
+    /// MACHINE_SCRIPT (home, the HTTPS port or empty, the mount table; MACHINE_LIMIT 30 s), then
+    /// TOOLS_SCRIPT (the two FINDER_FIXED_DIRS; TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on
+    /// a connection of its own (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH,
+    /// NoCheck, BadAnswer), and nothing more is run.
+    ///
+    /// `connected` is called once, when the first call (MACHINE_SCRIPT) answered and was read,
+    /// before the tools' call and the connection of its own. Never called when that call fails.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>>;
+    /// What the daemon the lockfile `info` names says it is: one health request (5 s) over a path
+    /// of its own (the whole question can take about 50 seconds: a route 10 s, then a pinned
+    /// connection 5 s with its handshake 10 s, or a port-forward ready within 15 s, and one health
+    /// request of 5 s), HTTPS pinned to `info`'s fingerprint where this runtime has HTTPS and the
+    /// daemon listens, else an SSH port-forward to its loopback port. Its version and protocol,
+    /// whatever they are. Err: it could not be reached, another pid answered, or no version
+    /// (`NotAnswering { in_a_row: 1 }`), or SSH's own failure, or `NoLocalRelay` (the relay for
+    /// it could not open on this computer). Changes nothing there; nothing of it is kept or
+    /// logged.
+    fn ask_running<'a>(
+        &'a self,
+        info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>>;
 }
 
 /// The end of run/daemon.log there.
@@ -193,6 +228,13 @@ impl SshRemote {
             ShellWord::from(SocketAddr::new(https.ip, https.port))
         });
         [ShellWord::from(&self.config.home), listen]
+    }
+
+    /// The start's arguments and the mount table ([`MOUNT_TABLE`]), as the
+    /// activation takes them.
+    fn activate_args(&self) -> [ShellWord; 3] {
+        let [home, listen] = self.start_args();
+        [home, listen, mount_table()]
     }
 }
 
@@ -232,16 +274,17 @@ impl Remote for SshRemote {
         Box::pin(self.ssh.forward(remote_port))
     }
 
-    /// [`COPY_SCRIPT`] with the home, `expected`'s line and how many entries
-    /// the bundle's tar stream holds, that stream as its standard input
+    /// [`COPY_SCRIPT`] with the home, `expected`'s line, how many entries
+    /// the bundle's tar stream holds and the mount table ([`MOUNT_TABLE`]),
+    /// that stream as its standard input
     /// ([`write_tar`]), compressed, each 64 KiB that `ssh` takes told to
     /// `progress`. `copied=1` is Ok; `got=` is WrongBundle (the bundle's
     /// folder, the line cleaned, None when it is empty); `failed=` is
     /// CopyFailed with its line cleaned (`the copy was cut short` when what
     /// was unpacked is not every entry); `not_ours=` is CopyFailed with the
-    /// line of [`not_ours`] (a `bin`, `bin.part` or `bin.new` there that is
-    /// not SmithAgents' own: nothing was made, removed or unpacked). A
-    /// failure of the call is CopyFailed
+    /// line of [`not_ours`] (a `bin`, `bin.old`, `bin.part` or `bin.new`
+    /// there that is not SmithAgents' own: nothing was made, removed or
+    /// unpacked). A failure of the call is CopyFailed
     /// too: `ssh`'s last line, `no answer in time` when nothing was taken
     /// for 60 s or no answer came 60 s after the whole bundle was sent (the
     /// runner does not tell those apart), or the error of what was sent. A
@@ -262,7 +305,12 @@ impl Remote for SshRemote {
             // Digits: always a word.
             let entries =
                 ShellWord::new(&bundle.files.len().to_string()).expect("a number is a shell word");
-            let args = [ShellWord::from(&self.config.home), line, entries];
+            let args = [
+                ShellWord::from(&self.config.home),
+                line,
+                entries,
+                mount_table(),
+            ];
             let stream = bundle.clone();
             let out = self
                 .ssh
@@ -289,14 +337,15 @@ impl Remote for SshRemote {
         })
     }
 
-    /// [`ACTIVATE_SCRIPT`] with the home and the listen address, within
+    /// [`ACTIVATE_SCRIPT`] with the home, the listen address and the mount
+    /// table ([`MOUNT_TABLE`]), within
     /// [`ACTIVATE_LIMIT`]: `stopped=0` is DidNotStop, `moved=0` CopyFailed,
     /// and the rest is read as the start's answer ([`parse_start`]).
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         Box::pin(async move {
             let out = self
                 .ssh
-                .run(&ACTIVATE_SCRIPT, &self.start_args(), ACTIVATE_LIMIT)
+                .run(&ACTIVATE_SCRIPT, &self.activate_args(), ACTIVATE_LIMIT)
                 .await?;
             parse_activate(&out.stdout, self.config.https.map(|https| https.port))
         })
@@ -322,26 +371,36 @@ impl Remote for SshRemote {
         })
     }
 
-    /// [`MACHINE_SCRIPT`] with the home and the HTTPS port (empty for none),
+    /// [`MACHINE_SCRIPT`] with the home, the HTTPS port (empty for none) and
+    /// the mount table ([`MOUNT_TABLE`]),
     /// within [`MACHINE_LIMIT`]: its failure, or an answer that does not
     /// read ([`parse_machine`]), is the check's, and nothing more is run.
-    /// Then [`TOOLS_SCRIPT`] within [`TOOLS_LIMIT`], and
+    /// Then [`TOOLS_SCRIPT`] with the two [`FINDER_FIXED_DIRS`] within
+    /// [`TOOLS_LIMIT`], and
     /// [`OWN_CONNECTION_SCRIPT`] on a connection of its own within
     /// [`OWN_CONNECTION_LIMIT`], each keeping its own failure. What the
     /// machine answered is the other machine's text: kept as
-    /// [`MachineCheck`] says, never logged.
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+    /// [`MachineCheck`] says, never logged. `connected` is called once the
+    /// first call's answer was read, before the two others.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
         Box::pin(async move {
             let port = self
                 .config
                 .https
                 .map_or_else(ShellWord::default, |https| ShellWord::from(https.port));
-            let args = [ShellWord::from(&self.config.home), port];
+            let args = [ShellWord::from(&self.config.home), port, mount_table()];
             let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
             let (check, machine) = parse_machine(&out.stdout)?;
+            connected();
+            // Absolute paths of plain characters: always words.
+            let fixed = FINDER_FIXED_DIRS
+                .map(|dir| ShellWord::new(dir).expect("a fixed folder is a shell word"));
             let tools = self
                 .ssh
-                .run(&TOOLS_SCRIPT, &[], TOOLS_LIMIT)
+                .run(&TOOLS_SCRIPT, &fixed, TOOLS_LIMIT)
                 .await
                 .and_then(|out| parse_tools(&out.stdout));
             let own_connection = self
@@ -357,6 +416,36 @@ impl Remote for SshRemote {
             })
         })
     }
+
+    /// [`Connector::ask`] on a [`Connector`] of its own, over
+    /// `SshRemote::new(self.config.clone())`: its relay, its forward (an
+    /// `ssh` of its own) and its connections go when this ends, whatever the
+    /// ending, its future dropped half way included. The bounds are its
+    /// path's (a route 10 s, a pinned connection 5 s and its handshake 10 s,
+    /// a forward ready within 15 s) and one health request of 5 s, again over
+    /// a forward when HTTPS fails. A relay that cannot start on this
+    /// computer is `NoLocalRelay` ([`relay_started`]): nothing was asked.
+    fn ask_running<'a>(
+        &'a self,
+        info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        Box::pin(async move {
+            let own: Arc<dyn Remote> = Arc::new(SshRemote::new(self.config.clone()));
+            let mut connector =
+                relay_started(Connector::start(own, DaemonVersion::this_build()).await)?;
+            connector.ask(info).await
+        })
+    }
+}
+
+/// The question's [`Connector`], or `NoLocalRelay` when its relay could not
+/// start on this computer: a failure here, never one of the daemon there.
+/// The error's own text (a local socket's) is not kept; its kind is logged.
+fn relay_started(started: std::io::Result<Connector>) -> Result<Connector, RemoteError> {
+    started.map_err(|e| {
+        tracing::debug!(kind = ?e.kind(), "the relay for the question could not be opened");
+        RemoteError::NoLocalRelay
+    })
 }
 
 /// What [`COPY_SCRIPT`] printed, after any login script's noise: from
@@ -407,8 +496,11 @@ pub(super) fn parse_copy(
 /// its first `stopped=` or `moved=` on. `stopped=0` is DidNotStop;
 /// `moved=0` is CopyFailed with the first `failed=` after it, cleaned (the
 /// daemon of `bin` was started again all the same), or with the line of
-/// [`not_ours`] for a `not_ours=` (nothing was stopped); after `moved=1`,
-/// the rest is the start's answer ([`parse_start`]).
+/// [`not_ours`] for a `not_ours=`: with no `stopped=` before it nothing
+/// was stopped, and after `stopped=1` (a folder asked again just before
+/// its removal or move) the old daemon was started again, as for
+/// `failed=`; after `moved=1`, the rest is the start's answer
+/// ([`parse_start`]).
 pub(super) fn parse_activate(
     stdout: &str,
     https_port: Option<u16>,
@@ -615,6 +707,20 @@ mod tests {
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
 
     use super::*;
+
+    /// A relay that cannot start on this computer is said as such, never as
+    /// a daemon there that did not answer.
+    #[test]
+    fn a_relay_that_cannot_open_here_is_no_local_relay() {
+        for kind in [
+            std::io::ErrorKind::AddrNotAvailable,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let started = relay_started(Err(std::io::Error::from(kind)));
+            assert_eq!(started.unwrap_err(), RemoteError::NoLocalRelay, "{kind:?}");
+        }
+    }
 
     fn daemon() -> DaemonInfo {
         DaemonInfo {

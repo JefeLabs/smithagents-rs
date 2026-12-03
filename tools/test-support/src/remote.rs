@@ -6,6 +6,7 @@
 //! reads this machine's SSH configuration, keys or agent.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,11 +17,12 @@ use futures::future::BoxFuture;
 use smithagents_client::remote::{
     tar_len, BinFolder, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward,
     HttpsListen, Machine, MachineCheck, Remote, RemoteConfig, RemoteError, RemoteHome, Route, Tool,
-    ToolFound, Tools,
+    ToolFound, Tools, FINDER_FIXED_DIRS,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::daemon::{no_mise_installed, no_program_looked_up, stop_a_starting_daemon, stop_daemon};
@@ -39,7 +41,10 @@ pub fn https_on(port: u16) -> Option<HttpsListen> {
 /// `HOME`, `<scratch>/login-sh` the remote `SHELL` (a login shell that reads
 /// no profile), and `<scratch>/ssh` the program a [`RemoteConfig`] names: a
 /// script that sets `FAKE_SSH_DIR` for `fake-ssh` alone and execs it, so no
-/// test changes its own process's environment.
+/// test changes its own process's environment. The fake machine's folders
+/// that `fake-ssh` gives the tools' check in the place of the two of
+/// [`FINDER_FIXED_DIRS`] are made empty in the control folder
+/// ([`FakeSsh::fixed_dir`]).
 pub struct FakeSsh {
     dir: PathBuf,
     remote: PathBuf,
@@ -51,6 +56,9 @@ impl FakeSsh {
         let (dir, remote) = (scratch.join("fake-ssh"), scratch.join("remote"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&remote).unwrap();
+        for i in 0..FINDER_FIXED_DIRS.len() {
+            std::fs::create_dir_all(dir.join(format!("fixed-{i}"))).unwrap();
+        }
         // "-l" would make /bin/sh read this machine's profiles, which can
         // change PATH; the fake remote's login shell drops it.
         let login = shell_script(
@@ -94,6 +102,14 @@ impl FakeSsh {
     /// The control folder, what `FAKE_SSH_DIR` names.
     pub fn control_dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The fake machine's folder that `fake-ssh` gives the tools script in the place of
+    /// `FINDER_FIXED_DIRS[i]`: `<control folder>/fixed-<i>` (`$FAKE_SSH_DIR/fixed-<i>`), made
+    /// empty.
+    pub fn fixed_dir(&self, i: usize) -> PathBuf {
+        assert!(i < FINDER_FIXED_DIRS.len(), "there are two fixed folders");
+        self.dir.join(format!("fixed-{i}"))
     }
 
     /// The arguments of each call so far, in order.
@@ -191,7 +207,12 @@ impl FakeSsh {
 /// machine's check looks for are stand-ins a test puts in `remote-bin`
 /// ([`FakeRemote::with_tools`]), the shared tools folder holds git's
 /// stand-in (so this machine's own git is never run), and a tool left out
-/// of both is looked up in the system folders too. So that no test reaches
+/// of both is looked up in the system folders too. For any tool but git,
+/// the tools' check also looks where the daemon there would: mise's shims
+/// folder and `.local/bin` under the fake remote's `HOME`, and the two
+/// fixed folders, which `fake-ssh` gives as the fake machine's
+/// ([`FakeSsh::fixed_dir`]): all of them the fake machine's, and empty
+/// until a test puts something there. So that no test reaches
 /// a real agent program or `mise` there, making a fake remote panics,
 /// naming the program and the folder, when `claude`, `agy`, `codex` or
 /// `mise` is in `/usr/bin` or `/bin`. The login shell and git's stand-in
@@ -640,6 +661,7 @@ pub enum Asked {
     Stop,
     Log,
     CheckMachine,
+    AskRunning,
 }
 
 /// How a [`ScriptedRemote`] answers a forward.
@@ -680,6 +702,8 @@ pub struct ScriptedRemote {
     asked: Mutex<Vec<(Asked, Instant)>>,
     open: Arc<AtomicUsize>,
     tasks: Mutex<Vec<AbortHandle>>,
+    running: Mutex<VecDeque<Result<DaemonVersion, RemoteError>>>,
+    holds: Mutex<Vec<(Asked, watch::Receiver<bool>)>>,
 }
 
 impl ScriptedRemote {
@@ -700,6 +724,8 @@ impl ScriptedRemote {
             asked: Mutex::new(Vec::new()),
             open: Arc::new(AtomicUsize::new(0)),
             tasks: Mutex::new(Vec::new()),
+            running: Mutex::new(VecDeque::new()),
+            holds: Mutex::new(Vec::new()),
         })
     }
 
@@ -744,6 +770,46 @@ impl ScriptedRemote {
     /// again.
     pub fn answer_machine_checks(&self, answers: Vec<Result<MachineCheck, RemoteError>>) {
         *self.machine_checks.lock().unwrap() = answers.into();
+    }
+
+    /// The questions to a running daemon from now on: these in turn, then the last again. With
+    /// none given it answers this build's version (`DaemonVersion::this_build()`): a test that
+    /// does not care sees the run it saw before this question existed.
+    pub fn answer_running(&self, answers: Vec<Result<DaemonVersion, RemoteError>>) {
+        *self.running.lock().unwrap() = answers.into();
+    }
+
+    /// Until the returned function is called, every later call of `what`'s kind (any port for a
+    /// Forward) waits, then answers as queued. It waits by awaiting, never by blocking a thread,
+    /// so a Tokio runtime that is dropped meanwhile ends it. A held check of the machine waits after
+    /// `connected` was called; a held copy after its first half's progress was told. The
+    /// function dropped without being called lets them through too.
+    pub fn hold(&self, what: Asked) -> impl FnOnce() + Send + 'static {
+        let (release, held) = watch::channel(false);
+        self.holds.lock().unwrap().push((what, held));
+        move || {
+            let _ = release.send(true);
+        }
+    }
+
+    /// What a call of `what`'s kind asked now waits for: every hold of its
+    /// kind given so far, until released.
+    fn held(&self, what: Asked) -> impl Future<Output = ()> + Send + 'static {
+        let kind = std::mem::discriminant(&what);
+        let holds: Vec<watch::Receiver<bool>> = self
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, _)| std::mem::discriminant(of) == kind)
+            .map(|(_, held)| held.clone())
+            .collect();
+        async move {
+            for mut held in holds {
+                // An error: the release was dropped, which lets it through.
+                let _ = held.wait_for(|released| *released).await;
+            }
+        }
     }
 
     /// How the forwards asked from now on answer.
@@ -880,25 +946,39 @@ impl Remote for ScriptedRemote {
     fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
         self.ask(Asked::Check);
         let answer = next_answer(&self.checks, "check");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Check);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         self.ask(Asked::Start);
         let answer = next_answer(&self.starts, "start");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Start);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
         self.ask(Asked::Route);
         let answer = next_answer(&self.routes, "route");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Route);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
         self.ask(Asked::Forward(remote_port));
         let how = self.forwards.lock().unwrap().clone();
+        let held = self.held(Asked::Forward(remote_port));
         Box::pin(async move {
+            held.await;
             match how {
                 Forwards::AsAsked => Ok(self.open_forward(remote_port)),
                 Forwards::Fails(e) => Err(e),
@@ -915,9 +995,11 @@ impl Remote for ScriptedRemote {
     ) -> BoxFuture<'a, Result<(), RemoteError>> {
         self.ask(Asked::Copy);
         let answer = next_answer(&self.copies, "copy");
+        let held = self.held(Asked::Copy);
         Box::pin(async move {
             let len = tar_len(bundle);
             progress(len / 2);
+            held.await;
             progress(len);
             answer
         })
@@ -926,25 +1008,66 @@ impl Remote for ScriptedRemote {
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         self.ask(Asked::Activate);
         let answer = next_answer(&self.activates, "new daemon's activation");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Activate);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
         self.ask(Asked::Stop);
         let answer = next_answer(&self.stops, "stop");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Stop);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
         self.ask(Asked::Log);
         let answer = next_answer(&self.logs, "log");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::Log);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+    /// It calls `connected` before an `Ok` answer, as the machine's first
+    /// call answering does, and never before an error.
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> BoxFuture<'a, Result<MachineCheck, RemoteError>> {
         self.ask(Asked::CheckMachine);
         let answer = next_answer(&self.machine_checks, "check of the machine");
-        Box::pin(async move { answer })
+        let held = self.held(Asked::CheckMachine);
+        Box::pin(async move {
+            if answer.is_ok() {
+                connected();
+            }
+            held.await;
+            answer
+        })
+    }
+
+    fn ask_running<'a>(
+        &'a self,
+        _info: &'a DaemonInfo,
+    ) -> BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        self.ask(Asked::AskRunning);
+        let answer = if self.running.lock().unwrap().is_empty() {
+            Ok(DaemonVersion::this_build())
+        } else {
+            next_answer(&self.running, "question to a running daemon")
+        };
+        let held = self.held(Asked::AskRunning);
+        Box::pin(async move {
+            held.await;
+            answer
+        })
     }
 }
 
@@ -979,9 +1102,10 @@ pub fn check_report(daemon: DaemonFound, running: Option<DaemonInfo>) -> CheckRe
 /// [`check_report`], which gives this computer's kind) with `daemon` in the
 /// home and `running` the lockfile of the one running there: tar, a home
 /// that is there and can be written, its `bin` none where no daemon is and
-/// SmithAgents' own where one is, 50 GB free, a usable `timeout`, no
-/// reading of logind's, git and Claude Code found with their versions, the
-/// tools' call and the connection of its own fine.
+/// SmithAgents' own where one is, what is mounted in the home known, 50 GB
+/// free, a usable `timeout`, no reading of logind's, git and Claude Code
+/// found with their versions, the tools' call and the connection of its own
+/// fine.
 pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck {
     let found = |path: &str, line: &str| ToolFound {
         path: path.to_owned(),
@@ -1012,6 +1136,8 @@ pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> Machin
             lingers: None,
             user_manager: None,
             port_listening: None,
+            bin_others: None,
+            mounts_known: true,
         },
         tools: Ok(Tools::default()
             .with(Tool::Git, found("/usr/bin/git", "git version 2.43.0"))

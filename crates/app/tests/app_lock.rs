@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use smithagents_app::app_lock::{AppLock, APP_LOCK_FILE};
+use smithagents_app::app_lock::{AppLock, LockState, APP_LOCK_FILE};
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -20,10 +20,14 @@ fn a_second_lock_on_one_home_is_refused_until_the_first_is_dropped() {
     let first = AppLock::take(home);
     assert!(matches!(first, AppLock::Mine(_)), "{first:?}");
     assert!(!first.list_read_only());
+    assert!(!first.unavailable());
+    assert_eq!(first.state(), LockState::Held);
 
     let second = AppLock::take(home);
     assert!(matches!(second, AppLock::Elsewhere), "{second:?}");
     assert!(second.list_read_only());
+    assert!(!second.unavailable());
+    assert_eq!(second.state(), LockState::Elsewhere);
 
     drop(first);
     let third = AppLock::take(home);
@@ -62,4 +66,6 @@ fn a_lock_that_cannot_be_taken_guards_nothing_and_refuses_nothing() {
 
     assert!(matches!(lock, AppLock::Unavailable), "{lock:?}");
     assert!(!lock.list_read_only());
+    assert!(lock.unavailable(), "it holds no lock: it changes no daemon");
+    assert_eq!(lock.state(), LockState::Unavailable);
 }

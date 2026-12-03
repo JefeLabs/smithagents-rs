@@ -24,7 +24,13 @@
 //!   `unix_listener: cannot bind to path <socket>: Address already in use`
 //!   and `Could not request local forwarding.`; all exit 255;
 //! - otherwise the command, the words after the destination joined with
-//!   spaces as `ssh` joins them, runs as `/bin/sh -c <command>` in the folder
+//!   spaces as `ssh` joins them, each word of it (between two spaces) that
+//!   is `'/opt/homebrew/bin'` or `'/usr/local/bin'` replaced by the fake
+//!   machine's folder of that name, `'<FAKE_SSH_DIR>/fixed-0'` or
+//!   `'…/fixed-1'` ([`FIXED_DIRS`]: the two folders the daemon's finder
+//!   searches, which the tools' check is given as its arguments, so no
+//!   test searches this computer's own), runs as `/bin/sh -c <command>`
+//!   in the folder
 //!   the file `home` names, with the environment cleared, then `HOME` (that
 //!   folder), `SHELL` (the file `shell`, default `/bin/sh`), `PATH` (the
 //!   file `path`, default `/usr/bin:/bin`) and `LC_ALL=C`: nothing of this
@@ -485,8 +491,31 @@ fn copy_then_end(mut from: impl Stream, mut to: impl Stream) {
     }
 }
 
+/// The two folders the daemon's finder searches after the login `PATH` and
+/// mise's shims (the client's `FINDER_FIXED_DIRS`), each as the client's
+/// `quote` writes it as an argument word of the tools' check.
+const FIXED_DIRS: [&str; 2] = ["'/opt/homebrew/bin'", "'/usr/local/bin'"];
+
+/// `command` with each word of it (the text between two spaces) that is
+/// one of [`FIXED_DIRS`] replaced by the fake machine's folder in its place,
+/// `<dir>/fixed-<i>` in single quotes; anything else, those folders'
+/// names included where they are not such a word, is left as it is.
+fn on_the_fake_machine(dir: &Path, command: &str) -> Result<String, String> {
+    let dir = dir
+        .to_str()
+        .filter(|dir| !dir.contains('\''))
+        .ok_or_else(|| format!("FAKE_SSH_DIR cannot be quoted: {}", dir.display()))?;
+    let fake = |word: &str| match FIXED_DIRS.iter().position(|fixed| *fixed == word) {
+        Some(i) => format!("'{dir}/fixed-{i}'"),
+        None => word.to_owned(),
+    };
+    Ok(command.split(' ').map(fake).collect::<Vec<_>>().join(" "))
+}
+
 /// Runs `command` on the fake remote, as its exit code says.
 fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
+    let command = on_the_fake_machine(dir, command)?;
+    let command = command.as_str();
     let read = |name: &str| match fs::read_to_string(dir.join(name)) {
         Ok(text) => Ok(Some(text.trim_end_matches('\n').to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -890,5 +919,45 @@ mod tests {
         ] {
             assert!(read(&words).is_err(), "{words:?}");
         }
+    }
+
+    /// The two folders the daemon's finder searches reach a command as the
+    /// fake machine's, when they are argument words as the client quotes
+    /// them; anywhere else, the command runs as it is.
+    #[test]
+    fn the_fixed_folders_are_the_fake_machines() {
+        let dir = Path::new("/path/to/fake-ssh");
+        let command = "sh -c 'printf %s \"$1\" \"$2\"' sh '/opt/homebrew/bin' '/usr/local/bin'";
+        let fake = on_the_fake_machine(dir, command).unwrap();
+        assert_eq!(
+            fake,
+            "sh -c 'printf %s \"$1\" \"$2\"' sh '/path/to/fake-ssh/fixed-0' \
+             '/path/to/fake-ssh/fixed-1'"
+        );
+        let printed = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&fake)
+            .output()
+            .unwrap();
+        assert!(printed.status.success(), "{printed:?}");
+        assert_eq!(
+            String::from_utf8(printed.stdout).unwrap(),
+            "/path/to/fake-ssh/fixed-0/path/to/fake-ssh/fixed-1"
+        );
+        for command in [
+            "printf %s /usr/local/bin",
+            "printf %s \"/usr/local/bin\"",
+            "printf %s '/usr/local/bin/codex'",
+            "sh -c 'printf %s /opt/homebrew/bin' sh",
+            "sh -c 'printf %s \"$1\"' sh '/usr/local/bin'x",
+        ] {
+            assert_eq!(
+                on_the_fake_machine(dir, command).unwrap(),
+                command,
+                "{command}"
+            );
+        }
+        // A control folder a quote would end is refused, never quoted wrong.
+        assert!(on_the_fake_machine(Path::new("/path/to/it's"), command).is_err());
     }
 }

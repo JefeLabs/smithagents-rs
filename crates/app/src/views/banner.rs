@@ -10,11 +10,16 @@ use crate::view_models::{BannerSeverity, BannerVm};
 
 /// Element id of the banner, for tests and accessibility.
 pub const BANNER_ID: &str = "connection-banner";
+/// Element id of the banner's hint, under its text (absent when it has
+/// none).
+pub const BANNER_HINT_ID: &str = "connection-banner-hint";
 
 /// Draws [`crate::view_models::connection_banner`]: the first line as the
 /// headline, any further lines (the link's error) muted below it, after a
 /// warning icon, or an error icon for an error. The whole text is the
-/// element's accessible label, announced as a status.
+/// element's accessible label, announced as a status. Its hint, when it has
+/// one, is an element of its own under the text, named by its own words:
+/// the banner's name does not hold it.
 pub fn banner(vm: &BannerVm, cx: &App) -> impl IntoElement {
     let text = vm.text.as_str();
     let mut lines = text.lines();
@@ -58,6 +63,16 @@ pub fn banner(vm: &BannerVm, cx: &App) -> impl IntoElement {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(line)
+                }))
+                .children(vm.hint.map(|hint| {
+                    div()
+                        .id(BANNER_HINT_ID)
+                        .role(Role::Paragraph)
+                        .test_support()
+                        .aria_label(hint)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(hint)
                 })),
         )
 }
