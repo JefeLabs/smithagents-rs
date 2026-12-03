@@ -819,6 +819,8 @@ impl AppRoot {
     /// - a Workspace or a runtime that is no longer listed;
     /// - a runtime this version cannot use, which is never edited, with
     ///   [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`];
+    /// - a runtime whose place steps under way hold
+    ///   ([`AppRoot::runtime_held_by_a_run`]), with `ONE_OPERATION_TEXT`;
     /// - a place of the other kind: a runtime never moves between this
     ///   computer and another machine;
     /// - a name another runtime of the Workspace is shown by
@@ -879,6 +881,13 @@ impl AppRoot {
                 Kept::Unreadable => UNREADABLE_TEXT,
             }
             .to_owned());
+        }
+        // Steps that hold its place: nothing is written until they end.
+        if listed.runtimes()[index]
+            .known()
+            .is_some_and(|known| self.runtime_held_by_a_run(known))
+        {
+            return Err(crate::check_vm::ONE_OPERATION_TEXT.to_owned());
         }
         let stored = listed.runtimes()[index]
             .known()

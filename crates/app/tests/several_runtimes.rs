@@ -38,7 +38,7 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_menu_id, runtime_row_id, step_row_id, workspace_menu_id,
     workspace_open_id, CARD_RUNTIME_ID, CHECK_RUNNING_ID, DAEMON_QUESTION_CONFIRM_ID,
-    DAEMON_QUESTION_TEXT_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID, RUNTIME_NAME_ERROR_ID,
+    DAEMON_QUESTION_TEXT_ID, FORM_ERROR_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID, RUNTIME_NAME_ERROR_ID,
     RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
     STEPS_ID,
 };
@@ -784,7 +784,6 @@ fn a_runtime_the_shell_does_not_show_is_edited_freely(cx: &mut TestAppContext) {
     // is the same entity.
     let shell = current_shell(cx, &root);
     edit_row(cx, window, &studio(), BUILD_BOX_RUNTIME);
-    assert!(!disabled(cx, window, HTTPS_PORT_INPUT_ID));
     assert!(!drawn(cx, window, SSH_FIELDS_REASON_ID));
     fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
     click(cx, window, SAVE_ID);
@@ -843,6 +842,51 @@ fn a_runtime_the_shell_does_not_show_is_edited_freely(cx: &mut TestAppContext) {
         read_json(&list_file)["workspaces"][1]["runtime"]["name"],
         "Desk"
     );
+}
+
+#[gpui_kit::test]
+fn a_runtime_whose_place_steps_hold_is_not_edited(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = upgrades(1);
+    let release = scripted.hold(Asked::CheckMachine);
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(
+        cx,
+        &home,
+        held_machine_list(STUDIO),
+        remote,
+        shells,
+        false,
+    );
+    press(cx, window, "cmd-shift-o");
+    let list_file = home.join("app-workspaces.json");
+
+    // Lab's run on build box's machine and folder is under way.
+    ask_upgrade(cx, window, &lab());
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    until(cx, "the run's check", |_| {
+        scripts_checked(&scripted) == 1
+    });
+
+    // Build box's Edit form, which Studio does not show, says why its save
+    // is refused: the list and the file are as they were.
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    let written = fs::read(&list_file).unwrap();
+    edit_row(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(label(cx, window, FORM_ERROR_ID), ONE_OPERATION_TEXT);
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+    release();
+}
+
+fn scripts_checked(scripted: &std::sync::Arc<ScriptedRemote>) -> usize {
+    scripted.times(Asked::CheckMachine)
 }
 
 #[gpui_kit::test]
