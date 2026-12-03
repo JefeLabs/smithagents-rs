@@ -10,6 +10,7 @@
 use std::cmp::Reverse;
 
 use smithagents_client::remote::PathInUse;
+use smithagents_core::action::ActionRun;
 use smithagents_core::agent::{Agent, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
@@ -20,6 +21,7 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{PluginStatus, ToolInfo};
 use smithagents_core::secrets::SecretsOverview;
 
+use crate::action_runs::ActionRunsModel;
 use crate::plugins_model::PluginsModel;
 
 /// State of the link to the daemon.
@@ -109,6 +111,29 @@ pub enum Action {
     /// daemon that has restarted since. A read that fails while connected
     /// sends nothing, and the last overview stays.
     SecretsUnknown,
+    /// The runs of plugins' actions, as two listings read at connect give
+    /// them: the newest, and those that await a decision. Each is kept
+    /// unless the model has a later copy; see
+    /// [`ActionRunsModel`](crate::action_runs::ActionRunsModel).
+    ActionRunsLoaded {
+        newest: Vec<ActionRun>,
+        awaiting: Vec<ActionRun>,
+    },
+    /// The page of runs older than the ones listed so far; an empty one is
+    /// the end. `epoch` is the runs'
+    /// [`epoch`](crate::action_runs::ActionRunsModel::epoch) when the page
+    /// was asked for: a page asked for before the listings were read again,
+    /// or before the runs were dropped, is not applied.
+    ActionRunsOlderLoaded {
+        epoch: u64,
+        page: Vec<ActionRun>,
+    },
+    /// Runs as a command's answer has them (an event carries each too).
+    ActionRunsUpserted(Vec<ActionRun>),
+    /// The runs could not be read at connect, and this is sent in the place
+    /// of `ActionRunsLoaded`: drops the runs, which may be from a daemon
+    /// that has restarted since.
+    ActionRunsUnknown,
 }
 
 /// Work for the view layer after an action.
@@ -140,6 +165,7 @@ pub struct ShellModel {
     data_path: Option<PathInUse>,
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
+    action_runs: ActionRunsModel,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -249,13 +275,23 @@ impl ShellModel {
         self.secrets.as_ref()
     }
 
+    /// The runs of plugins' actions of the daemon the shell is connected
+    /// to, and their news; kept across a reconnect until the next connect's
+    /// listings answer, and dropped when they fail
+    /// ([`Action::ActionRunsUnknown`]).
+    pub fn action_runs(&self) -> &ActionRunsModel {
+        &self.action_runs
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
     /// the repositories, the selection, the tabs, the connection, the intents,
     /// the agent defaults, the limits status, the plugins, their tools and
-    /// their records' data revisions, the daemon's host, the path and the
-    /// secrets overview. An action that leaves it unchanged (a streamed
+    /// their records' data revisions, the daemon's host, the path, the
+    /// secrets overview and the runs of plugins' actions with their news. An
+    /// action that leaves it unchanged (a streamed
     /// chunk, a replayed event, an older copy of an intent, a limits status
-    /// that differs only in its time, an overview read again unchanged, chat
+    /// that differs only in its time, an overview read again unchanged, an
+    /// older or the same copy of a run, chat
     /// content the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -360,6 +396,14 @@ impl ShellModel {
                 changed
             }
             Action::SecretsUnknown => self.secrets.take().is_some(),
+            Action::ActionRunsLoaded { newest, awaiting } => {
+                self.action_runs.load(newest, awaiting)
+            }
+            Action::ActionRunsOlderLoaded { epoch, page } => {
+                self.action_runs.load_older(epoch, page)
+            }
+            Action::ActionRunsUpserted(runs) => self.action_runs.upsert(runs),
+            Action::ActionRunsUnknown => self.action_runs.forget(),
         };
         if changed {
             self.revision += 1;
@@ -412,8 +456,7 @@ impl ShellModel {
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
             | EventKind::SecretsUpdated {} => false,
-            // Nothing in the app shows a run of an action yet.
-            EventKind::ActionRunUpdated(_) => false,
+            EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
             // Nothing in the app shows the programs yet.
             EventKind::ProgramsUpdated {} => false,
         }

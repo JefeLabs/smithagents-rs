@@ -71,6 +71,7 @@ tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 log = "0.4"
 smithagents-plugin-fixture = { path = "../../plugins/fixture" }
 smithagents-plugin-github = { path = "../../plugins/github" }
+smithagents-plugin-workbrokr = { path = "../../plugins/workbrokr" }
 smithagents-client = { path = "../client" }
 # The tripwires' checks of a test daemon's log (`no_program_looked_up`,
 # `no_mise_installed`).

@@ -1,0 +1,19 @@
+[package]
+name = "smithagents-plugin-workbrokr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "smithagents_plugin_workbrokr"
+
+# Holds only the plugin's manifest: a plugin whose host is `command` has no
+# code, so the crate depends on nothing, and its tests on the plugin contract.
+[dependencies]
+
+[dev-dependencies]
+smithagents-plugin-protocol = { path = "../../crates/plugin-protocol" }

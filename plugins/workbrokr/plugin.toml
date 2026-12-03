@@ -1,0 +1,193 @@
+id = "workbrokr"
+name = "workbrokr"
+version = "0.1.0"
+contract = 1
+host = "command"
+icon = "hammer"
+
+# `work` is workbrokr's command. 0.5.0 is the first release that has `work plugin sync`.
+[[commands]]
+name = "work"
+label = "workbrokr"
+min_version = "0.5.0"
+install = { mise = "npm:@helmsmith/workbrokr@0.5" }
+
+# An effort is one worktree of one area of a project, from start to retire.
+[[resources]]
+kind = "effort"
+label = "Efforts"
+interval_secs = 60
+
+[resources.command]
+name = "work"
+args = ["plugin", "sync", "effort", ["--cursor", "{cursor}"]]
+
+[[resources.fields]]
+key = "project"
+label = "Project"
+type = "text"
+filterable = true
+
+[[resources.fields]]
+key = "area"
+label = "Area"
+type = "text"
+sortable = true
+
+[[resources.fields]]
+key = "task"
+label = "Task"
+type = "text"
+
+[[resources.fields]]
+key = "branch_type"
+label = "Type"
+type = "text"
+
+[[resources.fields]]
+key = "mode"
+label = "Mode"
+type = "enum"
+filterable = true
+values = [
+  { value = "fullstack", label = "Full stack" },
+  { value = "frontend", label = "Front end" },
+  { value = "backend", label = "Back end" },
+]
+
+[[resources.fields]]
+key = "state"
+label = "State"
+type = "enum"
+role = "status"
+values = [
+  { value = "starting", label = "Starting", tone = "info", category = "doing" },
+  { value = "active", label = "Active", tone = "ok", category = "doing" },
+  { value = "parked", label = "Parked", tone = "warn", category = "todo" },
+  { value = "finished", label = "Finished", tone = "neutral", category = "done" },
+]
+
+[[resources.fields]]
+key = "branch"
+label = "Branch"
+type = "text"
+role = "branch"
+
+[[resources.fields]]
+key = "worktree"
+label = "Worktree"
+type = "text"
+role = "worktree"
+
+[[resources.fields]]
+key = "project_root"
+label = "Project folder"
+type = "text"
+
+[[resources.fields]]
+key = "pull_request"
+label = "Pull request"
+type = "link"
+
+[[resources.fields]]
+key = "started_at"
+label = "Started"
+type = "datetime"
+role = "created_at"
+sortable = true
+
+# A lease is a slot, a Storybook instance or a shared area an effort holds, with the ports and
+# the services it started, until it expires or the effort finishes.
+[[resources]]
+kind = "lease"
+label = "Leases"
+interval_secs = 60
+
+[resources.command]
+name = "work"
+args = ["plugin", "sync", "lease", ["--cursor", "{cursor}"]]
+
+[[resources.fields]]
+key = "effort"
+label = "Effort"
+type = "ref"
+to = "effort"
+parent = true
+
+[[resources.fields]]
+key = "kind"
+label = "Kind"
+type = "enum"
+values = [
+  { value = "slot", label = "Slot" },
+  { value = "storybook", label = "Storybook" },
+  { value = "commons", label = "Shared area" },
+]
+
+[[resources.fields]]
+key = "value"
+label = "Value"
+type = "text"
+
+[[resources.fields]]
+key = "ports"
+label = "Ports"
+type = "tags"
+
+[[resources.fields]]
+key = "services"
+label = "Services"
+type = "tags"
+
+[[resources.fields]]
+key = "expires_at"
+label = "Expires"
+type = "datetime"
+sortable = true
+
+[[resources.fields]]
+key = "touched_at"
+label = "Last used"
+type = "datetime"
+
+[[tools]]
+id = "work"
+label = "Work"
+icon = "hammer"
+view = "efforts"
+
+[[views]]
+id = "efforts"
+resource = "effort"
+columns = ["title", "state", "mode", "project", "branch", "updated_at"]
+filters = ["state", "project", "mode"]
+children = { resource = "lease", columns = ["title", "ports", "services", "expires_at"] }
+
+# Both local: the daemon runs `work` in the effort's project folder. 2 is workbrokr's "refused".
+[[actions]]
+id = "finish"
+label = "Finish"
+effect = "local"
+applies_to = { resource = "effort", scope = "row" }
+
+[actions.command]
+name = "work"
+args = ["finish", "--area", "{row.area}", ["--task", "{row.task}"], "--json"]
+cwd = "{row.project_root}"
+timeout_secs = 600
+refused_exit = [2]
+output = "json"
+
+[[actions]]
+id = "retire"
+label = "Retire"
+effect = "local"
+applies_to = { resource = "effort", scope = "row" }
+
+[actions.command]
+name = "work"
+args = ["retire", "--area", "{row.area}", ["--task", "{row.task}"], "--json"]
+cwd = "{row.project_root}"
+timeout_secs = 600
+refused_exit = [2]
+output = "json"

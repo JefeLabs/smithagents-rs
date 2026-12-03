@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use smithagents_core::plugin::InstallItem;
-use smithagents_plugin_protocol::CommandDecl;
+use smithagents_plugin_protocol::{CommandDecl, MAX_PAGE_BYTES};
 
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
@@ -242,10 +242,11 @@ pub enum CommandRunError {
     OutputLost,
     #[error("the command did not finish in time")]
     Timeout,
-    /// It printed more than the host reads of it: 64 KiB, or 256 KiB for
-    /// an action's command ([`CommandFinder::run_action`]), of which
-    /// nothing is kept. Its sentence names 64 KiB, every other run's bound:
-    /// the caller of `run_action` words its own.
+    /// It printed more than the host reads of it: 64 KiB, 256 KiB for
+    /// an action's command ([`CommandFinder::run_action`]) or 5 MiB for a
+    /// page's ([`CommandFinder::run_page`]), of which nothing is kept. Its
+    /// sentence names 64 KiB, every other run's bound: the caller of
+    /// `run_action` or `run_page` words its own.
     #[error("the command printed more than 64 KiB")]
     TooMuchOutput,
     /// `status` is its exit code; `None` when it was ended by a signal.
@@ -256,10 +257,10 @@ pub enum CommandRunError {
 /// The most of an action's command's output the host reads.
 const MAX_ACTION_OUTPUT_BYTES: u64 = 256 * 1024;
 
-/// What an action's command left: its exit code (None: ended by a signal)
-/// and at most 256 KiB of its standard output. A non-zero exit is not an
-/// error here. Its `Debug` shows the code and the output's size, never the
-/// output.
+/// What an action's or a page's command left: its exit code (None: ended by a
+/// signal) and at most 256 KiB (an action's) or 5 MiB (a page's) of its
+/// standard output. A non-zero exit is not an error here. Its `Debug` shows
+/// the code and the output's size, never the output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ActionOutput {
     pub status: Option<i32>,
@@ -296,6 +297,24 @@ impl Stdout for WholeOutput {
             status: status.code(),
             stdout: printed,
         })
+    }
+}
+
+/// [`CommandFinder::run_page`]'s reading: the output whole, up to
+/// [`MAX_PAGE_BYTES`], and every exit an answer.
+struct WholePage;
+
+impl Stdout for WholePage {
+    type Answer = ActionOutput;
+    const READ: bool = true;
+    const MAX_BYTES: u64 = MAX_PAGE_BYTES as u64;
+
+    fn answer(printed: Vec<u8>) -> ActionOutput {
+        WholeOutput::answer(printed)
+    }
+
+    fn ended(status: std::process::ExitStatus, printed: Vec<u8>) -> Result<ActionOutput, RunError> {
+        WholeOutput::ended(status, printed)
     }
 }
 
@@ -844,6 +863,23 @@ impl CommandFinder {
         secrets: &[(String, Secret)],
     ) -> Result<ActionOutput, CommandRunError> {
         let mut output = self.run_reading(name, run, secrets, WholeOutput).await?;
+        output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
+        Ok(output)
+    }
+
+    /// As [`Self::run_action`] runs a command, but its output is kept up to
+    /// 5 MiB ([`MAX_PAGE_BYTES`]; one byte more is `TooMuchOutput`, whose own
+    /// sentence says 64 KiB, and the group is killed) and every exit is an
+    /// answer. Each of `secrets`' values of 8 bytes or more that it printed
+    /// is `[secret]` in the output it answers. A resource's page is what
+    /// this runs.
+    pub async fn run_page(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<ActionOutput, CommandRunError> {
+        let mut output = self.run_reading(name, run, secrets, WholePage).await?;
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
     }

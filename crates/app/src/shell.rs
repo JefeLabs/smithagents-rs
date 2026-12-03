@@ -95,12 +95,14 @@ use crate::theme_adapter::{region_paint, OsAppearance, Region, SystemAppearanceS
 use crate::tools_vm::{placement, rail_tools, Placement};
 use crate::update::{NoUpdater, Updater};
 use crate::view_models::{update_button, LeftPaneMode};
+use crate::views::action_runs_watch::ActionRunsWatch;
 use crate::views::agents::AgentsPane;
 use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
+use crate::views::changes::ChangesView;
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
-use crate::views::rail::{rail, RailEntry, RAIL_WIDTH};
+use crate::views::rail::{rail, ChangesButton, RailEntry, RAIL_WIDTH};
 use crate::views::record_pane::RecordPanel;
 use crate::views::settings::SettingsPane;
 use crate::views::status_bar::status_bar;
@@ -373,6 +375,13 @@ pub struct Shell {
     record_panel_id: PanelId,
     /// The bottom pane's tool views.
     bottom_pane: Entity<BottomPane>,
+    /// Reads the runs of plugins' actions when the model connects; the
+    /// Changes view reads what it has read, and the shell tells its news.
+    runs_watch: Entity<ActionRunsWatch>,
+    /// The Changes view, which the bottom pane draws in a tool's place.
+    changes: Entity<ChangesView>,
+    /// The bottom pane shows Changes in place of its tool. Never saved.
+    changes_shown: bool,
     /// Whether the bottom pane is open, and its height (as saved or
     /// dragged; drawn fitted to the window).
     bottom: BottomPaneLayout,
@@ -546,6 +555,8 @@ impl Shell {
         let record_panel = cx.new(|cx| RecordPanel::new(state.clone(), cx));
         let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|_| BottomPane::new(state.clone()));
+        let runs_watch = cx.new(|cx| ActionRunsWatch::new(state.clone(), cx));
+        let changes = cx.new(|cx| ChangesView::new(state.clone(), runs_watch.clone(), cx));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
             (
@@ -597,6 +608,12 @@ impl Shell {
             follow_os,
             // A theme change reaches the views through the state.
             cx.observe(&state, |_, _, cx| cx.notify()),
+            // The runs' news (a run that ended, a plan that changed) is
+            // told in the window.
+            cx.observe_in(&state, window, |this, _, window, cx| {
+                this.runs_watch
+                    .update(cx, |watch, cx| watch.tell_news(window, cx));
+            }),
             cx.subscribe(&dock, |this, _, event: &DockEvent, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     tracing::trace!("dock layout changed");
@@ -691,6 +708,14 @@ impl Shell {
                     ToolViewEvent::Close => this.close_bottom_pane(window, cx),
                 },
             ),
+            // Changes' Close.
+            cx.subscribe_in(
+                &changes,
+                window,
+                |this, _, event: &ToolViewEvent, window, cx| match event {
+                    ToolViewEvent::Close => this.close_bottom_pane(window, cx),
+                },
+            ),
             // Toggles made by the dock skin itself; the shell's own entry
             // points log theirs.
             cx.subscribe(&dock, |_, _, event: &DockToggleEvent, _| {
@@ -756,6 +781,9 @@ impl Shell {
             record_panel,
             record_panel_id,
             bottom_pane,
+            runs_watch,
+            changes,
+            changes_shown: false,
             bottom,
             this: cx.weak_entity(),
             feedback,
@@ -970,7 +998,8 @@ impl Shell {
 
     /// The rail's click on a plugin tool. A tool the model does not list
     /// (its plugin went away since the rail was drawn) does nothing. A bottom
-    /// tool shown in the bottom pane already closes the pane; another becomes
+    /// tool shown in the bottom pane already closes the pane (not while
+    /// Changes is drawn over it: the tool is shown then); another becomes
     /// the bottom tool, the pane opens on it and its view takes the focus. A
     /// right tool shown in the right dock already closes the dock; another
     /// is shown there as [`Shell::show_rail_entry`] shows an entry. Closing
@@ -983,8 +1012,9 @@ impl Shell {
         };
         match placement(tool) {
             Placement::Bottom => {
-                let shown =
-                    self.bottom_pane_shown(cx) && self.state.read(cx).bottom_tool() == Some(id);
+                let shown = !self.changes_shown
+                    && self.bottom_pane_shown(cx)
+                    && self.state.read(cx).bottom_tool() == Some(id);
                 if shown {
                     self.close_bottom_pane(window, cx);
                 } else {
@@ -1009,10 +1039,42 @@ impl Shell {
         }
     }
 
-    /// Whether the bottom pane is drawn: open, and its tool listed as a
-    /// bottom tool.
+    /// Whether the bottom pane is drawn: open, and showing Changes or its
+    /// tool listed as a bottom tool.
     pub fn bottom_pane_shown(&self, cx: &App) -> bool {
-        self.bottom.open && self.shown_bottom_tool(cx).is_some()
+        self.bottom.open && (self.changes_shown || self.shown_bottom_tool(cx).is_some())
+    }
+
+    /// Whether the bottom pane is open on Changes.
+    pub fn changes_shown(&self) -> bool {
+        self.bottom.open && self.changes_shown
+    }
+
+    /// The rail's click on Changes: closes the bottom pane while it shows
+    /// Changes; otherwise Changes takes the pane in place of its tool (the
+    /// tool is kept, and comes back when its button is pressed), opening it,
+    /// and its view takes the focus.
+    pub fn select_changes(&mut self, window: &mut Window, cx: &mut App) {
+        if self.changes_shown() {
+            self.close_bottom_pane(window, cx);
+            return;
+        }
+        if !self.bottom_pane.read(cx).contains_focus(window, cx)
+            && !self
+                .changes
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        self.changes_shown = true;
+        if !self.bottom.open {
+            self.bottom.open = true;
+            self.request_layout_save(cx);
+        }
+        self.changes.read(cx).focus_handle(cx).focus(window, cx);
+        self.notify(cx);
     }
 
     /// The bottom pane's tool while the model lists it as a bottom tool.
@@ -1032,7 +1094,7 @@ impl Shell {
     /// dock's.
     pub fn shown_tools(&self, cx: &App) -> Vec<String> {
         let mut shown = Vec::new();
-        if self.bottom.open {
+        if self.bottom.open && !self.changes_shown {
             shown.extend(self.shown_bottom_tool(cx));
         }
         if let RightView::Tool(id) = self.state.read(cx).right_view() {
@@ -1056,9 +1118,16 @@ impl Shell {
     /// Opens the bottom pane on tool `id` and focuses its view, remembering
     /// where the focus was when that is outside the pane.
     fn show_bottom_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
-        if !self.bottom_pane.read(cx).contains_focus(window, cx) {
+        if !self.bottom_pane.read(cx).contains_focus(window, cx)
+            && !self
+                .changes
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }
+        self.changes_shown = false;
         self.state
             .update(cx, |state, cx| state.set_bottom_tool(id.to_owned(), cx));
         if !self.bottom.open {
@@ -1079,7 +1148,12 @@ impl Shell {
         if !self.bottom.open {
             return;
         }
-        let had_focus = self.bottom_pane.read(cx).contains_focus(window, cx);
+        let had_focus = self.bottom_pane.read(cx).contains_focus(window, cx)
+            || self
+                .changes
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx);
         self.bottom.open = false;
         self.request_layout_save(cx);
         if had_focus {
@@ -1454,6 +1528,13 @@ impl Render for Shell {
             let _ = shell.update(cx, |this, cx| this.select_rail_entry(entry, window, cx));
         };
         let shell = cx.entity().downgrade();
+        let on_changes = {
+            let shell = cx.entity().downgrade();
+            move |window: &mut Window, cx: &mut App| {
+                tracing::debug!(source = "rail", "changes select");
+                let _ = shell.update(cx, |this, cx| this.select_changes(window, cx));
+            }
+        };
         let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
             tracing::debug!(source = "rail", tool = %id, "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
@@ -1476,15 +1557,19 @@ impl Render for Shell {
         );
         // The bottom pane's view while it is drawn, at its height fitted to
         // the main row (the window less the title and status bars).
-        let bottom = self
-            .bottom
-            .open
-            .then(|| self.shown_bottom_tool(cx))
-            .flatten()
-            .map(|id| {
-                self.bottom_pane
-                    .update(cx, |pane, cx| pane.view(&id, window, cx))
-            });
+        let bottom: Option<AnyView> = if self.bottom.open && self.changes_shown {
+            Some(self.changes.clone().into())
+        } else {
+            self.bottom
+                .open
+                .then(|| self.shown_bottom_tool(cx))
+                .flatten()
+                .map(|id| {
+                    self.bottom_pane
+                        .update(cx, |pane, cx| pane.view(&id, window, cx))
+                        .into()
+                })
+        };
         let rem = window.rem_size();
         let main_row =
             window.viewport_size().height - title_bar_height(rem) - status_bar_height(rem);
@@ -1555,6 +1640,20 @@ impl Render for Shell {
                 rail_active,
                 on_select,
                 self.hold_button.clone().into_any_element(),
+                ChangesButton {
+                    selected: self.changes_shown && self.bottom.open,
+                    // Only runs that are known: a dot over runs that may be
+                    // from a daemon that has gone says what may not be so.
+                    awaiting: {
+                        let runs = self.state.read(cx).model().action_runs();
+                        if runs.known() {
+                            runs.awaiting()
+                        } else {
+                            0
+                        }
+                    },
+                },
+                on_changes,
                 tools,
                 on_tool,
                 native.as_deref(),

@@ -25,6 +25,7 @@
 
 mod actions;
 mod commands;
+mod page;
 mod run;
 mod schedule;
 mod status;
@@ -50,8 +51,8 @@ use smithagents_plugin_host::{
     InstallError, MiseInstaller, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
-    CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, Role, Shape,
-    SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
+    CommandDecl, FieldType, Filter, FilterError, HostMode, IconDecl, Manifest, ResourceDecl, Role,
+    Shape, SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -1708,6 +1709,11 @@ async fn prepare(
     };
     let loaded = match runtime {
         Err(message) => Err(clean_message(&message)),
+        // Only a built-in plugin's command is run: one handed over from
+        // elsewhere never has one run, whatever its manifest says.
+        Ok(_) if manifest.host == HostMode::Command && origin != Origin::Builtin => {
+            Err("an installed plugin's commands are not run".to_owned())
+        }
         Ok(runtime) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
             Ok(services) => Ok(Loaded {
                 runtime,
