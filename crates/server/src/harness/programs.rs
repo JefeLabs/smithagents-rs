@@ -77,10 +77,21 @@ impl Harness for Programs {
             req.model.take().or_else(|| run.default_model.clone()),
             "a turn",
         );
-        match run.program {
+        let started = match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_turn(req).await,
             program => Err(unsupported(program, |u| u.for_message())),
+        };
+        // The file the check found is not there: the turn fails at once, and
+        // the program is checked again in the background.
+        if let Err(HarnessError::Spawn(e)) = &started {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                if let Some(service) = self.service.get() {
+                    let (service, program, file) = (service.clone(), run.program, run.file.clone());
+                    tokio::spawn(async move { service.found_nothing(program, &file).await });
+                }
+            }
         }
+        started
     }
 
     async fn run_structured(

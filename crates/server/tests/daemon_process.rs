@@ -449,7 +449,12 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["version"], smithagents_core::VERSION);
     assert_eq!(health["protocol"], smithagents_core::PROTOCOL);
     assert_eq!(health["running_agents"], 0);
-    assert_eq!(health["latest_seq"], 0);
+    // The start's check of Claude Code published one `programs_updated`:
+    // read the health once it has ended.
+    poll_until_checked(&smithagents_client::Client::new(&info)).await;
+    let (_, body) = http_get(info.port, "/v1/health", Some(info.token.expose())).await;
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["latest_seq"], 1);
     let instance_id = health["instance_id"].as_str().unwrap();
     // Not the whole answer: it holds the home of the user running the test.
     assert_eq!(instance_id.len(), 16, "{instance_id:?}");
@@ -1600,6 +1605,86 @@ async fn a_daemon_runs_no_git_until_git_is_asked_for() {
     assert_eq!(client.health().await.unwrap().git, Some(true));
     let ran = std::fs::read_to_string(&calls).unwrap();
     assert!(ran.lines().any(|call| call == "--version"), "{ran}");
+}
+
+/// A `--claude-bin` in `dir` whose `--version` appends a line to
+/// `<dir>/version.runs`, waits for `<dir>/go`, then prints a version.
+fn held_version_stand_in(dir: &Path) -> PathBuf {
+    let path = dir.join("held-claude");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo version >> '{runs}'\n  while [ ! -e '{go}' ]; do sleep 0.05; done\n  echo '2.1.332 (Claude Code)'\nfi\n",
+        runs = dir.join("version.runs").display(),
+        go = dir.join("go").display(),
+    );
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+/// Until `file` has a line, within `PATIENCE`.
+async fn wait_for_line(file: &Path) {
+    let deadline = Instant::now() + PATIENCE;
+    while std::fs::read_to_string(file).map_or(true, |text| text.lines().count() == 0) {
+        assert!(Instant::now() < deadline, "no line in {}", file.display());
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// `client.programs()` until Claude Code's state is not `unchecked`, within
+/// `PATIENCE`.
+async fn poll_until_checked(
+    client: &smithagents_client::Client,
+) -> smithagents_core::program::ProgramsStatus {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = client.programs().await.unwrap();
+        if status.programs[0].state != smithagents_core::program::ProgramState::Unchecked {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "Claude Code never checked");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test]
+async fn the_check_at_the_start_runs_only_the_flags_stand_ins_and_never_delays_readiness() {
+    use smithagents_core::program::{GitState, ProgramState};
+    let tmp = tempfile::tempdir().unwrap();
+    // A --claude-bin that records its --version and waits for `go` before
+    // it answers.
+    let claude = held_version_stand_in(tmp.path());
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--claude-bin", claude.to_str().unwrap()],
+        None,
+    );
+    // Ready while the check waits.
+    let info = daemon.wait_for_lockfile(&home).await;
+    wait_for_line(&tmp.path().join("version.runs")).await;
+    std::fs::write(tmp.path().join("go"), "").unwrap();
+    let client = smithagents_client::Client::new(&info);
+    assert_eq!(
+        poll_until_checked(&client).await.programs[0].state,
+        ProgramState::Ok
+    );
+    // Once: the start's check, and no second one beside it.
+    let ran = std::fs::read_to_string(tmp.path().join("version.runs")).unwrap();
+    assert_eq!(ran.lines().count(), 1, "{ran:?}");
+    // agy and Codex: no flag here, the guard on: nothing looked up, no
+    // tripwire line (the drop of `daemon` checks the log).
+    let status = client.programs().await.unwrap();
+    assert!(status.programs[1..]
+        .iter()
+        .all(|p| p.state == ProgramState::Unsupported && p.path.is_none()));
+    // git is not checked at a start.
+    assert_eq!(status.git.state, GitState::Unchecked);
 }
 
 /// Agent `id` once its turn has ended (`Done` or `Dead`).

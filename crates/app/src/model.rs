@@ -414,6 +414,8 @@ impl ShellModel {
             | EventKind::SecretsUpdated {} => false,
             // Nothing in the app shows a run of an action yet.
             EventKind::ActionRunUpdated(_) => false,
+            // Nothing in the app shows the programs yet.
+            EventKind::ProgramsUpdated {} => false,
         }
     }
 

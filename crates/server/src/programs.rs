@@ -8,17 +8,20 @@
 //! sentences a person reads are written here, once.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::program::{GitState, GitStatus, ProgramState, ProgramStatus, ProgramsStatus};
 use smithagents_core::secrets::SignInRules;
 use smithagents_plugin_host::{CommandState, OverrideTo};
 use smithagents_plugin_protocol::CommandDecl;
+use tokio::sync::broadcast::error::RecvError;
 
+use crate::events::EventBus;
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
 
 /// An answer of a check is used for a program that is usable only while it is
@@ -213,6 +216,18 @@ pub struct ProgramService {
     warned: Arc<Mutex<HashSet<AgentProgram>>>,
     /// What the last check of git found: `unchecked` until one ends.
     git: Arc<Mutex<GitStatus>>,
+    /// The bus and the status last published, `checked_at` set aside; none
+    /// before [`ProgramService::start`].
+    published: Arc<Mutex<Option<(EventBus, ProgramsStatus)>>>,
+}
+
+/// `status` with every `checked_at` set aside: what a change is judged on.
+fn without_times(mut status: ProgramsStatus) -> ProgramsStatus {
+    for program in &mut status.programs {
+        program.checked_at = None;
+    }
+    status.git.checked_at = None;
+    status
 }
 
 /// git's status before any check.
@@ -250,7 +265,103 @@ impl ProgramService {
             rules: Arc::new(rules),
             warned: Arc::default(),
             git: Arc::new(Mutex::new(git_unchecked())),
+            published: Arc::default(),
         }
+    }
+
+    /// The daemon's start: from now on publishes `programs_updated` on `bus`
+    /// when the status changes, follows its providers' `plugin_updated`, and
+    /// checks once, in the background, each program this build can run. git
+    /// is not checked here. Never waits.
+    pub fn start(&self, bus: EventBus) {
+        // The baseline is derived before any check begins, so a daemon that
+        // checks nothing changes nothing and publishes nothing.
+        let mut live = bus
+            .subscribe(None)
+            .ok()
+            .map(|subscription| subscription.live);
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((bus, without_times(self.current_status())));
+        let follower = self.clone();
+        tokio::spawn(async move {
+            let Some(live) = live.as_mut() else { return };
+            loop {
+                match live.recv().await {
+                    Ok(Event {
+                        kind: EventKind::PluginUpdated(plugin),
+                        ..
+                    }) => {
+                        if follower
+                            .providers
+                            .iter()
+                            .any(|(_, provider)| provider.plugin_id == plugin.id)
+                        {
+                            follower.publish_if_changed();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => follower.publish_if_changed(),
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+        let checker = self.clone();
+        tokio::spawn(async move {
+            checker.check_programs(true, false).await;
+            checker.publish_if_changed();
+        });
+    }
+
+    /// Derives the status from the held answers and publishes
+    /// `programs_updated` when it differs from the one last published, every
+    /// `checked_at` set aside; in the caller's task, before it returns.
+    /// Nothing before [`Self::start`].
+    fn publish_if_changed(&self) {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((bus, last)) = published.as_mut() else {
+            return;
+        };
+        let now = without_times(self.current_status());
+        if now != *last {
+            *last = now;
+            bus.publish(EventKind::ProgramsUpdated {});
+        }
+    }
+
+    /// A run found no file at `file`, which `program`'s answer named: when
+    /// the held answer still names that file, it is forgotten; then its
+    /// commands are checked again (joining a check that runs), and a change
+    /// is published. A held answer that is newer and names another file, or
+    /// none, was made by a check since: nothing more is asked of it.
+    pub async fn found_nothing(&self, program: AgentProgram, file: &Path) {
+        let Some(provider) = self.provider(program) else {
+            return;
+        };
+        let id = provider.plugin_id.as_str();
+        let name = provider.command().name.clone();
+        if let Ok(Some(held)) = self.plugins.held_commands(id) {
+            let names_the_file = held.states.iter().any(|(n, state)| {
+                *n == name
+                    && matches!(
+                        state,
+                        CommandState::Ready { path, .. } | CommandState::UnknownVersion { path }
+                            if path == file
+                    )
+            });
+            if !names_the_file {
+                self.publish_if_changed();
+                return;
+            }
+            let _ = self.plugins.forget_commands(id);
+        }
+        let _ = self.plugins.checked_commands(id, Duration::ZERO).await;
+        self.publish_if_changed();
     }
 
     /// The sign-in rules of the honoured agent providers.
@@ -357,7 +468,13 @@ impl ProgramService {
     pub async fn runnable(&self, program: AgentProgram) -> Result<ProgramRun, Unusable> {
         // A program refused before any check never starts one.
         let derived = match self.derive(program, None) {
-            Derived::Unchecked => self.derive_checked(program).await,
+            Derived::Unchecked => {
+                let derived = self.derive_checked(program).await;
+                // A program installed by hand and found here is a change
+                // every client is told of.
+                self.publish_if_changed();
+                derived
+            }
             other => other,
         };
         match derived {
@@ -403,6 +520,14 @@ impl ProgramService {
     /// Every program, in [`AgentProgram::ALL`]'s order, and git, from the
     /// held answers: runs nothing and waits for nothing.
     pub async fn status(&self) -> ProgramsStatus {
+        let status = self.current_status();
+        self.publish_if_changed();
+        status
+    }
+
+    /// The status from the held answers: what [`Self::status`] and
+    /// [`Self::publish_if_changed`] both derive.
+    fn current_status(&self) -> ProgramsStatus {
         ProgramsStatus {
             programs: AgentProgram::ALL
                 .into_iter()
@@ -417,7 +542,9 @@ impl ProgramService {
     /// [`Self::status`].
     pub async fn check(&self) -> ProgramsStatus {
         self.check_programs(false, true).await;
-        self.status().await
+        let status = self.current_status();
+        self.publish_if_changed();
+        status
     }
 
     /// The one check behind [`Self::check`]: each program whose plugin may

@@ -14,6 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
 use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
@@ -494,6 +495,147 @@ async fn a_program_installed_after_a_refusal_runs_once_ten_seconds_have_passed()
 async fn checked(service: &ProgramService, dir: &Path) -> ProgramsStatus {
     let git = stand_in(dir, "git", "git version 2.47.1");
     smithagents_server::git::with_git_program(git, service.check()).await
+}
+
+// ---------------------------------------------------------------------------
+// `programs_updated`
+
+/// A manager over the embedded plugins that publishes on `bus`.
+async fn manager_on(bus: &EventBus, finder: CommandFinder) -> PluginManager {
+    PluginManager::start(
+        Store::open_in_memory().await.unwrap(),
+        bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: finder,
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The next `programs_updated` within 60 s, other events skipped.
+async fn next_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(Event {
+                kind: EventKind::ProgramsUpdated {},
+                ..
+            }) = events.recv().await
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a programs_updated within 60 s");
+}
+
+/// Whether no `programs_updated` is waiting now. The publishing is done in
+/// the caller's task before its call returns, so nothing can be on its way.
+fn no_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) -> bool {
+    loop {
+        match events.try_recv() {
+            Ok(Event {
+                kind: EventKind::ProgramsUpdated {},
+                ..
+            }) => return false,
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+#[tokio::test]
+async fn programs_updated_is_published_on_a_change_only() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let bus = EventBus::new(64);
+    let m = manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await;
+    let service = ProgramService::new(m.clone());
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    // The start's check: unchecked to ok.
+    next_programs_updated(&mut events).await;
+    // The first check a person asks for checks git too, which the start did
+    // not: git's line goes from unchecked to ok, and that is a change.
+    checked(&service, bin.path()).await;
+    next_programs_updated(&mut events).await;
+    assert_eq!(service.status().await.git.state, GitState::Ok);
+    // The same answers again: nothing.
+    checked(&service, bin.path()).await;
+    service.status().await;
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "the same answer again");
+    m.set_enabled("claude-code", false).await.unwrap();
+    // Ok to turned_off.
+    next_programs_updated(&mut events).await;
+    assert_eq!(
+        service.status().await.programs[0].state,
+        ProgramState::TurnedOff
+    );
+}
+
+#[tokio::test]
+async fn a_program_installed_by_hand_is_published_when_a_message_finds_it() {
+    let bin = TempDir::new().unwrap();
+    let bus = EventBus::new(64);
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    // Nothing to find: the start's check ends in `missing`, a change from
+    // unchecked.
+    next_programs_updated(&mut events).await;
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_err());
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "still missing");
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    tokio::time::pause();
+    tokio::time::advance(REFUSES_FOR + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // No `check`, no plugin event: the run's own refresh finds it.
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_ok());
+    next_programs_updated(&mut events).await;
+    assert_eq!(service.status().await.programs[0].state, ProgramState::Ok);
+}
+
+#[tokio::test]
+async fn a_turn_that_finds_no_file_fails_at_once_and_the_program_is_checked_again() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let claude = wrapped_claude(bin.path(), records.path());
+    let bus = EventBus::new(64);
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    next_programs_updated(&mut events).await;
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_ok());
+    let programs = Programs::new();
+    programs.connect(service.clone());
+    std::fs::remove_file(&claude).unwrap();
+    let cwd = TempDir::new().unwrap();
+    // Two turns at once: both fail at once, and one re-check follows.
+    let (a, b) = tokio::join!(
+        programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
+        programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
+    );
+    for result in [a, b] {
+        assert!(
+            matches!(result, Err(HarnessError::Spawn(_))),
+            "{:?}",
+            result.err()
+        );
+    }
+    next_programs_updated(&mut events).await;
+    assert_eq!(
+        service.status().await.programs[0].state,
+        ProgramState::Missing
+    );
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "one change, one event");
 }
 
 #[tokio::test]

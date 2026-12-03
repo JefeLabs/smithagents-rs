@@ -364,6 +364,7 @@ async fn run(
     let program_service = ProgramService::new(plugins.clone());
     programs.connect(program_service.clone());
     service.set_programs(program_service.clone());
+    program_service.start(bus.clone());
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),

@@ -1421,6 +1421,14 @@ impl PluginManager {
         Ok(held)
     }
 
+    /// Forgets the held answer of plugin `id`'s commands, as an install
+    /// does: a check that is running does not store its answer.
+    /// `UnknownPlugin` for an id the manager does not hold.
+    pub fn forget_commands(&self, id: &str) -> Result<(), ManagerError> {
+        self.inner.plugin(id)?.live().command_checks.forget();
+        Ok(())
+    }
+
     /// The finder the manager looks commands up with: its flags and guards.
     pub fn finder(&self) -> &CommandFinder {
         &self.inner.commands

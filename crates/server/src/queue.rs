@@ -380,7 +380,8 @@ async fn next_agent_update(events: Option<&mut broadcast::Receiver<Event>>) -> W
                 kind:
                     EventKind::AgentUpdated(_)
                     | EventKind::AgentClosed { .. }
-                    | EventKind::SecretsUpdated {},
+                    | EventKind::SecretsUpdated {}
+                    | EventKind::ProgramsUpdated {},
                 ..
             }) => return Wake::AgentChanged,
             Ok(_) => {}

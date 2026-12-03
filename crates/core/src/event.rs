@@ -61,13 +61,15 @@ pub enum EventKind {
     /// plan, its approval or how it ended. It carries the run without its
     /// inputs, which only `GET /v1/action-runs/{id}` gives.
     ActionRunUpdated(ActionRun),
+    /// Some program's status or git's changed: a client reads `GET /v1/programs`.
+    ProgramsUpdated {},
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 12] = [
+    pub const TYPES: [&'static str; 13] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -80,6 +82,7 @@ impl EventKind {
         "limits_updated",
         "secrets_updated",
         "action_run_updated",
+        "programs_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -97,6 +100,7 @@ impl EventKind {
             EventKind::LimitsUpdated(_) => "limits_updated",
             EventKind::SecretsUpdated {} => "secrets_updated",
             EventKind::ActionRunUpdated(_) => "action_run_updated",
+            EventKind::ProgramsUpdated {} => "programs_updated",
         }
     }
 }
@@ -427,6 +431,10 @@ mod tests {
             (
                 EventKind::ActionRunUpdated(action_run()),
                 format!(r#"{{"type":"action_run_updated","data":{ACTION_RUN_JSON}}}"#),
+            ),
+            (
+                EventKind::ProgramsUpdated {},
+                r#"{"type":"programs_updated","data":{}}"#.into(),
             ),
         ]
     }
