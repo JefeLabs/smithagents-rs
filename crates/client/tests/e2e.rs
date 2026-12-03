@@ -642,6 +642,39 @@ async fn failed_turn_marks_agent_dead_then_resume_works() {
 }
 
 #[tokio::test]
+async fn an_agent_is_made_with_the_program_asked() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        let repo_dir = home.scratch().join("repo");
+        init_repo(&repo_dir);
+        let repo = client
+            .add_repo(&repo_dir, AddSourceControl::Git)
+            .await
+            .unwrap();
+        let agent = client
+            .create_agent_with_program(repo.id, AgentProgram::ClaudeCode)
+            .await
+            .unwrap();
+        assert_eq!(agent.program, AgentProgram::ClaudeCode);
+        // A program this build cannot run is refused, and nothing is made.
+        match client
+            .create_agent_with_program(repo.id, AgentProgram::Codex)
+            .await
+        {
+            Err(smithagents_client::ClientError::Api { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (409, "program_unavailable"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(client.list_agents(false).await.unwrap(), vec![agent]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_agent_starts_from_a_local_branch_and_nothing_runs() {
     use smithagents_core::agent::RepoMatch;
     let bin = daemon_bin();

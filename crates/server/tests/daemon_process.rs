@@ -2806,26 +2806,36 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
         .add_repo(&folder, AddSourceControl::None)
         .await
         .unwrap();
-    let agent = client.create_agent(plain.id).await.unwrap();
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &daemon, agent.id).await;
+    // Under the guard with no --claude-bin nothing is made, and nothing
+    // runs: New agent says why, with the program's own sentence.
+    match client.create_agent(plain.id).await {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!((status, code.as_str()), (409, "program_unavailable"));
+            assert_eq!(
+                message,
+                "Claude Code does not run here: this daemon was started with \
+                 SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
+                 variable for everything cargo runs). Start it with \
+                 SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code."
+            );
+        }
+        other => panic!("New agent under the guard: {other:?}"),
+    }
+    assert!(client.list_agents(true).await.unwrap().is_empty());
     assert!(
         !marker.exists(),
         "the stand-in named claude ran; log:\n{}",
         daemon.log_text()
     );
-    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", daemon.log_text());
-    let reply = client.messages(agent.id, 0).await.unwrap();
-    assert_eq!(
-        reply.last().map(|m| m.text.as_str()),
-        Some(
-            "Agent process failed: Claude Code does not run here: this daemon was started with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-             variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code."
-        )
-    );
     let log = daemon.log_text();
+    assert!(
+        !log.contains("does not run here"),
+        "the sentence is never logged:\n{log}"
+    );
     let said: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("SMITHAGENTS_NO_PROGRAM_LOOKUP"))

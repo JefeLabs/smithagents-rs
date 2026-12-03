@@ -32,7 +32,9 @@ use serde_json::json;
 use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, RunFilter, RunState, StartRunsRequest,
 };
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo,
+};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
@@ -1461,16 +1463,22 @@ struct CreateAgentBody {
     /// `null`: the repository's default branch.
     #[serde(default)]
     base: Option<String>,
+    /// The agent program the agent runs as; absent or `null`: the runtime's
+    /// default program.
+    #[serde(default)]
+    program: Option<AgentProgram>,
 }
 
 async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
-    let CreateAgentBody { repo_id, base } = json_body(&body)?;
+    let CreateAgentBody {
+        repo_id,
+        base,
+        program,
+    } = json_body(&body)?;
     let svc = s.service;
     detached(async move {
-        match base {
-            Some(base) => svc.create_agent_from_branch(repo_id, &base).await,
-            None => svc.create_agent(repo_id).await,
-        }
+        svc.create_agent_with_program(repo_id, base.as_deref(), program)
+            .await
     })
     .await
     .map(Json)

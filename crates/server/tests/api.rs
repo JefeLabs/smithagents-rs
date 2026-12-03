@@ -86,10 +86,8 @@ struct Fx {
     /// The manager the program status reads (`Setup::programs`); the
     /// fixture's `state.plugins` is another manager and knows no
     /// `claude-code`.
-    #[allow(dead_code)]
     program_plugins: Option<PluginManager>,
     /// The empty folder that manager looks commands up in.
-    #[allow(dead_code)]
     program_bin: std::path::PathBuf,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
@@ -2357,6 +2355,128 @@ async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
         assert_error(&body, "programs_unavailable");
         assert_eq!(body["message"], "the program status is not connected");
     }
+}
+
+/// Writes a stand-in `claude` into `bin`: `--version` prints what the real
+/// one prints, anything else prints nothing.
+fn write_stand_in_claude(bin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = bin.join("claude");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const CLAUDE_MISSING: &str = "Claude Code is not installed on this runtime: no claude where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.";
+
+#[tokio::test]
+async fn a_message_to_an_agent_whose_program_is_not_usable_is_refused_and_not_kept() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    let repo = fx.add_repo().await;
+    let agent = fx.state.service.create_agent(repo.id).await.unwrap();
+    let (_, before) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    for path in [
+        format!("/v1/agents/{}/messages", agent.id),
+        format!("/v1/agents/{}/chat", agent.id),
+    ] {
+        let (status, body) = fx
+            .call(Method::POST, &path, Some(json!({"text": "hello"})))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(body["error"], "program_unavailable");
+        assert_eq!(body["message"], CLAUDE_MISSING);
+    }
+    let (_, kept) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(kept, json!([]));
+    assert!(fx.harness.requests().is_empty());
+    // The agent is as it was: not Dead, not Working, and free to be messaged.
+    let (_, after) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    assert_eq!(after, before);
+    assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
+async fn new_agent_takes_the_program_named_or_the_default_and_refuses_one_not_usable() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    let repo = fx.add_repo().await;
+    // The program status's manager, not `fx.state.plugins`.
+    let plugins = fx.program_plugins.clone().unwrap();
+    let new_agent = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+    // Missing (the empty folder): New agent says what a message says.
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::CONFLICT, json!("program_unavailable"))
+    );
+    assert_eq!(body["message"], CLAUDE_MISSING);
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "codex"})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::CONFLICT, json!("program_unavailable"))
+    );
+    assert_eq!(body["message"], "This daemon cannot run Codex yet.");
+    plugins.set_enabled("claude-code", false).await.unwrap();
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "Claude Code is turned off on this runtime, so a new agent cannot be given it. Turn its plugin on, or choose another program.");
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "copilot"})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+    assert_eq!(fx.agents().await, json!([]), "nothing was made");
+    // Usable: a stand-in claude in the status's folder, then the plugin on
+    // again (enabling forgets the held answer, so the next question checks).
+    write_stand_in_claude(&fx.program_bin);
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["program"].clone()),
+        (StatusCode::OK, json!("claude_code"))
+    );
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "claude_code"})).await;
+    assert_eq!(
+        (status, body["program"].clone()),
+        (StatusCode::OK, json!("claude_code"))
+    );
+    // The runtime's default program, when the body names none.
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({"queue_limit": null, "program": "codex"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["message"].clone()),
+        (
+            StatusCode::CONFLICT,
+            json!("This daemon cannot run Codex yet.")
+        )
+    );
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use smithagents_core::agent::{AddSourceControl, AgentState, ChatMessage, Role};
 use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, MessageId};
+use smithagents_core::program::ProgramState;
 use smithagents_core::{PROTOCOL, VERSION};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -877,13 +878,40 @@ fn a_health_answer_without_host_still_decodes() {
     assert_eq!(health.host.and_then(|h| h.user_home), None);
 }
 
+/// A daemon that runs a stand-in claude: New agent is refused where the
+/// program cannot run, so these tests give theirs one.
+fn with_a_stand_in_claude() -> SpawnOptions {
+    SpawnOptions {
+        args: vec!["--claude-bin".into(), fake_claude().into()],
+        ..Default::default()
+    }
+}
+
+/// Waits until the check at a flagged daemon's start has ended (it publishes
+/// one `programs_updated`), and answers the latest seq then: the base every
+/// seq a test counts is counted from.
+async fn base_after_the_start_check(client: &Client) -> u64 {
+    within("the check at the start", async {
+        loop {
+            let status = client.programs().await.unwrap();
+            if status.programs[0].state != ProgramState::Unchecked {
+                return client.health().await.unwrap().latest_seq;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
 #[tokio::test]
 async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
     let home = TestHome::new();
     bounded(async {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
-        let client = ready(&home, &SpawnOptions::default()).await;
+        let client = ready(&home, &with_a_stand_in_claude()).await;
+        let base = base_after_the_start_check(&client).await;
+        assert_eq!(base, 1, "the start's one programs_updated");
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -891,17 +919,19 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         client.create_agent(repo.id).await.unwrap();
         client.create_agent(repo.id).await.unwrap();
         let before = client.health().await.unwrap();
-        assert_eq!(before.latest_seq, 2);
+        assert_eq!(before.latest_seq, base + 2);
         // The latest seq is a valid position on this daemon.
         drop(client.events(Some(before.latest_seq)).await.unwrap());
         drop(client);
 
         common::stop_daemon(home.path());
-        let client = ready(&home, &SpawnOptions::default()).await;
+        let client = ready(&home, &with_a_stand_in_claude()).await;
+        let new_base = base_after_the_start_check(&client).await;
         let after = client.health().await.unwrap();
         assert_ne!(after.pid, before.pid, "the daemon was not restarted");
         assert_ne!(after.instance_id, before.instance_id);
-        assert_eq!(after.latest_seq, 0);
+        assert_eq!(after.latest_seq, new_base);
+        assert_eq!(new_base, 1);
 
         // Resuming from the old daemon's seq would silently skip events.
         let err = within("events", client.events(Some(before.latest_seq)))
@@ -915,7 +945,7 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         let mut events = within("events", client.events(None)).await.unwrap();
         client.create_agent(repo.id).await.unwrap();
         let next = next_event(&mut events).await.expect("stream ended");
-        assert_eq!(next.seq, 1);
+        assert_eq!(next.seq, new_base + 1);
     })
     .await;
 }
@@ -928,7 +958,8 @@ async fn events_stream_yields_agent_created() {
     bounded(async {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
-        let client = ready(&home, &SpawnOptions::default()).await;
+        let client = ready(&home, &with_a_stand_in_claude()).await;
+        let base = base_after_the_start_check(&client).await;
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -940,7 +971,7 @@ async fn events_stream_yields_agent_created() {
         assert_eq!(created.kind, EventKind::AgentCreated(agent.clone()));
 
         // A later subscriber replays the retained events after `since`.
-        let mut replay = client.events(Some(0)).await.unwrap();
+        let mut replay = client.events(Some(base)).await.unwrap();
         let replayed = next_event(&mut replay).await.expect("stream ended");
         assert_eq!(replayed, created);
     })

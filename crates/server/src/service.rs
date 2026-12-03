@@ -110,7 +110,17 @@ pub enum ServiceError {
     /// ([`ServiceError::logged`]).
     #[error("{0}")]
     AgentEnvUnresolved(String),
+    /// The agent's program cannot run on this runtime: nothing is kept (a
+    /// message), nothing is made (New agent). The program's own sentence,
+    /// unchanged: it can name the file a flag gave, so it is never logged
+    /// ([`ServiceError::logged`]).
+    #[error("{0}")]
+    ProgramUnavailable(String),
 }
+
+/// What the log says of a refusal for a program that is not usable: never
+/// its sentence.
+pub(crate) const PROGRAM_UNAVAILABLE_CLASS: &str = "the program cannot run here";
 
 impl ServiceError {
     /// The error as the daemon's log gives it: its message, but for
@@ -121,6 +131,7 @@ impl ServiceError {
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how: these are fixed texts, and the
@@ -156,6 +167,7 @@ impl ServiceError {
             Self::RepoOverlaps => (S::CONFLICT, "repo_overlaps"),
             Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
             Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
+            Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),
@@ -678,6 +690,47 @@ impl AgentService {
         self.create_agent_at(repo_id, opts, None).await
     }
 
+    /// An agent of `program`, or of the runtime's default program: refused
+    /// with `ProgramUnavailable` (the New agent sentence) before anything is
+    /// made when the program status says it cannot run, and not asked at
+    /// all when none is connected. Then the agent is made as
+    /// [`Self::create_agent`] (no `base`) or
+    /// [`Self::create_agent_from_branch`] (`base`) makes one, with that
+    /// program.
+    pub async fn create_agent_with_program(
+        &self,
+        repo_id: RepoId,
+        base: Option<&str>,
+        program: Option<AgentProgram>,
+    ) -> Result<Agent, ServiceError> {
+        let program = match program {
+            Some(program) => program,
+            None => {
+                crate::intents::stored_agent_defaults(&self.inner.store)
+                    .await?
+                    .program
+            }
+        };
+        if let Some(programs) = self.programs() {
+            if let Err(unusable) = programs.runnable(program).await {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+                tracing::debug!("{}", refused.logged());
+                return Err(refused);
+            }
+        }
+        let opts = CreateAgentOptions {
+            program,
+            ..Default::default()
+        };
+        match base {
+            Some(base) => {
+                self.create_agent_from_branch_with(repo_id, base, opts)
+                    .await
+            }
+            None => self.create_agent_with(repo_id, opts).await,
+        }
+    }
+
     /// [`Self::create_agent_with`]; with `commit` (a commit id: what a
     /// branch someone else may have written pointed at), the agent's branch
     /// is cut from that commit, whatever `opts.base` says, in a checkout
@@ -804,6 +857,18 @@ impl AgentService {
         repo_id: RepoId,
         base: &str,
     ) -> Result<Agent, ServiceError> {
+        self.create_agent_from_branch_with(repo_id, base, CreateAgentOptions::default())
+            .await
+    }
+
+    /// [`Self::create_agent_from_branch`] with the options the agent is made
+    /// with (its program); `opts.base` is set from `base`.
+    async fn create_agent_from_branch_with(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+        opts: CreateAgentOptions,
+    ) -> Result<Agent, ServiceError> {
         let repo = self
             .inner
             .store
@@ -821,7 +886,7 @@ impl AgentService {
         let Some(commit) = git::local_branch_commit(&repo.path, base).await? else {
             return Err(ServiceError::BranchNotFound);
         };
-        self.create_agent_at(repo_id, CreateAgentOptions::default(), Some(commit))
+        self.create_agent_at(repo_id, opts, Some(commit))
             .await
             .map_err(|e| match e {
                 ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
@@ -868,7 +933,17 @@ impl AgentService {
         id: AgentId,
         text: String,
     ) -> Result<ChatMessage, ServiceError> {
-        let reservation = self.reserve_turn(id).await?;
+        let (agent, reservation) = self.reserve_turn(id).await?;
+        // Once the agent is claimed and before its environment resolves: a
+        // program that cannot run keeps nothing, and the dropped reservation
+        // releases the agent and its folder.
+        if let Some(programs) = self.programs() {
+            if let Err(unusable) = programs.runnable(agent.program).await {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_message());
+                self.log_refusal(id, &refused);
+                return Err(refused);
+            }
+        }
         let env = match self.agent_env().await {
             Ok(env) => env,
             Err(e) => {
@@ -888,13 +963,13 @@ impl AgentService {
         text: String,
         env: AgentEnv,
     ) -> Result<ChatMessage, ServiceError> {
-        let reservation = self.reserve_turn(id).await?;
+        let (_, reservation) = self.reserve_turn(id).await?;
         self.start_turn(id, text, env, reservation).await
     }
 
     /// Claims open agent `id` for a turn, and the folder too for an agent
-    /// that works in place.
-    async fn reserve_turn(&self, id: AgentId) -> Result<Reservation, ServiceError> {
+    /// that works in place; the agent it loaded comes beside the claim.
+    async fn reserve_turn(&self, id: AgentId) -> Result<(Agent, Reservation), ServiceError> {
         let mut reservation = self.reserve(id, Slot::Turn)?;
         let agent = self.open_agent(id).await?;
         // An agent made while its repository had source control keeps its
@@ -902,7 +977,7 @@ impl AgentService {
         if agent.works_in_place() {
             reservation.claim_folder(agent.repo_id)?;
         }
-        Ok(reservation)
+        Ok((agent, reservation))
     }
 
     /// Records the user's message and spawns its turn, given `env`.
@@ -4237,5 +4312,72 @@ mod tests {
             ServiceError::TurnInProgress.logged(),
             "a turn is already in progress for this agent"
         );
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_logged_by_class() {
+        use crate::intents::IntentError;
+        // The sentence of a flag's file that is gone names that file.
+        let refused = ServiceError::ProgramUnavailable(
+            "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, which the \
+             daemon was given with --claude-bin. Install it there, then Check again in Settings, Agent defaults.".into());
+        assert_eq!(refused.logged(), "the program cannot run here");
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "program_unavailable")
+        );
+        assert_eq!(
+            IntentError::from(refused).logged(),
+            "the program cannot run here"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_made_with_the_program_asked() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager));
+        for base in [None, Some("main")] {
+            let agent = fx
+                .svc
+                .create_agent_with_program(fx.repo.id, base, Some(AgentProgram::ClaudeCode))
+                .await
+                .unwrap();
+            assert_eq!(agent.program, AgentProgram::ClaudeCode);
+            assert_eq!(fx.agent(agent.id).await.program, AgentProgram::ClaudeCode);
+        }
+        // A program this build cannot run is refused before anything is made.
+        let before = fx.store.list_agents(true).await.unwrap().len();
+        let err = fx
+            .svc
+            .create_agent_with_program(fx.repo.id, None, Some(AgentProgram::Codex))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::ProgramUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(fx.store.list_agents(true).await.unwrap().len(), before);
     }
 }

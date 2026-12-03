@@ -21,7 +21,7 @@ use smithagents_core::action::{
     StartRunsRequest,
 };
 use smithagents_core::agent::RepoMatch;
-use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
@@ -523,6 +523,20 @@ impl Client {
     /// runs nothing for this.
     pub async fn programs(&self) -> Result<ProgramsStatus, ClientError> {
         self.fetch(self.http.get(self.url("/v1/programs"))).await
+    }
+
+    /// An idle agent that runs as `program`, as [`Self::create_agent`] makes
+    /// one. Fails with code `program_unavailable` (409, the program's own
+    /// sentence as the message) when that program cannot run on the
+    /// daemon's runtime; nothing is made then.
+    pub async fn create_agent_with_program(
+        &self,
+        repo_id: RepoId,
+        program: AgentProgram,
+    ) -> Result<Agent, ClientError> {
+        let body = json!({ "repo_id": repo_id, "program": program });
+        self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
+            .await
     }
 
     /// Checks every program and git on the daemon's machine, then answers
