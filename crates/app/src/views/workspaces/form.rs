@@ -116,16 +116,16 @@ use crate::check_vm::{
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
-    add_runtime_title, edit_title, rename_title, runtime_name_refused, runtime_shown_name,
-    shown_name, shown_runtime_line, validate_address, validate_destination, validate_listen,
-    validate_name, validate_port, validate_remote_home, validate_runtime_name, FormField,
-    RuntimeRowVm, WorkspaceRowVm, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADD_RUNTIME_BUTTON,
-    ADVANCED_LABEL, ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL,
-    DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FIRST_RUNTIME_CAPTION,
-    FORWARD_CHOICE, FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP,
-    HTTPS_PORT_LABEL, LISTEN_LABEL, MORE_RUNTIMES_LATER_TEXT, NAME_LABEL, NEW_WORKSPACE_LABEL,
-    PORT_INVALID, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST,
-    SSH_PORT_LABEL, THIS_COMPUTER, THIS_COMPUTER_TAKEN_TEXT,
+    add_runtime_title, edit_title, rename_title, runtime_name_refused, shown_name, shown_name_at,
+    shown_runtime_line, validate_address, validate_destination, validate_listen, validate_name,
+    validate_port, validate_remote_home, validate_runtime_name, FormField, RuntimeRowVm,
+    WorkspaceRowVm, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADD_RUNTIME_BUTTON, ADVANCED_LABEL,
+    ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP,
+    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FIRST_RUNTIME_CAPTION, FORWARD_CHOICE,
+    FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL,
+    MORE_RUNTIMES_LATER_TEXT, NAME_LABEL, NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL,
+    RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL, THIS_COMPUTER,
+    THIS_COMPUTER_TAKEN_TEXT,
 };
 use crate::workspaces::{
     DataPathChoice, Place, Runtime, RuntimeId, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN,
@@ -824,12 +824,7 @@ impl WorkspaceForm {
         let (name, Place::Ssh(runtime)) = (runtime_name?, place?) else {
             return None;
         };
-        let name = runtime_shown_name(&Runtime {
-            id: RuntimeId::random(),
-            name,
-            connect: true,
-            place: Place::Ssh(runtime.clone()),
-        });
+        let name = shown_name_at(name, &Place::Ssh(runtime.clone()));
         Some(CheckTarget::New { name, runtime })
     }
 
@@ -941,12 +936,7 @@ impl WorkspaceForm {
                 let (name, place) = (name?, place?);
                 // Its shown name is not another runtime's: a name is
                 // refused, however the runtime came to be shown by it.
-                let shown = runtime_shown_name(&Runtime {
-                    id: RuntimeId::random(),
-                    name: name.clone(),
-                    connect: true,
-                    place: place.clone(),
-                });
+                let shown = shown_name_at(name.clone(), &place);
                 if let Some(taken) = runtime_name_refused(&others, None, &shown) {
                     self.runtime_name.error = Some(taken.into());
                     return None;
@@ -985,12 +975,7 @@ impl WorkspaceForm {
                     None => self.place(cx),
                 };
                 let (name, place) = (name?, place?);
-                let shown = runtime_shown_name(&Runtime {
-                    id: runtime.clone(),
-                    name: name.clone(),
-                    connect: true,
-                    place: place.clone(),
-                });
+                let shown = shown_name_at(name.clone(), &place);
                 if let Some(taken) = runtime_name_refused(&others, Some(&was), &shown) {
                     self.runtime_name.error = Some(taken.into());
                     return None;

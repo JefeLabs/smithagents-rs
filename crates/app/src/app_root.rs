@@ -112,7 +112,7 @@ use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPa
 use crate::workspace_vm::{
     entry_shown_name, folder_failed_text, name_to_store, other_shown_names, place_refused_text,
     runtime_in_sentence, runtime_name_refused, runtime_name_to_store, runtime_shown_name,
-    runtime_to_show, save_failed_text, shown_name_or_id, shown_names, validate_name,
+    runtime_to_show, save_failed_text, shown_name_at, shown_name_or_id, shown_names, validate_name,
     validate_runtime_name, workspace_rows, FormField, ADDRESS_INVALID, LAST_RUNTIME_TEXT,
     NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
     SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
@@ -653,9 +653,15 @@ impl AppRoot {
                         .update(cx, |page, cx| page.form_refused(field, text, cx));
                     return;
                 }
-                let checked = name
-                    .as_deref()
-                    .and_then(|name| validate_runtime_name(name).ok().flatten());
+                let checked = match name.as_deref().map(validate_runtime_name).transpose() {
+                    Ok(checked) => checked.flatten(),
+                    Err(text) => {
+                        self.page.update(cx, |page, cx| {
+                            page.form_refused(FormField::RuntimeName, text.to_owned(), cx)
+                        });
+                        return;
+                    }
+                };
                 if let Some(text) = self.add_name_refusal(workspace, checked, place) {
                     self.page.update(cx, |page, cx| {
                         page.form_refused(FormField::RuntimeName, text, cx)
@@ -1134,12 +1140,7 @@ impl AppRoot {
         place: &Place,
     ) -> Option<String> {
         let listed = self.list.get(workspace)?;
-        let shown = runtime_shown_name(&Runtime {
-            id: RuntimeId::random(),
-            name,
-            connect: true,
-            place: place.clone(),
-        });
+        let shown = shown_name_at(name, place);
         runtime_name_refused(&shown_names(listed), None, &shown)
     }
 

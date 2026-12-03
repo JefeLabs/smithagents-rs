@@ -511,6 +511,17 @@ pub fn runtime_shown_name(runtime: &Runtime) -> String {
     own_shown_name(runtime.name.as_deref()).unwrap_or_else(|| runtime_default_name(&runtime.place))
 }
 
+/// The name a runtime that does not exist yet would be shown by, with `name`
+/// (checked, `None` when blank) at `place`: [`runtime_shown_name`] of it.
+pub fn shown_name_at(name: Option<String>, place: &Place) -> String {
+    runtime_shown_name(&Runtime {
+        id: RuntimeId::random(),
+        name,
+        connect: true,
+        place: place.clone(),
+    })
+}
+
 /// [`runtime_shown_name`], but an unnamed this computer reads
 /// [`THIS_COMPUTER_IN_SENTENCE`].
 pub fn runtime_in_sentence(runtime: &Runtime) -> String {

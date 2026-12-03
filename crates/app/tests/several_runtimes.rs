@@ -591,7 +591,7 @@ fn a_switch_to_a_runtime_that_steps_hold_is_refused(cx: &mut TestAppContext) {
     let list = held_machine_list(STUDIO);
     let (window, root) = open_with(cx, &home, list, remote, shells, false);
     press(cx, window, "cmd-shift-o");
-    // Studio is open at Laptop, its first runtime.
+    // Studio is shown at its runtime Laptop.
     assert_eq!(shown(cx, &root), STUDIO);
     let built_so_far = built(&asked);
     let shell = current_shell(cx, &root);
@@ -1768,7 +1768,7 @@ fn a_runtime_is_added_to_the_open_workspace_and_nothing_else_changes(cx: &mut Te
 fn adding_a_runtime_on_another_machine_saves_it_then_asks_to_install(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // Studio is open at Laptop, its one runtime.
+    // Studio is shown at its runtime Laptop.
     let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
         {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
@@ -2139,7 +2139,7 @@ fn the_new_form_captions_its_first_runtime(cx: &mut TestAppContext) {
 fn an_add_that_cannot_be_kept_adds_nothing(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // Studio, open, on another machine alone.
+    // Studio, open; its runtime is on another machine.
     let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
         {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "Studio", "runtime": first_ssh(Some("build box"), "dev@build.example")},
@@ -2279,4 +2279,101 @@ fn an_add_event_prints_its_workspace_alone() {
         !printed.contains("secret"),
         "no name and no place in an event's log: {printed}"
     );
+}
+
+/// Studio (open, its runtime "Laptop" on this computer) and Lab (not open,
+/// its runtime "gpu box" on another machine).
+fn lab_and_studio_list() -> Value {
+    json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+        {"id": LAB, "name": "Lab", "runtime": first_ssh(Some("gpu box"), "dev@gpu.example")},
+    ]})
+}
+
+#[gpui_kit::test]
+fn enter_on_the_add_form_adds_as_its_button_does(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, lab_and_studio_list(), &scripted);
+    let list_file = home.join("app-workspaces.json");
+
+    // Studio's one runtime is this computer, so the form adds another
+    // machine's: Enter in a field saves it, and the form closes.
+    add_form(cx, window, &studio());
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "build box");
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    press(cx, window, "enter");
+    assert!(
+        !drawn(cx, window, FORM_ID),
+        "Enter saved it, as the button does"
+    );
+    let added = read_json(&list_file)["workspaces"][1]["more_runtimes"][0].clone();
+    assert_eq!(
+        (&added["kind"], &added["name"], &added["destination"]),
+        (
+            &json!("ssh"),
+            &json!("build box"),
+            &json!("dev@build.example")
+        )
+    );
+}
+
+#[gpui_kit::test]
+fn an_add_form_closes_when_its_workspace_leaves_the_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, lab_and_studio_list(), &scripted);
+
+    // Lab's Add form is open while Studio stays open.
+    add_form(cx, window, &lab());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Add a runtime to Lab");
+    let removed = cx
+        .update_window(window.into(), |_, _, cx| {
+            root.update(cx, |root, cx| root.remove_workspace(&lab(), cx))
+        })
+        .unwrap();
+    assert_eq!(removed, Ok(()));
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(
+        !drawn(cx, window, FORM_ID),
+        "the form of a Workspace that is gone closes"
+    );
+}
+
+#[gpui_kit::test]
+fn a_name_the_form_would_have_refused_is_refused_under_the_name_by_the_root(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, lab_and_studio_list(), &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+
+    // An event that reaches the root with a name of 61 characters (the form
+    // never sends one) adds nothing, and the name's own refusal shows under
+    // the name.
+    add_form(cx, window, &lab());
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::AddRuntime {
+            workspace: lab(),
+            name: Some("n".repeat(61)),
+            place: Place::ThisComputer,
+        })
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "A name has at most 60 characters."
+    );
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(fs::read(&list_file).unwrap(), written, "nothing was added");
 }
