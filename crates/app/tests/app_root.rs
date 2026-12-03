@@ -102,8 +102,9 @@ use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABE
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
-    HTTPS_HELP, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO,
-    PORT_INVALID, REMOVE_LABEL, SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
+    HTTPS_HELP, LAST_RUNTIME_TEXT, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT,
+    OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL, SHOW_ANOTHER_FIRST,
+    UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
     workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
@@ -3310,9 +3311,13 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     click(cx, window, CANCEL_FORM_ID);
     assert!(!drawn(cx, window, FORM_ID));
 
-    // Its runtime's menu: Edit…, which works, under no line.
+    // Its runtime's menu: Edit…, which works, and a Remove… that is
+    // disabled under the line that says it is the Workspace's only runtime.
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        [LAST_RUNTIME_TEXT, "Edit…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(page_shown(cx, &root), "Escape closed the menu only");
@@ -3693,8 +3698,8 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
     let key = row_keys_of(&root, cx, &home, &newer).remove(0);
     assert!(drawn(cx, window, runtime_row_id(&newer, &key)), "its row");
     assert!(
-        !drawn(cx, window, runtime_menu_id(&newer, &key)),
-        "its runtime has no menu"
+        drawn(cx, window, runtime_menu_id(&newer, &key)),
+        "its runtime has a menu: Remove… alone"
     );
 
     open_row_menu(cx, window, &newer);
@@ -7824,7 +7829,10 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        [LAST_RUNTIME_TEXT, "Edit…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(page_shown(cx, &root), "Escape closed the menus only");
@@ -7868,9 +7876,12 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
     );
     assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[0])));
     assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[1])));
-    assert!(!drawn(cx, window, runtime_menu_id(&lab, &keys[2])));
+    assert!(
+        drawn(cx, window, runtime_menu_id(&lab, &keys[2])),
+        "the kind it does not know has a menu: Remove…"
+    );
     open_runtime_menu(cx, window, &lab);
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(menu_lines(cx, window), ["Edit…", "Remove…"]);
     choose_in_menu(cx, window, EDIT_LABEL);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Laptop");
 
@@ -8285,7 +8296,7 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
         assert_eq!(row_texts(cx, window, &id), [name, line], "no Open");
         let key = row_keys_of(&root, cx, &home, &id).remove(0);
         assert!(drawn(cx, window, runtime_row_id(&id, &key)), "{name}: row");
-        assert!(!drawn(cx, window, runtime_menu_id(&id, &key)), "{name}");
+        assert!(drawn(cx, window, runtime_menu_id(&id, &key)), "{name}");
         open_row_menu(cx, window, &id);
         assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
         press(cx, window, "escape");

@@ -19,8 +19,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::page::{
-    choose_in_menu, click, current_shell, disabled, drawn, fill, frame, has_focus, label,
-    menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, press, read_json,
+    choose_in_menu, click, current_shell, dialog_open, disabled, drawn, fill, frame, has_focus,
+    label, menu_lines, name, open_id, open_menu_of, open_runtime_menu, open_with, press, read_json,
     shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
@@ -38,12 +38,17 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_menu_id, runtime_row_id, step_row_id, workspace_menu_id,
     workspace_open_id, CARD_RUNTIME_ID, CHECK_RUNNING_ID, DAEMON_QUESTION_CONFIRM_ID,
-    DAEMON_QUESTION_TEXT_ID, FORM_ERROR_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID, RUNTIME_NAME_ERROR_ID,
-    RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
-    STEPS_ID,
+    DAEMON_QUESTION_TEXT_ID, FORM_ERROR_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID,
+    REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID,
+    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
+    SSH_PORT_INPUT_ID, STEPS_ID,
 };
-use smithagents_app::workspace_vm::{card_choices, SHOW_ANOTHER_FIRST};
-use smithagents_app::workspaces::{workspace_folder, Place, RuntimeId, SshRuntime, WorkspaceId};
+use smithagents_app::workspace_vm::{
+    card_choices, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
+};
+use smithagents_app::workspaces::{
+    workspace_folder, Place, RuntimeId, RuntimeRef, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
+};
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_test_support::machine_check;
@@ -765,12 +770,13 @@ fn a_runtime_the_shell_does_not_show_is_edited_freely(cx: &mut TestAppContext) {
     let list_file = home.join("app-workspaces.json");
     assert_eq!(shown(cx, &root), STUDIO, "Studio is open at Laptop");
 
-    // Build box's menu: Edit…, then the daemon's items.
+    // Build box's menu: Edit…, Remove…, then the daemon's items.
     open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
     assert_eq!(
         menu_lines(cx, window),
         [
             "Edit…",
+            "Remove…",
             "Check the machine",
             "Upgrade…",
             "Restart daemon…",
@@ -853,23 +859,14 @@ fn a_runtime_whose_place_steps_hold_is_not_edited(cx: &mut TestAppContext) {
     allow_link_threads(cx);
     let (remote, _) = scripted_remote(&home, scripted.clone());
     let (shells, _) = offline_shells_at(&home, |_| vec![]);
-    let (window, root) = open_with(
-        cx,
-        &home,
-        held_machine_list(STUDIO),
-        remote,
-        shells,
-        false,
-    );
+    let (window, root) = open_with(cx, &home, held_machine_list(STUDIO), remote, shells, false);
     press(cx, window, "cmd-shift-o");
     let list_file = home.join("app-workspaces.json");
 
     // Lab's run on build box's machine and folder is under way.
     ask_upgrade(cx, window, &lab());
     click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
-    until(cx, "the run's check", |_| {
-        scripts_checked(&scripted) == 1
-    });
+    until(cx, "the run's check", |_| scripts_checked(&scripted) == 1);
 
     // Build box's Edit form, which Studio does not show, says why its save
     // is refused: the list and the file are as they were.
@@ -1014,6 +1011,479 @@ fn an_edit_that_leaves_a_shared_name_as_it_was_is_saved(cx: &mut TestAppContext)
         "Another runtime of this Workspace is shown as one. Give this one another name."
     );
     assert!(drawn(cx, window, FORM_ID), "the form stays");
+}
+
+/// Every file directly in `folder`, by name, with its bytes.
+fn files_of(folder: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// The row keys of `workspace`'s runtimes as the page has them now.
+fn keys_of(
+    cx: &mut TestAppContext,
+    root: &Entity<AppRoot>,
+    home: &Path,
+    workspace: &WorkspaceId,
+) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
+            .into_iter()
+            .find(|row| row.id == *workspace)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .map(|runtime| runtime.key)
+            .collect()
+    })
+}
+
+/// The root's own `remove_runtime`, called as a caller other than the page.
+fn remove_runtime_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    workspace: &WorkspaceId,
+    runtime: &RuntimeRef,
+) -> Result<(), String> {
+    let result = cx
+        .update_window(window.into(), |_, _, cx| {
+            root.update(cx, |root, cx| root.remove_runtime(workspace, runtime, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+    result
+}
+
+/// Opens the question of the runtime `key` of `workspace` from its menu.
+fn ask_remove(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    workspace: &WorkspaceId,
+    key: &str,
+) {
+    open_menu_of(cx, window, workspace, key);
+    choose_in_menu(cx, window, "Remove…");
+}
+
+#[gpui_kit::test]
+fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio, open at Laptop, with build box and gpu box.
+    let mut gpu = build_box_runtime(GPU_RUNTIME);
+    gpu["name"] = json!("gpu box");
+    gpu["destination"] = json!("dev@gpu.example");
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME), gpu]},
+    ]});
+    let state = write_studio_state(&home, &json!({"shown_runtime": STUDIO}));
+    let studio_folder = workspace_folder(&home, &studio());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    assert_eq!(shown(cx, &root), STUDIO);
+
+    // Build box's menu, its question and Enter, which is Cancel.
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Edit…",
+            "Remove…",
+            "Check the machine",
+            "Upgrade…",
+            "Restart daemon…",
+            "Reinstall daemon…",
+            "Show daemon log"
+        ]
+    );
+    choose_in_menu(cx, window, "Remove…");
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove build box from Studio?"
+    );
+    assert!(label(cx, window, REMOVE_DESCRIPTION_ID).starts_with(
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are."
+    ));
+    assert!(has_focus(cx, window, REMOVE_CANCEL_ID));
+    let before = read_json(&list_file);
+    let shell_before = current_shell(cx, &root);
+    let state_before = fs::read(&state).unwrap();
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    assert_eq!(read_json(&list_file), before, "Enter is Cancel");
+
+    // Again, and Remove.
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    click(cx, window, REMOVE_CONFIRM_ID);
+    let listed = read_json(&list_file)["workspaces"][1].clone();
+    assert_eq!(listed["more_runtimes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["more_runtimes"][0]["id"], GPU_RUNTIME);
+    assert!(!drawn(
+        cx,
+        window,
+        runtime_row_id(&studio(), BUILD_BOX_RUNTIME)
+    ));
+    assert!(
+        drawn(cx, window, runtime_row_id(&studio(), GPU_RUNTIME)),
+        "the row that stays keeps its id"
+    );
+    assert!(
+        scripted.asked().is_empty(),
+        "nothing was asked of any machine"
+    );
+    assert!(
+        current_shell(cx, &root) == shell_before,
+        "the shell, its tabs and its link are as they were"
+    );
+    assert_eq!(
+        fs::read(&state).unwrap(),
+        state_before,
+        "the app's state is not touched"
+    );
+    assert!(studio_folder.is_dir());
+
+    // Laptop's Remove… is disabled while it is shown.
+    open_menu_of(cx, window, &studio(), STUDIO);
+    assert_eq!(
+        menu_lines(cx, window),
+        [SHOW_ANOTHER_FIRST, "Edit…", "Remove…"]
+    );
+    choose_in_menu(cx, window, "Remove…");
+    assert!(!dialog_open(cx, window), "disabled");
+    if drawn(cx, window, "popup-menu") {
+        press(cx, window, "escape");
+    }
+
+    // Once gpu box is shown, Laptop's Remove… removes the first runtime:
+    // gpu box takes its place with its own id, and Studio's folder and
+    // every file in it are as they were.
+    show(cx, window, &root, &RuntimeId::parse(GPU_RUNTIME).unwrap());
+    let files_before = files_of(&studio_folder);
+    ask_remove(cx, window, &studio(), STUDIO);
+    click(cx, window, REMOVE_CONFIRM_ID);
+    let listed = read_json(&list_file)["workspaces"][1].clone();
+    assert_eq!(listed["runtime"]["id"], GPU_RUNTIME);
+    assert_eq!(listed["runtime"]["kind"], "ssh");
+    assert!(listed.get("more_runtimes").is_none());
+    assert_eq!(files_of(&studio_folder), files_before);
+    assert!(scripted.asked().is_empty());
+}
+
+/// Lab, not open: Laptop 2, build box, gpu box and two ssh items that took
+/// no id (their values cannot be read); Annex: Laptop 3, then two usable
+/// runtimes; Studio, open.
+fn stale_list(item5: &Value, item6: &Value) -> Value {
+    let mut gpu = build_box_runtime(GPU_RUNTIME);
+    gpu["name"] = json!("gpu box");
+    gpu["destination"] = json!("dev@gpu.example");
+    let mut annex_one = build_box_runtime(ANNEX_ONE);
+    annex_one["destination"] = json!("dev@one.example");
+    let mut annex_two = build_box_runtime(ANNEX_TWO);
+    annex_two["destination"] = json!("dev@two.example");
+    annex_two["name"] = json!("box two");
+    json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+        {"id": LAB, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop 2"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME), gpu, item5, item6]},
+        {"id": ANNEX, "name": "Annex", "runtime": {"kind": "local", "name": "Laptop 3"},
+            "more_runtimes": [annex_one, annex_two]},
+    ]})
+}
+
+const ANNEX: &str = "4e5f6a7b-8c9d-4e0f-9a1b-2c3d4e5f6a7b";
+const ANNEX_ONE: &str = "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d";
+const ANNEX_TWO: &str = "8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f";
+
+#[gpui_kit::test]
+fn a_remove_confirmed_after_the_list_changed_removes_only_what_was_asked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let item5 = json!({"kind": "ssh", "destination": 5, "n": 1});
+    let item6 = json!({"kind": "ssh", "destination": 6, "n": 2});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, stale_list(&item5, &item6), &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let lab = lab();
+    let annex = WorkspaceId::parse(ANNEX).unwrap();
+    let more = |index: usize| read_json(&list_file)["workspaces"][index]["more_runtimes"].clone();
+
+    // The first kept row ("Runtime 4"): its question is open while build box
+    // is removed, so every place after it shifted.
+    let keys = keys_of(cx, &root, &home, &lab);
+    assert_eq!(keys.len(), 5);
+    ask_remove(cx, window, &lab, &keys[3]);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Runtime 4 from Lab?"
+    );
+    let r1 = RuntimeRef::Id(build_box());
+    assert_eq!(remove_runtime_of(cx, window, &root, &lab, &r1), Ok(()));
+    click(cx, window, REMOVE_CONFIRM_ID);
+    assert_eq!(
+        label(cx, window, REMOVE_ERROR_ID),
+        "That runtime is no longer in the list."
+    );
+    assert_eq!(
+        more(2).as_array().unwrap().len(),
+        3,
+        "gpu box and both kept items are there"
+    );
+
+    // Its menu now ("Runtime 3"): Remove… removes that item and no other;
+    // the last kept item is in the file byte for byte.
+    let keys = keys_of(cx, &root, &home, &lab);
+    assert_eq!(keys.len(), 4);
+    ask_remove(cx, window, &lab, &keys[2]);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Runtime 3 from Lab?"
+    );
+    click(cx, window, REMOVE_CONFIRM_ID);
+    let left = more(2);
+    assert_eq!(left.as_array().unwrap().len(), 2);
+    assert_eq!(left[0]["id"], GPU_RUNTIME);
+    assert_eq!(left[1], item6);
+
+    // A question open on a runtime with an id while another is removed: its
+    // Remove removes the one it named.
+    let keys = keys_of(cx, &root, &home, &annex);
+    ask_remove(cx, window, &annex, &keys[2]);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove box two from Annex?"
+    );
+    let one = RuntimeRef::Id(RuntimeId::parse(ANNEX_ONE).unwrap());
+    assert_eq!(remove_runtime_of(cx, window, &root, &annex, &one), Ok(()));
+    click(cx, window, REMOVE_CONFIRM_ID);
+    let annex_listed = read_json(&list_file)["workspaces"][3].clone();
+    assert!(
+        annex_listed.get("more_runtimes").is_none(),
+        "both are gone, and only Laptop 3 is left"
+    );
+    assert_eq!(annex_listed["runtime"]["name"], "Laptop 3");
+}
+
+#[gpui_kit::test]
+fn what_must_stay_is_not_removed_whatever_asks(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut gpu = build_box_runtime(GPU_RUNTIME);
+    gpu["name"] = json!("gpu box");
+    gpu["destination"] = json!("dev@gpu.example");
+    let mut main_box = build_box_runtime(LAPTOP_RUNTIME);
+    main_box["destination"] = json!("dev@main.example");
+    let mut lab_box = spare_box();
+    lab_box["destination"] = json!("dev@lab.example");
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"},
+            "more_runtimes": [main_box]},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME), gpu]},
+        {"id": LAB, "name": "Lab", "runtime": lab_box},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Missing, None))]);
+    let release = scripted.hold(Asked::CheckMachine);
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    let unchanged = |cx: &mut TestAppContext| {
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+        assert_eq!(fs::read(&list_file).unwrap(), written);
+    };
+
+    // The runtime the shell shows; the built-in Workspace's first; a
+    // Workspace's only runtime.
+    let laptop = RuntimeRef::Id(laptop());
+    let local = WorkspaceId::local();
+    let local_first = RuntimeRef::Id(RuntimeId::of_workspace(&local));
+    let lab_only = RuntimeRef::Id(RuntimeId::of_workspace(&lab()));
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &laptop),
+        Err(SHOW_ANOTHER_FIRST.to_owned())
+    );
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &local, &local_first),
+        Err(
+            "The built-in Workspace's first runtime is this computer and cannot be removed."
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &lab(), &lab_only),
+        Err(LAST_RUNTIME_TEXT.to_owned())
+    );
+    unchanged(cx);
+
+    // A runtime whose check is held: its Remove… is disabled meanwhile and
+    // another runtime's is not.
+    let build = RuntimeRef::Id(build_box());
+    open_menu_of(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    choose_in_menu(cx, window, "Check the machine");
+    until(cx, "the check", |_| {
+        scripted.times(Asked::CheckMachine) == 1
+    });
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &build),
+        Err(ONE_OPERATION_TEXT.to_owned())
+    );
+    unchanged(cx);
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(!dialog_open(cx, window), "build box's Remove… is disabled");
+    if drawn(cx, window, "popup-menu") {
+        press(cx, window, "escape");
+    }
+    ask_remove(cx, window, &studio(), GPU_RUNTIME);
+    assert!(dialog_open(cx, window), "gpu box's Remove… is not");
+    click(cx, window, REMOVE_CANCEL_ID);
+    unchanged(cx);
+
+    // After it ended: enabled, and Ok.
+    release();
+    until_checked(cx, window);
+    click(cx, window, PANEL_CLOSE_ID);
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(dialog_open(cx, window), "enabled again");
+    click(cx, window, REMOVE_CANCEL_ID);
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &build),
+        Ok(())
+    );
+
+    // A list that cannot be saved: the runtime is listed where it was.
+    let listed = root.read_with(cx, |root, _| root.list().clone());
+    let blocked = home.join("app-workspaces.json");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("kept"), "").unwrap();
+    let gpu_ref = RuntimeRef::Id(RuntimeId::parse(GPU_RUNTIME).unwrap());
+    let said = remove_runtime_of(cx, window, &root, &studio(), &gpu_ref).unwrap_err();
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), listed);
+}
+
+#[gpui_kit::test]
+fn a_remove_in_a_process_that_does_not_hold_the_list_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), remote, shells, true);
+    let written = fs::read(home.join("app-workspaces.json")).unwrap();
+    assert_eq!(
+        remove_runtime_of(cx, window, &root, &studio(), &RuntimeRef::Id(build_box())),
+        Err(LIST_READ_ONLY_TEXT.to_owned())
+    );
+    assert_eq!(fs::read(home.join("app-workspaces.json")).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_runtime_this_version_cannot_use_has_remove_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio: Laptop, build box and "far", which this version cannot use;
+    // Lab (not open): Laptop 2 and "far" too.
+    let far = json!({"id": ORBITAL_RUNTIME, "kind": "orbital", "name": "far", "zone": [1, 2]});
+    let lab_far = json!({"id": ANNEX_ONE, "kind": "orbital", "name": "far", "zone": [1, 2]});
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME), far]},
+        {"id": LAB, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop 2"},
+            "more_runtimes": [lab_far]},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+
+    // Its menu reads Remove… alone; its button is named for a screen reader,
+    // reached by Tab and opened by Enter.
+    assert_eq!(
+        name(cx, window, runtime_menu_id(&studio(), ORBITAL_RUNTIME)),
+        "far menu, a runtime of Studio"
+    );
+    for _ in 0..40 {
+        if has_focus(cx, window, workspace_open_id(&studio())) {
+            break;
+        }
+        press(cx, window, "tab");
+    }
+    for stop in [
+        workspace_menu_id(&studio()),
+        runtime_menu_id(&studio(), STUDIO),
+        runtime_menu_id(&studio(), BUILD_BOX_RUNTIME),
+        runtime_menu_id(&studio(), ORBITAL_RUNTIME),
+    ] {
+        press(cx, window, "tab");
+        assert!(has_focus(cx, window, stop.clone()), "Tab to {stop:?}");
+    }
+    press(cx, window, "enter");
+    assert_eq!(menu_lines(cx, window), ["Remove…"]);
+    choose_in_menu(cx, window, "Remove…");
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove far from Studio?"
+    );
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        "Nothing on disk is deleted."
+    );
+    click(cx, window, REMOVE_CANCEL_ID);
+
+    // Studio's build box (Studio has Laptop too): no sentence about what
+    // is left to open.
+    ask_remove(cx, window, &studio(), BUILD_BOX_RUNTIME);
+    assert!(
+        !label(cx, window, REMOVE_DESCRIPTION_ID).contains("then has no runtime"),
+        "{}",
+        label(cx, window, REMOVE_DESCRIPTION_ID)
+    );
+    click(cx, window, REMOVE_CANCEL_ID);
+
+    // Remove: the file keeps build box.
+    ask_remove(cx, window, &studio(), ORBITAL_RUNTIME);
+    click(cx, window, REMOVE_CONFIRM_ID);
+    let studio_listed = read_json(&list_file)["workspaces"][1].clone();
+    assert_eq!(studio_listed["more_runtimes"].as_array().unwrap().len(), 1);
+    assert_eq!(studio_listed["more_runtimes"][0]["id"], BUILD_BOX_RUNTIME);
+
+    // Lab's Laptop 2 is the only runtime it has that this version can use:
+    // its question says what is left. Once removed, Lab has no Open and is
+    // not in the card's menu.
+    let lab_key = lab().to_string();
+    ask_remove(cx, window, &lab(), &lab_key);
+    let text = label(cx, window, REMOVE_DESCRIPTION_ID);
+    assert!(
+        text.ends_with(" Lab then has no runtime this version of SmithAgents can open."),
+        "{text}"
+    );
+    click(cx, window, REMOVE_CONFIRM_ID);
+    assert!(drawn(cx, window, runtime_row_id(&lab(), ANNEX_ONE)));
+    assert!(!drawn(cx, window, workspace_open_id(&lab())));
+    let choices = root.read_with(cx, |root, _| card_choices(root.list(), root.open_id()));
+    assert!(choices.iter().all(|choice| choice.id != lab()));
 }
 
 #[gpui_kit::test]

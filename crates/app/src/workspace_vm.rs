@@ -33,8 +33,8 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    workspace_folder, Kept, Place, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime,
-    Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, RemoveRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
+    SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
 };
 
 /// The page's heading.
@@ -156,6 +156,13 @@ pub const REMOVE_BUTTON: &str = "Remove";
 /// The question's text for a runtime this version cannot use.
 pub const NEWER_REMOVE_TEXT: &str = "Nothing on disk is deleted.";
 
+/// Over a disabled `Remove…`: a Workspace's only runtime.
+pub const LAST_RUNTIME_TEXT: &str =
+    "A Workspace has at least one runtime. Add another runtime first, or remove the Workspace.";
+/// Over a disabled `Remove…`: the first runtime, when the next cannot take
+/// the first place.
+pub const NEXT_CANNOT_STAND_FIRST_TEXT: &str = "The next runtime of this Workspace cannot take the first place in this version of SmithAgents. Remove that one first.";
+
 /// The Edit form's title, `name` being the runtime's shown name.
 pub fn edit_title(name: &str) -> String {
     format!("Edit {name}")
@@ -182,6 +189,38 @@ pub fn runtime_menu_label(runtime: &str, workspace: &str) -> String {
 /// The question before a remove, `name` being the Workspace's as shown.
 pub fn remove_title(name: &str) -> String {
     format!("Remove {name} from this app?")
+}
+
+/// The question before a runtime is removed: "Remove <runtime> from
+/// <Workspace>?", each as shown.
+pub fn remove_runtime_title(runtime: &str, workspace: &str) -> String {
+    format!("Remove {runtime} from {workspace}?")
+}
+
+/// What the question before `entry` is removed says stays: for this computer
+/// with `folder`, the Workspace's folder; for another machine, its folder and
+/// destination as typed; [`NEWER_REMOVE_TEXT`] for one this version cannot
+/// use.
+pub fn remove_runtime_text(entry: &RuntimeEntry, folder: &Path) -> String {
+    match entry {
+        RuntimeEntry::Known(runtime) => match &runtime.place {
+            Place::ThisComputer => format!(
+                "{} Adding {THIS_COMPUTER} to this Workspace again uses that folder again.",
+                remove_local_text(folder)
+            ),
+            Place::Ssh(ssh) => format!(
+                "{} Adding that machine and folder again brings its agents and intents back.",
+                remove_ssh_text(ssh)
+            ),
+        },
+        RuntimeEntry::Kept { .. } => NEWER_REMOVE_TEXT.to_owned(),
+    }
+}
+
+/// What follows [`remove_runtime_text`] when the runtime is the only one of
+/// its Workspace, shown as `workspace`, that this version can use.
+pub fn no_runtime_left_text(workspace: &str) -> String {
+    format!(" {workspace} then has no runtime this version of SmithAgents can open.")
 }
 
 /// The question's text for a Workspace whose runtime is on another machine:
@@ -565,6 +604,12 @@ pub struct RuntimeRowVm {
     /// The other runtimes' shown names ([`other_shown_names`]), which the
     /// Edit form checks against.
     pub others: Vec<String>,
+    /// The question before it is removed: its title.
+    pub remove_title: String,
+    /// What that question says stays ([`remove_runtime_text`]), and after it
+    /// [`no_runtime_left_text`] when this is the only runtime of its
+    /// Workspace this version can use and the Workspace has another.
+    pub remove_text: String,
 }
 
 /// One Workspace of the page: its card.
@@ -618,12 +663,14 @@ pub fn workspace_rows(
                 .enumerate()
                 .map(|(index, entry)| {
                     let is_shown = is_open && entry.id() == Some(shown);
-                    runtime_row(
+                    let mut row = runtime_row(
                         entry,
                         (index, several, is_shown),
                         keys[index].clone(),
                         &names,
-                    )
+                    );
+                    set_remove(&mut row, list, workspace, entry, app_home);
+                    row
                 })
                 .collect();
             WorkspaceRowVm {
@@ -643,6 +690,39 @@ pub fn workspace_rows(
             }
         })
         .collect()
+}
+
+/// Gives `row`, the row of `entry` of `workspace`, its `Remove…` and the
+/// question before it: not in the menu of the built-in Workspace's first
+/// runtime; disabled, under its line, by the first of these that holds: the
+/// Workspace's only runtime, the runtime the shell shows, the first when the
+/// next cannot take the first place.
+fn set_remove(
+    row: &mut RuntimeRowVm,
+    list: &WorkspaceList,
+    workspace: &Workspace,
+    entry: &RuntimeEntry,
+    app_home: &Path,
+) {
+    let (remove, reason) = match list.remove_refused(&workspace.id, &row.target) {
+        Some(RemoveRefused::BuiltInFirst) => (None, None),
+        Some(RemoveRefused::Last) => (Some(false), Some(LAST_RUNTIME_TEXT)),
+        _ if row.is_shown => (Some(false), Some(SHOW_ANOTHER_FIRST)),
+        Some(RemoveRefused::NextCannotStandFirst) => {
+            (Some(false), Some(NEXT_CANNOT_STAND_FIRST_TEXT))
+        }
+        Some(RemoveRefused::NotListed) => (Some(false), None),
+        None => (Some(true), None),
+    };
+    row.menu.remove = remove;
+    row.menu.reason = reason;
+    let name = shown_name_or_id(&workspace.name, &workspace.id);
+    row.remove_title = remove_runtime_title(&row.shown, &name);
+    row.remove_text = remove_runtime_text(entry, &workspace_folder(app_home, &workspace.id));
+    let only_usable = workspace.runtimes().len() > 1 && workspace.usable().count() == 1;
+    if only_usable && matches!(entry, RuntimeEntry::Known(_)) {
+        row.remove_text.push_str(&no_runtime_left_text(&name));
+    }
 }
 
 /// The key of each runtime of `workspace`'s row, in order: its id, or for a
@@ -719,6 +799,8 @@ fn runtime_row(
                 },
                 shown,
                 others,
+                remove_title: String::new(),
+                remove_text: String::new(),
             }
         }
         RuntimeEntry::Kept { why, .. } => {
@@ -746,6 +828,8 @@ fn runtime_row(
                     daemon: false,
                 },
                 others,
+                remove_title: String::new(),
+                remove_text: String::new(),
             }
         }
     }

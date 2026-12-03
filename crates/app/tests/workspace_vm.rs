@@ -21,8 +21,9 @@ use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm as card_vm_at,
     edit_title, entry_shown_name, folder_failed_text, kept_shown_name, name_to_store,
-    other_shown_names, remote_failure_text, remove_local_text, remove_ssh_text, remove_text,
-    remove_title, rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
+    no_runtime_left_text, other_shown_names, remote_failure_text, remove_local_text,
+    remove_runtime_text, remove_runtime_title, remove_ssh_text, remove_text, remove_title,
+    rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
     runtime_name_refused, runtime_name_taken, runtime_name_to_store, runtime_shown_name,
     runtime_to_show, save_failed_text, shown_name, shown_name_or_id, shown_names, validate_address,
     validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
@@ -33,8 +34,8 @@ use smithagents_app::workspace_vm::{
     CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
     DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
-    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LAST_RUNTIME_TEXT, LISTEN_INVALID,
+    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL, RUNTIMES_CAPTION,
     RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL,
@@ -48,8 +49,8 @@ use smithagents_app::workspace_vm::{
     forward_reason_text, machine_kind_text, repo_path_label, size_text,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Place, Runtime, RuntimeId, RuntimeRef, SshRuntime, Workspace, WorkspaceId,
-    WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    workspace_folder, Place, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace,
+    WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -120,6 +121,23 @@ fn row(
 ) -> WorkspaceRowVm {
     // The runtime the shell shows is the open Workspace's usable one.
     runtime.is_shown = is_open && runtime.runtime.is_some();
+    // Its only runtime is never removed: no `Remove…` in the built-in
+    // Workspace's menu, a disabled one under its line in any other.
+    if id.is_local() {
+        runtime.menu.remove = None;
+        runtime.menu.reason = None;
+    } else {
+        runtime.menu.remove = Some(false);
+        runtime.menu.reason = Some(LAST_RUNTIME_TEXT);
+    }
+    runtime.remove_title = remove_runtime_title(&runtime.shown, name);
+    runtime.remove_text = match &runtime.runtime {
+        Some(it) => remove_runtime_text(
+            &RuntimeEntry::Known(it.clone()),
+            &workspace_folder(Path::new(HOME), id),
+        ),
+        None => NEWER_REMOVE_TEXT.to_owned(),
+    };
     WorkspaceRowVm {
         id: id.clone(),
         name: name.to_owned(),
@@ -168,6 +186,8 @@ fn in_use(
             daemon,
         },
         others: Vec::new(),
+        remove_title: String::new(),
+        remove_text: String::new(),
     }
 }
 
@@ -185,6 +205,8 @@ fn kept(workspace: &WorkspaceId, line: &str) -> RuntimeRowVm {
         is_shown: false,
         menu: runtime_menu(false, None, false),
         others: Vec::new(),
+        remove_title: String::new(),
+        remove_text: String::new(),
     }
 }
 
@@ -548,13 +570,35 @@ fn a_name_that_shows_as_nothing_shows_the_id() {
     );
 }
 
-/// A runtime's menu: `Edit…` in it or not, no `Remove…` yet, the line
-/// above the items, and the daemon's items when `daemon`.
+/// A runtime's menu: `Edit…` in it or not, no `Remove…` (the built-in
+/// Workspace's first runtime), the line above the items, and the daemon's
+/// items when `daemon`.
 fn runtime_menu(edit: bool, reason: Option<&'static str>, daemon: bool) -> RuntimeMenuVm {
     RuntimeMenuVm {
         edit,
         remove: None,
         reason,
+        daemon,
+    }
+}
+
+/// The menu of the only runtime of a Workspace that is not the built-in
+/// one: `Remove…` disabled under [`LAST_RUNTIME_TEXT`].
+fn last_runtime_menu(edit: bool, daemon: bool) -> RuntimeMenuVm {
+    RuntimeMenuVm {
+        edit,
+        remove: Some(false),
+        reason: Some(LAST_RUNTIME_TEXT),
+        daemon,
+    }
+}
+
+/// The menu of a runtime that may be removed.
+fn removable_menu(edit: bool, daemon: bool) -> RuntimeMenuVm {
+    RuntimeMenuVm {
+        edit,
+        remove: Some(true),
+        reason: None,
         daemon,
     }
 }
@@ -607,9 +651,9 @@ fn the_workspace_menu_and_the_runtime_menu() {
         runtime_menus,
         [
             runtime_menu(true, None, false),
-            runtime_menu(true, None, false),
-            runtime_menu(true, None, true),
-            runtime_menu(false, None, false),
+            last_runtime_menu(true, false),
+            last_runtime_menu(true, true),
+            last_runtime_menu(false, false),
         ]
     );
 
@@ -629,7 +673,7 @@ fn the_workspace_menu_and_the_runtime_menu() {
         (rows[0].runtimes[0].menu, rows[1].runtimes[0].menu),
         (
             runtime_menu(true, None, false),
-            runtime_menu(true, None, false)
+            last_runtime_menu(true, false)
         )
     );
 
@@ -663,12 +707,9 @@ fn only_a_runtime_on_another_machine_has_the_daemons_items() {
             menus,
             [
                 vec![runtime_menu(true, None, false)],
-                vec![
-                    runtime_menu(true, None, false),
-                    runtime_menu(true, None, true)
-                ],
-                vec![runtime_menu(true, None, true)],
-                vec![runtime_menu(false, None, false)],
+                vec![removable_menu(true, false), removable_menu(true, true)],
+                vec![last_runtime_menu(true, true)],
+                vec![last_runtime_menu(false, false)],
             ],
             "{open} open"
         );
@@ -2796,29 +2837,13 @@ fn every_runtime_has_a_row_found_by_its_id_and_a_menu() {
         studio[0].menu,
         RuntimeMenuVm {
             edit: true,
-            remove: None,
-            reason: None,
+            remove: Some(false),
+            reason: Some(SHOW_ANOTHER_FIRST),
             daemon: false
         }
     );
-    assert_eq!(
-        studio[1].menu,
-        RuntimeMenuVm {
-            edit: true,
-            remove: None,
-            reason: None,
-            daemon: true
-        }
-    );
-    assert_eq!(
-        studio[2].menu,
-        RuntimeMenuVm {
-            edit: false,
-            remove: None,
-            reason: None,
-            daemon: false
-        }
-    );
+    assert_eq!(studio[1].menu, removable_menu(true, true));
+    assert_eq!(studio[2].menu, removable_menu(false, false));
     assert!(studio[1].runtime.is_some() && studio[2].runtime.is_none());
     assert_eq!(studio[2].note, Some("Needs a newer SmithAgents"));
 
@@ -2887,4 +2912,152 @@ fn a_name_a_runtime_already_shared_is_not_refused_again() {
         runtime_name_refused(&others, Some("gpu box"), "lab box"),
         None
     );
+}
+
+/// Main (built in): this computer, build box; Studio, open at Laptop:
+/// Laptop, build box 2, "far" (kept, with an id); Lab: one runtime on
+/// another machine; Annex: Laptop 2, then an item with no id (kept).
+fn removable_list() -> WorkspaceList {
+    let mut main_box = ssh_runtime("dev@main.example");
+    main_box["id"] = json!("5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e");
+    main_box["name"] = json!("build box");
+    let mut studio_box = ssh_runtime("dev@build.example");
+    studio_box["id"] = json!(BUILD_BOX_RUNTIME);
+    studio_box["name"] = json!("build box 2");
+    list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"},
+         "more_runtimes": [main_box]},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+         "more_runtimes": [studio_box, {"id": R2, "kind": "orbital", "name": "far"}]},
+        {"id": BLANK, "name": "Lab", "runtime": ssh_runtime("dev@lab.example")},
+        {"id": ANNEX, "name": "Annex", "runtime": {"kind": "local", "name": "Laptop 2"},
+         "more_runtimes": [{"kind": "ssh", "destination": 5}]},
+    ]))
+}
+
+#[test]
+fn a_runtimes_menu_offers_remove_by_the_designs_rules() {
+    let list = removable_list();
+    let rows = workspace_rows(&list, &id(STUDIO), Path::new(HOME));
+    let menu = |workspace: usize, row: usize| rows[workspace].runtimes[row].menu;
+    assert_eq!(
+        menu(0, 0).remove,
+        None,
+        "the built-in Workspace's first runtime is never removed"
+    );
+    assert_eq!((menu(0, 1).remove, menu(0, 1).reason), (Some(true), None));
+    assert_eq!(
+        (menu(1, 0).remove, menu(1, 0).reason),
+        (
+            Some(false),
+            Some("Show another runtime of this Workspace first, or open another Workspace.")
+        )
+    );
+    assert_eq!(
+        menu(1, 1).remove,
+        Some(true),
+        "a runtime of the open Workspace that is not shown"
+    );
+    assert_eq!(
+        menu(1, 2),
+        RuntimeMenuVm {
+            edit: false,
+            remove: Some(true),
+            reason: None,
+            daemon: false
+        }
+    );
+    assert_eq!(
+        (menu(2, 0).remove, menu(2, 0).reason),
+        (
+            Some(false),
+            Some("A Workspace has at least one runtime. Add another runtime first, or remove the Workspace.")
+        )
+    );
+    assert_eq!(
+        (menu(3, 0).remove, menu(3, 0).reason),
+        (
+            Some(false),
+            Some("The next runtime of this Workspace cannot take the first place in this version of SmithAgents. Remove that one first.")
+        )
+    );
+    assert_eq!(menu(3, 1).remove, Some(true));
+}
+
+#[test]
+fn the_question_before_a_runtime_is_removed_says_what_stays() {
+    assert_eq!(
+        remove_runtime_title("build box", "Studio"),
+        "Remove build box from Studio?"
+    );
+    let list = removable_list();
+    let studio = &list.workspaces()[1];
+    let here = &studio.runtimes()[0];
+    let build_box = &studio.runtimes()[1];
+    let kept = &studio.runtimes()[2];
+    let folder = Path::new("/path/to/folder");
+    assert_eq!(
+        remove_runtime_text(here, folder),
+        "Its folder, /path/to/folder, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done. \
+         Adding This computer to this Workspace again uses that folder again."
+    );
+    assert_eq!(
+        remove_runtime_text(build_box, folder),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it. \
+         Adding that machine and folder again brings its agents and intents back."
+    );
+    assert_eq!(
+        remove_runtime_text(kept, folder),
+        "Nothing on disk is deleted."
+    );
+    assert_eq!(
+        no_runtime_left_text("Lab"),
+        " Lab then has no runtime this version of SmithAgents can open."
+    );
+    // The rows carry them: Laptop's text names Studio's folder; a runtime of
+    // the built-in Workspace, the app home.
+    let rows = workspace_rows(&list, &id(STUDIO), Path::new(HOME));
+    assert_eq!(
+        rows[1].runtimes[1].remove_title,
+        "Remove build box 2 from Studio?"
+    );
+    assert_eq!(
+        rows[1].runtimes[0].remove_text,
+        remove_runtime_text(here, &workspace_folder(Path::new(HOME), &id(STUDIO)))
+    );
+    assert_eq!(
+        rows[0].runtimes[1].remove_title,
+        "Remove build box from Main?"
+    );
+}
+
+#[test]
+fn the_question_adds_a_sentence_when_the_runtime_is_the_last_one_this_version_can_use() {
+    // Lab: Laptop 2, then "far" (kept): removing Laptop 2 leaves nothing
+    // this version can open. Studio has Laptop too: build box's question
+    // does not hold that sentence.
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": BLANK, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop 2"},
+         "more_runtimes": [{"id": R2, "kind": "orbital", "name": "far"}]},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+         "more_runtimes": [build_box_runtime()]},
+    ]));
+    let rows = workspace_rows(&list, &id(STUDIO), Path::new(HOME));
+    let lab = &rows[1].runtimes[0];
+    assert!(
+        lab.remove_text
+            .ends_with(" Lab then has no runtime this version of SmithAgents can open."),
+        "{}",
+        lab.remove_text
+    );
+    assert!(!rows[1].runtimes[1]
+        .remove_text
+        .contains("then has no runtime"));
+    assert!(!rows[2].runtimes[1]
+        .remove_text
+        .contains("then has no runtime"));
+    assert_eq!(rows[1].runtimes[1].remove_text, NEWER_REMOVE_TEXT);
 }

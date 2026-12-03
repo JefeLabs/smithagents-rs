@@ -96,6 +96,7 @@ pub use steps::{
     STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 
+use std::fmt;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
@@ -121,14 +122,15 @@ use crate::install_vm::{
 use crate::views::pane_heading;
 use crate::views::question::{self, Question};
 use crate::workspace_vm::{
-    back_label, runtime_menu_label, workspace_menu_label, RuntimeRowVm, WorkspaceRowVm, EDIT_LABEL,
-    NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
+    back_label, remove_title, runtime_menu_label, workspace_menu_label, RuntimeRowVm,
+    WorkspaceRowVm, EDIT_LABEL, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
+    RENAME_LABEL,
 };
-use crate::workspaces::{Place, RuntimeId, WorkspaceId};
+use crate::workspaces::{Place, RuntimeId, RuntimeRef, WorkspaceId};
 use check::Panel;
 use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
-use remove::confirm_remove;
+use remove::{confirm_remove, Removal};
 use smithagents_client::remote::{Asked, DaemonLog, InstallKind};
 
 /// Key context of the page, for its key bindings (Escape closes it, see
@@ -204,7 +206,7 @@ pub fn runtime_menu_id(workspace: &WorkspaceId, key: &str) -> ElementId {
 }
 
 /// What the owner chose on the page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PageEvent {
     /// A card's `Open`, or `Back to it` on the open Workspace.
     Open(WorkspaceId),
@@ -272,6 +274,77 @@ pub enum PageEvent {
     /// the root reads the log of the daemon of the runtime the steps shown
     /// are of. The steps come back when that log's panel is closed.
     StepsLog,
+    /// The question's `Remove`, asked from a runtime's menu: `runtime`
+    /// leaves Workspace `workspace`.
+    RemoveRuntime {
+        workspace: WorkspaceId,
+        runtime: RuntimeRef,
+    },
+}
+
+/// The variant's name and the ids it holds, never a name, a place or a
+/// check's target: an event is logged, and what a person typed is not.
+impl fmt::Debug for PageEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageEvent::Open(id) => f.debug_tuple("Open").field(id).finish(),
+            PageEvent::Back => f.write_str("Back"),
+            PageEvent::Create { .. } => f.debug_struct("Create").finish_non_exhaustive(),
+            PageEvent::Rename { id, .. } => f
+                .debug_struct("Rename")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            PageEvent::EditRuntime {
+                workspace, runtime, ..
+            } => f
+                .debug_struct("EditRuntime")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish_non_exhaustive(),
+            PageEvent::Remove(id) => f.debug_tuple("Remove").field(id).finish(),
+            PageEvent::Check(CheckTarget::Listed { workspace, runtime }) => f
+                .debug_struct("Check")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+            PageEvent::Check(CheckTarget::New { .. }) => f.write_str("Check(New)"),
+            PageEvent::ClosePanel => f.write_str("ClosePanel"),
+            PageEvent::Ask {
+                workspace,
+                runtime,
+                kind,
+            } => f
+                .debug_struct("Ask")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .field("kind", kind)
+                .finish(),
+            PageEvent::Steps {
+                workspace,
+                runtime,
+                kind,
+                ..
+            } => f
+                .debug_struct("Steps")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .field("kind", kind)
+                .finish_non_exhaustive(),
+            PageEvent::TryAgain => f.write_str("TryAgain"),
+            PageEvent::CancelCopy => f.write_str("CancelCopy"),
+            PageEvent::ShowLog { workspace, runtime } => f
+                .debug_struct("ShowLog")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+            PageEvent::StepsLog => f.write_str("StepsLog"),
+            PageEvent::RemoveRuntime { workspace, runtime } => f
+                .debug_struct("RemoveRuntime")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+        }
+    }
 }
 
 /// What the page disables things by: whether an operation runs, the
@@ -287,6 +360,9 @@ pub struct Busy {
     /// that it holds it: it holds none as far as it knows, so it runs
     /// nothing that changes a machine either.
     pub unlocked: bool,
+    /// The listed runtime the check or the steps under way are of; `None`:
+    /// none runs, or it is the New form's check.
+    pub operation_of: Option<(WorkspaceId, RuntimeId)>,
 }
 
 /// The room kept around a part of the form scrolled into view.
@@ -463,10 +539,19 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// The question's `Remove`: the page says [`PageEvent::Remove`].
-    fn remove_confirmed(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
-        tracing::debug!(workspace = %id, "remove, from the start page");
-        cx.emit(PageEvent::Remove(id));
+    /// The question's `Remove`: the page says [`PageEvent::Remove`], or
+    /// [`PageEvent::RemoveRuntime`] for a runtime's question.
+    fn remove_confirmed(&mut self, removal: Removal, cx: &mut Context<Self>) {
+        match removal {
+            Removal::Workspace(id) => {
+                tracing::debug!(workspace = %id, "remove, from the start page");
+                cx.emit(PageEvent::Remove(id));
+            }
+            Removal::Runtime { workspace, runtime } => {
+                tracing::debug!(workspace = %workspace, "remove a runtime, from the start page");
+                cx.emit(PageEvent::RemoveRuntime { workspace, runtime });
+            }
+        }
     }
 
     /// What the root runs. Once nothing runs, the line that said why an
@@ -1046,7 +1131,14 @@ fn workspace_menu_items(
                     let (page, id, name, text) =
                         (page.clone(), id.clone(), name.clone(), text.clone());
                     window.defer(cx, move |window, cx| {
-                        confirm_remove(page, id, &name, text, window, cx)
+                        confirm_remove(
+                            page,
+                            Removal::Workspace(id),
+                            remove_title(&name),
+                            text,
+                            window,
+                            cx,
+                        )
                     });
                 }),
         );
@@ -1080,7 +1172,10 @@ fn runtime_menu_button(
 }
 
 /// `runtime`'s menu: the line that says why its item is disabled, when it
-/// is, then `Edit…` as [`RuntimeRowVm::menu`] has it. For a runtime on
+/// is, then `Edit…` and `Remove…` as [`RuntimeRowVm::menu`] has them
+/// (`Remove…` also disabled while the check or the steps under way are of
+/// this very runtime, under the line the daemon's items have; its question
+/// is [`confirm_remove`]'s). For a runtime on
 /// another machine, after a separator: while an operation runs
 /// (`busy.running`) the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
 /// it, which shows the check in the panel and gives it the focus once the
@@ -1116,16 +1211,43 @@ fn runtime_menu_items(
     let check_page = page.clone();
     let asks = (page.clone(), workspace.clone());
     if items.edit {
-        let (page, workspace) = (page.clone(), workspace.clone());
+        let (page, workspace, edited) = (page.clone(), workspace.clone(), runtime.clone());
         menu = menu.item(
             PopupMenuItem::new(EDIT_LABEL).on_click(move |_, window, cx| {
-                let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+                let (page, workspace, runtime) = (page.clone(), workspace.clone(), edited.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
                         page.open_edit_runtime(&workspace, &runtime, window, cx)
                     });
                 });
             }),
+        );
+    }
+    if let Some(enabled) = items.remove {
+        // Also while the check or the steps under way are of this very
+        // runtime: the daemon's items say why, under their line.
+        let operating = runtime.runtime.as_ref().is_some_and(|it| {
+            busy.operation_of
+                .as_ref()
+                .is_some_and(|(of, id)| *of == workspace && *id == it.id)
+        });
+        let (page, workspace) = (page.clone(), workspace.clone());
+        menu = menu.item(
+            PopupMenuItem::new(REMOVE_LABEL)
+                .disabled(!enabled || operating)
+                .on_click(move |_, window, cx| {
+                    let (page, workspace, runtime) =
+                        (page.clone(), workspace.clone(), runtime.clone());
+                    window.defer(cx, move |window, cx| {
+                        let (title, text) =
+                            (runtime.remove_title.clone(), runtime.remove_text.clone());
+                        let removal = Removal::Runtime {
+                            workspace,
+                            runtime: runtime.target.clone(),
+                        };
+                        confirm_remove(page, removal, title, text, window, cx)
+                    });
+                }),
         );
     }
     let Some((target, id)) = checked.filter(|_| items.daemon) else {

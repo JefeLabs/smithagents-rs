@@ -108,13 +108,13 @@ use crate::workspace_vm::{
     entry_shown_name, folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence,
     runtime_name_refused, runtime_name_to_store, runtime_shown_name, runtime_to_show,
     save_failed_text, shown_name_or_id, validate_name, validate_runtime_name, workspace_rows,
-    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, SHOW_ANOTHER_FIRST,
-    UNREADABLE_TEXT,
+    ADDRESS_INVALID, LAST_RUNTIME_TEXT, NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT,
+    OPEN_ANOTHER_FIRST, PORT_INVALID, SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place, Runtime,
-    RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
-    LIST_READ_ONLY_TEXT,
+    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
+    RemoveRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace,
+    WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
 };
 
 gpui_kit::actions!(
@@ -133,6 +133,10 @@ pub const KEY_CONTEXT: &str = "SmithAgentsApp";
 
 /// Why `local` is never removed: the row menu has no `Remove…` for it.
 const LOCAL_STAYS_TEXT: &str = "This Workspace is built in and cannot be removed.";
+/// Why the built-in Workspace's first runtime is never removed: no menu
+/// offers it, so a person reads this only if a caller asks.
+const BUILT_IN_RUNTIME_STAYS_TEXT: &str =
+    "The built-in Workspace's first runtime is this computer and cannot be removed.";
 /// Why a Workspace that is not in the list is neither renamed, edited nor
 /// removed.
 const NOT_LISTED_TEXT: &str = "That Workspace is no longer in the list.";
@@ -660,6 +664,12 @@ impl AppRoot {
                 }
             }
             PageEvent::StepsLog => self.steps_log(window, cx),
+            PageEvent::RemoveRuntime { workspace, runtime } => {
+                if let Err(text) = self.remove_runtime(workspace, runtime, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.remove_failed(text, cx));
+                }
+            }
         }
     }
 
@@ -948,6 +958,71 @@ impl AppRoot {
             return Err(NOT_LISTED_TEXT.to_owned());
         }
         tracing::info!(workspace = %id, "removing a Workspace from the list; its folder stays");
+        self.save_change(before, cx)
+    }
+
+    /// Takes `runtime` out of Workspace `workspace` and saves the list
+    /// through the store that loaded it; the page lists the Workspaces
+    /// again, and the open Workspace's card is given it anew. Only the list
+    /// changes: no daemon is stopped, no `ssh` runs, nothing on disk but
+    /// `app-workspaces.json` is touched (its folder, its daemon's home,
+    /// `app-state.json` and everything on another machine stay). Refused,
+    /// changing nothing:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - the runtime the shell shows, with [`SHOW_ANOTHER_FIRST`];
+    /// - while an operation of that very runtime runs, a check or steps,
+    ///   with `ONE_OPERATION_TEXT`;
+    /// - what the list refuses: no longer listed ([`NOT_LISTED_TEXT`],
+    ///   [`RUNTIME_NOT_LISTED_TEXT`]), the built-in Workspace's first
+    ///   runtime, the Workspace's last one ([`LAST_RUNTIME_TEXT`]), and a
+    ///   next one that cannot take the first place
+    ///   ([`NEXT_CANNOT_STAND_FIRST_TEXT`]).
+    ///
+    /// A save that fails puts the runtime back where it was and answers
+    /// [`save_failed_text`].
+    pub fn remove_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeRef,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %workspace, "not removing a runtime: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if self.list.get(workspace).is_none() {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        }
+        let refused = self.list.remove_refused(workspace, runtime);
+        match refused {
+            Some(RemoveRefused::NotListed) => return Err(RUNTIME_NOT_LISTED_TEXT.to_owned()),
+            Some(RemoveRefused::BuiltInFirst) => return Err(BUILT_IN_RUNTIME_STAYS_TEXT.to_owned()),
+            Some(RemoveRefused::Last) => return Err(LAST_RUNTIME_TEXT.to_owned()),
+            Some(RemoveRefused::NextCannotStandFirst) | None => {}
+        }
+        if let RuntimeRef::Id(id) = runtime {
+            if *workspace == self.open_id && *id == self.shown {
+                return Err(SHOW_ANOTHER_FIRST.to_owned());
+            }
+            if self.operation_is_of(workspace, id) {
+                return Err(crate::check_vm::ONE_OPERATION_TEXT.to_owned());
+            }
+        }
+        if refused == Some(RemoveRefused::NextCannotStandFirst) {
+            return Err(NEXT_CANNOT_STAND_FIRST_TEXT.to_owned());
+        }
+        let before = self.list.clone();
+        if self.list.remove_runtime(workspace, runtime).is_err() {
+            return Err(RUNTIME_NOT_LISTED_TEXT.to_owned());
+        }
+        match runtime {
+            RuntimeRef::Id(id) => tracing::info!(workspace = %workspace, runtime = %id,
+                "removing a runtime from the list; nothing else is touched"),
+            RuntimeRef::Place { .. } => tracing::info!(workspace = %workspace,
+                "removing a runtime from the list; nothing else is touched"),
+        }
         self.save_change(before, cx)
     }
 

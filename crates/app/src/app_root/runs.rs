@@ -577,7 +577,31 @@ impl AppRoot {
             held,
             runs_elsewhere: no_lock == Some(RUNS_ELSEWHERE_TEXT),
             unlocked: no_lock == Some(UNLOCKED_TEXT),
+            operation_of: self.operation_of(),
         }
+    }
+
+    /// The listed runtime the operation under way is of: its check, its
+    /// steps or the read of its daemon's log; `None` when none runs, or it is
+    /// the New form's check.
+    fn operation_of(&self) -> Option<(WorkspaceId, RuntimeId)> {
+        if let Some(run) = &self.runs.steps {
+            return Some((run.workspace.clone(), run.runtime.clone()));
+        }
+        if let Some(current) = &self.runs.current {
+            return current.of.listed.clone();
+        }
+        self.runs
+            .reading
+            .as_ref()
+            .map(|reading| (reading.workspace.clone(), reading.runtime.clone()))
+    }
+
+    /// Whether the check or the steps under way are of the listed runtime
+    /// `runtime` of `workspace`.
+    pub(super) fn operation_is_of(&self, workspace: &WorkspaceId, runtime: &RuntimeId) -> bool {
+        self.operation_of()
+            .is_some_and(|(of, id)| of == *workspace && id == *runtime)
     }
 
     /// What taking the app home's lock found, which `run` says once, as the
