@@ -112,6 +112,8 @@ pub struct ActionStarter {
     waiting: Option<Waiting>,
     /// The form on screen, kept until its dialog closes.
     form: Option<Entity<ActionForm>>,
+    /// A question was opened and may still be showing.
+    asking: bool,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     _observe: Subscription,
@@ -127,6 +129,7 @@ impl ActionStarter {
             state,
             waiting: None,
             form: None,
+            asking: false,
             _observe: observe,
         }
     }
@@ -162,6 +165,14 @@ impl ActionStarter {
             tracing::debug!("a start is already in flight");
             return;
         }
+        // A form or a question of this starter is open: a second press asks
+        // nothing more. The question has no close hook, so a dialog still
+        // showing is what says it is open.
+        if self.form.is_some() || (self.asking && window.has_active_dialog(cx)) {
+            tracing::debug!("a form or a question is already open");
+            return;
+        }
+        self.asking = false;
         let connected = {
             let state = self.state.read(cx);
             state.tool_commands().is_some() && state.model().connection() == Connection::Connected
@@ -333,6 +344,7 @@ impl ActionStarter {
             confirm: RUN_LABEL.into(),
             confirm_ignores_enter: true,
         };
+        self.asking = true;
         let starter = cx.entity().downgrade();
         question::ask(
             asked,

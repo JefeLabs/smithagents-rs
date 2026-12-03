@@ -561,6 +561,24 @@ fn a_start_with_no_answer_disables_the_forms_button(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_second_press_while_the_form_is_open_opens_no_second_form(cx: &mut TestAppContext) {
+    let opened = issue_shown(cx);
+    let window = opened.window;
+    // Two presses before the form's first frame.
+    with_window(cx, window, |window, cx| {
+        window.click(record_action_id("comment"), cx);
+        window.click(record_action_id("comment"), cx);
+    });
+    frame(cx, window);
+    press(cx, window, "escape");
+    assert!(
+        !drawn(cx, window, ACTION_FORM_ID),
+        "one Escape closes the only form"
+    );
+    assert!(opened.tools.sent().is_empty());
+}
+
+#[gpui_kit::test]
 fn a_click_outside_the_form_keeps_it(cx: &mut TestAppContext) {
     let opened = issue_shown(cx);
     let window = opened.window;

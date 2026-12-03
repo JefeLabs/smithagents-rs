@@ -381,6 +381,27 @@ fn an_open_run_of_the_action_opens_its_sheet_and_starts_nothing(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_second_press_while_the_question_is_open_asks_nothing_more(cx: &mut TestAppContext) {
+    let opened = effort_shown(cx);
+    let window = opened.window;
+    // Two presses before the question's first frame.
+    with_window(cx, window, |window, cx| {
+        window.click(record_action_id("finish"), cx);
+        window.click(record_action_id("finish"), cx);
+    });
+    frame(cx, window);
+    click(cx, window, LOCAL_QUESTION_CANCEL_ID);
+    assert!(
+        !dialog_open(cx, window),
+        "one Cancel closes the only question"
+    );
+    assert!(opened.tools.sent().is_empty());
+    // Once it is closed, the button asks again.
+    click(cx, window, record_action_id("finish"));
+    assert!(dialog_open(cx, window));
+}
+
+#[gpui_kit::test]
 fn a_local_action_asks_first_and_cancel_starts_nothing(cx: &mut TestAppContext) {
     let opened = effort_shown(cx);
     let window = opened.window;
