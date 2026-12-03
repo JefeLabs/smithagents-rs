@@ -137,7 +137,7 @@ fn run_failure(plugin: &Managed, e: &CommandRunError) -> CommandFailure {
 /// urls, versions, every string in `fields` (keys too) at any depth, the
 /// ids of `deletes` and `next_cursor`. The host masked the output's bytes
 /// already, but a JSON writer may have escaped a secret there (`\/` for
-/// `/`, `é` for `é`), which only the parsed strings show as it is, as
+/// `/`, `é` for `\u00e9`), which only the parsed strings show as it is, as
 /// the action runner's `message_of` does. A page that is not valid any more
 /// (two ids that only a secret told apart are one now) is refused.
 fn masked_page(

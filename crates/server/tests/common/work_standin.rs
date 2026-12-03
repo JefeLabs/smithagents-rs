@@ -14,7 +14,7 @@ use smithagents_plugin_host::CommandFinder;
 use tempfile::TempDir;
 
 /// A made-up secret holding the two characters a JSON writer may escape (`/`
-/// as `\/`, `é` as `é`).
+/// as `\/`, `é` as `\u00e9`).
 pub const WORK_TOKEN: &str = "w0rk/5ecret-pagé-value";
 
 /// The script. `{dir}` is the stand-in's folder. `--version` answers the

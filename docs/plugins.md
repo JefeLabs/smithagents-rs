@@ -3059,7 +3059,7 @@ never through a shell:
   not finish in time` and the group is killed. Standard error is discarded:
   never read, stored or logged.
 - Each of the command's secrets of 8 bytes or more that it prints, as printed
-  or JSON-escaped (`\/` for `/`, `é` for `é`), is `[secret]` in what is
+  or JSON-escaped (`\/` for `/`, `é` for `\u00e9`), is `[secret]` in what is
   stored: the host masks the raw output, and the daemon masks every string of
   the parsed page again (ids, titles, urls, versions, every string in
   `fields`, `next_cursor`), because a JSON writer may have escaped a secret
