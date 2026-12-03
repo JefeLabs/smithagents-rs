@@ -341,6 +341,26 @@ async fn agy_and_codex_are_unsupported_and_never_run() {
 }
 
 #[tokio::test]
+async fn a_program_refused_under_the_guard_says_no_check_time() {
+    // agy and Codex are refused as unsupported, and under the guard nothing
+    // of theirs is looked up: no check time either, as for Claude Code.
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let finder = CommandFinder::new(vec![bin.path().into()])
+        .never_looked_up("agy")
+        .never_looked_up("codex");
+    let m = manager(finder).await;
+    m.list().await; // a plugin list holds an answer for each plugin
+    let service = ProgramService::new(m);
+    let status = checked(&service, bin.path()).await;
+    for program in &status.programs[1..] {
+        assert_eq!(program.state, ProgramState::Unsupported);
+        assert!(program.checked_at.is_none(), "{program:?}");
+    }
+    assert!(status.programs[0].checked_at.is_some());
+}
+
+#[tokio::test]
 async fn under_the_guard_nothing_is_looked_up_or_run() {
     const GUARD: &str = "Claude Code does not run here: this daemon was started with SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that variable for everything cargo runs). Start it with SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code.";
     // The built-in provider: its sentence, and nothing run. No assertion on the log here.
@@ -617,14 +637,21 @@ async fn a_turn_that_finds_no_file_fails_at_once_and_the_program_is_checked_agai
     programs.connect(service.clone());
     std::fs::remove_file(&claude).unwrap();
     let cwd = TempDir::new().unwrap();
-    // Two turns at once: both fail at once, and one re-check follows.
+    // Two turns at once: both fail at once, and one re-check follows. The
+    // first finds no file (`Spawn`); the second reads the answer either
+    // before the first one's re-check forgets it (`Spawn` too) or after
+    // (`ProgramUnavailable`, the answer then missing): both are allowed,
+    // whichever the schedule gives.
     let (a, b) = tokio::join!(
         programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
         programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
     );
     for result in [a, b] {
         assert!(
-            matches!(result, Err(HarnessError::Spawn(_))),
+            matches!(
+                result,
+                Err(HarnessError::Spawn(_) | HarnessError::ProgramUnavailable { .. })
+            ),
             "{:?}",
             result.err()
         );
