@@ -35,7 +35,7 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 
 use crate::action_runs::NewsKind;
 use crate::action_runs_vm::{
-    action_label, more_done_text, more_done_title, notice, MAX_DONE_NOTICES,
+    action_label, handed_over_text, more_done_text, more_done_title, notice, MAX_DONE_NOTICES,
 };
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
@@ -190,6 +190,10 @@ impl ActionRunsWatch {
             if !runs.known() {
                 return;
             }
+            // A batch of which the model holds no run any more is forgotten,
+            // so the counts stay as many as the batches held.
+            self.done_told
+                .retain(|batch, _| !runs.batch(*batch).is_empty());
             let fresh: Vec<_> = runs
                 .news()
                 .iter()
@@ -229,7 +233,7 @@ impl ActionRunsWatch {
                 title: shown.title,
                 text: shown.text,
                 error: shown.error,
-                stays: crate::action_runs_vm::handed_over_text(run).is_some(),
+                stays: handed_over_text(run).is_some(),
             });
         }
         for push in pushes {

@@ -274,6 +274,74 @@ fn a_reconnect_tells_of_a_run_that_ended_while_the_link_was_down(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn news_waits_until_the_runs_are_known(cx: &mut TestAppContext) {
+    let opened = open_with_runs(cx, Vec::new(), vec![running(approved(proposed(1, "i-1")))]);
+    let ended = done(
+        running(approved(proposed(1, "i-1"))),
+        Some("Commented on #7"),
+    );
+    // The run ends and the runs are dropped before the window hears of
+    // either: the news is made, but the model does not know its runs.
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(event(1, ended.clone()), cx);
+        state.dispatch(Action::ActionRunsUnknown, cx);
+    });
+    frame(cx, opened.window);
+    assert_eq!(
+        notifications(cx, &opened),
+        0,
+        "nothing is told while unknown"
+    );
+    // The runs are read again: the news is told, once.
+    let load = Action::ActionRunsLoaded {
+        newest: vec![ended],
+        awaiting: Vec::new(),
+    };
+    dispatch(cx, &opened, load.clone());
+    assert_eq!(
+        text(cx, opened.window, run_notice_id(run_id(1))).as_deref(),
+        Some("Issue i-1: Commented on #7")
+    );
+    dispatch(cx, &opened, load);
+    assert_eq!(notifications(cx, &opened), 1);
+}
+
+#[gpui_kit::test]
+fn a_later_notice_of_a_run_replaces_the_earlier_and_one_that_does_not_stay_hides(
+    cx: &mut TestAppContext,
+) {
+    let opened = open_with_runs(cx, Vec::new(), vec![approved(proposed(2, "i-2"))]);
+    let conflict = conflict_awaiting(approved(proposed(2, "i-2")));
+    dispatch(cx, &opened, event(1, conflict.clone()));
+    assert_eq!(
+        text(cx, opened.window, run_notice_id(run_id(2))).as_deref(),
+        Some("Issue i-2: the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+    );
+    dispatch(
+        cx,
+        &opened,
+        event(
+            2,
+            cancelled(conflict, Some("the proposal was not decided in 24 hours")),
+        ),
+    );
+    assert_eq!(
+        text(cx, opened.window, run_notice_id(run_id(2))).as_deref(),
+        Some("Issue i-2: the proposal was not decided in 24 hours")
+    );
+    assert_eq!(
+        notifications(cx, &opened),
+        1,
+        "the later replaced the earlier"
+    );
+    // It does not say to look first, so it hides by itself.
+    cx.executor().advance_clock(Duration::from_secs(60));
+    frame(cx, opened.window);
+    assert!(!drawn(cx, opened.window, run_notice_id(run_id(2))));
+    assert_eq!(notifications(cx, &opened), 0);
+}
+
+#[gpui_kit::test]
 fn a_runs_notice_and_a_starts_notice_do_not_replace_each_other(cx: &mut TestAppContext) {
     let opened = open_with_runs(cx, Vec::new(), vec![running(approved(proposed(1, "i-1")))]);
     let status = github_with_actions();
