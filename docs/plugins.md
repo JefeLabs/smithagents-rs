@@ -834,8 +834,8 @@ open = proposed, running, or conflict that awaits a decision
   ([an action's command](#commands)). A local action's run is proposed and
   approved in the same moment, since pressing it is the decision; only a
   command line is ever approved so, never requests. The app asks before it
-  starts one ([in the app](#in-the-app)); the API does not. Before each record's
-  plan the plugin is asked about again, as a sync asks between pages: once
+  starts one ([in the app](#in-the-app)); the API does not. Before each
+  record's plan the plugin is asked about again, as a sync asks between pages: once
   it was turned off or stopped, the plugin is called no further, and each
   record not yet planned is a run that `failed` with why (`the plugin was
   turned off before the run started; nothing was sent`, `the plugin
@@ -1208,9 +1208,9 @@ What the desktop app shows of a plugin comes from the daemon on the open
 Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools`, the items and
 values routes and, for actions, the run routes: a start, `GET
 /v1/action-runs`, `GET /v1/action-runs/{id}`, and the approve and cancel
-routes of a run and of a batch). Nothing of it is drawn in another Workspace: switching Workspaces
-drops the tools, their records, the bottom pane's tool and the selected
-record with the shell that showed them.
+routes of a run and of a batch). Nothing of it is drawn in another
+Workspace: switching Workspaces drops the tools, their records, the bottom
+pane's tool and the selected record with the shell that showed them.
 
 The runs the app lists, counts and decides are those of the daemon on the
 open Workspace's runtime, and only those: a run belongs to the daemon that
@@ -1410,8 +1410,14 @@ manifest's order. Buttons wrap onto more lines; there is no menu for the
 ones that do not fit. Each button is labelled by the plugin's own label, as
 one line of at most 128 characters (the action's id when nothing is left),
 and every label ends in `…`, since each opens something first: a sheet, a
-form or a question. While a start waits for its answer, every action's
-button is disabled, and a press acts only on what its button was drawn for.
+form or a question. Each view has its own starter (the Record panel, and
+each tool's toolbar and selection bar): while one of its starts waits for
+its answer, that view's action buttons are disabled, and while its form or
+question is open a second press asks nothing more. A press acts only on
+what its button was drawn for. Enter on a toolbar's or a record's action
+button presses it, as a click does: it opens a form or a question, or starts
+a run the daemon plans, and nothing is sent before the approval sheet's
+Approve.
 
 A remote action's press starts a plan and changes nothing: the daemon
 proposes, and the approval sheet opens on the run it proposed (on the batch,
@@ -1465,7 +1471,7 @@ pressed:
 | --- | --- | --- |
 | `text` | a one-line box, or a box that grows with its text when `multiline` | the text as typed; the key is left out when the box is empty |
 | `text` with `options_from` | a menu of the first 200 records of that resource of the plugin, by title | the chosen record's id; left out when none |
-| `number` | a one-line box | an integer, else a finite number, of the text trimmed; `<label> must be a number.` otherwise; left out when empty |
+| `number` | a one-line box | an integer, else a finite number, of the text trimmed; `<label> must be a number.` otherwise, and `<label> is too large a whole number to send.` for digits past what an integer holds (64 bits), never rounded; left out when empty |
 | `bool` | a checkbox | always `true` or `false` |
 | `datetime`, `link` | a one-line box | the text as typed, for the daemon to judge; left out when empty |
 | `tags` | a one-line box of tags separated by `,` | an array of the tags trimmed, the empty ones dropped; left out when none |
@@ -1526,12 +1532,17 @@ secrets' keys, and the sheet draws those two and nothing else. It never
 shows what was typed into a form after it was sent: a run's inputs are not
 read back.
 
-Above the plans, `Nothing has been sent. Approve sends the requests below
-exactly as planned, each with the credential it names.` says what Approve
+While a run awaits a decision and its plan has not changed, a line above
+the plans, `Nothing has been sent. Approve sends the requests below
+exactly as planned, each with the credential it names.`, says what Approve
 does (`Nothing has been run. Approve runs the command below exactly as
-shown.` for a command). **Approve is offered only for a plan the app drew
-whole and as it is sent.** A body cut at 8 KiB keeps Approve: its whole
-size is said, and the digest binds every byte. A request the daemon flags
+shown.` for a command); a plan that is not drawn whole or as it is sent is
+said there instead, and a plan that changed says so (below). Approve is
+also off while the app is offline, while a command waits, and while the
+sheet is unsure of its runs (below). **Approve is offered only for a plan
+the app drew whole and as it is sent**, and in a batch one plan that is not
+loses Approve for all of the batch's runs. A body cut at 8 KiB keeps
+Approve: its whole size is said, and the digest binds every byte. A request the daemon flags
 `hidden_characters` (what is shown of a header, a body or an argument is not
 what is sent) says `Part of this request cannot be shown as it is sent: a
 hidden character, trimmed or cut text, or bytes that are not text. What is
@@ -1588,7 +1599,11 @@ not answer in time. Look at the status here or in Changes.`) and nothing is
 approved by itself. When the run cannot be read again after that, the sheet
 says `The run could not be read again, so nothing can be approved here. Open
 it from Changes once it is listed.` and offers no Approve until a newer copy
-of each run it was unsure of arrives. A refusal, or a missing answer, that
+of each run it was unsure of arrives; it says the same when the runs are not
+known any more and a copy it drew still awaited a decision. The sheet's
+doubt lasts only while it is open: a sheet opened again does not remember
+it, and the daemon refuses an approval of a run that no longer awaits a
+decision or whose plan changed. A refusal, or a missing answer, that
 comes after the sheet was closed is a notification, `<label>: <record>` over
 that sentence, so it is never lost.
 
@@ -1640,7 +1655,12 @@ refused or gets no answer, Changes drops what it held and says `The runs
 could not be read: <reason>` with `Try again`, which reads the two listings
 again and starts no run. With none, `No runs yet.` `Show older` reads the
 next page of 50 after the last run the listings reached, until a page comes
-back empty. The runs listed follow the daemon's events, and a reconnect
+back empty; a page that is refused or gets no answer says `The runs could
+not be read: <reason>` under the rows, which stay, and `Show older` is
+pressed again to try it. At each connect the listings replace what was
+awaiting: a run held as awaiting a decision that is in neither listing ended
+while the app did not know, and is no longer shown (one proposed after the
+newest listing's newest run stays). The runs listed follow the daemon's events, and a reconnect
 reads the two listings again. Changes has no filter and no sort. It is not
 saved as the bottom pane's tool: `app-layout.json` keeps whether the pane is
 open, so an app quit with Changes shown opens, at the next launch, the pane's
@@ -1651,7 +1671,9 @@ notifications, never in the operating system's. One tells that a run the app
 knew as open has ended, titled `<label> is done`, `<label> failed`, `<label>
 was refused`, `<label> met a conflict` or `<label> was cancelled`, and one
 that a run's plan changed after its approval, titled `<label>: the plan
-changed`; the text is `<record>: <what the run says>`. A cancel the person
+changed`; the text is `<record>: <what the run says>`, so a notification
+shows a record's title in the window, which is the owner's own data on
+their own screen; the log never holds it. A cancel the person
 pressed (no error from the daemon) tells nothing, and a newly proposed run
 tells nothing: the app's own opens its sheet, and any other shows as the dot
 on Changes. What was read at connect is told to nobody, a reconnect tells
@@ -1663,11 +1685,13 @@ closed; the others hide by themselves. A notification never approves, and
 offers no button for it.
 
 **The app's log.** The app's log holds a run's id, its batch's, its plugin's
-and its action's id, a run's state, a count, and a refusal's status and
-code; it never holds a credential, a record's title or id, a value typed
-into a form, a plan's summary, detail, path, header, body or argument, an
-outcome's message or a run's error, a plugin's label or name, a runtime's
-or a Workspace's name, a destination or a folder.
+and its action's id, a run's state, a count, and a failure's kind: a
+refusal's status and code, or a fixed sentence (the request timed out, the
+connection could not be made), never the text the error carries; it never
+holds a credential, a record's title or id, a value typed into a form, a
+plan's summary, detail, path, header, body or argument, an outcome's message
+or a run's error, a plugin's label or name, a runtime's or a Workspace's
+name, a destination or a folder.
 
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
 chip, a filter's text and a title are drawn on one line, with each
