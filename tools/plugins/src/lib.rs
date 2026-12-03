@@ -51,6 +51,10 @@ pub enum PackError {
     Build { status: String, stderr: String },
     #[error("plugin {id}: the packed manifest is invalid: {source}")]
     Manifest { id: String, source: ManifestError },
+    #[error("plugin {id} has no code, so its manifest must be its own plugin.toml")]
+    NoManifestOfItsOwn { id: String },
+    #[error("plugin {id} has no code, so its manifest must not name an entry file")]
+    EntryWithoutCode { id: String },
 }
 
 /// Held by a pack of this process from before its first `cargo build` until
@@ -327,15 +331,20 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
                 ),
                 _ => (Some(library_file(spec.lib)), build_dir(&root), LIBRARY_MODE),
             };
-            let manifest = manifest_text(spec, entry.as_deref());
+            let manifest = manifest_text(spec, entry.as_deref())?;
             let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
                 id: spec.id.to_string(),
                 source,
             })?;
             if parsed.entry != entry {
-                return Err(PackError::Manifest {
-                    id: spec.id.to_string(),
-                    source: ManifestError::BadEntry(entry.unwrap_or_default()),
+                return Err(match entry {
+                    Some(entry) => PackError::Manifest {
+                        id: spec.id.to_string(),
+                        source: ManifestError::BadEntry(entry),
+                    },
+                    None => PackError::EntryWithoutCode {
+                        id: spec.id.to_string(),
+                    },
                 });
             }
             let bytes = match &entry {
@@ -475,16 +484,16 @@ pub fn pack_library(crate_dir: &Path, lib: &str, out_dir: &Path) -> Result<PathB
 
 /// The manifest a plugin packs: `entry` is the file built for it, or none
 /// for a plugin with no code, whose source file is packed as it is.
-fn manifest_text(spec: &Spec, entry: Option<&str>) -> String {
+fn manifest_text(spec: &Spec, entry: Option<&str>) -> Result<String, PackError> {
     let Some(entry) = entry else {
         return match spec.manifest {
-            ManifestSource::Source(text) => text.to_string(),
-            ManifestSource::Generated(_) => {
-                unreachable!("a plugin with no code has a manifest of its own")
-            }
+            ManifestSource::Source(text) => Ok(text.to_string()),
+            ManifestSource::Generated(_) => Err(PackError::NoManifestOfItsOwn {
+                id: spec.id.to_string(),
+            }),
         };
     };
-    match spec.manifest {
+    Ok(match spec.manifest {
         ManifestSource::Generated(body) => format!(
             "id = \"{id}\"\nname = \"{name}\"\nversion = \"{version}\"\ncontract = {CONTRACT_VERSION}\nhost = \"{host}\"\nentry = \"{entry}\"\n{body}",
             id = spec.id,
@@ -494,7 +503,7 @@ fn manifest_text(spec: &Spec, entry: Option<&str>) -> String {
             body = body.concat(),
         ),
         ManifestSource::Source(text) => with_entry(text, entry),
-    }
+    })
 }
 
 /// `text` with its top-level `entry = ...` line naming `entry`. The line is
@@ -667,6 +676,58 @@ fn io_at(path: &Path) -> impl Fn(io::Error) -> PackError + '_ {
     move |source| PackError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod no_code_tests {
+    use super::*;
+
+    const NO_CODE: Spec = Spec {
+        id: "nocode",
+        name: "No code",
+        dir: "tools/plugins/tests/fixtures/iconic",
+        package: "",
+        lib: "",
+        host: HostMode::Command,
+        manifest: ManifestSource::Generated(&[]),
+        fixture: true,
+    };
+
+    fn opts(out: &Path) -> PackOptions {
+        PackOptions {
+            release: true,
+            out_dir: out.to_path_buf(),
+            fixtures: true,
+        }
+    }
+
+    #[test]
+    fn a_plugin_with_no_code_and_no_manifest_of_its_own_is_refused_with_a_sentence() {
+        let out = tempfile::tempdir().unwrap();
+        let err = pack_specs(&opts(out.path()), &[&NO_CODE]).unwrap_err();
+        assert!(matches!(&err, PackError::NoManifestOfItsOwn { id } if id == "nocode"));
+        assert_eq!(
+            err.to_string(),
+            "plugin nocode has no code, so its manifest must be its own plugin.toml"
+        );
+    }
+
+    #[test]
+    fn a_source_manifest_that_names_an_entry_for_a_plugin_with_no_code_says_so() {
+        const NAMES_AN_ENTRY: Spec = Spec {
+            manifest: ManifestSource::Source(
+                "id = \"nocode\"\nname = \"No code\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"wasm\"\nentry = \"nocode.wasm\"\n",
+            ),
+            ..NO_CODE
+        };
+        let out = tempfile::tempdir().unwrap();
+        let err = pack_specs(&opts(out.path()), &[&NAMES_AN_ENTRY]).unwrap_err();
+        assert!(matches!(&err, PackError::EntryWithoutCode { id } if id == "nocode"));
+        assert_eq!(
+            err.to_string(),
+            "plugin nocode has no code, so its manifest must not name an entry file"
+        );
     }
 }
 
