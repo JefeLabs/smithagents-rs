@@ -1355,11 +1355,19 @@ impl Remote for GatedChecks {
         self.inner.log()
     }
 
-    fn check_machine(
-        &self,
-    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::MachineCheck, RemoteError>>
+    fn check_machine<'a>(
+        &'a self,
+        connected: &'a (dyn Fn() + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Result<smithagents_client::remote::MachineCheck, RemoteError>>
     {
-        self.inner.check_machine()
+        self.inner.check_machine(connected)
+    }
+
+    fn ask_running<'a>(
+        &'a self,
+        info: &'a DaemonInfo,
+    ) -> futures::future::BoxFuture<'a, Result<DaemonVersion, RemoteError>> {
+        self.inner.ask_running(info)
     }
 }
 
@@ -1691,4 +1699,177 @@ async fn a_connect_dropped_while_a_forward_is_not_ready_leaves_no_ssh() {
     let hanging = fake.ssh().hang_pid().unwrap();
     until_gone("the forward that never became ready", hanging).await;
     until_gone("the forward the connector held", first).await;
+}
+
+/// The lockfile of the daemon `remote` starts on `fake`, the start asked
+/// again while the daemon is still starting, a minute at most.
+async fn started(remote: &SshRemote, fake: &FakeRemote) -> DaemonInfo {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match within("the start", remote.start()).await {
+            Ok(info) => return info,
+            Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!(
+                "the start failed: {e:?}; daemon log:\n{}",
+                fake.log(&fake.daemon_home())
+            ),
+        }
+    }
+}
+
+/// No port-forward `fake-ssh` ran is left: no `ssh -N` running, no forward's
+/// folder.
+async fn no_forward_left(fake: &FakeRemote) {
+    for (n, call) in fake.ssh().calls().iter().enumerate() {
+        if !call.iter().any(|a| a == "-N") {
+            continue;
+        }
+        if let Some(pid) = fake.ssh().pid(n) {
+            until_gone("a forward's ssh", pid).await;
+        }
+        let at = call.iter().position(|a| a == "-L").expect("a forward's -L");
+        let (socket, _) = call[at + 1]
+            .split_once(":127.0.0.1:")
+            .expect("<socket>:127.0.0.1:<port>");
+        let folder = std::path::Path::new(socket).parent().unwrap();
+        until("a forward's folder to go", || !folder.exists()).await;
+    }
+}
+
+/// A daemon that runs there is asked what it is over a path of its own
+/// (`Remote::ask_running`): pinned HTTPS where the runtime has HTTPS and the
+/// daemon listens (no SSH at all, the address being given), else a
+/// port-forward of its own. It answers its version and runs on with the
+/// same lockfile, and nothing of the question is left. Another pid at that
+/// port is no answer; a caller that gives up while the forward is not ready
+/// leaves no `ssh` running.
+#[tokio::test]
+async fn a_running_daemon_is_asked_what_it_is_over_a_path_of_its_own() {
+    for https in [https_on(0), None] {
+        let fake = FakeRemote::new();
+        let remote = SshRemote::new(fake.config(https));
+        let info = started(&remote, &fake).await;
+        assert_eq!(info.tls.is_some(), https.is_some(), "{https:?}");
+        let before = fake.ssh().calls().len();
+        assert_eq!(
+            within("the question", remote.ask_running(&info)).await,
+            Ok(DaemonVersion::this_build())
+        );
+        let calls = fake.ssh().calls();
+        let forwards = calls[before..]
+            .iter()
+            .filter(|call| call.iter().any(|a| a == "-N"))
+            .count();
+        let expected = if https.is_some() { (0, 0) } else { (1, 1) };
+        assert_eq!((calls.len() - before, forwards), expected, "{https:?}");
+        assert!(pid_alive(info.pid));
+        assert_eq!(
+            read_lockfile(&fake.daemon_home()).unwrap(),
+            Some(info.clone())
+        );
+        no_forward_left(&fake).await;
+
+        let other = DaemonInfo {
+            pid: info.pid + 1,
+            ..info.clone()
+        };
+        assert_eq!(
+            within("the question", remote.ask_running(&other)).await,
+            Err(RemoteError::NotAnswering { in_a_row: 1 })
+        );
+        assert!(pid_alive(info.pid));
+        no_forward_left(&fake).await;
+
+        // Given up while its forward is not ready: that `ssh` is ended.
+        if https.is_none() {
+            fake.ssh().hang();
+            tokio::select! {
+                answer = remote.ask_running(&info) => panic!("the question ended: {answer:?}"),
+                () = until("the forward that hangs", || fake.ssh().hang_pid().is_some()) => {}
+            }
+            until_gone(
+                "the forward the question gave up",
+                fake.ssh().hang_pid().unwrap(),
+            )
+            .await;
+            no_forward_left(&fake).await;
+        }
+    }
+}
+
+/// A connection to the relay at `port` is closed at once: `server` is
+/// reached no more.
+async fn carries_nothing(port: u16, server: &HealthServer) {
+    let before = server.requests();
+    let page = Client::new(&DaemonInfo {
+        port,
+        ..server.lockfile(4242)
+    });
+    let answer = within("a request through the relay", page.health()).await;
+    assert!(answer.is_err(), "the relay carried a request");
+    assert_eq!(server.requests(), before);
+}
+
+/// A question (`Connector::ask`) keeps nothing, whatever its ending:
+/// answered, answered by another pid, or given up half way by its caller.
+/// The relay then carries nothing and no forward is held. A version other
+/// than this app's is said as it is, never refused; nothing is checked over
+/// SSH. Dropped, the Connector lets go of its relay's port.
+#[tokio::test]
+async fn a_question_leaves_no_forward_and_no_relay_port() {
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let remote = forward_remote(&server.lockfile(4242));
+    let mut c = connector(&remote).await;
+    let relay = c.relay_port();
+
+    assert_eq!(
+        within("the question", c.ask(&server.lockfile(4242))).await,
+        Ok(DaemonVersion::this_build())
+    );
+    assert_eq!(remote.open_forwards(), 0);
+    carries_nothing(relay, &server).await;
+
+    let older = DaemonVersion {
+        protocol: PROTOCOL - 1,
+        ..DaemonVersion::this_build()
+    };
+    server.healthy(4242, &older);
+    assert_eq!(
+        within("the question", c.ask(&server.lockfile(4242))).await,
+        Ok(older)
+    );
+    assert_eq!(remote.open_forwards(), 0);
+
+    assert_eq!(
+        within("the question", c.ask(&server.lockfile(4243))).await,
+        Err(RemoteError::NotAnswering { in_a_row: 1 })
+    );
+    assert_eq!(remote.open_forwards(), 0);
+    carries_nothing(relay, &server).await;
+
+    // Given up while its health waits on a forward that answers nothing.
+    remote.silence_forwards(true);
+    let lockfile = server.lockfile(4242);
+    tokio::select! {
+        answer = c.ask(&lockfile) => panic!("the question ended: {answer:?}"),
+        () = until("the question's forward", || remote.open_forwards() == 1) => {}
+    }
+    assert_eq!(remote.open_forwards(), 0);
+    remote.silence_forwards(false);
+    carries_nothing(relay, &server).await;
+    assert_eq!(remote.times(Asked::Check), 0);
+
+    drop(c);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tokio::net::TcpStream::connect(("127.0.0.1", relay))
+        .await
+        .is_ok()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the relay's port is held after its Connector went"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

@@ -16,7 +16,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::root::{offline_shells, open_root, recording_engine};
+use common::root::{no_remote, offline_shells, open_root, recording_engine};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -109,6 +109,7 @@ fn the_guard_acts_when_the_shell_takes_the_focus_not_when_the_app_is_left(cx: &m
             tab_host: Some(tab_host),
             shells,
             list_read_only: false,
+            remote: no_remote(home.path()),
         },
     );
     activate(cx, window);

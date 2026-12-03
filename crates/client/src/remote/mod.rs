@@ -13,8 +13,9 @@
 //! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
 //! [`Remote::copy`] a [`Bundle`] there, [`Remote::activate`] the copy,
 //! [`Remote::stop`] the daemon and read the end of its [`Remote::log`]
-//! ([`DaemonLog`]); and [`Remote::check_machine`], what the machine, the
-//! tools on it and a connection of its own say ([`MachineCheck`]).
+//! ([`DaemonLog`]); [`Remote::check_machine`], what the machine, the
+//! tools on it and a connection of its own say ([`MachineCheck`]); and
+//! [`Remote::ask_running`], what a daemon that runs there says it is.
 //! [`SshRemote`] does it with [`CHECK_SCRIPT`], [`START_SCRIPT`],
 //! [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`], [`LOG_SCRIPT`],
 //! [`MACHINE_SCRIPT`], [`TOOLS_SCRIPT`] and [`OWN_CONNECTION_SCRIPT`].
@@ -71,11 +72,13 @@ pub use config::{
 };
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
-pub use install::{install_stops, run_install, InstallEvent, InstallKind, Step, StepNote};
-pub use machine::{
-    parse_machine, parse_tools, BinFolder, Machine, MachineCheck, Tool, ToolFound, Tools,
+pub use install::{
+    install_stops, run_install, Asked, InstallEvent, InstallKind, Step, StepNote, Unanswered,
 };
-pub use ops::{DaemonLog, Remote, SshRemote};
+pub use machine::{
+    parse_machine, parse_tools, BinFolder, BinOthers, Machine, MachineCheck, Tool, ToolFound, Tools,
+};
+pub use ops::{DaemonLog, Remote, SshRemote, FINDER_FIXED_DIRS};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
 pub use scripts::{

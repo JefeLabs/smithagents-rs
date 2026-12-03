@@ -113,10 +113,43 @@ pub enum RemoteError {
     NoRoom { free: u64, needed: u64 },
     /// The daemon's folder there has a `bin` that is not SmithAgents' own
     /// ([`super::BinFolder::NotOurs`]: a folder holding other files, a
-    /// link, a file), which a copy and an activation would replace: no
-    /// install goes there.
+    /// link, a file, a folder with something mounted at it or below it),
+    /// which a copy and an activation would replace: no install goes there.
+    /// A real folder that could be listed, has nothing mounted in it and
+    /// holds the daemon's program as a plain file is
+    /// [`RemoteError::StrayInBin`] instead ([`super::Machine::bin_refusal`]).
     #[error("the daemon's folder there has a bin folder that is not SmithAgents' own")]
     ForeignBin,
+    /// The daemon's own `bin` there also holds entries that are not SmithAgents' own: `names` (up to
+    /// five, cleaned and cut) of `count` in all. Nothing is removed for the owner (decision 95). Not
+    /// retried; the `Display` names none of them.
+    #[error("the daemon's bin folder there holds entries that are not SmithAgents' own")]
+    StrayInBin { names: Vec<String>, count: u64 },
+    /// What is mounted in the daemon's folder there cannot be told: neither its mount table,
+    /// nor `df`, nor `stat` there can say it (the machine check's `mounts=unknown`, read as
+    /// [`super::Machine::mounts_known`]). The copy and the activation would then read every
+    /// folder they meet there as not SmithAgents' own, so no copy is sent. Not retried; the
+    /// `Display` names no folder.
+    #[error("what is mounted in the daemon's folder there cannot be told")]
+    CannotTellMounts,
+    /// An install found a daemon running whose program file there is missing or cannot be used:
+    /// an install stops no daemon. Not retried.
+    #[error("a daemon runs there whose program is missing or cannot be used")]
+    RunsWithoutProgram,
+    /// A daemon runs there and did not answer what it is, and the run would have stopped it. Not
+    /// retried.
+    #[error("the daemon there did not answer")]
+    DidNotAnswer,
+    /// The relay that carries a question to the daemon there could not be opened on this
+    /// computer (its loopback listener): nothing was asked there. Not retried; the `Display`
+    /// names no port and no path.
+    #[error("the relay on this computer could not be opened")]
+    NoLocalRelay,
+    /// A daemon runs there, and the owner's question said that nothing ran there
+    /// ([`super::Asked::nothing_runs`]): the run ended at the check, before that daemon was
+    /// asked anything and before anything was copied or stopped. Not retried.
+    #[error("a daemon runs there")]
+    RunsThere,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -327,6 +360,15 @@ mod tests {
                 needed: 148_000_000,
             },
             RemoteError::ForeignBin,
+            RemoteError::StrayInBin {
+                names: vec![".DS_Store".into()],
+                count: 1,
+            },
+            RemoteError::CannotTellMounts,
+            RemoteError::RunsWithoutProgram,
+            RemoteError::DidNotAnswer,
+            RemoteError::NoLocalRelay,
+            RemoteError::RunsThere,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -372,9 +414,18 @@ mod tests {
                 needed: 148_000_000,
             },
             RemoteError::ForeignBin,
+            RemoteError::StrayInBin {
+                names: vec!["logged-entry".into()],
+                count: 1,
+            },
+            RemoteError::CannotTellMounts,
+            RemoteError::RunsWithoutProgram,
+            RemoteError::DidNotAnswer,
+            RemoteError::NoLocalRelay,
+            RemoteError::RunsThere,
         ] {
             let text = e.to_string();
-            for word in ["/path", "plugins", "linux", "x86_64"] {
+            for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
                 assert!(!text.contains(word), "{word} in {text}");
             }
         }
