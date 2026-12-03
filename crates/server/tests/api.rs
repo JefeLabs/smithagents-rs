@@ -24,7 +24,8 @@ use smithagents_server::harness::HarnessEvent;
 use smithagents_server::intents::IntentService;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{ManagerConfig, PluginManager};
+use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::AgentService;
@@ -82,6 +83,12 @@ struct Fx {
     probe: ScriptedProbe,
     limits: LimitsMonitor,
     clock: Arc<FixedClock>,
+    /// The manager the program status reads (`Setup::programs`); the
+    /// fixture's `state.plugins` is another manager and knows no
+    /// `claude-code`.
+    program_plugins: Option<PluginManager>,
+    /// The empty folder that manager looks commands up in.
+    program_bin: std::path::PathBuf,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
 }
@@ -95,6 +102,10 @@ struct Setup {
     /// The limits monitor is not connected, as in a router a test builds by
     /// hand.
     no_limits: bool,
+    /// A program status is connected to the agent service, over a manager of
+    /// its own with no program found. Without it the router is built as a
+    /// test builds one by hand, with none.
+    programs: bool,
 }
 
 async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
@@ -137,6 +148,26 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     if !setup.no_limits {
         service.set_limits(limits.clone());
     }
+    let program_bin = tmp.path().join("program-bin");
+    std::fs::create_dir_all(&program_bin).unwrap();
+    let program_plugins = if setup.programs {
+        let manager = PluginManager::start(
+            store.clone(),
+            bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![program_bin.clone()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        service.set_programs(ProgramService::new(manager.clone()));
+        Some(manager)
+    } else {
+        None
+    };
     let env = SwitchedEnv::new();
     service.set_agent_env(Arc::new(env.clone()));
     let intents = IntentService::new(
@@ -185,6 +216,8 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         probe,
         limits,
         clock,
+        program_plugins,
+        program_bin,
         _sched: sched,
     }
 }
@@ -1768,6 +1801,16 @@ fn limits_off() -> Value {
     })
 }
 
+/// Every program's model and effort the program's own, as the agent defaults
+/// carry them.
+fn programs_own() -> Value {
+    json!({
+        "claude_code": { "model": null, "effort": null },
+        "agy": { "model": null, "effort": null },
+        "codex": { "model": null, "effort": null },
+    })
+}
+
 #[tokio::test]
 async fn agent_defaults_round_trip() {
     let fx = default_fx().await;
@@ -1775,7 +1818,15 @@ async fn agent_defaults_round_trip() {
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
+    assert_eq!(
+        body,
+        json!({
+            "queue_limit": null,
+            "limits": limits_off(),
+            "program": "claude_code",
+            "programs": programs_own(),
+        })
+    );
     let (status, body) = fx
         .call(
             Method::PUT,
@@ -1797,6 +1848,8 @@ async fn agent_defaults_round_trip() {
             "tokens_per_week": null,
             "hold_on_plan_limit": true,
         },
+        "program": "claude_code",
+        "programs": programs_own(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -1811,7 +1864,15 @@ async fn agent_defaults_round_trip() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
+    assert_eq!(
+        body,
+        json!({
+            "queue_limit": null,
+            "limits": limits_off(),
+            "program": "claude_code",
+            "programs": programs_own(),
+        })
+    );
     let (status, body) = fx
         .call(
             Method::PUT,
@@ -1821,6 +1882,172 @@ async fn agent_defaults_round_trip() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_error(&body, "invalid");
+
+    // A program and each program's model and effort are stored and answered.
+    let body = json!({
+        "queue_limit": null,
+        "program": "codex",
+        "programs": { "claude_code": { "model": "opus", "effort": "xhigh" } },
+    });
+    let (status, answer) = fx
+        .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            answer["program"].clone(),
+            answer["programs"]["claude_code"].clone(),
+            answer["programs"]["agy"].clone()
+        ),
+        (
+            json!("codex"),
+            json!({ "model": "opus", "effort": "xhigh" }),
+            json!({ "model": null, "effort": null })
+        )
+    );
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        answer
+    );
+}
+
+#[tokio::test]
+async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, set) = put(json!({
+        "queue_limit": null,
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": "opus", "effort": "xhigh" },
+            "agy": { "model": "example-model" },
+        },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+
+    // An app from before the programs sends the queue limit and the limits
+    // alone: the program and each program's model and effort stay.
+    let (status, answer) = put(json!({ "queue_limit": 2, "limits": limits_off() })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let kept = json!({
+        "queue_limit": 2,
+        "limits": limits_off(),
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": "opus", "effort": "xhigh" },
+            "agy": { "model": "example-model", "effort": null },
+            "codex": { "model": null, "effort": null },
+        },
+    });
+    assert_eq!(answer, kept);
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        kept
+    );
+
+    // `programs` in a body replaces them whole (agy's model is gone), and
+    // the program, which this body leaves out, stays.
+    let (status, answer) = put(json!({
+        "queue_limit": 2,
+        "programs": { "codex": { "effort": "low" } },
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let replaced = json!({
+        "queue_limit": 2,
+        "limits": limits_off(),
+        "program": "codex",
+        "programs": {
+            "claude_code": { "model": null, "effort": null },
+            "agy": { "model": null, "effort": null },
+            "codex": { "model": null, "effort": "low" },
+        },
+    });
+    assert_eq!(answer, replaced);
+
+    // `program` alone replaces the program and keeps every model and effort.
+    let (status, answer) = put(json!({ "queue_limit": 2, "program": "agy" })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["program"], "agy");
+    assert_eq!(answer["programs"], replaced["programs"]);
+
+    // Neither is nullable, as before: a body that says null is not read.
+    for body in [
+        json!({ "queue_limit": 2, "program": null }),
+        json!({ "queue_limit": 2, "programs": null }),
+    ] {
+        let (status, answer) = put(body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1["program"],
+        "agy"
+    );
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_a_model_name_is_refused_and_nothing_is_stored() {
+    let fx = fixture(FakeHarness::scripted(vec![]), 64).await;
+    let before = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await
+        .1;
+    for model in ["-x", "", "with space"] {
+        let body = json!({"queue_limit": null, "programs": {"codex": {"model": model}}});
+        let (status, answer) = fx
+            .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model:?}");
+        assert_eq!(answer["error"], "invalid_model");
+        assert_eq!(
+            answer["message"],
+            "A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -."
+        );
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        before
+    );
+    // A model name in every program is stored.
+    let body = json!({"queue_limit": null, "programs": {
+        "claude_code": {"model": "claude-sonnet-5-5[1m]"},
+        "agy": {"model": "gemini-3.8-flash-medium"},
+        "codex": {"model": "example-model"}}});
+    let (status, answer) = fx
+        .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer["programs"]["agy"]["model"],
+        "gemini-3.8-flash-medium"
+    );
+
+    // Each program's model is checked, not Codex's alone, and a body that
+    // is refused changes nothing of what the one before it stored.
+    for program in ["claude_code", "agy", "codex"] {
+        let body =
+            json!({"queue_limit": 3, "program": "agy", "programs": {program: {"model": "-x"}}});
+        let (status, refused) = fx
+            .call(Method::PUT, "/v1/settings/agent-defaults", Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{program}");
+        assert_eq!(refused["error"], "invalid_model", "{program}");
+    }
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        answer
+    );
 }
 
 #[tokio::test]
@@ -1834,7 +2061,12 @@ async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let mut stored = json!({ "queue_limit": null, "limits": limits_off() });
+    let mut stored = json!({
+        "queue_limit": null,
+        "limits": limits_off(),
+        "program": "claude_code",
+        "programs": programs_own(),
+    });
     stored["limits"]["cpu_max_percent"] = json!(80);
     assert_eq!(body, stored);
     for (field, value, range) in [
@@ -1941,11 +2173,17 @@ async fn a_body_without_limits_turns_every_limit_off() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+    let stored = json!({
+        "queue_limit": 3,
+        "limits": limits_off(),
+        "program": "claude_code",
+        "programs": programs_own(),
+    });
+    assert_eq!(body, stored);
     let (_, body) = fx
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
-    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+    assert_eq!(body, stored);
 }
 
 #[tokio::test]
@@ -1970,7 +2208,12 @@ async fn a_stored_record_without_limits_reads_as_every_limit_off() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
-            json!({ "queue_limit": queue_limit, "limits": limits_off() })
+            json!({
+                "queue_limit": queue_limit,
+                "limits": limits_off(),
+                "program": "claude_code",
+                "programs": programs_own(),
+            })
         );
     }
 }
@@ -2074,6 +2317,223 @@ async fn limits_are_unavailable_where_no_monitor_is_connected() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_error(&body, "limits_unavailable");
     assert_eq!(body["message"], "this daemon does not measure limits");
+}
+
+#[tokio::test]
+async fn the_programs_are_read_without_a_check_and_in_order() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let (status, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let programs = body["programs"].as_array().unwrap();
+    assert_eq!(
+        programs
+            .iter()
+            .map(|p| (p["program"].as_str().unwrap(), p["state"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("claude_code", "unchecked"),
+            ("agy", "unsupported"),
+            ("codex", "unsupported")
+        ]
+    );
+    assert_eq!(body["git"]["state"], "unchecked");
+}
+
+#[tokio::test]
+async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
+    let fx = default_fx().await;
+    for (method, uri, body) in [
+        (Method::GET, "/v1/programs", None),
+        (Method::POST, "/v1/programs/check", Some(json!({}))),
+    ] {
+        let (status, body) = fx.call(method, uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_error(&body, "programs_unavailable");
+        assert_eq!(body["message"], "the program status is not connected");
+    }
+}
+
+/// Writes a stand-in `claude` into `bin`: `--version` prints what the real
+/// one prints, anything else prints nothing.
+fn write_stand_in_claude(bin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = bin.join("claude");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const CLAUDE_MISSING: &str = "Claude Code is not installed on this runtime: no claude where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.";
+
+#[tokio::test]
+async fn a_message_to_an_agent_whose_program_is_not_usable_is_refused_and_not_kept() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    let repo = fx.add_repo().await;
+    let agent = fx.state.service.create_agent(repo.id).await.unwrap();
+    let (_, before) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    for path in [
+        format!("/v1/agents/{}/messages", agent.id),
+        format!("/v1/agents/{}/chat", agent.id),
+    ] {
+        let (status, body) = fx
+            .call(Method::POST, &path, Some(json!({"text": "hello"})))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(body["error"], "program_unavailable");
+        assert_eq!(body["message"], CLAUDE_MISSING);
+    }
+    let (_, kept) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(kept, json!([]));
+    assert!(fx.harness.requests().is_empty());
+    // The agent is as it was: not Dead, not Working, and free to be messaged.
+    let (_, after) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    assert_eq!(after, before);
+    assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
+async fn new_agent_takes_the_program_named_or_the_default_and_refuses_one_not_usable() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    let repo = fx.add_repo().await;
+    // The program status's manager, not `fx.state.plugins`.
+    let plugins = fx.program_plugins.clone().unwrap();
+    let new_agent = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+    // Missing (the empty folder): New agent says what a message says.
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::CONFLICT, json!("program_unavailable"))
+    );
+    assert_eq!(body["message"], CLAUDE_MISSING);
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "codex"})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::CONFLICT, json!("program_unavailable"))
+    );
+    assert_eq!(body["message"], "This daemon cannot run Codex yet.");
+    plugins.set_enabled("claude-code", false).await.unwrap();
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "Claude Code is turned off on this runtime, so a new agent cannot be given it. Turn its plugin on, or choose another program.");
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "copilot"})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+    assert_eq!(fx.agents().await, json!([]), "nothing was made");
+    // Usable: a stand-in claude in the status's folder, then the plugin on
+    // again (enabling forgets the held answer, so the next question checks).
+    write_stand_in_claude(&fx.program_bin);
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["program"].clone()),
+        (StatusCode::OK, json!("claude_code"))
+    );
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "program": "claude_code"})).await;
+    assert_eq!(
+        (status, body["program"].clone()),
+        (StatusCode::OK, json!("claude_code"))
+    );
+    // The runtime's default program, when the body names none.
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({"queue_limit": null, "program": "codex"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = new_agent(json!({"repo_id": repo.id})).await;
+    assert_eq!(
+        (status, body["message"].clone()),
+        (
+            StatusCode::CONFLICT,
+            json!("This daemon cannot run Codex yet.")
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_intent_s_program_is_set_by_a_route_and_its_send_is_refused_when_it_cannot_run() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    let program_path = format!("/v1/intents/{id}/program");
+    let program_uri = program_path.as_str();
+    let set = |body: Value| fx.call(Method::PUT, program_uri, Some(body));
+
+    let (status, body) = set(json!({"program": "codex"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["program"], "codex");
+    // The member must be there: a body without it is no request to clear it.
+    let (status, body) = set(json!({})).await;
+    assert_eq!(
+        (status, body["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("bad_request"))
+    );
+    assert_eq!(fx.get_intent(id).await["program"], "codex");
+    let (status, body) = set(json!({"program": "copilot"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(fx.get_intent(id).await["program"], "codex");
+
+    // Send under a program that cannot run: refused with its sentence.
+    let send_path = format!("/v1/intents/{id}/send");
+    let send_uri = send_path.as_str();
+    let send = || fx.call(Method::POST, send_uri, None);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "program_unavailable");
+    assert_eq!(body["message"], "This daemon cannot run Codex yet.");
+    let (status, body) = set(json!({"program": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["program"], Value::Null);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "program_unavailable");
+    assert_eq!(body["message"], CLAUDE_MISSING);
+    assert_eq!(fx.get_intent(id).await["state"], "complete");
+
+    // Usable: it starts, and once Sent the program is no longer the intent's to set.
+    let plugins = fx.program_plugins.clone().unwrap();
+    write_stand_in_claude(&fx.program_bin);
+    plugins.set_enabled("claude-code", true).await.unwrap();
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "sent");
+    let (status, body) = set(json!({"program": "claude_code"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "invalid_state");
 }
 
 #[tokio::test]

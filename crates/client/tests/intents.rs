@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use serde_json::json;
 use smithagents_client::{Client, ClientError, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, AgentState, Role};
+use smithagents_core::agent::{AddSourceControl, AgentProgram, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::intent::{
     Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Patch,
@@ -560,6 +560,48 @@ async fn agent_defaults_round_trip() {
     let echoed = fx.client.set_agent_defaults(set.clone()).await.unwrap();
     assert_eq!(echoed, set);
     assert_eq!(fx.client.agent_defaults().await.unwrap(), set);
+}
+
+/// The route and its call: a program is named, then cleared, while the
+/// intent is a draft with questions; a Sent or Resolved intent's is not its to
+/// set (the server's tests hold that).
+#[tokio::test]
+async fn an_intent_s_program_is_named_then_cleared() {
+    let fx = start().await;
+    let client = &fx.client;
+    let repo_dir = fx.home.scratch().join("repo");
+    init_repo(&repo_dir);
+    let repo = client
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let mut events = client.events(None).await.unwrap();
+    let created = client
+        .create_intent(CreateIntentRequest {
+            kind: None,
+            repo_id: Some(repo.id),
+            seed: SeedInput::Text("add dark mode".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.program, None);
+    next_intent(&mut events, |i| {
+        i.id == created.id && i.phase == Phase::Questions
+    })
+    .await;
+
+    let named = client
+        .set_intent_program(created.id, Some(AgentProgram::Codex))
+        .await
+        .unwrap();
+    assert_eq!(named.program, Some(AgentProgram::Codex));
+    assert_eq!(
+        client.get_intent(created.id).await.unwrap().program,
+        Some(AgentProgram::Codex)
+    );
+    let cleared = client.set_intent_program(created.id, None).await.unwrap();
+    assert_eq!(cleared.program, None);
+    assert_eq!(client.get_intent(created.id).await.unwrap().program, None);
 }
 
 /// A real daemon reads the real machine: nothing here depends on its numbers.

@@ -8092,6 +8092,7 @@ dependencies = [
  "rcgen",
  "rustix 1.1.6",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

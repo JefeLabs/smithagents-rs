@@ -7,10 +7,10 @@ plugins = "run -p smithagents-plugins-tool --"
 # nowhere and finds each only where its flag (`--claude-bin`, `--agy-bin`,
 # `--codex-bin`) gives it, so a test's daemon that forgot a flag runs none
 # of the three to read its plugins; one given no `--claude-bin` runs no
-# `claude` for an agent's turn or a polish pass either (each fails with a
-# sentence that names this variable), so the app run with `cargo run`
-# starts a daemon whose agents do not run until the variable is `0`. It
-# does not change what an install runs (mise).
+# `claude`: it refuses New agent, a message and an intent's start (each
+# with a sentence that names this variable) and fails a polish pass the
+# same way, so the app run with `cargo run` makes no agent until the
+# variable is `0`. It does not change what an install runs (mise).
 # SMITHAGENTS_NO_MISE_INSTALL, set here too, takes installing mise away from
 # every program cargo runs, the tests and the daemons they start among
 # them: such a daemon never installs mise and never looks this computer's

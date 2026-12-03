@@ -17,6 +17,7 @@ mod secrets;
 mod services;
 mod wasm;
 
+pub use commands::version_of_file;
 pub use commands::{
     check_command, find_command, install_command, CommandFinder, CommandOverride, CommandRun,
     CommandRunError, CommandState, InstallError, Installed, MissingReason, OverrideTo,
@@ -30,6 +31,7 @@ pub use mise::{
     MISE_DOWNLOAD_BASE, MISE_PLACE, MISE_RELEASES, MISE_VERSION,
 };
 pub use runtime::{CallError, LoadError, PluginRuntime};
+pub use secrets::NO_AUTO_INSTALL;
 pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
     NOTHING_CONFIGURED, NOT_RESOLVED,

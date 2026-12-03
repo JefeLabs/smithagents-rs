@@ -21,7 +21,7 @@ use smithagents_core::action::{
     StartRunsRequest,
 };
 use smithagents_core::agent::RepoMatch;
-use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
@@ -36,6 +36,7 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
+use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -514,6 +515,52 @@ impl Client {
     /// the plan change; the machine's numbers are read here.
     pub async fn limits(&self) -> Result<LimitsStatus, ClientError> {
         self.fetch(self.http.get(self.url("/v1/limits"))).await
+    }
+
+    // ----------------------------------------------------- agent programs
+
+    /// Every agent program's status and git's, as the daemon holds them: it
+    /// runs nothing for this.
+    pub async fn programs(&self) -> Result<ProgramsStatus, ClientError> {
+        self.fetch(self.http.get(self.url("/v1/programs"))).await
+    }
+
+    /// An idle agent that runs as `program`, as [`Self::create_agent`] makes
+    /// one. Fails with code `program_unavailable` (409, the program's own
+    /// sentence as the message) when that program cannot run on the
+    /// daemon's runtime; nothing is made then.
+    pub async fn create_agent_with_program(
+        &self,
+        repo_id: RepoId,
+        program: AgentProgram,
+    ) -> Result<Agent, ClientError> {
+        let body = json!({ "repo_id": repo_id, "program": program });
+        self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
+            .await
+    }
+
+    /// Names the program an intent's agent runs under (`None`: the daemon's
+    /// default one), while the intent is a draft, Complete or Queued. Fails
+    /// with code `invalid_state` (409) once it is Sent or Resolved.
+    pub async fn set_intent_program(
+        &self,
+        id: IntentId,
+        program: Option<AgentProgram>,
+    ) -> Result<Intent, ClientError> {
+        let url = self.url(&format!("/v1/intents/{id}/program"));
+        self.fetch(self.http.put(url).json(&json!({ "program": program })))
+            .await
+    }
+
+    /// Checks every program and git on the daemon's machine, then answers
+    /// the status. Each check takes at most 10 seconds.
+    pub async fn check_programs(&self) -> Result<ProgramsStatus, ClientError> {
+        self.fetch(
+            self.http
+                .post(self.url("/v1/programs/check"))
+                .json(&json!({})),
+        )
+        .await
     }
 
     pub async fn feedback_settings(&self) -> Result<FeedbackSettings, ClientError> {

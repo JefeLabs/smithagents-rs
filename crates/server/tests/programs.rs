@@ -1,0 +1,1302 @@
+//! An agent program's state from its plugin's, and the one function that
+//! names the file a run runs.
+//!
+//! Every program here is a script a test writes into its own temporary
+//! folder, the only place the manager's `CommandFinder` looks: no real
+//! `claude`, `agy`, `codex`, `mise` or other installed program is found or
+//! run.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::event::{Event, EventKind};
+use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
+use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
+use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
+use smithagents_plugin_host::{
+    CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, StaticSecrets,
+};
+use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_server::events::EventBus;
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::{
+    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
+};
+use smithagents_server::plugins::{
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager,
+};
+use smithagents_server::programs::{
+    unknown_version_sentence, MissingWhy, ProgramService, Unusable, REFUSES_FOR, USABLE_FOR,
+};
+use smithagents_server::secrets::AgentEnv;
+use smithagents_server::store::Store;
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// Environment
+
+/// A runtime that answers every sync with a contract error: no plugin here
+/// is meant to sync.
+struct Refusing;
+
+#[async_trait]
+impl PluginRuntime for Refusing {
+    fn mode(&self) -> HostMode {
+        HostMode::InProcess
+    }
+
+    async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
+        Err(CallError::Contract {
+            message: "these tests never sync".into(),
+        })
+    }
+}
+
+/// A manager over `plugins`, with a fresh in-memory store, no secrets and
+/// `finder` for its commands.
+async fn manager_of(plugins: Vec<LoadedPlugin>, finder: CommandFinder) -> PluginManager {
+    PluginManager::start(
+        Store::open_in_memory().await.unwrap(),
+        EventBus::new(256),
+        Arc::new(StaticSecrets(Default::default())),
+        plugins,
+        ManagerConfig {
+            commands: finder,
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// A manager over the embedded plugins.
+async fn manager(finder: CommandFinder) -> PluginManager {
+    manager_of(embedded_plugins(), finder).await
+}
+
+/// The built-in plugin of the manifest `text`, with a [`Refusing`] runtime
+/// and no icons or notes.
+fn builtin(text: &str) -> LoadedPlugin {
+    LoadedPlugin {
+        manifest: Manifest::parse(text).unwrap(),
+        origin: Origin::Builtin,
+        runtime: Ok(Arc::new(Refusing)),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// A made-up agent provider: one command `<id>-cli` (label `<id> CLI`,
+/// `min_version = "1.0.0"`), `[provides.agent]` naming `variables` and
+/// `folder`, and a binding to `adapter`.
+fn agent(id: &str, adapter: &str, variables: &[&str], folder: Option<&str>) -> String {
+    let vars = variables
+        .iter()
+        .map(|v| format!("\"{v}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let folder = folder
+        .map(|f| format!("sign_in_folder = \"{f}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "id = \"{id}\"\nname = \"Agent {id}\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n\n\
+         [[commands]]\nname = \"{id}-cli\"\nlabel = \"{id} CLI\"\nmin_version = \"1.0.0\"\n\n\
+         [provides.agent]\nsign_in_variables = [{vars}]\n{folder}\n\
+         [provides.agent.command]\nadapter = \"{adapter}\"\ncommand = \"{id}-cli\"\n"
+    )
+}
+
+/// A made-up built-in agent provider `id` bound to `adapter`; its sign-in
+/// variable is `<ID>_KEY`.
+fn provider(id: &str, adapter: &str) -> LoadedPlugin {
+    let key = format!("{}_KEY", id.to_uppercase());
+    builtin(&agent(id, adapter, &[&key], None))
+}
+
+/// Captured log output.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Everything this test binary logs, from every test. Global on purpose: a
+/// subscriber set for one thread misses events whose call site another
+/// test's thread reached first (tracing caches the interest per call site).
+/// Shared by every test, so a test asserts only that a line of its own is
+/// there, never that a line is absent from the whole log.
+fn logs() -> &'static Logs {
+    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+        logs
+    })
+}
+
+/// Writes an executable stand-in `name` into `bin` (over an older one):
+/// `--version` prints `version_line` and appends `version` to
+/// `<bin>/<name>.runs`; anything else appends `run`.
+fn stand_in(bin: &Path, name: &str, version_line: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = bin.join(name);
+    let runs = bin.join(format!("{name}.runs"));
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo version >> '{runs}'\n  echo '{version_line}'\nelse\n  echo run >> '{runs}'\nfi\n",
+        runs = runs.display(),
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// What the stand-in `name` of `bin` was asked, one word per run, in order;
+/// none when it never ran.
+fn runs_of(bin: &Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(bin.join(format!("{name}.runs")))
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Keeps a paused tokio clock still while held: tokio does not auto-advance
+/// it while a blocking task runs, so it moves only when a test calls
+/// `advance`.
+struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+fn freeze() -> Frozen {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = rx.recv();
+    });
+    Frozen { _release: tx }
+}
+
+// ---------------------------------------------------------------------------
+// The states
+
+#[tokio::test]
+async fn a_program_found_and_new_enough_runs_the_file_found() {
+    let bin = TempDir::new().unwrap();
+    let claude = stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let programs = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    let run = programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+    assert_eq!(
+        (run.file, run.version),
+        (claude, Some(semver::Version::new(2, 1, 332)))
+    );
+    assert_eq!((run.fixed_env, run.default_model), (vec![], None));
+    let rule = run.rules.rule(AgentProgram::ClaudeCode).unwrap();
+    assert_eq!(
+        rule.variables,
+        CLAUDE_CODE_SIGN_IN_VARIABLES.map(String::from).to_vec()
+    );
+    assert_eq!(
+        run.rules.program_of("CODEX_HOME"),
+        Some(AgentProgram::Codex)
+    );
+    assert_eq!(
+        run.rules.program_of("GEMINI_API_KEY"),
+        Some(AgentProgram::Agy)
+    );
+    // Trusted a minute: a second run checks nothing.
+    programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+    assert_eq!(runs_of(bin.path(), "claude"), ["version"]);
+}
+
+#[tokio::test]
+async fn each_state_refuses_with_its_sentence() {
+    let bin = TempDir::new().unwrap();
+    let finder = || CommandFinder::new(vec![bin.path().into()]);
+    let refused = |finder: CommandFinder| async move {
+        ProgramService::new(manager(finder).await)
+            .runnable(AgentProgram::ClaudeCode)
+            .await
+            .unwrap_err()
+    };
+    // missing, looked up by name, installable
+    let missing = refused(finder()).await;
+    assert_eq!(missing.for_message(), "Claude Code is not installed on this runtime: no claude where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.");
+    assert_eq!(missing.for_start(), missing.for_message());
+    // a flag's file that is not there
+    let gone = bin.path().join("nothing");
+    let flagged = refused(finder().with_override(
+        "claude",
+        CommandOverride {
+            flag: "--claude-bin".into(),
+            to: OverrideTo::Path(gone.clone()),
+        },
+    ))
+    .await;
+    assert_eq!(flagged.for_message(), format!("Claude Code is not installed on this runtime: nothing can run at {}, which the daemon was given with --claude-bin. Install it there, then Check again in Settings, Agent defaults.", gone.display()));
+    // a flag's name that is not found: by hand
+    let named = refused(finder().with_override(
+        "claude",
+        CommandOverride {
+            flag: "--claude-bin".into(),
+            to: OverrideTo::Name("claude-dev".into()),
+        },
+    ))
+    .await;
+    assert_eq!(named.for_message(), "Claude Code is not installed on this runtime: no claude-dev where the daemon looks for it. Install it there by hand (https://code.claude.com/docs/en/setup), then Check again in Settings, Agent defaults.");
+    // too old
+    stand_in(bin.path(), "claude", "2.1.330 (Claude Code)");
+    let old = refused(finder()).await;
+    assert_eq!(old.for_message(), "Claude Code 2.1.330 is older than 2.1.331, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults.");
+    assert_eq!(old.for_polish(), old.for_message());
+    // turned off
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let m = manager(finder()).await;
+    m.set_enabled("claude-code", false).await.unwrap();
+    let off = ProgramService::new(m)
+        .runnable(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_err();
+    assert_eq!(off.for_message(), "Claude Code is turned off on this runtime (its plugin, claude-code, is disabled), so this agent cannot run until it is turned on again. Turn the plugin on, then send again.");
+    assert_eq!(off.for_start(), "Claude Code is turned off on this runtime (its plugin, claude-code, is disabled). The intent starts once the plugin is turned on.");
+    assert_eq!(
+        off.for_polish(),
+        "Claude Code is turned off on this runtime (its plugin, claude-code, is disabled)."
+    );
+    assert_eq!(off.for_new_agent(), "Claude Code is turned off on this runtime, so a new agent cannot be given it. Turn its plugin on, or choose another program.");
+    assert_eq!(
+        runs_of(bin.path(), "claude"),
+        ["version"],
+        "only the old one ran: a turned-off program is not checked"
+    );
+}
+
+#[tokio::test]
+async fn a_command_with_no_install_url_and_no_mise_package_is_installed_by_hand() {
+    // A made-up provider: its command has neither.
+    let bin = TempDir::new().unwrap();
+    let programs = ProgramService::new(
+        manager_of(
+            vec![provider("plain", "claude_code")],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    );
+    let refused = programs
+        .runnable(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        Unusable::Missing {
+            program: AgentProgram::ClaudeCode,
+            why: MissingWhy::NotFound {
+                command: "plain-cli".into(),
+                installable: false,
+                install_url: None,
+            },
+        }
+    );
+    assert_eq!(refused.for_message(), "Claude Code is not installed on this runtime: no plain-cli where the daemon looks for it. Install it there by hand, then Check again in Settings, Agent defaults.");
+}
+
+#[tokio::test]
+async fn agy_and_codex_are_unsupported_and_never_run() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "agy", "1.5.18");
+    stand_in(bin.path(), "codex", "codex-cli 0.151.0");
+    let programs = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    for (program, sentence) in [
+        (AgentProgram::Agy, "This daemon cannot run agy yet."),
+        (AgentProgram::Codex, "This daemon cannot run Codex yet."),
+    ] {
+        let refused = programs.runnable(program).await.unwrap_err();
+        assert_eq!(
+            (refused.for_message(), refused.for_polish()),
+            (sentence.to_owned(), sentence.to_owned())
+        );
+    }
+    assert!(runs_of(bin.path(), "agy").is_empty() && runs_of(bin.path(), "codex").is_empty());
+}
+
+#[tokio::test]
+async fn a_program_refused_under_the_guard_says_no_check_time() {
+    // agy and Codex are refused as unsupported, and under the guard nothing
+    // of theirs is looked up: no check time either, as for Claude Code.
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let finder = CommandFinder::new(vec![bin.path().into()])
+        .never_looked_up("agy")
+        .never_looked_up("codex");
+    let m = manager(finder).await;
+    m.list().await; // a plugin list holds an answer for each plugin
+    let service = ProgramService::new(m);
+    let status = checked(&service, bin.path()).await;
+    for program in &status.programs[1..] {
+        assert_eq!(program.state, ProgramState::Unsupported);
+        assert!(program.checked_at.is_none(), "{program:?}");
+    }
+    assert!(status.programs[0].checked_at.is_some());
+}
+
+#[tokio::test]
+async fn under_the_guard_nothing_is_looked_up_or_run() {
+    const GUARD: &str = "Claude Code does not run here: this daemon was started with SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that variable for everything cargo runs). Start it with SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code.";
+    // The built-in provider: its sentence, and nothing run. No assertion on the log here.
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let guarded = CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude");
+    let refused = ProgramService::new(manager(guarded).await)
+        .runnable(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        Unusable::Missing {
+            program: AgentProgram::ClaudeCode,
+            why: MissingWhy::Guarded {
+                flag: "--claude-bin"
+            }
+        }
+    );
+    assert_eq!(refused.for_message(), GUARD);
+    assert_eq!(
+        (
+            refused.for_start(),
+            refused.for_polish(),
+            refused.for_new_agent()
+        ),
+        (GUARD.to_owned(), GUARD.to_owned(), GUARD.to_owned())
+    );
+    assert!(!refused.for_message().contains("not installed"));
+    assert!(runs_of(bin.path(), "claude").is_empty(), "nothing ran");
+    // "Nothing was looked up", by a line of this test's own: a made-up
+    // provider of Claude Code's adapter, alone in its manager, whose id no
+    // other test of this binary has.
+    let logs = logs();
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "guarded-cli", "1.2.3");
+    let finder = CommandFinder::new(vec![bin.path().into()]).never_looked_up("guarded-cli");
+    let m = manager_of(vec![provider("guarded", "claude_code")], finder).await;
+    let service = ProgramService::new(m.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            service
+                .runnable(AgentProgram::ClaudeCode)
+                .await
+                .unwrap_err()
+                .for_message(),
+            GUARD
+        );
+    }
+    m.list().await; // a status read under the guard
+    assert!(runs_of(bin.path(), "guarded-cli").is_empty(), "nothing ran");
+    assert!(
+        !logs
+            .text()
+            .contains(&format!("{AGENT_COMMAND_LOOKED_UP} plugin=guarded")),
+        "{}",
+        logs.text()
+    );
+}
+
+#[tokio::test]
+async fn a_version_that_cannot_be_read_runs_with_one_warning() {
+    // A made-up provider, so the warning counted is this test's own.
+    let logs = logs();
+    let bin = TempDir::new().unwrap();
+    let file = stand_in(bin.path(), "mute-cli", "a build of its own");
+    let programs = ProgramService::new(
+        manager_of(
+            vec![provider("mute", "claude_code")],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    );
+    for _ in 0..2 {
+        let run = programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+        assert_eq!((run.file, run.version), (file.clone(), None));
+    }
+    assert_eq!(
+        unknown_version_sentence(AgentProgram::ClaudeCode),
+        "Claude Code did not say its version; SmithAgents runs it anyway."
+    );
+    let own: Vec<String> = logs
+        .text()
+        .lines()
+        .filter(|l| {
+            l.contains("Claude Code did not say its version; SmithAgents runs it anyway.")
+                && l.contains("plugin=mute")
+        })
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(own.len(), 1, "once for the two runs: {own:?}");
+    assert!(
+        own[0].contains("WARN") && !own[0].contains(&bin.path().display().to_string()),
+        "at warn, and no path: {own:?}"
+    );
+}
+
+#[tokio::test]
+async fn turned_off_is_said_only_of_a_disabled_plugin() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "stopped-cli", "1.2.3");
+    let m = manager_of(
+        vec![provider("stopped", "claude_code")],
+        CommandFinder::new(vec![bin.path().into()]),
+    )
+    .await;
+    let programs = ProgramService::new(m.clone());
+    assert!(!m.view().disabled("stopped") && !m.view().disabled("no-such-plugin"));
+    m.set_enabled("stopped", false).await.unwrap();
+    assert!(m.view().disabled("stopped"));
+    assert!(matches!(
+        programs.runnable(AgentProgram::ClaudeCode).await,
+        Err(Unusable::TurnedOff { .. })
+    ));
+    // Enabled again, and the manager shut down: its commands may not run,
+    // and no plugin is disabled.
+    m.set_enabled("stopped", true).await.unwrap();
+    m.shutdown().await;
+    let refused = programs
+        .runnable(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.for_message(),
+        "This daemon cannot run Claude Code yet."
+    );
+    assert_eq!(refused.for_new_agent(), refused.for_message());
+}
+
+#[tokio::test]
+async fn a_program_installed_after_a_refusal_runs_once_ten_seconds_have_passed() {
+    let bin = TempDir::new().unwrap();
+    let programs = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    assert!(programs.runnable(AgentProgram::ClaudeCode).await.is_err());
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    assert!(
+        programs.runnable(AgentProgram::ClaudeCode).await.is_err(),
+        "the refusal is 10 s fresh"
+    );
+    // The manager's clock (`tokio::time::Instant`) is what ages the answer.
+    tokio::time::pause();
+    tokio::time::advance(REFUSES_FOR + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert!(programs.runnable(AgentProgram::ClaudeCode).await.is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// The status, and the check that fills it
+
+/// `service.check()` with git run by a stand-in of the test's own, never
+/// this computer's: `<dir>/git`, whose `--version` prints `git version 2.47.1`.
+async fn checked(service: &ProgramService, dir: &Path) -> ProgramsStatus {
+    let git = stand_in(dir, "git", "git version 2.47.1");
+    smithagents_server::git::with_git_program(git, service.check()).await
+}
+
+// ---------------------------------------------------------------------------
+// `programs_updated`
+
+/// A manager over the embedded plugins that publishes on `bus`.
+async fn manager_on(bus: &EventBus, finder: CommandFinder) -> PluginManager {
+    PluginManager::start(
+        Store::open_in_memory().await.unwrap(),
+        bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: finder,
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The next `programs_updated` within 60 s, other events skipped.
+async fn next_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(Event {
+                kind: EventKind::ProgramsUpdated {},
+                ..
+            }) = events.recv().await
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a programs_updated within 60 s");
+}
+
+/// Whether no `programs_updated` is waiting now. The publishing is done in
+/// the caller's task before its call returns, so nothing can be on its way.
+fn no_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) -> bool {
+    loop {
+        match events.try_recv() {
+            Ok(Event {
+                kind: EventKind::ProgramsUpdated {},
+                ..
+            }) => return false,
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+#[tokio::test]
+async fn programs_updated_is_published_on_a_change_only() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let bus = EventBus::new(64);
+    let m = manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await;
+    let service = ProgramService::new(m.clone());
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    // The start's check: unchecked to ok.
+    next_programs_updated(&mut events).await;
+    // The first check a person asks for checks git too, which the start did
+    // not: git's line goes from unchecked to ok, and that is a change.
+    checked(&service, bin.path()).await;
+    next_programs_updated(&mut events).await;
+    assert_eq!(service.status().await.git.state, GitState::Ok);
+    // The same answers again: nothing.
+    checked(&service, bin.path()).await;
+    service.status().await;
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "the same answer again");
+    m.set_enabled("claude-code", false).await.unwrap();
+    // Ok to turned_off.
+    next_programs_updated(&mut events).await;
+    assert_eq!(
+        service.status().await.programs[0].state,
+        ProgramState::TurnedOff
+    );
+}
+
+#[tokio::test]
+async fn a_program_installed_by_hand_is_published_when_a_message_finds_it() {
+    let bin = TempDir::new().unwrap();
+    let bus = EventBus::new(64);
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    // Nothing to find: the start's check ends in `missing`, a change from
+    // unchecked.
+    next_programs_updated(&mut events).await;
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_err());
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "still missing");
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    tokio::time::pause();
+    tokio::time::advance(REFUSES_FOR + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // No `check`, no plugin event: the run's own refresh finds it.
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_ok());
+    next_programs_updated(&mut events).await;
+    assert_eq!(service.status().await.programs[0].state, ProgramState::Ok);
+}
+
+#[tokio::test]
+async fn a_turn_that_finds_no_file_fails_at_once_and_the_program_is_checked_again() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let claude = wrapped_claude(bin.path(), records.path());
+    let bus = EventBus::new(64);
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
+    let mut events = bus.subscribe(None).unwrap().live;
+    service.start(bus.clone());
+    next_programs_updated(&mut events).await;
+    assert!(service.runnable(AgentProgram::ClaudeCode).await.is_ok());
+    let programs = Programs::new();
+    programs.connect(service.clone());
+    std::fs::remove_file(&claude).unwrap();
+    let cwd = TempDir::new().unwrap();
+    // Two turns at once: both fail at once, and one re-check follows. The
+    // first finds no file (`Spawn`); the second reads the answer either
+    // before the first one's re-check forgets it (`Spawn` too) or after
+    // (`ProgramUnavailable`, the answer then missing): both are allowed,
+    // whichever the schedule gives.
+    let (a, b) = tokio::join!(
+        programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
+        programs.run_turn(turn(AgentProgram::ClaudeCode, cwd.path())),
+    );
+    for result in [a, b] {
+        assert!(
+            matches!(
+                result,
+                Err(HarnessError::Spawn(_) | HarnessError::ProgramUnavailable { .. })
+            ),
+            "{:?}",
+            result.err()
+        );
+    }
+    next_programs_updated(&mut events).await;
+    assert_eq!(
+        service.status().await.programs[0].state,
+        ProgramState::Missing
+    );
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "one change, one event");
+}
+
+#[tokio::test]
+async fn the_status_runs_nothing_and_says_unchecked_until_a_check_ends() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    // A stand-in codex too: a program this build cannot run is still checked
+    // on request, and shown with what was found.
+    let codex = stand_in(bin.path(), "codex", "codex-cli 0.151.0");
+    let service = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    let read = service.status().await;
+    assert_eq!(
+        read.programs
+            .iter()
+            .map(|p| (p.program, p.state))
+            .collect::<Vec<_>>(),
+        [
+            (AgentProgram::ClaudeCode, ProgramState::Unchecked),
+            (AgentProgram::Agy, ProgramState::Unsupported),
+            (AgentProgram::Codex, ProgramState::Unsupported)
+        ]
+    );
+    assert_eq!(read.git.state, GitState::Unchecked);
+    assert!(
+        runs_of(bin.path(), "claude").is_empty(),
+        "a status read runs nothing"
+    );
+    let checked = checked(&service, bin.path()).await;
+    let found = &checked.programs[2];
+    assert_eq!(
+        (
+            found.state,
+            found.path.as_deref(),
+            found.version.as_deref(),
+            found.message.as_deref()
+        ),
+        (
+            ProgramState::Unsupported,
+            codex.to_str(),
+            Some("0.151.0"),
+            Some("This daemon cannot run Codex yet.")
+        )
+    );
+    assert_eq!(
+        (checked.git.state, checked.git.version.as_deref()),
+        (GitState::Ok, Some("2.47.1"))
+    );
+    assert_eq!(checked.git.path.as_deref(), bin.path().join("git").to_str());
+    let claude = &checked.programs[0];
+    assert_eq!(
+        (
+            claude.state,
+            claude.version.as_deref(),
+            claude.minimum.as_deref()
+        ),
+        (ProgramState::Ok, Some("2.1.332"), Some("2.1.331"))
+    );
+    assert_eq!(
+        claude.path.as_deref(),
+        Some(bin.path().join("claude").to_str().unwrap())
+    );
+    assert_eq!(
+        (
+            claude.plugin_id.as_deref(),
+            claude.command.as_deref(),
+            claude.message.as_deref()
+        ),
+        (Some("claude-code"), Some("claude"), None)
+    );
+    assert!(claude.installable && claude.checked_at.is_some());
+    assert_eq!(
+        service.status().await.programs[0],
+        checked.programs[0],
+        "the held answer"
+    );
+}
+
+#[tokio::test]
+async fn installable_is_false_under_a_flag_or_the_guard() {
+    let bin = TempDir::new().unwrap();
+    let flagged = CommandFinder::new(vec![bin.path().into()]).with_override(
+        "claude",
+        CommandOverride {
+            flag: "--claude-bin".into(),
+            to: OverrideTo::Path(bin.path().join("nothing")),
+        },
+    );
+    let status = checked(&ProgramService::new(manager(flagged).await), bin.path()).await;
+    assert_eq!(
+        (status.programs[0].state, status.programs[0].installable),
+        (ProgramState::Missing, false)
+    );
+    let guarded = CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude");
+    let status = checked(&ProgramService::new(manager(guarded).await), bin.path()).await;
+    assert_eq!(
+        (
+            status.programs[0].state,
+            status.programs[0].installable,
+            status.programs[0].checked_at
+        ),
+        (ProgramState::Missing, false, None)
+    );
+    assert!(status.programs[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .starts_with("Claude Code does not run here:"));
+}
+
+#[tokio::test]
+async fn git_is_checked_only_on_request_and_never_this_computer_s() {
+    let bin = TempDir::new().unwrap();
+    let service = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    assert_eq!(service.status().await.git.state, GitState::Unchecked);
+
+    // A git that nothing made: missing, with the sentence and nothing else.
+    let nothing = bin.path().join("nothing-here");
+    let missing = smithagents_server::git::with_git_program(nothing, service.check())
+        .await
+        .git;
+    assert_eq!(missing.state, GitState::Missing);
+    assert_eq!(
+        missing.message.as_deref(),
+        Some("git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.")
+    );
+    assert_eq!((&missing.path, &missing.version), (&None, &None));
+    assert!(missing.checked_at.is_some());
+    assert_eq!(service.status().await.git, missing, "what the check found");
+
+    // A git that says its version.
+    let ok = checked(&service, bin.path()).await.git;
+    assert_eq!(
+        (ok.state, ok.version.as_deref(), ok.message.as_deref()),
+        (GitState::Ok, Some("2.47.1"), None)
+    );
+    assert_eq!(ok.path.as_deref(), bin.path().join("git").to_str());
+    assert_eq!(service.status().await.git, ok);
+    assert_eq!(
+        runs_of(bin.path(), "git"),
+        ["version"],
+        "one check, one run"
+    );
+
+    // A git that ran and printed a line with no version in it still runs.
+    let own = TempDir::new().unwrap();
+    let odd = stand_in(own.path(), "git", "git, a build of its own");
+    let found = smithagents_server::git::with_git_program(odd.clone(), service.check())
+        .await
+        .git;
+    assert_eq!(
+        (found.state, found.version, found.message),
+        (GitState::Ok, None, None)
+    );
+    assert_eq!(found.path.as_deref(), odd.to_str());
+    assert_eq!(runs_of(own.path(), "git"), ["version"]);
+    // The status after it runs nothing more.
+    service.status().await;
+    assert_eq!(runs_of(own.path(), "git"), ["version"]);
+    assert_eq!(runs_of(bin.path(), "git"), ["version"]);
+
+    // `program_file`: a value that holds `/` is that path; a relative one
+    // comes back absolute.
+    let given = bin.path().join("some").join("git");
+    let seen = smithagents_server::git::with_git_program(given.clone(), async {
+        smithagents_server::git::program_file()
+    })
+    .await;
+    assert_eq!(seen, Some(given));
+    let relative = smithagents_server::git::with_git_program(PathBuf::from("bin/git"), async {
+        smithagents_server::git::program_file()
+    })
+    .await
+    .unwrap();
+    assert!(
+        relative.is_absolute() && relative.ends_with("bin/git"),
+        "{relative:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The edge of the two limits: an answer is used only while it is younger
+// than the limit, so one exactly that old asks again.
+
+#[tokio::test]
+async fn an_answer_exactly_usable_for_old_is_not_used() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let programs = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    tokio::time::pause();
+    let _frozen = freeze();
+    programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+    tokio::time::advance(USABLE_FOR - Duration::from_millis(1)).await;
+    programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+    assert_eq!(
+        runs_of(bin.path(), "claude"),
+        ["version"],
+        "1 ms short of the limit: used"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    programs.runnable(AgentProgram::ClaudeCode).await.unwrap();
+    assert_eq!(
+        runs_of(bin.path(), "claude"),
+        ["version", "version"],
+        "exactly the limit: asks again"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_exactly_refuses_for_old_asks_again() {
+    let bin = TempDir::new().unwrap();
+    let programs = ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await);
+    tokio::time::pause();
+    let _frozen = freeze();
+    assert!(programs.runnable(AgentProgram::ClaudeCode).await.is_err());
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    tokio::time::advance(REFUSES_FOR - Duration::from_millis(1)).await;
+    assert!(
+        programs.runnable(AgentProgram::ClaudeCode).await.is_err(),
+        "1 ms short of the limit: still refused"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(
+        programs.runnable(AgentProgram::ClaudeCode).await.is_ok(),
+        "exactly the limit: checks again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The seam: `Programs`
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_stream_hello.jsonl"
+);
+
+fn sh_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Writes `<bin>/claude`, a wrapper that exports the fixture, the record
+/// files in `records` and `FAKE_CLAUDE_VERSION=2.1.332 (Claude Code)`, then
+/// `exec`s fake-claude; `extra` is exported too. A `--version` is also
+/// counted, one line in `<records>/versions`.
+fn wrapped_claude_with(bin: &Path, records: &Path, extra: &[(&str, &str)]) -> PathBuf {
+    wrapped_named_with(bin, "claude", records, extra)
+}
+
+/// [`wrapped_claude_with`] under the command name `name`.
+fn wrapped_named_with(bin: &Path, name: &str, records: &Path, extra: &[(&str, &str)]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
+    let mut script = String::from("#!/bin/sh\n");
+    script.push_str(&format!(
+        "if [ \"$1\" = \"--version\" ]; then echo version >> {}; fi\n",
+        sh_quoted(records.join("versions").to_str().unwrap())
+    ));
+    let mut vars = vec![
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE.to_owned()),
+        (
+            "FAKE_CLAUDE_ARGS_FILE",
+            records.join("args").to_str().unwrap().to_owned(),
+        ),
+        (
+            "FAKE_CLAUDE_CWD_FILE",
+            records.join("cwd").to_str().unwrap().to_owned(),
+        ),
+        ("FAKE_CLAUDE_VERSION", "2.1.332 (Claude Code)".to_owned()),
+    ];
+    vars.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+    for (name, value) in vars {
+        script.push_str(&format!("export {name}={}\n", sh_quoted(&value)));
+    }
+    script.push_str(&format!("exec {} \"$@\"\n", sh_quoted(fake)));
+    let path = bin.join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wrapped_claude(bin: &Path, records: &Path) -> PathBuf {
+    wrapped_claude_with(bin, records, &[])
+}
+
+fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
+    TurnRequest {
+        program,
+        prompt: "hello".into(),
+        cwd: cwd.to_path_buf(),
+        resume_session_id: None,
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        env: AgentEnv::default(),
+    }
+}
+
+fn structured(program: AgentProgram, cwd: &Path) -> StructuredRequest {
+    StructuredRequest {
+        program,
+        prompt: "hello".into(),
+        cwd: cwd.to_path_buf(),
+        schema: serde_json::json!({"type": "object"}),
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        timeout: Duration::from_secs(10),
+        env: AgentEnv::default(),
+    }
+}
+
+#[tokio::test]
+async fn the_seam_runs_the_file_the_check_found_with_the_pinned_command_line() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let events: Vec<_> = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(HarnessEvent::TurnCompleted {
+                is_error: false,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    let argv = std::fs::read_to_string(records.path().join("args")).unwrap();
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--dangerously-skip-permissions"
+        ]
+    );
+    assert!(
+        records.path().join("cwd").exists(),
+        "the wrapper the check found ran"
+    );
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        let err = programs
+            .run_turn(turn(program, cwd.path()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("This daemon cannot run {} yet.", program.name())
+        );
+    }
+}
+
+#[tokio::test]
+async fn before_it_is_connected_a_run_says_this_daemon_cannot_run_the_program_yet() {
+    let programs = Programs::new();
+    let cwd = TempDir::new().unwrap();
+    let err = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        HarnessError::ProgramUnavailable {
+            program: AgentProgram::ClaudeCode,
+            ..
+        }
+    ));
+    assert_eq!(err.to_string(), "This daemon cannot run Claude Code yet.");
+    let err = programs
+        .run_structured(structured(AgentProgram::Codex, cwd.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "This daemon cannot run Codex yet.");
+}
+
+#[tokio::test]
+async fn under_the_guard_a_turn_and_a_pass_run_nothing_and_say_why() {
+    let bin = TempDir::new().unwrap();
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude")).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let turn_err = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    let pass_err = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    for err in [turn_err, pass_err] {
+        assert!(
+            err.to_string().starts_with("Claude Code does not run here: this daemon was started with SMITHAGENTS_NO_PROGRAM_LOOKUP=1"),
+            "{err}"
+        );
+    }
+    assert!(runs_of(bin.path(), "claude").is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_says_its_polish_sentence_when_the_plugin_is_turned_off() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let m = manager(CommandFinder::new(vec![bin.path().into()])).await;
+    let service = ProgramService::new(m.clone());
+    let programs = Programs::new();
+    programs.connect(service);
+    let id = m
+        .agent_providers()
+        .into_iter()
+        .find(|p| p.program() == Some(AgentProgram::ClaudeCode))
+        .unwrap()
+        .plugin_id;
+    m.set_enabled(&id, false).await.unwrap();
+    let cwd = TempDir::new().unwrap();
+    let pass = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pass.to_string(),
+        format!("Claude Code is turned off on this runtime (its plugin, {id}, is disabled).")
+    );
+    let turn = programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        turn.to_string()
+            .ends_with("Turn the plugin on, then send again."),
+        "{turn}"
+    );
+    assert!(!records.path().join("args").exists(), "nothing ran");
+}
+
+#[tokio::test]
+async fn the_seam_gives_the_harness_the_version_its_status_read() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude_with(
+        bin.path(),
+        records.path(),
+        &[
+            (
+                "FAKE_CLAUDE_STDERR",
+                "error: unknown option '--permission-prompts'",
+            ),
+            ("FAKE_CLAUDE_EXIT", "1"),
+        ],
+    );
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let err = programs
+        .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap_err();
+    // 2.1.332 is not older than 2.1.259.
+    assert!(
+        matches!(err, HarnessError::ProgramLacksOption { .. }),
+        "{err:?}"
+    );
+    let versions = std::fs::read_to_string(records.path().join("versions")).unwrap();
+    assert_eq!(versions.lines().count(), 1, "one --version, for the status");
+}
+
+#[tokio::test]
+async fn a_provider_s_default_model_is_given_when_the_runtime_names_none() {
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_named_with(bin.path(), "modelled-cli", records.path(), &[]);
+    let text = agent("modelled", "claude_code", &["MODELLED_KEY"], None).replace(
+        "[provides.agent]\n",
+        "[provides.agent]\ndefault_model = \"example-model\"\n",
+    );
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager_of(
+            vec![builtin(&text)],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    programs
+        .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let first = args();
+    assert!(first.contains("--model\nexample-model"), "{first:?}");
+    let mut named = turn(AgentProgram::ClaudeCode, cwd.path());
+    named.model = Some("opus".into());
+    programs
+        .run_turn(named)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let second = args();
+    assert!(second.contains("--model\nopus"), "{second:?}");
+    assert!(!second.contains("example-model"), "{second:?}");
+    assert!(!first.contains("opus"), "{first:?}");
+}
+
+/// A model that is not a model name reaches no command line, for a turn and
+/// for a polish pass alike, whichever way it was read.
+#[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pass() {
+    // The only test of this binary that gives a run a bad model, so the
+    // seam's lines in the shared log are this test's own.
+    let logs = logs();
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_claude(bin.path(), records.path());
+    let programs = Programs::new();
+    programs.connect(ProgramService::new(
+        manager(CommandFinder::new(vec![bin.path().into()])).await,
+    ));
+    let cwd = TempDir::new().unwrap();
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    for bad in ["-p rm", "opus plan", "-x"] {
+        let mut t = turn(AgentProgram::ClaudeCode, cwd.path());
+        t.model = Some(bad.into());
+        programs
+            .run_turn(t)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let line = args();
+        assert!(
+            !line.lines().any(|a| a == "--model" || a == bad),
+            "{bad}: {line:?}"
+        );
+        // The run still ran with its own options.
+        assert!(line.lines().any(|a| a == "-p"), "{line:?}");
+
+        let mut s = structured(AgentProgram::ClaudeCode, cwd.path());
+        s.model = Some(bad.into());
+        let _ = programs.run_structured(s).await;
+        let line = args();
+        assert!(
+            !line.lines().any(|a| a == "--model" || a == bad),
+            "{bad}: {line:?}"
+        );
+        assert!(line.lines().any(|a| a == "--restricted"), "{line:?}");
+    }
+    // A real name still passes, through both.
+    let mut t = turn(AgentProgram::ClaudeCode, cwd.path());
+    t.model = Some("example-model".into());
+    programs
+        .run_turn(t)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(args().contains("--model\nexample-model"), "{}", args());
+
+    // A provider with a model of its own. A STORED model that is not a model
+    // name reaches the seam as no model (the service reads it so), and the
+    // provider's own then applies; a REQUEST's own bad model is no model and
+    // is not replaced by the provider's.
+    let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    wrapped_named_with(bin.path(), "modelled-cli", records.path(), &[]);
+    let text = agent("modelled", "claude_code", &["MODELLED_KEY"], None).replace(
+        "[provides.agent]\n",
+        "[provides.agent]\ndefault_model = \"example-model\"\n",
+    );
+    let modelled = Programs::new();
+    modelled.connect(ProgramService::new(
+        manager_of(
+            vec![builtin(&text)],
+            CommandFinder::new(vec![bin.path().into()]),
+        )
+        .await,
+    ));
+    let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
+    let stored_bad_as_the_service_reads_it = turn(AgentProgram::ClaudeCode, cwd.path());
+    modelled
+        .run_turn(stored_bad_as_the_service_reads_it)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(args().contains("--model\nexample-model"), "{}", args());
+    let mut own_bad = turn(AgentProgram::ClaudeCode, cwd.path());
+    own_bad.model = Some("-q bad".into());
+    modelled
+        .run_turn(own_bad)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let line = args();
+    assert!(
+        !line.lines().any(|a| a == "--model") && !line.contains("example-model"),
+        "{line:?}"
+    );
+    assert!(line.lines().any(|a| a == "-p"), "{line:?}");
+
+    // The seam's own warning, once per run and by kind only: the capture is
+    // proved by finding the line before anything is said of its content.
+    let text = logs.text();
+    for (whose, runs) in [("a turn's", 4), ("a polish pass's", 3)] {
+        let line = format!("a model that is not a model name was left out of {whose} request");
+        let found: Vec<&str> = text.lines().filter(|l| l.contains(&line)).collect();
+        assert_eq!(found.len(), runs, "{whose}:\n{text}");
+        for l in found {
+            assert!(
+                !l.contains("-p rm")
+                    && !l.contains("opus plan")
+                    && !l.contains("-x")
+                    && !l.contains("-q bad"),
+                "{l}"
+            );
+        }
+    }
+}

@@ -4,6 +4,8 @@ pub mod claude;
 pub mod claude_parser;
 #[cfg(feature = "test-util")]
 pub mod fake;
+pub mod programs;
+pub(crate) mod run;
 pub mod structured;
 
 use std::path::PathBuf;
@@ -11,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use smithagents_core::agent::{AgentProgram, Effort};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
 use crate::secrets::AgentEnv;
@@ -19,10 +22,14 @@ use crate::secrets::AgentEnv;
 /// `env`, never a value.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    /// The agent program that runs the turn.
+    pub program: AgentProgram,
     pub prompt: String,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
+    /// The program's effort level; none leaves it at the program's own.
+    pub effort: Option<Effort>,
     pub system_prompt_append: Option<String>,
     /// The variables the agent's process is given, over what it inherits
     /// from the daemon (`child_env::agent_process_env` says what that is).
@@ -97,17 +104,16 @@ pub enum HarnessError {
         program: &'static str,
         option: &'static str,
     },
-    /// The daemon runs no agent program: it was started under the program
-    /// guard (SMITHAGENTS_NO_PROGRAM_LOOKUP exactly `1`) with no
-    /// `--claude-bin`, so its harness is [`NoProgramHarness`]. Nothing was
-    /// started, and its sentence says how to run agents.
-    #[error(
-        "Agents do not run here: this daemon was started with \
-         SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-         variable for everything cargo runs). Start it with SMITHAGENTS_NO_PROGRAM_LOOKUP=0 \
-         to run agents."
-    )]
-    NoAgentProgram,
+    /// The program cannot run here now: which one, and the sentence that says
+    /// why ([`crate::programs::Unusable`]'s). Its `Display` is the sentence,
+    /// for a turn's message and a pass's; a log takes the program's name and
+    /// the class only, since the sentence of a flag's file that is gone names
+    /// that file.
+    #[error("{sentence}")]
+    ProgramUnavailable {
+        program: AgentProgram,
+        sentence: String,
+    },
 }
 
 /// A single non-streaming run whose answer must match a JSON schema. Its
@@ -115,9 +121,9 @@ pub enum HarnessError {
 ///
 /// A structured run reads only inside `cwd`: the program's tools refuse a
 /// path outside that folder at once, without asking, whatever the prompt or
-/// a file it read says; it has no tool but `allowed_tools` and no folder but
-/// `cwd`. Every harness meets this, whatever its program; a program that
-/// cannot be held to it is given no structured run.
+/// a file it read says; it has no tool but the adapter's read-only ones and
+/// no folder but `cwd`. Every harness meets this, whatever its program; a
+/// program that cannot be held to it is given no structured run.
 ///
 /// What real runs showed, and what nobody has tried. Real runs of Claude
 /// Code 2.1.332 under [`claude`]'s structured command line showed: a read
@@ -132,12 +138,15 @@ pub enum HarnessError {
 /// `CLAUDE.md`); and a sign-in the daemon assigns (`env` holding one).
 #[derive(Debug, Clone)]
 pub struct StructuredRequest {
+    /// The agent program that runs it.
+    pub program: AgentProgram,
     pub prompt: String,
     pub cwd: PathBuf,
     pub schema: serde_json::Value,
     pub model: Option<String>,
+    /// As [`TurnRequest::effort`].
+    pub effort: Option<Effort>,
     pub system_prompt_append: Option<String>,
-    pub allowed_tools: Vec<String>,
     pub timeout: Duration,
     /// As [`TurnRequest::env`].
     pub env: AgentEnv,
@@ -162,71 +171,4 @@ pub trait Harness: Send + Sync {
         &self,
         req: StructuredRequest,
     ) -> Result<StructuredResult, HarnessError>;
-}
-
-/// The harness of a daemon that runs no agent program: one started under
-/// the program guard (SMITHAGENTS_NO_PROGRAM_LOOKUP exactly `1`) with no
-/// `--claude-bin`. It starts nothing, whatever the file system holds: every
-/// turn and every structured run (a polish pass) fails with
-/// [`HarnessError::NoAgentProgram`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoProgramHarness;
-
-#[async_trait]
-impl Harness for NoProgramHarness {
-    async fn run_turn(
-        &self,
-        _req: TurnRequest,
-    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        Err(HarnessError::NoAgentProgram)
-    }
-
-    async fn run_structured(
-        &self,
-        _req: StructuredRequest,
-    ) -> Result<StructuredResult, HarnessError> {
-        Err(HarnessError::NoAgentProgram)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn the_harness_of_no_program_fails_every_run_with_its_sentence() {
-        let turn = TurnRequest {
-            prompt: "hello".into(),
-            cwd: PathBuf::from("/path/to/nowhere"),
-            resume_session_id: None,
-            model: None,
-            system_prompt_append: None,
-            env: AgentEnv::default(),
-        };
-        let structured = StructuredRequest {
-            prompt: "hello".into(),
-            cwd: PathBuf::from("/path/to/nowhere"),
-            schema: serde_json::json!({}),
-            model: None,
-            system_prompt_append: None,
-            allowed_tools: Vec::new(),
-            timeout: Duration::from_secs(1),
-            env: AgentEnv::default(),
-        };
-        assert!(matches!(
-            NoProgramHarness.run_turn(turn).await,
-            Err(HarnessError::NoAgentProgram)
-        ));
-        assert!(matches!(
-            NoProgramHarness.run_structured(structured).await,
-            Err(HarnessError::NoAgentProgram)
-        ));
-        assert_eq!(
-            HarnessError::NoAgentProgram.to_string(),
-            "Agents do not run here: this daemon was started with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-             variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
-        );
-    }
 }

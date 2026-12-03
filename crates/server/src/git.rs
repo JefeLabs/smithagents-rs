@@ -132,6 +132,39 @@ pub fn set_program(program: PathBuf) {
     let _ = PROGRAM.set(program);
 }
 
+/// The git program as the daemon runs it, from [`program`] (which knows
+/// `--git-bin` and the tests' hook): a value that holds `/` is that file,
+/// made absolute against the working directory when it is relative; else the
+/// first `git` in an absolute folder of `PATH` (a relative entry is skipped)
+/// that is a file with an execute bit; `None` when there is none.
+pub fn program_file() -> Option<PathBuf> {
+    let program = program();
+    if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        return Some(std::path::absolute(&program).unwrap_or(program));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&program))
+        .find(|file| is_executable_file(file))
+}
+
+/// A file (links followed) with an execute bit.
+fn is_executable_file(file: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(file) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 fn program() -> PathBuf {
     #[cfg(feature = "test-util")]
     if let Ok(program) = PROGRAM_OVERRIDE.try_with(PathBuf::clone) {

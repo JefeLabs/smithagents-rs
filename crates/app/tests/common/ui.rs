@@ -17,7 +17,7 @@ use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ConnectionInfoSource;
 use smithagents_app::theme_adapter::{srgb_to_hsla, AppearanceListener, SystemAppearanceSource};
-use smithagents_core::agent::{Agent, AgentState};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
 use smithagents_theme::native::NativeTheme;
@@ -52,6 +52,7 @@ pub fn agent(name: &str) -> Agent {
         created_at: at,
         closed_at: None,
         intent_id: None,
+        program: AgentProgram::ClaudeCode,
     }
 }
 

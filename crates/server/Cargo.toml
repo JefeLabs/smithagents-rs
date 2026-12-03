@@ -40,6 +40,7 @@ tokio-rustls.workspace = true
 rcgen.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+semver.workspace = true
 
 [features]
 test-util = []

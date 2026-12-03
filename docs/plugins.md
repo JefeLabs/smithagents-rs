@@ -2517,8 +2517,11 @@ NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
    program's sign-in rule when `[agent_env]` assigns that program a sign-in
    (below).
 2. Each variable of `[agent_env]`, set to its value, replacing an inherited
-   one of the same name.
-3. What the daemon sets itself: nothing yet.
+   one of the same name, except a variable that another agent program's
+   sign-in rule names: that one is given to that program's agents only
+   (below).
+3. What the daemon sets itself: the agent provider's `fixed_env`, then
+   `MISE_NOT_FOUND_AUTO_INSTALL=false`.
 
 The process starts with that environment alone: it is cleared, then each
 variable is set. An agent's turn and a polish pass are both given it; `git`
@@ -2526,13 +2529,18 @@ and every command the daemon runs get none of it.
 
 **The sign-in rule.** Each agent program has one: the variables that pick
 which account the program signs in with or where its requests go, and the
-variable that names the program's own folder. The code that builds an
-agent's process knows no program; it applies the rule of the agent's
-program. Claude Code's is the only rule yet: each other agent program
-brings its own. When `[agent_env]` names one of the rule's variables, or
-its folder, it assigns the program a sign-in: then none of the rule's
-variables is inherited from the daemon, and only those `[agent_env]` names
-are set. When it names none, they are inherited as before.
+variable that names the program's own folder. Each agent provider's
+manifest declares its program's rule (`sign_in_variables` and
+`sign_in_folder`, see [agent providers](#agent-providers)), and the daemon
+reads the rules from the manifests alone; the code that builds an agent's
+process knows no program, it applies the rule of the agent's program. When
+`[agent_env]` names one of the rule's variables, or its folder, it assigns
+the program a sign-in: then none of the rule's variables is inherited from
+the daemon, and only those `[agent_env]` names are set. When it names none,
+they are inherited as before. A program's sign-in variable that
+`[agent_env]` names reaches that program's agents only: another program's
+agents are not given it, and one the daemon's own environment holds still
+reaches every agent. See [agent programs](agent-programs.md#each-programs-sign-in).
 
 Claude Code's folder is `CLAUDE_CONFIG_DIR`, and its 19 variables, from
 Claude Code's documentation as read on 2026-11-29, are in three groups:
@@ -2881,12 +2889,23 @@ HTTPS through the host.
   `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`, then `shims`),
   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. A candidate counts
   only if it is a regular executable file owned by root or the current user
-  and not writable by its group or by others. Symbolic links are followed (a
+  and not writable by its group or by others. One its group can write is
+  kept only when the current user owns it and is not root, others cannot
+  write it, and that group is the user's own and a group whose id is the
+  user's id (taken as the user's private group, as a Linux with private
+  groups gives: an npm that ran under a umask of 002 leaves its programs
+  so). Only the id is compared, never who is in the group. A group with
+  another id never counts: on macOS the group is staff, which every account
+  of the Mac is in, so any of them could change such a program, and it is
+  refused, as is root's, also for a daemon that runs as root. That holds for
+  every command the daemon runs, a secrets provider's too. Symbolic links
+  are followed (a
   Homebrew or mise command is a link); their target must pass. Every
   program the daemon runs here (the plugin host's: a plugin's command, for
   a check or a run; a `secrets.toml` command; `node` and a placed mise,
-  under **Installing**; not an agent's turn, whose program is run as
-  `--claude-bin` gives it, see [agent providers](#agent-providers)),
+  under **Installing**; an agent's turn and a polish pass run the file
+  this lookup found, or a flag's, and are given the same variable, see
+  [agent providers](#agent-providers)),
   except an install's own `mise use`, is given
   `MISE_NOT_FOUND_AUTO_INSTALL=false`, over any variable of the same name:
   a command found in mise's shims directory is mise itself, which would
@@ -2935,7 +2954,9 @@ HTTPS through the host.
   placed mise's) would otherwise write to its own folders and ask the
   network for its releases. With the three, mise installs nothing,
   writes nothing and asks the network for nothing. An install's own
-  `mise use` is not given them.
+  `mise use` is not given them. The Codex provider's check is also given
+  `CODEX_HOME=/dev/null/codex`, so that asking Codex its version writes
+  nothing; a run is never given it.
 - **State.** When a command is missing or too old, the plugin's state is
   `needs_setup`, naming the command, why, its `install_url` and `install`
   hints. Nothing runs until it is fixed. A manual sync checks again.
@@ -3581,30 +3602,30 @@ read, so an agent provider whose program hangs reads `ready`; and when no
 flag gives a provider's command, the daemon logs `an agent provider's
 command is looked up: no flag gives its file` once per provider in each
 run, so its log holds up to three such lines after every start. Every
-agent still runs Claude Code from `--claude-bin`, as before, so disabling
-`claude-code` (or `agy` or `codex`) changes nothing yet. The state and what
-runs can differ today, too: `claude-code`'s state comes from the lookup
-under [commands](#commands) (or the flag's file, made absolute when the
-daemon starts), while an agent runs `--claude-bin` as given (by default the
-first `claude` on the daemon's `PATH`, whatever its modes, and nothing when
-`SMITHAGENTS_NO_PROGRAM_LOOKUP` is `1`, see **Lookup** under
-[commands](#commands); a relative value from the agent's folder), so it can
-read `not installed` while agents run,
-or `ready` while they do not start; running an agent through its
-provider's program, which is planned, makes the two one. Nothing applies
-the manifests' sign-in rules, default models or plan windows to an agent
-yet (the daemon reads the sign-in variables only to keep one out of two
-providers): the sign-in variables of Claude Code's manifest are the 19 the
-agent's environment uses (see [the agent's
-environment](#the-agents-environment), under [secrets](#secrets)), held
-equal by a test. An Install through the route
+agent's turn and every polish pass of Claude Code runs the file its
+program's status found, a flag's or the lookup's (see **Lookup** under
+[commands](#commands)), and no longer `claude` as `--claude-bin` gave it,
+so the state and what runs are one: disabling `claude-code` stops Claude
+Code's turns and polish passes (each is refused with its sentence), and a
+program that is not installed, too old or guarded is refused with its
+sentence, never started. The manifests' sign-in rules and `default_model`
+are applied: an agent's process is given the sign-in of its own program
+only, and a run with no model named is given the provider's
+`default_model` (see [the agent's environment](#the-agents-environment),
+under [secrets](#secrets)); the sign-in variables of Claude Code's
+manifest are the 19 the app's copy of its rule lists, held equal by a test.
+The plan windows of a manifest are not applied yet. agy and Codex are still
+not run: a turn or a pass that would run either says `This daemon cannot
+run agy yet.` (`Codex`). The guide [agent programs](agent-programs.md) says
+the rest: where each program is found, its versions, its model and effort,
+and its sign-in. An Install through the route
 (`POST /v1/plugins/claude-code/commands/claude/install`, and the same for
 `agy` and `codex`) installs mise first when the daemon finds none (see
 [commands](#commands)), then runs `mise use --global claude` (or `agy`, or
 `codex`): mise's own name for the program, a native program that needs no
 Node.js. The route's `GET` names beforehand what it would install.
-Running an agent with agy or Codex, and choosing an agent's program, are
-planned.
+Running an agent with agy or Codex, and choosing a program in the app, are
+planned; the API to choose a new agent's program is built.
 
 ## Host modes and discovery
 
@@ -4629,6 +4650,8 @@ Be aware before relying on these; they do not exist today.
   own, planned.
 - More agent providers: an agent provider fulfilled by a plugin's own code
   (it needs a newer contract) or from a third party (an installed plugin).
-- An agent run by agy or Codex, and choosing an agent's program: planned.
-  Today every agent runs Claude Code from `--claude-bin` (see
-  [agent providers](#agent-providers)).
+- An agent run by agy or Codex, and choosing a program in the app: planned
+  (the API to choose a new agent's program is built).
+  Today every agent runs Claude Code (see
+  [agent providers](#agent-providers) and
+  [agent programs](agent-programs.md)).

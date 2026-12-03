@@ -1112,6 +1112,7 @@ fn a_crossed_limit_never_reads_as_met() {
         model.apply(Action::AgentDefaultsLoaded(AgentDefaults {
             queue_limit: None,
             limits: limits.clone(),
+            ..AgentDefaults::default()
         }));
         runtime_info(&model, now(), &zone()).map(|info| info.text())
     };

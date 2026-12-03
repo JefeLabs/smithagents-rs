@@ -8,9 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_core::secrets::{CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES};
 use smithagents_plugin_host::{
@@ -20,8 +23,8 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{HostMode, Manifest, PlanWindows, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager, AGY_PLUGIN_ID,
-    CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
+    embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager,
+    AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
 };
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -272,10 +275,7 @@ async fn the_first_plugin_to_provide_an_adapter_or_a_variable_keeps_it() {
         ]
     );
     let first = &m.agent_providers()[0];
-    assert_eq!(
-        (first.binding.command.as_str(), first.command.name.as_str()),
-        ("first-cli", "first-cli")
-    );
+    assert_eq!(first.command().name, "first-cli");
     for (id, sentence) in [
         ("second", "[provides.agent.command] names the adapter \"codex\", which another plugin provides, so this one provides no agent program"),
         ("third", "[provides.agent] names FIRST_HOME, which is already another agent provider's sign-in variable, so this one provides no agent program"),
@@ -659,6 +659,334 @@ async fn a_flag_s_file_is_named_by_no_refusal_and_no_log_line() {
 }
 
 // ---------------------------------------------------------------------------
+// One check at a time
+
+/// A command `<id>-cli` whose `--version` appends `run` to `<bin>/runs`,
+/// then waits for `<bin>/go` before it prints `1.2.3`.
+fn held_cli(bin: &Path, id: &str) {
+    let (runs, go) = (bin.join("runs"), bin.join("go"));
+    script(
+        bin,
+        &format!("{id}-cli"),
+        &format!(
+            "echo run >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\necho 1.2.3",
+            runs.display(),
+            go.display()
+        ),
+    );
+}
+
+fn runs(bin: &Path) -> usize {
+    std::fs::read_to_string(bin.join("runs"))
+        .map(|t| t.lines().count())
+        .unwrap_or(0)
+}
+
+/// Waits until the script has started `n` times; panics after a minute.
+async fn until_runs(bin: &Path, n: usize) {
+    let wait = async {
+        while runs(bin) < n {
+            tokio::time::sleep(Duration::from_millis(10)).await
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the check ran {} times, not {n}", runs(bin)));
+}
+
+#[tokio::test]
+async fn two_readers_at_once_run_one_check() {
+    let bin = TempDir::new().unwrap();
+    held_cli(bin.path(), "held");
+    let m = start(
+        vec![builtin(&agent("held", "codex", &["HELD_KEY"], None))],
+        bin.path(),
+    )
+    .await;
+    let status = tokio::spawn({
+        let m = m.clone();
+        async move { m.get("held").await }
+    });
+    until_runs(bin.path(), 1).await;
+    // A reader that would not take any held answer joins the running check.
+    let fresh = tokio::spawn({
+        let m = m.clone();
+        async move { m.checked_commands("held", Duration::ZERO).await }
+    });
+    for _ in 0..3 {
+        tokio::task::yield_now().await
+    }
+    std::fs::write(bin.path().join("go"), "").unwrap();
+    let fresh = fresh.await.unwrap().unwrap();
+    assert!(matches!(
+        status.await.unwrap().unwrap().state,
+        PluginState::Ready
+    ));
+    assert_eq!(runs(bin.path()), 1, "one --version for both");
+    assert_eq!(fresh.states.len(), 1);
+    assert!(matches!(&fresh.states[0], (name, CommandState::Ready { .. }) if name == "held-cli"));
+    // Held now: a reader that takes a minute-old answer runs nothing; one
+    // that takes none runs one check more.
+    assert_eq!(m.held_commands("held").unwrap(), Some(fresh.clone()));
+    m.checked_commands("held", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(runs(bin.path()), 1);
+    m.checked_commands("held", Duration::ZERO).await.unwrap();
+    assert_eq!(runs(bin.path()), 2);
+    // Enabling forgets the answer, and its status read starts a check; a
+    // list meanwhile has no answer to take and waits for that check.
+    std::fs::remove_file(bin.path().join("go")).unwrap();
+    let enabling = tokio::spawn({
+        let m = m.clone();
+        async move { m.set_enabled("held", true).await }
+    });
+    until_runs(bin.path(), 3).await;
+    let list = tokio::spawn({
+        let m = m.clone();
+        async move { m.list().await }
+    });
+    for _ in 0..3 {
+        tokio::task::yield_now().await
+    }
+    std::fs::write(bin.path().join("go"), "").unwrap();
+    enabling.await.unwrap().unwrap();
+    list.await.unwrap();
+    assert_eq!(
+        runs(bin.path()),
+        3,
+        "the list ran no check of its own: it waited for the one enabling started, or took its answer"
+    );
+}
+
+#[tokio::test]
+async fn readers_left_alone_when_the_check_s_caller_gave_up_run_one_check_between_them() {
+    let bin = TempDir::new().unwrap();
+    held_cli(bin.path(), "held");
+    let m = start(
+        vec![builtin(&agent("held", "codex", &["HELD_KEY"], None))],
+        bin.path(),
+    )
+    .await;
+    let reader = |m: &PluginManager| {
+        tokio::spawn({
+            let m = m.clone();
+            async move { m.checked_commands("held", Duration::ZERO).await }
+        })
+    };
+    let first = reader(&m);
+    until_runs(bin.path(), 1).await;
+    // Three readers join the check the first one runs.
+    let joiners = [reader(&m), reader(&m), reader(&m)];
+    for _ in 0..3 {
+        tokio::task::yield_now().await
+    }
+    first.abort();
+    until_runs(bin.path(), 2).await; // one of the three checks again
+    for _ in 0..3 {
+        tokio::task::yield_now().await
+    }
+    std::fs::write(bin.path().join("go"), "").unwrap();
+    for joiner in joiners {
+        assert!(joiner.await.unwrap().is_ok(), "every reader left answered");
+    }
+    assert_eq!(
+        runs(bin.path()),
+        2,
+        "one check for the three, never one each"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_s_commands_are_not_checked_on_request() {
+    let bin = TempDir::new().unwrap();
+    script(bin.path(), "off-cli", "echo 1.2.3");
+    let m = start(
+        vec![builtin(&agent("off", "codex", &["OFF_KEY"], None))],
+        bin.path(),
+    )
+    .await;
+    m.set_enabled("off", false).await.unwrap();
+    assert!(matches!(
+        m.checked_commands("off", Duration::ZERO).await,
+        Err(ManagerError::Disabled)
+    ));
+}
+
+#[tokio::test]
+async fn a_name_the_guard_denies_logs_no_look_up() {
+    let logs = logs();
+    let bin = TempDir::new().unwrap();
+    script(bin.path(), "denied-cli", "echo 1.0.0");
+    let finder = CommandFinder::new(vec![bin.path().to_path_buf()]).never_looked_up("denied-cli");
+    let m = start_with(
+        vec![builtin(&agent("denied", "codex", &["DENIED_KEY"], None))],
+        finder,
+    )
+    .await;
+    m.list().await;
+    m.checked_commands("denied", Duration::ZERO).await.unwrap();
+    assert!(
+        !logs
+            .text()
+            .contains(&format!("{AGENT_COMMAND_LOOKED_UP} plugin=denied")),
+        "{}",
+        logs.text()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The Codex provider's check
+
+/// A command `<id>-cli` whose `--version` appends the value it was given
+/// for `CODEX_HOME` (`unset` when it has none) to `<bin>/<id>.home`, then
+/// prints `1.2.3`. Never the real program.
+fn home_cli(bin: &Path, id: &str) -> PathBuf {
+    let seen = bin.join(format!("{id}.home"));
+    script(
+        bin,
+        &format!("{id}-cli"),
+        &format!(
+            "echo \"${{CODEX_HOME-unset}}\" >> '{}'\necho 1.2.3",
+            seen.display()
+        ),
+    );
+    seen
+}
+
+#[tokio::test]
+async fn the_codex_provider_s_check_is_given_a_codex_home_that_cannot_be_written() {
+    let bin = TempDir::new().unwrap();
+    let seen = home_cli(bin.path(), "boxed");
+    let m = start(
+        vec![builtin(&agent("boxed", "codex", &["BOXED_KEY"], None))],
+        bin.path(),
+    )
+    .await;
+    // The shared check, and the fresh one of `command_state`.
+    m.checked_commands("boxed", Duration::ZERO).await.unwrap();
+    assert!(matches!(
+        m.command_state("boxed", "boxed-cli").await.unwrap(),
+        CommandState::Ready { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "/dev/null/codex\n/dev/null/codex\n"
+    );
+}
+
+#[tokio::test]
+async fn a_provider_of_another_program_is_not_given_a_codex_home() {
+    let bin = TempDir::new().unwrap();
+    let seen = home_cli(bin.path(), "plain");
+    let m = start(
+        vec![builtin(&agent(
+            "plain",
+            "claude_code",
+            &["PLAIN_KEY"],
+            None,
+        ))],
+        bin.path(),
+    )
+    .await;
+    m.checked_commands("plain", Duration::ZERO).await.unwrap();
+    // A check inherits the environment of the process that runs it, so the
+    // value is whatever this test run has (`unset` where it has none):
+    // what is held is that the daemon did not set its own.
+    assert_ne!(std::fs::read_to_string(&seen).unwrap(), "/dev/null/codex\n");
+}
+
+/// A runtime that answers every sync with an empty last page, and counts
+/// them.
+#[derive(Default)]
+struct Quiet(AtomicUsize);
+
+#[async_trait]
+impl PluginRuntime for Quiet {
+    fn mode(&self) -> HostMode {
+        HostMode::InProcess
+    }
+
+    async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(SyncPage {
+            upserts: vec![],
+            deletes: vec![],
+            next_cursor: None,
+            done: true,
+            snapshot_complete: false,
+        })
+    }
+}
+
+/// Waits until `runtime` has answered `n` syncs and no run of `id` is left;
+/// panics after a minute. A status read of a plugin with resources checks
+/// no command.
+async fn until_synced(m: &PluginManager, id: &str, runtime: &Quiet, n: usize) {
+    let wait = async {
+        loop {
+            let resource = &status(m, id).await.resources[0];
+            if runtime.0.load(Ordering::SeqCst) >= n
+                && resource.last_ok_at.is_some()
+                && !resource.syncing
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not end its run {n}"));
+}
+
+#[tokio::test]
+async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_answer() {
+    let bin = TempDir::new().unwrap();
+    let seen = home_cli(bin.path(), "placed");
+    // A stand-in mise that installs nothing and says it did.
+    script(bin.path(), "mise", "exit 0");
+    let provider = agent("placed", "codex", &["PLACED_KEY"], None).replace(
+        "label = \"placed CLI\"",
+        "label = \"placed CLI\"\ninstall = { mise = \"placed-cli\" }",
+    )
+        + "\n[[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n";
+    let runtime = Arc::new(Quiet::default());
+    let m = start(
+        vec![LoadedPlugin {
+            runtime: Ok(runtime.clone()),
+            ..builtin(&provider)
+        }],
+        bin.path(),
+    )
+    .await;
+    let checks = || {
+        let text = std::fs::read_to_string(&seen).unwrap();
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    // Its first run checked its commands, once.
+    until_synced(&m, "placed", &runtime, 1).await;
+    let before = checks().len();
+    assert_eq!(before, 1);
+
+    // The install runs two checks, each in the boxed home: the installer's
+    // own after mise, then the manager's.
+    let answer = m.install_command("placed", "placed-cli").await.unwrap();
+    assert_eq!(answer.plugin.state, PluginState::Ready);
+    // The install renewed the plugin, which makes a run due: that run takes
+    // the answer the install holds and runs no `--version` of its own, and
+    // neither does a status read.
+    until_synced(&m, "placed", &runtime, 2).await;
+    assert_eq!(status(&m, "placed").await.state, PluginState::Ready);
+    assert_eq!(
+        checks(),
+        ["/dev/null/codex"; 3],
+        "the first run's check, then the install's two, and none for the run after it"
+    );
+    assert!(m.held_commands("placed").unwrap().is_some());
+}
+
+// ---------------------------------------------------------------------------
 // The built-in agent providers
 
 #[test]
@@ -805,6 +1133,33 @@ fn no_variable_is_in_two_agent_providers_rules() {
         }
     }
     assert_eq!(seen.len(), 20 + 3 + 5);
+}
+
+#[test]
+fn each_program_s_name_and_adapter_are_its_built_in_plugin_s() {
+    let mut programs = Vec::new();
+    for plugin in embedded_plugins() {
+        let Some(binding) = plugin
+            .manifest
+            .provides
+            .agent
+            .as_ref()
+            .and_then(|r| r.command.as_ref())
+        else {
+            continue;
+        };
+        let program = AgentProgram::from_adapter(&binding.adapter)
+            .expect("a built-in provider's adapter is a program's");
+        assert_eq!(
+            program.name(),
+            plugin.manifest.name,
+            "{}",
+            plugin.manifest.id
+        );
+        programs.push(program);
+    }
+    // Each program has its provider, so the loop above read all three.
+    assert_eq!(programs, AgentProgram::ALL);
 }
 
 #[tokio::test]
