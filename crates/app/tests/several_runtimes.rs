@@ -1900,6 +1900,15 @@ fn this_computer_is_offered_once_per_workspace(cx: &mut TestAppContext) {
         "This computer is already a runtime of this Workspace."
     );
     assert!(chosen(cx, window, WHERE_ID).contains("Another machine, over SSH"));
+    // The choice that cannot be made is not a Tab stop: from the runtime's
+    // name, Tab goes on to the choice that can.
+    click(cx, window, RUNTIME_NAME_INPUT_ID);
+    press(cx, window, "tab");
+    assert!(
+        !has_focus(cx, window, WHERE_LOCAL_ID),
+        "a disabled choice is skipped"
+    );
+    assert!(has_focus(cx, window, WHERE_SSH_ID));
     click(cx, window, CANCEL_FORM_ID);
     let written = fs::read(&list_file).unwrap();
     assert_eq!(

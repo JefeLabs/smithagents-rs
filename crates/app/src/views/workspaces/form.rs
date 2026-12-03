@@ -686,13 +686,12 @@ impl WorkspaceForm {
         )
     }
 
-    /// Records whether the Add form's `This computer` is taken, and makes
-    /// its choice a Tab stop or not. A form that holds no choice of it is
-    /// not changed.
+    /// Records whether the Add form's `This computer` is taken. The choice
+    /// is drawn disabled while it is, which also takes it out of the Tab
+    /// order. A form that holds no choice of it is not changed.
     fn set_local_taken(&mut self, taken: bool) {
         if let FormKind::AddRuntime { has_local, .. } = &mut self.kind {
             *has_local = taken;
-            let _ = self.where_radios[0].clone().tab_stop(!taken);
         }
     }
 
