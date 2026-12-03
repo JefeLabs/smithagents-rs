@@ -60,6 +60,7 @@ use smithagents_app::workspace_vm::{
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, RuntimeId, RuntimeRef, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
+    MORE_RUNTIMES_UNREADABLE_TEXT,
 };
 use smithagents_center_host::{HostCall, RecordingHost};
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
@@ -1873,6 +1874,36 @@ fn adding_a_runtime_on_another_machine_saves_it_then_asks_to_install(cx: &mut Te
         "the shell is the same throughout"
     );
     assert_eq!(shown(cx, &root), STUDIO);
+}
+
+#[gpui_kit::test]
+fn an_add_over_runtimes_another_version_wrote_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio's `more_runtimes` is a value this version cannot read.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": {"newer": "shape"}},
+    ]});
+    write_studio_state(&home, &json!({"shown_runtime": STUDIO}));
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+    let place = Place::Ssh(SshRuntime::new(
+        Destination::parse("dev@spare.example").unwrap(),
+    ));
+    assert_eq!(
+        add_runtime_of(cx, window, &root, &studio(), None, place),
+        Err(MORE_RUNTIMES_UNREADABLE_TEXT.to_owned())
+    );
+    assert_eq!(
+        MORE_RUNTIMES_UNREADABLE_TEXT,
+        "This Workspace's runtimes were saved by another version of SmithAgents \
+         that this one cannot read, so no runtime is added here."
+    );
+    assert_eq!(fs::read(&list_file).unwrap(), written, "nothing is written");
 }
 
 #[gpui_kit::test]

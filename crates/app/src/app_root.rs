@@ -118,9 +118,10 @@ use crate::workspace_vm::{
     SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
+    make_workspace_folder, save_for_switch, workspace_folder, AddRefused, Kept, LoadedList, Place,
     RemoveRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace,
     WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
+    MORE_RUNTIMES_UNREADABLE_TEXT,
 };
 
 gpui_kit::actions!(
@@ -1019,6 +1020,8 @@ impl AppRoot {
     ///   [`LIST_READ_ONLY_TEXT`]; on a list that cannot be written, with
     ///   [`save_failed_text`] of the store's refusal;
     /// - a Workspace that is no longer listed;
+    /// - a Workspace whose `more_runtimes` another version wrote and this
+    ///   one cannot read, with [`MORE_RUNTIMES_UNREADABLE_TEXT`];
     /// - a name or a value the checks refuse, with its sentence;
     /// - a place the list refuses ([`place_refused_text`]'s sentence: too
     ///   many runtimes, this computer twice, a machine twice, a daemon of
@@ -1078,6 +1081,10 @@ impl AppRoot {
         let before = self.list.clone();
         let added = match self.list.add_runtime(workspace, name, place) {
             Ok(added) => added,
+            Err(AddRefused::MoreRuntimesUnreadable) => {
+                self.remove_folder_made(workspace, made);
+                return Err(MORE_RUNTIMES_UNREADABLE_TEXT.to_owned());
+            }
             Err(_) => {
                 // Checked above: a list that changed under it is not listed.
                 self.remove_folder_made(workspace, made);

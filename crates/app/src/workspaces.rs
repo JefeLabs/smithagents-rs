@@ -135,6 +135,10 @@ pub const LIST_SET_ASIDE_TEXT: &str =
 /// that does not hold the app home's lock.
 pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this computer. \
      Changes to the list of Workspaces are not saved in this window.";
+/// What an Add says when the Workspace's `more_runtimes` holds a value this
+/// version cannot read: another version wrote it, and an Add would lose it.
+pub const MORE_RUNTIMES_UNREADABLE_TEXT: &str = "This Workspace's runtimes were saved by another \
+     version of SmithAgents that this one cannot read, so no runtime is added here.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
 /// The most runtimes a Workspace is given: a limit on adding. A file that
@@ -932,6 +936,19 @@ impl WorkspaceList {
         if let Some(refused) = self.place_refused(Some(workspace), None, &place) {
             return Err(AddRefused::Place(refused));
         }
+        // A `more_runtimes` that is not a list is another version's value:
+        // an Add would throw it away, so it is refused. A `null` or an
+        // empty list holds nothing to lose.
+        if let Some(layout) = self.unknown.entries.get(workspace) {
+            let unreadable = layout.object.get(MORE_RUNTIMES).is_some_and(|value| {
+                !is_own(&layout.own, MORE_RUNTIMES)
+                    && !matches!(value, Value::Null)
+                    && value.as_array().is_none_or(|items| !items.is_empty())
+            });
+            if unreadable {
+                return Err(AddRefused::MoreRuntimesUnreadable);
+            }
+        }
         let id = loop {
             let candidate = RuntimeId::random();
             let taken = self.workspaces.iter().any(|listed| {
@@ -945,7 +962,7 @@ impl WorkspaceList {
                 break candidate;
             }
         };
-        // A `more_runtimes` that was not a list of runtimes is this
+        // A `more_runtimes` that was `null` or an empty list is this
         // version's key from now on, at the place it had.
         if let Some(layout) = self.unknown.entries.get_mut(workspace) {
             if layout.object.contains_key(MORE_RUNTIMES) && !is_own(&layout.own, MORE_RUNTIMES) {
@@ -1053,6 +1070,9 @@ pub enum PlaceRefused {
 pub enum AddRefused {
     NotListed,
     Place(PlaceRefused),
+    /// The Workspace's `more_runtimes` is a value this version cannot read
+    /// ([`MORE_RUNTIMES_UNREADABLE_TEXT`]).
+    MoreRuntimesUnreadable,
 }
 
 /// Why [`WorkspaceList::remove_runtime`] removed nothing.
