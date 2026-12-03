@@ -30,13 +30,19 @@ const SHELL_CHARS: usize = 200;
 const PATH_CHARS: usize = 1024;
 /// The most characters kept of a tool's version line.
 const VERSION_CHARS: usize = 200;
+/// The most characters kept of the name of an entry of `bin` that is not
+/// SmithAgents' own.
+const BIN_OTHER_CHARS: usize = 64;
+/// The most names of entries of `bin` that are not SmithAgents' own kept.
+const BIN_OTHERS_KEPT: usize = 5;
 
 /// What "Check the machine" found. Nothing in it is a secret but
 /// `check.running`'s lockfile, whose Debug hides the token and the
 /// fingerprint. Its `Debug` carries no tool's path ([`ToolFound`]), but it
 /// does carry that machine's own words as they came: the check's `home`
-/// and `user_home` (folders there), its `os` and `arch`, and an error's
-/// line: it is for a test's failure, never for a log.
+/// and `user_home` (folders there), its `os` and `arch`, the names of
+/// entries of `bin` ([`BinOthers`]), and an error's line: it is for a
+/// test's failure, never for a log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineCheck {
     /// The link's check, as Remote::check answers it: the machine, the daemon there, the one
@@ -82,6 +88,49 @@ pub struct Machine {
     /// Something listens on the daemon's HTTPS port (/proc/net/tcp and tcp6, state 0A); None
     /// where it cannot be read, or the runtime has no HTTPS.
     pub port_listening: Option<bool>,
+    /// What `bin` holds that is not SmithAgents' own, read when `bin` is a real folder there
+    /// that is not a link, can be listed and is not SmithAgents' own (`BinFolder::NotOurs`);
+    /// None otherwise, or when the answer had no such lines.
+    pub bin_others: Option<BinOthers>,
+    /// Whether what is mounted in the daemon's folder there can be told at all (`mounts=`): by
+    /// its mount table, else `df`, else `stat`. False only for `mounts=unknown`: a copy would
+    /// then be refused, so the run stops before it (`RemoteError::CannotTellMounts`). An answer
+    /// without the line (an older script's) reads as true.
+    pub mounts_known: bool,
+}
+
+impl Machine {
+    /// What a `bin` that is not SmithAgents' own stops a copy with: `StrayInBin` when it holds the
+    /// daemon's program (decision 95: the owner removes the others there), else `ForeignBin`;
+    /// None for any other `bin`.
+    pub fn bin_refusal(&self) -> Option<RemoteError> {
+        if self.bin != Some(BinFolder::NotOurs) {
+            return None;
+        }
+        Some(match &self.bin_others {
+            Some(others) if others.has_daemon => RemoteError::StrayInBin {
+                names: others.names.clone(),
+                count: others.count,
+            },
+            _ => RemoteError::ForeignBin,
+        })
+    }
+}
+
+/// The entries of a `bin` there that are not SmithAgents' own (`bin_daemon=`, `bin_others=` and
+/// `bin_other=`). Its `Debug` carries the other machine's names: it is for a test's failure,
+/// never for a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinOthers {
+    /// `bin/smithagentsd` is a plain file there, not a link.
+    pub has_daemon: bool,
+    /// Up to five entries that are not SmithAgents' own, in the order the shell listed them,
+    /// each `text::line(name, 64)`, those with nothing left dropped: the other machine's words,
+    /// shown in a sentence only and never logged.
+    pub names: Vec<String>,
+    /// How many such entries there are in all (digits alone; else the names' count), never
+    /// fewer than the names.
+    pub count: u64,
 }
 
 /// What `bin` in the daemon home is, as [`super::MACHINE_SCRIPT`] read it.
@@ -89,11 +138,24 @@ pub struct Machine {
 pub enum BinFolder {
     /// Nothing is there (`bin=none`).
     Absent,
-    /// A folder that is SmithAgents' own: empty, or holding the daemon's program, the plugins'
-    /// folder, or both, and nothing else (`bin=ours`). An install may replace it.
+    /// A folder that is SmithAgents' own (`bin=ours`): a real folder, not a link, that could be
+    /// listed and is empty or holds, hidden entries included, nothing but the daemon's program as
+    /// a plain file that is not a link and the plugins' folder as a folder that is not a link,
+    /// with nothing mounted at it or anywhere below it, as the first of these that can tell says:
+    /// the mount table there, else `df -P` of it and of each folder in it (the file system and
+    /// the mount point), else `stat`'s device numbers. The kind counts, not only the name: a
+    /// folder or a link named as the program, a file or a link named as the plugins' folder, is
+    /// not. An install may replace it.
     Ours,
     /// Anything else (`bin=other`): a folder that holds other files (the `bin` of `~/.local` or
-    /// `/usr/local`), a link, a file. No copy or activation touches it.
+    /// `/usr/local`), a hidden one included, or an entry of another kind than its name says, a
+    /// folder with something mounted at it or below it (another file system, or a folder of the
+    /// same one bound there), or one where nothing can tell, a folder that cannot be listed or
+    /// whose `ls -A` lists another number of entries than the shell saw, a link, a file. No copy
+    /// or activation touches it: an upgrade would remove what is mounted there with `bin.old`.
+    /// A mount, and a listing that does not agree, name nothing (`ForeignBin`, whose sentence
+    /// says to choose another folder: removing a mount point's contents is the harm this
+    /// prevents).
     NotOurs,
 }
 
@@ -219,19 +281,28 @@ impl Tools {
 /// the last `smithagents_machine=1`: a line the check printed before them
 /// (a lockfile of more than one line, say) cannot stand in for one of
 /// them, and the script prints each of its own values on one line. Without
-/// that marker, BadAnswer. A key given twice keeps its first value;
-/// unknown keys are ignored.
+/// that marker, BadAnswer. A key given twice keeps its first value, but
+/// `bin_other`, each value of which is a name; unknown keys are ignored.
 ///
 /// `tar`, `home_exists` and `timeout` must be `1` or `0`, else BadAnswer;
 /// each reading is `1`, `0`, or not known (empty, missing or anything
 /// else); `bin` is `none`, `ours` or `other`, else not known; `free_kb` is
 /// digits alone, else not known; `login_shell` is `text::line`'d to 200
-/// characters, None when nothing is left of it.
+/// characters, None when nothing is left of it. With `bin=other` only,
+/// `bin_daemon`, `bin_others` and the `bin_other` lines are read
+/// ([`BinOthers`]). `mounts=unknown` alone makes `mounts_known` false: any
+/// other value, or no such line (an older script's), reads as known.
 pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError> {
     let check = parse_check(stdout)?;
     let keys = Keys::after(stdout, MACHINE_MARKER).ok_or_else(|| {
         RemoteError::BadAnswer(format!("the machine check printed no {MACHINE_MARKER}"))
     })?;
+    let bin = match keys.get("bin") {
+        Some("none") => Some(BinFolder::Absent),
+        Some("ours") => Some(BinFolder::Ours),
+        Some("other") => Some(BinFolder::NotOurs),
+        _ => None,
+    };
     let machine = Machine {
         login_shell: keys
             .get("login_shell")
@@ -239,12 +310,7 @@ pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError
             .filter(|shell| !shell.is_empty()),
         tar: keys.flag("tar")?,
         home_exists: keys.flag("home_exists")?,
-        bin: match keys.get("bin") {
-            Some("none") => Some(BinFolder::Absent),
-            Some("ours") => Some(BinFolder::Ours),
-            Some("other") => Some(BinFolder::NotOurs),
-            _ => None,
-        },
+        bin,
         writable: keys.reading("writable"),
         free_bytes: keys
             .get("free_kb")
@@ -256,8 +322,41 @@ pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError
         lingers: keys.reading("linger"),
         user_manager: keys.reading("user_manager"),
         port_listening: keys.reading("port_listening"),
+        bin_others: match bin {
+            Some(BinFolder::NotOurs) => bin_others(&keys),
+            _ => None,
+        },
+        mounts_known: keys.get("mounts") != Some("unknown"),
     };
     Ok((check, machine))
+}
+
+/// What a `bin` that is not SmithAgents' own holds that is not, from the
+/// machine check's `bin_daemon=`, `bin_others=` and every `bin_other=` line:
+/// None without a `bin_daemon` that is `1` or `0`. The first five names
+/// with something left once `text::line`'d to 64 characters are kept; the
+/// count is `bin_others` when it is digits alone, else the names', and
+/// never fewer than the names.
+fn bin_others(keys: &Keys) -> Option<BinOthers> {
+    let has_daemon = keys.reading("bin_daemon")?;
+    let names: Vec<String> = keys
+        .all("bin_other")
+        .map(|name| text::line(name, BIN_OTHER_CHARS))
+        .filter(|name| !name.is_empty())
+        .take(BIN_OTHERS_KEPT)
+        .collect();
+    let kept = names.len() as u64;
+    let count = keys
+        .get("bin_others")
+        .filter(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|count| count.parse::<u64>().ok())
+        .unwrap_or(kept)
+        .max(kept);
+    Some(BinOthers {
+        has_daemon,
+        names,
+        count,
+    })
 }
 
 /// What [`super::TOOLS_SCRIPT`] printed: the lines after the last
@@ -322,6 +421,13 @@ impl<'a> Keys<'a> {
         self.0
             .iter()
             .find_map(|(k, value)| (*k == key).then_some(*value))
+    }
+
+    /// Every value of `key`, in order.
+    fn all<'k>(&'k self, key: &'k str) -> impl Iterator<Item = &'a str> + 'k {
+        self.0
+            .iter()
+            .filter_map(move |(k, value)| (*k == key).then_some(*value))
     }
 
     /// `1` or `0`; anything else, or none, is BadAnswer.
@@ -428,6 +534,8 @@ mod tests {
                 lingers: None,
                 user_manager: Some(false),
                 port_listening: None,
+                bin_others: None,
+                mounts_known: true,
             }
         );
         let machine = |changes: &[&str]| {
@@ -462,6 +570,8 @@ mod tests {
                 lingers: Some(true),
                 user_manager: Some(true),
                 port_listening: Some(true),
+                bin_others: None,
+                mounts_known: true,
             }
         );
         // A number is digits alone, and one too large to be bytes is none.
@@ -487,6 +597,18 @@ mod tests {
             parse_machine(&machine_answer(&without_bin)).unwrap().1.bin,
             None
         );
+        // What is mounted in the daemon's folder: not known only when the
+        // script says so; an older script's answer, without the line,
+        // reads as known.
+        assert!(!machine(&["mounts=unknown"]).mounts_known);
+        for mounts in [
+            "mounts=known",
+            "mounts=",
+            "mounts=Unknown",
+            "mounts=unknown ",
+        ] {
+            assert!(machine(&[mounts]).mounts_known, "{mounts}");
+        }
         // A reading that is neither 1 nor 0 is none.
         let odd = machine(&[
             "writable=yes",
@@ -545,6 +667,121 @@ mod tests {
         let mut twice = machine_lines(&["tar=1"]);
         twice.push("tar=0");
         assert!(parse_machine(&machine_answer(&twice)).unwrap().1.tar);
+    }
+
+    /// The entries of a `bin` that are not SmithAgents' own: every
+    /// `bin_other=` line is read, not only the first, five kept at most, each
+    /// cleaned and cut as the other machine's words are, and one with nothing
+    /// left dropped; the count is the machine's when it is digits alone, else
+    /// the names'. They are read for a `bin` that is not SmithAgents' own,
+    /// and only with its `bin_daemon`; what they stop a copy with follows.
+    #[test]
+    fn the_stray_entries_are_read_cleaned_and_bounded() {
+        let long = format!("\u{1b}[31m{}", "l".repeat(295));
+        assert_eq!(long.chars().count(), 300);
+        let long_line = format!("bin_other={long}");
+        let strays = |changes: &[&str]| -> Option<BinOthers> {
+            let mut lines = machine_lines(&["bin=other"]);
+            lines.extend(changes);
+            parse_machine(&machine_answer(&lines)).unwrap().1.bin_others
+        };
+        let six = [
+            "bin_other=.DS_Store",
+            long_line.as_str(),
+            "bin_other=notes",
+            "bin_other=tool",
+            "bin_other=two  words",
+            "bin_other=sixth",
+        ];
+        let names: Vec<String> = vec![
+            ".DS_Store".into(),
+            format!("[31m{}\u{2026}", "l".repeat(59)),
+            "notes".into(),
+            "tool".into(),
+            "two words".into(),
+        ];
+        assert_eq!(names[1].chars().count(), 64);
+        let mut answer = vec!["bin_daemon=1", "bin_others=7"];
+        answer.extend(six);
+        assert_eq!(
+            strays(&answer),
+            Some(BinOthers {
+                has_daemon: true,
+                names: names.clone(),
+                count: 7
+            })
+        );
+        // A count that is not digits alone is the names' count; one below
+        // the names is the names'.
+        for count in [
+            "bin_others=x",
+            "bin_others= 7",
+            "bin_others=-1",
+            "bin_others=1",
+        ] {
+            let mut answer = vec!["bin_daemon=0", count];
+            answer.extend(six);
+            assert_eq!(
+                strays(&answer),
+                Some(BinOthers {
+                    has_daemon: false,
+                    names: names.clone(),
+                    count: 5
+                }),
+                "{count}"
+            );
+        }
+        let mut no_count = vec!["bin_daemon=1"];
+        no_count.extend(six);
+        assert_eq!(strays(&no_count).map(|others| others.count), Some(5));
+        // A name with nothing left of it is counted, and not kept.
+        assert_eq!(
+            strays(&[
+                "bin_daemon=1",
+                "bin_others=2",
+                "bin_other=\u{7}\u{202e}",
+                "bin_other=kept"
+            ]),
+            Some(BinOthers {
+                has_daemon: true,
+                names: vec!["kept".into()],
+                count: 2
+            })
+        );
+        // No bin_daemon line, or one that is neither 1 nor 0: none read.
+        let mut without_daemon = vec!["bin_others=7"];
+        without_daemon.extend(six);
+        assert_eq!(strays(&without_daemon), None);
+        let mut odd_daemon = vec!["bin_daemon=yes", "bin_others=7"];
+        odd_daemon.extend(six);
+        assert_eq!(strays(&odd_daemon), None);
+        // A `bin` that is SmithAgents' own, or none, has no such entries,
+        // whatever lines follow.
+        for bin in ["bin=ours", "bin=none", "bin="] {
+            let mut lines = machine_lines(&[bin]);
+            lines.extend(&answer);
+            let machine = parse_machine(&machine_answer(&lines)).unwrap().1;
+            assert_eq!(machine.bin_others, None, "{bin}");
+        }
+
+        // What they stop a copy with.
+        let mut lines = machine_lines(&["bin=other"]);
+        lines.extend(&answer);
+        let mut machine = parse_machine(&machine_answer(&lines)).unwrap().1;
+        let read = machine.bin_others.clone();
+        assert_eq!(
+            machine.bin_refusal(),
+            Some(RemoteError::StrayInBin { names, count: 7 })
+        );
+        machine.bin_others.as_mut().unwrap().has_daemon = false;
+        assert_eq!(machine.bin_refusal(), Some(RemoteError::ForeignBin));
+        machine.bin_others = None;
+        assert_eq!(machine.bin_refusal(), Some(RemoteError::ForeignBin));
+        machine.bin_others = read;
+        for bin in [Some(BinFolder::Ours), Some(BinFolder::Absent), None] {
+            machine.bin = bin;
+            assert_eq!(machine.bin_refusal(), None, "{bin:?}");
+        }
     }
 
     /// The machine's own lines are read after its last marker: a lockfile

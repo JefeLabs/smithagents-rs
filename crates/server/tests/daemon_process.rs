@@ -2770,7 +2770,7 @@ fn every_test_has_installing_mise_taken_away() {
 // the next one is not missed.
 #[test]
 fn every_cleared_environment_keeps_both_switches() {
-    const KEPT: [(&str, &str); 6] = [
+    const KEPT: [(&str, &str); 7] = [
         (
             "crates/server/tests/daemon_process.rs",
             "spawn_in_env sets them",
@@ -2786,6 +2786,10 @@ fn every_cleared_environment_keeps_both_switches() {
         (
             "crates/client/src/remote/scripts.rs",
             "its own tests' shell stand-ins, no daemon of the build",
+        ),
+        (
+            "crates/client/tests/remote.rs",
+            "a shell stand-in's first run, no daemon",
         ),
         (
             "tools/fake-ssh/src/main.rs",
