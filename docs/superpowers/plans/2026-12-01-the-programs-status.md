@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Status, 2026-12-03.** All five tasks are built, each reviewed on its own, and the branch was reviewed whole with the plan before it. What differs from the tasks as written: a guarded program that this build cannot run reports no check time; New agent and an intent's start also wait for the start's check; listing the plugins publishes no `programs_updated` of its own.
+
 **Goal:** A client can read and check each agent program's status (and git's), hears when one changes, and a program that is not usable refuses a message, a New agent or an intent's start before anything is kept or made, each with the design's sentence; an agent can be given a program, and an intent can name one.
 
 **Architecture:** The status the first half derives in-process (`crate::programs::ProgramService`, from `docs/superpowers/plans/2026-12-01-the-program-of-an-agent.md`) goes on the wire as `smithagents_core::program::ProgramsStatus`, read from the held answers (`GET /v1/programs`, which runs nothing) or after a check (`POST /v1/programs/check`). The service publishes `programs_updated` when a state, version or path changes, whoever's check found it, checks each program this build can run at the daemon's start in the background, and is connected to the agent service, which asks it before it keeps a message, makes an agent or starts an intent.
