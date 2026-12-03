@@ -14,7 +14,8 @@
 //! a value typed and submitted, refused, submitted with no answer, closed),
 //! a table's selection (a fifty-first mark refused, two records marked, a
 //! selection action's form refused, the toolbar's actions, a local selection
-//! action asked, cancelled, asked again and run), then the connection
+//! action asked, cancelled, asked again and run), a held run that fails and
+//! one whose plan changes, told in the window, then the connection
 //! dropping. Later tasks of the plan add their steps.
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
@@ -33,7 +34,8 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use common::action_runs::{
-    approved, at, batch_id, conflict_awaiting, failed, local_command, proposed, run_id,
+    approved, at, batch_id, conflict_awaiting, event, failed, local_command, proposed, run_id,
+    running,
 };
 use common::tools::{item, page, work_status, FakeTools};
 use common::ui::{open_shell_options, scroll_changes_to_a_row};
@@ -155,12 +157,13 @@ fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     frame(cx, window);
 }
 
-/// Closes the window's notifications.
+/// Closes the window's notifications, and waits for them to leave.
 fn clear_notifications(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.update_window(window.into(), |_, window, cx| {
         window.clear_notifications(cx)
     })
     .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
     frame(cx, window);
 }
 
@@ -359,6 +362,9 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     };
     state.update(cx, |state, cx| state.select_record(record, cx));
     frame(cx, window);
+    // The notices of the runs above (a plan that changed) are closed: they
+    // are drawn over the record's buttons.
+    clear_notifications(cx, window);
     click(cx, window, record_action_id("finish"));
     click(cx, window, LOCAL_QUESTION_CANCEL_ID);
     click(cx, window, record_action_id("finish"));
@@ -471,6 +477,22 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
     }));
     frame(cx, window);
 
+    // Held runs built from the values: one fails with a sentence that names
+    // a value, and the plan of another changes after its approval. Both are
+    // told in the window, and the log holds only their ids and the kind.
+    dispatch(
+        cx,
+        window,
+        &state,
+        event(1, failed(running(approved(zebra(2))), NEVER[8], 1)),
+    );
+    dispatch(
+        cx,
+        window,
+        &state,
+        event(2, conflict_awaiting(approved(at(zebra(3), -60)))),
+    );
+
     // The connection drops, and comes back.
     dispatch(
         cx,
@@ -499,6 +521,7 @@ fn the_log_holds_nothing_of_a_run_but_its_ids_and_state(cx: &mut TestAppContext)
         "plugin_disabled",
         "an action's form opens",
         "invalid_inputs",
+        "a run's news is told",
     ] {
         assert!(log.contains(line), "the log has no line {line:?}");
     }

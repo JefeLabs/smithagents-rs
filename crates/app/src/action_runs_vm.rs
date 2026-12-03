@@ -300,6 +300,21 @@ pub fn notice(news: &RunNews, runs: &ActionRunsModel) -> Option<RunNotice> {
     run_notice(runs.run(news.run)?, news.kind)
 }
 
+/// How many `done` notices of one batch are shown one by one; the rest are
+/// one count.
+pub const MAX_DONE_NOTICES: usize = 5;
+
+/// The one notice for the `done` runs of a batch past
+/// [`MAX_DONE_NOTICES`]: `and <n> more, in Changes`.
+pub fn more_done_text(more: usize) -> String {
+    format!("and {more} more, in Changes")
+}
+
+/// The title of that notice: `<label> is done`, as a run's own.
+pub fn more_done_title(label: &str) -> String {
+    format!("{label} is done")
+}
+
 /// The rail button's label: the count of runs awaiting a decision.
 pub fn changes_button_label(awaiting: usize) -> String {
     if awaiting == 0 {

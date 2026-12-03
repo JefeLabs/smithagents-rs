@@ -376,8 +376,7 @@ pub struct Shell {
     /// The bottom pane's tool views.
     bottom_pane: Entity<BottomPane>,
     /// Reads the runs of plugins' actions when the model connects; the
-    /// Changes view reads what it has read, and the shell keeps it alive.
-    #[allow(dead_code)]
+    /// Changes view reads what it has read, and the shell tells its news.
     runs_watch: Entity<ActionRunsWatch>,
     /// The Changes view, which the bottom pane draws in a tool's place.
     changes: Entity<ChangesView>,
@@ -609,6 +608,12 @@ impl Shell {
             follow_os,
             // A theme change reaches the views through the state.
             cx.observe(&state, |_, _, cx| cx.notify()),
+            // The runs' news (a run that ended, a plan that changed) is
+            // told in the window.
+            cx.observe_in(&state, window, |this, _, window, cx| {
+                this.runs_watch
+                    .update(cx, |watch, cx| watch.tell_news(window, cx));
+            }),
             cx.subscribe(&dock, |this, _, event: &DockEvent, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     tracing::trace!("dock layout changed");
