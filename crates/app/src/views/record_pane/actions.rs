@@ -302,7 +302,10 @@ impl RecordPanel {
                     LinkError::Client(ClientError::Api { status, code, .. }) => {
                         tracing::warn!(status, %code, "the daemon refused an intent from a record")
                     }
-                    other => tracing::warn!("cannot create an intent from a record: {other}"),
+                    other => tracing::warn!(
+                        error = %other.logged(),
+                        "cannot create an intent from a record"
+                    ),
                 }
                 let text = shown_text(&intent_error_text(&e), MAX_SHOWN_MESSAGE_CHARS);
                 notify_failure(text, window, cx);
@@ -731,7 +734,10 @@ impl RecordPanel {
                         tracing::warn!(status, %code, "the daemon refused an agent from a record's branch")
                     }
                     other => {
-                        tracing::warn!("cannot start an agent from a record's branch: {other}")
+                        tracing::warn!(
+                            error = %other.logged(),
+                            "cannot start an agent from a record's branch"
+                        )
                     }
                 }
                 let text = start_agent_error_text(&e);

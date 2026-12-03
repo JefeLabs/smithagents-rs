@@ -124,7 +124,7 @@ impl AgentsPane {
                 self.select_awaited(cx);
             }
             Err(e) => {
-                tracing::warn!("cannot create an agent: {e}");
+                tracing::warn!(error = %e.logged(), "cannot create an agent");
                 notify_link_error(&self.state, "Could not create the agent", &e, window, cx);
             }
         }

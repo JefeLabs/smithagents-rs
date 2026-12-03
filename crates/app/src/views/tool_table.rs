@@ -353,7 +353,11 @@ impl ToolTable {
         let page = match answer {
             Some(Ok(page)) => Ok(page),
             Some(Err(error)) => {
-                tracing::debug!(plugin = %self.plugin, "a read of the records failed: {error}");
+                tracing::debug!(
+                    plugin = %self.plugin,
+                    error = %error.logged(),
+                    "a read of the records failed"
+                );
                 Err(failure(&error))
             }
             None => {

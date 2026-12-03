@@ -95,7 +95,7 @@ impl AgentsPane {
                 });
             }
             Some(Err(e)) => {
-                tracing::warn!("cannot close agent {id}: {e}");
+                tracing::warn!(agent = %id, error = %e.logged(), "cannot close an agent");
                 notify_link_error(&self.state, FAILED, &e, window, cx);
             }
             None => {

@@ -636,7 +636,8 @@ impl DaemonLink {
                 }
                 Err(e) => tracing::warn!(
                     repo = %id,
-                    "cannot read the feedback settings after a source control switch: {e}"
+                    error = %logged_client_error(&e),
+                    "cannot read the feedback settings after a source control switch"
                 ),
             }
             Ok(repo)

@@ -154,7 +154,7 @@ impl SettingsPane {
             }
             Some(Ok(stored)) => tracing::debug!(?stored, "agent defaults stored"),
             Some(Err(e)) => {
-                tracing::warn!(?control, "cannot set the agent defaults: {e}");
+                tracing::warn!(?control, error = %e.logged(), "cannot set the agent defaults");
                 self.defaults_error = Some((control, intent_error_text(&e)));
             }
         }

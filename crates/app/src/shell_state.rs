@@ -897,7 +897,14 @@ impl ShellState {
     /// the tab and the row that had the focus get it back. The resulting
     /// effects are queued.
     fn tab_failed(&mut self, id: AgentId, error: TabError, cx: &mut Context<Self>) {
-        tracing::warn!(agent = %id, %error, "a chat tab could not be opened");
+        // The host's error can name a path or a page address, so the log
+        // says only which kind it is.
+        let kind = match &error {
+            TabError::NotConnected => "not connected to the daemon",
+            TabError::UnknownAgent => "the agent is gone",
+            TabError::Host(_) => "the host refused the tab",
+        };
+        tracing::warn!(agent = %id, kind, "a chat tab could not be opened");
         self.set_status(
             StatusMessage::error(format!("{OPEN_CHAT_FAILED}: {error}")),
             cx,
@@ -1173,7 +1180,7 @@ impl ShellState {
                         );
                     }
                     Err(message) => {
-                        tracing::warn!(%version, %message, "the update failed");
+                        tracing::warn!(%version, "the update failed");
                         state.update = UpdateState::Failed {
                             version,
                             message: message.clone(),

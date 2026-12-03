@@ -201,7 +201,7 @@ impl SettingsPane {
             }
             Some(Ok(stored)) => tracing::debug!(?stored, "feedback settings stored"),
             Some(Err(e)) => {
-                tracing::warn!("cannot set the meta repository: {e}");
+                tracing::warn!(error = %e.logged(), "cannot set the meta repository");
                 self.meta_error = Some(repo_error_text(&e));
             }
         }
@@ -308,7 +308,7 @@ impl SettingsPane {
                 tracing::debug!(repo = %repo.id, plain = repo.is_plain(), "source control switched");
             }
             Some(Err(e)) => {
-                tracing::warn!(repo = %id, "cannot switch the source control: {e}");
+                tracing::warn!(repo = %id, error = %e.logged(), "cannot switch the source control");
                 self.switch_error = Some((id, repo_error_text(&e)));
             }
         }
@@ -402,7 +402,7 @@ impl SettingsPane {
             Some(Err(e)) => {
                 self.adding = None;
                 self.sent = None;
-                tracing::warn!("cannot add the repository: {e}");
+                tracing::warn!(error = %e.logged(), "cannot add the repository");
                 self.path_error = Some(repo_error_text(&e));
             }
         }
@@ -488,7 +488,7 @@ impl SettingsPane {
                     // Cancelled, or the picker went away.
                     Ok(Ok(None)) | Err(_) => {}
                     Ok(Err(e)) => {
-                        tracing::warn!("the folder picker failed: {e:#}");
+                        tracing::warn!("the folder picker failed");
                         this.path_error = Some(format!("Could not open the folder picker: {e}"));
                     }
                 }
