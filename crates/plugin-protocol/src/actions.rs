@@ -245,7 +245,7 @@ pub struct ActionCommand {
     pub output: CommandOutput,
 }
 
-fn default_timeout() -> u32 {
+pub(crate) fn default_timeout() -> u32 {
     60
 }
 
@@ -394,7 +394,7 @@ fn is_blank(value: &Value) -> bool {
 }
 
 /// `\n`, `\r`, U+0085, U+2028 or U+2029.
-fn breaks_line(c: char) -> bool {
+pub(crate) fn breaks_line(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
@@ -540,7 +540,7 @@ impl ActionCommand {
 }
 
 /// A NUL or a line break, which no argument or directory may hold.
-fn is_unsafe(c: char) -> bool {
+pub(crate) fn is_unsafe(c: char) -> bool {
     c == '\0' || breaks_line(c)
 }
 
@@ -787,6 +787,45 @@ fn check_input_decls(a: &ActionDecl, m: &Manifest) -> Result<(), ManifestError> 
     Ok(())
 }
 
+/// The word rules every command binding shares, an action's and a
+/// resource's: at most 64 arguments, each word and each group member
+/// counted; each 1 to 512 characters with no hidden character; no group
+/// empty; and a word holding `{` or `}` is accepted by `placeholder`, which
+/// says why not. Returns the first rule broken, as a fixed sentence.
+pub(crate) fn check_words(
+    args: &[CommandArg],
+    placeholder: impl Fn(&str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    // What the program is handed: each word, and each member of a group.
+    let handed: usize = args
+        .iter()
+        .map(|arg| match arg {
+            CommandArg::Word(_) => 1,
+            CommandArg::Group(members) => members.len(),
+        })
+        .sum();
+    if handed > MAX_COMMAND_ARGS {
+        return Err(TOO_MANY_ARGS);
+    }
+    for arg in args {
+        let words = match arg {
+            CommandArg::Word(word) => std::slice::from_ref(word),
+            CommandArg::Group(members) if members.is_empty() => return Err(EMPTY_GROUP),
+            CommandArg::Group(members) => members.as_slice(),
+        };
+        for word in words {
+            let chars = word.chars().count();
+            if !(1..=MAX_COMMAND_ARG_CHARS).contains(&chars) || word.chars().any(hidden) {
+                return Err(BAD_WORD);
+            }
+            if word.contains(['{', '}']) {
+                placeholder(word)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The checks of action `a`'s command binding `c`, given the manifest `m`.
 fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), ManifestError> {
     let action = || a.id.clone();
@@ -797,37 +836,11 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
         action: action(),
         why,
     };
-    // What the program is handed: each word, and each member of a group.
-    let handed: usize = c
-        .args
-        .iter()
-        .map(|arg| match arg {
-            CommandArg::Word(_) => 1,
-            CommandArg::Group(members) => members.len(),
-        })
-        .sum();
-    if handed > MAX_COMMAND_ARGS {
-        return Err(bad_args(TOO_MANY_ARGS));
-    }
-    for arg in &c.args {
-        let words = match arg {
-            CommandArg::Word(word) => std::slice::from_ref(word),
-            CommandArg::Group(members) if members.is_empty() => {
-                return Err(bad_args(EMPTY_GROUP));
-            }
-            CommandArg::Group(members) => members.as_slice(),
-        };
-        for word in words {
-            let chars = word.chars().count();
-            if !(1..=MAX_COMMAND_ARG_CHARS).contains(&chars) || word.chars().any(hidden) {
-                return Err(bad_args(BAD_WORD));
-            }
-            if word.contains(['{', '}']) {
-                let p = Placeholder::parse(word).ok_or_else(|| bad_args(NOT_ONE_PLACEHOLDER))?;
-                check_placeholder(p, a, m).map_err(bad_args)?;
-            }
-        }
-    }
+    check_words(&c.args, |word| {
+        let p = Placeholder::parse(word).ok_or(NOT_ONE_PLACEHOLDER)?;
+        check_placeholder(p, a, m)
+    })
+    .map_err(bad_args)?;
     if let Some(cwd) = &c.cwd {
         let usable = match Placeholder::parse(cwd) {
             Some(p) => check_placeholder(p, a, m).is_ok(),

@@ -74,10 +74,9 @@ pub fn guard_program_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Com
 /// [`NO_MISE_INSTALL`] says ([`guard_mise_lookup`]): the finder of
 /// [`ManagerConfig::default`](super::ManagerConfig).
 pub(crate) fn default_finder() -> CommandFinder {
-    let finder = guard_program_lookup(
-        CommandFinder::default(),
-        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
-    );
+    let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
+    let finder = guard_program_lookup(CommandFinder::default(), no_lookup.as_deref());
+    let finder = super::guard_command_plugin_lookup(finder, no_lookup.as_deref());
     guard_mise_lookup(finder, std::env::var_os(NO_MISE_INSTALL).as_deref())
 }
 

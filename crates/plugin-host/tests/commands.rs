@@ -24,7 +24,7 @@ use smithagents_plugin_host::{
     InstallError, MissingReason, OverrideTo, ProviderAnswer, Secret, SecretSource, StaticSecrets,
     MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::{CommandDecl, PluginId};
+use smithagents_plugin_protocol::{CommandDecl, PluginId, MAX_PAGE_BYTES};
 use tempfile::TempDir;
 
 use common::stand_in::{names_in, release_of, served_mise, Reply, StandIn};
@@ -2026,6 +2026,153 @@ async fn an_action_s_command_past_its_time_limit_is_stopped_with_its_group() {
     assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
     assert_eq!(answer.await.unwrap(), Err(CommandRunError::Timeout));
     until_gone(&pids);
+}
+
+// ---------------------------------------------------------------- a page's command
+
+/// A stand-in `work` for a page: `exact` prints `MAX_PAGE_BYTES` bytes,
+/// `over` one more, `refuse` a line and exits 2, `leak` prints two secrets,
+/// the count of `SMITHAGENTS_` variables and mise's variable.
+fn page_work(commands: &Path) {
+    let body = r#"case "$1" in
+exact) head -c 5242880 /dev/zero | tr '\0' x ;;
+over) head -c 5242881 /dev/zero | tr '\0' x ;;
+refuse) echo "no page"; exit 2 ;;
+leak) printf 'token %s short %s count %s mise %s\n' "$WORK_TOKEN_P3" "$WORK_SHORT_P3" "$(env | grep -c '^SMITHAGENTS_')" "$MISE_NOT_FOUND_AUTO_INSTALL" ;;
+esac"#;
+    script(commands, "work", body);
+}
+
+#[tokio::test]
+async fn run_page_keeps_five_mebibytes_and_the_exit_status() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    page_work(commands.path());
+    let f = finder(&commands);
+    let run = |what: &str| {
+        let f = f.clone();
+        let (args, dir) = ([what.to_string()], work.path().to_path_buf());
+        async move { f.run_page("work", run_in(&args, &dir, &[]), &[]).await }
+    };
+
+    let out = run("exact").await.unwrap();
+    assert_eq!((out.status, out.stdout.len()), (Some(0), MAX_PAGE_BYTES));
+    assert_eq!(run("over").await, Err(CommandRunError::TooMuchOutput));
+    let out = run("refuse").await.unwrap();
+    assert_eq!(out.status, Some(2));
+}
+
+#[tokio::test]
+async fn a_page_command_that_prints_without_end_is_stopped_at_the_bound_and_killed() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let pid = work.path().join("loud.pid");
+    script(
+        commands.path(),
+        "loud",
+        &format!("echo $$ > '{}'; exec yes loud-5ecret", pid.display()),
+    );
+    let answer = finder(&commands)
+        .run_page("loud", run_in(&[], work.path(), &[]), &[])
+        .await;
+    let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
+    let _stop = StopOnFailure(pids.clone());
+    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    until_gone(&pids);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_command_past_its_time_limit_is_stopped_with_its_group() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let f = finder(&commands);
+    let (me, child) = (work.path().join("slow.pid"), work.path().join("child.pid"));
+    script(
+        commands.path(),
+        "slow",
+        &format!(
+            "echo $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait",
+            me.display(),
+            child.display()
+        ),
+    );
+    let answer = {
+        let (f, work) = (f.clone(), work.path().to_path_buf());
+        tokio::spawn(async move {
+            let run = CommandRun {
+                args: &[],
+                cwd: &work,
+                env: &[],
+                timeout: Duration::from_secs(1),
+            };
+            f.run_page("slow", run, &[]).await
+        })
+    };
+    let pids = pids_in(vec![me, child]).await;
+    let _stop = StopOnFailure(pids.clone());
+    assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
+    assert_eq!(answer.await.unwrap(), Err(CommandRunError::Timeout));
+    until_gone(&pids);
+}
+
+#[tokio::test]
+async fn a_page_command_is_given_its_secrets_as_variables_only_and_what_it_prints_of_them_is_masked(
+) {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    page_work(commands.path());
+    let f = finder(&commands);
+    // A `SMITHAGENTS_` name, in the declared layer and in the run's own, is
+    // left out of the command's environment.
+    let given = [
+        (
+            "WORK_TOKEN_P3".to_string(),
+            Secret::new("w0rk/5ecret-page-value"),
+        ),
+        ("WORK_SHORT_P3".to_string(), Secret::new("7-bytes")),
+        (
+            "SMITHAGENTS_SECRET_PAGE_DECLARED_P3".to_string(),
+            Secret::new("declared-5ecret"),
+        ),
+    ];
+    let own = [
+        ("SMITHAGENTS_SECRET_PAGE_OWN_P3", "own-value"),
+        ("MISE_NOT_FOUND_AUTO_INSTALL", "true"),
+    ];
+    let args = ["leak".to_string()];
+    // Only a secret printed as it is gets masked here. One a JSON writer
+    // escaped (`\/`, `é`) is masked when the page is parsed, by the
+    // manager's `command_page`.
+
+    let out = f
+        .run_page("work", run_in(&args, work.path(), &own), &given)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "token [secret] short 7-bytes count 0 mise false\n"
+    );
+}
+
+#[tokio::test]
+async fn a_page_command_that_is_not_found_or_has_a_relative_folder_runs_nothing() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let ran = work.path().join("ran");
+    script(
+        commands.path(),
+        "work",
+        &format!("echo ran > '{}'", ran.display()),
+    );
+    let f = finder(&commands);
+
+    assert_eq!(
+        f.run_page("absent", run_in(&[], work.path(), &[]), &[])
+            .await,
+        Err(CommandRunError::NotFound)
+    );
+    assert_eq!(
+        f.run_page("work", run_in(&[], Path::new("relative"), &[]), &[])
+            .await,
+        Err(CommandRunError::NotStarted)
+    );
+    assert!(!ran.exists(), "a command started");
 }
 
 // ---------------------------------------------------------------- mise when it is missing
