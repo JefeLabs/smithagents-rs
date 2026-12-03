@@ -653,7 +653,6 @@ fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &m
     // start, and its question says what happens to this window.
     show(cx, window, &root, &RuntimeId::of_workspace(&studio()));
     assert_eq!(shown(cx, &root), STUDIO);
-    let link = link_remote.times(Asked::Check);
     ask_upgrade(cx, window, &studio());
     let text = label(cx, window, DAEMON_QUESTION_TEXT_ID);
     assert!(text.ends_with(TABS_CLOSE), "{text}");
@@ -666,6 +665,7 @@ fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &m
     until(cx, "the run's check", |_| {
         scripted.times(Asked::CheckMachine) == 2
     });
+    let link = link_remote.times(Asked::Check);
 
     // Laptop is shown during the run (it reaches nothing there: allowed).
     // When the run ends, the shell is not built again: the runtime shown
@@ -675,7 +675,7 @@ fn a_run_on_a_runtime_that_is_not_shown_holds_nothing_and_reopens_nothing(cx: &m
     assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
     let laptop_shell = current_shell(cx, &root);
     let asks = link_remote.times(Asked::Check);
-    assert!(asks >= link);
+    assert_eq!(asks, link, "the held link asks nothing while the run is under way");
     check();
     until_ended(cx, window, &scripted, 6);
     assert_eq!(shown(cx, &root), LAPTOP_RUNTIME);
