@@ -28,7 +28,7 @@ use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote}
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
@@ -37,11 +37,15 @@ use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_menu_id, runtime_row_id, step_row_id, workspace_menu_id,
-    workspace_open_id, CARD_RUNTIME_ID, CHECK_RUNNING_ID, DAEMON_QUESTION_CONFIRM_ID,
-    DAEMON_QUESTION_TEXT_ID, FORM_ERROR_ID, FORM_ID, HTTPS_PORT_INPUT_ID, PANEL_CLOSE_ID,
+    workspace_open_id, PageEvent, ADD_RUNTIME_ID, CANCEL_FORM_ID, CARD_RUNTIME_ID, CHECK_BUTTON_ID,
+    CHECK_RUNNING_ID, CREATE_ID, DAEMON_QUESTION_CANCEL_ID, DAEMON_QUESTION_CONFIRM_ID,
+    DAEMON_QUESTION_TEXT_ID, DAEMON_QUESTION_TITLE_ID, DESTINATION_ERROR_ID, DESTINATION_INPUT_ID,
+    FORM_BUSY_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HOME_ERROR_ID, HOME_INPUT_ID,
+    HTTPS_PORT_INPUT_ID, INTRO_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, PANEL_CLOSE_ID,
     REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID,
-    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
-    SSH_PORT_INPUT_ID, STEPS_ID,
+    RUNTIMES_CAPTION_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID, RUNTIME_NAME_ERROR_ID,
+    RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
+    STEPS_ID, STEPS_TITLE_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{
     card_choices, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
@@ -1595,4 +1599,684 @@ fn a_rows_element_ids_carry_its_runtimes_id(cx: &mut TestAppContext) {
         press(cx, window, "tab");
         assert!(has_focus(cx, window, stop.clone()), "Tab to {stop:?}");
     }
+}
+
+fn annex() -> WorkspaceId {
+    WorkspaceId::parse(ANNEX).unwrap()
+}
+
+/// A first runtime on another machine, as a file holds one that took no id.
+fn first_ssh(name: Option<&str>, destination: &str) -> Value {
+    let mut runtime = json!({"kind": "ssh", "destination": destination,
+        "port": null, "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+        "https_listen": "0.0.0.0", "https_address": null});
+    if let Some(name) = name {
+        runtime["name"] = json!(name);
+    }
+    runtime
+}
+
+/// What the radio group `id` reads as chosen, on a fresh frame.
+fn chosen(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let checked: Vec<String> = window
+            .within(id)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .filter(|radio| radio.checked() == Some(true))
+            .map(|radio| radio.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(checked.len(), 1, "one choice in {id}: {checked:?}");
+        text = checked[0].clone();
+    })
+    .unwrap();
+    text
+}
+
+/// Workspace `id`'s menu, from its button on the page.
+fn open_workspace_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    click(cx, window, workspace_menu_id(id));
+}
+
+/// The Add form of Workspace `id`, from its menu.
+fn add_form(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_workspace_menu(cx, window, id);
+    choose_in_menu(cx, window, "Add runtime…");
+    assert!(drawn(cx, window, FORM_ID), "the Add form is open");
+}
+
+/// The root's own `add_runtime`, called as a caller other than the page.
+fn add_runtime_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    workspace: &WorkspaceId,
+    name: Option<&str>,
+    place: Place,
+) -> Result<RuntimeId, String> {
+    let name = name.map(str::to_owned);
+    let result = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.add_runtime(workspace, name, place, window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+    result
+}
+
+/// The lines of the rows of Workspace `id`, as the root's list gives them.
+fn lines_of(
+    cx: &mut TestAppContext,
+    root: &Entity<AppRoot>,
+    home: &Path,
+    id: &WorkspaceId,
+) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
+            .into_iter()
+            .find(|row| row.id == *id)
+            .unwrap()
+            .runtimes
+            .into_iter()
+            .map(|runtime| runtime.line)
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_runtime_is_added_to_the_open_workspace_and_nothing_else_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Lab is open, its one runtime "gpu box" on another machine.
+    let list = json!({"version": 1, "last_opened": LAB, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": LAB, "name": "Lab", "runtime": first_ssh(Some("gpu box"), "dev@gpu.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let before = read_json(&list_file);
+    let shell_before = current_shell(cx, &root);
+    assert_eq!(shown(cx, &root), LAB);
+
+    // Lab's menu offers it, between Rename… and Remove….
+    open_workspace_menu(cx, window, &lab());
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Open another Workspace first.",
+            "Rename…",
+            "Add runtime…",
+            "Remove…"
+        ]
+    );
+    choose_in_menu(cx, window, "Add runtime…");
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Add a runtime to Lab");
+    assert!(!drawn(cx, window, NAME_INPUT_ID), "no Workspace name in it");
+    assert!(
+        !drawn(cx, window, RUNTIME_GROUP_NOTE_ID),
+        "no caption either"
+    );
+    assert!(chosen(cx, window, WHERE_ID).contains("This computer"));
+    assert_eq!(name(cx, window, ADD_RUNTIME_ID), "Add runtime");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "Laptop");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved: the form closed");
+
+    // Its first runtime is as it was; the new one follows it.
+    let after = read_json(&list_file);
+    let lab_listed = &after["workspaces"][1];
+    assert_eq!(lab_listed["runtime"], before["workspaces"][1]["runtime"]);
+    assert_eq!(lab_listed["more_runtimes"].as_array().unwrap().len(), 1);
+    let added = &lab_listed["more_runtimes"][0];
+    assert_eq!(
+        (&added["kind"], &added["name"]),
+        (&json!("local"), &json!("Laptop"))
+    );
+    let added_id = added["id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        added_id, LAB,
+        "a runtime that is added has an id of its own"
+    );
+    assert_eq!(after["workspaces"][0], before["workspaces"][0]);
+
+    // Nothing else changed: the shell, what it shows, no question, no ssh.
+    assert!(
+        current_shell(cx, &root) == shell_before,
+        "the shell is the same"
+    );
+    assert_eq!(shown(cx, &root), LAB);
+    assert!(!dialog_open(cx, window), "this computer asks nothing");
+    assert!(scripted.asked().is_empty());
+
+    // The card of Lab lists both.
+    assert_eq!(
+        lines_of(cx, &root, &home, &lab()),
+        ["gpu box · dev@gpu.example", "Laptop · This computer"]
+    );
+    assert!(drawn(cx, window, RUNTIMES_CAPTION_ID));
+    assert!(drawn(cx, window, runtime_row_id(&lab(), &added_id)));
+    assert!(drawn(cx, window, runtime_row_id(&lab(), LAB)));
+}
+
+#[gpui_kit::test]
+fn adding_a_runtime_on_another_machine_saves_it_then_asks_to_install(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio is open at Laptop, its one runtime.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(vec![
+        Ok(machine_check(DaemonFound::Missing, None)),
+        Ok(machine_check(DaemonFound::Missing, None)),
+    ]);
+    scripted.answer_copies(vec![Ok(())]);
+    scripted.answer_activates(vec![Ok(a_daemon_running())]);
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let shell = current_shell(cx, &root);
+
+    // Check the machine works from this form as from the New form: its list
+    // shows under the SSH fields.
+    add_form(cx, window, &studio());
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "build box");
+    click(cx, window, CHECK_BUTTON_ID);
+    until_checked(cx, window);
+    assert_eq!(scripted.times(Asked::CheckMachine), 1);
+
+    // Add runtime saves it, then asks Install's question; nothing of this
+    // window closes, the runtime shown being another.
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["more_runtimes"][0]["destination"],
+        "dev@build.example",
+        "saved before the question"
+    );
+    assert_eq!(
+        label(cx, window, DAEMON_QUESTION_TITLE_ID),
+        "Install the daemon on build box?"
+    );
+    assert!(
+        !label(cx, window, DAEMON_QUESTION_TEXT_ID).contains("chat tabs"),
+        "the runtime shown is another: nothing of this window closes"
+    );
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
+    assert_eq!(scripted.times(Asked::Copy), 0);
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["more_runtimes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "Cancel leaves it listed"
+    );
+
+    // Again on another machine, and Install: the steps, held at their check.
+    let release = scripted.hold(Asked::CheckMachine);
+    add_form(cx, window, &studio());
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@gpu.example");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert_eq!(
+        label(cx, window, DAEMON_QUESTION_TITLE_ID),
+        "Install the daemon on gpu box?"
+    );
+    click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
+    assert_eq!(label(cx, window, STEPS_TITLE_ID), "Installing on gpu box");
+    until(cx, "the run's check", |_| {
+        scripted.times(Asked::CheckMachine) == 2
+    });
+
+    // While that run is held, Add runtime with "Another machine, over SSH"
+    // is disabled, under the line that says why.
+    add_form(cx, window, &studio());
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@spare.example");
+    assert!(disabled(cx, window, ADD_RUNTIME_ID));
+    assert_eq!(label(cx, window, FORM_BUSY_ID), ONE_OPERATION_TEXT);
+    click(cx, window, ADD_RUNTIME_ID);
+    press(cx, window, "enter");
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["more_runtimes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "nothing was added while the run is held"
+    );
+    click(cx, window, CANCEL_FORM_ID);
+
+    release();
+    until_ended(cx, window, &scripted, 4);
+    assert!(
+        current_shell(cx, &root) == shell,
+        "the shell is the same throughout"
+    );
+    assert_eq!(shown(cx, &root), STUDIO);
+}
+
+#[gpui_kit::test]
+fn this_computer_is_offered_once_per_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio has Laptop, first, and build box.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME)]},
+    ]});
+    let studio_folder = workspace_folder(&home, &studio());
+    write_studio_state(&home, &json!({"shown_runtime": STUDIO}));
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+
+    // Laptop is a runtime of Studio: "This computer" is drawn disabled, under
+    // its sentence, and "Another machine, over SSH" is the choice.
+    add_form(cx, window, &studio());
+    assert!(disabled(cx, window, WHERE_LOCAL_ID));
+    assert_eq!(
+        label(cx, window, WHERE_LOCAL_REASON_ID),
+        "This computer is already a runtime of this Workspace."
+    );
+    assert!(chosen(cx, window, WHERE_ID).contains("Another machine, over SSH"));
+    click(cx, window, CANCEL_FORM_ID);
+    let written = fs::read(&list_file).unwrap();
+    assert_eq!(
+        add_runtime_of(cx, window, &root, &studio(), None, Place::ThisComputer),
+        Err("This computer is already a runtime of this Workspace.".to_owned())
+    );
+    assert_eq!(
+        fs::read(&list_file).unwrap(),
+        written,
+        "the file is as it was"
+    );
+
+    // Laptop is removed (the shell shows build box first): This computer is
+    // offered again, and adding it makes no new folder.
+    show(cx, window, &root, &build_box());
+    ask_remove(cx, window, &studio(), STUDIO);
+    click(cx, window, REMOVE_CONFIRM_ID);
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["runtime"]["id"],
+        BUILD_BOX_RUNTIME
+    );
+    let files_before = files_of(&studio_folder);
+    add_form(cx, window, &studio());
+    assert!(!disabled(cx, window, WHERE_LOCAL_ID));
+    assert!(!drawn(cx, window, WHERE_LOCAL_REASON_ID));
+    assert!(chosen(cx, window, WHERE_ID).contains("This computer"));
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    let listed = read_json(&list_file)["workspaces"][1].clone();
+    let added = &listed["more_runtimes"][0];
+    assert_eq!(added["kind"], "local");
+    assert_ne!(added["id"], STUDIO, "the new runtime has a new id");
+    assert!(added["id"]
+        .as_str()
+        .is_some_and(|id| RuntimeId::parse(id).is_some()));
+    assert_eq!(
+        files_of(&studio_folder),
+        files_before,
+        "Studio's folder is as it was"
+    );
+    assert!(scripted.asked().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_machine_and_a_daemon_are_each_one_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio has build box (dev@build.example, ~/.smithagents); Lab has gpu
+    // box (dev@gpu.example, ~/.smithagents).
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME)]},
+        {"id": LAB, "name": "Lab", "runtime": first_ssh(Some("gpu box"), "dev@gpu.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+    let taken = "~/.smithagents on dev@gpu.example is already the runtime gpu box of Lab. \
+                 A daemon belongs to one Workspace: choose another folder on that machine.";
+
+    // The machine build box is on, in another folder: refused under the
+    // destination.
+    add_form(cx, window, &studio());
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    fill(cx, window, HOME_INPUT_ID, "~/second");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        "dev@build.example is already a runtime of this Workspace."
+    );
+    assert_eq!(
+        fs::read(&list_file).unwrap(),
+        written,
+        "nothing was written"
+    );
+
+    // Another Workspace's machine and folder: refused under the folder.
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@gpu.example");
+    assert!(
+        !drawn(cx, window, DESTINATION_ERROR_ID),
+        "it goes once its field changes"
+    );
+    fill(cx, window, HOME_INPUT_ID, "~/.smithagents");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert_eq!(label(cx, window, HOME_ERROR_ID), taken);
+    assert_eq!(
+        fs::read(&list_file).unwrap(),
+        written,
+        "nothing was written"
+    );
+
+    // Another folder there: saved.
+    fill(cx, window, HOME_INPUT_ID, "~/second");
+    assert!(!drawn(cx, window, HOME_ERROR_ID));
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert_eq!(
+        read_json(&list_file)["workspaces"][1]["more_runtimes"][1]["home"],
+        "~/second"
+    );
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
+
+    // The New form: a first runtime on Lab's machine and folder, the same
+    // sentence under its folder, and nothing is created.
+    let written = fs::read(&list_file).unwrap();
+    click(cx, window, NEW_WORKSPACE_ID);
+    fill(cx, window, NAME_INPUT_ID, "Annex");
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@gpu.example");
+    click(cx, window, CREATE_ID);
+    assert_eq!(label(cx, window, HOME_ERROR_ID), taken);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(
+        fs::read(&list_file).unwrap(),
+        written,
+        "nothing was created"
+    );
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        3
+    );
+    click(cx, window, CANCEL_FORM_ID);
+
+    // Edit… of Lab's gpu box (Lab is not open) to build box's machine and
+    // folder of Studio: refused under the folder, naming build box of
+    // Studio; its HTTPS port alone changed is saved.
+    edit_row(cx, window, &lab(), LAB);
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    click(cx, window, SAVE_ID);
+    assert_eq!(
+        label(cx, window, HOME_ERROR_ID),
+        "~/.smithagents on dev@build.example is already the runtime build box of Studio. \
+         A daemon belongs to one Workspace: choose another folder on that machine."
+    );
+    assert_eq!(
+        fs::read(&list_file).unwrap(),
+        written,
+        "nothing was written"
+    );
+    click(cx, window, CANCEL_FORM_ID);
+    edit_row(cx, window, &lab(), LAB);
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert_eq!(
+        read_json(&list_file)["workspaces"][2]["runtime"]["https_port"],
+        8443
+    );
+}
+
+#[gpui_kit::test]
+fn a_second_runtime_with_the_same_default_name_must_be_named(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio has an unnamed runtime on dev@build.example.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": first_ssh(None, "dev@build.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    scripted.answer_machine_checks(vec![Ok(machine_check(DaemonFound::Missing, None))]);
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+
+    // The same machine on another SSH port and folder, no name.
+    add_form(cx, window, &studio());
+    assert!(chosen(cx, window, WHERE_ID).contains("This computer"));
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    fill(cx, window, SSH_PORT_INPUT_ID, "2222");
+    fill(cx, window, HOME_INPUT_ID, "~/second");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "Another runtime of this Workspace is shown as dev@build.example. Give this one another name."
+    );
+    assert!(
+        has_focus(cx, window, RUNTIME_NAME_INPUT_ID),
+        "the first field refused takes the focus"
+    );
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+
+    // Named, it is saved, with its SSH port.
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "build box 2");
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    let added = read_json(&list_file)["workspaces"][1]["more_runtimes"][0].clone();
+    assert_eq!(
+        (&added["name"], &added["port"]),
+        (&json!("build box 2"), &json!(2222))
+    );
+    // The root's own add refuses the same, whatever calls it.
+    let place = root.read_with(cx, |root, _| {
+        let listed = root.list().get(&studio()).unwrap();
+        match &listed.usable().next().unwrap().place {
+            Place::Ssh(ssh) => {
+                let mut other = ssh.clone();
+                other.port = Some(2223);
+                other.home = smithagents_client::remote::RemoteHome::parse("~/third").unwrap();
+                Place::Ssh(other)
+            }
+            Place::ThisComputer => unreachable!("the first runtime is on another machine"),
+        }
+    });
+    assert_eq!(
+        add_runtime_of(cx, window, &root, &studio(), None, place),
+        Err("Another runtime of this Workspace is shown as dev@build.example. Give this one another name."
+            .to_owned())
+    );
+}
+
+#[gpui_kit::test]
+fn the_new_form_captions_its_first_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, two_runtimes(), &scripted);
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(name(cx, window, RUNTIME_GROUP_ID), "First runtime");
+    assert_eq!(
+        label(cx, window, RUNTIME_GROUP_NOTE_ID),
+        "You can add more runtimes later."
+    );
+    assert_eq!(
+        label(cx, window, INTRO_ID),
+        "A Workspace groups repositories, agents, queues and routines in this app. Its agents \
+         run on its runtimes: this computer, and other machines you add."
+    );
+    // Tab goes Name, Runtime name, This computer, Another machine, Cancel,
+    // Create Workspace, as before.
+    assert!(has_focus(cx, window, NAME_INPUT_ID));
+    for stop in [
+        RUNTIME_NAME_INPUT_ID,
+        WHERE_LOCAL_ID,
+        WHERE_SSH_ID,
+        CANCEL_FORM_ID,
+        CREATE_ID,
+    ] {
+        press(cx, window, "tab");
+        assert!(has_focus(cx, window, stop), "Tab to {stop}");
+    }
+}
+
+#[gpui_kit::test]
+fn an_add_that_cannot_be_kept_adds_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio, open, on another machine alone.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": first_ssh(Some("build box"), "dev@build.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+
+    // A process that does not hold the app home's lock: the form says so
+    // under its buttons and the file is as it was.
+    allow_link_threads(cx);
+    let (remote, _) = scripted_remote(&home, scripted.clone());
+    let (shells, _) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, list, remote, shells, true);
+    press(cx, window, "cmd-shift-o");
+    let list_file = home.join("app-workspaces.json");
+    let written = fs::read(&list_file).unwrap();
+    add_form(cx, window, &studio());
+    click(cx, window, ADD_RUNTIME_ID);
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+    let place = Place::Ssh(SshRuntime::new(
+        Destination::parse("dev@spare.example").unwrap(),
+    ));
+    assert_eq!(
+        add_runtime_of(cx, window, &root, &studio(), None, place),
+        Err(LIST_READ_ONLY_TEXT.to_owned())
+    );
+    assert_eq!(fs::read(&list_file).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_workspace_with_sixteen_runtimes_adds_no_more(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Annex: this computer and fifteen others, sixteen in all.
+    let mut more: Vec<Value> = Vec::new();
+    for n in 0..15 {
+        let mut runtime = first_ssh(None, &format!("dev@box{n}.example"));
+        runtime["id"] = json!(format!("00000000-0000-4000-8000-{n:012}"));
+        more.push(runtime);
+    }
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+        {"id": ANNEX, "name": "Annex", "runtime": {"kind": "local", "name": "Laptop 3"},
+            "more_runtimes": more},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+
+    // The menu's item is disabled under the line that says why, and the root
+    // refuses the same.
+    open_workspace_menu(cx, window, &annex());
+    assert_eq!(
+        menu_lines(cx, window),
+        [
+            "Rename…",
+            "A Workspace has at most 16 runtimes.",
+            "Add runtime…",
+            "Remove…"
+        ]
+    );
+    choose_in_menu(cx, window, "Add runtime…");
+    assert!(!drawn(cx, window, FORM_ID), "disabled");
+    press(cx, window, "escape");
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    assert_eq!(
+        add_runtime_of(
+            cx,
+            window,
+            &root,
+            &annex(),
+            None,
+            Place::Ssh(SshRuntime::new(
+                Destination::parse("dev@box99.example").unwrap()
+            ))
+        ),
+        Err("A Workspace has at most 16 runtimes.".to_owned())
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+}
+
+#[gpui_kit::test]
+fn a_save_that_fails_takes_the_add_back_and_the_folder_it_made(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio, open, has no folder yet and one runtime on another machine.
+    let list = json!({"version": 1, "last_opened": STUDIO, "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": first_ssh(Some("build box"), "dev@build.example")},
+    ]});
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root) = open_page(cx, &home, list, &scripted);
+    let studio_folder = workspace_folder(&home, &studio());
+    assert!(!studio_folder.exists(), "nothing made it");
+
+    // The list's file cannot be written: the page lists what it listed, the
+    // form says why under its buttons, and a folder the add made is gone.
+    let blocked = home.join("app-workspaces.json");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("kept"), "").unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    add_form(cx, window, &studio());
+    click(cx, window, ADD_RUNTIME_ID);
+    assert!(
+        label(cx, window, FORM_ERROR_ID).starts_with("Could not save the list of Workspaces: "),
+        "{}",
+        label(cx, window, FORM_ERROR_ID)
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(
+        lines_of(cx, &root, &home, &studio()),
+        ["Runtime: build box · dev@build.example"]
+    );
+    assert!(
+        !studio_folder.exists(),
+        "the folder this add made is removed again"
+    );
+}
+
+#[test]
+fn an_add_event_prints_its_workspace_alone() {
+    let event = PageEvent::AddRuntime {
+        workspace: studio(),
+        name: Some("secret name".to_owned()),
+        place: Place::Ssh(SshRuntime::new(
+            Destination::parse("dev@secret.example").unwrap(),
+        )),
+    };
+    let printed = format!("{event:?}");
+    assert!(
+        printed.contains("AddRuntime") && printed.contains(STUDIO),
+        "{printed}"
+    );
+    assert!(
+        !printed.contains("secret"),
+        "no name and no place in an event's log: {printed}"
+    );
 }

@@ -15,7 +15,8 @@
 //! then one card per Workspace. A card has the Workspace's name, `Open`
 //! (`Back to it` on the open one, no button when its first runtime cannot
 //! be used) and its menu ([`workspace_menu`](crate::workspace_vm::workspace_menu)):
-//! `Rename…`, which opens the Rename form, and `Remove…`, which asks first
+//! `Rename…`, which opens the Rename form, `Add runtime…`, which opens the
+//! Add form of a runtime (disabled when it has as many as it may), and `Remove…`, which asks first
 //! ([`remove`]) and says what stays of each runtime: of one on this computer
 //! the Workspace's folder, of one on another machine its daemon and its home
 //! there. Under them, `Runtimes` when there are two or more, then one row
@@ -89,7 +90,10 @@ pub use form::{
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
-pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
+pub use form::{
+    ADD_RUNTIME_ID, CHECK_BUTTON_ID, FORM_BUSY_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID,
+    WHERE_LOCAL_REASON_ID,
+};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 pub use steps::{
     step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_LOG_ID, STEPS_NOTE_ID, STEPS_TITLE_ID,
@@ -122,9 +126,9 @@ use crate::install_vm::{
 use crate::views::pane_heading;
 use crate::views::question::{self, Question};
 use crate::workspace_vm::{
-    back_label, remove_title, runtime_menu_label, workspace_menu_label, RuntimeRowVm,
-    WorkspaceRowVm, EDIT_LABEL, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
-    RENAME_LABEL,
+    back_label, remove_title, runtime_menu_label, workspace_menu_label, FormField, RuntimeRowVm,
+    WorkspaceRowVm, ADD_RUNTIME_ITEM, EDIT_LABEL, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE,
+    REMOVE_LABEL, RENAME_LABEL,
 };
 use crate::workspaces::{Place, RuntimeId, RuntimeRef, WorkspaceId};
 use check::Panel;
@@ -280,6 +284,14 @@ pub enum PageEvent {
         workspace: WorkspaceId,
         runtime: RuntimeRef,
     },
+    /// The Add form's `Add runtime`: a runtime named `name` (checked and
+    /// trimmed; `None` when blank) at `place` (each field checked) for
+    /// Workspace `workspace`.
+    AddRuntime {
+        workspace: WorkspaceId,
+        name: Option<String>,
+        place: Place,
+    },
 }
 
 /// The variant's name and the ids it holds, never a name, a place or a
@@ -343,6 +355,10 @@ impl fmt::Debug for PageEvent {
                 .field("workspace", workspace)
                 .field("runtime", runtime)
                 .finish(),
+            PageEvent::AddRuntime { workspace, .. } => f
+                .debug_struct("AddRuntime")
+                .field("workspace", workspace)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -514,6 +530,53 @@ impl WorkspacesPage {
         self.show_form(form, window, cx);
     }
 
+    /// The Add form of Workspace `workspace`, as the cards last given hold
+    /// it: "Add a runtime to <its name>", the runtime's group, `Add runtime`
+    /// and `Cancel`. It takes the place of another form; the Add form of
+    /// that Workspace already open stays, with what was typed, and takes the
+    /// focus. A Workspace no longer listed, or one that has as many runtimes
+    /// as it may, opens nothing.
+    pub fn open_add_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = self
+            .form
+            .as_ref()
+            .filter(|form| form.adds_to() == Some(workspace))
+        {
+            tracing::debug!(workspace = %workspace, "the Add form is already open");
+            form.focus(window, cx);
+            return;
+        }
+        let Some(row) = self.rows.iter().find(|row| &row.id == workspace).cloned() else {
+            tracing::debug!(workspace = %workspace, "no Workspace listed to add a runtime to");
+            return;
+        };
+        if !row.menu.add_runtime {
+            tracing::debug!(workspace = %workspace, "the Workspace has as many runtimes as it may");
+            return;
+        }
+        tracing::debug!(workspace = %workspace, "opening the Add form");
+        let form = WorkspaceForm::add_runtime(&row, window, cx);
+        self.show_form(form, window, cx);
+    }
+
+    /// The open form stays, with `text` under `field` until the field
+    /// changes (`Buttons`: under its buttons, as [`WorkspacesPage::form_failed`]
+    /// says it): the list refused what the form sent.
+    pub fn form_refused(&mut self, field: FormField, text: String, cx: &mut Context<Self>) {
+        match self.form.as_mut() {
+            Some(form) => {
+                form.refuse(field, text);
+                cx.notify();
+            }
+            None => tracing::debug!("a refusal arrived with no form open"),
+        }
+    }
+
     fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
         form.focus(window, cx);
         self.form = Some(form);
@@ -568,13 +631,13 @@ impl WorkspacesPage {
     /// form asked for is shown, and only until one of its fields changes:
     /// what a check says of values no longer in the form is never shown.
     pub fn show_form_check(&mut self, state: CheckState, cx: &mut Context<Self>) {
-        match self.form.as_mut().filter(|form| form.is_new()) {
+        match self.form.as_mut().filter(|form| form.has_runtime_group()) {
             Some(form) => {
                 if form.show_check(state) {
                     cx.notify();
                 }
             }
-            None => tracing::debug!("a check of the machine for a New form no longer open"),
+            None => tracing::debug!("a check of the machine for a form no longer open"),
         }
     }
 
@@ -1118,6 +1181,21 @@ fn workspace_menu_items(
                     let _ = page.update(cx, |page, cx| {
                         page.open_rename(&id, &name, &value, window, cx)
                     });
+                });
+            }),
+    );
+    // Directly above the item it is about.
+    if let Some(reason) = row.menu.add_reason {
+        menu = menu.label(reason);
+    }
+    let (add_page, add_id) = (page.clone(), row.id.clone());
+    menu = menu.item(
+        PopupMenuItem::new(ADD_RUNTIME_ITEM)
+            .disabled(!row.menu.add_runtime)
+            .on_click(move |_, window, cx| {
+                let (page, id) = (add_page.clone(), add_id.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.open_add_runtime(&id, window, cx));
                 });
             }),
     );

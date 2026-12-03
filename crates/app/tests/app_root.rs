@@ -3294,7 +3294,7 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     open_row_menu(cx, window, &studio());
     assert_eq!(
         menu_lines(cx, window),
-        [OPEN_ANOTHER_FIRST, "Rename…", "Remove…"]
+        [OPEN_ANOTHER_FIRST, "Rename…", "Add runtime…", "Remove…"]
     );
     // Remove… is disabled: choosing it does nothing, and the menu stays.
     choose_in_menu(cx, window, REMOVE_LABEL);
@@ -3329,7 +3329,7 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     // Local's menu: Rename…, which works, and no Remove…; its runtime's
     // Edit… works too.
     open_row_menu(cx, window, &WorkspaceId::local());
-    assert_eq!(menu_lines(cx, window), ["Rename…"]);
+    assert_eq!(menu_lines(cx, window), ["Rename…", "Add runtime…"]);
     choose_in_menu(cx, window, RENAME_LABEL);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Local");
     open_runtime_menu(cx, window, &WorkspaceId::local());
@@ -3703,7 +3703,10 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
     );
 
     open_row_menu(cx, window, &newer);
-    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        ["Rename…", "Add runtime…", "Remove…"]
+    );
     choose_in_menu(cx, window, REMOVE_LABEL);
     assert_eq!(
         label(cx, window, REMOVE_TITLE_ID),
@@ -7825,7 +7828,10 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         ["Studio", "Open", "Runtime: This computer"]
     );
     open_row_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        ["Rename…", "Add runtime…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     open_runtime_menu(cx, window, &studio());
@@ -8298,7 +8304,11 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
         assert!(drawn(cx, window, runtime_row_id(&id, &key)), "{name}: row");
         assert!(drawn(cx, window, runtime_menu_id(&id, &key)), "{name}");
         open_row_menu(cx, window, &id);
-        assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
+        assert_eq!(
+            menu_lines(cx, window),
+            ["Rename…", "Add runtime…", "Remove…"],
+            "{name}"
+        );
         press(cx, window, "escape");
     }
 

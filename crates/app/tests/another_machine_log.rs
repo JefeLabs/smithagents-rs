@@ -743,12 +743,15 @@ fn a_whole_run_logs_nothing_the_machine_or_the_owner_said(cx: &mut TestAppContex
         last_line: SSH_LINE.into(),
     })]);
     let port = free_port();
+    // The second Workspace's runtime reaches the daemon the first part
+    // installs, by another SSH port (which `fake-ssh` ignores): the list
+    // holds one machine, SSH port and folder once.
     let list = json!({"version": 1, "last_opened": null,
         "workspaces": [
             {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
             {"id": SECOND, "name": "logged workspace name two", "runtime": {
                 "kind": "ssh", "name": "logged runtime name two",
-                "destination": "dev@logged-host.example", "port": null,
+                "destination": "dev@logged-host.example", "port": 2201,
                 "home": "~/logged-folder", "data_path": "auto", "https_port": port,
                 "https_listen": "127.0.0.1", "https_address": null}},
             {"id": THIRD, "name": "logged workspace name three", "runtime": {

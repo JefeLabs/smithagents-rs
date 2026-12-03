@@ -48,10 +48,15 @@
 //! asks whether to install the daemon there ([`runs`]); nothing is installed
 //! there before that question's own button is pressed.
 //!
-//! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
+//! A Workspace's menu renames it ([`AppRoot::rename_workspace`]), adds a
+//! runtime to it ([`AppRoot::add_runtime`]: the list changes, nothing is
+//! reached, and for another machine Install's question follows) or removes
 //! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
 //! the runtime ([`AppRoot::edit_runtime`]: its name, and for one on another
-//! machine how it is reached, never its kind). Removing deletes nothing on
+//! machine how it is reached, never its kind). Wherever a runtime's place is
+//! set (the New form, the Add form, an Edit) the list's rules hold: one
+//! runtime on this computer per Workspace, one machine and SSH port once per
+//! Workspace, one daemon (machine, SSH port and folder) once in the list. Removing deletes nothing on
 //! disk: its folder, daemon home, database and app files stay. A name is a
 //! label: the open Workspace and its runtime are renamed too, and the new
 //! name shows at once on its card and the page, while every sentence about
@@ -94,7 +99,7 @@ use gpui_kit::{
     Subscription, WeakEntity, WeakFocusHandle, Window,
 };
 use smithagents_center_host::{CenterTabHost, HostError};
-use smithagents_client::remote::{parse_address, BundleRoots, Remote};
+use smithagents_client::remote::{parse_address, BundleRoots, InstallKind, Remote};
 
 use crate::app_state::AppStateStore;
 use crate::engine::Engine;
@@ -105,11 +110,12 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    entry_shown_name, folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence,
-    runtime_name_refused, runtime_name_to_store, runtime_shown_name, runtime_to_show,
-    save_failed_text, shown_name_or_id, validate_name, validate_runtime_name, workspace_rows,
-    ADDRESS_INVALID, LAST_RUNTIME_TEXT, NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT,
-    OPEN_ANOTHER_FIRST, PORT_INVALID, SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
+    entry_shown_name, folder_failed_text, name_to_store, other_shown_names, place_refused_text,
+    runtime_in_sentence, runtime_name_refused, runtime_name_to_store, runtime_shown_name,
+    runtime_to_show, save_failed_text, shown_name_or_id, shown_names, validate_name,
+    validate_runtime_name, workspace_rows, FormField, ADDRESS_INVALID, LAST_RUNTIME_TEXT,
+    NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
+    SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
@@ -588,6 +594,13 @@ impl AppRoot {
                 runtime_name,
                 place,
             } => {
+                // The list is asked first: a place it refuses shows under its
+                // field, and nothing is created.
+                if let Some((field, text)) = self.place_refusal(None, None, place) {
+                    self.page
+                        .update(cx, |page, cx| page.form_refused(field, text, cx));
+                    return;
+                }
                 let created = self.create_workspace(
                     name.clone(),
                     runtime_name.clone(),
@@ -617,11 +630,49 @@ impl AppRoot {
                 name,
                 place,
             } => {
+                if let Some((field, text)) = self.edit_place_refusal(workspace, runtime, place) {
+                    self.page
+                        .update(cx, |page, cx| page.form_refused(field, text, cx));
+                    return;
+                }
                 let edited = self.edit_runtime(workspace, runtime, name.clone(), place.clone(), cx);
                 self.page.update(cx, |page, cx| match edited {
                     Ok(()) => page.close_form(cx),
                     Err(text) => page.form_failed(text, cx),
                 });
+            }
+            PageEvent::AddRuntime {
+                workspace,
+                name,
+                place,
+            } => {
+                // The list is asked first, then the name against the
+                // Workspace's runtimes: each refusal shows under its field.
+                if let Some((field, text)) = self.place_refusal(Some(workspace), None, place) {
+                    self.page
+                        .update(cx, |page, cx| page.form_refused(field, text, cx));
+                    return;
+                }
+                let checked = name
+                    .as_deref()
+                    .and_then(|name| validate_runtime_name(name).ok().flatten());
+                if let Some(text) = self.add_name_refusal(workspace, checked, place) {
+                    self.page.update(cx, |page, cx| {
+                        page.form_refused(FormField::RuntimeName, text, cx)
+                    });
+                    return;
+                }
+                match self.add_runtime(workspace, name.clone(), place.clone(), window, cx) {
+                    Ok(added) => {
+                        self.page.update(cx, |page, cx| page.close_form(cx));
+                        // A runtime on another machine: Install's question
+                        // follows, whose Cancel leaves it listed.
+                        if matches!(place, Place::Ssh(_)) {
+                            self.ask_about(workspace, &added, InstallKind::Install, window, cx);
+                        }
+                    }
+                    Err(text) => self.page.update(cx, |page, cx| page.form_failed(text, cx)),
+                }
             }
             PageEvent::Remove(id) => {
                 if let Err(text) = self.remove_workspace(id, cx) {
@@ -721,6 +772,11 @@ impl AppRoot {
         };
         if let Some(text) = runtime_refused(&place) {
             return Err(text.to_owned());
+        }
+        // A machine and folder that are already a runtime anywhere in the
+        // list: one daemon belongs to one Workspace.
+        if let Some((_, text)) = self.place_refusal(None, None, &place) {
+            return Err(text);
         }
         let here = matches!(place, Place::ThisComputer);
         let id = self.list.add(name, runtime_name, place);
@@ -899,6 +955,12 @@ impl AppRoot {
         {
             return Err(crate::check_vm::ONE_OPERATION_TEXT.to_owned());
         }
+        // A place the list refuses: another runtime of the Workspace has the
+        // machine, or any runtime has the machine and folder. A place the
+        // runtime has already is never refused again.
+        if let Some((_, text)) = self.edit_place_refusal(workspace, runtime, &place) {
+            return Err(text);
+        }
         let stored = listed.runtimes()[index]
             .known()
             .and_then(|known| known.name.as_deref());
@@ -923,6 +985,162 @@ impl AppRoot {
         }
         tracing::info!(workspace = %workspace, "editing a runtime");
         self.save_change(before, cx)
+    }
+
+    /// Adds to Workspace `workspace` a runtime named `name` (checked and
+    /// trimmed again, [`validate_runtime_name`]; blank or `None` is no name)
+    /// at `place`, saves the list through the store that loaded it, and
+    /// answers the new runtime's id; the page lists the Workspaces again and
+    /// the open Workspace's card is given it anew. The shell, its link and
+    /// the runtime it shows are not touched, and no `ssh` runs. For this
+    /// computer the Workspace's folder is made when it is missing
+    /// ([`make_workspace_folder`]), and is the daemon's home as it stands,
+    /// with what it holds. Refused, the list as it was:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`]; on a list that cannot be written, with
+    ///   [`save_failed_text`] of the store's refusal;
+    /// - a Workspace that is no longer listed;
+    /// - a name or a value the checks refuse, with its sentence;
+    /// - a place the list refuses ([`place_refused_text`]'s sentence: too
+    ///   many runtimes, this computer twice, a machine twice, a daemon of
+    ///   another runtime);
+    /// - a name another runtime of the Workspace is shown by
+    ///   ([`runtime_name_refused`], whatever the runtime is shown by when it
+    ///   has no name);
+    /// - a folder that cannot be made ([`folder_failed_text`]).
+    ///
+    /// A save that fails takes the runtime back out, removes a folder this
+    /// call made when it is still empty, and answers [`save_failed_text`].
+    pub fn add_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        name: Option<String>,
+        place: Place,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<RuntimeId, String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %workspace, "not adding a runtime: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if let Err(e) = self.store.writable() {
+            tracing::info!(workspace = %workspace, kind = ?e.kind(), "not adding a runtime: the list cannot be written");
+            return Err(save_failed_text(&e));
+        }
+        if self.list.get(workspace).is_none() {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        }
+        let name = match name {
+            Some(name) => validate_runtime_name(&name).map_err(str::to_owned)?,
+            None => None,
+        };
+        if let Some(text) = runtime_refused(&place) {
+            return Err(text.to_owned());
+        }
+        if let Some((_, text)) = self.place_refusal(Some(workspace), None, &place) {
+            return Err(text);
+        }
+        if let Some(text) = self.add_name_refusal(workspace, name.clone(), &place) {
+            return Err(text);
+        }
+        // This computer: the Workspace's folder is the daemon's home as it
+        // stands; it is made only when it is missing.
+        let made = match &place {
+            Place::ThisComputer => match make_workspace_folder(&self.app_home, workspace) {
+                Ok(made) => made,
+                Err((folder, e)) => {
+                    tracing::warn!(workspace = %workspace, kind = ?e.kind(), "cannot create the Workspace's folder");
+                    return Err(folder_failed_text(&folder, &e));
+                }
+            },
+            Place::Ssh(_) => false,
+        };
+        let here = matches!(place, Place::ThisComputer);
+        let before = self.list.clone();
+        let added = match self.list.add_runtime(workspace, name, place) {
+            Ok(added) => added,
+            Err(_) => {
+                // Checked above: a list that changed under it is not listed.
+                self.remove_folder_made(workspace, made);
+                return Err(NOT_LISTED_TEXT.to_owned());
+            }
+        };
+        if here {
+            tracing::info!(workspace = %workspace, runtime = %added, "adding a runtime on this computer");
+        } else {
+            tracing::info!(workspace = %workspace, runtime = %added, "adding a runtime on another machine");
+        }
+        if let Err(text) = self.save_change(before, cx) {
+            self.remove_folder_made(workspace, made);
+            return Err(text);
+        }
+        Ok(added)
+    }
+
+    /// Removes the folder of Workspace `workspace` when `made` (this call
+    /// made it) and it is still empty: `remove_dir` refuses one that holds
+    /// anything.
+    fn remove_folder_made(&self, workspace: &WorkspaceId, made: bool) {
+        if !made {
+            return;
+        }
+        if let Err(e) = fs::remove_dir(workspace_folder(&self.app_home, workspace)) {
+            tracing::warn!(workspace = %workspace, kind = ?e.kind(),
+                "cannot remove the Workspace's folder again");
+        }
+    }
+
+    /// What the list refuses of a runtime at `place` in Workspace
+    /// `workspace` (`None`: a new Workspace), and where the refusal shows.
+    fn place_refusal(
+        &self,
+        workspace: Option<&WorkspaceId>,
+        except: Option<&RuntimeId>,
+        place: &Place,
+    ) -> Option<(FormField, String)> {
+        let refused = self.list.place_refused(workspace, except, place)?;
+        Some(place_refused_text(&self.list, &refused, place))
+    }
+
+    /// [`AppRoot::place_refusal`] for an edit of the runtime `runtime` of
+    /// `workspace` to `place`: none when the runtime is not one this version
+    /// uses, or when `place` is of another kind than it has (an edit never
+    /// moves a runtime between kinds, and says so by itself).
+    fn edit_place_refusal(
+        &self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        place: &Place,
+    ) -> Option<(FormField, String)> {
+        let now = &self.list.get(workspace)?.find(runtime)?.place;
+        let same_kind = matches!(
+            (now, place),
+            (Place::ThisComputer, Place::ThisComputer) | (Place::Ssh(_), Place::Ssh(_))
+        );
+        if !same_kind {
+            return None;
+        }
+        self.place_refusal(Some(workspace), Some(runtime), place)
+    }
+
+    /// The sentence under a new runtime's name when another runtime of
+    /// `workspace` is shown by the name the new one would be shown by, with
+    /// `name` (checked, `None` when blank) at `place`.
+    fn add_name_refusal(
+        &self,
+        workspace: &WorkspaceId,
+        name: Option<String>,
+        place: &Place,
+    ) -> Option<String> {
+        let listed = self.list.get(workspace)?;
+        let shown = runtime_shown_name(&Runtime {
+            id: RuntimeId::random(),
+            name,
+            connect: true,
+            place: place.clone(),
+        });
+        runtime_name_refused(&shown_names(listed), None, &shown)
     }
 
     /// Takes Workspace `id` out of the list and saves it through the store

@@ -33,15 +33,29 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    workspace_folder, Kept, Place, RemoveRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
-    SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    workspace_folder, Kept, Place, PlaceRefused, RemoveRefused, Runtime, RuntimeEntry, RuntimeId,
+    RuntimeRef, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS, MAX_RUNTIMES,
 };
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
 /// The sentence under the heading.
-pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines in \
-     this app. Its agents run on its runtime: this computer, or another machine.";
+pub const PAGE_INTRO: &str =
+    "A Workspace groups repositories, agents, queues and routines in this app. \
+     Its agents run on its runtimes: this computer, and other machines you add.";
+/// The New form's caption over its runtime's fields, and the line under it.
+pub const FIRST_RUNTIME_CAPTION: &str = "First runtime";
+pub const MORE_RUNTIMES_LATER_TEXT: &str = "You can add more runtimes later.";
+/// A Workspace menu's item that opens the Add form of a runtime.
+pub const ADD_RUNTIME_ITEM: &str = "Add runtime…";
+/// The Add form's primary button.
+pub const ADD_RUNTIME_BUTTON: &str = "Add runtime";
+/// Over a disabled `Add runtime…`, and under the Add form's buttons when it is
+/// refused: a Workspace holds [`MAX_RUNTIMES`] runtimes at most.
+pub const MAX_RUNTIMES_TEXT: &str = "A Workspace has at most 16 runtimes.";
+/// Under the Add form's disabled `This computer`, and when the root refuses
+/// it.
+pub const THIS_COMPUTER_TAKEN_TEXT: &str = "This computer is already a runtime of this Workspace.";
 /// A row's button, on every Workspace this version opens but the open one.
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
@@ -166,6 +180,65 @@ pub const NEXT_CANNOT_STAND_FIRST_TEXT: &str = "The next runtime of this Workspa
 /// The Edit form's title, `name` being the runtime's shown name.
 pub fn edit_title(name: &str) -> String {
     format!("Edit {name}")
+}
+
+/// The Add form's title, `workspace` being the Workspace's as its card shows
+/// it.
+pub fn add_runtime_title(workspace: &str) -> String {
+    format!("Add a runtime to {workspace}")
+}
+
+/// Where a refusal of a runtime shows in its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormField {
+    RuntimeName,
+    /// Under the choice of this computer or another machine.
+    Where,
+    Destination,
+    Home,
+    /// Under the form's buttons.
+    Buttons,
+}
+
+/// The sentence of `refused`, a refusal of a runtime at `place` that
+/// [`WorkspaceList::place_refused`] gave, and the field it shows under. The
+/// destination and the folder are the ones typed (`place`'s); the runtime and
+/// its Workspace of a taken daemon are named as `list` shows them.
+pub fn place_refused_text(
+    list: &WorkspaceList,
+    refused: &PlaceRefused,
+    place: &Place,
+) -> (FormField, String) {
+    let (destination, folder) = match place {
+        Place::Ssh(ssh) => (ssh.destination.as_str(), ssh.home.as_str()),
+        Place::ThisComputer => ("", ""),
+    };
+    match refused {
+        PlaceRefused::TooMany => (FormField::Buttons, MAX_RUNTIMES_TEXT.to_owned()),
+        PlaceRefused::ThisComputerTaken => (FormField::Where, THIS_COMPUTER_TAKEN_TEXT.to_owned()),
+        PlaceRefused::MachineTaken => (
+            FormField::Destination,
+            format!("{destination} is already a runtime of this Workspace."),
+        ),
+        PlaceRefused::DaemonTaken { workspace, runtime } => {
+            let listed = list.get(workspace);
+            let workspace_name = listed.map_or_else(
+                || workspace.to_string(),
+                |listed| shown_name_or_id(&listed.name, &listed.id),
+            );
+            let runtime_name = listed
+                .and_then(|listed| listed.find(runtime))
+                .map_or_else(|| runtime.to_string(), runtime_shown_name);
+            (
+                FormField::Home,
+                format!(
+                    "{folder} on {destination} is already the runtime {runtime_name} of \
+                     {workspace_name}. A daemon belongs to one Workspace: choose another folder \
+                     on that machine."
+                ),
+            )
+        }
+    }
 }
 
 /// The Rename form's title, `name` being the Workspace's as its card shows
@@ -537,20 +610,31 @@ pub struct WorkspaceMenuVm {
     /// The line above the items, which says why one is disabled; set only
     /// when one is.
     pub reason: Option<&'static str>,
+    /// [`ADD_RUNTIME_ITEM`], always in the menu, between `Rename…` and
+    /// `Remove…`: whether it is enabled.
+    pub add_runtime: bool,
+    /// The line above it when it is disabled: [`MAX_RUNTIMES_TEXT`].
+    pub add_reason: Option<&'static str>,
 }
 
 /// The menu of `workspace`, `open` being the open Workspace: `Rename…` on
 /// every Workspace, enabled, also on the open one (a name is a label) and
-/// one whose first runtime this version cannot use; `Remove…` on every one
-/// but `local`, disabled on the open one, under [`OPEN_ANOTHER_FIRST`]. The
-/// open `local`'s menu has no disabled item, so no line.
+/// one whose first runtime this version cannot use; `Add runtime…` on every
+/// one, the open one and the built-in one too, disabled under
+/// [`MAX_RUNTIMES_TEXT`] when it has [`MAX_RUNTIMES`] runtimes; `Remove…` on
+/// every one but `local`, disabled on the open one, under
+/// [`OPEN_ANOTHER_FIRST`]. The open `local`'s menu has no disabled item, so
+/// no line.
 pub fn workspace_menu(workspace: &Workspace, open: &WorkspaceId) -> WorkspaceMenuVm {
     let is_open = &workspace.id == open;
     let remove = (!workspace.id.is_local()).then_some(!is_open);
+    let add_runtime = workspace.runtimes().len() < MAX_RUNTIMES;
     WorkspaceMenuVm {
         rename: true,
         remove,
         reason: (remove == Some(false)).then_some(OPEN_ANOTHER_FIRST),
+        add_runtime,
+        add_reason: (!add_runtime).then_some(MAX_RUNTIMES_TEXT),
     }
 }
 
@@ -636,6 +720,9 @@ pub struct WorkspaceRowVm {
     pub runtimes: Vec<RuntimeRowVm>,
     /// What the question before a remove says stays ([`remove_text`]).
     pub remove_text: String,
+    /// A usable runtime of it is this computer: the Add form's `This
+    /// computer` is then disabled.
+    pub has_this_computer: bool,
 }
 
 /// One card per Workspace of `list`, in its order, `open` being the open
@@ -686,6 +773,9 @@ pub fn workspace_rows(
                 runtimes_caption: several.then_some(RUNTIMES_CAPTION),
                 runtimes,
                 remove_text: remove_text(workspace, app_home),
+                has_this_computer: workspace
+                    .usable()
+                    .any(|runtime| runtime.place == Place::ThisComputer),
                 id,
             }
         })

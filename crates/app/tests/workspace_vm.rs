@@ -19,6 +19,10 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
+    add_runtime_title, place_refused_text, FormField, ADD_RUNTIME_BUTTON, ADD_RUNTIME_ITEM,
+    FIRST_RUNTIME_CAPTION, MAX_RUNTIMES_TEXT, MORE_RUNTIMES_LATER_TEXT, THIS_COMPUTER_TAKEN_TEXT,
+};
+use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm as card_vm_at,
     edit_title, entry_shown_name, folder_failed_text, kept_shown_name, name_to_store,
     no_runtime_left_text, other_shown_names, remote_failure_text, remove_local_text,
@@ -49,8 +53,8 @@ use smithagents_app::workspace_vm::{
     forward_reason_text, machine_kind_text, repo_path_label, size_text,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Place, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace,
-    WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    workspace_folder, Place, PlaceRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
+    SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -121,6 +125,10 @@ fn row(
 ) -> WorkspaceRowVm {
     // The runtime the shell shows is the open Workspace's usable one.
     runtime.is_shown = is_open && runtime.runtime.is_some();
+    let has_this_computer = runtime
+        .runtime
+        .as_ref()
+        .is_some_and(|it| it.place == Place::ThisComputer);
     // Its only runtime is never removed: no `Remove…` in the built-in
     // Workspace's menu, a disabled one under its line in any other.
     if id.is_local() {
@@ -148,6 +156,7 @@ fn row(
         runtimes_caption: None,
         runtimes: vec![runtime],
         remove_text,
+        has_this_computer,
     }
 }
 
@@ -158,6 +167,8 @@ fn menu(rename: bool, remove: Option<bool>, reason: Option<&'static str>) -> Wor
         rename,
         remove,
         reason,
+        add_runtime: true,
+        add_reason: None,
     }
 }
 
@@ -320,8 +331,8 @@ fn the_page_says_what_a_workspace_is() {
     assert_eq!(PAGE_TITLE, "Workspaces");
     assert_eq!(
         PAGE_INTRO,
-        "A Workspace groups repositories, agents, a queue and routines in this app. Its agents \
-         run on its runtime: this computer, or another machine."
+        "A Workspace groups repositories, agents, queues and routines in this app. Its agents \
+         run on its runtimes: this computer, and other machines you add."
     );
     assert_eq!(
         (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),
@@ -3060,4 +3071,142 @@ fn the_question_adds_a_sentence_when_the_runtime_is_the_last_one_this_version_ca
         .remove_text
         .contains("then has no runtime"));
     assert_eq!(rows[1].runtimes[1].remove_text, NEWER_REMOVE_TEXT);
+}
+
+#[test]
+fn each_refusal_of_a_place_has_the_designs_sentence_and_its_field() {
+    // Studio: Laptop and "build box" on dev@build.example; Lab: one runtime
+    // on dev@gpu.example.
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+         "more_runtimes": [
+            {"id": R1, "kind": "ssh", "name": "build box", "destination": "dev@build.example",
+             "port": null, "home": "~/.smithagents", "data_path": "auto",
+             "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null}]},
+        {"id": BLANK, "name": "Lab", "runtime": ssh_runtime("dev@gpu.example")},
+    ]));
+    let build_example = Place::Ssh(build_example());
+    let text = |refused: PlaceRefused, place: &Place| place_refused_text(&list, &refused, place);
+    assert_eq!(
+        text(PlaceRefused::TooMany, &Place::ThisComputer),
+        (
+            FormField::Buttons,
+            "A Workspace has at most 16 runtimes.".into()
+        )
+    );
+    assert_eq!(
+        text(PlaceRefused::ThisComputerTaken, &Place::ThisComputer),
+        (
+            FormField::Where,
+            "This computer is already a runtime of this Workspace.".into()
+        )
+    );
+    assert_eq!(
+        text(PlaceRefused::MachineTaken, &build_example),
+        (
+            FormField::Destination,
+            "dev@build.example is already a runtime of this Workspace.".into()
+        )
+    );
+    let taken = PlaceRefused::DaemonTaken {
+        workspace: id(STUDIO),
+        runtime: RuntimeId::parse(R1).unwrap(),
+    };
+    assert_eq!(
+        text(taken, &build_example),
+        (
+            FormField::Home,
+            "~/.smithagents on dev@build.example is already the runtime build box of Studio. \
+             A daemon belongs to one Workspace: choose another folder on that machine."
+                .into()
+        )
+    );
+    // A runtime that is shown by its default, in a Workspace shown by its id.
+    let gpu = Place::Ssh(SshRuntime::new(
+        Destination::parse("dev@gpu.example").unwrap(),
+    ));
+    let taken = PlaceRefused::DaemonTaken {
+        workspace: id(BLANK),
+        runtime: RuntimeId::of_workspace(&id(BLANK)),
+    };
+    assert_eq!(
+        text(taken, &gpu).1,
+        "~/.smithagents on dev@gpu.example is already the runtime dev@gpu.example of Lab. \
+         A daemon belongs to one Workspace: choose another folder on that machine."
+    );
+    assert_eq!(add_runtime_title("Studio"), "Add a runtime to Studio");
+    assert_eq!(
+        (
+            ADD_RUNTIME_ITEM,
+            ADD_RUNTIME_BUTTON,
+            FIRST_RUNTIME_CAPTION,
+            MORE_RUNTIMES_LATER_TEXT
+        ),
+        (
+            "Add runtime…",
+            "Add runtime",
+            "First runtime",
+            "You can add more runtimes later."
+        )
+    );
+    assert_eq!(
+        PAGE_INTRO,
+        "A Workspace groups repositories, agents, queues and routines in this app. Its agents \
+         run on its runtimes: this computer, and other machines you add."
+    );
+}
+
+#[test]
+fn a_workspaces_menu_adds_a_runtime_until_it_has_sixteen() {
+    // Main; Studio (open): Laptop and a runtime on another machine; Lab: one
+    // runtime on another machine; Annex: this computer and fifteen others,
+    // sixteen in all.
+    let more: Vec<Value> = (0..15)
+        .map(|n| {
+            let mut runtime = ssh_runtime(&format!("dev@box{n}.example"));
+            runtime["id"] = json!(format!("00000000-0000-4000-8000-{n:012}"));
+            runtime
+        })
+        .collect();
+    let annex = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+         "more_runtimes": [build_box_runtime()]},
+        {"id": BLANK, "name": "Lab", "runtime": ssh_runtime("dev@gpu.example")},
+        {"id": annex, "name": "Annex", "runtime": {"kind": "local"}, "more_runtimes": more},
+    ]));
+    let rows = workspace_rows(&list, &id(STUDIO), Path::new(HOME));
+    assert_eq!(
+        rows[1].menu,
+        WorkspaceMenuVm {
+            rename: true,
+            remove: Some(false),
+            reason: Some(OPEN_ANOTHER_FIRST),
+            add_runtime: true,
+            add_reason: None
+        }
+    );
+    assert!(rows[0].menu.add_runtime, "the built-in Workspace too");
+    assert!(rows[2].menu.add_runtime);
+    assert_eq!(rows[3].runtimes.len(), 16);
+    assert_eq!(
+        (rows[3].menu.add_runtime, rows[3].menu.add_reason),
+        (false, Some("A Workspace has at most 16 runtimes."))
+    );
+    assert_eq!(MAX_RUNTIMES_TEXT, "A Workspace has at most 16 runtimes.");
+    assert_eq!(
+        (
+            rows[0].has_this_computer,
+            rows[1].has_this_computer,
+            rows[2].has_this_computer,
+            rows[3].has_this_computer
+        ),
+        (true, true, false, true)
+    );
+    assert_eq!(
+        THIS_COMPUTER_TAKEN_TEXT,
+        "This computer is already a runtime of this Workspace."
+    );
 }

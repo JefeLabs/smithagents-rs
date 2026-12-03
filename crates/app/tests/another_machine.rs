@@ -370,6 +370,9 @@ fn a_runtimes_row_checks_its_machine_and_create_is_never_stopped(cx: &mut TestAp
     new_ssh_form(cx, window);
     fill(cx, window, NAME_INPUT_ID, "Lab");
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    // Studio's runtime has that machine and its default folder: another
+    // folder, since a daemon belongs to one Workspace.
+    fill(cx, window, HOME_INPUT_ID, "~/second");
     click(cx, window, CHECK_BUTTON_ID);
     until_checked(cx, window);
     let blocker = format!(
