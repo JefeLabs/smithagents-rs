@@ -32,7 +32,9 @@ use serde_json::json;
 use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, RunFilter, RunState, StartRunsRequest,
 };
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo,
+};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
@@ -48,6 +50,7 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
+use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -60,8 +63,9 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::events::{BusError, EventBus, Subscription};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
-use crate::intents::{IntentError, IntentService};
+use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
+use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
@@ -137,6 +141,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/intents/{id}/items/{iid}/edit", post(edit_item))
         .route("/v1/intents/{id}/send", post(send_intent))
         .route("/v1/intents/{id}/resolve", post(resolve_intent))
+        .route("/v1/intents/{id}/program", put(set_intent_program))
         .route("/v1/intents/{id}/pull-request", post(open_pull_request))
         .route(
             "/v1/intents/{id}/implementation",
@@ -147,6 +152,8 @@ fn routes(state: &AppState) -> Router<AppState> {
             get(get_agent_defaults).put(put_agent_defaults),
         )
         .route("/v1/limits", get(get_limits))
+        .route("/v1/programs", get(get_programs))
+        .route("/v1/programs/check", post(check_programs))
         .route(
             "/v1/settings/feedback",
             get(get_feedback_settings).put(put_feedback_settings),
@@ -1457,16 +1464,22 @@ struct CreateAgentBody {
     /// `null`: the repository's default branch.
     #[serde(default)]
     base: Option<String>,
+    /// The agent program the agent runs as; absent or `null`: the runtime's
+    /// default program.
+    #[serde(default)]
+    program: Option<AgentProgram>,
 }
 
 async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
-    let CreateAgentBody { repo_id, base } = json_body(&body)?;
+    let CreateAgentBody {
+        repo_id,
+        base,
+        program,
+    } = json_body(&body)?;
     let svc = s.service;
     detached(async move {
-        match base {
-            Some(base) => svc.create_agent_from_branch(repo_id, &base).await,
-            None => svc.create_agent(repo_id).await,
-        }
+        svc.create_agent_with_program(repo_id, base.as_deref(), program)
+            .await
     })
     .await
     .map(Json)
@@ -1926,6 +1939,28 @@ async fn resolve_intent(
         .map(Json)
 }
 
+/// The body of "Set an intent's program": the member must be there, a
+/// program's word or `null` (the runtime's default). Serde reads a missing
+/// `Option` member as `None`, which would clear the program.
+#[derive(Deserialize)]
+struct SetProgramBody {
+    #[serde(deserialize_with = "Option::deserialize")]
+    program: Option<AgentProgram>,
+}
+
+async fn set_intent_program(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Intent>, ApiError> {
+    let id: IntentId = path_id(&id, "intent")?;
+    let SetProgramBody { program } = json_body(&body)?;
+    let svc = s.intents;
+    detached(async move { svc.set_program(id, program).await })
+        .await
+        .map(Json)
+}
+
 /// The body of "Open pull request" and "Create implementation intent": none,
 /// or `{"public_acknowledged": …}`.
 #[derive(Default, Deserialize)]
@@ -1991,9 +2026,9 @@ async fn put_agent_defaults(
     State(s): State<AppState>,
     body: Bytes,
 ) -> Result<Json<AgentDefaults>, ApiError> {
-    let defaults: AgentDefaults = json_body(&body)?;
+    let request: AgentDefaultsRequest = json_body(&body)?;
     let svc = s.intents;
-    detached(async move { svc.set_agent_defaults(defaults).await })
+    detached(async move { svc.put_agent_defaults(request).await })
         .await
         .map(Json)
 }
@@ -2011,6 +2046,32 @@ async fn get_limits(State(s): State<AppState>) -> Result<Json<LimitsStatus>, Api
         )
     })?;
     Ok(Json(monitor.status().await?))
+}
+
+/// The program status the daemon connects before it serves; a router built
+/// without one (tests only) answers 503.
+fn program_status(s: &AppState) -> Result<ProgramService, ApiError> {
+    s.service.programs().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "programs_unavailable",
+            "the program status is not connected",
+        )
+    })
+}
+
+/// Every program's status and git's, from the held answers: runs nothing.
+async fn get_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>, ApiError> {
+    Ok(Json(program_status(&s)?.status().await))
+}
+
+/// Checks every program and git, then answers the status. Detached: a client
+/// that gives up must not end the checks before their answers are kept.
+async fn check_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>, ApiError> {
+    let programs = program_status(&s)?;
+    detached(async move { Ok::<_, ApiError>(programs.check().await) })
+        .await
+        .map(Json)
 }
 
 async fn get_feedback_settings(
@@ -2257,18 +2318,20 @@ mod tests {
             IntentError::Polishing => "Polishing",
             IntentError::AlreadyAnswered => "AlreadyAnswered",
             IntentError::Invalid(_) => "Invalid",
+            IntentError::InvalidModel => "InvalidModel",
             IntentError::DependencyCycle => "DependencyCycle",
             IntentError::DependencyCrossRepo => "DependencyCrossRepo",
             IntentError::EvidenceInRepo => "EvidenceInRepo",
             IntentError::FixedDependency => "FixedDependency",
             IntentError::BaseBranchFailed => "BaseBranchFailed",
             IntentError::NeedsSourceControl => "NeedsSourceControl",
+            IntentError::ProgramUnavailable(_) => "ProgramUnavailable",
             IntentError::Service(_) => "Service",
             IntentError::Store(_) => "Store",
         }
     }
 
-    const VARIANTS: [&str; 15] = [
+    const VARIANTS: [&str; 17] = [
         "NotFound",
         "RepoNotFound",
         "AgentNotFound",
@@ -2276,12 +2339,14 @@ mod tests {
         "Polishing",
         "AlreadyAnswered",
         "Invalid",
+        "InvalidModel",
         "DependencyCycle",
         "DependencyCrossRepo",
         "EvidenceInRepo",
         "FixedDependency",
         "BaseBranchFailed",
         "NeedsSourceControl",
+        "ProgramUnavailable",
         "Service",
         "Store",
     ];
@@ -2341,6 +2406,7 @@ mod tests {
                 S::BAD_REQUEST,
                 "invalid",
             ),
+            (IntentError::InvalidModel, S::BAD_REQUEST, "invalid_model"),
             (
                 IntentError::DependencyCycle,
                 S::CONFLICT,
@@ -2366,6 +2432,11 @@ mod tests {
                 IntentError::NeedsSourceControl,
                 S::CONFLICT,
                 "needs_source_control",
+            ),
+            (
+                IntentError::ProgramUnavailable("sentence".into()),
+                S::CONFLICT,
+                "program_unavailable",
             ),
             // A wrapped agent-service error keeps that error's own mapping.
             (
@@ -2710,6 +2781,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             closed_at: None,
             intent_id: None,
+            program: smithagents_core::agent::AgentProgram::ClaudeCode,
         };
         Event {
             seq: 1,

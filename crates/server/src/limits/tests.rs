@@ -123,6 +123,7 @@ impl Fx {
         let defaults = AgentDefaults {
             queue_limit: None,
             limits,
+            ..AgentDefaults::default()
         };
         self.store
             .set_setting(AGENT_DEFAULTS_KEY, &defaults)

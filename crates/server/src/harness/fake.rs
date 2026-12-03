@@ -108,15 +108,19 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    use smithagents_core::agent::AgentProgram;
+
     use super::*;
     use crate::secrets::AgentEnv;
 
     fn req(prompt: &str) -> TurnRequest {
         TurnRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: prompt.into(),
             cwd: PathBuf::from("/tmp/x"),
             resume_session_id: None,
             model: None,
+            effort: None,
             system_prompt_append: None,
             env: AgentEnv::default(),
         }
@@ -145,12 +149,13 @@ mod tests {
             Err(HarnessError::Timeout),
         ]);
         let sreq = || StructuredRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "p".into(),
             cwd: PathBuf::from("/tmp/x"),
             schema: serde_json::json!({}),
             model: None,
+            effort: None,
             system_prompt_append: None,
-            allowed_tools: vec![],
             timeout: Duration::from_secs(1),
             env: AgentEnv::default(),
         };
@@ -173,12 +178,13 @@ mod tests {
     async fn structured_results_carry_the_usage_set() {
         let h = FakeHarness::scripted(vec![]);
         let sreq = || StructuredRequest {
+            program: AgentProgram::ClaudeCode,
             prompt: "p".into(),
             cwd: PathBuf::from("/tmp/x"),
             schema: serde_json::json!({}),
             model: None,
+            effort: None,
             system_prompt_append: None,
-            allowed_tools: vec![],
             timeout: Duration::from_secs(1),
             env: AgentEnv::default(),
         };

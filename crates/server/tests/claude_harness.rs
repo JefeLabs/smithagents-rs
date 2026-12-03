@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_plugin_host::Secret;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
@@ -20,6 +21,11 @@ const FIXTURE: &str = concat!(
 const RATE_LIMITED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/claude_stream_rate_limited.jsonl"
+);
+/// A turn that reads, writes and runs a command.
+const TOOL_USE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_stream_tool_use.jsonl"
 );
 
 /// How long a test waits for what it is about to happen: a file the fake
@@ -70,16 +76,18 @@ fn setup(vars: &[(&str, &str)]) -> Env {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     Env {
         dir,
-        harness: ClaudeCodeHarness { bin: wrapper },
+        harness: ClaudeCodeHarness::new(wrapper),
     }
 }
 
 fn req(cwd: &Path, resume: Option<&str>) -> TurnRequest {
     TurnRequest {
+        program: AgentProgram::ClaudeCode,
         prompt: "hello there".into(),
         cwd: cwd.to_path_buf(),
         resume_session_id: resume.map(str::to_owned),
         model: None,
+        effort: None,
         system_prompt_append: None,
         env: AgentEnv::default(),
     }
@@ -684,12 +692,13 @@ async fn lingering_grandchild_holding_stderr_does_not_delay_failed() {
 
 fn sreq(cwd: &Path, prompt: &str, timeout: Duration) -> StructuredRequest {
     StructuredRequest {
+        program: AgentProgram::ClaudeCode,
         prompt: prompt.into(),
         cwd: cwd.to_path_buf(),
         schema: serde_json::json!({"type":"object"}),
         model: None,
+        effort: None,
         system_prompt_append: None,
-        allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         timeout,
         env: AgentEnv::default(),
     }
@@ -736,9 +745,7 @@ async fn a_missing_working_folder_is_not_reported_as_a_missing_claude() {
 #[tokio::test]
 async fn a_missing_claude_is_a_spawn_failure_in_a_folder_that_is_there() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = ClaudeCodeHarness {
-        bin: dir.path().join("no-such-claude"),
-    };
+    let harness = ClaudeCodeHarness::new(dir.path().join("no-such-claude"));
     for err in start_errors(&harness, dir.path()).await {
         assert!(
             matches!(&err, HarnessError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound),
@@ -939,18 +946,20 @@ fn counting_runs(env: &Env) -> (ClaudeCodeHarness, PathBuf) {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    (ClaudeCodeHarness { bin: wrapper }, runs)
+    (ClaudeCodeHarness::new(wrapper), runs)
 }
 
 /// What a structured run fails with when the program refuses `refused` (a
-/// line of its error output, then exit 1, nothing on stdout) and answers
-/// `--version` with `version` (`None`: nothing, exit 1), and the starts it
-/// made, in order.
-async fn refused_with(refused: &str, version: Option<&str>) -> (HarnessError, Vec<String>) {
-    let mut vars = vec![("FAKE_CLAUDE_STDERR", refused), ("FAKE_CLAUDE_EXIT", "1")];
-    vars.extend(version.map(|v| ("FAKE_CLAUDE_VERSION", v)));
+/// line of its error output, then exit 1, nothing on stdout) and the harness
+/// was given `version` (`None`: none read), and the starts it made, in order.
+async fn refused_with(
+    refused: &str,
+    version: Option<semver::Version>,
+) -> (HarnessError, Vec<String>) {
+    let vars = vec![("FAKE_CLAUDE_STDERR", refused), ("FAKE_CLAUDE_EXIT", "1")];
     let env = setup(&vars);
     let (harness, runs) = counting_runs(&env);
+    let harness = ClaudeCodeHarness { version, ..harness };
     let err = harness
         .run_structured(sreq(env.dir.path(), "x", PATIENCE))
         .await
@@ -976,7 +985,7 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
     // command line needs: its version says so.
     let (err, starts) = refused_with(
         "error: unknown option '--restricted'",
-        Some("2.1.200 (Claude Code)"),
+        Some(semver::Version::new(2, 1, 200)),
     )
     .await;
     assert!(
@@ -990,9 +999,9 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
         ),
         "{err:?}"
     );
-    // One run, on the one command line, then the version read: nothing is
-    // tried again with another command line.
-    assert_eq!(starts, ["run", "version"]);
+    // One run, on the one command line: nothing is tried again with another
+    // command line, and the harness reads no version of its own.
+    assert_eq!(starts, ["run"]);
     // What the log gets is the daemon's fixed text naming the option, never
     // the program's line.
     assert_eq!(
@@ -1005,10 +1014,14 @@ async fn a_program_older_than_the_minimum_that_refuses_an_option_must_be_updated
 async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
     // A newer program that dropped an option prints the same line: its
     // version says it is not too old, so it is not told to update.
-    for version in ["2.1.259 (Claude Code)", "2.1.332 (Claude Code)", "3.0.0"] {
+    for version in [
+        semver::Version::new(2, 1, 259),
+        semver::Version::new(2, 1, 332),
+        semver::Version::new(3, 0, 0),
+    ] {
         let (err, starts) = refused_with(
             "a warning first\nerror: unknown option '--permission-prompts'",
-            Some(version),
+            Some(version.clone()),
         )
         .await;
         assert!(
@@ -1021,7 +1034,7 @@ async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
             ),
             "{version}: {err:?}"
         );
-        assert_eq!(starts, ["run", "version"], "{version}");
+        assert_eq!(starts, ["run"], "{version}");
         assert_eq!(
             err.to_string(),
             "this version of Claude Code lacks an option this daemon needs: --permission-prompts"
@@ -1031,22 +1044,20 @@ async fn a_program_at_or_past_the_minimum_that_refuses_an_option_lacks_it() {
 
 #[tokio::test]
 async fn a_program_whose_version_cannot_be_read_lacks_the_option_it_refused() {
-    // A version that cannot be read could be older or newer: of the two
+    // A version that was not read could be older or newer: of the two
     // sentences, only "lacks an option" is true either way.
-    for version in [None, Some("Claude Code, a build of its own"), Some("2.1")] {
-        let (err, starts) = refused_with("error: unknown option '--restricted'", version).await;
-        assert!(
-            matches!(
-                &err,
-                HarnessError::ProgramLacksOption {
-                    program: "Claude Code",
-                    option: "--restricted",
-                }
-            ),
-            "{version:?}: {err:?}"
-        );
-        assert_eq!(starts, ["run", "version"], "{version:?}");
-    }
+    let (err, starts) = refused_with("error: unknown option '--restricted'", None).await;
+    assert!(
+        matches!(
+            &err,
+            HarnessError::ProgramLacksOption {
+                program: "Claude Code",
+                option: "--restricted",
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(starts, ["run"]);
 }
 
 #[tokio::test]
@@ -1060,7 +1071,7 @@ async fn a_refusal_of_another_form_or_option_is_a_failure_as_any_other() {
         "error: unknown option '--model'",
         "  error: unknown option '--restricted'",
     ] {
-        let (err, starts) = refused_with(refused, Some("2.1.200 (Claude Code)")).await;
+        let (err, starts) = refused_with(refused, Some(semver::Version::new(2, 1, 200))).await;
         assert!(matches!(err, HarnessError::Failed(_)), "{refused}: {err:?}");
         assert_eq!(starts, ["run"], "{refused}");
     }
@@ -1158,4 +1169,353 @@ async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secre
     assert_names_only([format!("{run:?}"), format!("{run:#?}")]);
     env.harness.run_structured(run).await.unwrap();
     assert_given_and_no_plugin_secret(&names, &values, "FAKE_CLAUDE_STRUCTURED_FILE");
+}
+
+#[tokio::test]
+async fn the_binding_s_fixed_variables_reach_a_turn_and_a_structured_run() {
+    let records = tempfile::tempdir().unwrap();
+    let values = records.path().join("values");
+    let (mut env, _stdin, _files) = structured_env(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_ENV_VALUES", "A1_FIXED"),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.to_str().unwrap()),
+    ]);
+    env.harness.fixed_env = vec![("A1_FIXED".into(), "on".into())];
+    let given = || AgentEnv::new(vec![("A1_FIXED".into(), Secret::new("off"))]);
+    let mut r = req(env.dir.path(), None);
+    r.env = given();
+    collect(&env, r).await;
+    assert_eq!(std::fs::read_to_string(&values).unwrap(), "A1_FIXED=on\n");
+    std::fs::remove_file(&values).unwrap();
+    let mut s = sreq(env.dir.path(), "x", PATIENCE);
+    s.env = given();
+    env.harness.run_structured(s).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&values).unwrap(), "A1_FIXED=on\n");
+}
+
+#[tokio::test]
+async fn the_agent_program_is_told_that_mise_installs_nothing() {
+    let records = tempfile::tempdir().unwrap();
+    let values = records.path().join("values");
+    let (env, _stdin, _files) = structured_env(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_ENV_VALUES", "MISE_NOT_FOUND_AUTO_INSTALL"),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.to_str().unwrap()),
+    ]);
+    let mut r = req(env.dir.path(), None);
+    r.env = AgentEnv::new(vec![(
+        "MISE_NOT_FOUND_AUTO_INSTALL".into(),
+        Secret::new("true"),
+    )]);
+    collect(&env, r).await;
+    assert_eq!(
+        std::fs::read_to_string(&values).unwrap(),
+        "MISE_NOT_FOUND_AUTO_INSTALL=false\n"
+    );
+    // A structured run: given nothing, then given `true` as the turn was.
+    for given in [None, Some("true")] {
+        std::fs::remove_file(&values).unwrap();
+        let mut s = sreq(env.dir.path(), "x", PATIENCE);
+        if let Some(value) = given {
+            s.env = AgentEnv::new(vec![(
+                "MISE_NOT_FOUND_AUTO_INSTALL".into(),
+                Secret::new(value),
+            )]);
+        }
+        env.harness.run_structured(s).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&values).unwrap(),
+            "MISE_NOT_FOUND_AUTO_INSTALL=false\n",
+            "{given:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_turn_gives_the_parser_s_events_of_each_line_in_order() {
+    use smithagents_server::harness::claude_parser::parse_events;
+    for fixture in [FIXTURE, TOOL_USE] {
+        let env = setup(&[("FAKE_CLAUDE_FIXTURE", fixture)]);
+        let events = collect(&env, req(env.dir.path(), None)).await;
+        let want: Vec<HarnessEvent> = std::fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .flat_map(|line| parse_events(line).unwrap_or_default())
+            .collect();
+        assert!(want.len() > 3, "{fixture}: {want:?}");
+        assert_eq!(events, want, "{fixture}");
+    }
+
+    // A blank line and one of blanks only, between events, give no event
+    // and end nothing: the events are those of the fixture without them.
+    let hello = std::fs::read_to_string(FIXTURE).unwrap();
+    let want: Vec<HarnessEvent> = hello
+        .lines()
+        .flat_map(|line| parse_events(line).unwrap())
+        .collect();
+    let mut lines: Vec<&str> = hello.lines().collect();
+    assert!(lines.iter().all(|line| !line.trim().is_empty()));
+    lines.insert(2, "   ");
+    lines.insert(1, "");
+    let dir = tempfile::tempdir().unwrap();
+    let blanks = dir.path().join("blanks.jsonl");
+    std::fs::write(&blanks, format!("{}\n", lines.join("\n"))).unwrap();
+    assert!(std::fs::read_to_string(&blanks).unwrap().contains("\n\n"));
+    let env = setup(&[("FAKE_CLAUDE_FIXTURE", blanks.to_str().unwrap())]);
+    let events = collect(&env, req(env.dir.path(), None)).await;
+    assert_eq!(events, want, "with blank lines");
+}
+
+/// What the move of the spawn (Task 6) could change and no other test reads:
+/// the folder a turn runs in. The prompt on standard input is read by
+/// `turn_with_prompt`'s tests too; it is held here beside the folder.
+#[tokio::test]
+async fn a_turn_runs_in_its_folder_with_the_prompt_on_standard_input() {
+    let records = tempfile::tempdir().unwrap();
+    let (cwd_file, stdin_file) = (records.path().join("cwd"), records.path().join("stdin"));
+    let env = setup(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap()),
+        ("FAKE_CLAUDE_STDIN_FILE", stdin_file.to_str().unwrap()),
+    ]);
+    let work = tempfile::tempdir().unwrap();
+    let r = req(work.path(), None);
+    let prompt = r.prompt.clone();
+    collect(&env, r).await;
+    let ran_in = std::fs::read_to_string(&cwd_file).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(ran_in.trim_end()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&stdin_file).unwrap(), prompt);
+}
+
+// ---- more of what the move of the spawn and the environment could change ----
+
+/// `env`'s program behind a wrapper that, for a start whose arguments hold
+/// `--version`, writes into the returned folder what it was started with:
+/// `args` (one per line), `cwd`, `stdin-kind` (`a pipe` or `not a pipe`) and
+/// `stdin` (everything read from it).
+fn recording_the_version_probe(env: &Env) -> (ClaudeCodeHarness, tempfile::TempDir) {
+    let records = tempfile::tempdir().unwrap();
+    let at = |name: &str| sh_quoted(records.path().join(name).to_str().unwrap());
+    let wrapper = env.dir.path().join("probed-claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" --version \"*)\n\
+             printf '%s\\n' \"$@\" > {args}\npwd -P > {cwd}\n\
+             if [ -p /dev/stdin ]; then echo 'a pipe' > {kind}; else echo 'not a pipe' > {kind}; fi\n\
+             cat > {stdin}\n;;\nesac\nexec {bin} \"$@\"\n",
+            args = at("args"),
+            cwd = at("cwd"),
+            kind = at("stdin-kind"),
+            stdin = at("stdin"),
+            bin = sh_quoted(env.harness.bin.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (ClaudeCodeHarness::new(wrapper), records)
+}
+
+#[tokio::test]
+async fn a_refused_option_reads_no_version_from_the_program() {
+    // The harness once read the version itself after a refusal; now its
+    // version is the one it was given, and `--version` is never started.
+    let env = setup(&[
+        ("FAKE_CLAUDE_STDERR", "error: unknown option '--restricted'"),
+        ("FAKE_CLAUDE_EXIT", "1"),
+        ("FAKE_CLAUDE_VERSION", "2.1.200 (Claude Code)"),
+    ]);
+    let (harness, records) = recording_the_version_probe(&env);
+    let harness = ClaudeCodeHarness {
+        version: Some(semver::Version::new(2, 1, 200)),
+        ..harness
+    };
+    let work = tempfile::tempdir().unwrap();
+    let err = harness
+        .run_structured(sreq(work.path(), "the run's prompt", PATIENCE))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HarnessError::ProgramTooOld { .. }), "{err:?}");
+    assert!(
+        !records.path().join("args").exists(),
+        "no `--version` was started"
+    );
+}
+
+#[tokio::test]
+async fn a_structured_run_runs_in_its_folder_with_the_prompt_on_standard_input() {
+    let records = tempfile::tempdir().unwrap();
+    let cwd_file = records.path().join("cwd");
+    let (env, stdin_file, _files) =
+        structured_env(&[("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap())]);
+    let work = tempfile::tempdir().unwrap();
+    // Nothing is added to the prompt and nothing taken from it: no newline
+    // at its end, none dropped inside it.
+    let prompt = "- first line\nsecond line: naïve\n\nlast, with no newline";
+    env.harness
+        .run_structured(sreq(work.path(), prompt, PATIENCE))
+        .await
+        .unwrap();
+    let ran_in = std::fs::read_to_string(&cwd_file).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(ran_in.trim_end()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stdin_file).unwrap(),
+        "- first line\nsecond line: naïve\n\nlast, with no newline"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_exit_says_claude_exited_with_its_status_and_the_tail_of_stderr() {
+    use smithagents_server::harness::claude_parser::parse_events;
+    let fails = [("FAKE_CLAUDE_EXIT", "3")];
+    let says = [("FAKE_CLAUDE_STDERR", "boom: auth expired\nsecond line")];
+
+    // A turn: every event of what it printed, then the failure.
+    let mut printed: Vec<HarnessEvent> = std::fs::read_to_string(FIXTURE)
+        .unwrap()
+        .lines()
+        .flat_map(|line| parse_events(line).unwrap())
+        .collect();
+    let mut vars = vec![("FAKE_CLAUDE_FIXTURE", FIXTURE)];
+    vars.extend(fails);
+    let quiet = setup(&vars);
+    vars.extend(says);
+    let loud = setup(&vars);
+    let events = collect_within(&loud, req(loud.dir.path(), None), PATIENCE).await;
+    let mut want = printed.clone();
+    want.push(HarnessEvent::Failed {
+        message: "claude exited with exit status: 3; stderr: boom: auth expired\nsecond line"
+            .into(),
+    });
+    assert_eq!(events, want);
+    // Nothing on stderr: the status alone.
+    let events = collect_within(&quiet, req(quiet.dir.path(), None), PATIENCE).await;
+    printed.push(HarnessEvent::Failed {
+        message: "claude exited with exit status: 3".into(),
+    });
+    assert_eq!(events, printed);
+
+    // A structured run that printed nothing usable.
+    let mut vars = fails.to_vec();
+    let quiet = setup(&vars);
+    vars.extend(says);
+    let loud = setup(&vars);
+    let failure = |env: Env| async move {
+        match env
+            .harness
+            .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+            .await
+        {
+            Err(HarnessError::Failed(message)) => message,
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        failure(loud).await,
+        "claude exited with exit status: 3; stderr: boom: auth expired\nsecond line"
+    );
+    assert_eq!(failure(quiet).await, "claude exited with exit status: 3");
+}
+
+/// Whether a variable's name is one `/bin/sh` hands on: a shell identifier.
+fn is_shell_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Fails unless the names fake-claude found (`names_file`) are exactly the
+/// daemon's own (this test process's, but a plugin secret's), `added` and
+/// those a shell sets by itself. No name of the developer's environment is
+/// printed: a failure says how many names are missing or not expected.
+fn assert_exactly_the_daemon_s_names_and(added: &[&str], names_file: &Path, what: &str) {
+    use std::collections::BTreeSet;
+
+    // What `/bin/sh` sets or changes by itself, here or in the daemon; and
+    // the loader's variables, which macOS takes from the environment of a
+    // system program such as `/bin/sh` (cargo sets one for its tests).
+    const SHELL_S_OWN: [&str; 4] = ["OLDPWD", "PWD", "SHLVL", "_"];
+    let own = |name: &String| !SHELL_S_OWN.contains(&name.as_str()) && !name.starts_with("DYLD_");
+    let text = std::fs::read_to_string(names_file).unwrap();
+    let got: BTreeSet<String> = text.lines().map(str::to_owned).filter(own).collect();
+    let want: BTreeSet<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| is_shell_name(name) && !name.starts_with("SMITHAGENTS_SECRET_"))
+        .chain(added.iter().map(|name| (*name).to_owned()))
+        .filter(own)
+        .collect();
+    for name in added {
+        assert!(got.contains(*name), "{what}: {name} is not there");
+    }
+    let missing = want.difference(&got).count();
+    let extra = got.difference(&want).count();
+    // Names only, and only the test's own kinds: never a value, and never a
+    // name of the machine's own environment.
+    let unexpected: Vec<&String> = got
+        .difference(&want)
+        .filter(|name| name.starts_with("FAKE_") || name.starts_with("SMITHAGENTS_"))
+        .collect();
+    assert_eq!(
+        (missing, extra),
+        (0, 0),
+        "{what}: names of the daemon's that are missing, and names nothing accounts for \
+         (of those, the ones that begin with FAKE_ or SMITHAGENTS_: {unexpected:?})"
+    );
+}
+
+/// The names only: the test above this section reads the given value and
+/// that no plugin secret is there; this one that nothing else is added and
+/// nothing of the daemon's is dropped, for a turn and for a structured run.
+#[tokio::test]
+async fn a_turn_and_a_structured_run_get_the_daemon_s_names_and_the_given_one_and_no_other() {
+    let given = AgentEnv::new(vec![("A1_GIVEN_VAR".into(), Secret::new(GIVEN))]);
+    let files = tempfile::tempdir().unwrap();
+    let names = files.path().join("names");
+    let asks = [("FAKE_CLAUDE_ENV_NAMES_FILE", names.to_str().unwrap())];
+
+    let mut vars = vec![("FAKE_CLAUDE_FIXTURE", FIXTURE)];
+    vars.extend(asks);
+    let env = setup(&vars);
+    let mut turn = req(env.dir.path(), None);
+    turn.env = given.clone();
+    collect_within(&env, turn, PATIENCE).await;
+    // The given one, and what `setup`'s wrapper exports for the fake.
+    assert_exactly_the_daemon_s_names_and(
+        &[
+            "A1_GIVEN_VAR",
+            "FAKE_CLAUDE_ARGS_FILE",
+            "FAKE_CLAUDE_ENV_NAMES_FILE",
+            "FAKE_CLAUDE_FIXTURE",
+            "MISE_NOT_FOUND_AUTO_INSTALL",
+        ],
+        &names,
+        "a turn",
+    );
+
+    std::fs::remove_file(&names).unwrap();
+    let (env, _stdin, _out) = structured_env(&asks);
+    let mut run = sreq(env.dir.path(), "p", PATIENCE);
+    run.env = given;
+    env.harness.run_structured(run).await.unwrap();
+    assert_exactly_the_daemon_s_names_and(
+        &[
+            "A1_GIVEN_VAR",
+            "FAKE_CLAUDE_ARGS_FILE",
+            "FAKE_CLAUDE_ENV_NAMES_FILE",
+            "FAKE_CLAUDE_STDIN_FILE",
+            "FAKE_CLAUDE_STRUCTURED_FILE",
+            "MISE_NOT_FOUND_AUTO_INSTALL",
+        ],
+        &names,
+        "a structured run",
+    );
 }

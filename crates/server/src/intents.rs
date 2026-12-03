@@ -74,7 +74,10 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
-use smithagents_core::agent::{AgentState, Repo};
+use serde::{Deserialize, Deserializer};
+use smithagents_core::agent::{
+    is_model_name, AgentProgram, AgentState, Effort, Repo, INVALID_MODEL,
+};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
@@ -82,9 +85,9 @@ use smithagents_core::intent::IntentOrigin;
 use smithagents_core::intent::{
     slugify, AgentDefaults, Answer, AnswerInput, Content, CreateIntentRequest, Intent,
     IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Patch, Phase,
-    ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
+    ProgramSettings, ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
 };
-use smithagents_core::limits::TurnUsage;
+use smithagents_core::limits::{Limits, TurnUsage};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 
@@ -99,7 +102,7 @@ use crate::polish::{
 };
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
-use crate::service::{AgentService, CreateAgentOptions, ServiceError};
+use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};
 use crate::store::{Store, StoreError};
 
 /// Settings key of [`AgentDefaults`].
@@ -159,6 +162,9 @@ pub enum IntentError {
     AlreadyAnswered,
     #[error("{0}")]
     Invalid(String),
+    /// A model of the agent defaults is not a model name (HTTP 400).
+    #[error("{INVALID_MODEL}")]
+    InvalidModel,
     #[error("dependency would create a cycle")]
     DependencyCycle,
     #[error("dependency is in a different repository")]
@@ -182,6 +188,10 @@ pub enum IntentError {
     /// repository has no source control (HTTP 409).
     #[error("This intent needs a repository with source control.")]
     NeedsSourceControl,
+    /// The intent's program cannot run on this runtime (HTTP 409); the
+    /// message is the program's sentence for a start. Nothing is made.
+    #[error("{0}")]
+    ProgramUnavailable(String),
     #[error(transparent)]
     Service(ServiceError),
     #[error(transparent)]
@@ -210,12 +220,14 @@ impl IntentError {
             IntentError::Polishing => "polishing",
             IntentError::AlreadyAnswered => "already_answered",
             IntentError::Invalid(_) => "invalid",
+            IntentError::InvalidModel => "invalid_model",
             IntentError::DependencyCycle => "dependency_cycle",
             IntentError::DependencyCrossRepo => "dependency_cross_repo",
             IntentError::EvidenceInRepo => "evidence_in_repo",
             IntentError::FixedDependency => "fixed_dependency",
             IntentError::BaseBranchFailed => "base_branch_failed",
             IntentError::NeedsSourceControl => "needs_source_control",
+            IntentError::ProgramUnavailable(_) => "program_unavailable",
             IntentError::Service(_) => "service_error",
             IntentError::Store(_) => "store_error",
         }
@@ -228,6 +240,8 @@ impl IntentError {
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             IntentError::Service(inner) => inner.logged(),
+            // Its sentence can name a file a flag gave: the class only.
+            IntentError::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how.
             IntentError::NotFound
@@ -237,6 +251,7 @@ impl IntentError {
             | IntentError::Polishing
             | IntentError::AlreadyAnswered
             | IntentError::Invalid(_)
+            | IntentError::InvalidModel
             | IntentError::DependencyCycle
             | IntentError::DependencyCrossRepo
             | IntentError::EvidenceInRepo
@@ -264,8 +279,9 @@ impl IntentError {
             | IntentError::EvidenceInRepo
             | IntentError::FixedDependency
             | IntentError::BaseBranchFailed
-            | IntentError::NeedsSourceControl => S::CONFLICT,
-            IntentError::Invalid(_) => S::BAD_REQUEST,
+            | IntentError::NeedsSourceControl
+            | IntentError::ProgramUnavailable(_) => S::CONFLICT,
+            IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
             IntentError::Store(_) => S::INTERNAL_SERVER_ERROR,
         };
         (status, self.code())
@@ -290,6 +306,45 @@ pub struct CreateExtras {
     /// An intent of the same repository this one depends on (an
     /// implementation intent's idea intent); the item's text is its title.
     pub fixed_dependency: Option<IntentId>,
+}
+
+/// The agent defaults as a request gives them
+/// ([`IntentService::put_agent_defaults`]): the record, with the program and
+/// each program's model and effort optional. A body without one of them
+/// keeps what is stored (an app from before the programs sends the queue
+/// limit and the limits alone); a body with one replaces it whole. Neither
+/// may be null.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AgentDefaultsRequest {
+    pub queue_limit: Option<u32>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default, deserialize_with = "present")]
+    pub program: Option<AgentProgram>,
+    #[serde(default, deserialize_with = "present")]
+    pub programs: Option<ProgramSettings>,
+}
+
+impl From<AgentDefaults> for AgentDefaultsRequest {
+    /// The whole record: nothing stored is kept.
+    fn from(defaults: AgentDefaults) -> Self {
+        AgentDefaultsRequest {
+            queue_limit: defaults.queue_limit,
+            limits: defaults.limits,
+            program: Some(defaults.program),
+            programs: Some(defaults.programs),
+        }
+    }
+}
+
+/// A member that is in the body, read as its own type (so a null is refused
+/// as it is where the member is not optional).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Exclusive right to mutate one intent; released on drop.
@@ -318,6 +373,10 @@ struct Inner {
     /// confirmations cannot each pass the check and close a cycle together.
     /// Taken after the intent's reservation.
     dependencies: AsyncMutex<()>,
+    /// Held by a save of the agent defaults from its read of what is stored
+    /// through its write, so two saves at once never lose one's settings.
+    /// Taken with no other lock held.
+    agent_defaults: AsyncMutex<()>,
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     start_hook: Mutex<Option<StartHook>>,
@@ -363,6 +422,7 @@ impl IntentService {
                 scheduler: Mutex::new(None),
                 starts: AsyncMutex::new(()),
                 dependencies: AsyncMutex::new(()),
+                agent_defaults: AsyncMutex::new(()),
                 #[cfg(feature = "test-util")]
                 start_hook: Mutex::new(None),
             }),
@@ -657,6 +717,7 @@ impl IntentService {
             last_start_error: None,
             base_branch,
             origin,
+            program: None,
         };
         let first = IntentVersion {
             intent_id: id,
@@ -762,6 +823,44 @@ impl IntentService {
         touch(&mut intent);
         store.save_intent(&intent).await?;
         self.publish_updated(&intent);
+        Ok(intent)
+    }
+
+    /// Sets the intent's program (`None`: the runtime's default one) while it
+    /// is a draft that is not being polished, Complete or Queued; else
+    /// `InvalidState`. Publishes the intent and wakes the scheduler (a Queued
+    /// intent that waited on a program is tried again). A polish pass is not
+    /// the intent's: it runs under the runtime's default program.
+    pub async fn set_program(
+        &self,
+        id: IntentId,
+        program: Option<AgentProgram>,
+    ) -> Result<Intent, IntentError> {
+        let reservation = self.reserve(id).await;
+        let mut intent = self.get(id).await?;
+        match intent.state {
+            IntentState::Draft => {
+                if matches!(intent.phase, Phase::Polishing { .. }) {
+                    return Err(IntentError::Polishing);
+                }
+            }
+            IntentState::Complete | IntentState::Queued => {}
+            actual => {
+                return Err(IntentError::InvalidState {
+                    expected: "draft, complete or queued",
+                    actual,
+                    phase: None,
+                })
+            }
+        }
+        if intent.program != program {
+            intent.program = program;
+            touch(&mut intent);
+            self.inner.store.save_intent(&intent).await?;
+            self.publish_updated(&intent);
+        }
+        drop(reservation);
+        self.kick_scheduler();
         Ok(intent)
     }
 
@@ -1097,6 +1196,7 @@ impl IntentService {
         let AgentDefaults {
             queue_limit: limit,
             limits,
+            ..
         } = self.agent_defaults().await?;
         let mut held = self.held_folders().await?;
         let free = queue::next_startable(queued, resolved, running, limit, &held);
@@ -1315,7 +1415,20 @@ impl IntentService {
         if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
-        let env = self.inner.agents.agent_env().await?;
+        // The intent's program, else the runtime's default one. Asked before
+        // the environment resolves and before git runs, so a program that
+        // cannot run makes nothing. With no program status connected nothing
+        // is refused.
+        let program = match intent.program {
+            Some(program) => program,
+            None => stored_agent_defaults(&self.inner.store).await?.program,
+        };
+        if let Some(programs) = self.inner.agents.programs() {
+            if let Err(unusable) = programs.runnable(program).await {
+                return Err(IntentError::ProgramUnavailable(unusable.for_start()));
+            }
+        }
+        let env = self.inner.agents.agent_env(program).await?;
         let base = if in_place {
             None
         } else {
@@ -1328,6 +1441,7 @@ impl IntentService {
             intent_id: Some(intent.id),
             system_prompt_append: Some(brief.system_append.clone()),
             base: base.clone(),
+            program,
         };
         let created = if in_place {
             agents.create_agent_with(repo.id, options(None)).await
@@ -1513,39 +1627,99 @@ impl IntentService {
         Ok(intent)
     }
 
-    /// The stored agent defaults (see [`stored_agent_defaults`]).
+    /// The stored agent defaults (see [`stored_agent_defaults`]), with a
+    /// stored model that is not a model name reported as absent: the app's
+    /// whole-record save sends it back, which then writes it away instead of
+    /// being refused with 400 `invalid_model`. A run still reads the stored
+    /// value itself (and logs it once).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        Ok(stored_agent_defaults(&self.inner.store).await?)
+        let mut defaults = stored_agent_defaults(&self.inner.store).await?;
+        let settings = &mut defaults.programs;
+        for model in [
+            &mut settings.claude_code.model,
+            &mut settings.agy.model,
+            &mut settings.codex.model,
+        ] {
+            if model.as_deref().is_some_and(|m| !is_model_name(m)) {
+                *model = None;
+            }
+        }
+        Ok(defaults)
     }
 
     /// Stores the agent defaults, has the limits monitor publish its status
     /// at once, and wakes the scheduler (a limit turned off starts the
     /// intents it held without waiting for a sample). A queue limit or a
     /// limit of 0 is stored as none (off); a queue limit above
-    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
-    /// nothing is stored. The record is replaced whole: a body without
-    /// `limits` turns every limit off. Returns what was stored.
+    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid`, a
+    /// program's model that is not a model name is `InvalidModel`, and
+    /// nothing is stored. The record is replaced whole. Returns what was
+    /// stored.
     pub async fn set_agent_defaults(
         &self,
         defaults: AgentDefaults,
     ) -> Result<AgentDefaults, IntentError> {
+        self.put_agent_defaults(defaults.into()).await
+    }
+
+    /// [`set_agent_defaults`](Self::set_agent_defaults) for a request's
+    /// record: the queue limit and the limits are replaced whole (a body
+    /// without `limits` turns every limit off), and the program and the
+    /// programs' models and efforts each only when the request has them,
+    /// else what is stored stays. Its read of what is stored and its write
+    /// are one step: two saves at once never lose one's settings.
+    pub async fn put_agent_defaults(
+        &self,
+        request: AgentDefaultsRequest,
+    ) -> Result<AgentDefaults, IntentError> {
         let svc = self.clone();
         detached(async move {
-            let queue_limit = defaults.queue_limit.filter(|&n| n > 0);
+            let queue_limit = request.queue_limit.filter(|&n| n > 0);
             if queue_limit.is_some_and(|n| n > QUEUE_LIMIT_MAX) {
                 return Err(IntentError::Invalid(format!(
                     "queue limit must be 0 to {QUEUE_LIMIT_MAX} (0 or none means no limit)"
                 )));
             }
-            let limits = defaults.limits.validated().map_err(IntentError::Invalid)?;
+            let limits = request.limits.validated().map_err(IntentError::Invalid)?;
+            // A model given is a model name, in every program, whichever
+            // one runs; one that stays as stored was checked when it came.
+            if let Some(given) = &request.programs {
+                let named = |p: AgentProgram| given.of(p).model.as_deref();
+                if AgentProgram::ALL
+                    .into_iter()
+                    .filter_map(named)
+                    .any(|model| !is_model_name(model))
+                {
+                    return Err(IntentError::InvalidModel);
+                }
+            }
+            // The read of what is stored and the write are one step: a save
+            // that leaves a member out never writes back what another save
+            // replaced meanwhile.
+            let saving = svc.inner.agent_defaults.lock().await;
+            // The program and each program's model and effort: as given,
+            // and what is stored for the one a request leaves out.
+            let (program, programs) = match (request.program, request.programs) {
+                (Some(program), Some(programs)) => (program, programs),
+                (program, programs) => {
+                    let stored = stored_agent_defaults(&svc.inner.store).await?;
+                    (
+                        program.unwrap_or(stored.program),
+                        programs.unwrap_or(stored.programs),
+                    )
+                }
+            };
             let defaults = AgentDefaults {
                 queue_limit,
                 limits,
+                program,
+                programs,
             };
             svc.inner
                 .store
                 .set_setting(AGENT_DEFAULTS_KEY, &defaults)
                 .await?;
+            drop(saving);
             if let Some(limits) = svc.inner.agents.limits() {
                 limits.refresh().await;
             }
@@ -1579,7 +1753,10 @@ impl IntentService {
             pass,
         };
         let mut masker = None;
-        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker))
+        // The pass's program, set once the pass has read the agent defaults;
+        // a failure before that names the default program.
+        let mut program = AgentProgram::default();
+        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker, &mut program))
             .catch_unwind()
             .await;
         let failed = match outcome {
@@ -1590,7 +1767,7 @@ impl IntentService {
                     None => e.logged().into_owned(),
                 };
                 tracing::warn!(intent_id = %id, pass, "polish pass failed: {logged}");
-                Some(e.user_message(pass))
+                Some(e.user_message(pass, program))
             }
             Err(_panic) => {
                 tracing::error!(intent_id = %id, pass, "polish pass panicked");
@@ -1604,42 +1781,70 @@ impl IntentService {
     }
 
     /// Runs `pass`, leaving in `masker` the masker of its environment once
-    /// that is resolved.
+    /// that is resolved, and in `program` the program it runs under once
+    /// the agent defaults are read.
     async fn run_pass(
         &self,
         id: IntentId,
         pass: u8,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         if pass == 2 {
-            self.run_pass2(id, masker).await
+            self.run_pass2(id, masker, program).await
         } else {
-            self.run_pass1(id, masker).await
+            self.run_pass1(id, masker, program).await
         }
     }
 
-    /// The agent's environment for one pass, asked for again for each.
-    async fn pass_env(&self) -> Result<AgentEnv, PassFailure> {
-        self.inner.agents.agent_env().await.map_err(|e| match e {
-            ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
-            // `agent_env` answers no other error today; one would keep the
-            // pass from starting and be logged as itself.
-            other => PassFailure::Service(other),
-        })
+    /// The program a pass runs under, with its model and effort, read from
+    /// the agent defaults as the pass starts (so a change reaches the next
+    /// pass). `SMITHAGENTS_POLISH_MODEL` wins for Claude Code only. A model
+    /// that is not a model name is no model, logged by its kind alone.
+    async fn pass_program(
+        &self,
+    ) -> Result<(AgentProgram, Option<String>, Option<Effort>), PassFailure> {
+        let defaults = stored_agent_defaults(&self.inner.store).await?;
+        let program = defaults.program;
+        let settings = defaults.programs.of(program);
+        let model = match program {
+            AgentProgram::ClaudeCode => self.polish_model().or_else(|| settings.model.clone()),
+            _ => settings.model.clone(),
+        };
+        let model = crate::harness::programs::read_model(model, "a polish pass");
+        Ok((program, model, settings.effort))
+    }
+
+    /// The agent's environment for one pass under `program`, asked for again
+    /// for each.
+    async fn pass_env(&self, program: AgentProgram) -> Result<AgentEnv, PassFailure> {
+        self.inner
+            .agents
+            .agent_env(program)
+            .await
+            .map_err(|e| match e {
+                ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
+                // `agent_env` answers no other error today; one would keep the
+                // pass from starting and be logged as itself.
+                other => PassFailure::Service(other),
+            })
     }
 
     async fn run_pass1(
         &self,
         id: IntentId,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 1).await? else {
             return Ok(());
         };
         let root = self.repo_root(&intent).await?;
-        let env = self.pass_env().await?;
+        let (pass_program, model, effort) = self.pass_program().await?;
+        let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
-        let request = pass1_request(&intent, &root, self.polish_model(), env);
+        *program = pass_program;
+        let request = pass1_request(&intent, &root, pass_program, model, effort, env);
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
         // The program's output: masked before anything reads it.
@@ -1686,15 +1891,26 @@ impl IntentService {
         &self,
         id: IntentId,
         masker: &mut Option<Masker>,
+        program: &mut AgentProgram,
     ) -> Result<(), PassFailure> {
         let Some(intent) = self.polishing(id, 2).await? else {
             return Ok(());
         };
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
-        let env = self.pass_env().await?;
+        let (pass_program, model, effort) = self.pass_program().await?;
+        let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
-        let request = pass2_request(&intent, &root, self.polish_model(), &ctx.candidates, env);
+        *program = pass_program;
+        let request = pass2_request(
+            &intent,
+            &root,
+            pass_program,
+            model,
+            effort,
+            &ctx.candidates,
+            env,
+        );
         let result = self.inner.harness.run_structured(request).await?;
         self.record_polish(id, result.usage.as_ref()).await;
         // The program's output: masked before anything reads it.
@@ -1913,6 +2129,8 @@ pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults
     Ok(AgentDefaults {
         queue_limit: stored.queue_limit.filter(|&n| n > 0),
         limits: stored.limits.without_zeros(),
+        program: stored.program,
+        programs: stored.programs,
     })
 }
 
@@ -2139,6 +2357,11 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
+            // The program and its class only: the sentence of a flag's file
+            // that is gone names that file.
+            PassFailure::Harness(HarnessError::ProgramUnavailable { program, .. }) => {
+                Cow::Owned(format!("{} cannot run here", program.name()))
+            }
             // By name, so that a new variant is logged only once someone
             // decides how; the caller masks these with the pass's masker.
             PassFailure::Harness(_)
@@ -2151,19 +2374,20 @@ impl PassFailure {
     /// A fixed, user-readable sentence: never prompt text or model output.
     /// A pass whose environment did not resolve says why, in its source's
     /// sentence.
-    fn user_message(&self, pass: u8) -> String {
+    fn user_message(&self, pass: u8, program: AgentProgram) -> String {
         match self {
             PassFailure::Harness(HarnessError::Timeout) => {
                 format!("polish pass {pass} timed out; retry")
             }
             PassFailure::Harness(HarnessError::Spawn(_)) => format!(
-                "polish pass {pass} could not start the claude CLI; check that it is installed, then retry"
+                "polish pass {pass} could not start {}; check that it is installed, then retry",
+                program.name()
             ),
             PassFailure::Harness(HarnessError::MissingCwd(_)) => format!(
                 "polish pass {pass} could not find the repository's folder; check that it is still there, then retry"
             ),
             PassFailure::Harness(HarnessError::Failed(_)) => {
-                format!("polish pass {pass} failed in the claude CLI; retry")
+                format!("polish pass {pass} failed in {}; retry", program.name())
             }
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
                 format!("polish pass {pass} got unreadable output from the model; retry")
@@ -2178,8 +2402,8 @@ impl PassFailure {
                      option SmithAgents needs ({option})"
                 )
             }
-            PassFailure::Harness(none @ HarnessError::NoAgentProgram) => {
-                format!("polish pass {pass} could not start: {none}")
+            PassFailure::Harness(HarnessError::ProgramUnavailable { sentence, .. }) => {
+                format!("polish pass {pass} could not start: {sentence}")
             }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
@@ -2257,21 +2481,28 @@ mod tests {
         let other = PassFailure::Service(ServiceError::Git(GitError::NotInstalled));
         assert_eq!(other.logged(), "git failed: git_not_installed");
         assert_eq!(
-            other.user_message(1),
+            other.user_message(1, AgentProgram::ClaudeCode),
             "polish pass 1 could not start; retry"
         );
     }
 
     #[test]
-    fn a_pass_of_a_daemon_that_runs_no_agent_program_says_why() {
-        let none = PassFailure::Harness(HarnessError::NoAgentProgram);
+    fn a_program_that_cannot_run_is_logged_by_class_and_never_with_its_sentence() {
+        // The sentence of a flag's file that is gone names that file.
+        let sentence = "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, \
+                        which the daemon was given with --claude-bin. Install it there, then Check again in \
+                        Settings, Agent defaults.";
+        let refused = PassFailure::Harness(HarnessError::ProgramUnavailable {
+            program: AgentProgram::ClaudeCode,
+            sentence: sentence.into(),
+        });
         assert_eq!(
-            none.user_message(2),
-            "polish pass 2 could not start: Agents do not run here: this daemon was started \
-             with SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets \
-             that variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+            refused.user_message(2, AgentProgram::ClaudeCode),
+            format!("polish pass 2 could not start: {sentence}")
         );
-        assert_eq!(none.logged(), none.to_string());
+        assert_eq!(refused.logged(), "Claude Code cannot run here");
+        assert!(
+            !refused.logged().contains("/path/to") && !refused.logged().contains("--claude-bin")
+        );
     }
 }

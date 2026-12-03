@@ -3,7 +3,9 @@
 //! the commands a tool's view and a record's detail send: a page of a
 //! resource's records, a field's values for a filter's menu, a tool's icon
 //! file, an intent made from a ticket record, which source repository has a
-//! record's branch, and an agent started from that branch.
+//! record's branch, an agent started from that branch, and the runs of a
+//! plugin's actions: a start, an approval, a cancel (each of one run or of
+//! a batch), a listing and one run.
 
 use std::future::Future;
 use std::time::Duration;
@@ -11,8 +13,9 @@ use std::time::Duration;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_client::{Client, ClientError, PluginItemsParams};
+use smithagents_core::action::{ActionBatch, ActionRun, RunApproval, RunFilter, StartRunsRequest};
 use smithagents_core::agent::{Agent, RepoMatch};
-use smithagents_core::ids::RepoId;
+use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
@@ -47,6 +50,14 @@ impl ReadFailed {
 /// field's values, an icon) tell the model nothing; a command that changes
 /// something says how the model learns of it. The futures are `'static`
 /// and need not be `Send`, as for [`AgentCommands`](super::AgentCommands).
+///
+/// The seven calls about the runs of a plugin's actions tell the model
+/// nothing either: the caller dispatches
+/// [`Action::ActionRunsUpserted`](crate::model::Action::ActionRunsUpserted)
+/// with the answer, and the daemon's `action_run_updated` event carries
+/// every change after it. A start is not idempotent: sent twice, it makes
+/// its runs twice, so a caller whose start got no answer looks at the runs
+/// before it sends another.
 pub trait ToolCommands {
     /// One page of `resource`'s records, as `params` asks.
     fn plugin_items(
@@ -91,6 +102,48 @@ pub trait ToolCommands {
         repo_id: RepoId,
         base: &str,
     ) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
+    /// Starts a run of `plugin`'s `action` for each record `request`
+    /// names, in the order named, or one run for an action on no record:
+    /// all of them or none. Not idempotent.
+    fn start_action_runs(
+        &self,
+        plugin: &str,
+        action: &str,
+        request: StartRunsRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>>;
+    /// Approves run `id`, naming `plan_digest`, the digest of the plan its
+    /// approver was shown; the daemon refuses any other.
+    fn approve_action_run(
+        &self,
+        id: ActionRunId,
+        plan_digest: &str,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>>;
+    /// Cancels run `id`, which must not have started.
+    fn cancel_action_run(
+        &self,
+        id: ActionRunId,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>>;
+    /// Approves the runs of batch `id` that `runs` names, each with the
+    /// digest of the plan its approver was shown, and no other: all of
+    /// them or none.
+    fn approve_action_batch(
+        &self,
+        id: ActionBatchId,
+        runs: Vec<RunApproval>,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>>;
+    /// Cancels each run of batch `id` that has not started.
+    fn cancel_action_batch(
+        &self,
+        id: ActionBatchId,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>>;
+    /// One page of the runs `filter` asks for, newest proposal first,
+    /// without their inputs. Reads only.
+    fn action_runs(
+        &self,
+        filter: RunFilter,
+    ) -> LocalBoxFuture<'static, Result<Vec<ActionRun>, LinkError>>;
+    /// Run `id` as it is now. Reads only.
+    fn action_run(&self, id: ActionRunId) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>>;
 }
 
 impl ToolCommands for DaemonLink {
@@ -158,6 +211,81 @@ impl ToolCommands for DaemonLink {
         self.cmd
             .clone()
             .run(move |c, _| async move { Ok(c.create_agent_from_branch(repo_id, &base).await?) })
+            .boxed_local()
+    }
+
+    fn start_action_runs(
+        &self,
+        plugin: &str,
+        action: &str,
+        request: StartRunsRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        let (plugin, action) = (plugin.to_owned(), action.to_owned());
+        self.cmd
+            .clone()
+            .run(
+                move |c, _| async move { Ok(c.start_action_runs(&plugin, &action, &request).await?) },
+            )
+            .boxed_local()
+    }
+
+    fn approve_action_run(
+        &self,
+        id: ActionRunId,
+        plan_digest: &str,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        let plan_digest = plan_digest.to_owned();
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.approve_action_run(id, &plan_digest).await?) })
+            .boxed_local()
+    }
+
+    fn cancel_action_run(
+        &self,
+        id: ActionRunId,
+    ) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.cancel_action_run(id).await?) })
+            .boxed_local()
+    }
+
+    fn approve_action_batch(
+        &self,
+        id: ActionBatchId,
+        runs: Vec<RunApproval>,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.approve_action_batch(id, &runs).await?) })
+            .boxed_local()
+    }
+
+    fn cancel_action_batch(
+        &self,
+        id: ActionBatchId,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.cancel_action_batch(id).await?) })
+            .boxed_local()
+    }
+
+    fn action_runs(
+        &self,
+        filter: RunFilter,
+    ) -> LocalBoxFuture<'static, Result<Vec<ActionRun>, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.action_runs(&filter).await?) })
+            .boxed_local()
+    }
+
+    fn action_run(&self, id: ActionRunId) -> LocalBoxFuture<'static, Result<ActionRun, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.action_run(id).await?) })
             .boxed_local()
     }
 }

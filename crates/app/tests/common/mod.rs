@@ -8,6 +8,7 @@
 //! [`page`] works the start page, for the tests of its operations on another machine.
 #![allow(dead_code)]
 
+pub mod action_runs;
 pub mod feedback;
 pub mod feedback_submit;
 pub mod intents;

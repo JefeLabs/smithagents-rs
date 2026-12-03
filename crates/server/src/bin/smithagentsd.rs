@@ -26,8 +26,8 @@ use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
-use smithagents_server::harness::claude::ClaudeCodeHarness;
-use smithagents_server::harness::{Harness, NoProgramHarness};
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::Harness;
 use smithagents_server::intents::IntentService;
 use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
@@ -36,10 +36,12 @@ use smithagents_server::lifecycle::{
 use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
-    builtin_plugins_dir, discover, embedded_first, guard_program_lookup, load_runtime,
-    LoadedPlugin, ManagerConfig, PluginManager, NO_PROGRAM_LOOKUP,
+    builtin_plugins_dir, discover, embedded_first, guard_command_plugin_lookup,
+    guard_program_lookup, load_runtime, LoadedPlugin, ManagerConfig, PluginManager,
+    NO_PROGRAM_LOOKUP,
 };
 use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::Scheduler;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
@@ -51,8 +53,8 @@ use smithagents_server::tls::{
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
-                     [--codex-bin <path>] [--git-bin <path>] [--idle-timeout-secs <n>] \
-                     [--no-idle-exit] [--listen <ip>:<port>] [--version]";
+                     [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] \
+                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 /// The `--listen` address could not be bound.
@@ -79,6 +81,11 @@ struct Options {
     /// `claude` ([`program_finder`]). Defaults to the command's own name,
     /// which overrides nothing.
     codex_bin: PathBuf,
+    /// `--work-bin`: what the command `work` is (the built-in command plugin
+    /// of workbrokr runs it), as `--claude-bin` is for `claude`
+    /// ([`program_finder`]). Defaults to the command's own name, which
+    /// overrides nothing.
+    work_bin: PathBuf,
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,
     idle_timeout: Duration,
@@ -110,6 +117,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
         claude_bin: PathBuf::from("claude"),
         agy_bin: PathBuf::from("agy"),
         codex_bin: PathBuf::from("codex"),
+        work_bin: PathBuf::from("work"),
         git_bin: PathBuf::from("git"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         idle_exit: true,
@@ -126,6 +134,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             "--claude-bin" => opts.claude_bin = flag_value(&mut args, flag)?.into(),
             "--agy-bin" => opts.agy_bin = flag_value(&mut args, flag)?.into(),
             "--codex-bin" => opts.codex_bin = flag_value(&mut args, flag)?.into(),
+            "--work-bin" => opts.work_bin = flag_value(&mut args, flag)?.into(),
             "--git-bin" => opts.git_bin = flag_value(&mut args, flag)?.into(),
             "--idle-timeout-secs" => {
                 let raw = flag_value(&mut args, flag)?;
@@ -316,7 +325,6 @@ async fn run(
     };
 
     let bus = EventBus::new(EVENT_BUFFER);
-    // Before `--claude-bin` is moved into what the harness runs (`harness_program`).
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
     if let Some(line) = guard_notice(no_lookup.as_deref()) {
         tracing::info!("{line}");
@@ -330,10 +338,9 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
-        TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness { bin }),
-        TurnProgram::NoneByTheGuard => Arc::new(NoProgramHarness),
-    };
+    // Connected to the program status once the plugins have started, below.
+    let programs = Programs::new();
+    let harness: Arc<dyn Harness> = Arc::new(programs.clone());
     let service = AgentService::new(
         store.clone(),
         bus.clone(),
@@ -362,6 +369,10 @@ async fn run(
     // environment, and the scheduler's first pass may start a queued intent.
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
     service.set_agent_env(Arc::new(secrets.clone()));
+    let program_service = ProgramService::new(plugins.clone());
+    programs.connect(program_service.clone());
+    service.set_programs(program_service.clone());
+    program_service.start(bus.clone());
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -470,16 +481,19 @@ async fn run(
     Ok(served?)
 }
 
-/// `CommandFinder::default()` with the overrides the three flags make:
-/// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for `codex`.
-/// When `no_lookup`, the value of SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly
-/// `1`, each of the three that no flag overrides is never looked up
-/// ([`guard_program_lookup`]).
+/// `CommandFinder::default()` with the overrides the four flags make:
+/// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for
+/// `codex`, `--work-bin` for `work`. When `no_lookup`, the value of
+/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, each of the three agent
+/// programs that no flag overrides is never looked up
+/// ([`guard_program_lookup`]), and `work` likewise, silently
+/// ([`guard_command_plugin_lookup`]).
 fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
     let finder = [
         ("--claude-bin", &opts.claude_bin, "claude"),
         ("--agy-bin", &opts.agy_bin, "agy"),
         ("--codex-bin", &opts.codex_bin, "codex"),
+        ("--work-bin", &opts.work_bin, "work"),
     ]
     .into_iter()
     .fold(
@@ -489,32 +503,7 @@ fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
             None => finder,
         },
     );
-    guard_program_lookup(finder, no_lookup)
-}
-
-/// What an agent's turn and a polish pass run ([`harness_program`]).
-#[derive(Debug, PartialEq)]
-enum TurnProgram {
-    /// This program, as given: `--claude-bin`, or `claude`, found on the
-    /// daemon's `PATH`.
-    Run(PathBuf),
-    /// None, by the guard: the daemon's harness is [`NoProgramHarness`],
-    /// which starts nothing and fails each run with a sentence that names
-    /// SMITHAGENTS_NO_PROGRAM_LOOKUP.
-    NoneByTheGuard,
-}
-
-/// What an agent's turn and a polish pass run. A flag wins: the file or
-/// name `--claude-bin` gives (`claude_bin`). Without one (the flag's
-/// default is the command's own name, which overrides nothing, as in
-/// [`program_finder`]): when `no_lookup`, the value of
-/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, none, so nothing of this
-/// computer runs; else `claude` as before.
-fn harness_program(claude_bin: PathBuf, no_lookup: Option<&OsStr>) -> TurnProgram {
-    if claude_bin.as_os_str() == "claude" && no_lookup == Some(OsStr::new("1")) {
-        return TurnProgram::NoneByTheGuard;
-    }
-    TurnProgram::Run(claude_bin)
+    guard_command_plugin_lookup(guard_program_lookup(finder, no_lookup), no_lookup)
 }
 
 /// What a daemon under the program guard logs once, at `info`, when it
@@ -778,6 +767,7 @@ mod tests {
                 claude_bin: PathBuf::from("claude"),
                 agy_bin: PathBuf::from("agy"),
                 codex_bin: PathBuf::from("codex"),
+                work_bin: PathBuf::from("work"),
                 git_bin: PathBuf::from("git"),
                 idle_timeout: Duration::from_secs(600),
                 idle_exit: true,
@@ -801,13 +791,16 @@ mod tests {
                 "--agy-bin",
                 "/opt/agy/bin/agy",
                 "--codex-bin",
-                "codex-dev"
+                "codex-dev",
+                "--work-bin",
+                "/opt/work/bin/work"
             ]),
             Ok(Invocation::Run(Options {
                 home: Some(PathBuf::from("/h")),
                 claude_bin: PathBuf::from("/bin/fake"),
                 agy_bin: PathBuf::from("/opt/agy/bin/agy"),
                 codex_bin: PathBuf::from("codex-dev"),
+                work_bin: PathBuf::from("/opt/work/bin/work"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 idle_timeout: Duration::from_secs(5),
                 idle_exit: true,
@@ -893,6 +886,7 @@ mod tests {
             (&["--git-bin"][..], "--git-bin needs a value"),
             (&["--agy-bin"][..], "--agy-bin needs a value"),
             (&["--codex-bin", ""][..], "--codex-bin needs a value"),
+            (&["--work-bin"][..], "--work-bin needs a value"),
             (&["--idle-timeout-secs", "-1"][..], "expects whole seconds"),
             (&["--idle-timeout-secs", "10m"][..], "expects whole seconds"),
             (&["--listen"][..], "--listen needs a value"),
@@ -971,55 +965,64 @@ mod tests {
         assert!(!flagged.looks_up("codex"));
     }
 
-    /// `--claude-bin` as [`parse_args`] reads it from `args`.
-    fn claude_bin(args: &[&str]) -> PathBuf {
-        match parse(args) {
-            Ok(Invocation::Run(o)) => o.claude_bin,
+    #[test]
+    fn work_bin_is_read_and_overrides_the_command_work_only() {
+        use smithagents_plugin_host::OverrideTo;
+
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
             other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn with_the_guard_on_a_turn_runs_the_flag_s_program() {
-        for flag in ["/bin/fake", "claude-dev"] {
-            assert_eq!(
-                harness_program(claude_bin(&["--claude-bin", flag]), Some(OsStr::new("1"))),
-                TurnProgram::Run(PathBuf::from(flag))
-            );
-        }
-    }
-
-    #[test]
-    fn with_the_guard_off_a_turn_runs_the_flag_s_program() {
-        for off in [None, Some("0"), Some("")] {
-            assert_eq!(
-                harness_program(
-                    claude_bin(&["--claude-bin", "/bin/fake"]),
-                    off.map(OsStr::new)
-                ),
-                TurnProgram::Run(PathBuf::from("/bin/fake")),
-                "{off:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn with_the_guard_on_and_no_flag_a_turn_runs_no_program() {
+        };
+        assert_eq!(opts(&[]).work_bin, PathBuf::from("work"));
         assert_eq!(
-            harness_program(claude_bin(&[]), Some(OsStr::new("1"))),
-            TurnProgram::NoneByTheGuard
+            opts(&["--work-bin", "/opt/work/bin/work"]).work_bin,
+            PathBuf::from("/opt/work/bin/work")
         );
+        let none = program_finder(&opts(&[]), None);
+        assert_eq!(
+            none.overridden("work"),
+            None,
+            "the default overrides nothing"
+        );
+        let path = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), None);
+        assert_eq!(
+            path.overridden("work").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--work-bin", &OverrideTo::Path("/opt/work/bin/work".into())))
+        );
+        let name = program_finder(&opts(&["--work-bin", "work-dev"]), None);
+        assert_eq!(
+            name.overridden("work").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--work-bin", &OverrideTo::Name("work-dev".into())))
+        );
+        for command in ["claude", "agy", "codex"] {
+            assert_eq!(path.overridden(command), None, "{command}");
+        }
+        assert_eq!(
+            parse(&["--work-bin", ""]),
+            Err("--work-bin needs a value".to_owned())
+        );
+        assert!(USAGE.contains("[--codex-bin <path>] [--work-bin <path>] [--git-bin <path>]"));
     }
 
     #[test]
-    fn with_the_guard_off_and_no_flag_a_turn_runs_claude() {
-        // Unset, `0` and empty leave it off.
-        for off in [None, Some("0"), Some("")] {
-            assert_eq!(
-                harness_program(claude_bin(&[]), off.map(OsStr::new)),
-                TurnProgram::Run(PathBuf::from("claude")),
-                "{off:?}"
-            );
+    fn under_the_guard_a_flag_s_work_is_found_and_no_other_is() {
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        let one = Some(OsStr::new("1"));
+        let bare = program_finder(&opts(&[]), one);
+        assert!(!bare.looks_up("work"), "no flag: work is never looked up");
+        assert!(bare.looks_up("gh"), "only the program commands");
+        let flagged = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), one);
+        assert!(flagged.looks_up("work"));
+        assert!(!flagged.looks_up("claude"));
+        assert!(!flagged.looks_up("agy"));
+        assert!(!flagged.looks_up("codex"));
+        // Off, work is looked up as before.
+        for value in [None, Some("0"), Some("")] {
+            let off = program_finder(&opts(&[]), value.map(OsStr::new));
+            assert!(off.looks_up("work"), "{value:?}");
         }
     }
 

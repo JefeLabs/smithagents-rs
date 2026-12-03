@@ -11,13 +11,14 @@
 
 use std::ffi::OsStr;
 
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::ProgramSignIn;
 use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
 
 use super::LoadedPlugin;
+use crate::child_env::NO_MISE_INSTALL_ON_RUN;
 
-/// The daemon's compiled-in adapters, which an agent provider's binding names.
-pub const ADAPTERS: [&str; 3] = ["claude_code", "agy", "codex"];
 /// Discovery's reason for an installed plugin that declares `[provides.agent]`.
 pub(crate) const INSTALLED_AGENT_PROVIDER: &str = "plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built";
 /// The commands the embedded agent providers' bindings name: Claude Code's,
@@ -30,8 +31,8 @@ pub const AGENT_PROGRAM_COMMANDS: [&str; 3] = ["claude", "agy", "codex"];
 /// it for every program cargo runs, so a test's daemon that forgot a flag
 /// never runs one of them to read its plugins, and one given no
 /// `--claude-bin` runs no `claude` for an agent's turn or a polish pass
-/// either: its harness starts nothing and fails each run with a sentence
-/// that names this variable (an install still runs mise).
+/// either: a run fails with its program's sentence, which names this
+/// variable and the flag, and starts nothing (an install still runs mise).
 pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 
 /// An agent provider the daemon honours.
@@ -39,18 +40,52 @@ pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 pub struct AgentProvider {
     pub plugin_id: String,
     /// Its `[provides.agent]`.
-    pub role: AgentRole,
+    role: AgentRole,
     /// Its `[provides.agent.command]`, held here so no reader has to
     /// `expect` it out of `role`.
-    pub binding: AgentCommand,
+    binding: AgentCommand,
     /// The `[[commands]]` entry its binding names.
-    pub command: CommandDecl,
+    command: CommandDecl,
 }
 
 impl AgentProvider {
     /// `binding.adapter`.
     pub fn adapter(&self) -> &str {
         &self.binding.adapter
+    }
+
+    /// The program its adapter runs: `AgentProgram::from_adapter(self.adapter())`.
+    /// Always `Some` for a provider the daemon honours.
+    pub fn program(&self) -> Option<AgentProgram> {
+        AgentProgram::from_adapter(self.adapter())
+    }
+
+    /// The command its binding names.
+    pub fn command(&self) -> &CommandDecl {
+        &self.command
+    }
+
+    /// Its binding's `fixed_env`, in name order.
+    pub fn fixed_env(&self) -> Vec<(String, String)> {
+        self.binding
+            .fixed_env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// The model it gives when the runtime names none.
+    pub fn default_model(&self) -> Option<&str> {
+        self.role.default_model.as_deref()
+    }
+
+    /// Its sign-in variables and folder, for its program.
+    pub fn sign_in(&self) -> Option<ProgramSignIn> {
+        Some(ProgramSignIn {
+            program: self.program()?,
+            variables: self.role.sign_in_variables.clone(),
+            folder: self.role.sign_in_folder.clone(),
+        })
     }
 }
 
@@ -74,10 +109,9 @@ pub fn guard_program_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Com
 /// [`NO_MISE_INSTALL`] says ([`guard_mise_lookup`]): the finder of
 /// [`ManagerConfig::default`](super::ManagerConfig).
 pub(crate) fn default_finder() -> CommandFinder {
-    let finder = guard_program_lookup(
-        CommandFinder::default(),
-        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
-    );
+    let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
+    let finder = guard_program_lookup(CommandFinder::default(), no_lookup.as_deref());
+    let finder = super::guard_command_plugin_lookup(finder, no_lookup.as_deref());
     guard_mise_lookup(finder, std::env::var_os(NO_MISE_INSTALL).as_deref())
 }
 
@@ -120,10 +154,17 @@ pub fn guard_mise_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Comman
 pub(crate) fn honour(plugins: &[LoadedPlugin]) -> (Vec<AgentProvider>, Vec<Vec<String>>) {
     let mut honoured: Vec<AgentProvider> = Vec::new();
     let mut sentences = Vec::with_capacity(plugins.len());
+    // Every sign-in variable and folder any manifest names, honoured or not:
+    // a `fixed_env` may name none of them.
+    let sign_in: Vec<String> = plugins
+        .iter()
+        .filter_map(|plugin| plugin.manifest.provides.agent.as_ref())
+        .flat_map(|role| role.sign_in_names().map(str::to_owned).collect::<Vec<_>>())
+        .collect();
     for plugin in plugins {
         let mut not_honoured = Vec::new();
         if let Some(provider) = provider(&plugin.manifest) {
-            match refusal(&provider, &honoured) {
+            match refusal(&provider, &honoured, &sign_in) {
                 Some(sentence) => not_honoured.push(sentence),
                 None => honoured.push(provider),
             }
@@ -158,9 +199,14 @@ fn provider(manifest: &Manifest) -> Option<AgentProvider> {
 /// it: the first sentence that applies, or `None` when it is honoured. The
 /// adapter and the variable are the file's text, quoted as they are: the
 /// manager cleans each sentence as it does every note.
-fn refusal(candidate: &AgentProvider, honoured: &[AgentProvider]) -> Option<String> {
+fn refusal(
+    candidate: &AgentProvider,
+    honoured: &[AgentProvider],
+    sign_in: &[String],
+) -> Option<String> {
     let adapter = candidate.adapter();
-    if !ADAPTERS.contains(&adapter) {
+    // The daemon's adapters are its programs' ([`AgentProgram::adapter`]).
+    if AgentProgram::from_adapter(adapter).is_none() {
         return Some(format!(
             "[provides.agent.command] names the adapter {adapter:?}, which this daemon does not have, so it is unsupported here and provides no agent program"
         ));
@@ -168,6 +214,18 @@ fn refusal(candidate: &AgentProvider, honoured: &[AgentProvider]) -> Option<Stri
     if honoured.iter().any(|p| p.adapter() == adapter) {
         return Some(format!(
             "[provides.agent.command] names the adapter {adapter:?}, which another plugin provides, so this one provides no agent program"
+        ));
+    }
+    // What the daemon sets itself, or an agent program signs in with, is not
+    // a binding's to fix: the name only, never the value.
+    let owned = candidate.binding.fixed_env.keys().find(|name| {
+        name.starts_with("SMITHAGENTS_")
+            || name.as_str() == NO_MISE_INSTALL_ON_RUN.0
+            || sign_in.contains(name)
+    });
+    if let Some(name) = owned {
+        return Some(format!(
+            "[provides.agent.command] fixed_env names {name}, which the daemon sets itself or an agent program signs in with, so this one provides no agent program"
         ));
     }
     let taken = candidate.role.sign_in_names().find(|name| {
@@ -223,6 +281,73 @@ mod tests {
         assert_eq!(ids, ["kept"]);
         assert!(sentences.iter().all(Vec::is_empty), "{sentences:?}");
         assert_eq!(sentences.len(), 4);
+    }
+
+    /// `plugin(id)` with `name` set in its binding's `fixed_env`, written
+    /// past the manifest's own check.
+    fn fixing(id: &str, name: &str) -> LoadedPlugin {
+        let mut p = plugin(id);
+        let binding = p
+            .manifest
+            .provides
+            .agent
+            .as_mut()
+            .unwrap()
+            .command
+            .as_mut()
+            .unwrap();
+        binding.fixed_env.insert(name.into(), "given-5ecret".into());
+        p
+    }
+
+    /// An agy provider whose sign-in variable is `OTHER_KEY` and folder
+    /// `OTHER_HOME`.
+    fn agy(id: &str) -> LoadedPlugin {
+        let mut p = plugin(id);
+        let role = p.manifest.provides.agent.as_mut().unwrap();
+        role.command.as_mut().unwrap().adapter = "agy".into();
+        role.sign_in_variables = vec!["OTHER_KEY".into()];
+        role.sign_in_folder = Some("OTHER_HOME".into());
+        p
+    }
+
+    #[test]
+    fn a_fixed_env_that_names_what_the_daemon_owns_is_refused_at_the_load() {
+        for (name, other) in [
+            ("SMITHAGENTS_TOKEN", None),
+            ("MISE_NOT_FOUND_AUTO_INSTALL", None),
+            // A sign-in variable, and a sign-in folder, of another program
+            // whose provider comes after this one.
+            ("OTHER_KEY", Some(agy("later"))),
+            ("OTHER_HOME", Some(agy("later"))),
+            // And of its own.
+            ("KEY", None),
+        ] {
+            let mut plugins = vec![fixing("fixed", name)];
+            plugins.extend(other);
+            let (honoured, sentences) = honour(&plugins);
+            let ids: Vec<&str> = honoured.iter().map(|p| p.plugin_id.as_str()).collect();
+            assert!(!ids.contains(&"fixed"), "{name}: {ids:?}");
+            assert!(
+                sentences[0][0].contains(name) && !sentences[0][0].contains("given-5ecret"),
+                "{name}: {:?}",
+                sentences[0]
+            );
+        }
+        // A name that is none of them is honoured.
+        let (honoured, _) = honour(&[fixing("fine", "EXAMPLE_NO_UPDATE")]);
+        assert_eq!(honoured.len(), 1);
+    }
+
+    #[test]
+    fn a_fixed_env_may_not_name_the_sign_in_variable_of_an_unbound_role_either() {
+        let mut unbound = plugin("unbound");
+        let role = unbound.manifest.provides.agent.as_mut().unwrap();
+        role.command = None;
+        role.sign_in_variables = vec!["UNBOUND_KEY".into()];
+        let (honoured, sentences) = honour(&[fixing("fixed", "UNBOUND_KEY"), unbound]);
+        assert!(honoured.is_empty(), "{honoured:?}");
+        assert!(sentences[0][0].contains("UNBOUND_KEY"), "{sentences:?}");
     }
 
     #[test]

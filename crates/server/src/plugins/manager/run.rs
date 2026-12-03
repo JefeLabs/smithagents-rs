@@ -15,12 +15,16 @@ use smithagents_plugin_host::{CallError, CallPurpose, Unresolved};
 use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
+use super::page::{self, CommandFailure};
 use super::{clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, Problem};
 use crate::intents::panic_text;
 use crate::plugins::settings;
 use crate::store::StoreError;
 
 const NO_PROGRESS: &str = "the plugin did not advance its cursor";
+/// The log's reason for a failed call into a command plugin's runtime,
+/// which has no code (the manager runs the command itself).
+const CALL_FAILED: &str = "the plugin could not be called";
 
 /// Ends the run's bookkeeping however the run ends: frees the plugin, counts
 /// the run out and wakes the scheduler.
@@ -57,6 +61,8 @@ enum End {
     /// The plugin was disabled, given new settings or shut down between pages.
     Interrupted,
     Call(CallError),
+    /// A command-bound resource's command gave no page.
+    Command(CommandFailure),
     NoProgress,
     /// A page held a value that does not fit its declared field; nothing of
     /// that page was stored.
@@ -250,10 +256,28 @@ async fn fetch(
             cursor: cursor.clone(),
             settings: call.settings.clone(),
         };
-        let handle = call.loaded.services.begin_call(CallPurpose::Sync);
-        let page = match call.loaded.runtime.sync(handle, request).await {
-            Ok(page) => page,
-            Err(e) => return End::Call(e),
+        // A resource bound to a command is listed by running it, as the
+        // manager runs an action's command; the plugin's runtime has no
+        // code to call for it.
+        let page = match decl.and_then(|decl| decl.command.as_ref()) {
+            Some(binding) => match page::command_page(inner, plugin, binding, &request).await {
+                // The command (up to 300 s) may have outlasted the owner's
+                // turning the plugin off or changing its settings: the page
+                // it printed is not stored. (A call of a loaded plugin ends
+                // its page as it was asked for: see the renewal test.)
+                Ok(_) if interrupted(inner, plugin, call.generation) => {
+                    return End::Interrupted;
+                }
+                Ok(page) => page,
+                Err(failure) => return End::Command(failure),
+            },
+            None => {
+                let handle = call.loaded.services.begin_call(CallPurpose::Sync);
+                match call.loaded.runtime.sync(handle, request).await {
+                    Ok(page) => page,
+                    Err(e) => return End::Call(e),
+                }
+            }
         };
         if !page.done && page.next_cursor == cursor {
             return End::NoProgress;
@@ -402,34 +426,89 @@ struct Effect {
     next: Next,
     /// A problem that holds or stops the plugin.
     problem: Option<Problem>,
+    /// What the daemon's log may say of a failure of a command plugin: one
+    /// fixed phrase, never a record's id, a page's text, the command's
+    /// output or a panic's text (the sentence above names those, and goes
+    /// only into the status). Empty for every other host, whose line
+    /// carries the sentence.
+    reason: &'static str,
 }
 
 fn effect(end: End, mode: HostMode) -> Effect {
-    let failed = |error: String, next: Next, problem: Option<Problem>| Effect {
-        ok: false,
-        error: Some(error),
-        next,
-        problem,
+    let command = mode == HostMode::Command;
+    // The fixed phrase for a command plugin, none for the others.
+    let reason = |fixed: &'static str| if command { fixed } else { "" };
+    // What the status shows: the sentence, or for a command plugin the fixed
+    // reason in its place.
+    let shown = |sentence: String, fixed: &'static str| {
+        if command {
+            fixed.to_owned()
+        } else {
+            sentence
+        }
     };
+    const FIELDS: &str = "a record does not fit its declared fields";
+    const STORE: &str = "the page could not be kept";
+    let failed =
+        |error: String, next: Next, problem: Option<Problem>, fixed: &'static str| Effect {
+            ok: false,
+            error: Some(error),
+            next,
+            problem,
+            reason: reason(fixed),
+        };
     match end {
         End::Finished => Effect {
             ok: true,
             error: None,
             next: Next::Interval,
             problem: None,
+            reason: "",
         },
         End::Interrupted => Effect {
             ok: false,
             error: None,
             next: Next::Unchanged,
             problem: None,
+            reason: reason("the run was interrupted"),
         },
-        End::NoProgress => failed(NO_PROGRESS.into(), Next::Backoff, None),
-        // Names an item id and a field key, both the plugin's.
-        End::Fields(e) => failed(clean_message(&e.to_string()), Next::Backoff, None),
-        End::Store(message) | End::Panicked(message) => {
-            failed(clean_message(&message), Next::Backoff, None)
+        End::NoProgress => failed(
+            NO_PROGRESS.into(),
+            Next::Backoff,
+            None,
+            "the page made no progress",
+        ),
+        // The sentence names an item id and a field key, both the plugin's:
+        // a command plugin's status says the fixed reason only.
+        End::Fields(e) => failed(
+            shown(clean_message(&e.to_string()), FIELDS),
+            Next::Backoff,
+            None,
+            FIELDS,
+        ),
+        End::Store(message) => failed(
+            shown(clean_message(&message), STORE),
+            Next::Backoff,
+            None,
+            STORE,
+        ),
+        // A panic's text can quote a page: a command plugin's status says
+        // only that it panicked.
+        End::Panicked(message) => {
+            let shown = if command {
+                "the sync panicked"
+            } else {
+                &message
+            };
+            failed(
+                clean_message(shown),
+                Next::Backoff,
+                None,
+                "the sync panicked",
+            )
         }
+        // Its sentences name nothing the command printed.
+        End::Command(failure) => failed(failure.shown, Next::Backoff, None, failure.reason),
         End::Call(e) => {
             let error = clean_message(&e.to_string());
             match e {
@@ -438,30 +517,35 @@ fn effect(end: End, mode: HostMode) -> Effect {
                         missing: Vec::new(),
                         message: clean_message(&message),
                     };
-                    failed(error, Next::Interval, Some(problem))
+                    failed(error, Next::Interval, Some(problem), CALL_FAILED)
                 }
                 CallError::Plugin(PluginError::Settings { message }) => {
                     let problem = Problem::NeedsSettings {
                         message: clean_message(&message),
                     };
-                    failed(error, Next::Interval, Some(problem))
+                    failed(error, Next::Interval, Some(problem), CALL_FAILED)
                 }
                 CallError::Plugin(PluginError::RateLimited {
                     retry_after_secs, ..
-                }) => failed(error, Next::RateLimited(retry_after_secs), None),
+                }) => failed(
+                    error,
+                    Next::RateLimited(retry_after_secs),
+                    None,
+                    CALL_FAILED,
+                ),
                 CallError::Plugin(PluginError::Http { .. } | PluginError::Other { .. })
                 | CallError::Limit { .. }
-                | CallError::Contract { .. } => failed(error, Next::Backoff, None),
+                | CallError::Contract { .. } => failed(error, Next::Backoff, None, CALL_FAILED),
                 // A native call that timed out or crashed may stop the
                 // plugin ([`stopped_by`]).
                 e @ (CallError::Timeout | CallError::Crashed { .. }) => {
                     let problem = stopped_by(&e, mode, &error);
-                    failed(error, Next::Backoff, problem)
+                    failed(error, Next::Backoff, problem, CALL_FAILED)
                 }
                 // An action's errors: a sync that answers with one is
                 // retried like `Other`.
                 CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. }) => {
-                    failed(error, Next::Backoff, None)
+                    failed(error, Next::Backoff, None, CALL_FAILED)
                 }
             }
         }
@@ -478,11 +562,11 @@ pub(super) fn stopped_by(e: &CallError, mode: HostMode, error: &str) -> Option<P
     let stops = match e {
         CallError::Timeout => match mode {
             HostMode::Dylib | HostMode::InProcess => true,
-            HostMode::Wasm | HostMode::Process => false,
+            HostMode::Wasm | HostMode::Process | HostMode::Command => false,
         },
         CallError::Crashed { .. } => match mode {
             HostMode::Dylib => true,
-            HostMode::InProcess | HostMode::Wasm | HostMode::Process => false,
+            HostMode::InProcess | HostMode::Wasm | HostMode::Process | HostMode::Command => false,
         },
         CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => false,
     };
@@ -513,7 +597,13 @@ async fn finish(
     }
     let effect = effect(end, mode);
     if let Some(error) = &effect.error {
-        tracing::warn!(plugin = %plugin.id, resource = %kind, "plugin sync failed: {error}");
+        if mode == HostMode::Command {
+            // A fixed reason only: the sentence may name a record's id.
+            let reason = effect.reason;
+            tracing::warn!(plugin = %plugin.id, resource = %kind, reason, "a command plugin's sync failed");
+        } else {
+            tracing::warn!(plugin = %plugin.id, resource = %kind, "plugin sync failed: {error}");
+        }
     }
     let (now, wall) = (Instant::now(), inner.now());
     {
@@ -581,4 +671,35 @@ async fn finish(
         });
     }
     inner.publish_status(plugin).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command plugin's status and log say only that the sync panicked, and
+    /// nothing of the panic's text (it can quote a page); another host keeps
+    /// the text.
+    #[test]
+    fn a_panic_of_a_command_plugin_shows_nothing_of_its_text() {
+        let text = "the sync panicked: record e1-9f2c says more";
+        let command = effect(End::Panicked(text.into()), HostMode::Command);
+        assert_eq!(command.error.as_deref(), Some("the sync panicked"));
+        assert_eq!(command.reason, "the sync panicked");
+        let wasm = effect(End::Panicked(text.into()), HostMode::Wasm);
+        assert_eq!(wasm.error.as_deref(), Some(text));
+        assert_eq!(wasm.reason, "");
+    }
+
+    /// A command plugin's `last_error` names no record, whatever the store
+    /// said; another host keeps the store's sentence.
+    #[test]
+    fn a_store_error_of_a_command_plugin_is_its_fixed_reason() {
+        let said = "cannot store the page: item e1-9f2c is bad";
+        let command = effect(End::Store(said.into()), HostMode::Command);
+        assert_eq!(command.error.as_deref(), Some("the page could not be kept"));
+        assert_eq!(command.reason, "the page could not be kept");
+        let wasm = effect(End::Store(said.into()), HostMode::Wasm);
+        assert_eq!(wasm.error.as_deref(), Some(said));
+    }
 }

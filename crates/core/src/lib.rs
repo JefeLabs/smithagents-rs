@@ -22,7 +22,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the catalog, and the event action_run_updated. 8 also covers what the
 /// plan "mise when it is missing" changed while the number was 7: the
 /// answer of the install route (`InstallAnswer`) and `GET …/install`.
-pub const PROTOCOL: u32 = 8;
+/// 9: agent programs: a program's status and its check (GET /v1/programs,
+/// POST /v1/programs/check), the event programs_updated, an agent's and an
+/// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
+pub const PROTOCOL: u32 = 9;
 
 pub mod action;
 pub mod agent;
@@ -35,6 +38,7 @@ pub mod intent;
 pub mod limits;
 pub mod palette;
 pub mod plugin;
+pub mod program;
 pub mod secrets;
 /// The one rule for the characters a plugin's text may not show
 /// ([`text::hidden`]) and the line such a text is shown as ([`text::line`]),

@@ -14,7 +14,9 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, Repo, SourceControl,
+};
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
 };
@@ -447,7 +449,12 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["version"], smithagents_core::VERSION);
     assert_eq!(health["protocol"], smithagents_core::PROTOCOL);
     assert_eq!(health["running_agents"], 0);
-    assert_eq!(health["latest_seq"], 0);
+    // The start's check of Claude Code published one `programs_updated`:
+    // read the health once it has ended.
+    poll_until_checked(&smithagents_client::Client::new(&info)).await;
+    let (_, body) = http_get(info.port, "/v1/health", Some(info.token.expose())).await;
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["latest_seq"], 1);
     let instance_id = health["instance_id"].as_str().unwrap();
     // Not the whole answer: it holds the home of the user running the test.
     assert_eq!(instance_id.len(), 16, "{instance_id:?}");
@@ -1437,6 +1444,7 @@ async fn agents_left_running_by_a_previous_daemon_start_dead() {
         created_at: Utc::now(),
         closed_at: None,
         intent_id: None,
+        program: AgentProgram::ClaudeCode,
     };
     {
         let store = Store::open(&paths.db_path()).await.unwrap();
@@ -1597,6 +1605,86 @@ async fn a_daemon_runs_no_git_until_git_is_asked_for() {
     assert_eq!(client.health().await.unwrap().git, Some(true));
     let ran = std::fs::read_to_string(&calls).unwrap();
     assert!(ran.lines().any(|call| call == "--version"), "{ran}");
+}
+
+/// A `--claude-bin` in `dir` whose `--version` appends a line to
+/// `<dir>/version.runs`, waits for `<dir>/go`, then prints a version.
+fn held_version_stand_in(dir: &Path) -> PathBuf {
+    let path = dir.join("held-claude");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo version >> '{runs}'\n  while [ ! -e '{go}' ]; do sleep 0.05; done\n  echo '2.1.332 (Claude Code)'\nfi\n",
+        runs = dir.join("version.runs").display(),
+        go = dir.join("go").display(),
+    );
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+/// Until `file` has a line, within `PATIENCE`.
+async fn wait_for_line(file: &Path) {
+    let deadline = Instant::now() + PATIENCE;
+    while std::fs::read_to_string(file).map_or(true, |text| text.lines().count() == 0) {
+        assert!(Instant::now() < deadline, "no line in {}", file.display());
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// `client.programs()` until Claude Code's state is not `unchecked`, within
+/// `PATIENCE`.
+async fn poll_until_checked(
+    client: &smithagents_client::Client,
+) -> smithagents_core::program::ProgramsStatus {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = client.programs().await.unwrap();
+        if status.programs[0].state != smithagents_core::program::ProgramState::Unchecked {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "Claude Code never checked");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test]
+async fn the_check_at_the_start_runs_only_the_flags_stand_ins_and_never_delays_readiness() {
+    use smithagents_core::program::{GitState, ProgramState};
+    let tmp = tempfile::tempdir().unwrap();
+    // A --claude-bin that records its --version and waits for `go` before
+    // it answers.
+    let claude = held_version_stand_in(tmp.path());
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--claude-bin", claude.to_str().unwrap()],
+        None,
+    );
+    // Ready while the check waits.
+    let info = daemon.wait_for_lockfile(&home).await;
+    wait_for_line(&tmp.path().join("version.runs")).await;
+    std::fs::write(tmp.path().join("go"), "").unwrap();
+    let client = smithagents_client::Client::new(&info);
+    assert_eq!(
+        poll_until_checked(&client).await.programs[0].state,
+        ProgramState::Ok
+    );
+    // Once: the start's check, and no second one beside it.
+    let ran = std::fs::read_to_string(tmp.path().join("version.runs")).unwrap();
+    assert_eq!(ran.lines().count(), 1, "{ran:?}");
+    // agy and Codex: no flag here, the guard on: nothing looked up, no
+    // tripwire line (the drop of `daemon` checks the log).
+    let status = client.programs().await.unwrap();
+    assert!(status.programs[1..]
+        .iter()
+        .all(|p| p.state == ProgramState::Unsupported && p.path.is_none()));
+    // git is not checked at a start.
+    assert_eq!(status.git.state, GitState::Unchecked);
 }
 
 /// Agent `id` once its turn has ended (`Done` or `Dead`).
@@ -1932,6 +2020,7 @@ async fn home_with_a_queued_intent(
         last_start_error: None,
         base_branch: None,
         origin: None,
+        program: None,
     };
     let first = IntentVersion {
         intent_id: intent.id,
@@ -2717,26 +2806,36 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
         .add_repo(&folder, AddSourceControl::None)
         .await
         .unwrap();
-    let agent = client.create_agent(plain.id).await.unwrap();
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &daemon, agent.id).await;
+    // Under the guard with no --claude-bin nothing is made, and nothing
+    // runs: New agent says why, with the program's own sentence.
+    match client.create_agent(plain.id).await {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!((status, code.as_str()), (409, "program_unavailable"));
+            assert_eq!(
+                message,
+                "Claude Code does not run here: this daemon was started with \
+                 SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
+                 variable for everything cargo runs). Start it with \
+                 SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run Claude Code."
+            );
+        }
+        other => panic!("New agent under the guard: {other:?}"),
+    }
+    assert!(client.list_agents(true).await.unwrap().is_empty());
     assert!(
         !marker.exists(),
         "the stand-in named claude ran; log:\n{}",
         daemon.log_text()
     );
-    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", daemon.log_text());
-    let reply = client.messages(agent.id, 0).await.unwrap();
-    assert_eq!(
-        reply.last().map(|m| m.text.as_str()),
-        Some(
-            "Agent process failed: Agents do not run here: this daemon was started with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
-             variable for everything cargo runs). Start it with \
-             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
-        )
-    );
     let log = daemon.log_text();
+    assert!(
+        !log.contains("does not run here"),
+        "the sentence is never logged:\n{log}"
+    );
     let said: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("SMITHAGENTS_NO_PROGRAM_LOOKUP"))

@@ -67,11 +67,27 @@
 //!
 //! The actions are in the `actions` module.
 //!
+//! Under that row, a row of the record's plugin's own actions that apply to
+//! its resource and take no input ([`record_actions`]), one button each,
+//! labelled by the action and ending in `…` because each opens something
+//! first. A remote action's press starts a plan at once and opens its
+//! approval sheet: nothing is sent before the sheet's Approve. A local
+//! action asks first, in a question that names the action, the plugin and
+//! the record and says that the daemon on the shown runtime runs the
+//! plugin's command there: Cancel has the focus, Enter and Escape cancel,
+//! and with the focus on Run Enter does nothing; only a click or Space
+//! starts. An action with an open run on the record opens that run's sheet
+//! and starts nothing. While a start waits (at most the shell's command
+//! timeout) every button is disabled: one at a time. A press acts on the
+//! record its button was drawn for. They are in the `plugin_actions`
+//! module, and the starter is [`ActionStarter`].
+//!
 //! The pane reads the record at every render, so a newer copy
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
 //! out again only when the record, its fields or the time offset change.
 
 mod actions;
+mod plugin_actions;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -83,8 +99,8 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, point, px, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    div, point, px, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window,
 };
@@ -98,12 +114,15 @@ use crate::detail_vm::{
 use crate::model::Connection;
 // For the links of the module's doc.
 #[cfg(doc)]
+use crate::actions_vm::record_actions;
+#[cfg(doc)]
 use crate::record_actions_vm::{
     create_intent_question, host_actions, start_agent_question, ticket_repo,
 };
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::views::action_start::ActionStarter;
 use crate::views::pane_heading;
 
 /// Element id of the panel's frame, which holds its focus.
@@ -117,6 +136,9 @@ pub const RECORD_OTHER_TEXT_ID: &str = "record-other-text";
 /// Element id of the row of the record's host actions, under the fields
 /// and `Other fields`.
 pub const RECORD_ACTIONS_ID: &str = "record-actions";
+/// Element id of the row of the record's plugin's actions, under the host
+/// actions' row.
+pub const RECORD_PLUGIN_ACTIONS_ID: &str = "record-plugin-actions";
 /// The text of the pane's notification (a `Label`), as the agents pane's
 /// `NOTICE_ID`.
 pub const RECORD_NOTICE_ID: &str = "record-notice";
@@ -140,6 +162,11 @@ pub const MATCH_REST: Duration = Duration::from_millis(250);
 /// The row of one field: its label and its value, named `<Label>: <value>`.
 pub fn record_field_id(key: &str) -> ElementId {
     ElementId::Name(format!("record-field-{key}").into())
+}
+
+/// The button of the plugin action `action`: `record-action-<action id>`.
+pub fn record_action_id(action: &str) -> ElementId {
+    ElementId::Name(format!("record-action-{action}").into())
 }
 
 /// The link a field's value is, when it is one.
@@ -222,12 +249,24 @@ pub(crate) struct RecordPanel {
     opening: Option<Opening>,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
+    /// Starts the record's plugin's actions, one at a time.
+    starter: Entity<ActionStarter>,
+    /// The focus of each plugin action's button, by the action's id, which
+    /// a question gives back when it closes.
+    action_focus: HashMap<String, FocusHandle>,
     _observe: Subscription,
+    /// The panel follows its starter, so the buttons follow a start.
+    _observe_starter: Subscription,
 }
 
 impl RecordPanel {
     pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
+        let starter = cx.new({
+            let state = state.clone();
+            |cx| ActionStarter::new(state, cx)
+        });
+        let observe_starter = cx.observe(&starter, |_, _, cx| cx.notify());
         Self {
             connection: state.read(cx).model().connection(),
             state,
@@ -242,7 +281,10 @@ impl RecordPanel {
             creating: None,
             matched: None,
             opening: None,
+            starter,
+            action_focus: HashMap::new(),
             _observe: observe,
+            _observe_starter: observe_starter,
         }
     }
 
@@ -563,6 +605,13 @@ impl Render for RecordPanel {
                 })
         });
         let actions = self.actions_row(&drawn.record, &drawn.fields, cx);
+        let plugin_actions = plugin_actions::row(
+            &self.state,
+            &self.starter,
+            &mut self.action_focus,
+            &drawn.record,
+            cx,
+        );
         frame.child(
             v_flex()
                 .id(RECORD_SCROLL_ID)
@@ -581,7 +630,8 @@ impl Render for RecordPanel {
                 )
                 .children(rows)
                 .children(other)
-                .children(actions),
+                .children(actions)
+                .children(plugin_actions),
         )
     }
 }

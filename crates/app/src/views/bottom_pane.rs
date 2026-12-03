@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use gpui_kit::base::HandleEdge;
 use gpui_kit::component::resize_handle;
 use gpui_kit::{
-    div, App, AppContext as _, Axis, Context, Empty, Entity, EventEmitter, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
+    div, AnyView, App, AppContext as _, Axis, Context, Empty, Entity, EventEmitter, Focusable as _,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
     Subscription, TestSupportExt as _, Window,
 };
 
@@ -105,11 +105,7 @@ impl EventEmitter<ToolViewEvent> for BottomPane {}
 /// The pane as the shell draws it: `view`, `height` high across the width
 /// it is given, under a border in `border`, with the resize handle along its
 /// top edge.
-pub(crate) fn bottom_pane(
-    view: Entity<ToolView>,
-    height: Pixels,
-    border: Hsla,
-) -> impl IntoElement {
+pub(crate) fn bottom_pane(view: AnyView, height: Pixels, border: Hsla) -> impl IntoElement {
     div()
         .id(BOTTOM_PANE_ID)
         .test_support()

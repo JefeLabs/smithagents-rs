@@ -9,14 +9,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
-use smithagents_core::agent::{AddSourceControl, Agent, Repo, Role};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Effort, Repo, Role};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption,
-    ReviewAction, SeedInput, SeedSource, VersionAuthor,
+    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, ProgramDefaults, ProgramSettings,
+    Question, QuestionOption, ReviewAction, SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
@@ -1267,6 +1267,230 @@ async fn polish_model_is_passed_to_the_harness() {
 }
 
 #[tokio::test]
+async fn a_pass_runs_under_the_default_program_with_its_model_and_effort() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let svc = IntentService::new(
+        f.store.clone(),
+        f.bus.clone(),
+        f.h.clone(),
+        f.agents.clone(),
+        f.paths.clone(),
+    )
+    .with_polish_model(Some("haiku".into()));
+    // First: Claude Code with a model and an effort of its own; the polish
+    // model wins.
+    svc.set_agent_defaults(AgentDefaults {
+        programs: ProgramSettings {
+            claude_code: ProgramDefaults {
+                model: Some("opus".into()),
+                effort: Some(Effort::Max),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let first = svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(first.id, Phase::Review).await;
+    // Second: agy as the default program; its own model, and no polish model.
+    svc.set_agent_defaults(AgentDefaults {
+        program: AgentProgram::Agy,
+        programs: ProgramSettings {
+            agy: ProgramDefaults {
+                model: Some("example-model".into()),
+                effort: Some(Effort::Low),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let second = svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(second.id, Phase::Review).await;
+    let seen: Vec<_> =
+        f.h.calls()
+            .into_iter()
+            .map(|c| (c.program, c.model, c.effort))
+            .collect();
+    let claude = (
+        AgentProgram::ClaudeCode,
+        Some("haiku".to_owned()),
+        Some(Effort::Max),
+    );
+    let agy = (
+        AgentProgram::Agy,
+        Some("example-model".to_owned()),
+        Some(Effort::Low),
+    );
+    assert_eq!(
+        seen,
+        [claude.clone(), claude, agy.clone(), agy],
+        "both passes of each intent"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
+    let logs = logs();
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    // Stored as a hand-edited database could hold it: the PUT refuses it.
+    f.store
+        .set_setting(
+            "agent_defaults",
+            &AgentDefaults {
+                programs: ProgramSettings {
+                    claude_code: ProgramDefaults {
+                        model: Some("--dangerous flag".into()),
+                        effort: Some(Effort::Low),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.h.script(vec![pass1("T", 0), pass2(&[])]);
+    let i = f.svc.create(text_request(&repo)).await.unwrap();
+    f.wait_phase(i.id, Phase::Review).await;
+    let seen: Vec<_> =
+        f.h.calls()
+            .into_iter()
+            .map(|c| (c.model, c.effort))
+            .collect();
+    assert_eq!(seen, [(None, Some(Effort::Low)), (None, Some(Effort::Low))]);
+    // The log says it by kind alone: the capture is proved by finding the
+    // line of each pass before anything is said of its content. The value is
+    // this test's own, so no other test's line is mistaken for it.
+    let text = logs.text();
+    let kind = "a model that is not a model name was left out of a polish pass's request";
+    assert_eq!(
+        text.lines().filter(|l| l.contains(kind)).count(),
+        2,
+        "one line for each pass"
+    );
+    assert!(!text.contains("--dangerous flag"), "the value was logged");
+}
+
+#[tokio::test]
+async fn a_stored_model_that_is_not_a_model_name_reads_as_absent_and_a_whole_save_writes_it_away() {
+    let f = real_fx().await;
+    f.store
+        .set_setting(
+            "agent_defaults",
+            &AgentDefaults {
+                queue_limit: Some(3),
+                programs: ProgramSettings {
+                    claude_code: ProgramDefaults {
+                        model: Some("--stored bad".into()),
+                        effort: Some(Effort::Low),
+                    },
+                    agy: ProgramDefaults {
+                        model: Some("example-model".into()),
+                        effort: None,
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // What the API reports: no model for the one that is not a name; every
+    // other member as stored.
+    let read = f.svc.agent_defaults().await.unwrap();
+    assert_eq!(read.programs.claude_code.model, None);
+    assert_eq!(read.programs.claude_code.effort, Some(Effort::Low));
+    assert_eq!(
+        read.programs.agy.model.as_deref(),
+        Some("example-model"),
+        "a model name is kept"
+    );
+    // The app's whole-record save sends what it read back: it is accepted
+    // and the bad text is gone.
+    let saved = f
+        .svc
+        .put_agent_defaults(smithagents_server::intents::AgentDefaultsRequest::from(
+            AgentDefaults {
+                queue_limit: Some(4),
+                ..read
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.programs.claude_code.model, None);
+    let stored: AgentDefaults = f
+        .store
+        .get_setting("agent_defaults")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.programs.claude_code.model, None);
+    assert_eq!(stored.queue_limit, Some(4));
+}
+
+#[tokio::test]
+async fn a_pass_s_failures_name_its_program() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let failed = |i: &Intent| matches!(i.phase, Phase::Failed { .. });
+    for (answer, sentence) in [
+        (
+            HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
+            "polish pass 1 could not start Claude Code; check that it is installed, then retry",
+        ),
+        (
+            HarnessError::Failed("x".into()),
+            "polish pass 1 failed in Claude Code; retry",
+        ),
+    ] {
+        f.h.script(vec![Err(answer)]);
+        let i = f.svc.create(text_request(&repo)).await.unwrap();
+        assert_eq!(
+            failure(&f.wait(i.id, failed).await),
+            (1, sentence.to_owned())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pass_under_another_program_names_that_program_in_its_failures() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            program: AgentProgram::Agy,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let failed = |i: &Intent| matches!(i.phase, Phase::Failed { .. });
+    for (answer, sentence) in [
+        (
+            HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
+            "polish pass 1 could not start agy; check that it is installed, then retry",
+        ),
+        (
+            HarnessError::Failed("x".into()),
+            "polish pass 1 failed in agy; retry",
+        ),
+    ] {
+        f.h.script(vec![Err(answer)]);
+        let i = f.svc.create(text_request(&repo)).await.unwrap();
+        assert_eq!(
+            failure(&f.wait(i.id, failed).await),
+            (1, sentence.to_owned())
+        );
+    }
+}
+
+#[tokio::test]
 async fn each_polish_pass_records_its_usage_for_the_intent() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;
@@ -1330,6 +1554,7 @@ async fn a_polish_pass_runs_while_the_queue_is_held() {
                 memory_min_free_gb: Some(4),
                 ..Limits::default()
             },
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1374,6 +1599,7 @@ async fn send_with_every_limit_off_reads_nothing_of_the_limits() {
                 tokens_per_day: Some(5_000_000),
                 ..Limits::default()
             },
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1460,7 +1686,7 @@ async fn a_pass_that_could_not_start_says_what_is_missing() {
     let cases = [
         (
             HarnessError::Spawn(std::io::ErrorKind::NotFound.into()),
-            "polish pass 1 could not start the claude CLI; check that it is installed, then retry",
+            "polish pass 1 could not start Claude Code; check that it is installed, then retry",
         ),
         (
             HarnessError::MissingCwd("/moved/repo".into()),
@@ -4081,6 +4307,7 @@ mod agent_env {
                 last_start_error: None,
                 base_branch: None,
                 origin: None,
+                program: None,
             };
             let first = IntentVersion {
                 intent_id: intent.id,
@@ -4311,10 +4538,7 @@ mod agent_env {
 
         assert_eq!(
             failure(&failed),
-            (
-                2,
-                "polish pass 2 failed in the claude CLI; retry".to_owned()
-            )
+            (2, "polish pass 2 failed in Claude Code; retry".to_owned())
         );
         // The title names the slug, so the branch and the folder of the
         // intent's agent: it names no variable. Every other part of the
@@ -4572,7 +4796,7 @@ mod agent_env {
             )))]);
         fx.intents.retry_polish(p.id).await.unwrap();
         fx.wait_intent(p.id, |i| {
-            failed_with(i) == Some("polish pass 1 failed in the claude CLI; retry")
+            failed_with(i) == Some("polish pass 1 failed in Claude Code; retry")
         })
         .await;
         fx.h.fake.script_structured(vec![
@@ -4703,6 +4927,190 @@ mod agent_env {
         assert_eq!(
             fx.get(x.id).await.last_start_error.as_deref(),
             Some("could not start the agent: This intent needs a repository with source control.")
+        );
+    }
+}
+
+// ----------------------------------------------------------- the intent's program
+
+/// An intent's start under the program it names, over a program status
+/// whose finder looks only in a folder of the test's own, which holds a
+/// stand-in `claude`: no real program is found or run.
+#[cfg(unix)]
+mod program {
+    use std::os::unix::fs::PermissionsExt;
+
+    use axum::http::StatusCode;
+    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+    use smithagents_server::intents::AgentDefaultsRequest;
+    use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+    use smithagents_server::programs::ProgramService;
+    use smithagents_server::secrets::{AgentEnv, AgentEnvSource};
+
+    use super::*;
+
+    /// An agent environment that never resolves, and counts its asks.
+    struct Unresolved(AtomicUsize);
+
+    #[async_trait]
+    impl AgentEnvSource for Unresolved {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("it does not resolve".into())
+        }
+    }
+
+    /// Connects a program status to `f`'s agent service, over a stand-in
+    /// `claude` (`--version` prints `2.1.332 (Claude Code)`).
+    async fn connect_programs(f: &Fx) -> PluginManager {
+        let bin = f.tmp.path().join("program-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plugins = PluginManager::start(
+            f.store.clone(),
+            f.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let service = ProgramService::new(plugins.clone());
+        f.agents.set_programs(service.clone());
+        service.start(f.bus.clone());
+        plugins
+    }
+
+    /// A `Complete` intent of `repo` that names `program`.
+    async fn naming(f: &Fx, repo: &Repo, program: Option<AgentProgram>) -> Intent {
+        let mut x = f.complete_intent(repo, None, None).await;
+        x.program = program;
+        f.store.save_intent(&x).await.unwrap();
+        x
+    }
+
+    async fn git_repo(f: &Fx) -> Repo {
+        let dir = f.tmp.path().join("r1");
+        common::init_repo(&dir);
+        f.agents
+            .add_repo(&dir, AddSourceControl::Git)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_intent_naming_agy_is_refused_and_makes_nothing() {
+        let f = real_fx().await;
+        connect_programs(&f).await;
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, Some(AgentProgram::Agy)).await;
+
+        let err = f.svc.send(x.id).await.unwrap_err();
+
+        assert_eq!(
+            err.status_and_code(),
+            (StatusCode::CONFLICT, "program_unavailable")
+        );
+        assert_eq!(err.to_string(), "This daemon cannot run agy yet.");
+        let stored = f.svc.get(x.id).await.unwrap();
+        assert_eq!(stored.state, IntentState::Complete);
+        assert_eq!(
+            stored.last_start_error.as_deref(),
+            Some("could not start the agent: This daemon cannot run agy yet.")
+        );
+        f.assert_nothing_started(&f.tmp.path().join("r1")).await;
+    }
+
+    #[tokio::test]
+    async fn an_intent_starts_under_the_program_it_names() {
+        let f = real_fx().await;
+        connect_programs(&f).await;
+        // The default is another program, which this daemon cannot run.
+        f.svc
+            .put_agent_defaults(AgentDefaultsRequest {
+                program: Some(AgentProgram::Codex),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, Some(AgentProgram::ClaudeCode)).await;
+
+        let sent = f.svc.send(x.id).await.unwrap();
+
+        let agent = f
+            .store
+            .get_agent(sent.agent_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.program, AgentProgram::ClaudeCode);
+        // One that names none is under the default, which is refused.
+        let y = f.complete_intent(&repo, None, None).await;
+        let err = f.svc.send(y.id).await.unwrap_err();
+        assert_eq!(err.to_string(), "This daemon cannot run Codex yet.");
+    }
+
+    #[tokio::test]
+    async fn an_intent_naming_no_program_starts_under_the_default() {
+        let f = real_fx().await;
+        connect_programs(&f).await;
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, None).await;
+
+        let sent = f.svc.send(x.id).await.unwrap();
+
+        let agent = f
+            .store
+            .get_agent(sent.agent_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.program, AgentProgram::default());
+    }
+
+    #[tokio::test]
+    async fn the_plain_folder_check_comes_before_the_program_and_the_program_before_the_environment(
+    ) {
+        let f = real_fx().await;
+        let plugins = connect_programs(&f).await;
+        // Both intents are polished before the environment stops resolving
+        // (a pass needs it too).
+        let folder = f.plain_repo("folder").await;
+        let mut plain = f.complete_intent(&folder, None, None).await;
+        plain.base_branch = Some("feedback/x".into());
+        f.store.save_intent(&plain).await.unwrap();
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, None).await;
+        let source = Arc::new(Unresolved(AtomicUsize::new(0)));
+        f.agents.set_agent_env(source.clone());
+        plugins.set_enabled("claude-code", false).await.unwrap();
+
+        // A plain folder that needs source control: that error first.
+        let err = f.svc.send(plain.id).await.unwrap_err();
+        assert!(matches!(err, IntentError::NeedsSourceControl), "{err:?}");
+        assert_eq!(source.0.load(Ordering::SeqCst), 0);
+
+        // The program comes before the environment, which would not resolve.
+        let err = f.svc.send(x.id).await.unwrap_err();
+        assert_eq!(
+            err.status_and_code(),
+            (StatusCode::CONFLICT, "program_unavailable")
+        );
+        assert!(matches!(err, IntentError::ProgramUnavailable(_)), "{err:?}");
+        assert_eq!(
+            source.0.load(Ordering::SeqCst),
+            0,
+            "the environment was not asked for"
         );
     }
 }

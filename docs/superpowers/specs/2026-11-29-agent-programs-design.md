@@ -1698,7 +1698,7 @@ daemon keeps one timer for the earliest); it also wakes the scheduler.
 | 409 | `program_unavailable` | the program's sentence (below) |
 | 409 | `program_held` | the hold's sentence (below) |
 | 400 | `unknown_program` | `The program is claude_code, agy or codex.` |
-| 400 | `invalid_model` | `A model is 1 to 100 letters, digits and . _ : / @ [ ] -, and does not start with -.` |
+| 400 | `invalid_model` | `A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -.` |
 | 409 | `command_overridden` | `this daemon was started with FLAG, so it runs that file; an install would not change what runs` (on the plugin's install route) |
 | 502 | `mise_install_failed` | the step's sentence ("Installing a program, and mise"; on the plugin's install route) |
 

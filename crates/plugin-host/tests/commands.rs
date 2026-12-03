@@ -24,7 +24,7 @@ use smithagents_plugin_host::{
     InstallError, MissingReason, OverrideTo, ProviderAnswer, Secret, SecretSource, StaticSecrets,
     MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::{CommandDecl, PluginId};
+use smithagents_plugin_protocol::{CommandDecl, PluginId, MAX_PAGE_BYTES};
 use tempfile::TempDir;
 
 use common::stand_in::{names_in, release_of, served_mise, Reply, StandIn};
@@ -499,14 +499,159 @@ fn a_directory_others_can_write_is_not_searched() {
     assert_eq!(CommandFinder::new(vec![mine]).find("gh"), Some(gh));
 }
 
+/// Whether a file of the test's own that its group can write is kept: only
+/// when the user is not root, its group is this process's own and that
+/// group's id is the user's id (taken as the user's private group, as a
+/// Linux with private groups gives). On a Mac, whose group is the shared
+/// `staff`, it is not.
+///
+/// The kept branch of the two tests that ask this runs only on a Linux with
+/// private groups (uid == gid) and never on a Mac: there only their refused
+/// branch runs, and the unit test of the rule holds the kept case.
+fn group_writable_is_kept(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (me, mine) = (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    );
+    me != 0 && fs::metadata(file).unwrap().gid() == mine && mine == me
+}
+
 #[test]
-fn an_executable_its_group_can_write_is_refused() {
+fn an_executable_its_group_can_write_is_found_only_in_the_user_s_own_group() {
     let dir = TempDir::new().unwrap();
     let gh = script(dir.path(), "gh", "exit 0");
     set_mode(&gh, 0o775);
-    assert_eq!(finder(&dir).find("gh"), None);
+    // Refused where the group is shared (a Mac); kept in a group whose id is
+    // the user's id, which runs on a Linux with private groups (uid == gid)
+    // and never on a Mac. The unit test of the rule holds both cases on
+    // every machine.
+    let kept = group_writable_is_kept(&gh).then(|| gh.clone());
+    assert_eq!(finder(&dir).find("gh"), kept);
+    set_mode(&gh, 0o757);
+    assert_eq!(finder(&dir).find("gh"), None, "others can write it");
     set_mode(&gh, 0o755);
     assert_eq!(finder(&dir).find("gh"), Some(gh));
+}
+
+// Where Claude Code's installers put it
+
+/// A stand-in `claude` at `path`: `--version` prints Claude Code's line and
+/// appends `version` to `<dir of path>/claude.runs`. Never the real program.
+fn claude_at(path: &Path) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let runs = path.parent().unwrap().join("claude.runs");
+    fs::write(
+        path,
+        format!(
+            "#!/bin/sh\necho version >> '{}'\necho '2.1.332 (Claude Code)'\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    set_mode(path, 0o755);
+    path.to_owned()
+}
+
+/// Claude Code's command, through the file's own `decl` helper.
+fn claude_decl() -> CommandDecl {
+    decl("claude", Some("2.1.331"), &[("mise", "claude")])
+}
+
+/// Found by a finder of `bin` alone, and run: Ready at `bin/claude`, version 2.1.332.
+async fn found_and_run(bin: &Path, target: &Path) {
+    let state = CommandFinder::new(vec![bin.to_path_buf()])
+        .check(&claude_decl())
+        .await;
+    assert_eq!(
+        state,
+        CommandState::Ready {
+            path: bin.join("claude"),
+            version: Some(semver::Version::new(2, 1, 332))
+        },
+        "{}",
+        bin.display()
+    );
+    let runs = fs::read_to_string(target.parent().unwrap().join("claude.runs")).unwrap();
+    assert_eq!(runs, "version\n", "it ran, once");
+}
+
+#[tokio::test]
+async fn claude_where_its_installers_put_it_is_found_and_run() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    // Its native installer: ~/.local/bin/claude, a link to a file of its
+    // versions folder; every folder 0755.
+    let target = claude_at(&r.join("home/.local/share/claude/versions/2.1.332"));
+    fs::create_dir_all(r.join("home/.local/bin")).unwrap();
+    // The modes that installer gives, whatever the umask of the test's run.
+    for folder in [
+        "home/.local/bin",
+        "home/.local/share/claude/versions",
+        "home/.local/share/claude",
+    ] {
+        set_mode(&r.join(folder), 0o755);
+    }
+    std::os::unix::fs::symlink(&target, r.join("home/.local/bin/claude")).unwrap();
+    found_and_run(&r.join("home/.local/bin"), &target).await;
+    // npm's global bin folder on PATH: a relative link to the package's
+    // script (`#!/usr/bin/env node` there; a shell stand-in here).
+    let target = claude_at(&r.join("npm/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+    fs::create_dir_all(r.join("npm/bin")).unwrap();
+    set_mode(&r.join("npm/bin"), 0o755); // a umask of 022
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        r.join("npm/bin/claude"),
+    )
+    .unwrap();
+    found_and_run(&r.join("npm/bin"), &target).await;
+    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder the
+    // user owns, a link into the Caskroom.
+    for prefix in ["opt-homebrew", "usr-local"] {
+        let target = claude_at(&r.join(format!("{prefix}/Caskroom/claude-code/2.1.332/claude")));
+        let bin = r.join(format!("{prefix}/bin"));
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("../Caskroom/claude-code/2.1.332/claude", bin.join("claude"))
+            .unwrap();
+        set_mode(&bin, 0o775);
+        found_and_run(&bin, &target).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_that_npm_installed_under_a_umask_of_002_is_kept_only_in_the_user_s_own_group() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    let target = claude_at(&r.join("npm/lib/node_modules/@anthropic-ai/claude-code/cli.js"));
+    set_mode(&target, 0o775);
+    let bin = r.join("npm/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        bin.join("claude"),
+    )
+    .unwrap();
+    set_mode(&bin, 0o775);
+    // The file is this process's own, with its own group. On a Linux with
+    // private groups (uid == gid: the group's id is the user's id) it is
+    // kept, found and run; that branch never runs on a Mac. Where the group
+    // is shared (macOS's `staff`, which every account is in) it is refused,
+    // and nothing runs. The unit test of the rule holds the kept case on
+    // every machine.
+    if group_writable_is_kept(&target) {
+        found_and_run(&bin, &target).await;
+    } else {
+        let state = CommandFinder::new(vec![bin.clone()])
+            .check(&claude_decl())
+            .await;
+        assert_eq!(
+            state,
+            CommandState::Missing {
+                reason: MissingReason::NotFound
+            }
+        );
+        assert!(!target.parent().unwrap().join("claude.runs").exists());
+    }
 }
 
 // J4: a timeout kills the command's whole process group.
@@ -2026,6 +2171,153 @@ async fn an_action_s_command_past_its_time_limit_is_stopped_with_its_group() {
     assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
     assert_eq!(answer.await.unwrap(), Err(CommandRunError::Timeout));
     until_gone(&pids);
+}
+
+// ---------------------------------------------------------------- a page's command
+
+/// A stand-in `work` for a page: `exact` prints `MAX_PAGE_BYTES` bytes,
+/// `over` one more, `refuse` a line and exits 2, `leak` prints two secrets,
+/// the count of `SMITHAGENTS_` variables and mise's variable.
+fn page_work(commands: &Path) {
+    let body = r#"case "$1" in
+exact) head -c 5242880 /dev/zero | tr '\0' x ;;
+over) head -c 5242881 /dev/zero | tr '\0' x ;;
+refuse) echo "no page"; exit 2 ;;
+leak) printf 'token %s short %s count %s mise %s\n' "$WORK_TOKEN_P3" "$WORK_SHORT_P3" "$(env | grep -c '^SMITHAGENTS_')" "$MISE_NOT_FOUND_AUTO_INSTALL" ;;
+esac"#;
+    script(commands, "work", body);
+}
+
+#[tokio::test]
+async fn run_page_keeps_five_mebibytes_and_the_exit_status() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    page_work(commands.path());
+    let f = finder(&commands);
+    let run = |what: &str| {
+        let f = f.clone();
+        let (args, dir) = ([what.to_string()], work.path().to_path_buf());
+        async move { f.run_page("work", run_in(&args, &dir, &[]), &[]).await }
+    };
+
+    let out = run("exact").await.unwrap();
+    assert_eq!((out.status, out.stdout.len()), (Some(0), MAX_PAGE_BYTES));
+    assert_eq!(run("over").await, Err(CommandRunError::TooMuchOutput));
+    let out = run("refuse").await.unwrap();
+    assert_eq!(out.status, Some(2));
+}
+
+#[tokio::test]
+async fn a_page_command_that_prints_without_end_is_stopped_at_the_bound_and_killed() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let pid = work.path().join("loud.pid");
+    script(
+        commands.path(),
+        "loud",
+        &format!("echo $$ > '{}'; exec yes loud-5ecret", pid.display()),
+    );
+    let answer = finder(&commands)
+        .run_page("loud", run_in(&[], work.path(), &[]), &[])
+        .await;
+    let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
+    let _stop = StopOnFailure(pids.clone());
+    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    until_gone(&pids);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_command_past_its_time_limit_is_stopped_with_its_group() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let f = finder(&commands);
+    let (me, child) = (work.path().join("slow.pid"), work.path().join("child.pid"));
+    script(
+        commands.path(),
+        "slow",
+        &format!(
+            "echo $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait",
+            me.display(),
+            child.display()
+        ),
+    );
+    let answer = {
+        let (f, work) = (f.clone(), work.path().to_path_buf());
+        tokio::spawn(async move {
+            let run = CommandRun {
+                args: &[],
+                cwd: &work,
+                env: &[],
+                timeout: Duration::from_secs(1),
+            };
+            f.run_page("slow", run, &[]).await
+        })
+    };
+    let pids = pids_in(vec![me, child]).await;
+    let _stop = StopOnFailure(pids.clone());
+    assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
+    assert_eq!(answer.await.unwrap(), Err(CommandRunError::Timeout));
+    until_gone(&pids);
+}
+
+#[tokio::test]
+async fn a_page_command_is_given_its_secrets_as_variables_only_and_what_it_prints_of_them_is_masked(
+) {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    page_work(commands.path());
+    let f = finder(&commands);
+    // A `SMITHAGENTS_` name, in the declared layer and in the run's own, is
+    // left out of the command's environment.
+    let given = [
+        (
+            "WORK_TOKEN_P3".to_string(),
+            Secret::new("w0rk/5ecret-page-value"),
+        ),
+        ("WORK_SHORT_P3".to_string(), Secret::new("7-bytes")),
+        (
+            "SMITHAGENTS_SECRET_PAGE_DECLARED_P3".to_string(),
+            Secret::new("declared-5ecret"),
+        ),
+    ];
+    let own = [
+        ("SMITHAGENTS_SECRET_PAGE_OWN_P3", "own-value"),
+        ("MISE_NOT_FOUND_AUTO_INSTALL", "true"),
+    ];
+    let args = ["leak".to_string()];
+    // Only a secret printed as it is gets masked here. One a JSON writer
+    // escaped (`\/`, `é`) is masked when the page is parsed, by the
+    // manager's `command_page`.
+
+    let out = f
+        .run_page("work", run_in(&args, work.path(), &own), &given)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "token [secret] short 7-bytes count 0 mise false\n"
+    );
+}
+
+#[tokio::test]
+async fn a_page_command_that_is_not_found_or_has_a_relative_folder_runs_nothing() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let ran = work.path().join("ran");
+    script(
+        commands.path(),
+        "work",
+        &format!("echo ran > '{}'", ran.display()),
+    );
+    let f = finder(&commands);
+
+    assert_eq!(
+        f.run_page("absent", run_in(&[], work.path(), &[]), &[])
+            .await,
+        Err(CommandRunError::NotFound)
+    );
+    assert_eq!(
+        f.run_page("work", run_in(&[], Path::new("relative"), &[]), &[])
+            .await,
+        Err(CommandRunError::NotStarted)
+    );
+    assert!(!ran.exists(), "a command started");
 }
 
 // ---------------------------------------------------------------- mise when it is missing

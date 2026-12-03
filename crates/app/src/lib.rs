@@ -8,6 +8,9 @@
 //! on that engine. `host-desktop` stays a thin `main` that builds the
 //! [`AppConfig`], picks the engine and calls [`run`].
 
+pub mod action_runs;
+pub mod action_runs_vm;
+pub mod actions_vm;
 pub mod app_lock;
 pub mod app_root;
 pub mod app_state;
@@ -19,6 +22,7 @@ pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
 pub mod filters_vm;
+pub mod form_vm;
 pub mod install_vm;
 pub mod intent_vm;
 pub mod layout_store;
@@ -30,6 +34,7 @@ pub mod record_actions_vm;
 pub mod remote_runner;
 pub mod secrets_vm;
 pub mod settings;
+pub mod sheet_vm;
 pub mod shell;
 pub mod shell_state;
 pub mod table_vm;

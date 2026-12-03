@@ -63,6 +63,7 @@ fn intent(content: Content) -> Intent {
         last_start_error: None,
         base_branch: None,
         origin: None,
+        program: None,
     }
 }
 

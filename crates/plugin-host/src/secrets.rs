@@ -413,7 +413,7 @@ pub(crate) fn set_command_env(
 /// not installed begins to install it whenever it is run, unless this
 /// variable is `false`: so mise installs nothing but what a person asked
 /// for.
-pub(crate) const NO_AUTO_INSTALL: (&str, &str) = ("MISE_NOT_FOUND_AUTO_INSTALL", "false");
+pub const NO_AUTO_INSTALL: (&str, &str) = ("MISE_NOT_FOUND_AUTO_INSTALL", "false");
 
 /// Whether a program the host runs may let mise install what it finds
 /// missing ([`set_command_env`]).

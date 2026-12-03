@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_client::remote::{ForwardReason, PathInUse};
-use smithagents_core::agent::{Agent, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
@@ -32,6 +32,7 @@ fn agent(name: &str, min: u32) -> Agent {
         created_at: t(min),
         closed_at: None,
         intent_id: None,
+        program: AgentProgram::ClaudeCode,
     }
 }
 

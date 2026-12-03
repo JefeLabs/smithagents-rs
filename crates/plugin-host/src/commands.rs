@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use smithagents_core::plugin::InstallItem;
-use smithagents_plugin_protocol::CommandDecl;
+use smithagents_plugin_protocol::{CommandDecl, MAX_PAGE_BYTES};
 
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
@@ -242,10 +242,11 @@ pub enum CommandRunError {
     OutputLost,
     #[error("the command did not finish in time")]
     Timeout,
-    /// It printed more than the host reads of it: 64 KiB, or 256 KiB for
-    /// an action's command ([`CommandFinder::run_action`]), of which
-    /// nothing is kept. Its sentence names 64 KiB, every other run's bound:
-    /// the caller of `run_action` words its own.
+    /// It printed more than the host reads of it: 64 KiB, 256 KiB for
+    /// an action's command ([`CommandFinder::run_action`]) or 5 MiB for a
+    /// page's ([`CommandFinder::run_page`]), of which nothing is kept. Its
+    /// sentence names 64 KiB, every other run's bound: the caller of
+    /// `run_action` or `run_page` words its own.
     #[error("the command printed more than 64 KiB")]
     TooMuchOutput,
     /// `status` is its exit code; `None` when it was ended by a signal.
@@ -256,10 +257,10 @@ pub enum CommandRunError {
 /// The most of an action's command's output the host reads.
 const MAX_ACTION_OUTPUT_BYTES: u64 = 256 * 1024;
 
-/// What an action's command left: its exit code (None: ended by a signal)
-/// and at most 256 KiB of its standard output. A non-zero exit is not an
-/// error here. Its `Debug` shows the code and the output's size, never the
-/// output.
+/// What an action's or a page's command left: its exit code (None: ended by a
+/// signal) and at most 256 KiB (an action's) or 5 MiB (a page's) of its
+/// standard output. A non-zero exit is not an error here. Its `Debug` shows
+/// the code and the output's size, never the output.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ActionOutput {
     pub status: Option<i32>,
@@ -296,6 +297,24 @@ impl Stdout for WholeOutput {
             status: status.code(),
             stdout: printed,
         })
+    }
+}
+
+/// [`CommandFinder::run_page`]'s reading: the output whole, up to
+/// [`MAX_PAGE_BYTES`], and every exit an answer.
+struct WholePage;
+
+impl Stdout for WholePage {
+    type Answer = ActionOutput;
+    const READ: bool = true;
+    const MAX_BYTES: u64 = MAX_PAGE_BYTES as u64;
+
+    fn answer(printed: Vec<u8>) -> ActionOutput {
+        WholeOutput::answer(printed)
+    }
+
+    fn ended(status: std::process::ExitStatus, printed: Vec<u8>) -> Result<ActionOutput, RunError> {
+        WholeOutput::ended(status, printed)
     }
 }
 
@@ -847,6 +866,23 @@ impl CommandFinder {
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
     }
+
+    /// As [`Self::run_action`] runs a command, but its output is kept up to
+    /// 5 MiB ([`MAX_PAGE_BYTES`]; one byte more is `TooMuchOutput`, whose own
+    /// sentence says 64 KiB, and the group is killed) and every exit is an
+    /// answer. Each of `secrets`' values of 8 bytes or more that it printed
+    /// is `[secret]` in the output it answers. A resource's page is what
+    /// this runs.
+    pub async fn run_page(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<ActionOutput, CommandRunError> {
+        let mut output = self.run_reading(name, run, secrets, WholePage).await?;
+        output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
+        Ok(output)
+    }
 }
 
 /// What a failed run is to the caller of [`CommandFinder::run`],
@@ -969,10 +1005,25 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
     .flatten()
 }
 
+/// `<path> --version` as every check runs it ([`version_line`], with none of
+/// the caller's variables): `None` when it failed or printed nothing, else
+/// the first version of its first line, if there is one.
+pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
+    let line = version_line(path, &[]).await?;
+    Some(first_version(&line))
+}
+
 // What the daemon runs must not be something another user could have put
 // there: a search directory others can write (or a group can, unless the
 // current user or root owns it) is skipped, and an executable must belong to
 // the current user or root and be writable by neither its group nor others.
+// One case more: a file its group can write is kept when the current user,
+// who is not root, owns it and that group is a group whose id is the user's
+// id (taken as the user's private group, as a Linux with private groups
+// gives), where an npm that ran under a umask of 002 leaves its programs so.
+// Only the id is compared, never who is in the group. A group with another
+// id, such as macOS's `staff`, which every account of the machine is in,
+// never counts.
 // Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
 // pass. Unix only: other platforms have no such permission bits here.
 
@@ -984,15 +1035,35 @@ fn dir_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
 }
 
 /// An executable to run: owned by root or the current user, executable, and
-/// writable by neither its group nor others.
+/// writable by neither its group nor others. One its group can write is kept
+/// only when the current user owns it and is not root, others cannot write
+/// it, and its group (`group`) is the user's own effective group (`my_group`)
+/// and a group whose id is the user's id (taken as the user's private group:
+/// the id is compared, never who is in the group). A group-writable file of
+/// root's, also for a daemon that runs as root, or one in a group with
+/// another id (macOS's `staff`), is refused: any member of that group could
+/// change what the daemon runs. This is the rule of every command looked up
+/// here.
 #[cfg(unix)]
-fn exe_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
-    (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o022 == 0
+fn exe_mode_ok(mode: u32, owner: u32, me: u32, group: u32, my_group: u32) -> bool {
+    let plain = (owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o022 == 0;
+    plain
+        || (me != 0
+            && owner == me
+            && mode & 0o111 != 0
+            && mode & 0o002 == 0
+            && group == my_group
+            && my_group == me)
 }
 
 #[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+#[cfg(unix)]
+fn effective_gid() -> u32 {
+    rustix::process::getegid().as_raw()
 }
 
 #[cfg(unix)]
@@ -1007,8 +1078,16 @@ fn is_trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // Follows links: brew's and mise's commands are links; their targets are
     // what runs.
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && exe_mode_ok(meta.mode(), meta.uid(), effective_uid()))
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && exe_mode_ok(
+                meta.mode(),
+                meta.uid(),
+                effective_uid(),
+                meta.gid(),
+                effective_gid(),
+            )
+    })
 }
 
 #[cfg(not(unix))]
@@ -1128,14 +1207,55 @@ mod tests {
     #[test]
     fn an_executable_must_be_root_s_or_the_user_s_and_written_by_no_one_else() {
         let (me, other, root) = (501, 502, 0);
-        assert!(exe_mode_ok(0o755, me, me));
-        assert!(exe_mode_ok(0o755, root, me));
-        assert!(exe_mode_ok(0o700, me, me));
-        assert!(exe_mode_ok(0o4755, root, me));
-        assert!(!exe_mode_ok(0o755, other, me), "another user's");
-        assert!(!exe_mode_ok(0o775, me, me), "group-writable");
-        assert!(!exe_mode_ok(0o757, root, me), "world-writable");
-        assert!(!exe_mode_ok(0o644, me, me), "not executable");
+        // A shared group (macOS's `staff`) and the user's private one.
+        let (staff, private) = (20, me);
+        // Not group-writable: the groups do not matter.
+        for (group, mine) in [(staff, staff), (private, private), (staff, private)] {
+            assert!(exe_mode_ok(0o755, me, me, group, mine));
+            assert!(exe_mode_ok(0o755, root, me, group, mine));
+            assert!(exe_mode_ok(0o700, me, me, group, mine));
+            assert!(exe_mode_ok(0o4755, root, me, group, mine));
+            assert!(
+                !exe_mode_ok(0o755, other, me, group, mine),
+                "another user's"
+            );
+            assert!(!exe_mode_ok(0o757, root, me, group, mine), "world-writable");
+            assert!(!exe_mode_ok(0o777, me, me, group, mine), "world-writable");
+            assert!(!exe_mode_ok(0o644, me, me, group, mine), "not executable");
+        }
+        // Group-writable: kept only when the user owns it and its group is
+        // the user's own, a group whose id is the user's id.
+        assert!(exe_mode_ok(0o775, me, me, private, private));
+        assert!(
+            !exe_mode_ok(0o775, 0, 0, 0, 0),
+            "a daemon running as root, whose group 0 is no private group"
+        );
+        assert!(
+            !exe_mode_ok(0o775, me, me, staff, private),
+            "the file's group is another one"
+        );
+        assert!(
+            !exe_mode_ok(0o775, me, me, staff, staff),
+            "a shared primary group"
+        );
+        assert!(
+            !exe_mode_ok(0o775, me, me, private, staff),
+            "the user's group is a shared one"
+        );
+        assert!(!exe_mode_ok(0o775, root, me, private, private), "root's");
+        assert!(!exe_mode_ok(0o775, root, me, 0, private), "root's");
+        assert!(
+            !exe_mode_ok(0o775, other, me, private, private),
+            "another user's"
+        );
+        assert!(
+            !exe_mode_ok(0o777, me, me, private, private),
+            "world-writable"
+        );
+        assert!(
+            !exe_mode_ok(0o664, me, me, private, private),
+            "not executable"
+        );
     }
 
     #[test]

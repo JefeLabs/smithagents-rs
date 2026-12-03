@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_ENUM_VALUES};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
+use crate::resource_command::{self, ResourceCommand};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
 use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
 use crate::vocabulary::{Category, Role, Shape};
@@ -70,6 +71,10 @@ pub enum HostMode {
     Process,
     #[serde(rename = "in-process")]
     InProcess,
+    /// A plugin with no code, whose every resource and action is bound to a
+    /// command of its manifest. Only a built-in plugin may be one.
+    #[serde(rename = "command")]
+    Command,
 }
 
 impl fmt::Display for HostMode {
@@ -79,6 +84,7 @@ impl fmt::Display for HostMode {
             HostMode::Wasm => "wasm",
             HostMode::Process => "process",
             HostMode::InProcess => "in-process",
+            HostMode::Command => "command",
         })
     }
 }
@@ -623,6 +629,11 @@ pub struct ResourceDecl {
     /// The typed members of its items' `fields`, in the manifest's order.
     #[serde(default)]
     pub fields: Vec<FieldDecl>,
+    /// `[resources.command]`: the command that lists the resource. After
+    /// [`Manifest::parse`], present exactly when the plugin's host is
+    /// `command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<ResourceCommand>,
 }
 
 impl ResourceDecl {
@@ -1011,6 +1022,27 @@ pub enum ManifestError {
     ActionTimeout { action: String, secs: u32 },
     #[error("action {action:?}: [actions.command] refused_exit codes must be 1 to 255, each listed once")]
     ActionExitCodes { action: String },
+    #[error("a plugin whose host is command has no entry file")]
+    CommandHostEntry,
+    #[error("a plugin whose host is command makes no HTTP requests, so it declares no hosts")]
+    CommandHostHosts,
+    #[error("resource {resource:?}: a plugin whose host is command lists every resource through a command: a resource has no [resources.command]")]
+    ResourceNeedsCommand { resource: String },
+    #[error(
+        "resource {resource:?}: a [resources.command] belongs to a plugin whose host is command"
+    )]
+    ResourceCommandHost { resource: String },
+    #[error(
+        "resource {resource:?}: [resources.command] names a command the plugin does not declare"
+    )]
+    ResourceUnknownCommand { resource: String },
+    /// `why` is a fixed sentence that quotes nothing from the file.
+    #[error("resource {resource:?}: [resources.command] args: {why}")]
+    BadResourceArgs { resource: String, why: &'static str },
+    #[error("resource {resource:?}: [resources.command] timeout_secs {secs} is outside 1 to {max} seconds", max = resource_command::PAGE_TIMEOUT_SECS.end())]
+    ResourceTimeout { resource: String, secs: u32 },
+    #[error("action {action:?}: an action of a plugin whose host is command must be fulfilled by a command")]
+    CommandHostAction { action: String },
 }
 
 impl ManifestError {
@@ -1196,6 +1228,26 @@ impl ManifestError {
             }
             ManifestError::ActionExitCodes { .. } => {
                 "an action's refused exit codes must be 1 to 255, each once"
+            }
+            ManifestError::CommandHostEntry => "a plugin whose host is command has no entry file",
+            ManifestError::CommandHostHosts => {
+                "a plugin whose host is command makes no HTTP requests, so it declares no hosts"
+            }
+            ManifestError::ResourceNeedsCommand { .. } => {
+                "a plugin whose host is command lists every resource through a command: a resource has no [resources.command]"
+            }
+            ManifestError::ResourceCommandHost { .. } => {
+                "a [resources.command] belongs to a plugin whose host is command"
+            }
+            ManifestError::ResourceUnknownCommand { .. } => {
+                "a resource's [resources.command] names a command the plugin does not declare"
+            }
+            ManifestError::BadResourceArgs { .. } => "a resource's command arguments are not valid",
+            ManifestError::ResourceTimeout { .. } => {
+                "a resource's command timeout is outside 1 to 300 seconds"
+            }
+            ManifestError::CommandHostAction { .. } => {
+                "an action of a plugin whose host is command must be fulfilled by a command"
             }
         }
     }
@@ -1427,6 +1479,7 @@ impl Manifest {
             }
         }
         check_fields(&mut m)?;
+        resource_command::check(&m)?;
         views::check_views(&m)?;
         tools::check_tools(&m)?;
         if let Some(role) = &m.provides.secrets {

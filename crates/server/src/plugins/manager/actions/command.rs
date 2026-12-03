@@ -122,7 +122,9 @@ pub(super) enum Ended {
 /// `env` names, before anything runs; or the sentence the run fails with.
 /// Only a built-in plugin's declared command, refused otherwise with the
 /// manager's own sentences; checked now, by the manager's check of the
-/// plugin's commands, and when it is not ready, `setup_message` of what it
+/// plugin's commands (`check_now`: when a check of the plugin already runs
+/// it waits for that one, which began before this call, and takes its
+/// answer), and when it is not ready, `setup_message` of what it
 /// found (`needs <label> (<name>): <why>`); then its `env` secrets
 /// resolved, one that does not resolve named by its key only (`the
 /// command's secret <key> did not resolve`), never by the secrets

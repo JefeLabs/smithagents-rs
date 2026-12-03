@@ -29,8 +29,8 @@ use chrono::Utc;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use smithagents_core::agent::{
-    next_agent_name, next_color, AddSourceControl, Agent, AgentState, ChatMessage, Repo, Role,
-    SourceControl, PLANETS,
+    next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
+    Repo, Role, SourceControl, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
@@ -43,6 +43,7 @@ use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
+use crate::programs::ProgramService;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
 
@@ -109,7 +110,17 @@ pub enum ServiceError {
     /// ([`ServiceError::logged`]).
     #[error("{0}")]
     AgentEnvUnresolved(String),
+    /// The agent's program cannot run on this runtime: nothing is kept (a
+    /// message), nothing is made (New agent). The program's own sentence,
+    /// unchanged: it can name the file a flag gave, so it is never logged
+    /// ([`ServiceError::logged`]).
+    #[error("{0}")]
+    ProgramUnavailable(String),
 }
+
+/// What the log says of a refusal for a program that is not usable: never
+/// its sentence.
+pub(crate) const PROGRAM_UNAVAILABLE_CLASS: &str = "the program cannot run here";
 
 impl ServiceError {
     /// The error as the daemon's log gives it: its message, but for
@@ -120,6 +131,7 @@ impl ServiceError {
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how: these are fixed texts, and the
@@ -155,6 +167,7 @@ impl ServiceError {
             Self::RepoOverlaps => (S::CONFLICT, "repo_overlaps"),
             Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
             Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
+            Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),
@@ -215,6 +228,9 @@ pub struct CreateAgentOptions {
     /// fetched); `None`: the repository's default branch. The caller checks
     /// the name first.
     pub base: Option<String>,
+    /// The agent program the agent runs as, for its whole life; the default
+    /// is Claude Code.
+    pub program: AgentProgram,
 }
 
 /// What an agent is reserved for.
@@ -241,12 +257,18 @@ struct Inner {
     reserved: Mutex<Reserved>,
     /// The limits monitor; `None` until one is connected.
     limits: Mutex<Option<LimitsMonitor>>,
+    /// The programs' status; `None` until one is connected.
+    programs: Mutex<Option<ProgramService>>,
     /// The source of agent environments; `None` until one is connected.
     agent_env: Mutex<Option<Arc<dyn AgentEnvSource>>>,
     /// A message refused for its environment was logged at `warn`, and no
     /// environment has resolved since: the next refusal is a `debug` line.
     /// One for the service, not one for each agent.
     refusal_warned: AtomicBool,
+    /// The same for a message refused for its program: its own flag, so
+    /// neither refusal hides the other's first warning. Reset when a program
+    /// was usable for a message.
+    program_refusal_warned: AtomicBool,
 }
 
 impl Inner {
@@ -258,6 +280,11 @@ impl Inner {
     fn limits(&self) -> MutexGuard<'_, Option<LimitsMonitor>> {
         // Only ever replaced whole.
         self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn programs(&self) -> MutexGuard<'_, Option<ProgramService>> {
+        // Only ever replaced whole.
+        self.programs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn agent_env(&self) -> MutexGuard<'_, Option<Arc<dyn AgentEnvSource>>> {
@@ -437,8 +464,10 @@ impl AgentService {
                 repos_lock: tokio::sync::Mutex::new(()),
                 reserved: Mutex::default(),
                 limits: Mutex::default(),
+                programs: Mutex::default(),
                 agent_env: Mutex::default(),
                 refusal_warned: AtomicBool::new(false),
+                program_refusal_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -454,6 +483,16 @@ impl AgentService {
         self.inner.limits().clone()
     }
 
+    /// Connects the programs' status (the daemon does this before it serves).
+    pub fn set_programs(&self, programs: ProgramService) {
+        *self.inner.programs() = Some(programs);
+    }
+
+    /// The programs' status, once one is connected.
+    pub fn programs(&self) -> Option<ProgramService> {
+        self.inner.programs().clone()
+    }
+
     /// Connects the source of agent environments (the daemon does this before
     /// the scheduler starts). Without one, every turn is given no variables.
     pub fn set_agent_env(&self, source: Arc<dyn AgentEnvSource>) {
@@ -464,12 +503,23 @@ impl AgentService {
     ///
     /// The source is asked each time: nothing of an environment is kept from
     /// one call to the next. Without a source, no variables.
-    pub(crate) async fn agent_env(&self) -> Result<AgentEnv, ServiceError> {
+    ///
+    /// Resolved for `program`'s agents: a variable the sign-in rules give to
+    /// ANOTHER program is not resolved at all (its command or reference
+    /// never runs, and its failure refuses nothing here).
+    pub(crate) async fn agent_env(&self, program: AgentProgram) -> Result<AgentEnv, ServiceError> {
         let source = self.inner.agent_env().clone();
         let Some(source) = source else {
             return Ok(AgentEnv::default());
         };
-        match source.agent_env().await {
+        let rules = self.programs().map(|programs| programs.rules());
+        let skip = move |name: &str| {
+            rules
+                .as_ref()
+                .and_then(|rules| rules.program_of(name))
+                .is_some_and(|owner| owner != program)
+        };
+        match source.agent_env_except(&skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)
@@ -656,6 +706,47 @@ impl AgentService {
         self.create_agent_at(repo_id, opts, None).await
     }
 
+    /// An agent of `program`, or of the runtime's default program: refused
+    /// with `ProgramUnavailable` (the New agent sentence) before anything is
+    /// made when the program status says it cannot run, and not asked at
+    /// all when none is connected. Then the agent is made as
+    /// [`Self::create_agent`] (no `base`) or
+    /// [`Self::create_agent_from_branch`] (`base`) makes one, with that
+    /// program.
+    pub async fn create_agent_with_program(
+        &self,
+        repo_id: RepoId,
+        base: Option<&str>,
+        program: Option<AgentProgram>,
+    ) -> Result<Agent, ServiceError> {
+        let program = match program {
+            Some(program) => program,
+            None => {
+                crate::intents::stored_agent_defaults(&self.inner.store)
+                    .await?
+                    .program
+            }
+        };
+        if let Some(programs) = self.programs() {
+            if let Err(unusable) = programs.runnable(program).await {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+                tracing::debug!("{}", refused.logged());
+                return Err(refused);
+            }
+        }
+        let opts = CreateAgentOptions {
+            program,
+            ..Default::default()
+        };
+        match base {
+            Some(base) => {
+                self.create_agent_from_branch_with(repo_id, base, opts)
+                    .await
+            }
+            None => self.create_agent_with(repo_id, opts).await,
+        }
+    }
+
     /// [`Self::create_agent_with`]; with `commit` (a commit id: what a
     /// branch someone else may have written pointed at), the agent's branch
     /// is cut from that commit, whatever `opts.base` says, in a checkout
@@ -726,6 +817,7 @@ impl AgentService {
             created_at: Utc::now(),
             closed_at: None,
             intent_id: opts.intent_id,
+            program: opts.program,
         };
         let inserted = store
             .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
@@ -781,6 +873,18 @@ impl AgentService {
         repo_id: RepoId,
         base: &str,
     ) -> Result<Agent, ServiceError> {
+        self.create_agent_from_branch_with(repo_id, base, CreateAgentOptions::default())
+            .await
+    }
+
+    /// [`Self::create_agent_from_branch`] with the options the agent is made
+    /// with (its program); `opts.base` is set from `base`.
+    async fn create_agent_from_branch_with(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+        opts: CreateAgentOptions,
+    ) -> Result<Agent, ServiceError> {
         let repo = self
             .inner
             .store
@@ -798,7 +902,7 @@ impl AgentService {
         let Some(commit) = git::local_branch_commit(&repo.path, base).await? else {
             return Err(ServiceError::BranchNotFound);
         };
-        self.create_agent_at(repo_id, CreateAgentOptions::default(), Some(commit))
+        self.create_agent_at(repo_id, opts, Some(commit))
             .await
             .map_err(|e| match e {
                 ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
@@ -845,8 +949,21 @@ impl AgentService {
         id: AgentId,
         text: String,
     ) -> Result<ChatMessage, ServiceError> {
-        let reservation = self.reserve_turn(id).await?;
-        let env = match self.agent_env().await {
+        let (agent, reservation) = self.reserve_turn(id).await?;
+        // Once the agent is claimed and before its environment resolves: a
+        // program that cannot run keeps nothing, and the dropped reservation
+        // releases the agent and its folder.
+        if let Some(programs) = self.programs() {
+            if let Err(unusable) = programs.runnable(agent.program).await {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_message());
+                self.log_refusal(id, &refused);
+                return Err(refused);
+            }
+            self.inner
+                .program_refusal_warned
+                .store(false, Ordering::Relaxed);
+        }
+        let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
             Err(e) => {
                 self.log_refusal(id, &e);
@@ -865,13 +982,13 @@ impl AgentService {
         text: String,
         env: AgentEnv,
     ) -> Result<ChatMessage, ServiceError> {
-        let reservation = self.reserve_turn(id).await?;
+        let (_, reservation) = self.reserve_turn(id).await?;
         self.start_turn(id, text, env, reservation).await
     }
 
     /// Claims open agent `id` for a turn, and the folder too for an agent
-    /// that works in place.
-    async fn reserve_turn(&self, id: AgentId) -> Result<Reservation, ServiceError> {
+    /// that works in place; the agent it loaded comes beside the claim.
+    async fn reserve_turn(&self, id: AgentId) -> Result<(Agent, Reservation), ServiceError> {
         let mut reservation = self.reserve(id, Slot::Turn)?;
         let agent = self.open_agent(id).await?;
         // An agent made while its repository had source control keeps its
@@ -879,7 +996,7 @@ impl AgentService {
         if agent.works_in_place() {
             reservation.claim_folder(agent.repo_id)?;
         }
-        Ok(reservation)
+        Ok((agent, reservation))
     }
 
     /// Records the user's message and spawns its turn, given `env`.
@@ -903,7 +1020,11 @@ impl AgentService {
     /// an environment last resolved, else at `debug`.
     fn log_refusal(&self, id: AgentId, e: &ServiceError) {
         let logged = e.logged();
-        if self.inner.refusal_warned.swap(true, Ordering::Relaxed) {
+        let flag = match e {
+            ServiceError::ProgramUnavailable(_) => &self.inner.program_refusal_warned,
+            _ => &self.inner.refusal_warned,
+        };
+        if flag.swap(true, Ordering::Relaxed) {
             tracing::debug!(agent_id = %id, "{logged}");
         } else {
             tracing::warn!(agent_id = %id, "{logged}");
@@ -1056,11 +1177,18 @@ impl AgentService {
             intent_id: agent.intent_id,
             usage_reported: false,
         };
+        // Its program's model and effort, as they are now: a change of the
+        // agent defaults reaches the next turn. A stored model that is not
+        // a model name is no model, and is logged by its kind alone.
+        let defaults = crate::intents::stored_agent_defaults(&self.inner.store).await?;
+        let settings = defaults.programs.of(agent.program);
         let request = TurnRequest {
+            program: agent.program,
             prompt,
             cwd: agent.worktree_path,
             resume_session_id: agent.harness_session_id,
-            model: None,
+            model: crate::harness::programs::read_model(settings.model.clone(), "a turn"),
+            effort: settings.effort,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
         };
@@ -1358,8 +1486,9 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::harness::claude::{ClaudeCodeHarness, STDERR_TAIL};
+    use crate::harness::claude::ClaudeCodeHarness;
     use crate::harness::fake::FakeHarness;
+    use crate::harness::run::STDERR_TAIL;
     use crate::harness::{
         HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
     };
@@ -1664,6 +1793,7 @@ mod tests {
                     intent_id: Some(intent_id),
                     system_prompt_append: Some("do the thing".into()),
                     base: None,
+                    program: AgentProgram::ClaudeCode,
                 },
             )
             .await
@@ -1716,6 +1846,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_s_request_carries_its_agent_s_program() {
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s2", Some("two"))],
+        ])
+        .await;
+        let claude = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let codex = fx
+            .svc
+            .create_agent_with(
+                fx.repo.id,
+                CreateAgentOptions {
+                    program: AgentProgram::Codex,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut rx = fx.live();
+        fx.svc.send_message(claude.id, "a".into()).await.unwrap();
+        until_turn_ends(&mut rx, claude.id).await;
+        fx.svc.send_message(codex.id, "b".into()).await.unwrap();
+        until_turn_ends(&mut rx, codex.id).await;
+        let reqs = fx.harness.requests();
+        assert_eq!(reqs[0].program, AgentProgram::ClaudeCode);
+        assert_eq!(reqs[1].program, AgentProgram::Codex);
+        assert_eq!(reqs[0].effort, None);
+    }
+
+    fn claude_defaults(
+        model: &str,
+        effort: smithagents_core::agent::Effort,
+    ) -> smithagents_core::intent::AgentDefaults {
+        use smithagents_core::intent::{AgentDefaults, ProgramDefaults, ProgramSettings};
+        AgentDefaults {
+            programs: ProgramSettings {
+                claude_code: ProgramDefaults {
+                    model: Some(model.into()),
+                    effort: Some(effort),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_takes_its_program_s_model_and_effort_as_they_are_at_its_start() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s2", Some("two"))],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("opus", Effort::High),
+            )
+            .await
+            .unwrap();
+        fx.svc.send_message(agent.id, "one".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("sonnet", Effort::Low),
+            )
+            .await
+            .unwrap();
+        fx.svc.send_message(agent.id, "two".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        let seen: Vec<_> = fx
+            .harness
+            .requests()
+            .iter()
+            .map(|r| (r.model.clone(), r.effort))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("opus".into()), Some(Effort::High)),
+                (Some("sonnet".into()), Some(Effort::Low))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![vec![completed("s1", Some("one"))]]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.store
+            .set_setting(
+                crate::intents::AGENT_DEFAULTS_KEY,
+                &claude_defaults("--dangerous flag", Effort::Low),
+            )
+            .await
+            .unwrap();
+        let (log, _capturing) = Log::capture();
+        fx.svc.send_message(agent.id, "one".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        let reqs = fx.harness.requests();
+        assert_eq!(reqs[0].model, None);
+        assert_eq!(reqs[0].effort, Some(Effort::Low));
+        // The log says it by kind alone: the capture is proved by finding the
+        // line before anything is said of its content.
+        assert_eq!(
+            log.lines("a model that is not a model name was left out of a turn's request")
+                .len(),
+            1
+        );
+        assert!(log.lines("dangerous").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stored_model_that_is_not_a_model_name_warns_once_until_it_changes() {
+        use smithagents_core::agent::Effort;
+        let fx = fixture(vec![
+            vec![completed("s1", Some("one"))],
+            vec![completed("s1", Some("two"))],
+            vec![completed("s1", Some("three"))],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let (log, _capturing) = Log::capture();
+        let warned = |log: &Log| {
+            log.lines("a model that is not a model name was left out of a turn's request")
+                .iter()
+                .filter(|line| line.contains("WARN"))
+                .count()
+        };
+        for (stored, text, warns) in [
+            ("--first flag", "one", 1),
+            ("--first flag", "two", 1),
+            ("--second flag", "three", 2),
+        ] {
+            fx.store
+                .set_setting(
+                    crate::intents::AGENT_DEFAULTS_KEY,
+                    &claude_defaults(stored, Effort::Low),
+                )
+                .await
+                .unwrap();
+            run_one_turn(&fx, &fx.svc, agent.id).await;
+            assert_eq!(warned(&log), warns, "after the turn {text}");
+        }
+        assert!(log.lines("flag").is_empty(), "the value was logged");
+    }
+
+    #[tokio::test]
     async fn existing_branch_is_branch_exists_and_leaves_nothing_behind() {
         let fx = fixture(vec![]).await;
         git(&fx.repo_dir, &["branch", "intent/taken"]);
@@ -1728,6 +2012,7 @@ mod tests {
                     intent_id: Some(IntentId::new()),
                     system_prompt_append: Some("x".into()),
                     base: None,
+                    program: AgentProgram::ClaudeCode,
                 },
             )
             .await
@@ -2068,6 +2353,7 @@ mod tests {
                 }
                 .into()
             }),
+            program: None,
         }
     }
 
@@ -2187,6 +2473,7 @@ mod tests {
             intent_id: Some(IntentId::new()),
             system_prompt_append: Some("x".into()),
             base: None,
+            program: AgentProgram::ClaudeCode,
         };
         fx.store.refuse_new_agents(true).await;
 
@@ -3456,7 +3743,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ClaudeCodeHarness { bin: wrapper }
+        ClaudeCodeHarness::new(wrapper)
     }
 
     #[tokio::test]
@@ -3691,6 +3978,67 @@ mod tests {
             ]
         );
         assert_eq!(source.asked(), 2);
+    }
+
+    /// A source that refuses unless the caller skips `CODEX_API_KEY`, as a
+    /// secrets file whose command for it fails does.
+    #[derive(Clone, Default)]
+    struct CodexKeyFails {
+        asked: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for CodexKeyFails {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            Err("CODEX_API_KEY (its command failed)".into())
+        }
+
+        async fn agent_env_except(
+            &self,
+            skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+        ) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            if skip("CODEX_API_KEY") {
+                Ok(AgentEnv::default())
+            } else {
+                Err("CODEX_API_KEY (its command failed)".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_program_s_unresolved_variable_does_not_refuse_this_agent() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![a_turn()]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager));
+        fx.svc.set_agent_env(Arc::new(CodexKeyFails::default()));
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+        fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        assert!(fx.harness.requests()[0].env.is_empty());
     }
 
     #[tokio::test]
@@ -4008,6 +4356,71 @@ mod tests {
     // line of a repeated refusal is not seen here: `tests/api.rs` counts
     // both levels.
     #[tokio::test(flavor = "current_thread")]
+    async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![a_turn()]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager.clone()));
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.fail(UNRESOLVED);
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let (log, _capturing) = Log::capture();
+
+        // The program's refusal warns first ...
+        manager.set_enabled("claude-code", false).await.unwrap();
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::ProgramUnavailable(_)),
+            "{err:?}"
+        );
+        // ... and does not hide the environment's first warning after it.
+        manager.set_enabled("claude-code", true).await.unwrap();
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::AgentEnvUnresolved(_)),
+            "{err:?}"
+        );
+        let id = agent.id.to_string();
+        let warned = |class: &str| {
+            log.lines(class)
+                .iter()
+                .filter(|line| line.contains("WARN") && line.contains(&id))
+                .count()
+        };
+        assert_eq!(warned(PROGRAM_UNAVAILABLE_CLASS), 1);
+        assert_eq!(warned(CLASS), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_refusal_is_logged_by_its_class_at_warn_once_until_the_environment_resolves() {
         let fx = fixture(vec![a_turn()]).await;
         let a = fx.svc.create_agent(fx.repo.id).await.unwrap();
@@ -4083,5 +4496,91 @@ mod tests {
             ServiceError::TurnInProgress.logged(),
             "a turn is already in progress for this agent"
         );
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_logged_by_class() {
+        use crate::intents::IntentError;
+        // The sentence of a flag's file that is gone names that file.
+        let refused = ServiceError::ProgramUnavailable(
+            "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, which the \
+             daemon was given with --claude-bin. Install it there, then Check again in Settings, Agent defaults.".into());
+        assert_eq!(refused.logged(), "the program cannot run here");
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "program_unavailable")
+        );
+        assert_eq!(
+            IntentError::from(refused).logged(),
+            "the program cannot run here"
+        );
+        // An intent's own refusal is logged by its class too.
+        let start = IntentError::ProgramUnavailable(
+            "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev."
+                .into(),
+        );
+        assert_eq!(start.logged(), "the program cannot run here");
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_made_with_the_program_asked() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![]).await;
+        let bin = TempDir::new().unwrap();
+        let claude = bin.path().join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        fx.svc.set_programs(ProgramService::new(manager));
+        for base in [None, Some("main")] {
+            let agent = fx
+                .svc
+                .create_agent_with_program(fx.repo.id, base, Some(AgentProgram::ClaudeCode))
+                .await
+                .unwrap();
+            assert_eq!(agent.program, AgentProgram::ClaudeCode);
+            assert_eq!(fx.agent(agent.id).await.program, AgentProgram::ClaudeCode);
+        }
+        // A program other than the default is kept too: with no program
+        // status connected nothing is refused, so a Codex agent is made and
+        // its stored row names Codex.
+        let bare = fixture(vec![]).await;
+        for base in [None, Some("main")] {
+            let agent = bare
+                .svc
+                .create_agent_with_program(bare.repo.id, base, Some(AgentProgram::Codex))
+                .await
+                .unwrap();
+            assert_eq!(agent.program, AgentProgram::Codex);
+            assert_eq!(bare.agent(agent.id).await.program, AgentProgram::Codex);
+        }
+        // A program this build cannot run is refused before anything is made.
+        let before = fx.store.list_agents(true).await.unwrap().len();
+        let err = fx
+            .svc
+            .create_agent_with_program(fx.repo.id, None, Some(AgentProgram::Codex))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::ProgramUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(fx.store.list_agents(true).await.unwrap().len(), before);
     }
 }

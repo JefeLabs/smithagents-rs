@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use smithagents_client::{Client, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Role};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
@@ -26,8 +26,9 @@ use smithagents_core::palette::palette;
 
 use common::{
     claude_fixture, claude_tool_fixture, daemon_bin, ensure_ready, fake_claude, git, init_repo,
-    pid_alive, TestHome,
+    no_agy_or_codex, pid_alive, shell_script, TestHome,
 };
+use smithagents_core::program::{GitState, ProgramState};
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -348,6 +349,44 @@ async fn chat_flow_end_to_end() {
     .await;
 }
 
+/// The client's two calls for the programs' status, against a daemon given
+/// fake-claude and a stand-in git of the test's own, so that no program of
+/// this computer is found or run.
+#[tokio::test]
+async fn the_programs_status_is_read_and_checked() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let git_stand_in = shell_script(
+            &home.scratch().join("stand-in-git"),
+            "echo 'git version 2.47.1'",
+        );
+        let fake = FakeClaude::new(home.scratch());
+        let mut options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
+        options.args.extend(no_agy_or_codex(home.path()));
+        let client = ensure(&home, bin, &options).await;
+
+        let read = client.programs().await.unwrap();
+        assert_eq!(read.programs[0].program, AgentProgram::ClaudeCode);
+        assert_eq!(read.git.state, GitState::Unchecked);
+
+        let checked = client.check_programs().await.unwrap();
+        let claude = &checked.programs[0];
+        assert_eq!(claude.program, AgentProgram::ClaudeCode);
+        // fake-claude prints no version, and its flag gives the file.
+        assert_eq!(claude.state, ProgramState::UnknownVersion);
+        assert!(!claude.installable);
+        assert_eq!(
+            claude.message.as_deref(),
+            Some("Claude Code did not say its version; SmithAgents runs it anyway.")
+        );
+        assert_eq!(checked.git.state, GitState::Ok);
+        assert_eq!(checked.git.version.as_deref(), Some("2.47.1"));
+        assert_eq!(checked.git.path.as_deref(), git_stand_in.to_str());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tool_using_turn_is_saved_in_the_order_it_happened() {
     let bin = daemon_bin();
@@ -598,6 +637,39 @@ async fn failed_turn_marks_agent_dead_then_resume_works() {
             messages[3..],
             [said(Role::User, "again"), said(Role::Assistant, &fx.reply)]
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_is_made_with_the_program_asked() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        let repo_dir = home.scratch().join("repo");
+        init_repo(&repo_dir);
+        let repo = client
+            .add_repo(&repo_dir, AddSourceControl::Git)
+            .await
+            .unwrap();
+        let agent = client
+            .create_agent_with_program(repo.id, AgentProgram::ClaudeCode)
+            .await
+            .unwrap();
+        assert_eq!(agent.program, AgentProgram::ClaudeCode);
+        // A program this build cannot run is refused, and nothing is made.
+        match client
+            .create_agent_with_program(repo.id, AgentProgram::Codex)
+            .await
+        {
+            Err(smithagents_client::ClientError::Api { status, code, .. }) => {
+                assert_eq!((status, code.as_str()), (409, "program_unavailable"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(client.list_agents(false).await.unwrap(), vec![agent]);
     })
     .await;
 }

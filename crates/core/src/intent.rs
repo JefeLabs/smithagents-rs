@@ -4,6 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::agent::{AgentProgram, Effort};
 use crate::feedback::FeedbackOrigin;
 use crate::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use crate::limits::Limits;
@@ -225,6 +226,9 @@ pub struct Intent {
     /// record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<IntentOrigin>,
+    /// None: the default program of the daemon that starts it, read when its agent is made.
+    #[serde(default)]
+    pub program: Option<AgentProgram>,
 }
 
 /// What an intent was made from. Wire: `{"feedback": {…}}` or
@@ -435,6 +439,46 @@ pub struct AgentDefaults {
     /// without them) reads as every limit off.
     #[serde(default)]
     pub limits: Limits,
+    /// New agents and intents use it unless another is chosen; absent: Claude Code.
+    #[serde(default)]
+    pub program: AgentProgram,
+    /// Each program's model and effort. A record without them (stored before
+    /// they existed, or sent without them) reads as every program's own.
+    #[serde(default)]
+    pub programs: ProgramSettings,
+}
+
+/// The model and effort of each agent program, in the agent defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProgramSettings {
+    #[serde(default)]
+    pub claude_code: ProgramDefaults,
+    #[serde(default)]
+    pub agy: ProgramDefaults,
+    #[serde(default)]
+    pub codex: ProgramDefaults,
+}
+
+impl ProgramSettings {
+    /// The model and effort of `program`.
+    pub fn of(&self, program: AgentProgram) -> &ProgramDefaults {
+        match program {
+            AgentProgram::ClaudeCode => &self.claude_code,
+            AgentProgram::Agy => &self.agy,
+            AgentProgram::Codex => &self.codex,
+        }
+    }
+}
+
+/// One program's model and effort.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProgramDefaults {
+    /// None: the provider's `default_model` when its manifest has one, else the program's own.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// None: the program's own.
+    #[serde(default)]
+    pub effort: Option<Effort>,
 }
 
 #[cfg(test)]
@@ -501,7 +545,13 @@ mod tests {
             last_start_error: None,
             base_branch: None,
             origin: None,
+            program: None,
         }
+    }
+
+    /// An intent in review with the module's plain content.
+    fn sample_intent() -> Intent {
+        intent(Phase::Review, content())
     }
 
     #[test]
@@ -757,12 +807,52 @@ mod tests {
                 ..Default::default()
             })
             .unwrap(),
-            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false}}"#
+            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false},"program":"claude_code","programs":{"claude_code":{"model":null,"effort":null},"agy":{"model":null,"effort":null},"codex":{"model":null,"effort":null}}}"#
         );
         // A record stored before the limits existed reads as every limit off.
         let old: AgentDefaults = serde_json::from_str(r#"{"queue_limit":3}"#).unwrap();
         assert_eq!(old.queue_limit, Some(3));
         assert_eq!(old.limits, Limits::default());
+    }
+
+    #[test]
+    fn agent_defaults_carry_a_program_and_each_program_s_model_and_effort() {
+        let json = serde_json::json!({
+            "queue_limit": 3, "limits": {}, "program": "claude_code",
+            "programs": {"claude_code": {"model": null, "effort": null},
+                         "agy": {"model": "gemini-3.8-flash-medium", "effort": null},
+                         "codex": {"model": null, "effort": "high"}}});
+        let read: AgentDefaults = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            read.programs.of(AgentProgram::Agy).model.as_deref(),
+            Some("gemini-3.8-flash-medium")
+        );
+        assert_eq!(
+            read.programs.of(AgentProgram::Codex).effort,
+            Some(Effort::High)
+        );
+        assert_eq!(
+            serde_json::from_value::<AgentDefaults>(serde_json::to_value(&read).unwrap()).unwrap(),
+            read
+        );
+        // A record stored before: Claude Code, every model and effort the program's own.
+        let old: AgentDefaults =
+            serde_json::from_value(serde_json::json!({"queue_limit": 2})).unwrap();
+        assert_eq!(
+            (old.program, old.programs),
+            (AgentProgram::ClaudeCode, ProgramSettings::default())
+        );
+    }
+
+    #[test]
+    fn an_intent_without_a_program_uses_the_default_one() {
+        let mut json = serde_json::to_value(sample_intent()).unwrap();
+        assert_eq!(json["program"], serde_json::Value::Null);
+        json.as_object_mut().unwrap().remove("program");
+        assert_eq!(
+            serde_json::from_value::<Intent>(json).unwrap().program,
+            None
+        );
     }
 }
 

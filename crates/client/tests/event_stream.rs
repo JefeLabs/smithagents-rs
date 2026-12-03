@@ -46,6 +46,7 @@ fn intent() -> Intent {
         last_start_error: None,
         base_branch: None,
         origin: None,
+        program: None,
     }
 }
 

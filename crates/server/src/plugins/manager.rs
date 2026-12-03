@@ -25,6 +25,7 @@
 
 mod actions;
 mod commands;
+mod page;
 mod run;
 mod schedule;
 mod status;
@@ -50,8 +51,8 @@ use smithagents_plugin_host::{
     InstallError, MiseInstaller, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
-    CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, Role, Shape,
-    SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
+    CommandDecl, FieldType, Filter, FilterError, HostMode, IconDecl, Manifest, ResourceDecl, Role,
+    Shape, SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -325,6 +326,15 @@ pub struct Ticket {
     pub repository: Option<String>,
 }
 
+/// What one check of a built-in plugin's commands found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandsChecked {
+    /// When the check ended, on the manager's wall clock.
+    pub checked_at: DateTime<Utc>,
+    /// Each command's state, by its `name`, in the manifest's order.
+    pub states: Vec<(String, CommandState)>,
+}
+
 /// Where the manager reads the time it stores and publishes.
 pub type WallClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
@@ -359,6 +369,20 @@ impl PluginsView {
         inner.plugins.get(id).is_some_and(|plugin| {
             commands::builtin(plugin).is_ok() && inner.commands_usable(plugin).is_ok()
         })
+    }
+
+    /// Whether the plugin `id` is known and disabled (its `enabled` is
+    /// false). False for an enabled plugin whose commands may not run for
+    /// another reason, for an unknown id and when the manager is gone. Runs
+    /// nothing; asks the secrets service nothing.
+    pub fn disabled(&self, id: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        inner
+            .plugins
+            .get(id)
+            .is_some_and(|plugin| !plugin.live().enabled)
     }
 
     /// Renews `id` as enabling does when it is held in `needs_auth` because a
@@ -481,8 +505,8 @@ struct Live {
     running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
-    /// The last check of the plugin's commands; see
-    /// [`commands::missing_commands`].
+    /// The answer of the last check of the plugin's commands, and the check
+    /// that runs now; see [`commands::checked`].
     command_checks: commands::CommandChecks,
 }
 
@@ -1048,8 +1072,10 @@ impl PluginManager {
     /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
     /// while the plugin is disabled or cannot run (`Disabled`): a command that
     /// may not run is not reported ready. The command an agent provider's
-    /// binding names is checked with the binding's `fixed_env`; the state is
-    /// answered as found, `UnknownVersion` included.
+    /// binding names is checked with what every check of it is given (the
+    /// binding's `fixed_env`, and the Codex provider's `CODEX_HOME`, a
+    /// folder nothing can write); the state is answered as found,
+    /// `UnknownVersion` included.
     pub async fn command_state(
         &self,
         id: &str,
@@ -1062,7 +1088,7 @@ impl PluginManager {
         Ok(self
             .inner
             .commands
-            .check_with(decl, &commands::fixed_env(&plugin.manifest, decl))
+            .check_with(decl, &commands::check_env(&plugin.manifest, decl))
             .await)
     }
 
@@ -1363,6 +1389,51 @@ impl PluginManager {
     pub fn agent_providers(&self) -> Vec<AgentProvider> {
         self.inner.agents.clone()
     }
+
+    /// Plugin `id`'s commands as a check of them found them: the held
+    /// answer when it is younger than `max_age` (so `Duration::ZERO` takes
+    /// none); else the answer of the check of this plugin that runs now,
+    /// which it waits for, whatever its age; else a new check's.
+    /// `UnknownPlugin`, `NotAllowed` and `Disabled`, as `command_state`
+    /// refuses, before anything runs.
+    pub async fn checked_commands(
+        &self,
+        id: &str,
+        max_age: Duration,
+    ) -> Result<CommandsChecked, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        commands::builtin(plugin)?;
+        self.inner.commands_usable(plugin)?;
+        Ok(commands::checked(&self.inner, plugin, max_age)
+            .await
+            .answer())
+    }
+
+    /// The held answer, whatever its age; `None` before a check of the
+    /// plugin has ended (or after `forget`). Runs nothing, waits for nothing.
+    /// `UnknownPlugin` for an id the manager does not hold.
+    pub fn held_commands(&self, id: &str) -> Result<Option<CommandsChecked>, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let held = plugin
+            .live()
+            .command_checks
+            .held()
+            .map(commands::CommandCheck::answer);
+        Ok(held)
+    }
+
+    /// Forgets the held answer of plugin `id`'s commands, as an install
+    /// does: a check that is running does not store its answer.
+    /// `UnknownPlugin` for an id the manager does not hold.
+    pub fn forget_commands(&self, id: &str) -> Result<(), ManagerError> {
+        self.inner.plugin(id)?.live().command_checks.forget();
+        Ok(())
+    }
+
+    /// The finder the manager looks commands up with: its flags and guards.
+    pub fn finder(&self) -> &CommandFinder {
+        &self.inner.commands
+    }
 }
 
 impl Inner {
@@ -1638,6 +1709,11 @@ async fn prepare(
     };
     let loaded = match runtime {
         Err(message) => Err(clean_message(&message)),
+        // Only a built-in plugin's command is run: one handed over from
+        // elsewhere never has one run, whatever its manifest says.
+        Ok(_) if manifest.host == HostMode::Command && origin != Origin::Builtin => {
+            Err("an installed plugin's commands are not run".to_owned())
+        }
         Ok(runtime) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
             Ok(services) => Ok(Loaded {
                 runtime,
