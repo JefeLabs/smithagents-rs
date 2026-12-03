@@ -1218,7 +1218,7 @@ impl WorkspacesStore {
         let notice = match self.set_aside(disk) {
             Ok(()) => LIST_SET_ASIDE_TEXT.to_owned(),
             Err(e) => {
-                tracing::warn!("cannot set aside {}: {e}", path.display());
+                tracing::warn!(kind = ?e.kind(), "cannot set the list of Workspaces aside");
                 self.held = true;
                 held_text(&e)
             }

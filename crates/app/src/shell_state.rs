@@ -557,7 +557,7 @@ impl ShellState {
     fn save_app_state(&self) {
         if let Some(store) = &self.app_state_store {
             if let Err(e) = store.save(&self.app_state) {
-                tracing::warn!("cannot save {}: {e}", store.path().display());
+                tracing::warn!(kind = ?e.kind(), "cannot save the app state");
             }
         }
     }
@@ -961,9 +961,9 @@ impl ShellState {
             self.tabs.open_agents().is_empty(),
             "the tab host is chosen before any tab opens"
         );
-        tracing::debug!(%page_origin, "chat page origin");
+        tracing::debug!("chat page origin chosen");
         if let Err(e) = validated_origin(&page_origin) {
-            tracing::error!(%page_origin, "invalid chat page origin: {e}");
+            tracing::error!("invalid chat page origin");
             self.set_status(
                 StatusMessage::error(format!(
                     "Chats cannot open: invalid page origin {page_origin:?} ({e})"
@@ -982,7 +982,7 @@ impl ShellState {
     /// failure is an Error status.
     pub(crate) fn attach_tab_host(&mut self, window: &dyn HasWindowHandle, cx: &mut Context<Self>) {
         if let Err(e) = self.tabs.attach(window) {
-            tracing::error!("the chat view cannot attach to the window: {e}");
+            tracing::error!("the chat view cannot attach to the window");
             self.set_status(StatusMessage::error(format!("Chats cannot show: {e}")), cx);
             self.status_set_offline = false;
         }
@@ -1227,7 +1227,7 @@ impl ShellState {
         tracing::debug!(?settings, "appearance settings");
         let change = self.appearance.update_settings(settings);
         if let Some(e) = change.save_error {
-            tracing::warn!("cannot save the app settings: {e}");
+            tracing::warn!(kind = ?e.kind(), "cannot save the app settings");
             self.set_status(
                 StatusMessage::error(format!("Could not save settings: {e}")),
                 cx,

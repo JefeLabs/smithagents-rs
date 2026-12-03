@@ -1611,7 +1611,10 @@ async fn send_limits_at_connect(
     match read {
         Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
         Err(e) => {
-            tracing::warn!("cannot read the limits status at connect, connecting without it: {e}");
+            tracing::warn!(
+                "cannot read the limits status at connect, connecting without it: {}",
+                e.logged()
+            );
             send(tx, Action::LimitsUnknown).await
         }
     }
@@ -1693,7 +1696,10 @@ where
             _ = ticks.tick() => {
                 match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
                     Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
-                    Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
+                    Ok(Err(e)) => tracing::debug!(
+                        "cannot read the limits status: {}",
+                        logged_client_error(&e)
+                    ),
                     Err(_) => tracing::debug!(
                         "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
                     ),

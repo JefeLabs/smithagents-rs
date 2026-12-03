@@ -334,7 +334,7 @@ impl SettingsPane {
         let path = match validate_repo_path_input_in(&raw, home.as_deref()) {
             Ok(path) => path,
             Err(text) => {
-                tracing::debug!(%text, "repository path refused");
+                tracing::debug!("repository path refused");
                 self.path_error = Some(text.to_owned());
                 cx.notify();
                 return;
