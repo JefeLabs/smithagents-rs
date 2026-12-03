@@ -27,7 +27,7 @@ Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [typed fields, roles and shapes](#typed-fields-roles-and-shapes),
 [views and filters](#views-and-filters), [actions](#actions), [icons](#icons),
 [in the app](#in-the-app), [HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
-[agent providers](#agent-providers),
+[command plugins](#command-plugins), [agent providers](#agent-providers),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
 [the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
@@ -208,15 +208,16 @@ action ([runs and approval](#actions)), through the routes of
 ## The manifest
 
 Every plugin directory holds a `plugin.toml` and, for `dylib` and `wasm`
-plugins, the entry file it names. The directory name must equal the plugin
-`id`.
+plugins, the entry file it names; only those two have an entry file (a
+[command plugin](#command-plugins) has no code, and `entry` is refused for
+it). The directory name must equal the plugin `id`.
 
 ```toml
 id = "github"                 # 2 to 32 chars: [a-z][a-z0-9-]*, no "--", no trailing "-"
 name = "GitHub"
 version = "0.1.0"             # semantic version
 contract = 1                  # the contract version this plugin was written for
-host = "dylib"                # "dylib" or "wasm"; "process" and "in-process" are not loadable
+host = "dylib"                # "dylib", "wasm" or "command"; "process" and "in-process" are not loadable
 entry = "libsmithagents_plugin_github_dylib.dylib"   # a plain file name, no path
 icon = "github"               # optional: a catalog name, or { file = "icons/github.svg" }
 hosts = ["api.github.com"]    # the only hosts the plugin may call
@@ -2586,7 +2587,8 @@ HTTPS through the host.
   commands `claude`, `agy` and `codex` (the
   [agent providers](#agent-providers)') can be given by a daemon flag
   instead: `--claude-bin` for `claude`, `--agy-bin` for `agy`,
-  `--codex-bin` for `codex`. A value that holds a `/` is a file, made
+  `--codex-bin` for `codex`, and `--work-bin` for `work`, the command of
+  the [workbrokr plugin](#the-workbrokr-plugin). A value that holds a `/` is a file, made
   absolute against the daemon's working directory when it starts: the
   command is that file, with no lookup and no check of who owns it or who
   can write it, when it is a regular file (links followed) with an execute
@@ -2594,8 +2596,8 @@ HTTPS through the host.
   in its place. Any other value but the command's own name is a name the
   daemon looks up instead of the command's. Each flag's default is the
   command's own name, which changes nothing. A daemon started with
-  `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy` and
-  `codex` only where a flag gives them, and, given no `--claude-bin` (or
+  `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy`, `codex`
+  and `work` only where a flag gives them, and, given no `--claude-bin` (or
   its default, `claude`), runs no `claude` for an agent's turn or a polish
   pass either; the repository's tests set it. A daemon started with
   `SMITHAGENTS_NO_MISE_INSTALL` set to `1` never installs mise and never
@@ -2917,6 +2919,239 @@ by it.
   whose action is bound to a command (`an installed plugin's action cannot
   be fulfilled by a command`).
 
+## Command plugins
+
+A command plugin is a plugin with no code. Its manifest says `host =
+"command"`, and the daemon lists its records by running a command the
+manifest declares, one page at a time, as it would call a plugin's `sync`.
+The program is a command (see [commands](#commands)), found, checked and
+installed as every command is; a plugin's code never runs, because there is
+none. The built-in `workbrokr` plugin is one ([below](#the-workbrokr-plugin)).
+
+**Who may write one.** Only a built-in plugin may be a command plugin, since
+only a built-in plugin's commands run. Two places refuse an installed one,
+with two sentences, so that neither surprises a reader:
+
+- Discovery rejects the directory, and the daemon's log names it with
+  `an installed plugin cannot be fulfilled by commands`; no route lists it.
+- A plugin handed to the manager another way (not by discovery) whose origin
+  is not built in is listed `load_failed`, with `an installed plugin's
+  commands are not run`, and no command is run for it, whatever its manifest
+  says or claims.
+
+A code plugin (`dylib` or `wasm`) may not carry a `[resources.command]`
+either: its manifest is refused with `a [resources.command] belongs to a
+plugin whose host is command`. (A code plugin may still bind single
+[actions](#actions) to commands, which is a different table.)
+
+**A manifest.** The `efforts` plugin of this guide lists the efforts of an
+imaginary tool, `work`. It has no `entry`, no `hosts` (it makes no HTTP
+requests) and no `[[actions]]` that a command does not fulfil:
+
+```toml
+id = "efforts"
+name = "Efforts"
+version = "0.1.0"
+contract = 1
+host = "command"
+
+[[secrets]]
+key = "token"
+label = "Token"
+
+[[settings]]
+key = "projects"
+label = "Projects"
+kind = "list"
+default = []
+
+[[commands]]
+name = "work"
+label = "Work"
+min_version = "0.5.0"
+install = { mise = "work" }
+env = { WORK_TOKEN = "token" }          # the secret reaches the command as a variable
+
+[[resources]]
+kind = "effort"
+label = "Efforts"
+interval_secs = 60
+
+[resources.command]                     # the binding: how the resource is listed
+name = "work"                           # one of the manifest's [[commands]]
+args = ["plugin", "sync", "effort", ["--cursor", "{cursor}"], ["--settings", "{settings}"]]
+timeout_secs = 60                       # optional: 1 to 300, 60 when left out; per page
+
+[[resources.fields]]
+key = "area"
+label = "Area"
+type = "text"
+```
+
+**The binding.** `[resources.command]` has three keys:
+
+| Key | Meaning |
+| --- | --- |
+| `name` | The `name` of one of the manifest's `[[commands]]`. |
+| `args` | Words and groups, as an [action's](#actions) binding has them: a word is one argument, and a group (an array of words) is given whole or left out whole. At most 64 arguments, counting each member of a group; each word or member 1 to 512 characters with no hidden character; no empty group. |
+| `timeout_secs` | The longest one page may take: 1 to 300, 60 when left out. It is per page, not per run. |
+
+Two words are placeholders, each a whole argument, never split, joined or
+read again, and never passed through a shell:
+
+- `{cursor}` is the `next_cursor` of the plugin's last page for the resource,
+  also after a `done` page. It may only be a member of a group, since the
+  first page has none: **a group is left out, whole, when there is no
+  cursor** (`["--cursor", "{cursor}"]` is then two arguments fewer).
+- `{settings}` is the checked settings object, as compact JSON text. A
+  setting is one of the manifest's `[[settings]]`; a `[[secrets]]` key is
+  never among them.
+
+A value is not given when it begins with `-` (the command could read it as
+an option) or holds a NUL or a line break (U+000A, U+000D, U+0085, U+2028 or
+U+2029). The run is then refused, and the sentence names the placeholder and
+never its value: `{cursor} begins with "-", so it could be read as an option`
+or `{cursor} holds a NUL or a line break` (the same for `{settings}`). The
+whole command line, its arguments together, is at most 256 KiB; over it, the
+run is refused with `the command's arguments are over 256 KiB together;
+nothing was run`.
+
+**What a manifest is refused for.** On top of the rules for every manifest,
+the check of a command plugin refuses (the sentence discovery logs, naming no
+resource):
+
+- `a plugin whose host is command has no entry file`, and
+  `a plugin whose host is command makes no HTTP requests, so it declares no
+  hosts`;
+- `an action of a plugin whose host is command must be fulfilled by a
+  command`: every action has a command binding;
+- `a plugin whose host is command lists every resource through a command: a
+  resource has no [resources.command]`;
+- `a resource's [resources.command] names a command the plugin does not
+  declare`;
+- `a resource's command arguments are not valid`, whose full error says why,
+  with one of five fixed sentences: `there are more than 64 arguments,
+  counting each member of a group`; `a word or a group member is empty,
+  longer than 512 characters or holds a hidden character`; `a group is
+  empty`; `an argument holding { or } is not exactly {cursor} or {settings}`;
+  or `{cursor} must be a member of a group: the first page has no cursor`;
+- `a resource's command timeout is outside 1 to 300 seconds`.
+
+**What the daemon runs.** The declared command only, never anything else and
+never through a shell:
+
+- The program is found as every command is (the folders and the trust rule
+  under **Lookup** in [commands](#commands)), and given the arguments the
+  binding makes, with the two placeholders as whole arguments.
+- Its working folder is `/`, never a project folder (a mise shim picks its
+  version from the folder it runs in, and a listing needs none).
+- Its standard input is closed, it runs in a process group of its own, and
+  it has no `SMITHAGENTS_*` variable and `MISE_NOT_FOUND_AUTO_INSTALL=false`.
+- **Secrets.** A secret reaches the command only as a variable the manifest
+  names in the command's `env` (see [a command's secrets](#secrets)), never
+  in an argument and never in `{settings}`. A secret that does not resolve
+  stops the run before the command starts: `the command's secret <key> did
+  not resolve`, naming the key only.
+- **What is read.** At most 5 MiB (`5 * 1024 * 1024` bytes) of standard
+  output. One byte more is refused with `the command printed more than 5
+  MiB`, and the command's process group is killed. The command has
+  `timeout_secs` for each page; past it the run fails with `the command did
+  not finish in time` and the group is killed. Standard error is discarded:
+  never read, stored or logged.
+- Each of the command's secrets of 8 bytes or more that it prints, as printed
+  or JSON-escaped (`\/` for `/`, `é` for `é`), is `[secret]` in what is
+  stored: the host masks the raw output, and the daemon masks every string of
+  the parsed page again (ids, titles, urls, versions, every string in
+  `fields`, `next_cursor`), because a JSON writer may have escaped a secret
+  in the raw bytes.
+
+**The page a command prints.** Standard output holds one JSON document and
+nothing else, in the shape of the contract's `SyncPage`:
+
+```json
+{"upserts":[{"id":"eff-7f3a","title":"checkout (t-12)","url":null,"updated_at":"2026-12-01T10:30:00Z","version":"active:2026-12-01T10:30:00Z","fields":{"area":"checkout","state":"active"}}],"deletes":[],"next_cursor":null,"done":true,"snapshot_complete":true}
+```
+
+- The members are exactly `upserts`, `deletes`, `done` and
+  `snapshot_complete`, and, optionally, `next_cursor` (a string, or `null`
+  or left out for none). Any other member, or a member of the wrong type,
+  refuses the page: `the page is not a JSON object with upserts, deletes,
+  done and snapshot_complete, an optional next_cursor, and no other member,
+  each member and each record of its type`. (A misspelt member would
+  otherwise be dropped without a word.)
+- An item is the contract's `Item`: `id`, `title`, `url`, `updated_at`,
+  `version` and `fields`, which is a JSON object. See [the contract](#the-contract).
+- **Every check a sync has** is made: the page's limits ([limits](#limits)),
+  no repeated id, the declared-field check of the resource's `[[resources.fields]]`,
+  and the rule that a page that is not `done` must not return the cursor it
+  was given (`the plugin did not advance its cursor`). A run reads at most 20
+  pages. A page that fails any check is **refused as a whole**: nothing of it
+  is stored, its cursor included, and the next run asks for the same page.
+- **Only exit status 0 is a page.** Any other exit, or an end by a signal, is
+  `the command failed (exit status N)` (`the command failed (no exit
+  status)`), and its output is not read. There is no exit that means
+  "refused" for a listing, and a command's reason on standard error is never
+  shown.
+- The other refusals, each a fixed sentence that quotes nothing the command
+  printed: `the command printed no page`, `the command's output is not UTF-8
+  text`, `the command's output is not JSON (line L, column C)`, `the page
+  breaks the contract: <what>` (for example `the page has more than 500
+  upserts`, `an id is repeated in the page`).
+- **A cursor that could not be given back is refused as the page arrives**:
+  a `next_cursor` that is empty, begins with `-`, or holds a NUL or a line
+  break is `the page's next_cursor could not be given back to the command`.
+  If it were stored it would be given back at every run and wedge the
+  resource.
+- **The command must accept any cursor it ever printed, and treat one it does
+  not know as none** (print the first page). A resource's binding is not part
+  of its fingerprint: changing its arguments keeps the stored cursor.
+
+**States.** A command that is not installed or older than its `min_version`
+makes the plugin `needs_setup`, naming the command, why (`not installed`,
+`older than the required version 0.5.0`) and the install hints, exactly as
+any plugin's command does (see **State** under [commands](#commands)): it is
+never a failed run and never a retry storm, and the plugin recovers on the
+next check once the command is installed or updated, with no restart. Any
+other failure (a failed exit, a time-out, too much output, a page that does
+not check, a secret that does not resolve) fails the run: the resource's
+`last_error` says why, its cursor is kept, and the run is tried again with
+the usual back-off (30 seconds, doubling, at most 30 minutes). For a command
+plugin the `last_error` of a record that does not fit its declared fields is
+the fixed `a record does not fit its declared fields`, which names no record.
+
+**What the log holds.** One line for a failed run, naming the plugin, the
+resource and a fixed reason, for example `a command plugin's sync failed`
+with the reason `the command did not finish in time`. Never a record's id or
+title, a page, the command's output, its arguments, its working folder, a
+secret or text from `secrets.toml`. A command's secret that it prints is
+`[secret]` in what is stored, as above.
+
+### The workbrokr plugin
+
+`workbrokr` is the built-in command plugin for the tool of the same name,
+whose command is `work`. It has one tool, **Work**, over two resources:
+`effort` (one worktree of one area of a project, from start to retire) and
+`lease` (a slot, a Storybook instance or a shared area an effort holds, with
+its ports and services; a lease's parent is its effort), and two actions,
+`finish` and `retire`, which run `work finish` and `work retire` in the
+effort's project folder. Each resource is listed by `work plugin sync
+<resource> [--cursor <cursor>]`.
+
+That subcommand is built in workbrokr's own repository: **workbrokr 0.5.0 or
+later has `work plugin sync`**, and the manifest's `min_version` is `0.5.0`.
+Its Install asks mise for `npm:@helmsmith/workbrokr@0.5`, so Install never
+puts in a release that would still read `older than the required version
+0.5.0`; and until a 0.5.0 release exists, the plugin reads `needs_setup` and
+its Install fails with mise's own sentence. It lists nothing until then.
+
+To start a test daemon that never finds a real `work`, give it every stand-in
+flag, `--work-bin <path>` among them: the flag names the file the command
+`work` is, as `--claude-bin` does for `claude`, and with
+`SMITHAGENTS_NO_PROGRAM_LOOKUP=1` the daemon looks `work` up nowhere else. A
+stand-in is a script that prints a page for `plugin sync effort` and
+`plugin sync lease` (`crates/server/tests/common/work_standin.rs` is one);
+with no such file the plugin reads `needs_setup` and the daemon runs nothing.
+
 ## Agent providers
 
 An agent provider is a built-in plugin that provides an agent program: the
@@ -3069,6 +3304,7 @@ planned.
 | --- | --- | --- |
 | `dylib` | A native library, loaded into the daemon's process through a stable ABI (`stabby`). | Built-in plugins only: the directory next to the daemon executable. Third-party code never runs natively in the daemon. |
 | `wasm` | A WebAssembly component (`wasm32-wasip2`), run in a sandbox (Wasmtime). | Built-in and installed plugins. This is the mode for third-party plugins. |
+| `command` | A plugin with no code: its resources are listed by commands. See [command plugins](#command-plugins). | Built-in plugins only, from the built-in folder. |
 | `process` | Reserved. Not built; a manifest that asks for it is refused. | Nobody yet. |
 | `in-process` | A plugin compiled into the daemon, registered from a manifest embedded in the binary. No directory can ask for it. | Built-in plugins inside the daemon, and tests. |
 
@@ -3093,8 +3329,8 @@ answering and other plugins are unaffected.
 
 - Embedded: compiled into the daemon: `feedback`, `claude-code`, `agy` and
   `codex`. They are listed before every plugin directory and start enabled.
-- Built-in: `<directory of the daemon executable>/plugins/<id>/`. Built-in
-  plugins start enabled.
+- Built-in: `<directory of the daemon executable>/plugins/<id>/`: `github`
+  and `workbrokr` today. Built-in plugins start enabled.
 - Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`; for
   the runtime on this computer of a Workspace other than the built-in one,
   it is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`).
@@ -3118,6 +3354,11 @@ writable by group or others. Also:
   loaded;
 - an installed plugin may not be `dylib`, and `process` and `in-process` are
   refused for every plugin directory;
+- an installed plugin may not use host `command`: `an installed plugin cannot
+  be fulfilled by commands` ([command plugins](#command-plugins)). A command
+  plugin has no entry file, so its `plugin.toml` is checked where an entry
+  file is for the others (a regular file, owned and not writable as the
+  rules above say), and checked again just before loading;
 - an installed plugin may not declare `[provides.agent]`: `plugin.toml is
   not valid here: an installed plugin cannot provide agent programs until
   approving a third party's commands is built`;
@@ -3857,8 +4098,8 @@ crates and writes `<out>/<id>/plugin.toml` beside the entry file, the layout
 the daemon discovers. Without `--out` the directory is
 `target/<debug|release>/plugins`, the one the daemon binary of the same profile
 reads (`target/debug/smithagentsd` reads `target/debug/plugins`). Without
-`--fixtures` only the shipped plugins are packed (today: `github`); with it,
-the test fixtures too.
+`--fixtures` only the shipped plugins are packed (today: `github` and
+`workbrokr`); with it, the test fixtures too.
 
 Details:
 
@@ -3870,6 +4111,13 @@ Details:
   whatever the source `plugin.toml` says, and checks the result with the
   manifest parser. That is why `plugins/github/plugin.toml` names the macOS
   file: it is the source form, and the packed form says what is on disk.
+- A [command plugin](#command-plugins)'s pack copies its manifest and builds
+  nothing: `workbrokr`'s folder holds `plugin.toml` alone (and its icon
+  files, if it names any), with no entry file. Its source `plugin.toml` is its
+  own (`plugin <id> has no code, so its manifest must be its own plugin.toml`
+  otherwise) and names no entry: one that does is refused with `plugin <id>:
+  the packed manifest is invalid: a plugin whose host is command has no entry
+  file`.
 - The icon files a manifest names are copied from the plugin's crate
   directory to the same path beside the entry file, with the entry file's
   mode. A named file that does not exist fails the pack.
@@ -3946,6 +4194,10 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Title | 512 characters |
 | Item id, cursor, `url`, `version` | 4 KiB each |
 | Pages per run | 20 |
+| A command plugin's page: its output read | 5 MiB |
+| A resource's command: `timeout_secs` | 1 to 300 seconds (60 when left out), for each page |
+| A resource's command: arguments (each member of a group counts as one); one word or group member | 64; 1 to 512 characters |
+| A resource's command line, as it runs | 256 KiB |
 | Settings body | 64 KiB |
 | Manifest file | 256 KiB |
 | Wasm component file | 64 MiB |
@@ -4005,6 +4257,12 @@ A page over a limit, with a duplicate id, an empty id, `fields` that is not an
 object, a bad `url`, or a value that does not fit its declared field is
 refused as a whole and the run fails.
 
+A command's `timeout_secs` is per page, and a run reads at most 20 pages, so
+one command plugin's sync may hold one of the manager's four slots (the
+calls into plugins at one time) for up to 20 times that: 100 minutes at 300
+seconds. There is no cap on the whole run. A listing that needs longer than
+`timeout_secs` for one page should page by cursor.
+
 ## Not built yet
 
 Be aware before relying on these; they do not exist today.
@@ -4030,8 +4288,9 @@ Be aware before relying on these; they do not exist today.
 - Agents proposing actions, a monitor's follow-up, and the provider role
   (the daemon running a plugin's local action at an agent's event): a
   run names who proposed it, so each can come later, and none is built.
-- Command-bound resources (`host = "command"`): records listed by running a
-  command rather than by the plugin's code.
+- `work plugin sync` itself, which is a change in workbrokr's own
+  repository: until a release that has it (0.5.0 or later) is installed, the
+  `workbrokr` plugin lists nothing ([the workbrokr plugin](#the-workbrokr-plugin)).
 - Monitors and alerts over a filter, and records of one shape across every
   plugin (`GET /v1/records?shape=`).
 - The Workspace's overrides of the vocabulary (a field, a role or a
