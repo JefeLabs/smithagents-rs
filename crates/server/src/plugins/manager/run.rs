@@ -272,6 +272,11 @@ async fn fetch(
                 }
             }
         };
+        // The command (up to 300 s) may have outlasted the owner's turning
+        // the plugin off or changing its settings: that page is not stored.
+        if interrupted(inner, plugin, call.generation) {
+            return End::Interrupted;
+        }
         if !page.done && page.next_cursor == cursor {
             return End::NoProgress;
         }

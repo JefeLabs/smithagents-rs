@@ -31,6 +31,7 @@ printf '%s\n' "$@" > "$D/out/args"
 pwd -P > "$D/out/cwd"
 env | grep '^SMITHAGENTS_' > "$D/out/smith" || true
 printf '%s' "$WORK_TOKEN" > "$D/out/token"
+while [ -e "$D/hold" ]; do sleep 0.02; done
 kind="$3"; cursor=first; [ "$4" = "--cursor" ] && cursor="$5"
 case "$kind" in
   fail) exit 1 ;;
@@ -87,6 +88,17 @@ impl StandIn {
     pub fn page(&self, kind: &str, cursor: Option<&str>, json: &str) {
         let name = format!("{kind}.{}.json", cursor.unwrap_or("first"));
         std::fs::write(self.root().join("pages").join(name), json).unwrap();
+    }
+
+    /// Holds every listing open, after it noted its run, until
+    /// [`Self::release`].
+    pub fn hold(&self) {
+        std::fs::write(self.root().join("hold"), "").unwrap();
+    }
+
+    /// Lets the held listings print their pages.
+    pub fn release(&self) {
+        std::fs::remove_file(self.root().join("hold")).unwrap();
     }
 
     /// What `--version` says from now on.

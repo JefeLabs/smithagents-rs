@@ -16,6 +16,7 @@ mod work_standin;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use smithagents_core::plugin::{PluginState, ResourceItem};
@@ -467,6 +468,29 @@ async fn a_record_that_does_not_fit_its_declared_field_refuses_the_whole_page() 
             .is_empty(),
         "{log}"
     );
+}
+
+#[tokio::test]
+async fn a_page_read_for_a_plugin_disabled_while_its_command_ran_is_not_stored() {
+    let w = efforts().await;
+    w.stand_in.page(
+        "effort",
+        None,
+        &page(&[item("e1", "checkout", "active")], None, true, true),
+    );
+    w.stand_in.hold();
+    let turn_off = async {
+        // The command has started and is held open: the owner turns the
+        // plugin off, then the command goes on and prints its page.
+        while w.stand_in.runs() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        w.manager.set_enabled("efforts", false).await.unwrap();
+        w.stand_in.release();
+    };
+    tokio::join!(w.sync("effort"), turn_off);
+    assert_eq!(w.item_count("effort").await, 0);
+    assert!(w.stored("effort").await.is_empty());
 }
 
 #[tokio::test]
