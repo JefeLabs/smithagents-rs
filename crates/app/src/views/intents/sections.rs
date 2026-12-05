@@ -52,7 +52,7 @@ use smithagents_core::intent::{
 
 use super::{Busy, IntentsPane, Paint, CARD_SLUG_ID};
 use crate::intent_vm::{
-    answer_text, dependency_vm, section_items, section_vm, SectionKind, SectionVm,
+    answer_text, dependency_vm_for, section_items, section_vm, SectionKind, SectionVm,
 };
 
 /// Element id of a decided question's answer ("→ Yes"), inside its card
@@ -380,11 +380,11 @@ impl IntentsPane {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let qid = question.id;
-        let busy = self.busy.is_some();
+        let busy = self.busy().is_some();
         let pressed = self
             .pressed_answer
             .as_ref()
-            .filter(|_| self.busy == Some(Busy::Question(qid)));
+            .filter(|_| self.busy() == Some(Busy::Question(qid)));
         let button = |id: ElementId, label: String, answer: AnswerInput| {
             let loading = pressed == Some(&answer);
             Button::new(id)
@@ -430,7 +430,7 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         tracing::debug!(%intent, %question, ?answer, "answering a question");
@@ -549,7 +549,10 @@ impl IntentsPane {
         paint: &Paint,
         cx: &Context<Self>,
     ) -> (String, AnyElement) {
-        let vm = dependency_vm(self.state.read(cx).model(), item);
+        let target = item
+            .intent_ref
+            .and_then(|id| self.services.intents.read(cx).intent(id));
+        let vm = dependency_vm_for(target, item);
         let name = match &vm.slug {
             Some(slug) => format!("{slug}: {}", vm.title),
             None => vm.title.clone(),
@@ -582,7 +585,7 @@ impl IntentsPane {
     /// The input that edits `item`'s text: Enter saves, Escape cancels. It
     /// shows the spinner while the edit is on its way.
     fn item_editor(&self, item: ItemId, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
-        let saving = self.busy == Some(Busy::Item(item));
+        let saving = self.busy() == Some(Busy::Item(item));
         let muted = paint.muted_foreground;
         // The input passes Escape on; it ends here.
         div()
@@ -611,11 +614,11 @@ impl IntentsPane {
     ) -> impl IntoElement {
         let fixed = item.fixed;
         let item = item.id;
-        let busy = self.busy.is_some();
+        let busy = self.busy().is_some();
         let pressed = self
             .pressed_review
             .as_ref()
-            .filter(|_| self.busy == Some(Busy::Item(item)));
+            .filter(|_| self.busy() == Some(Busy::Item(item)));
         let button = |id: ElementId, label: &'static str, action: ReviewAction| {
             let loading = pressed == Some(&action);
             Button::new(id)
@@ -666,7 +669,7 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         // Sent from the item input (an edit, or its unchanged text).
@@ -704,13 +707,13 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         let text = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(intent)
             .filter(|open| reviewable(open))
             .and_then(|open| {
@@ -739,7 +742,7 @@ impl IntentsPane {
         let Some(edit) = self.item_edit else {
             return;
         };
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         let text = self.item_input.read(cx).value().trim().to_owned();
@@ -748,9 +751,9 @@ impl IntentsPane {
             return;
         }
         let unchanged = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(edit.intent)
             .and_then(|intent| {
                 section_items(&intent.content, edit.kind)
@@ -787,9 +790,9 @@ impl IntentsPane {
             return;
         };
         let editable = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(edit.intent)
             .is_some_and(|intent| {
                 reviewable(intent)

@@ -20,7 +20,7 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window,
 };
 
-use crate::shell_state::ShellState;
+use crate::shell_state::ShellServices;
 use crate::tools_vm::Placement;
 use crate::views::tool_view::{prune_views, ToolView, ToolViewEvent};
 
@@ -42,19 +42,27 @@ impl Render for BottomPaneResize {
 /// The bottom pane's tool views, by tool id. A view's
 /// [`ToolViewEvent::Close`] is emitted as the pane's own.
 pub(crate) struct BottomPane {
-    state: Entity<ShellState>,
+    services: ShellServices,
     views: HashMap<String, (Entity<ToolView>, Subscription)>,
-    /// Drops the views of the tools no longer listed here; made with the
-    /// first view.
-    prune: Option<Subscription>,
+    /// Drops the views of the tools no longer listed here.
+    _prune: Subscription,
 }
 
 impl BottomPane {
-    pub(crate) fn new(state: Entity<ShellState>) -> Self {
+    pub(crate) fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+        let prune = cx.observe(&services.plugins, |pane, plugins, cx| {
+            prune_views(
+                &mut pane.views,
+                |(view, _)| view,
+                Placement::Bottom,
+                &plugins,
+                cx,
+            );
+        });
         Self {
-            state,
+            services,
             views: HashMap::new(),
-            prune: None,
+            _prune: prune,
         }
     }
 
@@ -69,19 +77,9 @@ impl BottomPane {
         if let Some((view, _)) = self.views.get(id) {
             return view.clone();
         }
-        if self.prune.is_none() {
-            self.prune = Some(cx.observe(&self.state, |pane, state, cx| {
-                prune_views(
-                    &mut pane.views,
-                    |(view, _)| view,
-                    Placement::Bottom,
-                    &state,
-                    cx,
-                );
-            }));
-        }
-        let state = self.state.clone();
-        let view = cx.new(|cx| ToolView::new(state, id.to_owned(), Placement::Bottom, window, cx));
+        let services = self.services.clone();
+        let view =
+            cx.new(|cx| ToolView::new(services, id.to_owned(), Placement::Bottom, window, cx));
         let close = cx.subscribe(&view, |_, _, event: &ToolViewEvent, cx| cx.emit(*event));
         self.views.insert(id.to_owned(), (view.clone(), close));
         view

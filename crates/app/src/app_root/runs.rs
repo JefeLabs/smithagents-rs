@@ -100,7 +100,10 @@
 //! kind, the step that failed and that fixed text.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use futures::future::Either;
 
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
 use smithagents_client::remote::{
@@ -108,7 +111,7 @@ use smithagents_client::remote::{
     RemoteError, Step, StepNote, Tool, Unanswered,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{say_lasting, AppRoot, NOT_LISTED_TEXT, RUNTIME_NOT_LISTED_TEXT};
 use crate::app_lock::LockState;
@@ -122,7 +125,7 @@ use crate::install_vm::{
 use crate::link::{logged_remote_error, LinkFailure};
 use crate::model::Connection;
 use crate::remote_runner::{CancelCopy, CopyCanceller};
-use crate::shell_state::ShellState;
+use crate::shell_state::ConnectionState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
 use crate::workspace_vm::{remote_failure_text, runtime_shown_name};
@@ -271,11 +274,58 @@ struct Held {
     runtime: RuntimeId,
 }
 
-/// What a run's work tells GPUI's foreground.
-enum StepsNews {
-    Told(InstallEvent),
-    /// How it ended; the last thing told.
-    Done(Box<Result<DaemonInfo, (Step, RemoteError)>>),
+/// Non-blocking sender used by `RemoteRunner`'s Tokio worker to forward
+/// finite lifecycle events on a bounded `mpsc` channel, high-frequency
+/// byte-copy progress on a coalescing `watch` channel, and the terminal
+/// outcome losslessly on a dedicated `oneshot`.
+#[derive(Clone)]
+pub struct InstallEventSender {
+    lifecycle: mpsc::Sender<InstallEvent>,
+    progress: watch::Sender<Option<(u64, u64)>>,
+    done: Arc<Mutex<Option<oneshot::Sender<Result<DaemonInfo, (Step, RemoteError)>>>>>,
+}
+
+impl InstallEventSender {
+    pub fn send_event(&self, event: InstallEvent) {
+        match event {
+            InstallEvent::Progress { done, total } => {
+                let _ = self.progress.send_replace(Some((done, total)));
+            }
+            other => {
+                if let Err(err) = self.lifecycle.try_send(other) {
+                    tracing::warn!("install lifecycle channel full or closed: {err}");
+                }
+            }
+        }
+    }
+
+    pub fn send_done(&self, result: Result<DaemonInfo, (Step, RemoteError)>) {
+        let tx = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+pub fn install_channels() -> (
+    InstallEventSender,
+    mpsc::Receiver<InstallEvent>,
+    watch::Receiver<Option<(u64, u64)>>,
+    oneshot::Receiver<Result<DaemonInfo, (Step, RemoteError)>>,
+) {
+    let (lifecycle_tx, lifecycle_rx) = mpsc::channel(64);
+    let (progress_tx, progress_rx) = watch::channel(None);
+    let (done_tx, done_rx) = oneshot::channel();
+    (
+        InstallEventSender {
+            lifecycle: lifecycle_tx,
+            progress: progress_tx,
+            done: Arc::new(Mutex::new(Some(done_tx))),
+        },
+        lifecycle_rx,
+        progress_rx,
+        done_rx,
+    )
 }
 
 /// The check under way.
@@ -300,12 +350,94 @@ struct Checked {
     listed: Option<(WorkspaceId, RuntimeId)>,
 }
 
-/// What a check's work tells GPUI's foreground.
-enum CheckNews {
-    /// SSH got through: the machine's first call answered.
-    Connected,
-    /// What the check read, or why it could not.
-    Done(Box<Result<MachineCheck, RemoteError>>),
+/// Non-blocking sender for "Check the machine" progress and lossless terminal
+/// result delivery.
+#[derive(Clone)]
+pub struct CheckEventSender {
+    connected: mpsc::Sender<()>,
+    done: Arc<Mutex<Option<oneshot::Sender<Result<MachineCheck, RemoteError>>>>>,
+}
+
+impl CheckEventSender {
+    pub fn send_connected(&self) {
+        if let Err(err) = self.connected.try_send(()) {
+            tracing::warn!("check connected channel full or closed: {err}");
+        }
+    }
+
+    pub fn send_done(&self, result: Result<MachineCheck, RemoteError>) {
+        let tx = self.done.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+pub fn check_channels() -> (
+    CheckEventSender,
+    mpsc::Receiver<()>,
+    oneshot::Receiver<Result<MachineCheck, RemoteError>>,
+) {
+    let (connected_tx, connected_rx) = mpsc::channel(4);
+    let (done_tx, done_rx) = oneshot::channel();
+    (
+        CheckEventSender {
+            connected: connected_tx,
+            done: Arc::new(Mutex::new(Some(done_tx))),
+        },
+        connected_rx,
+        done_rx,
+    )
+}
+
+/// Drains bounded check-connected notifications and awaits the lossless
+/// terminal `oneshot` result, draining any buffered connected signals before
+/// returning.
+pub async fn drain_check_events(
+    mut connected_rx: mpsc::Receiver<()>,
+    mut done_rx: oneshot::Receiver<Result<MachineCheck, RemoteError>>,
+    mut on_connected: impl FnMut() -> bool,
+) -> Option<Result<MachineCheck, RemoteError>> {
+    let mut connected_open = true;
+    loop {
+        if connected_open {
+            enum Pick {
+                Done(Option<Result<MachineCheck, RemoteError>>),
+                Connected(Option<()>),
+            }
+            let pick = {
+                let done_fut = &mut done_rx;
+                let conn_fut = std::pin::pin!(connected_rx.recv());
+                match futures::future::select(done_fut, conn_fut).await {
+                    Either::Left((res, _)) => Pick::Done(res.ok()),
+                    Either::Right((msg, _)) => Pick::Connected(msg),
+                }
+            };
+            match pick {
+                Pick::Done(res) => {
+                    let mut saw_connected = false;
+                    while connected_rx.try_recv().is_ok() {
+                        saw_connected = true;
+                    }
+                    if saw_connected && !on_connected() {
+                        return None;
+                    }
+                    return res;
+                }
+                Pick::Connected(Some(())) => {
+                    while connected_rx.try_recv().is_ok() {}
+                    if !on_connected() {
+                        return None;
+                    }
+                }
+                Pick::Connected(None) => {
+                    connected_open = false;
+                }
+            }
+        } else {
+            return done_rx.await.ok();
+        }
+    }
 }
 
 impl AppRoot {
@@ -355,36 +487,33 @@ impl AppRoot {
         }
         let since = cx.background_executor().now();
         let remote = (self.remote.remotes)(&of.ssh);
-        let (tell, mut news) = mpsc::unbounded_channel();
+        let (sender, connected_rx, done_rx) = check_channels();
         let work = async move {
             let connected = {
-                let tell = tell.clone();
-                move || {
-                    let _ = tell.send(CheckNews::Connected);
-                }
+                let sender = sender.clone();
+                move || sender.send_connected()
             };
             let result = remote.check_machine(&connected).await;
-            let _ = tell.send(CheckNews::Done(Box::new(result)));
+            sender.send_done(result);
         };
         // Not awaited: the news say how it ends.
         drop(runner.run(Box::pin(work)));
         let news = cx.spawn_in(window, async move |root, cx| {
-            let mut done = None;
-            while let Some(told) = news.recv().await {
-                match told {
-                    CheckNews::Connected => {
-                        if root
-                            .update(cx, |root, cx| root.check_connected(cx))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    CheckNews::Done(result) => {
-                        done = Some(*result);
-                        break;
-                    }
+            let mut aborted = false;
+            let done = drain_check_events(connected_rx, done_rx, || {
+                if root
+                    .update(cx, |root, cx| root.check_connected(cx))
+                    .is_err()
+                {
+                    aborted = true;
+                    false
+                } else {
+                    true
                 }
+            })
+            .await;
+            if aborted {
+                return;
             }
             // `None`: the work ended without an answer.
             let _ = root.update(cx, |root, cx| root.check_ended(done, cx));
@@ -925,68 +1054,95 @@ impl AppRoot {
         let holds = self.open_reaches(&context.ssh);
         let vm = steps_vm(kind, &context.name, holds);
 
-        // Held before the work exists: no link of this window asks that
-        // machine or starts a daemon there from here on.
-        if holds {
+        // Held before the work starts: wait asynchronously off the UI thread
+        // for any active link thread to stop (preserving invariant S1).
+        let join_link = if holds {
             tracing::info!(workspace = %self.open_id, "holding the open Workspace's link off");
-            let state = self.shell.read(cx).state().clone();
+            let services = self.shell.read(cx).services().clone();
             let note = held_text(&vm.title);
-            state.update(cx, |state, cx| state.hold_link_off(note, cx));
+            let task = services
+                .connection
+                .update(cx, |conn, cx| conn.hold_link_off(note, &services, cx));
             self.runs.held = Some(Held {
                 open: self.open_id.clone(),
                 workspace: workspace.clone(),
                 runtime: runtime.clone(),
             });
-        }
+            task
+        } else {
+            None
+        };
 
         // The run's remote, whose copy Cancel can end; every other call is
         // the factory's remote's, untouched.
         let (remote, canceller) = CancelCopy::new((self.remote.remotes)(&context.ssh));
         let (bundles, expected) = (context.bundles.clone(), context.expected.clone());
-        let (tell, mut news) = mpsc::unbounded_channel();
+        let (sender, news, progress_rx, done_rx) = install_channels();
         let work = async move {
             let events = {
-                let tell = tell.clone();
+                let sender = sender.clone();
                 move |event: InstallEvent| {
-                    let _ = tell.send(StepsNews::Told(event));
+                    sender.send_event(event);
                 }
             };
             let result =
                 run_install(remote.as_ref(), kind, &bundles, &expected, asked, &events).await;
-            let _ = tell.send(StepsNews::Done(Box::new(result)));
+            sender.send_done(result);
         };
-        // Not awaited: the news say how it ends.
-        drop(runner.run(Box::pin(work)));
-        let news = cx.spawn_in(window, async move |root, cx| {
-            let mut done = None;
-            while let Some(first) = news.recv().await {
-                // What has arrived together is applied together, in order,
-                // before the page draws again.
-                let mut told = Vec::new();
-                let mut next = Some(first);
-                while let Some(one) = next {
-                    match one {
-                        StepsNews::Told(event) => told.push(event),
-                        StepsNews::Done(result) => done = Some(*result),
-                    }
-                    next = match done {
-                        Some(_) => None,
-                        None => news.try_recv().ok(),
-                    };
-                }
-                if root
-                    .update(cx, |root, cx| root.steps_told(&told, cx))
-                    .is_err()
-                {
-                    return;
-                }
-                if done.is_some() {
-                    break;
-                }
-            }
-            // `None`: the work ended without an answer.
-            let _ = root.update_in(cx, |root, window, cx| root.steps_ended(done, window, cx));
-        });
+        if join_link.is_none() {
+            // Immediate start when no active link thread needs joining.
+            drop(runner.run(Box::pin(work)));
+            let news = spawn_steps_receiver(None, None, news, progress_rx, done_rx, window, cx);
+            return self.finish_start_steps(
+                workspace.clone(),
+                runtime.clone(),
+                kind,
+                context,
+                vm,
+                said,
+                canceller,
+                holds,
+                news,
+                cx,
+            );
+        }
+        let news = spawn_steps_receiver(
+            join_link,
+            Some(Box::pin(work)),
+            news,
+            progress_rx,
+            done_rx,
+            window,
+            cx,
+        );
+        self.finish_start_steps(
+            workspace.clone(),
+            runtime.clone(),
+            kind,
+            context,
+            vm,
+            said,
+            canceller,
+            holds,
+            news,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_start_steps(
+        &mut self,
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        kind: InstallKind,
+        context: StepsContext,
+        vm: StepsVm,
+        said: QuestionContext,
+        canceller: CopyCanceller,
+        connect: bool,
+        news: Task<()>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let page = self.page.downgrade();
         let ticks = cx.spawn(async move |_, cx| loop {
             cx.background_executor().timer(TICK).await;
@@ -996,14 +1152,14 @@ impl AppRoot {
         });
         self.runs.shown = Some((workspace.clone(), runtime.clone(), kind));
         self.runs.steps = Some(Stepping {
-            workspace: workspace.clone(),
-            runtime: runtime.clone(),
+            workspace,
+            runtime,
             kind,
             context,
             vm: vm.clone(),
             said,
             canceller,
-            connect: holds,
+            connect,
             claude_found: false,
             _news: news,
             _ticks: ticks,
@@ -1183,8 +1339,10 @@ impl AppRoot {
     fn follow(&mut self, vm: StepsVm, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id,
             "the steps' Connect row follows the Workspace opened again");
-        let state = self.shell.read(cx).state().clone();
-        let watch = cx.observe(&state, |root, state, cx| root.connect_changed(&state, cx));
+        let connection = self.shell.read(cx).services().connection.clone();
+        let watch = cx.observe(&connection, |root, connection, cx| {
+            root.connect_changed(&connection, cx)
+        });
         let page = self.page.downgrade();
         let ticks = cx.spawn(async move |_, cx| loop {
             cx.background_executor().timer(TICK).await;
@@ -1197,17 +1355,17 @@ impl AppRoot {
             _watch: watch,
             _ticks: ticks,
         });
-        self.connect_changed(&state, cx);
+        self.connect_changed(&connection, cx);
     }
 
-    /// The followed shell's state changed (or is read for the first time):
+    /// The followed shell's connection changed (or is read for the first time):
     /// the "Connect" row says how it stands now, and the page shows it when
     /// it reads otherwise than before.
-    fn connect_changed(&mut self, state: &Entity<ShellState>, cx: &mut Context<Self>) {
+    fn connect_changed(&mut self, connection: &Entity<ConnectionState>, cx: &mut Context<Self>) {
         let Some(following) = self.runs.following.as_mut() else {
             return;
         };
-        let (connect, last) = connect_state(state.read(cx));
+        let (connect, last) = connect_state(connection.read(cx));
         let before = following.vm.clone();
         following
             .vm
@@ -1352,7 +1510,7 @@ impl AppRoot {
         }
         let since = cx.background_executor().now();
         let remote = (self.remote.remotes)(&of.ssh);
-        let (tell, mut news) = mpsc::unbounded_channel();
+        let (tell, news) = oneshot::channel();
         let work = async move {
             let result = remote.log().await;
             let _ = tell.send(Box::new(result));
@@ -1361,7 +1519,7 @@ impl AppRoot {
         drop(runner.run(Box::pin(work)));
         let news = cx.spawn_in(window, async move |root, cx| {
             // `None`: the work ended without an answer.
-            let done = news.recv().await.map(|result| *result);
+            let done = news.await.ok().map(|result| *result);
             let _ = root.update(cx, |root, cx| root.log_ended(done, cx));
         });
         let page = self.page.downgrade();
@@ -1563,9 +1721,9 @@ impl AppRoot {
 /// say two things. Of a stop's sentence the row takes its first line that
 /// is not empty only, its headline ([`stop_headline`]): a row's text, and
 /// its accessible name, hold no line break.
-fn connect_state(state: &ShellState) -> (ConnectState, bool) {
-    if state.model().connection() == Connection::Connected {
-        let path = state.model().data_path().cloned();
+fn connect_state(state: &ConnectionState) -> (ConnectState, bool) {
+    if state.connection() == Connection::Connected {
+        let path = state.data_path().cloned();
         return (ConnectState::Connected(path), true);
     }
     match state.current_link_error() {
@@ -1638,5 +1796,263 @@ fn said(listed: Option<&(WorkspaceId, RuntimeId)>, what: &str) {
             tracing::info!(workspace = %workspace, runtime = %runtime, "{what}")
         }
         None => tracing::info!("{what}, from the New form"),
+    }
+}
+
+fn spawn_steps_receiver(
+    join_link: Option<Task<()>>,
+    pending_work: Option<futures::future::BoxFuture<'static, ()>>,
+    news: mpsc::Receiver<InstallEvent>,
+    progress_rx: watch::Receiver<Option<(u64, u64)>>,
+    done_rx: oneshot::Receiver<Result<DaemonInfo, (Step, RemoteError)>>,
+    window: &mut Window,
+    cx: &mut Context<AppRoot>,
+) -> Task<()> {
+    cx.spawn_in(window, async move |root, cx| {
+        if let Some(join_task) = join_link {
+            join_task.await;
+        }
+        if let Some(work) = pending_work {
+            let launched = root
+                .update(cx, |root, _| {
+                    if let Some(runner) = root.runner.as_ref() {
+                        drop(runner.run(work));
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !launched {
+                return;
+            }
+        }
+        let mut aborted = false;
+        let done = drain_install_events(news, progress_rx, done_rx, |told| {
+            if root
+                .update(cx, |root, cx| root.steps_told(told, cx))
+                .is_err()
+            {
+                aborted = true;
+                false
+            } else {
+                true
+            }
+        })
+        .await;
+        if aborted {
+            return;
+        }
+        let _ = root.update_in(cx, |root, window, cx| root.steps_ended(done, window, cx));
+    })
+}
+
+/// Drains bounded lifecycle events and coalesced byte-copy progress until the
+/// lossless terminal `oneshot` result (or channel close) arrives.
+pub async fn drain_install_events(
+    mut news: mpsc::Receiver<InstallEvent>,
+    mut progress_rx: watch::Receiver<Option<(u64, u64)>>,
+    mut done_rx: oneshot::Receiver<Result<DaemonInfo, (Step, RemoteError)>>,
+    mut on_told: impl FnMut(&[InstallEvent]) -> bool,
+) -> Option<Result<DaemonInfo, (Step, RemoteError)>> {
+    let mut news_open = true;
+    let mut watch_open = true;
+    let mut last_progress: Option<(u64, u64)> = None;
+    let mut collect_latest_progress =
+        |rx: &mut watch::Receiver<Option<(u64, u64)>>, out: &mut Vec<InstallEvent>| {
+            let latest = *rx.borrow_and_update();
+            if latest != last_progress {
+                last_progress = latest;
+                if let Some((d, total)) = latest {
+                    out.push(InstallEvent::Progress { done: d, total });
+                }
+            }
+        };
+    loop {
+        enum Pick {
+            Done(Option<Result<DaemonInfo, (Step, RemoteError)>>),
+            Lifecycle(Option<InstallEvent>),
+            Progress(bool),
+        }
+        let pick = {
+            let done_fut = &mut done_rx;
+            match (news_open, watch_open) {
+                (true, true) => {
+                    let recv_fut = std::pin::pin!(news.recv());
+                    let prog_fut = std::pin::pin!(progress_rx.changed());
+                    let io_fut = std::pin::pin!(futures::future::select(recv_fut, prog_fut));
+                    match futures::future::select(done_fut, io_fut).await {
+                        Either::Left((res, _)) => Pick::Done(res.ok()),
+                        Either::Right((Either::Left((msg, _)), _)) => Pick::Lifecycle(msg),
+                        Either::Right((Either::Right((res, _)), _)) => Pick::Progress(res.is_ok()),
+                    }
+                }
+                (true, false) => {
+                    let recv_fut = std::pin::pin!(news.recv());
+                    match futures::future::select(done_fut, recv_fut).await {
+                        Either::Left((res, _)) => Pick::Done(res.ok()),
+                        Either::Right((msg, _)) => Pick::Lifecycle(msg),
+                    }
+                }
+                (false, true) => {
+                    let prog_fut = std::pin::pin!(progress_rx.changed());
+                    match futures::future::select(done_fut, prog_fut).await {
+                        Either::Left((res, _)) => Pick::Done(res.ok()),
+                        Either::Right((res, _)) => Pick::Progress(res.is_ok()),
+                    }
+                }
+                (false, false) => Pick::Done(done_fut.await.ok()),
+            }
+        };
+        let mut told = Vec::new();
+        match pick {
+            Pick::Done(res) => {
+                while let Ok(event) = news.try_recv() {
+                    told.push(event);
+                }
+                collect_latest_progress(&mut progress_rx, &mut told);
+                if !told.is_empty() && !on_told(&told) {
+                    return None;
+                }
+                return res;
+            }
+            Pick::Progress(true) => {
+                collect_latest_progress(&mut progress_rx, &mut told);
+            }
+            Pick::Progress(false) => {
+                watch_open = false;
+                collect_latest_progress(&mut progress_rx, &mut told);
+            }
+            Pick::Lifecycle(None) => {
+                news_open = false;
+                collect_latest_progress(&mut progress_rx, &mut told);
+            }
+            Pick::Lifecycle(Some(first)) => {
+                told.push(first);
+                while let Ok(event) = news.try_recv() {
+                    told.push(event);
+                }
+                collect_latest_progress(&mut progress_rx, &mut told);
+            }
+        }
+        if !told.is_empty() && !on_told(&told) {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+    use smithagents_core::daemon::DaemonToken;
+
+    use super::*;
+    use crate::remote_runner::RemoteRunner;
+
+    #[test]
+    fn bounded_progress_channel_coalesces_10000_updates_without_stall() {
+        let runner = RemoteRunner::start().expect("remote runner started");
+        let (sender, news, progress_rx, done_rx) = install_channels();
+        let sender_task = runner.run(Box::pin(async move {
+            sender.send_event(InstallEvent::Running(Step::Copy));
+            for i in 1..=10_000u64 {
+                sender.send_event(InstallEvent::Progress {
+                    done: i,
+                    total: 10_000,
+                });
+            }
+            sender.send_done(Ok(DaemonInfo {
+                pid: 4242,
+                port: 7443,
+                token: DaemonToken::from("test-token"),
+                version: smithagents_core::VERSION.to_owned(),
+                tls: None,
+            }));
+        }));
+        // Producer finishes immediately even though receiver has not drained yet.
+        assert_eq!(block_on(sender_task), Some(()));
+
+        let mut received = Vec::new();
+        let done = block_on(drain_install_events(news, progress_rx, done_rx, |events| {
+            received.extend_from_slice(events);
+            true
+        }));
+        assert!(matches!(done, Some(Ok(info)) if info.pid == 4242));
+        assert!(received
+            .iter()
+            .any(|ev| matches!(ev, InstallEvent::Running(Step::Copy))));
+        let progress_events: Vec<(u64, u64)> = received
+            .iter()
+            .filter_map(|ev| match ev {
+                InstallEvent::Progress { done, total } => Some((*done, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress_events, vec![(10_000, 10_000)]);
+    }
+
+    #[test]
+    fn install_terminal_done_delivered_when_lifecycle_channel_full() {
+        let (sender, news, progress_rx, done_rx) = install_channels();
+        // Saturate the bounded lifecycle channel (capacity 64) and overflow it.
+        for _ in 0..80 {
+            sender.send_event(InstallEvent::Running(Step::Copy));
+        }
+        sender.send_event(InstallEvent::Progress {
+            done: 512,
+            total: 1024,
+        });
+        sender.send_done(Ok(DaemonInfo {
+            pid: 9001,
+            port: 8443,
+            token: DaemonToken::from("full-channel-token"),
+            version: smithagents_core::VERSION.to_owned(),
+            tls: None,
+        }));
+
+        let mut received = Vec::new();
+        let done = block_on(drain_install_events(news, progress_rx, done_rx, |events| {
+            received.extend_from_slice(events);
+            true
+        }));
+        assert!(matches!(done, Some(Ok(info)) if info.pid == 9001));
+        assert_eq!(
+            received
+                .iter()
+                .filter(|ev| matches!(ev, InstallEvent::Running(Step::Copy)))
+                .count(),
+            64
+        );
+        assert!(received.iter().any(|ev| matches!(
+            ev,
+            InstallEvent::Progress {
+                done: 512,
+                total: 1024
+            }
+        )));
+    }
+
+    #[test]
+    fn check_terminal_done_delivered_when_channel_full() {
+        let (sender, connected_rx, done_rx) = check_channels();
+        // Saturate the bounded check-connected channel (capacity 4) and overflow it.
+        for _ in 0..16 {
+            sender.send_connected();
+        }
+        sender.send_done(Err(RemoteError::SshFailed {
+            last_line: "terminal check result".to_owned(),
+        }));
+
+        let mut connected_calls = 0usize;
+        let done = block_on(drain_check_events(connected_rx, done_rx, || {
+            connected_calls += 1;
+            true
+        }));
+        assert!(matches!(
+            done,
+            Some(Err(RemoteError::SshFailed { ref last_line }))
+                if last_line == "terminal check result"
+        ));
+        assert!(connected_calls >= 1);
     }
 }

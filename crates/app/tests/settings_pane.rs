@@ -288,6 +288,7 @@ fn light_native() -> NativeTheme {
     ThemeSet::embedded()
         .native(&theme_state(Appearance::Light).theme)
         .unwrap()
+        .unwrap()
 }
 
 fn theme(cx: &mut TestAppContext, state: &Entity<ShellState>) -> String {

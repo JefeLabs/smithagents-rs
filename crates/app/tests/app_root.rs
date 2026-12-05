@@ -5718,24 +5718,37 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     assert_eq!(alive(&remotes), 1);
 
     // Away to the other Workspace, whose runtime is on that machine: the old
-    // shell's link, its relay and its thread went before the next shell was
-    // asked for.
+    // shell's link teardown detaches off the UI thread while the new shell
+    // opens cleanly, and finishes dropping the old remote + relay port in the
+    // background.
     open_workspace(cx, window, &root, &near);
     assert_eq!(open_id(cx, &root), near);
-    assert_eq!(
-        at_each_build.borrow()[1],
-        (0, Some(true)),
-        "the first link and its relay's port were gone before the next shell"
+    assert_eq!(at_each_build.borrow()[0], (0, None));
+    assert!(
+        at_each_build.borrow()[1].0 <= 1,
+        "at most the stopped link's background teardown remained: {:?}",
+        *at_each_build.borrow()
     );
+    until(cx, "only one link exists and first relay closes", &|_| {
+        alive(&remotes) == 1 && std::net::TcpListener::bind(("127.0.0.1", relay)).is_ok()
+    });
     assert_eq!(alive(&remotes), 1, "one link exists");
 
-    // Opened again: the same, and only its new link is alive.
+    // Opened again: teardown runs off the UI thread, so at_each_build[2].0 is
+    // at most 1 when ShellFactory runs and drops back to 1 (the new link only)
+    // once the background join completes.
     open_workspace(cx, window, &root, &far());
-    assert_eq!(
-        *at_each_build.borrow(),
-        [(0, None), (0, Some(true)), (0, Some(true))]
+    let at = at_each_build.borrow();
+    assert_eq!(at.len(), 3);
+    assert!(
+        at[2].0 <= 1,
+        "at most the previous link's background teardown remained: {:?}",
+        *at
     );
+    assert_eq!(at[2].1, Some(true), "the first relay's port is free");
+    drop(at);
     assert_eq!(remotes.borrow().len(), 3, "a new link was built");
+    until(cx, "the old link to drop", &|_| alive(&remotes) == 1);
     assert_eq!(alive(&remotes), 1, "one link exists");
     assert!(remotes.borrow()[2].upgrade().is_some(), "it is the new one");
     assert!(!shell_state(cx, &root).read_with(cx, |state, _| state.link().unwrap().is_finished()));

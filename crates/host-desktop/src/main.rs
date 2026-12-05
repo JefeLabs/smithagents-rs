@@ -38,7 +38,10 @@ fn main() {
     // The chat tabs' web engine, built once the GPUI app exists: a
     // placeholder that draws nothing and logs (at debug) until the real
     // engine lands.
-    smithagents_app::run(app, |_| Box::new(PlaceholderHost))
+    if let Err(e) = smithagents_app::run(app, |_| Box::new(PlaceholderHost)) {
+        eprintln!("smithagents: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn daemon_bin() -> PathBuf {
@@ -79,8 +82,9 @@ fn log_at(level: tracing::Level) {
         .with_writer(std::io::stderr)
         .with_max_level(level)
         .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("logging is set up once, before anything else");
+    if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
+        eprintln!("smithagents: logging already initialized: {e}");
+    }
 }
 
 #[cfg(test)]

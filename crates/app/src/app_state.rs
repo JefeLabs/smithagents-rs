@@ -17,7 +17,8 @@ use smithagents_core::ids::RepoId;
 use crate::view_models::SettingsSection;
 use crate::views::rail::RailEntry;
 
-const FILE_NAME: &str = "app-state.json";
+pub const APP_STATE_FILE_NAME: &str = "app-state.json";
+const FILE_NAME: &str = APP_STATE_FILE_NAME;
 
 /// The remembered values. Each field loads on its own: one that is missing or
 /// unreadable is `None` without losing the others.
@@ -83,6 +84,10 @@ impl AppStateStore {
         Self {
             home: home.to_path_buf(),
         }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     pub fn path(&self) -> PathBuf {
@@ -174,10 +179,14 @@ impl AppStateStore {
         }
     }
 
+    pub fn save_bytes(&self, state: &AppState) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(state).map_err(io::Error::other)
+    }
+
     /// Writes the state atomically, mode 0600 (see
     /// [`crate::atomic_file::write_private`]).
     pub fn save(&self, state: &AppState) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+        let json = self.save_bytes(state)?;
         crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
     }
 }

@@ -7,13 +7,13 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{v_flex, ActiveTheme as _, ElementExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    div, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window,
 };
 
 use crate::model::Action;
-use crate::shell_state::{report_center_bounds, ShellState};
+use crate::shell_state::{report_agents_center_bounds, ShellDispatcher, ShellServices};
 use crate::theme_adapter::{agent_accent, region_paint, srgb_to_hsla, Region};
 use crate::view_models::{center_rect, tab_title, LeftPaneMode, OPEN_CHAT_FAILED};
 use crate::views::banner::banner;
@@ -56,55 +56,60 @@ pub(crate) fn notify_tab_failure(text: String, window: &mut Window, cx: &mut App
 }
 
 pub struct CenterPanel {
-    state: Entity<ShellState>,
+    services: ShellServices,
     focus: FocusHandle,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl CenterPanel {
     /// The persisted panel name. Never change it once shipped.
     pub const NAME: &'static str = "Center";
 
-    pub fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+        ];
         Self {
-            // Also covers the left pane's mode, which the strip's toggle shows.
-            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
-            state,
+            services,
             focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
         }
     }
 
     fn tab_items(&self, cx: &App) -> Vec<TabItem> {
-        let state = self.state.read(cx);
-        let model = state.model();
-        let agents = model.agents();
-        model
+        let agents_state = self.services.agents.read(cx);
+        let native = self.services.appearance.read(cx).native_theme();
+        agents_state
             .tabs()
             .iter()
-            .filter_map(|id| agents.iter().find(|a| a.id == *id))
+            .filter_map(|id| agents_state.agent(*id))
             .map(|agent| TabItem {
                 agent: agent.id,
                 title: tab_title(agent).into(),
-                accent: state
-                    .native_theme()
+                accent: native
+                    .as_deref()
                     .map(|native| srgb_to_hsla(agent_accent(native, agent.color.h))),
             })
             .collect()
     }
 
     fn strip_actions(&self) -> TabStripActions {
-        let (open, close) = (self.state.downgrade(), self.state.downgrade());
-        let toggle = self.state.downgrade();
+        let services_open = self.services.clone();
+        let services_close = self.services.clone();
+        let toggle = self.services.chrome.downgrade();
         TabStripActions {
             activate: Box::new(move |agent, _, cx| {
-                let _ = open.update(cx, |state, cx| state.dispatch(Action::OpenTab(agent), cx));
+                ShellDispatcher::dispatch(&services_open, Action::OpenTab(agent), cx);
             }),
             close: Box::new(move |agent, _, cx| {
-                let _ = close.update(cx, |state, cx| state.dispatch(Action::CloseTab(agent), cx));
+                ShellDispatcher::dispatch(&services_close, Action::CloseTab(agent), cx);
             }),
             toggle_left_pane: Box::new(move |_, cx| {
                 tracing::debug!(source = "strip", "left pane toggle");
-                let _ = toggle.update(cx, |state, cx| state.toggle_left_pane(cx));
+                let _ = toggle.update(cx, |chrome, cx| chrome.toggle_left_pane(cx));
             }),
         }
     }
@@ -155,12 +160,12 @@ impl Render for CenterPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.tab_items(cx);
         let no_tabs = items.is_empty();
-        let state = self.state.read(cx);
-        let banner_vm = state.banner();
-        let active = state.model().active_tab();
-        let left_expanded = state.left_pane_mode() == LeftPaneMode::Expanded;
+        let banner_vm = self.services.connection.read(cx).banner(cx);
+        let active = self.services.agents.read(cx).active_tab();
+        let left_expanded =
+            self.services.chrome.read(cx).left_pane_mode() == LeftPaneMode::Expanded;
         let report = {
-            let state = self.state.downgrade();
+            let agents = self.services.agents.downgrade();
             move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
                 let rect = center_rect(
                     bounds.origin.x.into(),
@@ -169,11 +174,11 @@ impl Render for CenterPanel {
                     bounds.size.height.into(),
                     window.scale_factor(),
                 );
-                report_center_bounds(&state, rect, cx);
+                report_agents_center_bounds(&agents, rect, cx);
             }
         };
-        let (surface, foreground) =
-            region_paint(self.state.read(cx).native_theme(), Region::Center, cx);
+        let native = self.services.appearance.read(cx).native_theme();
+        let (surface, foreground) = region_paint(native.as_deref(), Region::Center, cx);
         let theme = cx.theme();
 
         v_flex()
@@ -189,7 +194,7 @@ impl Render for CenterPanel {
                 active,
                 left_expanded,
                 self.strip_actions(),
-                self.state.read(cx).native_theme(),
+                native.as_deref(),
                 cx,
             ))
             .child(

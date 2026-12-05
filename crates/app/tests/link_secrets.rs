@@ -85,7 +85,7 @@ async fn the_link_logs_no_token_no_fingerprint_and_no_lockfile() {
     let mut secrets = Vec::new();
     // Commands, over HTTPS and over the port-forward.
     for (n, https) in [https_on(0), None].into_iter().enumerate() {
-        let (link, mut rx) = DaemonLink::start(link_on(https));
+        let (link, mut rx) = DaemonLink::start(link_on(https)).expect("daemon link started");
         until(&mut rx, "connected", connected.clone()).await;
         let folder = fake.scratch().join(format!("project-{n}"));
         std::fs::create_dir_all(&folder).unwrap();
@@ -102,7 +102,7 @@ async fn the_link_logs_no_token_no_fingerprint_and_no_lockfile() {
     for https in [https_on(0), None] {
         let mut cfg = link_on(https);
         cfg.events_silence = Duration::from_millis(300);
-        let (link, mut rx) = DaemonLink::start(cfg);
+        let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
         until(&mut rx, "connected", connected.clone()).await;
         until(&mut rx, "reconnecting", reconnecting.clone()).await;
         until(&mut rx, "connected again", connected.clone()).await;
@@ -112,7 +112,7 @@ async fn the_link_logs_no_token_no_fingerprint_and_no_lockfile() {
     // lockfile again over SSH (a new token, and over HTTPS a new
     // fingerprint) and connects to the daemon it starts.
     for https in [https_on(0), None] {
-        let (link, mut rx) = DaemonLink::start(link_on(https));
+        let (link, mut rx) = DaemonLink::start(link_on(https)).expect("daemon link started");
         until(&mut rx, "connected", connected.clone()).await;
         let (_, before) = link.connection_info().unwrap();
         stop(&home).await;
@@ -124,7 +124,7 @@ async fn the_link_logs_no_token_no_fingerprint_and_no_lockfile() {
         drop_link(link).await;
     }
     // A failure the link does not retry: the daemon goes, and its program.
-    let (link, mut rx) = DaemonLink::start(link_on(None));
+    let (link, mut rx) = DaemonLink::start(link_on(None)).expect("daemon link started");
     until(&mut rx, "connected", connected.clone()).await;
     fake.remove_daemon();
     stop(&home).await;

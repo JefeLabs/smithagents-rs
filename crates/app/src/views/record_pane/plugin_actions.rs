@@ -17,23 +17,34 @@ use gpui_kit::{
 
 use super::{record_action_id, RecordKey, RecordPanel, RECORD_PLUGIN_ACTIONS_ID};
 use crate::actions_vm::{button_label, record_actions, Offer, OfferTarget};
-use crate::shell_state::{SelectedRecord, ShellState};
+use crate::shell_state::{PluginsState, SelectedRecord};
 use crate::views::action_start::ActionStarter;
 
-/// The row of `record`'s plugin actions; `None` when there is none.
-/// `focus` holds a focus handle for each action's button (the kit gives the
-/// focus back to it when a question closes).
-pub(super) fn row(
-    state: &Entity<ShellState>,
-    starter: &Entity<ActionStarter>,
+/// Synchronizes `focus` handles for `action_ids` outside `render()`.
+pub(super) fn sync_action_focus(
+    action_ids: &[String],
     focus: &mut HashMap<String, FocusHandle>,
+    cx: &mut gpui_kit::App,
+) {
+    for id in action_ids {
+        focus.entry(id.clone()).or_insert_with(|| cx.focus_handle());
+    }
+    focus.retain(|id, _| action_ids.iter().any(|candidate| candidate == id));
+}
+
+/// The row of `record`'s plugin actions; `None` when there is none.
+/// Pure read over pre-populated `focus` handles.
+pub(super) fn row(
+    plugins: &Entity<PluginsState>,
+    starter: &Entity<ActionStarter>,
+    focus: &HashMap<String, FocusHandle>,
     record: &SelectedRecord,
-    cx: &mut Context<RecordPanel>,
+    cx: &Context<RecordPanel>,
 ) -> Option<AnyElement> {
     let busy = starter.read(cx).busy();
     let offers: Vec<Offer> = {
-        let state = state.read(cx);
-        let plugin = state.model().plugins().plugin(&record.plugin_id)?;
+        let plugins_ref = plugins.read(cx);
+        let plugin = plugins_ref.plugins().plugin(&record.plugin_id)?;
         record_actions(plugin, &record.resource)
             .into_iter()
             .map(|action| Offer {
@@ -47,30 +58,31 @@ pub(super) fn row(
             })
             .collect()
     };
-    focus.retain(|id, _| offers.iter().any(|offer| offer.action.id == *id));
     if offers.is_empty() {
         return None;
     }
     let buttons: Vec<AnyElement> = offers
         .into_iter()
-        .map(|offer| {
-            let handle = focus
-                .entry(offer.action.id.clone())
-                .or_insert_with(|| cx.focus_handle())
-                .clone();
+        .filter_map(|offer| {
+            let handle = focus.get(&offer.action.id)?.clone();
             let drawn = RecordKey::of(record);
-            Button::new(record_action_id(&offer.action.id))
-                .label(button_label(&offer.action))
-                .outline()
-                .small()
-                .track_focus(&handle)
-                .disabled(busy)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.press_plugin_action(&offer, &drawn, &handle, window, cx)
-                }))
-                .into_any_element()
+            Some(
+                Button::new(record_action_id(&offer.action.id))
+                    .label(button_label(&offer.action))
+                    .outline()
+                    .small()
+                    .track_focus(&handle)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.press_plugin_action(&offer, &drawn, &handle, window, cx)
+                    }))
+                    .into_any_element(),
+            )
         })
         .collect();
+    if buttons.is_empty() {
+        return None;
+    }
     Some(
         h_flex()
             .id(RECORD_PLUGIN_ACTIONS_ID)
@@ -87,12 +99,6 @@ pub(super) fn row(
 }
 
 impl RecordPanel {
-    /// A plugin action's button, drawn for `offer` and the record `drawn`,
-    /// pressed: nothing unless the selected record is still that record and
-    /// the plugin still declares that very action and offers it (a press
-    /// never starts what the person did not see); otherwise the starter
-    /// begins it, with the offer as it was drawn, whatever is selected by
-    /// then. The focus goes to the button first, so a question gives it back.
     fn press_plugin_action(
         &mut self,
         offer: &Offer,
@@ -102,12 +108,11 @@ impl RecordPanel {
         cx: &mut Context<Self>,
     ) {
         let still = {
-            let state = self.state.read(cx);
-            state
+            let plugins = self.services.plugins.read(cx);
+            plugins
                 .selected_record()
                 .is_some_and(|record| RecordKey::of(record) == *drawn)
-                && state
-                    .model()
+                && plugins
                     .plugins()
                     .plugin(&offer.plugin_id)
                     .is_some_and(|plugin| {

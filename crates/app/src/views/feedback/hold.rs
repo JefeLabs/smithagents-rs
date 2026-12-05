@@ -15,15 +15,16 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::progress::ProgressCircle;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, Context, EventEmitter, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    div, App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window,
 };
 
 use crate::feedback::text::HOLD;
+use crate::shell_state::{AppearanceState, ChromeState, RightView};
+use crate::theme_adapter::{region_paint, Region};
 use crate::views::rail::{rail_button, RailEntry};
 
 /// Element id of the ring drawn over the button while it is held.
@@ -45,8 +46,8 @@ pub enum HoldEvent {
 }
 
 pub struct HoldButton {
-    selected: bool,
-    icon_color: Hsla,
+    chrome: Entity<ChromeState>,
+    appearance: Entity<AppearanceState>,
     /// When the press began, while the button is held.
     pressed_at: Option<Instant>,
     /// The wait for [`HOLD`] and the ring's repaint loop; dropping them ends
@@ -57,13 +58,18 @@ pub struct HoldButton {
     /// only where no such click can follow: a mouse-up runs before its
     /// click, so a release on the button never clears it.
     swallow_click: bool,
-    _activation: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<HoldEvent> for HoldButton {}
 
 impl HoldButton {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        chrome: Entity<ChromeState>,
+        appearance: Entity<AppearanceState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // The release of a hold may go to another window: none comes here.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -71,30 +77,19 @@ impl HoldButton {
                 this.swallow_click = false;
             }
         });
+        let subscriptions = vec![
+            activation,
+            cx.observe(&chrome, |_, _, cx| cx.notify()),
+            cx.observe(&appearance, |_, _, cx| cx.notify()),
+        ];
         Self {
-            selected: false,
-            icon_color: cx.theme().foreground,
+            chrome,
+            appearance,
             pressed_at: None,
             hold: None,
             repaint: None,
             swallow_click: false,
-            _activation: activation,
-        }
-    }
-
-    /// Draws the button selected (the Feedback pane is on screen) or not.
-    pub fn set_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
-        if self.selected != selected {
-            self.selected = selected;
-            cx.notify();
-        }
-    }
-
-    /// The icon's color: the rail's foreground, as the other rail buttons.
-    pub(crate) fn set_icon_color(&mut self, color: Hsla, cx: &mut Context<Self>) {
-        if self.icon_color != color {
-            self.icon_color = color;
-            cx.notify();
+            _subscriptions: subscriptions,
         }
     }
 
@@ -168,7 +163,14 @@ impl HoldButton {
 impl Render for HoldButton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let progress = self.progress(cx);
-        let button = rail_button(RailEntry::Feedback, self.selected, self.icon_color)
+        let selected = {
+            let chrome = self.chrome.read(cx);
+            chrome.right_dock_open()
+                && chrome.right_view(cx) == RightView::Entry(RailEntry::Feedback)
+        };
+        let native = self.appearance.read(cx).native_theme();
+        let (_, icon_color) = region_paint(native.as_deref(), Region::Rail, cx);
+        let button = rail_button(RailEntry::Feedback, selected, icon_color)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_up(
                 MouseButton::Left,

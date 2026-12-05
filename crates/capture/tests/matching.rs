@@ -16,6 +16,7 @@ fn target(pid: u32, width: f32, height: f32) -> WindowTarget {
             height,
         },
         scale: 2.0,
+        window_id: None,
     }
 }
 
@@ -26,6 +27,7 @@ fn app_window() -> WindowTarget {
 fn window(pid: u32, width: u32, height: u32) -> WindowInfo {
     WindowInfo {
         pid,
+        window_id: None,
         x: 100,
         y: 50,
         width,
@@ -261,4 +263,65 @@ fn the_test_pattern_has_no_two_equal_neighbours() {
             }
         }
     }
+}
+
+#[test]
+fn prefers_exact_window_id_over_identically_sized_windows_of_same_pid() {
+    let first = WindowInfo {
+        window_id: Some(101),
+        ..window(42, 1200, 760)
+    };
+    let second = WindowInfo {
+        window_id: Some(202),
+        ..window(42, 1200, 760)
+    };
+    let target = WindowTarget {
+        window_id: Some(202),
+        ..app_window()
+    };
+    assert_eq!(
+        pick_window(&[first.clone(), second.clone()], &target),
+        Some(1)
+    );
+
+    // A non-matching window_id when the OS reports IDs returns None instead of
+    // silently capturing the wrong window of the same size.
+    let missing = WindowTarget {
+        window_id: Some(999),
+        ..app_window()
+    };
+    assert_eq!(pick_window(&[first, second], &missing), None);
+}
+
+#[test]
+fn window_id_from_raw_extracts_xlib_xcb_win32_safely() {
+    use raw_window_handle::{
+        AppKitWindowHandle, RawWindowHandle, Win32WindowHandle, XcbWindowHandle, XlibWindowHandle,
+    };
+    use smithagents_capture::window_id_from_raw;
+    use std::num::{NonZeroIsize, NonZeroU32};
+    use std::ptr::NonNull;
+
+    assert_eq!(
+        window_id_from_raw(RawWindowHandle::Xlib(XlibWindowHandle::new(42))),
+        Some(42)
+    );
+    assert_eq!(
+        window_id_from_raw(RawWindowHandle::Xcb(XcbWindowHandle::new(
+            NonZeroU32::new(7).unwrap()
+        ))),
+        Some(7)
+    );
+    assert_eq!(
+        window_id_from_raw(RawWindowHandle::Win32(Win32WindowHandle::new(
+            NonZeroIsize::new(9).unwrap()
+        ))),
+        Some(9)
+    );
+    assert_eq!(
+        window_id_from_raw(RawWindowHandle::AppKit(AppKitWindowHandle::new(
+            NonNull::dangling()
+        ))),
+        None
+    );
 }

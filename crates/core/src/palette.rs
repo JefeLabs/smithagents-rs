@@ -1,11 +1,6 @@
 //! Agent color palette, loaded from the shared design tokens.
 
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
-
 use serde::{Deserialize, Serialize};
-
-const TOKENS_JSON: &str = include_str!("../../../design/tokens/agent-palette.json");
 
 /// An OKLCH color.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -15,38 +10,17 @@ pub struct AgentColor {
     pub h: f32,
 }
 
-#[derive(Deserialize)]
-struct Tokens {
-    reserved_hue_ranges: BTreeMap<String, (f32, f32)>,
-    colors: Vec<AgentColor>,
-}
-
-struct Loaded {
-    colors: Vec<AgentColor>,
-    reserved: Vec<(f32, f32)>,
-}
-
-fn tokens() -> &'static Loaded {
-    static TOKENS: OnceLock<Loaded> = OnceLock::new();
-    TOKENS.get_or_init(|| {
-        let t: Tokens =
-            serde_json::from_str(TOKENS_JSON).expect("design/tokens/agent-palette.json is valid");
-        Loaded {
-            colors: t.colors,
-            reserved: t.reserved_hue_ranges.into_values().collect(),
-        }
-    })
-}
+include!(concat!(env!("OUT_DIR"), "/embedded_palette.rs"));
 
 /// The agent color palette, in assignment order.
 pub fn palette() -> &'static [AgentColor] {
-    &tokens().colors
+    PALETTE
 }
 
 /// Hue ranges (degrees) reserved for status colors. A range with
 /// `start > end` wraps through 0.
 pub fn reserved_hue_ranges() -> &'static [(f32, f32)] {
-    &tokens().reserved
+    RESERVED_HUE_RANGES
 }
 
 /// First palette color not in `open`; when exhausted, cycles by `open.len()`.

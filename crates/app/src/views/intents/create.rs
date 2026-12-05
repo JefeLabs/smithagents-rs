@@ -143,18 +143,18 @@ impl IntentsPane {
     /// The repository a create goes in: the one picked in the menu while it
     /// exists, else the last used while it exists, else the oldest.
     fn create_repo(&self, cx: &App) -> Option<RepoId> {
-        let state = self.state.read(cx);
-        let repos = state.model().repos();
+        let agents_state = self.services.agents.read(cx);
+        let repos = agents_state.repos();
         self.picked_repo
             .filter(|id| repos.iter().any(|repo| repo.id == *id))
-            .or_else(|| default_repo(repos, state.last_repo_id()))
+            .or_else(|| default_repo(repos, agents_state.last_repo_id()))
     }
 
     fn repo_line(&self, cx: &App) -> RepoLine {
         let Some(chosen) = self.create_repo(cx) else {
             return RepoLine::Missing;
         };
-        let repos = self.state.read(cx).model().repos();
+        let repos = self.services.agents.read(cx).repos();
         let order: Vec<RepoId> = repos.iter().map(|repo| repo.id).collect();
         let choices = repo_choices(repos, &order, chosen);
         let title = choices
@@ -185,7 +185,7 @@ impl IntentsPane {
     fn choose_kind(&mut self, kind: IntentKind, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.text_box.read(cx).value().to_string();
         let repo = self.create_repo(cx);
-        let Some(repo) = repo.filter(|_| !text.trim().is_empty() && self.busy.is_none()) else {
+        let Some(repo) = repo.filter(|_| !text.trim().is_empty() && self.busy().is_none()) else {
             tracing::debug!(?kind, "no intent to create yet");
             return;
         };
@@ -195,7 +195,8 @@ impl IntentsPane {
             seed: SeedInput::Text(text.clone()),
         };
         let Some(command) = self
-            .state
+            .services
+            .connection
             .read(cx)
             .intent_commands()
             .map(|commands| commands.create_intent(request))
@@ -228,8 +229,9 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state
-            .update(cx, |state, _| state.set_last_repo_id(repo));
+        self.services
+            .agents
+            .update(cx, |agents, _| agents.set_last_repo_id(repo));
         if self.text_box.read(cx).value() == sent {
             self.picked_repo = None;
             // Unlike `set_value`, `clean` leaves the focus where it is.
@@ -251,10 +253,10 @@ impl IntentsPane {
     pub(super) fn create_screen(&self, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
         let blank = self.text_box.read(cx).value().trim().is_empty();
         let repo_line = self.repo_line(cx);
-        let enabled = !blank && !matches!(repo_line, RepoLine::Missing) && self.busy.is_none();
+        let enabled = !blank && !matches!(repo_line, RepoLine::Missing) && self.busy().is_none();
         let creating = self
             .creating_kind
-            .filter(|_| self.busy == Some(Busy::Create));
+            .filter(|_| self.busy() == Some(Busy::Create));
         v_flex()
             .id(CREATE_SCREEN_ID)
             .test_support()
@@ -360,9 +362,9 @@ impl IntentsPane {
                 .xsmall()
                 .text_color(muted)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        state.request_settings_focus(SettingsSection::Repositories, cx)
-                    })
+                    this.services.chrome.update(cx, |chrome, cx| {
+                        chrome.request_settings_focus(SettingsSection::Repositories, cx)
+                    });
                 }))
                 .into_any_element(),
             RepoLine::One(title) => Label::new(format!("In {title}"))

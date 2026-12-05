@@ -105,8 +105,10 @@ impl IntentsPane {
         let Screen::Detail(id) = self.screen else {
             return None;
         };
-        let model = self.state.read(cx).model();
-        model.intent(id).map(|intent| body_text(intent).to_owned())
+        let intents = self.services.intents.read(cx);
+        intents
+            .intent(id)
+            .map(|intent| body_text(intent).to_owned())
     }
 
     /// The detail's parts below the body, in order: the review sections
@@ -142,7 +144,7 @@ impl IntentsPane {
         paint: &Paint,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let Some(intent) = self.state.read(cx).model().intent(id) else {
+        let Some(intent) = self.services.intents.read(cx).intent(id) else {
             // A created intent whose copy has not arrived yet: the way back.
             return v_flex()
                 .size_full()
@@ -268,8 +270,8 @@ impl IntentsPane {
             .xsmall()
             .flex_none()
             .dropdown_caret(true)
-            .disabled(self.busy.is_some())
-            .loading(self.busy == Some(Busy::Kind))
+            .disabled(self.busy().is_some())
+            .loading(self.busy() == Some(Busy::Kind))
             .dropdown_menu(move |menu, _, _| kind_menu(menu, id, current, &pane))
             .into_any_element()
     }
@@ -297,7 +299,7 @@ impl IntentsPane {
                 .into_any_element();
         }
         if self.editing_title == Some(intent.id) {
-            let saving = self.busy == Some(Busy::Title);
+            let saving = self.busy() == Some(Busy::Title);
             let muted = paint.muted_foreground;
             // The input passes Escape on; it ends here.
             return div()
@@ -373,7 +375,7 @@ impl IntentsPane {
             Phase::Failed { message, .. } => {
                 let text = polish_failed_text(message);
                 let secrets = sends_to_secrets(message)
-                    .then(|| open_secrets_button(POLISH_SECRETS_ID, &self.state));
+                    .then(|| open_secrets_button(POLISH_SECRETS_ID, &self.services.chrome));
                 let id = intent.id;
                 Some(
                     v_flex()
@@ -402,8 +404,8 @@ impl IntentsPane {
                                         .label(RETRY_LABEL)
                                         .outline()
                                         .small()
-                                        .disabled(self.busy.is_some())
-                                        .loading(self.busy == Some(Busy::Retry))
+                                        .disabled(self.busy().is_some())
+                                        .loading(self.busy() == Some(Busy::Retry))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.retry_polish(id, window, cx)
                                         })),
@@ -427,9 +429,9 @@ impl IntentsPane {
         cx: &mut Context<Self>,
     ) {
         let current = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(id)
             .map(|i| i.content.kind);
         if current.is_none_or(|current| current == kind) {
@@ -452,13 +454,13 @@ impl IntentsPane {
     /// Opens the title input, holding the title, with the focus. Nothing
     /// while a command is in flight.
     fn edit_title(&mut self, id: IntentId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         let title = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(id)
             .filter(|intent| header_editable(intent))
             .map(|intent| intent.content.title.clone());
@@ -480,14 +482,14 @@ impl IntentsPane {
         let Some(id) = self.editing_title else {
             return;
         };
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
         let text = self.title_input.read(cx).value().trim().to_owned();
         let unchanged = self
-            .state
+            .services
+            .intents
             .read(cx)
-            .model()
             .intent(id)
             .is_none_or(|intent| intent.content.title == text);
         if text.is_empty() || unchanged {

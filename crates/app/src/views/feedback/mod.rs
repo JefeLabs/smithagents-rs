@@ -77,11 +77,12 @@ use crate::feedback::text::{
     EMPTY_TEXT, HELP_LINES, HELP_TITLE, SUBMIT_EMPTY_TOOLTIP,
 };
 use crate::shell::FEEDBACK_PANEL;
-use crate::shell_state::{RightView, ShellState};
+use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::pane_heading;
 use crate::views::rail::RailEntry;
+use smithagents_theme::native::NativeTheme;
 
 use card::cards;
 
@@ -138,7 +139,7 @@ pub enum FeedbackScreen {
 }
 
 pub struct FeedbackPane {
-    state: Entity<ShellState>,
+    services: ShellServices,
     feedback: Entity<Feedback>,
     focus: FocusHandle,
     screen: FeedbackScreen,
@@ -159,16 +160,29 @@ pub struct FeedbackPane {
 
 impl FeedbackPane {
     pub fn new(
-        state: Entity<ShellState>,
+        services: ShellServices,
         feedback: Entity<Feedback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         // The dock draws the pane from a cache: the theme reaches it through
-        // the state, the draft through the feedback entity.
+        // AppearanceState, the draft through the feedback entity.
         let submit = submit::Submit::new(window, cx);
         let subscriptions = vec![
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.intents, |_, _, cx| cx.notify()),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &services.connection,
+                |this, _, event: &ConnectionEvent, cx| {
+                    if matches!(event, ConnectionEvent::Dropped) {
+                        this.submit.drop_in_flight();
+                        cx.notify();
+                    }
+                },
+            ),
             submit::follow_main_idea(&submit, window, cx),
             cx.observe_in(&feedback, window, |_, feedback, window, cx| {
                 // Thumbnails whose cards are gone leave the window's atlas.
@@ -181,7 +195,7 @@ impl FeedbackPane {
             }),
         ];
         Self {
-            state,
+            services,
             feedback,
             focus: cx.focus_handle(),
             screen: FeedbackScreen::Draft,
@@ -270,7 +284,12 @@ impl FeedbackPane {
                 feedback.pending().is_some(),
             )
         };
-        let connected = self.state.read(cx).feedback_commands().is_some();
+        let connected = self
+            .services
+            .connection
+            .read(cx)
+            .feedback_commands()
+            .is_some();
         let why_not = if empty {
             Some(SUBMIT_EMPTY_TOOLTIP)
         } else if !connected {
@@ -531,7 +550,7 @@ impl BasePanel for FeedbackPane {
     /// Drawn only while the rail has Feedback selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Feedback)
+        self.services.chrome.read(cx).right_view(cx) == RightView::Entry(RailEntry::Feedback)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.
@@ -577,7 +596,8 @@ impl Focusable for FeedbackPane {
 
 impl Render for FeedbackPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paint = Paint::new(self.state.read(cx), cx);
+        let native = self.services.appearance.read(cx).native_theme();
+        let paint = Paint::new(native.as_deref(), cx);
         let on_submit = self.screen == FeedbackScreen::Submit;
         let content = if on_submit {
             self.submit_screen(&paint, cx).into_any_element()
@@ -687,8 +707,7 @@ struct Paint {
 }
 
 impl Paint {
-    fn new(state: &ShellState, cx: &App) -> Self {
-        let native = state.native_theme();
+    fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
         let token = |name: &str| token_paint(native, name, cx);
         Self {

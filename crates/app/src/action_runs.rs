@@ -37,7 +37,7 @@ pub struct RunNews {
 }
 
 /// The runs of one daemon, as the model has them.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ActionRunsModel {
     /// Newest proposal first: by `proposed_at`, then by id, both descending.
     runs: Vec<ActionRun>,

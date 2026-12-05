@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use smithagents_theme::state::AppearanceSettings;
 
-const FILE_NAME: &str = "app-settings.json";
+pub const SETTINGS_FILE_NAME: &str = "app-settings.json";
+const FILE_NAME: &str = SETTINGS_FILE_NAME;
 
 /// Loads and saves [`AppearanceSettings`] under a home directory.
 #[derive(Debug, Clone)]
@@ -19,6 +20,10 @@ impl AppSettingsStore {
         Self {
             home: home.to_path_buf(),
         }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     pub fn path(&self) -> PathBuf {
@@ -49,10 +54,14 @@ impl AppSettingsStore {
         }
     }
 
+    pub fn save_bytes(&self, settings: &AppearanceSettings) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(settings).map_err(io::Error::other)
+    }
+
     /// Writes the settings atomically (temp file in the same directory, then
     /// rename), mode 0600. Creates a missing home directory with mode 0700.
     pub fn save(&self, settings: &AppearanceSettings) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+        let json = self.save_bytes(settings)?;
         crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
     }
 }

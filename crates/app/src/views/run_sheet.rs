@@ -45,10 +45,10 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, point, px, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window,
+    div, point, px, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context,
+    ElementId, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, WeakEntity, Window,
 };
 use smithagents_client::ClientError;
 use smithagents_core::action::{ActionRun, RunFilter};
@@ -65,7 +65,9 @@ use crate::sheet_vm::{
     HIDDEN_COMMAND_TEXT, HIDDEN_REQUEST_TEXT, HISTORY_LABEL, PLAN_CHANGED_TEXT, SHOW_NEW_LABEL,
     SUMMARY_LABEL, UNSURE_TEXT,
 };
-use crate::shell_state::ShellState;
+use crate::shell_state::{
+    ConnectionEvent, ConnectionState, PluginsState, ShellServices, ShellState,
+};
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -213,13 +215,10 @@ impl Live {
 
 /// Opens the sheet of `which` over the window, drawing copies of its runs as
 /// the model holds them now.
-pub fn open(state: Entity<ShellState>, which: SheetRuns, window: &mut Window, cx: &mut App) {
-    let sheet = cx.new(|cx| RunSheet::new(state, which, cx));
+pub fn open(services: ShellServices, which: SheetRuns, window: &mut Window, cx: &mut App) {
+    let sheet = cx.new(|cx| RunSheet::new(services, which, cx));
     let first_build = Rc::new(Cell::new(true));
     window.open_dialog(cx, move |dialog, window, cx| {
-        // The builder runs again whenever the dialog layer rebuilds: focus
-        // `Close` only on the first run, so a rebuild never steals the focus
-        // back from where the person moved it.
         if first_build.replace(false) {
             let close = sheet.read(cx).close_focus.clone();
             close.focus(window, cx);
@@ -235,9 +234,6 @@ pub fn open(state: Entity<ShellState>, which: SheetRuns, window: &mut Window, cx
         dialog
             .width(px(SHEET_WIDTH))
             .close_button(false)
-            // Enter dispatches the dialog's `Confirm`, which runs this: it
-            // closes the sheet and does nothing else. Escape and a click
-            // outside are the dialog's `Cancel`.
             .on_ok(move |event, window, cx| {
                 on_ok(event, window, cx);
                 true
@@ -251,75 +247,70 @@ pub fn open(state: Entity<ShellState>, which: SheetRuns, window: &mut Window, cx
     });
 }
 
-/// The sheet's notifications are told apart by the run or batch they are
-/// about, so one never replaces the sentence of another.
 struct SheetNotice;
 
-/// The sheet: what it drew, and what it waits for.
 struct RunSheet {
-    state: Entity<ShellState>,
+    services: ShellServices,
     which: SheetRuns,
     shown: Shown,
-    /// The sheet is on screen: it has not been closed.
     open: bool,
-    /// What was last said of a command: a refusal, or what no answer says.
     said: Option<SharedString>,
     doubt: Option<Doubt>,
-    /// A command, or the read after one, is in flight.
     busy: bool,
-    /// Ends the wait at once, as when no answer comes: the connection
-    /// dropped.
-    give_up: Option<oneshot::Sender<()>>,
-    connection: Connection,
     scroll: ScrollHandle,
     close_focus: FocusHandle,
-    /// The focus of each run's link, a tab stop of its own.
     link_focus: HashMap<ActionRunId, FocusHandle>,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RunSheet {
-    fn new(state: Entity<ShellState>, which: SheetRuns, cx: &mut Context<Self>) -> Self {
-        let shown = Shown::take(which, state.read(cx).model().action_runs());
-        let connection = state.read(cx).model().connection();
-        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
-        Self {
-            state,
+    fn new(services: ShellServices, which: SheetRuns, cx: &mut Context<Self>) -> Self {
+        let shown = Shown::take(which, services.plugins.read(cx).action_runs());
+        let subscriptions = vec![
+            cx.observe(&services.plugins, |this, _, cx| this.on_plugins_changed(cx)),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+        ];
+        let mut sheet = Self {
+            services,
             which,
             shown,
             open: true,
             said: None,
             doubt: None,
             busy: false,
-            give_up: None,
-            connection,
             scroll: ScrollHandle::new(),
             close_focus: cx.focus_handle(),
             link_focus: HashMap::new(),
-            _observe: observe,
-        }
+            _subscriptions: subscriptions,
+        };
+        sheet.sync_link_focus(cx);
+        sheet
     }
 
     fn runs<'a>(&self, cx: &'a App) -> &'a ActionRunsModel {
-        self.state.read(cx).model().action_runs()
+        self.services.plugins.read(cx).action_runs()
     }
 
-    /// Redraws; ends a doubt that a newer copy of each run settled; gives a
-    /// wait up when the connection drops, as its answer may never come.
-    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
-        let connection = self.state.read(cx).model().connection();
-        let dropped =
-            self.connection == Connection::Connected && connection != Connection::Connected;
-        self.connection = connection;
-        if dropped {
-            if let Some(give_up) = self.give_up.take() {
-                tracing::warn!("the connection dropped while a run command waited");
-                let _ = give_up.send(());
+    fn sync_link_focus(&mut self, cx: &mut Context<Self>) {
+        let model = self.services.plugins.read(cx).action_runs();
+        for copy in self.shown.runs() {
+            let run = model.run(copy.id).unwrap_or(copy);
+            if outcome_link(run).is_some() {
+                self.link_focus
+                    .entry(copy.id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
         }
+        let shown_ids: Vec<ActionRunId> = self.shown.runs().iter().map(|copy| copy.id).collect();
+        self.link_focus.retain(|id, _| shown_ids.contains(id));
+    }
+
+    fn on_plugins_changed(&mut self, cx: &mut Context<Self>) {
         if self.doubt.is_some() && !self.unsure(self.runs(cx)) {
             self.doubt = None;
         }
+        self.sync_link_focus(cx);
         cx.notify();
     }
 
@@ -375,17 +366,14 @@ impl RunSheet {
         self.shown = Shown::take(self.which, self.runs(cx));
         self.said = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.sync_link_focus(cx);
         cx.notify();
     }
 
-    /// Whether a command may be sent now: none is in flight and the
-    /// connection is up.
     fn can_send(&self, cx: &App) -> bool {
-        !self.busy && self.state.read(cx).model().connection() == Connection::Connected
+        !self.busy && self.services.connection.read(cx).connection() == Connection::Connected
     }
 
-    /// Approve, at the press: what [`Shown::decision`] says now, and nothing
-    /// else, with the digest of the copy shown.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) || self.unsure(self.runs(cx)) {
             return;
@@ -395,7 +383,7 @@ impl RunSheet {
             return;
         };
         let command = {
-            let Some(commands) = self.state.read(cx).tool_commands() else {
+            let Some(commands) = self.services.connection.read(cx).tool_commands() else {
                 return;
             };
             match decision {
@@ -418,13 +406,12 @@ impl RunSheet {
         self.send(Sent::Approve, command, window, cx);
     }
 
-    /// Cancel: one run, or the runs of the batch that have not started.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_send(cx) || self.shown.cancellable(self.runs(cx)).is_empty() {
             return;
         }
         let command = {
-            let Some(commands) = self.state.read(cx).tool_commands() else {
+            let Some(commands) = self.services.connection.read(cx).tool_commands() else {
                 return;
             };
             match self.which {
@@ -447,31 +434,20 @@ impl RunSheet {
         self.send(Sent::Cancel, command, window, cx);
     }
 
-    /// Waits for `command` at most the shell's command timeout, raced
-    /// against [`Self::give_up`].
     fn wait(
-        &mut self,
+        &self,
         command: LocalBoxFuture<'static, Result<Vec<ActionRun>, LinkError>>,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> Wait {
         let timer = cx
             .background_executor()
-            .timer(self.state.read(cx).command_timeout());
-        let (give_up, given_up) = oneshot::channel();
-        self.give_up = Some(give_up);
-        async move {
-            match select(Box::pin(answered(command, timer)), given_up).await {
-                Either::Left((answer, _)) => answer,
-                Either::Right(_) => None,
-            }
-        }
-        .boxed_local()
+            .timer(self.services.connection.read(cx).command_timeout());
+        Box::pin(answered(command, timer))
     }
 
-    /// Sends `command` and, when it is answered, refused or not answered,
-    /// reads the runs again. The sheet is busy until both are over. The
-    /// task holds the sheet, so the wait goes on, and its answer is heard,
-    /// when the sheet is closed.
+    /// Sends `command` on the shell-owned [`ShellCommandHost`], capturing only
+    /// weak handles + owned metadata so closing the sheet drops `RunSheet`
+    /// immediately and switching Workspaces cancels the hosted task cleanly.
     fn send(
         &mut self,
         sent: Sent,
@@ -480,33 +456,90 @@ impl RunSheet {
         cx: &mut Context<Self>,
     ) {
         self.busy = true;
+        let conn_entity = self.services.connection.clone();
+        let timeout = conn_entity.read(cx).command_timeout();
         let wait = self.wait(command, cx);
-        let sheet = cx.entity();
-        cx.spawn_in(window, async move |_, cx| {
-            let answer = wait.await;
-            let read = sheet
-                .update_in(cx, |this, window, cx| {
-                    this.finished(sent, answer, window, cx)
+        let weak_sheet = cx.weak_entity();
+        let weak_plugins = self.services.plugins.downgrade();
+        let weak_conn = conn_entity.downgrade();
+        let weak_compat = conn_entity.read(cx).compat_weak();
+        let which = self.which;
+        let title = sheet_title(&self.shown);
+        let key = self.key();
+
+        self.services.command_host.clone().update(cx, |host, cx| {
+            host.track(cx, |task_id, weak_host, host_cx| {
+                let (disc_tx, disc_rx) = oneshot::channel();
+                let mut disc_tx = Some(disc_tx);
+                let conn_sub =
+                    host_cx.subscribe(&conn_entity, move |_, _, ev: &ConnectionEvent, _| {
+                        if matches!(ev, ConnectionEvent::Dropped) {
+                            if let Some(tx) = disc_tx.take() {
+                                tracing::warn!("the connection dropped while a run command waited");
+                                let _ = tx.send(());
+                            }
+                        }
+                    });
+                let disconnected = disc_rx.shared();
+                host_cx.spawn_in(window, async move |_, cx| {
+                    let answer = match select(wait, disconnected.clone()).await {
+                        Either::Left((ans, _)) => ans,
+                        Either::Right(_) => None,
+                    };
+                    let read: Option<Wait> = if let Some(sheet) = weak_sheet.upgrade() {
+                        sheet
+                            .update_in(cx, |this, window, cx| {
+                                this.finished(sent, answer, window, cx)
+                            })
+                            .ok()
+                            .flatten()
+                    } else {
+                        finished_detached(
+                            sent,
+                            answer,
+                            which,
+                            &title,
+                            &key,
+                            timeout,
+                            &weak_plugins,
+                            &weak_conn,
+                            weak_compat.as_ref(),
+                            cx,
+                        )
+                    };
+                    if let Some(read) = read {
+                        let answer = match select(read, disconnected).await {
+                            Either::Left((ans, _)) => ans,
+                            Either::Right(_) => None,
+                        };
+                        if let Some(sheet) = weak_sheet.upgrade() {
+                            let _ = sheet
+                                .update_in(cx, |this, window, cx| this.reread(answer, window, cx));
+                        } else {
+                            reread_detached(
+                                answer,
+                                &title,
+                                &key,
+                                &weak_plugins,
+                                weak_compat.as_ref(),
+                                cx,
+                            );
+                        }
+                    }
+                    drop(conn_sub);
+                    if let Some(sheet) = weak_sheet.upgrade() {
+                        let _ = sheet.update(cx, |this, cx| {
+                            this.busy = false;
+                            cx.notify();
+                        });
+                    }
+                    let _ = weak_host.update(cx, |host, _| host.complete(task_id));
                 })
-                .ok()
-                .flatten();
-            if let Some(read) = read {
-                let answer = read.await;
-                let _ = sheet.update_in(cx, |this, window, cx| this.reread(answer, window, cx));
-            }
-            sheet.update(cx, |this, cx| {
-                this.busy = false;
-                this.give_up = None;
-                cx.notify();
             });
-        })
-        .detach();
+        });
         cx.notify();
     }
 
-    /// What a command's answer does: the runs it gives go into the model; a
-    /// refusal or no answer is said, and the runs are read again, a read the
-    /// caller waits for.
     fn finished(
         &mut self,
         sent: Sent,
@@ -537,12 +570,11 @@ impl RunSheet {
                 self.say(text.to_owned(), true, window, cx);
             }
         }
-        // A dropped connection has no daemon to read: what was said stays.
-        if self.state.read(cx).model().connection() != Connection::Connected {
+        if self.services.connection.read(cx).connection() != Connection::Connected {
             return None;
         }
         let command = {
-            let commands = self.state.read(cx).tool_commands();
+            let commands = self.services.connection.read(cx).tool_commands();
             commands.map(|commands| match self.which {
                 SheetRuns::One(id) => commands
                     .action_run(id)
@@ -566,8 +598,6 @@ impl RunSheet {
         }
     }
 
-    /// What the read after a command gives: the runs go into the model; a
-    /// read that fails says why and leaves the sheet unsure.
     fn reread(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
         match answer {
             Some(Ok(runs)) => self.put_in_model(runs, cx),
@@ -587,9 +617,12 @@ impl RunSheet {
     }
 
     fn put_in_model(&self, runs: Vec<ActionRun>, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            state.dispatch(Action::ActionRunsUpserted(runs), cx)
-        });
+        dispatch_upserted(
+            &self.services.plugins.downgrade(),
+            self.services.connection.read(cx).compat_weak().as_ref(),
+            runs,
+            cx,
+        );
     }
 
     /// Says `text` in the sheet, or in a notification once it is closed, so
@@ -613,23 +646,149 @@ impl RunSheet {
     }
 
     fn notify(&self, text: SharedString, stays: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let title = sheet_title(&self.shown);
-        window.push_notification(
-            Notification::new()
-                .id1::<SheetNotice>(self.key())
-                .with_type(NotificationType::Error)
-                .title(title)
-                .autohide(!stays)
-                .content(move |_, _, cx| {
-                    Label::new(text.clone())
-                        .id(RUN_SHEET_NOTICE_ID)
-                        .text_sm()
-                        .text_color(cx.theme().popover_foreground)
-                        .into_any_element()
-                }),
+        push_sheet_notice(
+            &self.key(),
+            &sheet_title(&self.shown),
+            text,
+            stays,
+            window,
             cx,
         );
     }
+}
+
+fn push_sheet_notice(
+    key: &str,
+    title: &str,
+    text: SharedString,
+    stays: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.push_notification(
+        Notification::new()
+            .id1::<SheetNotice>(key.to_owned())
+            .with_type(NotificationType::Error)
+            .title(title.to_owned())
+            .autohide(!stays)
+            .content(move |_, _, cx| {
+                Label::new(text.clone())
+                    .id(RUN_SHEET_NOTICE_ID)
+                    .text_sm()
+                    .text_color(cx.theme().popover_foreground)
+                    .into_any_element()
+            }),
+        cx,
+    );
+}
+
+fn dispatch_upserted(
+    plugins: &WeakEntity<PluginsState>,
+    compat: Option<&WeakEntity<ShellState>>,
+    runs: Vec<ActionRun>,
+    cx: &mut App,
+) {
+    let copy = compat.is_some().then(|| runs.clone());
+    let _ = plugins.update(cx, |p, cx| {
+        if p.apply_action(Action::ActionRunsUpserted(runs)) {
+            cx.notify();
+        }
+    });
+    if let (Some(compat), Some(copy)) = (compat, copy) {
+        let _ = compat.update(cx, |s, cx| {
+            s.dispatch(Action::ActionRunsUpserted(copy), cx);
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finished_detached(
+    sent: Sent,
+    answer: Answer,
+    which: SheetRuns,
+    title: &str,
+    key: &str,
+    timeout: std::time::Duration,
+    plugins: &WeakEntity<PluginsState>,
+    conn: &WeakEntity<ConnectionState>,
+    compat: Option<&WeakEntity<ShellState>>,
+    cx: &mut AsyncWindowContext,
+) -> Option<Wait> {
+    let mut should_reread = false;
+    let _ = cx.update(|window, cx| {
+        match answer {
+            Some(Ok(runs)) => {
+                tracing::debug!(count = runs.len(), "the daemon answered a run command");
+                dispatch_upserted(plugins, compat, runs, cx);
+                return;
+            }
+            Some(Err(error)) => {
+                log_refusal(&error);
+                let text = shown_text(&command_error_text(&error), MAX_SHOWN_MESSAGE_CHARS);
+                push_sheet_notice(key, title, text.into(), false, window, cx);
+            }
+            None => {
+                tracing::warn!("the daemon did not answer a run command in time");
+                let text = match sent {
+                    Sent::Approve => APPROVAL_SILENT_TEXT,
+                    Sent::Cancel => CANCEL_SILENT_TEXT,
+                };
+                push_sheet_notice(key, title, text.into(), true, window, cx);
+            }
+        }
+        should_reread = conn
+            .upgrade()
+            .is_some_and(|c| c.read(cx).connection() == Connection::Connected);
+    });
+    if !should_reread {
+        return None;
+    }
+    let command = cx
+        .update(|_, cx| {
+            let conn = conn.upgrade()?;
+            let commands = conn.read(cx).tool_commands()?;
+            Some(match which {
+                SheetRuns::One(id) => commands
+                    .action_run(id)
+                    .map(|answer| answer.map(|run| vec![run]))
+                    .boxed_local(),
+                SheetRuns::Batch(id) => commands
+                    .action_runs(RunFilter {
+                        batch: Some(id),
+                        limit: Some(200),
+                        ..RunFilter::default()
+                    })
+                    .boxed_local(),
+            })
+        })
+        .ok()
+        .flatten()?;
+    let timer = cx
+        .update(|_, cx| cx.background_executor().timer(timeout))
+        .ok()?;
+    Some(Box::pin(answered(command, timer)))
+}
+
+fn reread_detached(
+    answer: Answer,
+    title: &str,
+    key: &str,
+    plugins: &WeakEntity<PluginsState>,
+    compat: Option<&WeakEntity<ShellState>>,
+    cx: &mut AsyncWindowContext,
+) {
+    let _ = cx.update(|window, cx| match answer {
+        Some(Ok(runs)) => dispatch_upserted(plugins, compat, runs, cx),
+        Some(Err(error)) => {
+            log_refusal(&error);
+            let text = shown_text(&command_error_text(&error), MAX_SHOWN_MESSAGE_CHARS);
+            push_sheet_notice(key, title, text.into(), true, window, cx);
+        }
+        None => {
+            tracing::warn!("the daemon did not answer a read of runs in time");
+            push_sheet_notice(key, title, DAEMON_SILENT_TEXT.into(), true, window, cx);
+        }
+    });
 }
 
 /// A refusal is logged by its status and code only: the daemon's message can
@@ -850,18 +1009,14 @@ fn argument(text: &str, paint: &Paint, cx: &App) -> impl IntoElement {
 
 impl Render for RunSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Everything read from the state first, so that what follows borrows
-        // nothing of it.
-        let (offset, runtime, native) = {
-            let state = self.state.read(cx);
-            (
-                *state.now().offset(),
-                state.runtime_name().to_owned(),
-                state.shared_native_theme(),
-            )
+        let (offset, runtime) = {
+            let conn = self.services.connection.read(cx);
+            let meta = self.services.meta.read(cx);
+            (*conn.now().offset(), meta.runtime_name().to_owned())
         };
+        let native = self.services.appearance.read(cx).shared_native_theme();
         let model = self.runs(cx);
-        let connected = self.state.read(cx).model().connection() == Connection::Connected;
+        let connected = self.services.connection.read(cx).connection() == Connection::Connected;
         let changed = self.shown.changed(model);
         let note = if changed {
             None
@@ -891,15 +1046,6 @@ impl Render for RunSheet {
             .iter()
             .map(|live| token_paint(native.as_deref(), live.status.token(), cx))
             .collect();
-        for (copy, live) in self.shown.runs().iter().zip(&live) {
-            if live.link.is_some() {
-                self.link_focus
-                    .entry(copy.id)
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
-            }
-        }
-        let shown_ids: Vec<ActionRunId> = self.shown.runs().iter().map(|copy| copy.id).collect();
-        self.link_focus.retain(|id, _| shown_ids.contains(id));
 
         let mut blocks: Vec<AnyElement> = Vec::new();
         for ((copy, live), status_color) in self.shown.runs().iter().zip(&live).zip(&statuses) {

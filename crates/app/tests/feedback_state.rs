@@ -639,6 +639,7 @@ fn without_a_store_the_draft_is_kept_in_memory(cx: &mut TestAppContext) {
             picker: None,
             frame_hop: hops,
             picture_timeout: None,
+            persistence: None,
         }),
         ..Default::default()
     };

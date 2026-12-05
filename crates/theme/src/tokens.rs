@@ -2,15 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::color::Oklch;
-
-mod embedded {
-    include!(concat!(env!("OUT_DIR"), "/embedded_themes.rs"));
-}
 
 /// Color tokens every theme must define, in canonical order.
 pub const COLOR_TOKENS: &[&str] = &[
@@ -158,7 +153,7 @@ fn read(path: &Path) -> Result<String, TokenError> {
 }
 
 impl ThemeSet {
-    fn assemble(
+    pub(crate) fn assemble(
         base: (&Path, &str),
         palette: (&Path, &str),
         themes: Vec<(PathBuf, String)>,
@@ -202,24 +197,6 @@ impl ThemeSet {
             .map(|p| read(&p).map(|t| (p, t)))
             .collect::<Result<Vec<_>, _>>()?;
         Self::assemble((&base_path, &base), (&palette_path, &palette), themes)
-    }
-
-    /// The token set embedded at build time. Panics, naming the file, if a
-    /// shipped file is malformed.
-    pub fn embedded() -> &'static ThemeSet {
-        static SET: OnceLock<ThemeSet> = OnceLock::new();
-        SET.get_or_init(|| {
-            let themes = embedded::THEME_FILES
-                .iter()
-                .map(|(name, text)| (PathBuf::from(format!("themes/{name}")), (*text).to_owned()))
-                .collect();
-            Self::assemble(
-                (Path::new("base.json"), embedded::BASE_JSON),
-                (Path::new("agent-palette.json"), embedded::PALETTE_JSON),
-                themes,
-            )
-            .unwrap_or_else(|e| panic!("embedded design tokens are malformed: {e}"))
-        })
     }
 
     pub fn theme(&self, id: &str) -> Option<&ThemeFile> {

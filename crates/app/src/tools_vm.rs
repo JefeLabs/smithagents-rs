@@ -83,7 +83,14 @@ impl RailToolVm {
 /// The model's tools in its order (the daemon's); `shown` the ids whose
 /// pane is on screen. A tool listed twice gets one button, the first.
 pub fn rail_tools(model: &ShellModel, icons: &IconCache, shown: &[String]) -> Vec<RailToolVm> {
-    let plugins = model.plugins();
+    rail_tools_from_plugins(model.plugins(), icons, shown)
+}
+
+pub fn rail_tools_from_plugins(
+    plugins: &PluginsModel,
+    icons: &IconCache,
+    shown: &[String],
+) -> Vec<RailToolVm> {
     let mut seen = std::collections::HashSet::new();
     plugins
         .tools()

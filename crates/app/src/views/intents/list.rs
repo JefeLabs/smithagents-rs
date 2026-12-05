@@ -26,7 +26,7 @@ use super::{
     CARD_HEADING_ID, CARD_LINE_ID, CARD_META_ID, CARD_SLUG_ID, CARD_TITLE_ID, INTENTS_EMPTY_ID,
     INTENTS_FILTER_ID, INTENTS_NEW_ID, INTENTS_TITLE_ID, INTENT_LIST_ID, TITLE,
 };
-use crate::intent_vm::{intent_cards, list_empty_text, IntentCardVm, IntentFilterChoice};
+use crate::intent_vm::{intent_cards_for, list_empty_text_for, IntentCardVm, IntentFilterChoice};
 use crate::views::agents::status_dot;
 use crate::views::pane_heading;
 
@@ -47,11 +47,18 @@ impl IntentsPane {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (cards, empty) = {
-            let state = self.state.read(cx);
-            let model = state.model();
+            let intents_state = self.services.intents.read(cx);
+            let intents = intents_state.intents();
+            let agents = self.services.agents.read(cx).agents();
+            let conn = self.services.connection.read(cx);
             (
-                intent_cards(model, self.filter, state.now()),
-                list_empty_text(model, self.filter),
+                intent_cards_for(&intents, &agents, self.filter, conn.now()),
+                list_empty_text_for(
+                    &intents,
+                    intents_state.intents_loaded(),
+                    conn.connection(),
+                    self.filter,
+                ),
             )
         };
         self.sync_card_focus(&cards, cx);
