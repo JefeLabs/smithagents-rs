@@ -341,7 +341,7 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
         if let Some(entry) = &b.entry {
             write_atomic(&dir.join(entry), &b.bytes, FILE_MODE)?;
         }
-        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, FILE_MODE)?;
+        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir)?;
         write_atomic(&dir.join("plugin.toml"), b.manifest.as_bytes(), FILE_MODE)?;
         ids.push(b.spec.id.to_string());
     }
@@ -433,23 +433,14 @@ fn manifest_text(spec: &Spec, entry: Option<&str>) -> Result<String, PackError> 
     })
 }
 
-/// `text` with its top-level `entry = ...` line naming `entry`. The line is
-/// found before the first table, where the top-level keys end.
+/// `text` with its top-level `entry = ...` key naming `entry`, preserving
+/// comments and formatting via `toml_edit`.
 fn with_entry(text: &str, entry: &str) -> String {
-    let mut in_header = true;
-    let mut out = String::with_capacity(text.len() + entry.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            in_header = false;
-        }
-        if in_header && trimmed.starts_with("entry") && trimmed[5..].trim_start().starts_with('=') {
-            out.push_str(&format!("entry = \"{entry}\"\n"));
-        } else {
-            out.push_str(line);
-        }
+    if let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() {
+        doc["entry"] = toml_edit::value(entry);
+        return doc.to_string();
     }
-    out
+    text.to_string()
 }
 
 fn profile(release: bool) -> &'static str {
@@ -493,9 +484,9 @@ fn run(mut cmd: Command, packages: &[&str]) -> Result<(), PackError> {
 
 /// Copies every icon file `manifest` names from the plugin's crate directory
 /// `from` into its packed folder `to`, at the same relative path, with
-/// `mode`. A folder made on the way is kept from others' writing, as
+/// [`FILE_MODE`]. A folder made on the way is kept from others' writing, as
 /// discovery requires. A named file that does not exist fails the pack.
-fn copy_icons(manifest: &Manifest, from: &Path, to: &Path, mode: u32) -> Result<(), PackError> {
+fn copy_icons(manifest: &Manifest, from: &Path, to: &Path) -> Result<(), PackError> {
     for (_, file) in manifest.icon_files() {
         let source = from.join(file);
         let bytes = fs::read(&source).map_err(io_at(&source))?;
@@ -507,7 +498,7 @@ fn copy_icons(manifest: &Manifest, from: &Path, to: &Path, mode: u32) -> Result<
                 keep_others_from_writing(&folder).map_err(io_at(&folder))?;
             }
         }
-        write_atomic(&to.join(file), &bytes, mode)?;
+        write_atomic(&to.join(file), &bytes, FILE_MODE)?;
     }
     Ok(())
 }
@@ -641,10 +632,19 @@ mod entry_tests {
     #[test]
     fn only_the_top_level_entry_line_is_replaced() {
         let text =
-            "id = \"x\"\nentry = \"old.dylib\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n";
+            "# comment kept\nid = \"x\"\nentry = \"old.dylib\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n";
         assert_eq!(
             with_entry(text, "new.so"),
-            "id = \"x\"\nentry = \"new.so\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n"
+            "# comment kept\nid = \"x\"\nentry = \"new.so\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n"
+        );
+    }
+
+    #[test]
+    fn missing_top_level_entry_is_inserted_before_tables_preserving_comments() {
+        let text = "# header comment\nid = \"x\"\nhost = \"wasm\"\n\n# section comment\n[[resources]]\nkind = \"items\"\n";
+        assert_eq!(
+            with_entry(text, "plugin.wasm"),
+            "# header comment\nid = \"x\"\nhost = \"wasm\"\nentry = \"plugin.wasm\"\n\n# section comment\n[[resources]]\nkind = \"items\"\n"
         );
     }
 }
@@ -699,7 +699,7 @@ icon = {{ file = "{tool}" }}
         }
 
         let m = manifest("icons/plugin.svg", "icons/tools/items.svg");
-        copy_icons(&m, source.path(), packed.path(), FILE_MODE).unwrap();
+        copy_icons(&m, source.path(), packed.path()).unwrap();
 
         assert_eq!(
             fs::read(packed.path().join("icons/plugin.svg")).unwrap(),
@@ -735,7 +735,7 @@ icon = {{ file = "{tool}" }}
         fs::write(source.path().join("icons/plugin.svg"), PLAIN).unwrap();
 
         let m = manifest("icons/plugin.svg", "icons/missing.svg");
-        let err = copy_icons(&m, source.path(), packed.path(), FILE_MODE).unwrap_err();
+        let err = copy_icons(&m, source.path(), packed.path()).unwrap_err();
 
         match err {
             PackError::Io { path, source: e } => {

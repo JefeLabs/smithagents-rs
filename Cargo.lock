@@ -8019,6 +8019,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasm-encoder 0.263.0",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-io",
@@ -8063,6 +8065,7 @@ dependencies = [
  "smithagents-plugin-protocol",
  "tempfile",
  "thiserror 2.0.21",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]

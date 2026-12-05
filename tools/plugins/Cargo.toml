@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 smithagents-plugin-protocol = { path = "../../crates/plugin-protocol" }
 thiserror.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

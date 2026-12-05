@@ -8,7 +8,8 @@
 //! linker, so a component that imports them fails to load. Every call runs
 //! in a fresh instance under a memory limit, a CPU budget and a call timeout.
 
-use std::path::Path;
+use std::path::{Component as PathComponent, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,11 +17,15 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use smithagents_plugin_protocol::{
     ActionOutcome, ActionPlan, ActionRequest, Auth, ContractError, HostMode, HttpError, HttpMethod,
     HttpRequest, HttpResponse, Item, LogLevel, PluginError, SyncPage, SyncRequest,
-    MAX_FIELDS_BYTES, MAX_PAGE_ITEMS, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS, MAX_PLAN_REQUESTS,
+    MAX_FIELDS_BYTES, MAX_ID_BYTES, MAX_PAGE_ITEMS, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS,
+    MAX_PLAN_REQUESTS, MAX_URL_BYTES,
 };
+use tokio::sync::Semaphore;
+use wasmparser::{Encoding, Parser, Payload};
 use wasmtime::component::{Component, HasData, HasSelf, Linker, ResourceTable};
 use wasmtime::{
-    Cache, CacheConfig, Config, Engine, EngineWeak, ResourceLimiter, Store, Trap, UpdateDeadline,
+    Cache, CacheConfig, Config, Engine, EngineWeak, Inlining, OptLevel, RegallocAlgorithm,
+    ResourceLimiter, Store, Trap, UpdateDeadline,
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -77,31 +82,295 @@ const MAX_TABLES: usize = 64;
 /// not see: entries in the store's resource table (streams, pollables), and
 /// the bytes one `wasi:random` call may ask for.
 const MAX_RESOURCES: usize = 1024;
+const MAX_COMPONENT_HANDLES: usize = 1_024;
+const MAX_HOSTCALL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RANDOM_BYTES: u64 = 1 << 20;
 /// Larger component files are refused before they are read.
 const MAX_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
+const COMPILE_PERMITS: usize = 2;
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_WASM_NESTING: usize = 8;
+const MAX_WASM_MODULES: usize = 64;
+const MAX_WASM_TYPES: usize = 25_000;
+const MAX_WASM_FUNCTIONS: usize = 25_000;
+const MAX_WASM_TABLES: usize = 256;
+const MAX_WASM_MEMORIES: usize = 64;
+const MAX_WASM_GLOBALS: usize = 10_000;
+const MAX_WASM_LOCALS_PER_FUNC: u32 = 10_000;
+const MAX_WASM_FUNC_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The one Wasmtime engine of a daemon, with its epoch ticker thread. The
 /// ticker stops once the engine and every runtime built on it are dropped.
 pub struct WasmEngine {
     engine: Engine,
+    compile_permits: Arc<Semaphore>,
 }
 
 impl WasmEngine {
-    /// With `cache_dir`, compiled components are cached on disk there.
+    /// With `cache_dir`, compiled components are cached on disk there after
+    /// verifying that `cache_dir` and its ancestors are safe real directories.
     pub fn new(cache_dir: Option<&Path>) -> Result<WasmEngine, LoadError> {
         let mut config = Config::new();
         config.epoch_interruption(true);
+        config.cranelift_opt_level(OptLevel::None);
+        config.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
+        config.compiler_inlining(Inlining::No);
+        config.max_wasm_stack(MAX_WASM_STACK_BYTES);
+        config.wasm_backtrace_max_frames(std::num::NonZeroUsize::new(32));
         if let Some(dir) = cache_dir {
+            let safe_dir = validate_cache_dir(dir)?;
             let mut cache = CacheConfig::new();
-            cache.with_directory(std::path::absolute(dir)?);
+            cache.with_directory(safe_dir);
             let cache = Cache::new(cache).map_err(|e| engine_error("cache", &e))?;
             config.cache(Some(cache));
         }
         let engine = Engine::new(&config).map_err(|e| engine_error("engine", &e))?;
         spawn_ticker(engine.weak())?;
-        Ok(WasmEngine { engine })
+        Ok(WasmEngine {
+            engine,
+            compile_permits: Arc::new(Semaphore::new(COMPILE_PERMITS)),
+        })
     }
+}
+
+fn refused(message: impl Into<String>) -> LoadError {
+    LoadError::Refused {
+        message: message.into(),
+    }
+}
+
+#[cfg(unix)]
+fn check_ancestor_dir(path: &Path, euid: u32) -> Result<PathBuf, LoadError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(target_os = "macos")]
+    if meta.file_type().is_symlink()
+        && meta.uid() == 0
+        && (path == Path::new("/var") || path == Path::new("/tmp"))
+    {
+        let target = std::fs::read_link(path)?;
+        let expected = if path == Path::new("/var") {
+            Path::new("private/var")
+        } else {
+            Path::new("private/tmp")
+        };
+        if target == expected {
+            let priv_meta = std::fs::symlink_metadata("/private")?;
+            if priv_meta.file_type().is_symlink()
+                || !priv_meta.file_type().is_dir()
+                || priv_meta.uid() != 0
+                || (priv_meta.mode() & 0o022) != 0
+            {
+                return Err(refused("wasm cache /private ancestor is not safe"));
+            }
+            let resolved = Path::new("/").join(expected);
+            let res_meta = std::fs::symlink_metadata(&resolved)?;
+            if res_meta.file_type().is_symlink()
+                || !res_meta.file_type().is_dir()
+                || res_meta.uid() != 0
+                || ((res_meta.mode() & 0o022) != 0 && (res_meta.mode() & 0o1000) == 0)
+            {
+                return Err(refused("wasm cache system directory is not safe"));
+            }
+            return Ok(resolved);
+        }
+    }
+
+    if meta.file_type().is_symlink() {
+        return Err(refused("wasm cache directory has a symlink ancestor"));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(refused("wasm cache directory ancestor is not a directory"));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if uid != euid && uid != 0 {
+        return Err(refused(
+            "wasm cache directory ancestor is owned by another user",
+        ));
+    }
+    if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+        return Err(refused(
+            "wasm cache directory ancestor is writable by others without sticky bit",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn validate_cache_dir(dir: &Path) -> Result<PathBuf, LoadError> {
+    let abs = std::path::absolute(dir)?;
+    let Some(parent) = abs.parent() else {
+        return Err(refused(
+            "wasm cache directory cannot be the filesystem root",
+        ));
+    };
+
+    #[cfg(unix)]
+    let resolved_parent = {
+        let euid = rustix::process::geteuid().as_raw();
+        let mut cur = PathBuf::new();
+        for comp in parent.components() {
+            match comp {
+                PathComponent::RootDir => cur.push(PathComponent::RootDir),
+                PathComponent::Normal(part) => {
+                    cur.push(part);
+                    cur = check_ancestor_dir(&cur, euid)?;
+                }
+                PathComponent::CurDir => {}
+                PathComponent::ParentDir | PathComponent::Prefix(_) => {
+                    return Err(refused("wasm cache directory path is not canonical"));
+                }
+            }
+        }
+        cur
+    };
+
+    #[cfg(not(unix))]
+    let resolved_parent = parent.to_path_buf();
+
+    let Some(leaf) = abs.file_name() else {
+        return Err(refused("wasm cache directory must have a directory name"));
+    };
+    let leaf_path = resolved_parent.join(leaf);
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{fstat, open, Mode, OFlags};
+
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&leaf_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(LoadError::Io(e)),
+        }
+        let fd = open(
+            &leaf_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            refused(format!(
+                "wasm cache directory is not a safe real directory: {e}"
+            ))
+        })?;
+        let stat = fstat(&fd).map_err(std::io::Error::from)?;
+        if stat.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(refused("wasm cache directory is owned by another user"));
+        }
+        if (stat.st_mode & 0o077) != 0 {
+            return Err(refused(
+                "wasm cache directory permissions must be 0700 or stricter",
+            ));
+        }
+    }
+
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&leaf_path)?;
+
+    Ok(leaf_path)
+}
+
+fn validate_component_structure(bytes: &[u8]) -> Result<(), LoadError> {
+    let mut depth: usize = 0;
+    let mut modules: usize = 0;
+    let mut types: usize = 0;
+    let mut functions: usize = 0;
+    let mut tables: usize = 0;
+    let mut memories: usize = 0;
+    let mut globals: usize = 0;
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload.map_err(|e| invalid(format!("invalid WebAssembly binary: {e}")))?;
+        match payload {
+            Payload::Version {
+                encoding: Encoding::Component,
+                ..
+            } => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_WASM_NESTING {
+                    return Err(refused("component nesting exceeds limit"));
+                }
+            }
+            Payload::Version {
+                encoding: Encoding::Module,
+                ..
+            } => {
+                depth = depth.saturating_add(1);
+                modules = modules.saturating_add(1);
+                if depth > MAX_WASM_NESTING {
+                    return Err(refused("component module nesting exceeds limit"));
+                }
+                if modules > MAX_WASM_MODULES {
+                    return Err(refused("component contains too many core modules"));
+                }
+            }
+            Payload::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Payload::TypeSection(s) => {
+                types = types.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if types > MAX_WASM_TYPES {
+                    return Err(refused("component declares too many types"));
+                }
+            }
+            Payload::ComponentTypeSection(s) => {
+                types = types.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if types > MAX_WASM_TYPES {
+                    return Err(refused("component declares too many types"));
+                }
+            }
+            Payload::FunctionSection(s) => {
+                functions =
+                    functions.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if functions > MAX_WASM_FUNCTIONS {
+                    return Err(refused("component declares too many functions"));
+                }
+            }
+            Payload::TableSection(s) => {
+                tables = tables.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if tables > MAX_WASM_TABLES {
+                    return Err(refused("component declares too many tables"));
+                }
+            }
+            Payload::MemorySection(s) => {
+                memories =
+                    memories.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if memories > MAX_WASM_MEMORIES {
+                    return Err(refused("component declares too many memories"));
+                }
+            }
+            Payload::GlobalSection(s) => {
+                globals = globals.saturating_add(usize::try_from(s.count()).unwrap_or(usize::MAX));
+                if globals > MAX_WASM_GLOBALS {
+                    return Err(refused("component declares too many globals"));
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let range = body.range();
+                if range.end.saturating_sub(range.start) > MAX_WASM_FUNC_BYTES {
+                    return Err(refused("component function body exceeds size limit"));
+                }
+                let locals = body
+                    .get_locals_reader()
+                    .map_err(|e| invalid(format!("invalid WebAssembly function locals: {e}")))?;
+                let mut total_locals: u32 = 0;
+                for local in locals {
+                    let (count, _) = local
+                        .map_err(|e| invalid(format!("invalid WebAssembly local entry: {e}")))?;
+                    total_locals = total_locals.saturating_add(count);
+                    if total_locals > MAX_WASM_LOCALS_PER_FUNC {
+                        return Err(refused("component function declares too many locals"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn engine_error(what: &str, err: &wasmtime::Error) -> LoadError {
@@ -182,14 +451,28 @@ impl WasmRuntime {
         limits: WasmLimits,
     ) -> Result<WasmRuntime, LoadError> {
         let bytes = read_component(component).await?;
+        validate_component_structure(&bytes)?;
+        let permit = tokio::time::timeout(
+            COMPILE_TIMEOUT,
+            engine.compile_permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| refused("WebAssembly compilation queue timed out"))?
+        .map_err(|_| invalid("WebAssembly compiler semaphore closed".into()))?;
         let engine = engine.engine.clone();
         let compiler = engine.clone();
-        // Compiling is CPU-bound and can take seconds.
-        let component =
-            tokio::task::spawn_blocking(move || Component::from_binary(&compiler, &bytes))
-                .await
-                .map_err(|e| invalid(e.to_string()))?
-                .map_err(|e| invalid(describe(&e)))?;
+        // Compiling is CPU-bound and bounded by semaphore + timeout.
+        let component = tokio::time::timeout(
+            COMPILE_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Component::from_binary(&compiler, &bytes)
+            }),
+        )
+        .await
+        .map_err(|_| refused("WebAssembly compilation timed out"))?
+        .map_err(|e| invalid(e.to_string()))?
+        .map_err(|e| invalid(describe(&e)))?;
 
         let linker = linker(&engine).map_err(|e| invalid(describe(&e)))?;
         let pre = linker
@@ -259,6 +542,8 @@ impl WasmRuntime {
     fn store(&self, call: Option<CallHandle>) -> Store<State> {
         let mut store = Store::new(&self.engine, State::new(&self.limits, call));
         store.limiter(|s| &mut s.limiter);
+        store.set_hostcall_fuel(MAX_HOSTCALL_BYTES);
+        store.set_max_component_handles(MAX_COMPONENT_HANDLES);
         // One tick of budget each time the deadline passes while guest code
         // runs; then yield, so a busy guest does not hold an async worker.
         // The next deadline is set after the yield, so time spent waiting on
@@ -380,10 +665,36 @@ impl PluginRuntime for WasmRuntime {
             .within(cancel, run)
             .await?
             .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
-        Ok(ActionOutcome::new(outcome.message)
-            .with_url(outcome.url)
-            .with_sync(outcome.sync))
+        outcome_from_wit(outcome)
     }
+}
+
+fn outcome_from_wit(outcome: wit_actions::ActionOutcome) -> Result<ActionOutcome, CallError> {
+    if outcome.message.len() > MAX_FIELDS_BYTES {
+        return Err(contract(
+            "an action outcome's message is larger than 64 KiB",
+        ));
+    }
+    if outcome
+        .url
+        .as_ref()
+        .is_some_and(|u| u.len() > MAX_URL_BYTES)
+    {
+        return Err(contract("an action outcome's URL is longer than 4 KiB"));
+    }
+    if outcome.sync.len() > MAX_PAGE_ITEMS {
+        return Err(contract(
+            "an action outcome names too many resources to sync",
+        ));
+    }
+    if outcome.sync.iter().any(|kind| kind.len() > MAX_ID_BYTES) {
+        return Err(contract(
+            "an action outcome's sync resource kind is longer than 4 KiB",
+        ));
+    }
+    Ok(ActionOutcome::new(outcome.message)
+        .with_url(outcome.url)
+        .with_sync(outcome.sync))
 }
 
 fn call_error(err: &wasmtime::Error) -> CallError {
@@ -394,6 +705,9 @@ fn call_error(err: &wasmtime::Error) -> CallError {
     }
     match err.downcast_ref::<Trap>() {
         Some(Trap::Interrupt) => CallError::Limit { what: "cpu".into() },
+        Some(Trap::HostcallFuelExhausted) => CallError::Limit {
+            what: "hostcall".into(),
+        },
         Some(trap) => CallError::Crashed {
             message: trap.to_string(),
         },
@@ -877,6 +1191,13 @@ mod tests {
     fn traps_map_to_call_errors() {
         let cpu = wasmtime::Error::new(Trap::Interrupt);
         assert_eq!(call_error(&cpu), CallError::Limit { what: "cpu".into() });
+        let hostcall = wasmtime::Error::new(Trap::HostcallFuelExhausted);
+        assert_eq!(
+            call_error(&hostcall),
+            CallError::Limit {
+                what: "hostcall".into()
+            }
+        );
         let memory = wasmtime::Error::new(MemoryLimit).context("while growing");
         assert_eq!(
             call_error(&memory),
