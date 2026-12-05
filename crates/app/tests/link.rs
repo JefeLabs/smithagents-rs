@@ -1215,14 +1215,12 @@ impl Remote for FailingChecks {
     }
 }
 
-/// A key refused or a host key not known needs the owner, and asking again
-/// often can make that machine ban this computer: the link waits from
-/// `refused_backoff_min`, doubling up to `refused_backoff_max` (30 s and 10
-/// minutes by default), and says the same sentence and hint as before. Any
-/// other retried failure keeps the backoff it had. The limits are passed in
-/// short; only how long the link waited at least is asserted.
+/// A key refused or a host key not known needs the owner immediately, and
+/// retrying automatically can lock the account (`fail2ban`), so the link stops
+/// immediately with `LinkFailure::Stopped` and an actionable reconnect message.
+/// Any other retried failure keeps the backoff it had.
 #[tokio::test]
-async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
+async fn a_refused_key_or_an_unknown_host_key_stops_the_link_immediately() {
     let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let defaults = remote_config(remote);
     assert_eq!(
@@ -1247,11 +1245,16 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
         (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
         (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
         let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
-        until_true("four checks", || remote.gaps().len() >= 3).await;
-        let gaps = remote.gaps();
-        assert!(gaps[0] >= ms(150), "{line}: {gaps:?}");
-        assert!(gaps[1] >= ms(300), "{line}: {gaps:?}");
-        assert!(gaps[2] >= ms(300), "{line}: {gaps:?}");
+        until_true("stopped", || {
+            matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+        })
+        .await;
+        tokio::time::sleep(ms(50)).await;
+        assert!(
+            remote.gaps().is_empty(),
+            "{line}: non-retryable auth/host-key error must not retry: {:?}",
+            remote.gaps()
+        );
         let message = link.last_error().unwrap();
         assert!(
             message.starts_with(&format!("SSH to dev@build.example failed: {line} "))
@@ -1259,9 +1262,10 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
             "{message}"
         );
         assert_eq!(link.last_error_kind(), Some(LinkErrorKind::Unreachable));
+        drop_promptly(link).await;
     }
 
-    // Any other retried failure: the backoff it had, whatever the slow one.
+    // Any other retried failure: the backoff it had.
     for error in [
         RemoteError::SshTimedOut,
         RemoteError::SshFailed {
@@ -1297,10 +1301,10 @@ fn check_gaps(remote: &ScriptedRemote) -> Vec<Duration> {
 }
 
 /// The port-forward signs in on an SSH connection of its own: a key refused
-/// there needs the owner as one refused on the check does, and is asked
-/// again as slowly, with a sentence that names the forward's own test.
+/// there needs the owner immediately and stops the link with an actionable
+/// reconnect sentence naming the forward's own test.
 #[tokio::test]
-async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
+async fn a_refused_sign_in_of_the_port_forward_stops_the_link_immediately() {
     let home = TestHome::new();
     let info = local_daemon(&home).await;
     assert!(info.tls.is_none(), "the daemon serves HTTPS");
@@ -1315,11 +1319,12 @@ async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
     (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(10));
     (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
     let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
-    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
-    let gaps = check_gaps(&remote);
-    assert!(gaps[0] >= ms(150), "{gaps:?}");
-    assert!(gaps[1] >= ms(300), "{gaps:?}");
-    assert!(gaps[2] >= ms(300), "{gaps:?}");
+    until_true("stopped", || {
+        matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+    })
+    .await;
+    tokio::time::sleep(ms(50)).await;
+    assert_eq!(remote.times(Asked::Check), 1);
     let sentence = format!(
         "The SSH port-forward to dev@build.example failed: {line} The port-forward signs in on a \
          connection of its own: check that \"ssh -o ControlMaster=no -o ControlPath=none \
@@ -1328,16 +1333,14 @@ async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
     let failure = link.last_failure();
     assert_eq!(
         failure,
-        Some(LinkFailure::Other {
+        Some(LinkFailure::Stopped {
             message: sentence.clone(),
             kind: LinkErrorKind::Unreachable
         })
     );
     assert_eq!(
         banner_text("build box", &Connection::Reconnecting, failure.as_ref()),
-        Some(format!(
-            "Reconnecting to the daemon on build box…\n{sentence}"
-        ))
+        Some(sentence)
     );
     drop_promptly(link).await;
 }

@@ -1162,6 +1162,9 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
         }
         RemoteError::NoLocalRelay => "SmithAgents could not open its local relay.".to_owned(),
         RemoteError::RunsThere => format!("A SmithAgents daemon is running on {runtime} now."),
+        RemoteError::OperationInProgress => format!(
+            "Another operation is already updating the daemon on {runtime}. Wait a moment and try again."
+        ),
     }
 }
 
