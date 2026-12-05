@@ -20,7 +20,7 @@ use super::{
     clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, PluginBackend,
     Problem,
 };
-use crate::lifecycle::panic_text;
+use crate::lifecycle::panic_detail;
 use crate::plugins::settings;
 use crate::store::StoreError;
 
@@ -96,7 +96,7 @@ pub(super) async fn run(inner: Arc<Inner>, id: String, kind: String, token: u64)
     };
     let body = AssertUnwindSafe(body(&inner, plugin, &kind, token, &mut progress));
     if let Err(panic) = body.catch_unwind().await {
-        let end = End::Panicked(format!("the sync panicked: {}", panic_text(&*panic)));
+        let end = End::Panicked(format!("the sync panicked: {}", panic_detail(&*panic)));
         finish(&inner, plugin, &kind, token, &progress, end).await;
     }
 }

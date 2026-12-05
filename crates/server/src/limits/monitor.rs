@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn};
 use super::rules::{self, Cadence, CpuWindow, Inputs, Readings};
 use super::{day_of, week_of, MachineProbe, Period, StartGate, WallClock};
 use crate::events::EventBus;
-use crate::lifecycle::panic_text;
+use crate::lifecycle::panic_detail;
 use crate::queue::Kicker;
 use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
@@ -315,7 +315,10 @@ impl LimitsMonitor {
                 every.tick().await;
                 let sample = AssertUnwindSafe(monitor.sample_next(&mut cadence));
                 if let Err(panic) = sample.catch_unwind().await {
-                    error!("a sample of the machine panicked: {}", panic_text(&*panic));
+                    error!(
+                        "a sample of the machine panicked: {}",
+                        panic_detail(&*panic)
+                    );
                 }
             }
         });

@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{run, Inner, Live, Managed, Problem};
-use crate::lifecycle::panic_text;
+use crate::lifecycle::panic_detail;
 
 /// Whether the plugin can start another run now: loaded and allowed to run,
 /// enabled, and under `max_per_plugin` concurrent runs.
@@ -115,7 +115,10 @@ pub(super) async fn scheduler(inner: Weak<Inner>, wake: Arc<Notify>) {
             }
             // A panic here is a bug; the scheduler keeps going regardless.
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| pass(&inner))) {
-                tracing::error!("a plugin scheduling pass panicked: {}", panic_text(&*panic));
+                tracing::error!(
+                    "a plugin scheduling pass panicked: {}",
+                    panic_detail(&*panic)
+                );
             }
             next_wake(&inner)
         };
