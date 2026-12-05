@@ -152,15 +152,17 @@ and image; and which provider is built first.
   `crates/plugin-host/src/commands.rs`, `CommandFinder`): a command is looked up in
   `PATH`, SmithAgents' own mise shims (`<home>/mise/data/shims`, first), the person's
   mise shims, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`; version-checked
-  with `MISE_NOT_FOUND_AUTO_INSTALL=false`. **The folder rule** (the cleanup's Area 3,
-  kept strict by decision 123): every folder on the way to the file, links followed, must
-  be the person's or root's and writable by neither its group nor others (a group that is
-  the person's private group excepted), and the file likewise. On a Mac,
-  `/opt/homebrew/bin` and `/usr/local/bin` (`0775`, group `admin`) are refused until
-  `chmod g-w`; Docker Desktop's `docker` is a link from `/usr/local/bin` (or
-  `~/.docker/bin`) into `/Applications/Docker.app/…`, and `/Applications` is `0775`, group
-  `admin`, so it is refused even after that. A file a daemon flag gives
-  (`OverrideTo::Path`) is run as given, whoever can write it. **Variables**: a command
+  with `MISE_NOT_FOUND_AUTO_INSTALL=false`. **The folder rule** (the cleanup's Area 3, as
+  decision 130 amends it on `fix/folder-rule`, which merges ahead of this part): every
+  folder on the way to the file, links followed, must be the person's or root's and
+  writable by neither its group nor others, except a group that is the person's private
+  group and, on macOS only, the groups `admin` and `wheel` (`is_admin_group`), whose members
+  can act as root already; a folder writable by any other group (`staff`) or by others is
+  refused; the file itself is held as strictly as the cleanup made it; Linux is unchanged.
+  So on a Mac Homebrew's folders, `/usr/local/bin` and `/Applications` (all `0775` in
+  `admin`) pass, and Docker Desktop's `docker`, a link from `/usr/local/bin` (or
+  `~/.docker/bin`) into `/Applications/Docker.app/…`, is found by the lookup. A file a
+  daemon flag gives (`OverrideTo::Path`) is run as given, whoever can write it. **Variables**: a command
   gets only an allowed list from the daemon's environment (`set_command_env` in
   `crates/plugin-host/src/secrets.rs`: `BASE_ENV_ALLOWLIST` with `PATH`, `HOME`, `USER`,
   `SHELL`, locale, XDG, TLS and proxy variables; the platform's, such as `SSH_AUTH_SOCK`;
@@ -598,7 +600,7 @@ A reach (`GET /v1/runtime-machines/{id}/reach`, only when `state = running`):
 ```
 
 A container's reach names the `program` the provider daemon itself runs for the engine (the
-file its lookup or the person's setting chose, C21), so the app runs that same file for
+file its lookup or its `--docker-bin` flag chose, C21), so the app runs that same file for
 `docker exec`; the app checks it is an absolute path to a regular, executable file before
 it runs it. `https_port` is the one port number the container's daemon listens on inside
 and the engine publishes on `127.0.0.1` outside (see the container's section).
@@ -787,8 +789,8 @@ Each is a question, each says what stays and what is lost, none is automatic.
 **The Runtime choice** of the New Workspace form and of "Add runtime…" (B3) gains a third
 group. Choices: "This computer" · "Another machine, over SSH" · "A new machine, made by a
 provider". The third shows a "Provider" choice listing every provider with its state, and the
-fields of the provider's options. A provider whose `needs` include a setting (Coder's address,
-the container's Docker file) shows that setting's field here too, built from the manifest's
+fields of the provider's options. A provider whose `needs` include a setting (Coder's address)
+shows that setting's field here too, built from the manifest's
 `[[settings]]` by `form_vm.rs` and saved with `PUT /v1/plugins/{id}/settings` before the plan
 is asked for: the app has no other place to edit a plugin's settings. "Add runtime…" is B3's
 second plan's form, so this group is built after that plan has merged. "A machine you
@@ -864,8 +866,7 @@ Under cargo no test may reach a real program or a real provider (the rules, deci
   agent programs to **`docker` and `coder`**: found only where a flag gives them, `--docker-bin
   <path>` and `--coder-bin <path>` (new flags of `crates/smithagentsd/src/main.rs`, folded
   into `program_finder` as `--work-bin` is); otherwise the provider is `needs_setup` with the
-  program's sentence and the guard's, and nothing is run. Under the guard the container's
-  setting `docker_file` (C21) is not read either: only the flag counts. `GUARD_NOTICE`, the
+  program's sentence and the guard's, and nothing is run. `GUARD_NOTICE`, the
   line the daemon logs at its start, names the two new programs. `SMITHAGENTS_NO_MISE_INSTALL`
   (also set by `.cargo/config.toml`) keeps an Install of `coder` from running mise, as for
   every command.
@@ -929,25 +930,25 @@ untouched; `RemoteConfig`'s SSH members (`ssh_program`, `destination`, `ssh_port
 `Ssh` channel's own configuration, and `RemoteConfig` keeps `home`, `https` and
 `https_address`. The app runs the engine as it runs `ssh`, but not by a name of its own: it
 runs the reach's `program`, the file the provider daemon chose (an app started from the
-Finder has no `/usr/local/bin` on its `PATH`, and the folder rule and C21 decide in one place).
+Finder has no `/usr/local/bin` on its `PATH`, and the daemon's lookup, with its folder rule,
+then decides for both).
 It runs it with `DOCKER_HOST` and `DOCKER_CONTEXT` removed from its environment, as the
 daemon's allowed list leaves them out, so both use Docker's own current context.
 
-**Finding `docker`.** The lookup's folder rule (decision 123) refuses Docker Desktop's `docker`
-on a Mac: the link in `/usr/local/bin` (or `~/.docker/bin`) points into
-`/Applications/Docker.app/Contents/Resources/bin/`, and `/Applications` is `0775`, group
-`admin`. A `docker` installed by Homebrew is refused while `/opt/homebrew/bin` and the folders
-its link passes through are group-writable. So the plugin declares one setting, `docker_file`
-(`kind = "text"`, label `Docker program`): a file the person names, run as given, as a
-`--docker-bin` flag's file is (C21), through the finder's `OverrideTo::Path`. When neither the
-lookup nor the setting gives a `docker`, the provider is `needs_setup` and its `needs` name the
-setting, so the form shows the field (the sentence is in the table below).
+**Finding `docker`.** By the lookup, as every command (C21). Under decision 130 Docker
+Desktop's `docker` (the link in `/usr/local/bin` or `~/.docker/bin` into
+`/Applications/Docker.app/Contents/Resources/bin/`) and Homebrew's are found: their folders
+are the person's or root's, writable only by `admin`. The plugin declares no setting for it.
+`--docker-bin` exists for the cargo guard (tests) and for a daemon a person starts by hand;
+the app starts its own daemon without it, so a `docker` in a folder that `staff`, another
+group or others can write reads as not found. When no `docker` is found the provider is
+`needs_setup` with the sentence in the table below.
 
 **The credential.** None: the engine is the user's own, reached by its socket. `docker` runs
 with the allowed variables only (no `DOCKER_*`), so Docker's current context in its own
 configuration (`~/.docker/config.json`, read through `HOME`) decides the engine. The plan
-lists no secret. "Needs setup" is a missing or refused `docker`, or "Docker is not running",
-never a missing secret.
+lists no secret. "Needs setup" is a `docker` not found, or "Docker is not running", never a
+missing secret.
 
 **Create, start, stop, delete** (`docker` subcommands, to confirm against Docker's reference):
 
@@ -980,8 +981,7 @@ the owner supplies `smithagentsd` for it in `<app home>/daemons/linux-aarch64/`,
 
 | Failure | Sentence |
 |---|---|
-| `docker` not found (none, or only where the folder rule refuses it: the lookup does not tell the two apart) | `SmithAgents did not find docker in a folder it runs programs from. If Docker is installed, name its program under Docker program; otherwise install it from <page> (SmithAgents never installs it).` |
-| the setting names no executable file | `Docker program does not name a program file.` |
+| `docker` not found (none, or only in a folder the rule refuses: the lookup does not tell the two apart) | `SmithAgents did not find docker on this computer. Install Docker from <page>; SmithAgents never installs it.` |
 | engine not running (`docker info` fails) | `Docker is installed but not running. Start it, then try again.` |
 | the current context is another machine's | `Docker's current context is another machine's. A container on this computer needs this computer's engine.` |
 | `P` taken at a start (`docker start` fails on the port) | `Another program now uses the port of <name> on this computer. Stop it, then start <name> again.` |
@@ -1003,7 +1003,8 @@ app's `DockerExec` channel runs the real `.sh` files, under each shell of `shell
 `crates/client/tests/remote_scripts.rs` does; `tools/test-support` gets a `FakeDocker` beside
 `FakeSsh`, and `ScriptedRemote` serves the screens. The arguments the client and the adapter
 build are checked by the fake as `fake-ssh` checks its options (one shared list). The folder
-rule's refusal is tested on a scratch folder made group-writable, never on `/Applications`.
+rule's refusal is tested on a scratch folder writable by a group other than `admin` or `wheel`
+(a scratch folder's group on a Mac is `staff`), never on a folder of the system.
 No real engine, no network.
 
 **Real runs needed** (each the owner's to allow): (1) `docker version` and `docker info` recorded
@@ -1021,9 +1022,9 @@ Coder's command-line program to make one, and the Coder space becomes a runtime.
 
 **How it is reached.** Binding `.command`, command `coder` (`install_url`
 `https://coder.com/docs/install`; a mise hint only where mise's registry has it, measured as decision 97 was).
-The folder rule refuses a `coder` that Homebrew or Coder's install script put in `/opt/homebrew/bin` or
-`/usr/local/bin` until `chmod g-w` (decision 123); an Install through mise puts it in SmithAgents' own mise
-folder (`<home>/mise/data/shims`, looked in first), which passes.
+A `coder` that Homebrew or Coder's install script put in `/opt/homebrew/bin` or `/usr/local/bin` is found by
+the lookup (decision 130 keeps folders writable only by `admin` on a Mac); an Install through mise puts it in
+SmithAgents' own mise folder (`<home>/mise/data/shims`, looked in first).
 The deployment's address is the plugin's setting `url` (https), passed as `--url`; the session token is the secret
 `token`, given by `CODER_SESSION_TOKEN` (the CLI's reference documents `--token`/`--url` and their
 environment variables; for security the environment variable is preferred), `https://coder.com/docs/reference/cli`.
@@ -1039,8 +1040,8 @@ name from that file instead of assuming one, because Coder's host-name pattern c
 so the stanza's own host-key settings are kept as Coder wrote them. The rule "ends as an SSH destination" holds;
 the data path is the SSH port-forward only (C9).
 
-**The tunnel's own sign-in** (found when this design was checked against `main`; C22, for the coordinator to
-rule). The stanza's `ProxyCommand` runs `coder ssh --stdio` inside the app's `ssh`, and that `coder` must sign in
+**The tunnel's own sign-in** (found when this design was checked against `main`; C22, accepted by the
+coordinator on 2026-12-05). The stanza's `ProxyCommand` runs `coder ssh --stdio` inside the app's `ssh`, and that `coder` must sign in
 to the deployment; the app holds no secret, and C4 forbids the owner's own stored login. The design's answer:
 the adapter replaces the stanza's `ProxyCommand` with `"<the daemon's own program>" coder-stdio --home "<daemon
 home>" --coder "<the coder file the adapter runs>" --machine <id> %h` (so the guard's `--coder-bin` fake is the
@@ -1220,9 +1221,9 @@ creates an account, captures the screen or launches the app.
 - **The service** on a temporary home with a `FakeAdapter` (a code adapter that keeps machines in memory and can be told to hang, fail or answer late): the journal is written before the first call; a hung create ends `unknown` and is never repeated; a restart turns `busy` into `unknown`; the cap; `plan_changed` when the price changes between plan and create; `confirm_mismatch`; the idle exit waits for a busy record; no event, answer or log holds a token, an address or a path.
 - **The routes** through the real router with the fake adapter, every status and code above.
 - **The channels**: `FakeSsh` and `tools/fake-ssh` for the SSH providers with the `-F` file (which `crates/ssh-options` and the fake learn); `tools/fake-docker` for the container; the `.sh` files run in a scratch folder under each shell of `shells()`, framed by their nonce, through both channels.
-- **The folder rule and the variables**: `docker` and `coder` found in a scratch folder made group-writable are not found (never a test on `/Applications` or Homebrew's folders); the setting `docker_file` names a file that is then run as given; a `DOCKER_HOST` or `CODER_SESSION_TOKEN` set in the test's own environment never reaches the fake programs.
+- **The folder rule and the variables**: `docker` and `coder` in a scratch folder writable by a group other than `admin` or `wheel` are not found (never a test on a folder of the system or Homebrew's); `--docker-bin` names a file that is then run as given; a `DOCKER_HOST` or `CODER_SESSION_TOKEN` set in the test's own environment never reaches the fake programs.
 - **The loopback fake API** (`FakeProviderApi`): records each request; asserts the credential is only in the `Authorization` header; asserts that a create sent once is never sent again; can answer 401, 409, 429, 500, a late answer and a closed connection.
-- **The guards**: a daemon under cargo with neither flag has every provider `needs_setup` with the guard's sentence and runs nothing (the `docker_file` setting included); `SMITHAGENTS_NO_PROVIDER_NETWORK=1` with a non-loopback flag is `provider_network_off`; the fake machine's profile and the harness's start check carry the new variable.
+- **The guards**: a daemon under cargo with neither flag has every provider `needs_setup` with the guard's sentence and runs nothing; `SMITHAGENTS_NO_PROVIDER_NETWORK=1` with a non-loopback flag is `provider_network_off`; the fake machine's profile and the harness's start check carry the new variable.
 - **The app**: the list with a `machine` entry (read, kept, written back with every key it does not know; a frozen older reader keeps it as "Needs a newer SmithAgents"); `Place::Machine` rules (one machine, one Workspace); the forms' validation; the question's exact texts for each provider (a table test); the steps through a scripted provider client; Cancel before and after the create; Stop with 0, 2 and an unreachable daemon; Delete's route needs the exact name; the vocabulary test over the new constants, the guides and the daemon's sentences.
 - **The log rule** (B1's S6) holds over a whole run: no name, address, path, sentence, token or fingerprint in the app's or daemon's log.
 
@@ -1242,10 +1243,10 @@ What changed in this design when it was checked against `main` at `b426656`, one
 - The other machine's control is `.sh` files on `sh -s --` and `smithagentsd` subcommands (Area 7), not a script language: the container's channel streams the same files and command, each argument its own word.
 - `tools/fake-ssh` refuses any option it does not know and shares `crates/ssh-options` with the client: `-F` is added to both.
 - The connector connects to the lockfile's HTTPS port: a container's daemon listens on the same port number that the engine publishes on `127.0.0.1` (found while checking, not made by the cleanup).
-- The folder rule (Area 3, decision 123) refuses Docker Desktop's `docker` on a Mac even after `chmod g-w /usr/local/bin`: the container provider gets the setting `docker_file` (C21), and the app runs the `docker` the daemon chose (the reach's `program`) instead of an `AppConfig.docker_bin` of its own.
+- The folder rule (Area 3, as decision 130 amends it on macOS: folders writable only by `admin` or `wheel` pass) finds Docker Desktop's and Homebrew's `docker` by the lookup, so no setting is needed (C21); the app runs the `docker` the daemon chose (the reach's `program`) instead of an `AppConfig.docker_bin` of its own, since an app started from the Finder has no `/usr/local/bin` on its `PATH`.
 - A program the daemon runs gets only the allowed variables (Area 3): no `DOCKER_*` or `CODER_*` of the owner's shell reaches `docker` or `coder`; a Docker context on another machine is refused.
-- `coder` gets `--global-config` of our own, and Homebrew's `coder` needs `chmod g-w`; Install through mise passes the rule.
-- Coder's tunnel must sign in from the app's `ssh`, which holds no secret: proposed `smithagentsd coder-stdio` (C22, found while checking, to rule).
+- `coder` gets `--global-config` of our own; Homebrew's `coder` and an Install through mise are both found by the lookup.
+- Coder's tunnel must sign in from the app's `ssh`, which holds no secret: `smithagentsd coder-stdio` (C22, found while checking; accepted 2026-12-05).
 - Manifests are forward-compatible (Area 2): an unknown `[provides.runtime]` loads with a note instead of being refused, so the refusal of an installed provider is this part's code, and an older daemon ignores the role.
 - The plugin contract is 3 (`crates/plugin-sdk`); this part does not change it, and its manifests say `contract = 1` as the agent providers' do.
 - HTTP providers go through `HostServices`; the loopback test flag sets `HttpPolicy::allow_insecure_loopback`.
@@ -1263,8 +1264,8 @@ Six plans, each at most twelve tasks, each its own line in every estimate and re
 
 1. **The category, the contract and the provider daemon** (about 10 tasks): the manifest role and its rules; the embedded-only rule in discovery; the wire types and events, with `tools/contractgen`'s list; migration 0016 and the store; the service (journal, plan and fingerprint, operations, cap, idle exit, crash safety); the adapter trait and `FakeAdapter`; the routes and their errors; the guards and flags (`crates/smithagentsd/src/main.rs`) and the `.cargo/config.toml` change; `FakeProviderApi`; the guide `docs/runtime-providers.md` and the vocabulary tests (the daemon's now reading `crates/smithagentsd/src`).
 2. **The app's side** (about 11 tasks; starts once B3's second plan has merged): `Place::Machine` and the file's `machine` kind with its rules; `ProviderClient` on the root's runner; `Ssh` takes a per-runtime config file (`-F`, with `crates/ssh-options` and `tools/fake-ssh`) and `RemoteConfig` a `Reach`; the provider choice, its options and its missing settings in the New and Add forms; the plan question and the steps with Cancel; the Machines section; a machine runtime's row, state and menu; the Stop, Start and Delete questions; the link's use of the reach and the stopped state; the texts and the vocabulary test. Built on a fake provider.
-3. **A container on this computer** (about 11 tasks): `Channel` under `SshRemote`, with `Ssh` and `DockerExec`; the `container` adapter; the image build; options and mounts; reach, the one port and `program`; the `docker_file` setting, the folder rule's sentence and the guard for `docker`; `tools/fake-docker`; the check's non-root line; the guide chapter; the recorded-run notes. **First**, because it needs no account and no money, and because it settles the one contract change (the channel) that the others do not need.
-4. **Coder** (about 10 tasks): the `coder` adapter with its own `--global-config`; templates as choices; `config-ssh` into our file; the tunnel's sign-in (`smithagentsd coder-stdio`, as C22 is ruled); its recordings; `fake-coder`; the sentences; the guide chapter. Second: free to run against a self-hosted deployment, no price to get right, and it exercises the SSH channel with a ProxyCommand.
+3. **A container on this computer** (about 11 tasks): `Channel` under `SshRemote`, with `Ssh` and `DockerExec`; the `container` adapter; the image build; options and mounts; reach, the one port and `program`; the not-found sentence and the guard for `docker`; `tools/fake-docker`; the check's non-root line; the guide chapter; the recorded-run notes. **First**, because it needs no account and no money, and because it settles the one contract change (the channel) that the others do not need.
+4. **Coder** (about 10 tasks): the `coder` adapter with its own `--global-config`; templates as choices; `config-ssh` into our file; the tunnel's sign-in (`smithagentsd coder-stdio`, C22); its recordings; `fake-coder`; the sentences; the guide chapter. Second: free to run against a self-hosted deployment, no price to get right, and it exercises the SSH channel with a ProxyCommand.
 5. **Thunder Compute** (about 9 tasks): the HTTP adapter and its fake API shapes; the price; the instance's reach (the first task decides whether the API gives it); the sentences; the guide chapter. Before RunPod [my call, C12]: its API is documented with a plain bearer token, its smallest real run costs cents, and it has no public-IP template question.
 6. **RunPod** (about 10 tasks): the HTTP adapter; which API version; GPU choices and price; the exposed-TCP SSH requirement and the root-user question; the sentences; the guide chapter.
 
@@ -1288,9 +1289,6 @@ Plans 4 to 6 each need plans 1 and 2 merged and are independent of each other: t
 5. **Trust on first use of a host key** for a machine just made (C10) is a weaker rule than B1's "never accepts a host key for you", chosen because the address and key of a pod are new at every start.
 6. **A Linux daemon must exist** for each machine's architecture (B1's standing limit): the whole part is unusable for a provider until the owner has built `smithagentsd` for it.
 7. **Every provider fact here is from search summaries**, not from the pages; the first task of each plan exists for that.
-8. **Docker Desktop's `docker` and the folder rule**: on a Mac it is found only through the setting `docker_file` (C21) or after the owner runs `chmod g-w` on `/usr/local/bin` and on `/Applications`, which is the system's folder; without either the container provider stays `needs_setup`.
-9. **Coder's tunnel needs the session token in the app's `ssh`** (C22): until the coordinator rules, the Coder plan cannot connect to a Coder space without breaking C4.
-
 ## Calls made for the owner (to verify)
 
 Each has its reason and its cost if wrong. To overrule one: say which.
@@ -1315,5 +1313,5 @@ Each has its reason and its cost if wrong. To overrule one: say which.
 - **C18. Provider daemon states after a restart: every busy record becomes `unknown`**, nothing resumed. Reason as C17.
 - **C19. Built-in providers only**, until approving a third party's commands is built, as agent providers.
 - **C20. `PROTOCOL` `main`'s number plus one when the first plan merges, and migration `0016`.** Changed after the cleanup: the brief's `0014` went to D5's first plan when the cleanup took `0011` and `0012` (decision 127), and another plan may raise `PROTOCOL` to 10 first. Cost if wrong: two numbers, set again at the merge; a migration is never renumbered once run.
-- **C21. `docker` is found by the strict folder rule, or is the file the person names in the container provider's setting `docker_file`, run as given as a `--docker-bin` flag's is; the app runs the file the daemon chose.** New after the cleanup: decision 123 keeps the folder rule strict, and on a Mac it refuses Docker Desktop's `docker` (a link into `/Applications`, which is `0775`, group `admin`) even after `chmod g-w /usr/local/bin`; an app started from the Finder has no `/usr/local/bin` on its `PATH` either. Reason: the person's own choice is the exemption the rule already makes for a flag, and SmithAgents never changes the Mac's folders. Cost if wrong: one setting and one reach member; without the setting the owner must `chmod g-w` both `/usr/local/bin` and `/Applications`, or the container provider stays `needs_setup`.
-- **C22. Coder's tunnel signs in through `smithagentsd coder-stdio`**, a subcommand that resolves the session token's pointer itself and gives the token to that one `coder ssh --stdio` by its environment. Found while checking this design against `main` (not made by the cleanup): the `ProxyCommand` that `coder config-ssh` writes runs in the app's `ssh`, which holds no secret, and needs a signed-in `coder`. Reason: it keeps C4 (no stored login, no token by value anywhere) and follows the cleanup's own pattern of daemon subcommands. Cost if wrong: one subcommand and one task in Coder's plan; the other way, the owner's own `coder login` used for the tunnel alone, breaks C4 for the tunnel.
+- **C21. `docker` is found by the daemon's normal lookup, under the folder rule as decision 130 makes it; the container provider has no setting for it; the app runs the file the daemon found (the reach's `program`).** Changed after decision 130 (2026-12-05): on macOS a folder owned by root or the person and writable only by `admin` or `wheel` passes, so Docker Desktop's `docker` (a link into `/Applications`) and Homebrew's are found, and the setting `docker_file` this design first had is gone. The reach keeps `program` for its other reason: an app started from the Finder has no `/usr/local/bin` on its `PATH`. The one override is the daemon flag `--docker-bin`, kept for the cargo guard (under `SMITHAGENTS_NO_PROGRAM_LOOKUP=1` a test's `docker` is only the fake the flag names) and for a daemon a person starts by hand with a `docker` outside the lookup's folders; the app starts its own daemon without it, so through the app such a `docker` reads as not found. Reason: one way to find a program for every command, and no setting the app has no editor for. Cost if wrong: an owner whose `docker` sits in a folder `staff` or others can write gets "did not find docker" and must move it or start the daemon with the flag.
+- **C22. Coder's tunnel signs in through `smithagentsd coder-stdio`** (accepted by the coordinator on 2026-12-05), a subcommand that resolves the session token's pointer itself and gives the token to that one `coder ssh --stdio` by its environment. Found while checking this design against `main` (not made by the cleanup): the `ProxyCommand` that `coder config-ssh` writes runs in the app's `ssh`, which holds no secret, and needs a signed-in `coder`. Reason: it keeps C4 (no stored login, no token by value anywhere) and follows the cleanup's own pattern of daemon subcommands. Cost if wrong: one subcommand and one task in Coder's plan; the other way, the owner's own `coder login` used for the tunnel alone, breaks C4 for the tunnel.
