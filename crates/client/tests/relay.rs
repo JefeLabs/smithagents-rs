@@ -455,6 +455,29 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
 }
 
 #[tokio::test]
+async fn tcp_gate_rejects_disallowed_cors_preflight_origin_without_dialing_upstream() {
+    let server = TlsServer::start(Answers::LikeADaemon, answer_and_close).await;
+    let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(test_token()));
+    relay.set_upstream(Some(server.upstream()));
+
+    let evil_preflight =
+        b"OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\
+         Access-Control-Request-Method: GET\r\n\
+         Access-Control-Request-Headers: authorization\r\n\r\n";
+    let mut conn = sends_tcp(&relay, evil_preflight).await;
+    let (status, headers, _body) = read_response(&mut conn).await;
+    assert_eq!(status, 403, "{headers:?}");
+    assert!(
+        headers
+            .iter()
+            .all(|h| !h.starts_with("access-control-allow-origin:")),
+        "disallowed origin must not receive access-control-allow-origin: {headers:?}"
+    );
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn the_relay_keeps_its_port_and_follows_its_upstream() {
     let (_home, info) = daemon_with_https().await;
     let relay = Relay::start().await.unwrap();
