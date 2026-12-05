@@ -19,7 +19,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::{
     div, rems, AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight,
@@ -376,16 +376,16 @@ impl IntentsPane {
                 .into_any_element(),
             RepoLine::Several { chosen, choices } => {
                 let pane = cx.entity().downgrade();
-                Button::new(CREATE_REPO_ID)
-                    .label(format!("In {chosen}"))
-                    .ghost()
-                    .xsmall()
-                    .dropdown_caret(true)
-                    .text_color(muted)
-                    .dropdown_menu(move |menu, window, cx| {
-                        repo_menu(menu, &choices, &pane, window, cx)
-                    })
-                    .into_any_element()
+                crate::views::overlay::dropdown_menu(
+                    Button::new(CREATE_REPO_ID)
+                        .label(format!("In {chosen}"))
+                        .ghost()
+                        .xsmall()
+                        .dropdown_caret(true)
+                        .text_color(muted),
+                    move |menu, window, cx| repo_menu(menu, &choices, &pane, window, cx),
+                )
+                .into_any_element()
             }
         }
     }

@@ -325,8 +325,10 @@ fn kinds(calls: Vec<HostCall>) -> Vec<String> {
             HostCall::Open { spec, .. } => format!("open {} {}", spec.id.0, spec.title),
             HostCall::Close(id) => format!("close {}", id.0),
             HostCall::Show(id) => format!("show {}", id.0),
+            HostCall::SetHidden(hidden) => format!("hidden {hidden}"),
             HostCall::SetBounds(_) => "bounds".to_owned(),
             HostCall::PushTheme(_) => "theme".to_owned(),
+            HostCall::PushEvent { id, .. } => format!("event {}", id.0),
             HostCall::OpenExternal(url) => format!("external {}", url.as_str()),
             HostCall::Shutdown => "shutdown".to_owned(),
         })
@@ -1298,9 +1300,17 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
         },
     );
     frame(cx, window);
+    assert!(
+        !root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "webview starts unoccluded"
+    );
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, OPEN_DELAY);
     assert!(popover(cx, window).is_some(), "the popover shows");
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover occludes the webview"
+    );
 
     let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
     capture_now(cx, window, &feedback, &setup);
@@ -1309,6 +1319,10 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
         root.read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some())
     };
     assert!(annotating(cx), "the annotator is open");
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "annotator keeps webview occluded"
+    );
     assert_eq!(
         popover(cx, window),
         None,
@@ -1323,6 +1337,27 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
     assert!(
         popover(cx, window).is_some(),
         "the popover did not come back"
+    );
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover still keeps webview occluded after annotator closes"
+    );
+
+    // Opening the Workspaces page while popover is still open stacks another
+    // occlusion guard, and closing the page leaves webview hidden until
+    // everything closes.
+    act(cx, window, &root, |root, window, cx| {
+        root.show_page(window, cx)
+    });
+    frame(cx, window);
+    assert!(root.read_with(cx, |root, _| root.engine().is_hidden()));
+    act(cx, window, &root, |root, window, cx| {
+        root.hide_page(window, cx)
+    });
+    frame(cx, window);
+    assert!(
+        !root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "once page and popover are both closed, webview unhides"
     );
 }
 

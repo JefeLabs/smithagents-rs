@@ -5,7 +5,7 @@
 use chrono::Utc;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -178,7 +178,7 @@ fn limit_row(
                         .text_color(paint.foreground)
                         .child(field.label()),
                 )
-                .child(
+                .child(crate::views::overlay::dropdown_menu(
                     Button::new(field.id())
                         .label(label)
                         .outline()
@@ -186,9 +186,9 @@ fn limit_row(
                         .flex_none()
                         .dropdown_caret(true)
                         .loading(busy == Some(control))
-                        .disabled(busy.is_some() || current.is_none())
-                        .dropdown_menu(move |menu, _, _| limit_menu(menu, field, current, &coord)),
-                ),
+                        .disabled(busy.is_some() || current.is_none()),
+                    move |menu, _, _| limit_menu(menu, field, current, &coord),
+                )),
         )
         .children(error)
 }

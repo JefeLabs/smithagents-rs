@@ -22,7 +22,7 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -491,26 +491,26 @@ impl InputForm {
                     Some(caption),
                     Some(
                         div()
-                            .child(
+                            .child(crate::views::overlay::dropdown_menu(
                                 Button::new(id)
                                     .label(shown)
                                     .accessibility_label(label)
                                     .outline()
                                     .small()
                                     .dropdown_caret(true)
-                                    .disabled(!usable)
-                                    .dropdown_menu(move |menu, _, _| {
-                                        choice_menu(
-                                            menu,
-                                            &key_owned,
-                                            index,
-                                            optional,
-                                            &choices_owned,
-                                            &chosen_owned,
-                                            &form,
-                                        )
-                                    }),
-                            )
+                                    .disabled(!usable),
+                                move |menu, _, _| {
+                                    choice_menu(
+                                        menu,
+                                        &key_owned,
+                                        index,
+                                        optional,
+                                        &choices_owned,
+                                        &chosen_owned,
+                                        &form,
+                                    )
+                                },
+                            ))
                             .into_any_element(),
                     ),
                 )

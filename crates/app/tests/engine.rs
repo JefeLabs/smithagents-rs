@@ -13,12 +13,12 @@ use std::rc::Rc;
 use common::root::NoWindowHost;
 use common::ui::{agent, theme_state};
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
-use smithagents_app::engine::{Engine, ShellTabs};
+use smithagents_app::engine::{Engine, OverlayLayer, ShellTabs};
 use smithagents_app::model::Effect;
 use smithagents_app::tabs::{SharedHost, TabManager};
 use smithagents_center_host::{
     page_boot, CenterTabHost, ExternalUrl, HostCall, HostError, PageBoot, PixelRect, RecordingHost,
-    TabId, TabKind, TabSpec,
+    TabEvent, TabId, TabKind, TabSpec,
 };
 use smithagents_core::agent::Agent;
 use smithagents_core::daemon::DaemonToken;
@@ -87,8 +87,10 @@ fn kinds(calls: Vec<HostCall>) -> Vec<String> {
             HostCall::Open { spec, .. } => format!("open {} {}", spec.id.0, spec.title),
             HostCall::Close(id) => format!("close {}", id.0),
             HostCall::Show(id) => format!("show {}", id.0),
+            HostCall::SetHidden(hidden) => format!("hidden {hidden}"),
             HostCall::SetBounds(_) => "bounds".to_owned(),
             HostCall::PushTheme(_) => "theme".to_owned(),
+            HostCall::PushEvent { id, .. } => format!("event {}", id.0),
             HostCall::OpenExternal(url) => format!("external {}", url.as_str()),
             HostCall::Shutdown => "shutdown".to_owned(),
         })
@@ -383,11 +385,20 @@ impl CenterTabHost for PickyHost {
     fn show(&mut self, id: TabId) {
         self.0.show(id)
     }
+    fn set_hidden(&mut self, hidden: bool) {
+        self.0.set_hidden(hidden)
+    }
+    fn supports_native_hide(&self) -> bool {
+        self.0.supports_native_hide()
+    }
     fn set_bounds(&mut self, rect: PixelRect) {
         self.0.set_bounds(rect)
     }
     fn push_theme(&mut self, state: &ThemeState) {
         self.0.push_theme(state)
+    }
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        self.0.push_event(id, event)
     }
     fn open_external(&mut self, url: &ExternalUrl) {
         self.0.open_external(url)
@@ -427,5 +438,237 @@ fn a_refused_tab_uses_up_its_id_and_an_id_a_shell_never_opened_reaches_nothing()
         host.borrow().0.calls().len(),
         before,
         "a refused tab has nothing to close, and another shell's tab is not reached"
+    );
+}
+
+#[test]
+fn nested_occlusion_guards_hide_on_first_and_unhide_only_on_last() {
+    let mercury = agent("Mercury");
+    let (engine, host) = engine();
+    let mut a = manager(engine.shell_host());
+    open(&mut a, &mercury);
+    a.on_bounds(rect(500.0));
+    let before = host.borrow().calls().len();
+
+    let g_page = engine.occlude(OverlayLayer::WorkspacesPage);
+    assert!(engine.is_hidden());
+    assert_eq!(engine.occlusion_count(), 1);
+    assert_eq!(
+        host.borrow().calls()[before..],
+        [HostCall::SetBounds(hidden(rect(500.0)))]
+    );
+
+    let g_dialog = engine.occlude(OverlayLayer::Dialog);
+    let g_annotator = engine.occlude(OverlayLayer::Annotator);
+    assert_eq!(engine.occlusion_count(), 3);
+    assert!(engine.is_hidden());
+    assert_eq!(
+        host.borrow().calls().len(),
+        before + 1,
+        "nested guards must not re-hide"
+    );
+
+    // Bounds updated while hidden are remembered, not pushed.
+    a.on_bounds(rect(750.0));
+    assert_eq!(host.borrow().calls().len(), before + 1);
+
+    drop(g_dialog);
+    assert!(engine.is_hidden());
+    assert_eq!(engine.occlusion_count(), 2);
+    assert_eq!(
+        host.borrow().calls().len(),
+        before + 1,
+        "must not unhide while page and annotator are active"
+    );
+
+    drop(g_page);
+    assert!(engine.is_hidden());
+    assert_eq!(engine.occlusion_count(), 1);
+    assert_eq!(host.borrow().calls().len(), before + 1);
+
+    drop(g_annotator);
+    assert!(!engine.is_hidden());
+    assert_eq!(engine.occlusion_count(), 0);
+    assert_eq!(
+        host.borrow().calls().last(),
+        Some(&HostCall::SetBounds(rect(750.0)))
+    );
+}
+
+#[test]
+fn native_hide_host_toggles_visibility_without_zero_bounds_reflow() {
+    let mercury = agent("Mercury");
+    let host = SharedHost::new(RecordingHost::with_native_hide());
+    let handle = host.handle();
+    let engine = Engine::new(Box::new(host));
+    let mut a = manager(engine.shell_host());
+    open(&mut a, &mercury);
+    a.on_bounds(rect(500.0));
+    let before = handle.borrow().calls().len();
+
+    let g = engine.occlude(OverlayLayer::Popover);
+    assert_eq!(
+        handle.borrow().calls()[before..],
+        [HostCall::SetHidden(true)],
+        "must use native set_hidden(true) instead of 0x0 bounds"
+    );
+    a.on_bounds(rect(650.0));
+    assert_eq!(handle.borrow().calls().len(), before + 1);
+
+    drop(g);
+    assert_eq!(
+        handle.borrow().calls()[before + 1..],
+        [HostCall::SetBounds(rect(650.0)), HostCall::SetHidden(false)],
+        "must restore updated bounds then unhide"
+    );
+}
+
+struct ReentrantHost {
+    inner: RecordingHost,
+    engine: Option<Engine>,
+    tabs: RefCell<Option<ShellTabs>>,
+    held_guard: RefCell<Option<smithagents_app::engine::OcclusionGuard>>,
+    observed_hidden: RefCell<Vec<bool>>,
+    reentered: bool,
+}
+
+impl ReentrantHost {
+    fn new() -> Self {
+        Self {
+            inner: RecordingHost::with_native_hide(),
+            engine: None,
+            tabs: RefCell::new(None),
+            held_guard: RefCell::new(None),
+            observed_hidden: RefCell::new(Vec::new()),
+            reentered: false,
+        }
+    }
+}
+
+impl CenterTabHost for ReentrantHost {
+    fn attach(&mut self, window: &dyn HasWindowHandle) -> Result<(), HostError> {
+        self.inner.attach(window)
+    }
+    fn open(&mut self, spec: TabSpec, boot: PageBoot) -> Result<(), HostError> {
+        self.inner.open(spec, boot)?;
+        if !self.reentered {
+            self.reentered = true;
+            if let Some(engine) = &self.engine {
+                let guard = engine.occlude(OverlayLayer::Dialog);
+                self.observed_hidden.borrow_mut().push(engine.is_hidden());
+                *self.held_guard.borrow_mut() = Some(guard);
+            }
+            if let Some(tabs) = self.tabs.borrow_mut().as_mut() {
+                tabs.set_bounds(rect(888.0));
+                tabs.push_theme(&theme_state(Appearance::Light));
+            }
+        }
+        Ok(())
+    }
+    fn close(&mut self, id: TabId) {
+        self.inner.close(id);
+    }
+    fn show(&mut self, id: TabId) {
+        self.inner.show(id);
+    }
+    fn set_hidden(&mut self, hidden: bool) {
+        self.inner.set_hidden(hidden);
+    }
+    fn supports_native_hide(&self) -> bool {
+        self.inner.supports_native_hide()
+    }
+    fn set_bounds(&mut self, r: PixelRect) {
+        self.inner.set_bounds(r);
+        if self.reentered {
+            if let Some(engine) = &self.engine {
+                self.observed_hidden.borrow_mut().push(engine.is_hidden());
+                if let Some(tabs) = self.tabs.borrow_mut().as_mut() {
+                    tabs.push_theme(&theme_state(Appearance::Dark));
+                }
+            }
+        }
+    }
+    fn push_theme(&mut self, state: &ThemeState) {
+        self.inner.push_theme(state);
+    }
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        self.inner.push_event(id, event);
+    }
+    fn open_external(&mut self, url: &ExternalUrl) {
+        self.inner.open_external(url);
+    }
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+}
+
+#[test]
+fn reentrant_host_callbacks_do_not_panic_and_drain_queued_ops_in_fifo_order() {
+    let mercury = agent("Mercury");
+    let shared = SharedHost::new(ReentrantHost::new());
+    let handle = shared.handle();
+    let engine = Engine::new(Box::new(shared));
+    handle.borrow_mut().engine = Some(engine.clone());
+    *handle.borrow_mut().tabs.borrow_mut() = Some(engine.shell_host());
+
+    let mut m = manager(engine.shell_host());
+    open(&mut m, &mercury);
+
+    // `open()` acquired an OcclusionGuard reentrantly while host was out,
+    // called `set_bounds(888)` (remembered while hidden) and `push_theme(Light)`
+    // (queued and drained FIFO). Zero BorrowMutError panics!
+    assert!(engine.is_hidden());
+    assert_eq!(handle.borrow().observed_hidden.borrow().as_slice(), &[true]);
+    assert!(handle
+        .borrow()
+        .inner
+        .calls()
+        .contains(&HostCall::PushTheme(theme_state(Appearance::Light))));
+    assert!(handle
+        .borrow()
+        .inner
+        .calls()
+        .contains(&HostCall::SetHidden(true)));
+
+    // Dropping the guard unhides and triggers set_bounds(888), which itself
+    // reentrantly calls `is_hidden()` and `push_theme(Dark)`.
+    let guard = handle.borrow_mut().held_guard.borrow_mut().take();
+    drop(guard);
+    assert!(!engine.is_hidden());
+    let calls = handle.borrow().inner.calls().to_vec();
+    let bounds_idx = calls
+        .iter()
+        .position(|c| matches!(c, HostCall::SetBounds(r) if r.w == 888.0))
+        .expect("remembered bounds restored on unhide");
+    let dark_idx = calls
+        .iter()
+        .position(|c| matches!(c, HostCall::PushTheme(t) if t.theme == "smith-dark"))
+        .expect("reentrant push_theme drained after set_bounds");
+    assert!(bounds_idx < dark_idx, "FIFO order: {calls:?}");
+}
+
+#[test]
+fn shell_tabs_forwards_push_event_for_open_tab_only() {
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let (engine, host) = engine();
+    let mut a = manager(engine.shell_host());
+    open(&mut a, &mercury);
+    let ev_m = TabEvent::AgentUpdated(mercury.clone());
+    let ev_v = TabEvent::AgentClosed { agent_id: venus.id };
+    a.push_event(mercury.id, &ev_m);
+    a.push_event(venus.id, &ev_v);
+    let events: Vec<_> = host
+        .borrow()
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, HostCall::PushEvent { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        events,
+        vec![HostCall::PushEvent {
+            id: TabId(1),
+            event: ev_m
+        }]
     );
 }

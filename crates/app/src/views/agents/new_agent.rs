@@ -2,7 +2,7 @@
 //! are, the picker, the create in flight, and selecting the created agent.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -179,9 +179,10 @@ impl AgentsPane {
         match repos_plan {
             (NewAgentPlan::Pick { .. }, choices) if !self.creating() => {
                 let pane = cx.entity().downgrade();
-                button
-                    .dropdown_menu(move |menu, _, cx| picker_menu(menu, &choices, &pane, cx))
-                    .into_any_element()
+                crate::views::overlay::dropdown_menu(button, move |menu, _, cx| {
+                    picker_menu(menu, &choices, &pane, cx)
+                })
+                .into_any_element()
             }
             _ => button
                 .on_click(cx.listener(|this, _, window, cx| this.on_new_agent(window, cx)))

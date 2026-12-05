@@ -218,7 +218,7 @@ impl Live {
 pub fn open(services: ShellServices, which: SheetRuns, window: &mut Window, cx: &mut App) {
     let sheet = cx.new(|cx| RunSheet::new(services, which, cx));
     let first_build = Rc::new(Cell::new(true));
-    window.open_dialog(cx, move |dialog, window, cx| {
+    crate::views::overlay::open_dialog(window, cx, move |dialog, window, cx| {
         if first_build.replace(false) {
             let close = sheet.read(cx).close_focus.clone();
             close.focus(window, cx);

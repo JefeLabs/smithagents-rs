@@ -919,3 +919,73 @@ fn a_not_connected_failure_clears_when_the_connection_comes_back(cx: &mut TestAp
     dispatch(cx, &h, Action::ConnectionChanged(Connection::Connected));
     assert_eq!(status(cx), None, "stale once the connection is back");
 }
+
+#[gpui_kit::test]
+fn agent_updated_and_message_appended_events_push_only_to_open_tab(cx: &mut TestAppContext) {
+    let mut mercury = agent("Mercury");
+    let venus = agent("Venus");
+    let h = open(cx, connected(vec![mercury.clone(), venus.clone()]));
+    dispatch(cx, &h, Action::OpenTab(mercury.id));
+    let m_tab = last_opened_id(&h, &mercury);
+    let before = h.count();
+
+    mercury.state = smithagents_core::agent::AgentState::Working;
+    dispatch(
+        cx,
+        &h,
+        Action::Event(Event {
+            seq: 2,
+            at: chrono::Utc::now(),
+            kind: EventKind::AgentUpdated(mercury.clone()),
+        }),
+    );
+    let msg_m = smithagents_core::agent::ChatMessage {
+        id: smithagents_core::ids::MessageId::new(),
+        agent_id: mercury.id,
+        seq: 1,
+        role: smithagents_core::agent::Role::Assistant,
+        text: "hello".into(),
+        created_at: chrono::Utc::now(),
+    };
+    dispatch(
+        cx,
+        &h,
+        Action::Event(Event {
+            seq: 3,
+            at: chrono::Utc::now(),
+            kind: EventKind::MessageAppended(msg_m.clone()),
+        }),
+    );
+    // Unopened tab Venus receives nothing.
+    let msg_v = smithagents_core::agent::ChatMessage {
+        id: smithagents_core::ids::MessageId::new(),
+        agent_id: venus.id,
+        seq: 2,
+        role: smithagents_core::agent::Role::User,
+        text: "ignored".into(),
+        created_at: chrono::Utc::now(),
+    };
+    dispatch(
+        cx,
+        &h,
+        Action::Event(Event {
+            seq: 4,
+            at: chrono::Utc::now(),
+            kind: EventKind::MessageAppended(msg_v),
+        }),
+    );
+
+    assert_eq!(
+        h.calls_since(before),
+        vec![
+            smithagents_center_host::HostCall::PushEvent {
+                id: m_tab,
+                event: smithagents_center_host::TabEvent::AgentUpdated(mercury),
+            },
+            smithagents_center_host::HostCall::PushEvent {
+                id: m_tab,
+                event: smithagents_center_host::TabEvent::MessageAppended(msg_m),
+            },
+        ]
+    );
+}

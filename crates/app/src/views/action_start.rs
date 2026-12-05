@@ -221,7 +221,7 @@ impl ActionStarter {
         });
         self.form = Some(form.clone());
         let first_build = Rc::new(Cell::new(true));
-        window.open_dialog(cx, move |dialog, window, cx| {
+        crate::views::overlay::open_dialog(window, cx, move |dialog, window, cx| {
             // The builder runs again whenever the dialog layer rebuilds:
             // focus the first box only on the first run.
             if first_build.replace(false) {

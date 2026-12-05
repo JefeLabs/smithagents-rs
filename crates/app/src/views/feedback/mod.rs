@@ -460,7 +460,7 @@ fn confirm(
     // The builder runs again whenever the dialog layer rebuilds; focus only
     // on the first run, so a rebuild never steals the focus back.
     let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
+    crate::views::overlay::open_alert_dialog(window, cx, move |alert, window, cx| {
         if first_build.replace(false) {
             cancel_focus.focus(window, cx);
         }

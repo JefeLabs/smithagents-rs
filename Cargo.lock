@@ -7885,6 +7885,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "smithagents-core",
  "smithagents-theme",
  "tempfile",
  "thiserror 2.0.21",

@@ -95,7 +95,7 @@ use gpui_kit::{
 use smithagents_center_host::CenterTabHost;
 use smithagents_client::remote::{parse_address, BundleRoots, Remote};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::persistence::PersistenceWorker;
 use crate::remote_runner::RemoteRunner;
@@ -219,6 +219,7 @@ pub struct AppRoot {
     /// The start page, drawn over the shell while `page_shown`.
     page: Entity<WorkspacesPage>,
     page_shown: bool,
+    page_occlusion: Option<OcclusionGuard>,
     /// Tracked on the element that holds the shell: the focus entering it
     /// while the page is shown goes to the page.
     shell_area: FocusHandle,
@@ -274,10 +275,12 @@ impl AppRoot {
             None => Box::new(PlaceholderHost) as Box<dyn CenterTabHost>,
         };
         let engine = Engine::new(host);
+        crate::views::overlay::register_window_engine(window, &engine, cx);
         // A failure is the shell's to say: its own attach answers the same.
         if let Err(e) = engine.attach(&*window) {
             tracing::debug!("the web engine cannot attach to the window: {e}");
         }
+        let window_handle = window.window_handle();
 
         let mut store = if list_read_only {
             WorkspacesStore::read_only(&app_home)
@@ -370,7 +373,8 @@ impl AppRoot {
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the root before the app quits.
-            cx.on_release(|this, cx| {
+            cx.on_release(move |this, cx| {
+                crate::views::overlay::unregister_window_engine(window_handle, cx);
                 if let Some(runner) = this.shut_down_sync(cx) {
                     let task = cx.background_spawn(runner.shutdown_async());
                     this.runner_shutdown = Some(task.boxed_local().shared());
@@ -384,6 +388,7 @@ impl AppRoot {
             shell,
             page,
             page_shown: false,
+            page_occlusion: None,
             shell_area,
             focus_before_page: None,
             store,
@@ -453,7 +458,9 @@ impl AppRoot {
         self.list_on_page(cx);
         let notice = self.launch_notice.clone();
         self.page.update(cx, |page, cx| page.set_notice(notice, cx));
-        self.engine.set_hidden(true);
+        if self.page_occlusion.is_none() {
+            self.page_occlusion = Some(self.engine.occlude(OverlayLayer::WorkspacesPage));
+        }
         if !self.page_shown {
             self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
         }
@@ -540,7 +547,7 @@ impl AppRoot {
         self.page.update(cx, |page, cx| page.close_form(cx));
         // A daemon's log is kept only while the page shows it.
         self.log_hidden(cx);
-        self.engine.set_hidden(false);
+        self.page_occlusion = None;
         let before = self
             .focus_before_page
             .take()
@@ -1475,6 +1482,7 @@ impl AppRoot {
     /// Shuts the shell down (its tabs close on the engine), then the engine,
     /// then takes the runner so the caller can shut it down off the UI thread.
     fn shut_down_sync(&mut self, cx: &mut App) -> Option<RemoteRunner> {
+        self.page_occlusion = None;
         self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
         self.runs_end_with_the_window();
@@ -1541,6 +1549,7 @@ fn build_shell(
         feedback.persistence = persistence;
     }
     let shell_host = engine.shell_host();
+    options.engine = Some(engine.clone());
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
     }));
@@ -1582,7 +1591,8 @@ fn say_lasting(shell: &Entity<Shell>, text: String, cx: &mut App) {
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::views::overlay::sync_dialog_occlusion(window, cx);
         let annotating = self.shell.read(cx).annotator().is_some();
         div()
             .key_context(KEY_CONTEXT)

@@ -123,7 +123,8 @@ impl AgentsPane {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let pane = cx.entity().downgrade();
         let in_place = self.works_in_place(id, cx);
-        move |menu, _, _| {
+        move |menu, window, cx| {
+            crate::views::overlay::occlude_popup_menu(window, cx);
             let (pane, name) = (pane.clone(), name.clone());
             menu.item(
                 PopupMenuItem::new(CLOSE_AGENT_LABEL)
@@ -162,7 +163,7 @@ pub(super) fn confirm_close(
     // The builder runs again whenever the dialog layer rebuilds; focus only
     // on the first run, so a rebuild never steals the focus back.
     let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
+    crate::views::overlay::open_alert_dialog(window, cx, move |alert, window, cx| {
         if first_build.replace(false) {
             cancel_focus.focus(window, cx);
         }
