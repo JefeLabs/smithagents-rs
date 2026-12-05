@@ -1,6 +1,6 @@
 # Enhancement: SQLite Engine Tuning, Read/Write Pool Isolation, Plugin Cache Split & FTS5 Search (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented — Phases 1–4 (2026-12-05, remed/e2).
 Kind: **Enhancement Spec** (extends **Area 5 — SQLite Storage Engine & Query Scaling**).
 Builds on: `2026-12-04-sqlite-store-scaling-design.md` (Area 5) and `2026-12-04-plugin-ffi-and-runtimes-design.md` (Area 1, Section 5 per-resource concurrency).
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 8).
