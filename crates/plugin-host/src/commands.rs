@@ -23,7 +23,7 @@ use smithagents_plugin_protocol::{CommandDecl, MAX_PAGE_BYTES};
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
     run_command, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
-    COMMAND_TIMEOUT,
+    COMMAND_TIMEOUT, GH_ENV_ALLOWLIST, PROVIDER_ENV_ALLOWLIST,
 };
 
 /// Where mise's own installation is explained: the page `mise_missing`
@@ -753,7 +753,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<Option<String>, CommandRunError> {
-        self.run_reading(name, run, secrets, FirstLine).await
+        self.run_reading(name, run, secrets, extra_allowlist_for(name), FirstLine)
+            .await
     }
 
     /// [`Self::run_with_secrets`] for its exit status alone: neither its
@@ -767,7 +768,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<(), CommandRunError> {
-        self.run_reading(name, run, secrets, Discard).await
+        self.run_reading(name, run, secrets, extra_allowlist_for(name), Discard)
+            .await
     }
 
     /// A secrets provider's command: as [`Self::run_with_secrets`], but its
@@ -789,7 +791,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ProviderAnswer, CommandRunError> {
-        self.run_reading(name, run, secrets, OneLine).await
+        self.run_reading(name, run, secrets, PROVIDER_ENV_ALLOWLIST, OneLine)
+            .await
     }
 
     /// `name` found and run in `run.cwd` with both layers, its output read
@@ -799,6 +802,7 @@ impl CommandFinder {
         name: &str,
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
+        extra_allowlist: &[&str],
         stdout: S,
     ) -> Result<S::Answer, CommandRunError> {
         let path = self.find(name).ok_or(CommandRunError::NotFound)?;
@@ -816,6 +820,7 @@ impl CommandFinder {
             cmd,
             secrets,
             run.env,
+            extra_allowlist,
             run.timeout,
             stdout,
             MiseInstalls::Never,
@@ -838,6 +843,7 @@ impl CommandFinder {
             command_at(&path, args),
             &[],
             &[],
+            PROVIDER_ENV_ALLOWLIST,
             COMMAND_TIMEOUT,
             FirstLine,
             MiseInstalls::Never,
@@ -862,7 +868,9 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ActionOutput, CommandRunError> {
-        let mut output = self.run_reading(name, run, secrets, WholeOutput).await?;
+        let mut output = self
+            .run_reading(name, run, secrets, extra_allowlist_for(name), WholeOutput)
+            .await?;
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
     }
@@ -879,9 +887,20 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ActionOutput, CommandRunError> {
-        let mut output = self.run_reading(name, run, secrets, WholePage).await?;
+        let mut output = self
+            .run_reading(name, run, secrets, extra_allowlist_for(name), WholePage)
+            .await?;
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
+    }
+}
+
+/// Extra ambient environment variables permitted for built-in CLI commands
+/// beyond the universal OS/TLS/proxy/IPC baseline.
+fn extra_allowlist_for(name: &str) -> &'static [&'static str] {
+    match name {
+        "gh" => GH_ENV_ALLOWLIST,
+        _ => &[],
     }
 }
 
@@ -966,6 +985,7 @@ async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), 
         command_at(program, &args),
         &[],
         &[],
+        &[],
         INSTALL_TIMEOUT,
         Discard,
         MiseInstalls::Asked,
@@ -996,6 +1016,7 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
         command_at(path, &args),
         &[],
         &own,
+        &[],
         COMMAND_TIMEOUT,
         FirstLine,
         MiseInstalls::Never,

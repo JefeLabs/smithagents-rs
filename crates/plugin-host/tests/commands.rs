@@ -1311,7 +1311,28 @@ async fn a_command_given_secrets_sees_them_and_never_a_smithagents_variable() {
 // variables (`GH_FORCE_TTY`, set to empty there).
 #[tokio::test]
 async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
-    let _daemon = EnvVar::set("A2_DECLARED_OVER_DAEMON_D4", "daemon-value");
+    struct RestoreEnv {
+        name: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl RestoreEnv {
+        fn set(name: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, prev }
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.name, v),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    let _daemon_allowed = RestoreEnv::set("XDG_STATE_HOME", "/daemon-state");
+    let _daemon_ambient = EnvVar::set("A2_DECLARED_OVER_DAEMON_D4", "daemon-secret");
     let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let dump = work.path().join("env.txt");
     script(
@@ -1320,6 +1341,7 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
         &format!("env > '{}'; echo dumped", dump.display()),
     );
     let declared = vec![
+        ("XDG_STATE_HOME".to_string(), Secret::new("/declared-state")),
         (
             "A2_DECLARED_OVER_DAEMON_D4".to_string(),
             Secret::new("declared-5ecret"),
@@ -1329,6 +1351,10 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
     let own = [("GH_FORCE_TTY", "")];
     let layered = || {
         let text = fs::read_to_string(&dump).unwrap();
+        assert_eq!(
+            lines_of(&text, "XDG_STATE_HOME"),
+            ["XDG_STATE_HOME=/declared-state"]
+        );
         assert_eq!(
             lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
             ["A2_DECLARED_OVER_DAEMON_D4=declared-5ecret"]
@@ -1357,13 +1383,18 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
         "{answer:?}"
     );
     layered();
-    // Without a declared layer the daemon's own variable is inherited.
+    // Without a declared layer the daemon's allowlisted variable is inherited,
+    // while non-allowlisted ambient variables are dropped.
     fresh(&dump);
     f.run("dump", run_in(&[], work.path(), &[])).await.unwrap();
     let text = fs::read_to_string(&dump).unwrap();
     assert_eq!(
-        lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
-        ["A2_DECLARED_OVER_DAEMON_D4=daemon-value"]
+        lines_of(&text, "XDG_STATE_HOME"),
+        ["XDG_STATE_HOME=/daemon-state"]
+    );
+    assert!(
+        lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4").is_empty(),
+        "non-allowlisted ambient variable reached the command: {text}"
     );
 }
 
@@ -3957,4 +3988,191 @@ async fn the_plan_and_the_install_agree_on_what_is_named_mise() {
             .map(|done| done.installed);
         assert_eq!(done, want, "{what}: the install");
     }
+}
+
+#[tokio::test]
+async fn ambient_secrets_are_stripped_and_extra_allowlists_are_strictly_scoped() {
+    let _aws = EnvVar::set("AWS_SECRET_ACCESS_KEY", "aws-ambient-5ecret");
+    let _openai = EnvVar::set("OPENAI_API_KEY", "sk-openai-ambient-5ecret");
+    let _anthropic = EnvVar::set("ANTHROPIC_API_KEY", "sk-ant-ambient-5ecret");
+    let _npm = EnvVar::set("NPM_TOKEN", "npm-ambient-5ecret");
+    let _gh_tok = EnvVar::set("GH_TOKEN", "ghp-ambient-5ecret");
+    let _github_tok = EnvVar::set("GITHUB_TOKEN", "ghs-ambient-5ecret");
+    let _gh_host = EnvVar::set("GH_HOST", "ambient.github.example");
+    let _gh_cfg = EnvVar::set("GH_CONFIG_DIR", "/ambient/gh-cfg");
+    let _op_tok = EnvVar::set("OP_SERVICE_ACCOUNT_TOKEN", "ops-ambient-5ecret");
+    let _op_acct = EnvVar::set("OP_ACCOUNT", "acme.1password.com");
+    let _mise_data = EnvVar::set("MISE_DATA_DIR", "/ambient/mise-data");
+    let _smith = EnvVar::set("SMITHAGENTS_SECRET_ALLOW__TOK", "smith-ambient-5ecret");
+
+    let (dir, work, home) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let d = dir.path().display();
+
+    script(
+        dir.path(),
+        "work",
+        &format!("env > '{d}/work.env'; echo ok"),
+    );
+    script(
+        dir.path(),
+        "gh",
+        &format!(
+            "case \"$1\" in\n\
+             --version) env > '{d}/gh-ver.env'; echo gh version 2.41.0 ;;\n\
+             *) env > '{d}/gh-run.env'; echo ok ;;\n\
+             esac"
+        ),
+    );
+    script(
+        dir.path(),
+        "op",
+        &format!(
+            "case \"$1\" in\n\
+             whoami) env > '{d}/op-provider.env'; echo signed-in ;;\n\
+             read) env > '{d}/op-secret.env'; echo op-resolved-5ecret ;;\n\
+             esac"
+        ),
+    );
+    fake_mise(dir.path(), &format!("env > '{d}/mise-install.env'"));
+
+    let f = finder(&dir);
+    let declared = vec![("PLUGIN_SECRET".to_string(), Secret::new("declared-5ecret"))];
+
+    // 1. Unrelated plugin command (`work`): gets baseline + declared, never AWS/OPENAI/GH/OP/MISE ambient.
+    f.run_with_secrets("work", run_in(&[], work.path(), &[]), &declared)
+        .await
+        .unwrap();
+    let work_env = fs::read_to_string(dir.path().join("work.env")).unwrap();
+    let work_names = env_names(&dir.path().join("work.env"));
+    assert!(work_names.iter().any(|n| n == "PATH"));
+    assert!(work_names.iter().any(|n| n == "HOME"));
+    assert!(work_env.contains("PLUGIN_SECRET=declared-5ecret"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "NPM_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_ACCOUNT",
+        "MISE_DATA_DIR",
+        "SMITHAGENTS_SECRET_ALLOW__TOK",
+    ] {
+        assert!(
+            !work_names.iter().any(|n| n == forbidden),
+            "work leaked {forbidden}"
+        );
+    }
+
+    // 2. `gh`: gets GH_CONFIG_DIR (and declared GH_TOKEN when explicitly supplied), never ambient tokens or OP_*.
+    let gh_declared = vec![("GH_TOKEN".to_string(), Secret::new("explicit-gh-5ecret"))];
+    f.run_with_secrets("gh", run_in(&[], work.path(), &[]), &gh_declared)
+        .await
+        .unwrap();
+    let gh_env = fs::read_to_string(dir.path().join("gh-run.env")).unwrap();
+    let gh_names = env_names(&dir.path().join("gh-run.env"));
+    assert!(gh_env.contains("GH_CONFIG_DIR=/ambient/gh-cfg"));
+    assert!(gh_env.contains("GH_TOKEN=explicit-gh-5ecret"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_ACCOUNT",
+        "MISE_DATA_DIR",
+    ] {
+        assert!(
+            !gh_names.iter().any(|n| n == forbidden),
+            "gh leaked {forbidden}"
+        );
+    }
+
+    // 3. Secret provider & secret() & secret_from_argv(): get OP_* allowlist, never AWS/GH_CONFIG_DIR.
+    f.run_provider("op", run_in(&["whoami".into()], work.path(), &[]), &[])
+        .await
+        .unwrap();
+    let op_prov_env = fs::read_to_string(dir.path().join("op-provider.env")).unwrap();
+    let op_prov_names = env_names(&dir.path().join("op-provider.env"));
+    assert!(op_prov_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(op_prov_env.contains("OP_ACCOUNT=acme.1password.com"));
+    for forbidden in ["AWS_SECRET_ACCESS_KEY", "GH_CONFIG_DIR", "GH_TOKEN"] {
+        assert!(
+            !op_prov_names.iter().any(|n| n == forbidden),
+            "op provider leaked {forbidden}"
+        );
+    }
+
+    let sec = f
+        .secret("op", &["read".into(), "op://v/i/f".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sec.expose(), "op-resolved-5ecret");
+    let op_sec_env = fs::read_to_string(dir.path().join("op-secret.env")).unwrap();
+    let op_sec_names = env_names(&dir.path().join("op-secret.env"));
+    assert!(op_sec_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(!op_sec_names.iter().any(|n| n == "AWS_SECRET_ACCESS_KEY"));
+    assert!(!op_sec_names.iter().any(|n| n == "GH_CONFIG_DIR"));
+
+    let argv_dump = dir.path().join("argv.env");
+    let cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("env > '{}'; echo argv-tok", argv_dump.display()),
+    ];
+    assert_eq!(
+        secret_from_argv(&cmd).await.unwrap().unwrap().expose(),
+        "argv-tok"
+    );
+    let argv_env = fs::read_to_string(&argv_dump).unwrap();
+    let argv_names = env_names(&argv_dump);
+    assert!(argv_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(!argv_names.iter().any(|n| n == "AWS_SECRET_ACCESS_KEY"));
+    assert!(!argv_names.iter().any(|n| n == "OPENAI_API_KEY"));
+    assert!(!argv_names.iter().any(|n| n == "GH_CONFIG_DIR"));
+
+    // 4. `gh --version` and `mise use`: never see GH_CONFIG_DIR, OP_*, AWS_*, or ambient MISE_DATA_DIR.
+    f.check(&decl("gh", Some("2.40.0"), &[])).await;
+    let gh_ver_names = env_names(&dir.path().join("gh-ver.env"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "MISE_DATA_DIR",
+    ] {
+        assert!(
+            !gh_ver_names.iter().any(|n| n == forbidden),
+            "gh --version leaked {forbidden}"
+        );
+    }
+
+    let (_stand, _mise) = serving(
+        served_mise(&work.path().join("mise.log"), MISE_VERSION, "exit 0"),
+        home.path(),
+    )
+    .await;
+    f.install(&decl("gh", None, &[("mise", "gh")]))
+        .await
+        .unwrap();
+    let mise_names = env_names(&dir.path().join("mise-install.env"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+    ] {
+        assert!(
+            !mise_names.iter().any(|n| n == forbidden),
+            "mise leaked {forbidden}"
+        );
+    }
+    let mise_env = fs::read_to_string(dir.path().join("mise-install.env")).unwrap();
+    assert!(!mise_env.contains("MISE_DATA_DIR=/ambient/mise-data"));
 }

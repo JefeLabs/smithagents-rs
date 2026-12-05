@@ -961,6 +961,7 @@ async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Unrun> {
             command_at(mise, &["--version".to_string()]),
             &[],
             &CHECK_ENV,
+            &[],
             PROOF_TIMEOUT,
             FirstLine,
             MiseInstalls::Never,

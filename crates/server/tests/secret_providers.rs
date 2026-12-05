@@ -1536,3 +1536,58 @@ async fn a_check_renews_only_the_held_plugins_of_its_scope_whose_every_secret_re
     assert_eq!(calls(), (1, 1, 0));
     assert_eq!(updates(), before, "nothing was renewed");
 }
+
+#[tokio::test]
+async fn provider_command_receives_op_allowlist_and_drops_ambient_secrets() {
+    struct Unset(&'static str);
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws-ambient-5ecret");
+    let _aws = Unset("AWS_SECRET_ACCESS_KEY");
+    std::env::set_var("OPENAI_API_KEY", "sk-openai-ambient-5ecret");
+    let _openai = Unset("OPENAI_API_KEY");
+    std::env::set_var("GH_CONFIG_DIR", "/ambient/gh-cfg");
+    let _gh = Unset("GH_CONFIG_DIR");
+    std::env::set_var("OP_SERVICE_ACCOUNT_TOKEN", "ops-provider-5ecret");
+    let _op = Unset("OP_SERVICE_ACCOUNT_TOKEN");
+
+    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
+    let dump = fx.dir.path().join("provider-env.txt");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.1.0; exit 0; fi\n\
+         env > '{}'\necho resolved-5ecret\n",
+        dump.display()
+    );
+    let bin = fx.vault.bin.join("fake-vault");
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = fx.check_one("jira-plug", "token").await;
+    assert_eq!(status.state, SecretState::Ok);
+
+    let env_text = fs::read_to_string(&dump).unwrap();
+    let names: Vec<&str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    assert!(names.contains(&"HOME"), "{names:?}");
+    assert!(
+        env_text.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-provider-5ecret"),
+        "{names:?}"
+    );
+    assert!(
+        env_text.contains("FAKE_VAULT_CONFIG=cfg-5ecret"),
+        "{names:?}"
+    );
+    for forbidden in ["AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "GH_CONFIG_DIR"] {
+        assert!(
+            !names.contains(&forbidden),
+            "provider command leaked {forbidden}: {names:?}"
+        );
+    }
+    fx.m.shutdown().await;
+}
