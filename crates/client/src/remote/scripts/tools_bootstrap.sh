@@ -148,9 +148,9 @@ is_trusted_entry() {
         d*) fk=1 ;;
     esac
     case "$fo" in
-        ????????w*) fk= ;;
-        ?????w*) [ "$fw" = 0 ] || [ "$fw" = "$fu" ] || fk= ;;
+        ?????w*|????????w*) fk= ;;
     esac
+    [ "$fw" = 0 ] || [ "$fw" = "$fu" ] || fk=
     if [ -n "$fk" ]; then
         fk=
         mode_and_owner "$dir/$cmd"

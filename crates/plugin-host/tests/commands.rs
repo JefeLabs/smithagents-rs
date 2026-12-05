@@ -491,11 +491,14 @@ fn a_directory_others_can_write_is_not_searched() {
             "{mode:o}"
         );
     }
-    // Group-writable is allowed for a directory the current user owns.
+    // Group-writable is allowed only in the user's private group (`uid == gid`).
     let mine = root.path().join("mine");
     fs::create_dir(&mine).unwrap();
     let gh = script(&mine, "gh", "exit 0");
     set_mode(&mine, 0o775);
+    let kept = group_writable_is_kept(&mine).then(|| gh.clone());
+    assert_eq!(CommandFinder::new(vec![mine.clone()]).find("gh"), kept);
+    set_mode(&mine, 0o755);
     assert_eq!(CommandFinder::new(vec![mine]).find("gh"), Some(gh));
 }
 
@@ -605,8 +608,9 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
     )
     .unwrap();
     found_and_run(&r.join("npm/bin"), &target).await;
-    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder the
-    // user owns, a link into the Caskroom.
+    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder on a
+    // shared group (e.g. macOS staff) is refused until tightened (`chmod g-w`),
+    // while private-group Linux keeps it.
     for prefix in ["opt-homebrew", "usr-local"] {
         let target = claude_at(&r.join(format!("{prefix}/Caskroom/claude-code/2.1.332/claude")));
         let bin = r.join(format!("{prefix}/bin"));
@@ -614,7 +618,21 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
         std::os::unix::fs::symlink("../Caskroom/claude-code/2.1.332/claude", bin.join("claude"))
             .unwrap();
         set_mode(&bin, 0o775);
-        found_and_run(&bin, &target).await;
+        if group_writable_is_kept(&bin) {
+            found_and_run(&bin, &target).await;
+        } else {
+            let state = CommandFinder::new(vec![bin.clone()])
+                .check(&claude_decl())
+                .await;
+            assert_eq!(
+                state,
+                CommandState::Missing {
+                    reason: MissingReason::NotFound
+                }
+            );
+            set_mode(&bin, 0o755);
+            found_and_run(&bin, &target).await;
+        }
     }
 }
 
@@ -4175,4 +4193,90 @@ async fn ambient_secrets_are_stripped_and_extra_allowlists_are_strictly_scoped()
     }
     let mise_env = fs::read_to_string(dir.path().join("mise-install.env")).unwrap();
     assert!(!mise_env.contains("MISE_DATA_DIR=/ambient/mise-data"));
+}
+
+#[test]
+fn trust_checks_enforce_ancestors_symlink_targets_and_sticky_tmp() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+
+    // 1. A 0755 leaf directory under a 0777 ancestor is untrusted.
+    let bad_parent = r.join("bad_parent");
+    let nested_bin = bad_parent.join("bin");
+    fs::create_dir_all(&nested_bin).unwrap();
+    script(&nested_bin, "tool", "exit 0");
+    set_mode(&nested_bin, 0o755);
+    set_mode(&bad_parent, 0o777);
+    assert_eq!(
+        CommandFinder::new(vec![nested_bin]).find("tool"),
+        None,
+        "world-writable ancestor must taint child bin"
+    );
+
+    // 2. A symlink in a trusted 0755 bin pointing into an untrusted 0777 target dir is rejected.
+    let trusted_bin = r.join("trusted_bin");
+    let attacker_dir = r.join("attacker_777");
+    fs::create_dir_all(&trusted_bin).unwrap();
+    fs::create_dir_all(&attacker_dir).unwrap();
+    set_mode(&trusted_bin, 0o755);
+    let attacker_exe = script(&attacker_dir, "foo_755", "exit 0");
+    set_mode(&attacker_dir, 0o777);
+    std::os::unix::fs::symlink(&attacker_exe, trusted_bin.join("gh")).unwrap();
+    assert_eq!(
+        CommandFinder::new(vec![trusted_bin.clone()]).find("gh"),
+        None,
+        "symlink into untrusted target directory must be rejected"
+    );
+
+    // 3. Symlink loops are rejected cleanly within hop limit.
+    let link_a = trusted_bin.join("loop_a");
+    let link_b = trusted_bin.join("loop_b");
+    std::os::unix::fs::symlink(&link_b, &link_a).unwrap();
+    std::os::unix::fs::symlink(&link_a, &link_b).unwrap();
+    assert_eq!(
+        CommandFinder::new(vec![trusted_bin.clone()]).find("loop_a"),
+        None
+    );
+
+    // 4. Shared-group 0775 directory emits actionable chmod g-w diagnostic when skipped.
+    let logs = logs();
+    let group_dir = r.join("shared_775");
+    fs::create_dir_all(&group_dir).unwrap();
+    let g_exe = script(&group_dir, "brew_tool", "exit 0");
+    set_mode(&group_dir, 0o775);
+    if !group_writable_is_kept(&group_dir) {
+        assert_eq!(
+            CommandFinder::new(vec![group_dir.clone()]).find("brew_tool"),
+            None
+        );
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(
+            text.contains(
+                "found in a group-writable directory; tighten permissions with chmod g-w"
+            ),
+            "missing chmod g-w diagnostic: {text}"
+        );
+        set_mode(&group_dir, 0o755);
+        assert_eq!(
+            CommandFinder::new(vec![group_dir]).find("brew_tool"),
+            Some(g_exe)
+        );
+    }
+
+    // 5. Root-owned sticky `/tmp` works as an ancestor for a user-owned dir, never as leaf itself.
+    let tmp_dir = tempfile::TempDir::new_in("/tmp").unwrap();
+    let tmp_bin = tmp_dir.path().join("bin");
+    fs::create_dir_all(&tmp_bin).unwrap();
+    set_mode(&tmp_bin, 0o755);
+    let tmp_exe = script(&tmp_bin, "tmp_ok", "exit 0");
+    assert_eq!(
+        CommandFinder::new(vec![tmp_bin]).find("tmp_ok"),
+        Some(tmp_exe)
+    );
+    // `/tmp` itself as a search directory must be refused even if an executable exists there.
+    let leaf_in_tmp = PathBuf::from("/tmp");
+    assert_eq!(
+        CommandFinder::new(vec![leaf_in_tmp]).find("definitely_not_trusted_leaf"),
+        None
+    );
 }

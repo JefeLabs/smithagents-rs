@@ -5425,22 +5425,17 @@ fn the_check_takes_what_the_daemons_finder_trusts() {
         std::fs::remove_file(&refused).unwrap();
         std::fs::remove_file(&later).unwrap();
 
-        // A folder anyone can write: passed over. One its group can
-        // write, of the user's own: used.
+        // A folder its group or others can write: passed over.
         let in_shims = m.tool_in("claude", &shims);
         let later = m.tool_in("claude", &second);
-        mode(&shims, 0o777);
-        assert_eq!(
-            found(Tool::ClaudeCode, "a folder anyone can write"),
-            later,
-            "{shell}"
-        );
-        mode(&shims, 0o775);
-        assert_eq!(
-            found(Tool::ClaudeCode, "a group's folder"),
-            in_shims,
-            "{shell}"
-        );
+        for writable in [0o777, 0o775] {
+            mode(&shims, writable);
+            assert_eq!(
+                found(Tool::ClaudeCode, "a writable folder"),
+                later,
+                "{shell} {writable:o}"
+            );
+        }
         mode(&shims, 0o755);
         std::fs::remove_file(&later).unwrap();
 
@@ -5489,6 +5484,17 @@ fn the_tools_places_are_the_finders_in_its_order() {
         assert!(
             default_dirs.contains(&fixed_path),
             "CommandFinder::default().dirs() missing {fixed}: {default_dirs:?}"
+        );
+    }
+    let commands_src = include_str!("../../plugin-host/src/commands.rs");
+    for needle in [
+        "fn trusted_ancestors(",
+        "std::fs::symlink_metadata",
+        "fn dir_mode_ok(",
+    ] {
+        assert!(
+            commands_src.contains(needle),
+            "commands.rs missing {needle}"
         );
     }
 

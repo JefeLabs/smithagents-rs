@@ -503,11 +503,17 @@ impl CommandFinder {
         if !CommandDecl::is_valid_name(name) {
             return None;
         }
-        self.dirs
-            .iter()
-            .filter(|dir| is_trusted_dir(dir))
-            .map(|dir| dir.join(name))
-            .find(|path| is_trusted_executable(path))
+        for dir in &self.dirs {
+            if is_trusted_dir(dir) {
+                let path = dir.join(name);
+                if is_trusted_executable(&path) {
+                    return Some(path);
+                }
+            } else {
+                warn_if_group_writable_dir(dir, name);
+            }
+        }
+        None
     }
 
     /// Whether the command is there and, when the declaration sets a
@@ -1048,11 +1054,20 @@ pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
 // Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
 // pass. Unix only: other platforms have no such permission bits here.
 
-/// A search directory to use: not world-writable, and group-writable only
-/// when root or the current user owns it.
+/// Maximum number of symlink hops resolved while validating directory ancestors
+/// or executable targets.
 #[cfg(unix)]
-fn dir_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
-    mode & 0o002 == 0 && (mode & 0o020 == 0 || owner == 0 || owner == me)
+const MAX_SYMLINK_HOPS: u8 = 16;
+
+/// A search directory to use: aligned strictly with [`exe_mode_ok`].
+/// Owned by root or the current user and not writable by group or others, or
+/// owned by the non-root current user in a private group (`group == my_group == me`).
+#[cfg(unix)]
+fn dir_mode_ok(mode: u32, owner: u32, group: u32, me: u32, my_group: u32) -> bool {
+    let plain = (owner == 0 || owner == me) && mode & 0o022 == 0;
+    let private_group =
+        me != 0 && owner == me && mode & 0o002 == 0 && group == my_group && my_group == me;
+    plain || private_group
 }
 
 /// An executable to run: owned by root or the current user, executable, and
@@ -1088,27 +1103,153 @@ fn effective_gid() -> u32 {
 }
 
 #[cfg(unix)]
-fn is_trusted_dir(dir: &Path) -> bool {
+fn sticky_root_ancestor_ok(
+    cur: &Path,
+    next: Option<&std::path::Component<'_>>,
+    owner: u32,
+    mode: u32,
+    me: u32,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(dir)
-        .is_ok_and(|meta| meta.is_dir() && dir_mode_ok(meta.mode(), meta.uid(), effective_uid()))
+    use std::path::Component;
+    if owner != 0 || mode & 0o1000 == 0 {
+        return false;
+    }
+    let Some(Component::Normal(child)) = next else {
+        return false;
+    };
+    std::fs::symlink_metadata(cur.join(child)).is_ok_and(|meta| meta.uid() == 0 || meta.uid() == me)
 }
+
+#[cfg(unix)]
+fn trusted_ancestors(path: &Path, me: u32, my_group: u32) -> bool {
+    trusted_ancestors_hops(path, me, my_group, MAX_SYMLINK_HOPS)
+}
+
+#[cfg(unix)]
+fn trusted_ancestors_hops(path: &Path, me: u32, my_group: u32, hops: u8) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return false;
+    }
+    let components: Vec<Component<'_>> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let is_root = idx == 0 && matches!(comp, Component::RootDir);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            if (meta.uid() != 0 && meta.uid() != me) || hops == 0 {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return false;
+            };
+            let mut next_path = if target.is_absolute() {
+                target
+            } else {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                parent.join(target)
+            };
+            for rest in &components[idx + 1..] {
+                next_path.push(rest.as_os_str());
+            }
+            return trusted_ancestors_hops(&next_path, me, my_group, hops - 1);
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+        if is_root {
+            continue;
+        }
+        let dir_ok = dir_mode_ok(meta.mode(), meta.uid(), meta.gid(), me, my_group)
+            || sticky_root_ancestor_ok(&cur, components.get(idx + 1), meta.uid(), meta.mode(), me);
+        if !dir_ok {
+            return false;
+        }
+    }
+    !cur.as_os_str().is_empty()
+}
+
+#[cfg(unix)]
+fn is_trusted_dir(dir: &Path) -> bool {
+    let (me, my_group) = (effective_uid(), effective_gid());
+    if !trusted_ancestors(dir, me, my_group) {
+        return false;
+    }
+    std::fs::canonicalize(dir).is_ok_and(|real| trusted_ancestors(&real, me, my_group))
+}
+
+#[cfg(unix)]
+fn warn_if_group_writable_dir(dir: &Path, name: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let (me, my_group) = (effective_uid(), effective_gid());
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let (mode, owner, group) = (meta.mode(), meta.uid(), meta.gid());
+    if mode & 0o002 == 0
+        && mode & 0o020 != 0
+        && (owner == 0 || owner == me)
+        && !dir_mode_ok(mode, owner, group, me, my_group)
+        && is_executable_file(&dir.join(name))
+    {
+        tracing::warn!(
+            command = %name,
+            dir = %dir.display(),
+            "found in a group-writable directory; tighten permissions with chmod g-w"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_group_writable_dir(_dir: &Path, _name: &str) {}
 
 #[cfg(unix)]
 fn is_trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // Follows links: brew's and mise's commands are links; their targets are
-    // what runs.
-    std::fs::metadata(path).is_ok_and(|meta| {
-        meta.is_file()
-            && exe_mode_ok(
-                meta.mode(),
-                meta.uid(),
-                effective_uid(),
-                meta.gid(),
-                effective_gid(),
-            )
-    })
+    let (me, my_group) = (effective_uid(), effective_gid());
+    let mut cur = path.to_path_buf();
+    let mut hops = MAX_SYMLINK_HOPS;
+    loop {
+        if !cur.parent().is_some_and(is_trusted_dir) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            if (meta.uid() != 0 && meta.uid() != me) || hops == 0 {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return false;
+            };
+            cur = if target.is_absolute() {
+                target
+            } else {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                parent.join(target)
+            };
+            hops -= 1;
+            continue;
+        }
+        return meta.is_file() && exe_mode_ok(meta.mode(), meta.uid(), me, meta.gid(), my_group);
+    }
 }
 
 #[cfg(not(unix))]
@@ -1208,20 +1349,30 @@ mod tests {
     #[test]
     fn a_search_directory_others_could_fill_is_skipped() {
         let (me, other, root) = (501, 502, 0);
-        // Not writable by group or others: anyone's.
-        for owner in [me, other, root] {
-            assert!(dir_mode_ok(0o755, owner, me));
+        let (staff, private) = (20, me);
+        // Not group- or world-writable: only root or the current user.
+        for (group, mine) in [(staff, staff), (private, private), (staff, private)] {
+            assert!(dir_mode_ok(0o755, me, group, me, mine));
+            assert!(dir_mode_ok(0o755, root, group, me, mine));
+            assert!(dir_mode_ok(0o700, me, group, me, mine));
+            assert!(
+                !dir_mode_ok(0o755, other, group, me, mine),
+                "another user's 0755"
+            );
+            // World-writable, sticky or not: nobody's leaf directory.
+            for owner in [me, other, root] {
+                assert!(!dir_mode_ok(0o777, owner, group, me, mine));
+                assert!(!dir_mode_ok(0o1777, owner, group, me, mine));
+                assert!(!dir_mode_ok(0o757, owner, group, me, mine));
+            }
         }
-        // Group-writable: only root's or the current user's.
-        assert!(dir_mode_ok(0o775, me, me));
-        assert!(dir_mode_ok(0o775, root, me));
-        assert!(!dir_mode_ok(0o775, other, me));
-        // World-writable, sticky or not: nobody's.
-        for owner in [me, other, root] {
-            assert!(!dir_mode_ok(0o777, owner, me));
-            assert!(!dir_mode_ok(0o1777, owner, me));
-            assert!(!dir_mode_ok(0o757, owner, me));
-        }
+        // Group-writable: kept only when the user owns it and its group is their private group.
+        assert!(dir_mode_ok(0o775, me, private, me, private));
+        assert!(!dir_mode_ok(0o775, 0, 0, 0, 0), "root's 0775");
+        assert!(!dir_mode_ok(0o775, me, staff, me, staff), "shared group");
+        assert!(!dir_mode_ok(0o775, me, staff, me, private));
+        assert!(!dir_mode_ok(0o775, root, private, me, private));
+        assert!(!dir_mode_ok(0o775, other, private, me, private));
     }
 
     #[cfg(unix)]
