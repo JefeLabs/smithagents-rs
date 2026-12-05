@@ -1346,15 +1346,24 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
     // Opening the Workspaces page while popover is still open stacks another
     // occlusion guard, and closing the page leaves webview hidden until
     // everything closes.
-    act(cx, window, &root, |root, window, cx| {
-        root.show_page(window, cx)
-    });
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page(window, cx))
+    })
+    .unwrap();
     frame(cx, window);
     assert!(root.read_with(cx, |root, _| root.engine().is_hidden()));
-    act(cx, window, &root, |root, window, cx| {
-        root.hide_page(window, cx)
-    });
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.hide_page(window, cx))
+    })
+    .unwrap();
     frame(cx, window);
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover still keeps webview occluded after page closes"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None);
     assert!(
         !root.read_with(cx, |root, _| root.engine().is_hidden()),
         "once page and popover are both closed, webview unhides"
