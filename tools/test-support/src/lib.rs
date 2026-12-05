@@ -214,21 +214,19 @@ pub(crate) fn stand_in_text(body: &str) -> String {
     format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
 }
 
-/// Runs the script at `path` once, with `STAND_IN_WARM_UP` set and the
-/// environment cleared otherwise, so one [`shell_script`] wrote ends at its
-/// first line having done nothing; a copied test double must end there the
-/// same way (the server's `fake-gh` does). macOS looks at a program the first
-/// time it runs: a script just written took 0.15 s at the median and up to
-/// 2.5 s, and up to 4.6 s while tests ran, against a few milliseconds for
-/// its second run, and it looks again at a copy, which is a new file. That
-/// is near or over the 5 s a daemon's start or a command's check gets, so a
-/// program a test wrote or copied is run once here, where nothing is timed.
-/// Nothing a test's daemon or fake remote runs has the variable: the daemon
-/// passes its programs an allowed list, and `fake-ssh` clears its
-/// environment.
+/// Runs the script at `path` once, with `STAND_IN_WARM_UP` added to this
+/// test process's environment (whose two switches it keeps), so one
+/// [`shell_script`] wrote ends at its first line having done nothing; a
+/// copied test double must end there the same way (the server's `fake-gh`
+/// does). macOS looks at a program the first time it runs: a script just
+/// written took 0.15 s at the median and up to 2.5 s, and up to 4.6 s while
+/// tests ran, against a few milliseconds for its second run, and it looks
+/// again at a copy, which is a new file. That is near or over the 5 s a
+/// daemon's start or a command's check gets, so a program a test wrote or
+/// copied is run once here, where nothing is timed. Only this run has the
+/// variable: no test process sets it for itself.
 pub fn warm(path: &Path) {
     let warmed = Command::new(path)
-        .env_clear()
         .env("STAND_IN_WARM_UP", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
