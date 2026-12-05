@@ -826,11 +826,22 @@ async fn dropping_the_link_ends_its_thread_and_leaves_the_daemon_running() {
 
 #[tokio::test]
 async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
-    // A folder where the lockfile belongs: the lockfile cannot be read, and
-    // the daemon binary has nothing to do with it.
+    use fs2::FileExt;
+
+    // An actively locked `daemon.lock` with a folder where `daemon.json`
+    // belongs: reading `daemon.json` fails and the daemon binary has nothing
+    // to do with it.
     let home = TestHome::new();
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(&lockfile).unwrap();
+    let instance_lock = home.path().join("run").join("daemon.lock");
+    let lock_guard = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&instance_lock)
+        .unwrap();
+    lock_guard.lock_exclusive().unwrap();
     let cfg = config(&home);
     let daemon = daemon_bin().display().to_string();
     let (link, mut rx) = DaemonLink::start(cfg);
@@ -846,6 +857,7 @@ async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
     assert!(!error.contains(&daemon), "{error}");
     assert_eq!(link.last_error_kind(), Some(LinkErrorKind::StartFailed));
     drop_promptly(link).await;
+    drop(lock_guard);
 }
 
 async fn drop_promptly(link: DaemonLink) {
