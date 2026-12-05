@@ -137,7 +137,11 @@ impl Store {
         if let Some(limit) = limit {
             sql.push(" LIMIT ").push_bind(i64::from(limit));
         }
-        let rows = sql.build().persistent(false).fetch_all(self.state.reader()).await?;
+        let rows = sql
+            .build()
+            .persistent(false)
+            .fetch_all(self.state.reader())
+            .await?;
         rows.iter().map(message_from_row).collect()
     }
 }

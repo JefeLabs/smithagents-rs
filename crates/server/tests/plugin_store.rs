@@ -1453,16 +1453,14 @@ async fn migrating_from_a_database_at_0002_keeps_existing_rows() {
             .collect::<Vec<_>>()
             .into();
         m.run(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO repos (id, path, default_branch, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind("2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35")
-        .bind("/tmp/r")
-        .bind("main")
-        .bind(AT)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO repos (id, path, default_branch, created_at) VALUES (?, ?, ?, ?)")
+            .bind("2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35")
+            .bind("/tmp/r")
+            .bind("main")
+            .bind(AT)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
 
@@ -2931,10 +2929,11 @@ async fn config_epoch_ignores_stale_sync_rows_after_simulated_crash_during_reset
             .connect()
             .await
             .unwrap();
-        let e: i64 = sqlx::query_scalar("SELECT config_epoch FROM plugin_config WHERE plugin_id = 'p'")
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
+        let e: i64 =
+            sqlx::query_scalar("SELECT config_epoch FROM plugin_config WHERE plugin_id = 'p'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
         conn.close().await.unwrap();
         e
     };
@@ -3032,21 +3031,19 @@ async fn upgrading_pre_split_database_drops_legacy_cache_tables_and_keeps_durabl
             .into();
         m.run(&pool).await.unwrap();
 
-        sqlx::query(
-            "INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(repo_id)
-        .bind("/repos/legacy")
-        .bind(
-            serde_json::to_string(&smithagents_core::agent::SourceControl::Git {
-                default_branch: "main".into(),
-            })
-            .unwrap(),
-        )
-        .bind(AT)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(repo_id)
+            .bind("/repos/legacy")
+            .bind(
+                serde_json::to_string(&smithagents_core::agent::SourceControl::Git {
+                    default_branch: "main".into(),
+                })
+                .unwrap(),
+            )
+            .bind(AT)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
              content_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3132,13 +3129,12 @@ async fn upgrading_pre_split_database_drops_legacy_cache_tables_and_keeps_durabl
         .await
         .unwrap();
     for legacy in ["resource_items", "resource_item_values", "resource_sync"] {
-        let present: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        )
-        .bind(legacy)
-        .fetch_optional(&mut state_conn)
-        .await
-        .unwrap();
+        let present: Option<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .bind(legacy)
+                .fetch_optional(&mut state_conn)
+                .await
+                .unwrap();
         assert!(present.is_none(), "legacy table {legacy} still present");
     }
     state_conn.close().await.unwrap();
@@ -3161,4 +3157,409 @@ async fn upgrading_pre_split_database_drops_legacy_cache_tables_and_keeps_durabl
     assert!(Store::cache_db_path(&db).exists());
 
     store.close().await;
+}
+
+#[tokio::test]
+async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
+    use sqlx::Row;
+
+    let fs = file_store().await;
+    let m = typed_manifest();
+
+    let titles = [
+        ("i1", "Fix \"quoted\" parser bug"),
+        ("i2", "Glob * wildcard * match"),
+        ("i3", "Hyphen-separated-value"),
+        ("i4", "Colon:delimited:field"),
+        ("i5", "Boolean AND OR NOT operators"),
+        ("i6", "100% pass_rate\\slash"),
+        ("i7", "CaseInsensitiveTitle"),
+        ("i8", "ab"),
+        ("i9", "x\0y nul middle"),
+    ];
+    let items: Vec<Item> = titles
+        .iter()
+        .map(|(id, title)| Item {
+            id: (*id).into(),
+            title: (*title).into(),
+            url: None,
+            updated_at: Some(time(AT)),
+            version: Some("1".into()),
+            fields: json!({}),
+        })
+        .collect();
+    apply(&fs, &m, "issue", items, &[]).await;
+
+    // 1. Verify EXPLAIN QUERY PLAN uses resource_items_fts virtual table index
+    //    for the full `Store::list_items` query shape.
+    let mut conn = fs.connect().await;
+    let plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN \
+         SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
+                o.synced_at, p.sort_value \
+         FROM ( \
+             SELECT i.item_id AS item_id, i.source_updated_at AS sort_value \
+             FROM resource_items i \
+             WHERE i.plugin_id = 'p' AND i.resource = 'issue' \
+               AND i.rowid IN (SELECT rowid FROM resource_items_fts WHERE resource_items_fts MATCH '\"parser\"') \
+               AND i.title LIKE '%parser%' ESCAPE '\\' \
+             ORDER BY i.source_updated_at DESC NULLS LAST, i.item_id LIMIT 51 \
+         ) p \
+         JOIN resource_items o ON o.plugin_id = 'p' AND o.resource = 'issue' AND o.item_id = p.item_id \
+         ORDER BY p.sort_value DESC NULLS LAST, p.item_id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.get::<String, _>("detail"))
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("resource_items_fts") && d.contains("VIRTUAL TABLE INDEX")),
+        "expected FTS5 virtual table index in query plan: {plan:?}"
+    );
+    conn.close().await.unwrap();
+
+    let search = |q_str: &str| {
+        let store = &fs.store;
+        let q_owned = q_str.to_owned();
+        async move {
+            let mut ids: Vec<String> = list(store, "issue", 50, None, Some(&q_owned))
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+
+    // 1- and 2-char fallback to LIKE.
+    assert_eq!(search("ab").await, ["i8"]);
+    assert_eq!(search("10").await, ["i6"]);
+
+    // >= 3-char ASCII case-insensitive substring matches.
+    assert_eq!(search("insensitiv").await, ["i7"]);
+    assert_eq!(search("CASEINSENSITIVE").await, ["i7"]);
+
+    // FTS5 metacharacters & LIKE wildcards & NUL.
+    assert_eq!(search("\"quoted\"").await, ["i1"]);
+    assert_eq!(search("* wildcard *").await, ["i2"]);
+    assert_eq!(search("-separated-").await, ["i3"]);
+    assert_eq!(search(":delimited:").await, ["i4"]);
+    assert_eq!(search("AND OR NOT").await, ["i5"]);
+    assert_eq!(search("AND").await, ["i5"]);
+    assert_eq!(search("100%").await, ["i6"]);
+    assert_eq!(search("pass_rate").await, ["i6"]);
+    assert_eq!(search("rate\\slash").await, ["i6"]);
+    assert_eq!(search("x\0y").await, ["i9"]);
+}
+
+#[tokio::test]
+async fn fts5_triggers_stay_in_sync_across_updates_deletes_and_rollbacks() {
+    let fs = file_store().await;
+    let m = three_level_manifest();
+
+    // Seed parent -> child -> grandchild + extra items.
+    let org = |id: &str, title: &str| Item {
+        title: title.into(),
+        ..fields_item(id, json!({}))
+    };
+    let repo_item = |id: &str, title: &str, org_id: &str| Item {
+        title: title.into(),
+        ..fields_item(id, json!({ "org": org_id }))
+    };
+    let branch = |id: &str, title: &str, repo_id: &str| Item {
+        title: title.into(),
+        ..fields_item(id, json!({ "repository": repo_id }))
+    };
+
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r1",
+            &page(
+                vec![org("o1", "Alpha Org"), org("o2", "Beta Org")],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    fs.store
+        .apply_page(
+            "p",
+            "repository",
+            "r1",
+            &page(
+                vec![
+                    repo_item("repo1", "CascadeRepoOne", "o1"),
+                    repo_item("repo2", "KeepRepoTwo", "o2"),
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    fs.store
+        .apply_page(
+            "p",
+            "branch",
+            "r1",
+            &page(
+                vec![
+                    branch("b1", "CascadeBranchOne", "repo1"),
+                    branch("b2", "KeepBranchTwo", "repo2"),
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+
+    // Update title via apply_page (AFTER UPDATE OF title trigger).
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r2",
+            &page(
+                vec![
+                    org("o1", "Alpha Org"),         // unchanged -> bumps run_id only
+                    org("o2", "Gamma Renamed Org"), // title updated
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("Alpha"))
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["o1"]
+    );
+    assert!(list(&fs.store, "org", 10, None, Some("Beta"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("Gamma"))
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["o2"]
+    );
+
+    // Rolled-back apply_page must not leave ghost FTS entries.
+    {
+        let mut conn = fs.connect().await;
+        sqlx::query(
+            "CREATE TRIGGER boom_fts BEFORE INSERT ON resource_items WHEN NEW.item_id = 'boom' \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    let err = fs
+        .store
+        .apply_page(
+            "p",
+            "org",
+            "r3",
+            &page(
+                vec![org("o3", "PhantomRolledBack"), org("boom", "BoomItem")],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await;
+    assert!(err.is_err());
+    assert!(list(&fs.store, "org", 10, None, Some("Phantom"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // Cascade delete (delete_with_children) removes parent + children from FTS.
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r4",
+            &page(vec![], &["o1"], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert!(list(&fs.store, "repository", 10, None, Some("CascadeRepo"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(list(&fs.store, "branch", 10, None, Some("CascadeBranch"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // delete_unseen removes unseen items from FTS.
+    fs.store
+        .delete_unseen("p", "org", "r_missing", time(AT), &m)
+        .await
+        .unwrap();
+    assert!(list(&fs.store, "org", 10, None, Some("Gamma"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(list(&fs.store, "branch", 10, None, Some("KeepBranch"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // delete_resource removes remaining items from FTS.
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r5",
+            &page(vec![org("o4", "WipeMeOut")], &[], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("WipeMe"))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    fs.store.delete_resource("p", "org").await.unwrap();
+    assert!(list(&fs.store, "org", 10, None, Some("WipeMe"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+}
+
+#[tokio::test]
+async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
+    use std::time::{Duration, Instant};
+
+    let fs = file_store().await;
+    let m = untyped_manifest();
+    let decl = untyped_resource("r");
+
+    // Insert 20,000 items across 20 pages of 1,000 items each; 5 items contain "needle-xyz".
+    for batch in 0..20usize {
+        let upserts: Vec<Item> = (0..1000usize)
+            .map(|i| {
+                let idx = batch * 1000 + i;
+                let title = if idx % 4000 == 123 {
+                    format!("Important needle-xyz issue number {idx}")
+                } else {
+                    format!("Routine background maintenance task #{idx}")
+                };
+                Item {
+                    id: format!("id-{idx:05}"),
+                    title,
+                    url: None,
+                    updated_at: Some(time(AT) + TimeDelta::seconds(idx as i64)),
+                    version: Some("1".into()),
+                    fields: json!({}),
+                }
+            })
+            .collect();
+        fs.store
+            .apply_page(
+                "p",
+                "r",
+                "run1",
+                &page(upserts, &[], None),
+                time(AT),
+                None,
+                false,
+                &m,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(fs.store.count_items("p", "r").await.unwrap(), 20_000);
+
+    // Warm reader page cache with one query, then measure search latency.
+    let query = ItemsQuery {
+        limit: 50,
+        after: None,
+        q: Some("needle-xyz"),
+        sort: ("updated_at", SortDir::Desc),
+        filter: None,
+        parent: None,
+    };
+    let warmup = fs
+        .store
+        .list_items("p", &decl, &query, time(AT))
+        .await
+        .unwrap();
+    assert_eq!(warmup.items.len(), 5);
+
+    let started = Instant::now();
+    let res = fs
+        .store
+        .list_items("p", &decl, &query, time(AT))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res.items.len(), 5);
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "20k-item FTS5 search took {elapsed:?} (budget 5ms)"
+    );
 }

@@ -828,6 +828,21 @@ fn like_pattern(q: &str) -> String {
     out
 }
 
+fn fts5_literal_phrase(q: &str) -> String {
+    // Wrap in double quotes and double internal quotes so FTS5 operators
+    // (`AND`, `OR`, `NOT`, `*`, `-`, `:`, `^`) are treated as literal text.
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('"');
+    for ch in q.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
 impl Store {
     /// # Errors
     ///
@@ -1294,6 +1309,14 @@ impl Store {
             .push(" AND i.resource = ")
             .push_bind(decl.kind.as_str());
         if let Some(q) = q {
+            if q.chars().count() >= 3 && !q.contains('\0') {
+                sql.push(
+                    " AND i.rowid IN (SELECT rowid FROM resource_items_fts \
+                     WHERE resource_items_fts MATCH ",
+                )
+                .push_bind(fts5_literal_phrase(q))
+                .push(")");
+            }
             sql.push(" AND i.title LIKE ")
                 .push_bind(like_pattern(q))
                 .push(" ESCAPE '\\'");
@@ -1345,7 +1368,11 @@ impl Store {
             .push(by.page_compared())
             .push(order)
             .push(" NULLS LAST, p.item_id");
-        let rows = sql.build().persistent(false).fetch_all(self.cache.reader()).await?;
+        let rows = sql
+            .build()
+            .persistent(false)
+            .fetch_all(self.cache.reader())
+            .await?;
 
         let page = &rows[..rows.len().min(limit as usize)];
         let next = match page.last() {
