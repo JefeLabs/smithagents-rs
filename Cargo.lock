@@ -7853,6 +7853,7 @@ dependencies = [
  "smithagents-center-host",
  "smithagents-client",
  "smithagents-core",
+ "smithagents-plugin-host",
  "smithagents-test-support",
  "smithagents-theme",
  "tempfile",
@@ -7929,7 +7930,6 @@ name = "smithagents-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7991,6 +7991,7 @@ dependencies = [
  "chrono",
  "rand 0.10.4",
  "reqwest",
+ "roxmltree 0.21.2",
  "rustix 1.1.6",
  "semver",
  "serde_json",

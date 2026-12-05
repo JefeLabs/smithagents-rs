@@ -54,6 +54,8 @@ tempfile.workspace = true
 tracing-subscriber.workspace = true
 # The helpers this crate's and the client's integration tests share.
 smithagents-test-support = { path = "../../tools/test-support" }
+# For testing catalog icons against the daemon's SVG check without pulling roxmltree into core.
+smithagents-plugin-host = { path = "../plugin-host" }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }

@@ -18,9 +18,6 @@ uuid.workspace = true
 chrono.workspace = true
 # The fingerprint of the daemon's HTTPS certificate.
 sha2.workspace = true
-# The check of an icon file (`icon`), which the daemon runs as it loads one.
-# The app draws no icon file, so it does not run it.
-roxmltree.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
