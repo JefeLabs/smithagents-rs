@@ -130,6 +130,7 @@ Running these pairs concurrently on separate branches will produce heavy textual
 ### Small Cross-Track Touchpoints (Safe in Parallel, Easy Rebase)
 
 - **`crates/app/src/link.rs` (Area 6 & Area 8):** Area 6 modifies `forward()` (non-blocking WS framing) while Area 8 modifies `stop_and_join()` (background thread teardown). Orthogonal functions; rebasing is trivial.
+- **`crates/server/src/lib.rs` (Area 4 & Area 5):** Area 4 rewires daemon service construction while Area 5 updates `Store` / `UnreadableRuns` initialization. Minor rebase if Wave 1 Tracks 2 and 5 run concurrently.
 - **Root `Cargo.toml` (Multiple Tracks):** Workspace dependencies (`tokio-util`, `aho-corasick`, `wasmparser`, `hmac`, `tower-http` compression features, `[workspace.lints.clippy]`) touch the same `[workspace.dependencies]` table. Keep entries alphabetically sorted to avoid unnecessary conflicts.
 
 ---
@@ -145,6 +146,58 @@ If prioritizing a single product milestone over full-workspace breadth:
 2. **Unblock Plan 0 CEF Desktop Embedding:**
    - **Primary Path:** `Area 8 → Area 9`
    - **Supporting Tracks (run alongside Area 8 so both land before Area 9):** `Area 4` (loopback `Host`/CORS) and `Area 6` (shared `crates/core` wire DTOs + non-blocking `DaemonLink`).
+
+---
+
+## Delegation & Integration Protocol
+
+Hand this index to a team lead (or agent coordinator) to run parallel tracks cleanly without stalls or merge collisions.
+
+### 1. Pre-Flight Checklist (Before Cutting Wave 1 Branches)
+
+1. **Select target scope:** Confirm whether to run **Full Remediation (Waves 1–3)**, **Fast-Track 1 (6 Upcoming Plugins)**, or **Fast-Track 2 (Plan 0 CEF)**.
+2. **Resolve decision authority on `[my call]` items:** Confirm whether track leads may proceed with the proposed `[my call]` defaults in the checklist below, or list any specific overrides/holds before delegating.
+3. **Land Pre-Work on `main` first:** Merge the `[workspace.lints.clippy]` baseline PR in root `Cargo.toml` before branching Wave 1 so every parallel track inherits identical static guardrails from day one.
+
+### 2. Isolation & Parallel Dispatch Rules
+
+- **One worktree & branch per track:** Run every active track in its own isolated git worktree (`remed/area-1`, `remed/area-4`, `remed/area-6`, `remed/area-8`, `remed/area-5`, `remed/e1-ph2`, `remed/e2`, etc.). Never run two tracks inside the same working directory.
+- **Respect merge-conflict boundaries:** Never launch a pair from **Merge-Conflict Boundaries** simultaneously on separate branches. Either sequence merges or intentionally fold `Area 2 + E1 Phase 1` onto one branch.
+- **Rolling wave unlocks:** Downstream Wave 2 / Wave 3 tracks may branch from updated `main` the moment their own upstream dependencies merge—do not hold up ready tracks waiting for unrelated Wave 1 PRs.
+- **Respect crate ownership:** Each worker stays strictly inside its track's `Primary Crate Surface`. If a track needs a shared-crate change owned by a sibling track (e.g., `crates/core` DTOs in Area 6 or `crates/smithagentsd` extraction in Area 4), coordinate through the team lead rather than duplicating edits.
+
+### 3. Per-Track Execution Lifecycle
+
+1. **Design → Implementation Plan:** Each spec is an architectural design document, not a line-by-line task script. Before modifying code, the track owner writes a short implementation plan breaking the spec into reviewable commits and enumerating affected test suites.
+2. **Implement & Test in Isolation:** Build and verify inside the track's worktree against the spec's testing section.
+3. **Rebase & Verify Before Merge (Required Merge Gate):** Every track PR must pass all of the following on a clean rebase onto latest `main`:
+   - `cargo fmt --check`
+   - `cargo clippy --workspace --all-targets`
+   - `cargo test --workspace`
+   - Track-specific gates where applicable:
+     - **Areas 1 & 2:** WASM plugin build via `tools/plugins` + plugin integration tests.
+     - **Area 7:** `tools/fake-ssh` remote integration suite.
+     - **Area 8:** Cross-platform `cargo check` for Linux/Windows cfg paths (where toolchains are installed) + macOS desktop build.
+     - **Area 9:** `web/` TypeScript typecheck/build + `tools/contractgen --check` drift gate.
+4. **Bookkeeping on Merge:** Flip the merged spec's header from `Status: draft for review` to `Status: implemented` (or note completed phases for **E1**/**E2**) and mark the track complete in this index.
+
+### 4. Consolidated `[my call]` Owner Decisions Checklist
+
+Approve all proposed defaults as a batch before Wave 1, or mark specific overrides below (details live in each spec's final `Owner Decisions to Check` section):
+
+| Spec | Proposed Defaults (`[my call]`) — Check or Override Before Execution |
+|---|---|
+| **Area 1** | Explicit `UnsupportedHost` error for legacy `"dylib"`; apply subdirectory `trust()` walk to installed plugins; keep daemon alive if `WasmEngine` fails (`LoadFailed` in UI); stop latching permanent `Problem::Failed` on timeout/crash; defaults `max_concurrent = 8`, `max_concurrent_per_plugin = 2`, `MAX_ABANDONED = 2`. |
+| **Area 2** | Land Contract 1–2 hardening now and introduce `world plugin-v3` right before the first new integration; reject credential-header collisions uniformly on `Sync`; mark wire enums `#[non_exhaustive]` now (decide whether wire structs wait for `plugin-sdk` split). |
+| **Area 3** | Strictly reject `0o775` shared-group directories with `chmod g-w` diagnostic; restrict production `mise` redirects to `github.com` / `*.githubusercontent.com` HTTPS:443; search private `<SMITHAGENTS_HOME>/mise/data/shims` ahead of user shims. |
+| **Area 4** | Remove `TurnDelta` from `/v1/events` WS (Option 1, updating 3 tests) vs. ephemeral live forwarding (Option 2); allow any loopback port in `Host` middleware vs. exact bound port; split monolith files incrementally vs. dedicated structural PR. |
+| **Area 5** | Prune `run_usage` older than 30 days (delete vs. daily summary archive); keep `?limit` optional/non-breaking vs. enforcing default cap (`500`); defer 15-min UTC rollup buckets until weekly volume exceeds ~50k rows. |
+| **Area 6** | Add zero-secret HMAC probe `GET /v1/identify?nonce=...`; route native `Client` → `Relay` over `0600` UDS (keeping loopback TCP only for interim WebViews); bound `Relay::pipe` post-half-close drain to `30s`. |
+| **Area 7** | Keep slim legacy `.sh` fallbacks (`legacy_stop.sh`/`legacy_log.sh`) vs. requiring `smithagentsd` upgrade; stop `DaemonLink` immediately on `HostKey`/`AuthRefused`; share SSH options with `fake-ssh` via zero-dep crate vs. `include!`. |
+| **Area 8** | **High-visibility:** Allow 1 isolated `#[expect(unsafe_code)]` macOS `CGWindowID` accessor in `crates/capture` vs. keeping 100% of the workspace `unsafe_code = "forbid"`; `2s` quit flush deadline; fix Linux/Windows compilation now while keeping macOS as primary v1 tier. |
+| **Area 9** | Add `CenterTabHost::set_hidden(bool)` zero-reflow toggle; adopt host-mediated `window.__SMITH_BRIDGE__` IPC (zero bearer token in V8); push filtered events via `CenterTabHost::push_event`; move `roxmltree` out of `crates/core` to `plugin-host`. |
+| **E1** | Support `zstd` + `gzip` vs. `gzip`-only (Phase 2); Option A direct pinned `h2` for native `Client` REST while keeping `Relay` as byte pipe (Phase 3); `max_concurrent_streams = 32`; defer Phase 3 until WAN profiling justifies it. |
+| **E2** | `SqliteSynchronous::Normal` on both DBs vs. `FULL` on `smithagents.db`; `4` readers (`-16000` KiB cache, `-32000` KiB writer, `128 MiB` mmap); sibling `<stem>-cache.<ext>` path (`smithagents-cache.db`); drop legacy cache tables on upgrade and re-sync vs. `ATTACH` copy; FTS5 on `resource_items.title` only in Phase 3. |
 
 ---
 
