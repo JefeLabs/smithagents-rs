@@ -129,8 +129,8 @@ fn credential(req: &Request) -> String {
 type Received = Arc<Mutex<Vec<HeaderMap>>>;
 
 /// `/echo` answers 200, `/refused` 401, each echoing what it was sent;
-/// `/gzip` and `/identity` answer 200 so too, saying that `Content-Encoding`
-/// (the body is not encoded all the same).
+/// `/gzip`, `/zstd`, and `/identity` answer 200 so too, saying that
+/// `Content-Encoding` (the body is not encoded all the same).
 async fn echo(State(received): State<Received>, req: Request) -> Response {
     received.lock().unwrap().push(req.headers().clone());
     let whole = credential(&req);
@@ -150,7 +150,7 @@ async fn echo(State(received): State<Received>, req: Request) -> Response {
     headers.insert("x-echo", HeaderValue::from_str(&whole).unwrap());
     headers.insert("x-token", HeaderValue::from_str(after).unwrap());
     if let Some(encoding) = req.uri().path().strip_prefix('/') {
-        if matches!(encoding, "gzip" | "identity") {
+        if matches!(encoding, "gzip" | "zstd" | "identity") {
             headers.insert("content-encoding", HeaderValue::from_str(encoding).unwrap());
         }
     }
@@ -368,16 +368,23 @@ async fn every_authenticated_read_is_masked_including_sync() {
             body("[secret]", "[secret]", USER, PASSWORD),
             "{purpose:?}"
         );
-        // An answer that says it is encoded: its headers, masked, no body.
-        let gzip =
-            HttpRequest::get(format!("http://127.0.0.1:{port}/gzip")).with_auth(Some(bearer()));
-        let answer = call.http(gzip).await.unwrap();
-        assert!(answer.body.is_empty(), "{purpose:?}: {:?}", answer.body);
-        assert_eq!(
-            echoes(&answer),
-            (Some("[secret]"), Some("[secret]")),
-            "{purpose:?}"
-        );
+        // Answers that say they are encoded: headers masked, no body.
+        for enc in ["gzip", "zstd"] {
+            let encoded = HttpRequest::get(format!("http://127.0.0.1:{port}/{enc}"))
+                .with_auth(Some(bearer()));
+            let answer = call.http(encoded).await.unwrap();
+            assert!(
+                answer.body.is_empty(),
+                "{purpose:?} {enc}: {:?}",
+                answer.body
+            );
+            assert_eq!(answer.header("content-encoding"), Some(enc));
+            assert_eq!(
+                echoes(&answer),
+                (Some("[secret]"), Some("[secret]")),
+                "{purpose:?} {enc}"
+            );
+        }
     }
 }
 
@@ -508,19 +515,21 @@ async fn every_request_asks_for_identity_and_strips_encoded_body_when_masked() {
     let bearer = || Auth::Bearer {
         secret: "token".into(),
     };
-    // An answer that says it is encoded: its headers, masked, and no body.
-    let answer = send
-        .http(post(server.port, "/gzip", bearer()))
-        .await
-        .unwrap();
-    assert_eq!(
-        server.last("accept-encoding").as_deref(),
-        Some(&b"identity"[..])
-    );
-    assert_eq!(answer.status, 200);
-    assert!(answer.body.is_empty(), "{:?}", answer.body);
-    assert_eq!(answer.header("content-encoding"), Some("gzip"));
-    assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
+    // Answers that say they are encoded: headers masked, and no body.
+    for enc in ["gzip", "zstd"] {
+        let answer = send
+            .http(post(server.port, &format!("/{enc}"), bearer()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.last("accept-encoding").as_deref(),
+            Some(&b"identity"[..])
+        );
+        assert_eq!(answer.status, 200);
+        assert!(answer.body.is_empty(), "{enc}: {:?}", answer.body);
+        assert_eq!(answer.header("content-encoding"), Some(enc));
+        assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
+    }
     // One that says `identity`: its body, masked.
     let answer = send
         .http(post(server.port, "/identity", bearer()))
