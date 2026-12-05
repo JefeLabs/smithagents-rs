@@ -107,11 +107,10 @@ use gpui_kit::{
 use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
-use self::actions::{Creating, Match, Opening};
+use self::actions::{Command, Match, Opening};
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
-use crate::model::Connection;
 // For the links of the module's doc.
 #[cfg(doc)]
 use crate::actions_vm::record_actions;
@@ -120,9 +119,10 @@ use crate::record_actions_vm::{
     create_intent_question, host_actions, start_agent_question, ticket_repo,
 };
 use crate::shell::RECORD_PANEL;
-use crate::shell_state::{RightView, SelectedRecord, ShellState};
+use crate::shell_state::{ConnectionEvent, RightView, SelectedRecord, ShellServices};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::views::action_start::ActionStarter;
+use crate::views::command_slot::CommandSlot;
 use crate::views::pane_heading;
 
 /// Element id of the panel's frame, which holds its focus.
@@ -221,55 +221,63 @@ struct Drawn {
 
 /// The right dock's Record panel.
 pub(crate) struct RecordPanel {
-    state: Entity<ShellState>,
+    services: ShellServices,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The record shown last, so that another one starts at the top with
-    /// its other fields hidden.
     shown: Option<RecordKey>,
     other_open: bool,
     drawn: Option<Drawn>,
-    /// The focus of each field's link, by the field's key: a tab stop of
-    /// its own, so the focus a person moves to it can be seen.
     link_focus: HashMap<String, FocusHandle>,
-    /// The focus of "Create an intent from this…", which its question gives
-    /// back when it closes.
     create_focus: FocusHandle,
-    /// The focus of "Start an agent from this branch…", which its question
-    /// gives back when it closes.
     start_focus: FocusHandle,
-    /// The create or the start in flight, if any: one at a time.
-    creating: Option<Creating>,
-    /// What the daemon is asked, once the record shown has rested, or was
-    /// asked of it, whether a source repository has its branch, and its
-    /// answer: at most one, for that record as it is shown.
+    command_slot: CommandSlot<(RecordKey, Command)>,
     matched: Option<Match>,
-    /// An agent started from the record shown, whose chat opens as soon as
-    /// the model has it, while the pane still shows that record.
     opening: Option<Opening>,
-    /// The connection as last seen, to notice it dropping.
-    connection: Connection,
-    /// Starts the record's plugin's actions, one at a time.
     starter: Entity<ActionStarter>,
-    /// The focus of each plugin action's button, by the action's id, which
-    /// a question gives back when it closes.
     action_focus: HashMap<String, FocusHandle>,
-    _observe: Subscription,
-    /// The panel follows its starter, so the buttons follow a start.
-    _observe_starter: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RecordPanel {
-    pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
+    pub(crate) fn new(
+        services: ShellServices,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let starter = cx.new({
-            let state = state.clone();
-            |cx| ActionStarter::new(state, cx)
+            let services = services.clone();
+            |cx| ActionStarter::new(services, cx)
         });
-        let observe_starter = cx.observe(&starter, |_, _, cx| cx.notify());
-        Self {
-            connection: state.read(cx).model().connection(),
-            state,
+        let subscriptions = vec![
+            cx.observe_in(&services.plugins, window, |this, _, window, cx| {
+                this.sync_record_view(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&services.chrome, window, |this, _, window, cx| {
+                this.sync_record_view(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&services.connection, window, |this, _, window, cx| {
+                this.on_connection_changed(window, cx);
+            }),
+            cx.subscribe_in(
+                &services.connection,
+                window,
+                |this, _, event: &ConnectionEvent, _, cx| {
+                    if matches!(event, ConnectionEvent::Dropped) {
+                        this.on_connection_dropped(cx);
+                    }
+                },
+            ),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.agents, |this, _, cx| {
+                this.open_started(None, cx);
+                cx.notify();
+            }),
+            cx.observe(&starter, |_, _, cx| cx.notify()),
+        ];
+        let mut panel = Self {
+            services,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             shown: None,
@@ -278,83 +286,97 @@ impl RecordPanel {
             link_focus: HashMap::new(),
             create_focus: cx.focus_handle(),
             start_focus: cx.focus_handle(),
-            creating: None,
+            command_slot: CommandSlot::new(),
             matched: None,
             opening: None,
             starter,
             action_focus: HashMap::new(),
-            _observe: observe,
-            _observe_starter: observe_starter,
-        }
+            _subscriptions: subscriptions,
+        };
+        panel.sync_record_view(window, cx);
+        panel
     }
 
-    /// Redraws; when the connection drops while a create or a start waits,
-    /// gives the wait up: its answer may never come (and a started agent's
-    /// chat not opened yet is not opened). When it returns, drops a match
-    /// that drew nothing for want of an answer, so it is asked again. Drops
-    /// a match that is no longer for the selected record as it is, and
-    /// opens a started agent's chat once the model has the agent.
-    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
-        let connection = self.state.read(cx).model().connection();
-        let dropped =
-            self.connection == Connection::Connected && connection != Connection::Connected;
-        let returned =
-            self.connection != Connection::Connected && connection == Connection::Connected;
-        self.connection = connection;
-        if returned {
-            self.drop_unanswered_match();
+    fn on_connection_dropped(&mut self, cx: &mut Context<Self>) {
+        if self.command_slot.give_up() {
+            tracing::warn!("the connection dropped while a record command waited");
         }
-        if dropped {
-            if let Some(give_up) = self
-                .creating
-                .as_mut()
-                .and_then(|creating| creating.give_up.take())
-            {
-                tracing::warn!("the connection dropped while a command waited");
-                let _ = give_up.send(());
-            }
-            self.opening = None;
-        }
-        self.drop_stale_match(cx);
-        self.open_started(None, cx);
+        self.opening = None;
+        self.drop_asking_match();
         cx.notify();
     }
 
-    /// The selected record's detail, worked out again only when the
-    /// record, its resource's fields or the offset changed; `None` with no
-    /// record selected.
-    fn detail(&mut self, cx: &App) -> Option<Rc<DetailVm>> {
-        let state = self.state.read(cx);
-        let Some(record) = state.selected_record() else {
-            self.drawn = None;
-            self.shown = None;
-            return None;
-        };
-        let fields = state
-            .model()
-            .plugins()
-            .resource(&record.plugin_id, &record.resource)
-            .map_or(&[][..], |resource| resource.fields.as_slice());
-        let offset = *state.now().offset();
-        if let Some(drawn) = &self.drawn {
-            if drawn.record == *record && drawn.fields == fields && drawn.offset == offset {
-                return Some(drawn.detail.clone());
-            }
+    fn on_connection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.services.connection.read(cx).connection() == crate::model::Connection::Connected {
+            self.drop_unanswered_match();
         }
-        let key = RecordKey::of(record);
+        self.sync_record_view(window, cx);
+        cx.notify();
+    }
+
+    fn sync_record_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_detail(cx);
+        self.keep_match(window, cx);
+    }
+
+    fn update_detail(&mut self, cx: &mut Context<Self>) {
+        let (record, fields, action_ids) = {
+            let plugins_ref = self.services.plugins.read(cx);
+            let Some(record) = plugins_ref.selected_record().cloned() else {
+                self.drawn = None;
+                self.shown = None;
+                self.link_focus.clear();
+                self.action_focus.clear();
+                return;
+            };
+            let fields = plugins_ref
+                .plugins()
+                .resource(&record.plugin_id, &record.resource)
+                .map_or(&[][..], |resource| resource.fields.as_slice())
+                .to_vec();
+            let action_ids: Vec<String> = plugins_ref
+                .plugins()
+                .plugin(&record.plugin_id)
+                .map(|plugin| {
+                    crate::actions_vm::record_actions(plugin, &record.resource)
+                        .into_iter()
+                        .map(|action| action.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (record, fields, action_ids)
+        };
+        plugin_actions::sync_action_focus(&action_ids, &mut self.action_focus, cx);
+        let offset = *self.services.connection.read(cx).now().offset();
+        let unchanged = self.drawn.as_ref().is_some_and(|drawn| {
+            drawn.record == record && drawn.fields == fields && drawn.offset == offset
+        });
+        if unchanged {
+            return;
+        }
+        let key = RecordKey::of(&record);
         if self.shown.as_ref() != Some(&key) {
             self.shown = Some(key);
             self.other_open = false;
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
-        let detail = Rc::new(record_detail(&record.item, fields, offset));
+        let detail = Rc::new(record_detail(&record.item, &fields, offset));
+        let mut linked: Vec<String> = Vec::new();
+        for field in &detail.fields {
+            if detail_link(&record.item, field, &fields).is_some() {
+                linked.push(field.key.clone());
+                self.link_focus
+                    .entry(field.key.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+        }
+        self.link_focus.retain(|key, _| linked.contains(key));
         self.drawn = Some(Drawn {
-            record: record.clone(),
-            fields: fields.to_vec(),
+            record,
+            fields,
             offset,
-            detail: detail.clone(),
+            detail,
         });
-        Some(detail)
     }
 }
 
@@ -477,7 +499,7 @@ impl BasePanel for RecordPanel {
     /// Drawn only while the right view is the record, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_view() == RightView::Record
+        self.services.chrome.read(cx).right_view(cx) == RightView::Record
     }
 
     /// The dock is locked to the shell's layout; its panels never close.
@@ -522,10 +544,8 @@ impl Focusable for RecordPanel {
 }
 
 impl Render for RecordPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let detail = self.detail(cx);
-        self.keep_match(window, cx);
-        let native = self.state.read(cx).shared_native_theme();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let native = self.services.appearance.read(cx).shared_native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let paint = Paint {
             native: native.clone(),
@@ -541,25 +561,19 @@ impl Render for RecordPanel {
             .overflow_hidden()
             .bg(surface)
             .text_color(foreground);
-        let (Some(detail), Some(drawn)) = (detail, self.drawn.as_ref()) else {
+        let Some(drawn) = self.drawn.as_ref() else {
             return frame;
         };
+        let detail = &drawn.detail;
         let mut rows: Vec<AnyElement> = Vec::with_capacity(detail.fields.len());
-        let mut linked: Vec<&str> = Vec::new();
         for field in &detail.fields {
-            let link = detail_link(&drawn.record.item, field, &drawn.fields).map(|address| {
-                linked.push(&field.key);
-                let focus = self
-                    .link_focus
-                    .entry(field.key.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
-                    .clone();
-                (address, focus)
+            let link = detail_link(&drawn.record.item, field, &drawn.fields).and_then(|address| {
+                self.link_focus
+                    .get(&field.key)
+                    .map(|focus| (address, focus.clone()))
             });
             rows.push(field_row(field, link, &paint, cx).into_any_element());
         }
-        self.link_focus
-            .retain(|key, _| linked.contains(&key.as_str()));
         let open = self.other_open;
         let other = detail.other.clone().map(|json| {
             let json = SharedString::from(json);
@@ -606,9 +620,9 @@ impl Render for RecordPanel {
         });
         let actions = self.actions_row(&drawn.record, &drawn.fields, cx);
         let plugin_actions = plugin_actions::row(
-            &self.state,
+            &self.services.plugins,
             &self.starter,
-            &mut self.action_focus,
+            &self.action_focus,
             &drawn.record,
             cx,
         );

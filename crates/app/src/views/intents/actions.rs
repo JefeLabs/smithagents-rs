@@ -66,13 +66,13 @@ use crate::feedback::text::{
     IMPLEMENT_TITLE, OPEN_PR_CONFIRM_LABEL, OPEN_PR_LABEL, PR_DESCRIPTION, PR_TITLE,
 };
 use crate::intent_vm::{
-    idea_actions_shown, not_done_text, queued_reason, shows_pull_request_url, start_error_text,
-    works_in_folder,
+    idea_actions_shown, not_done_text, queued_reason_for, shows_pull_request_url, start_error_text,
+    works_in_folder_for,
 };
 use crate::link::{FeedbackCommands, IntentAnswer};
 use crate::model::Action;
 use crate::secrets_vm::sends_to_secrets;
-use crate::shell_state::ShellState;
+use crate::shell_state::{ChromeState, ShellDispatcher};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::question::{self, Question};
 use crate::views::settings::open_secrets_button;
@@ -143,7 +143,7 @@ impl IntentsPane {
         let start_error = intent
             .last_start_error
             .as_deref()
-            .map(|error| start_error_line(error, paint, &self.state));
+            .map(|error| start_error_line(error, paint, &self.services.chrome));
         let idea = self.idea_shown(intent, cx);
         let not_done = intent
             .feedback_origin()
@@ -171,14 +171,14 @@ impl IntentsPane {
     fn idea_shown(&self, intent: &Intent, cx: &Context<Self>) -> bool {
         let agent = intent
             .agent_id
-            .and_then(|agent| self.state.read(cx).model().agent(agent))
+            .and_then(|agent| self.services.agents.read(cx).agent(agent))
             .map(|agent| agent.state);
         idea_actions_shown(intent, agent)
     }
 
     /// An idea intent's parts of the bar: "Open pull request…" or its
     /// address, then "Create implementation intent". Empty for any other
-    /// intent. On a plain folder ([`works_in_folder`]) both buttons could
+    /// intent. On a plain folder ([`works_in_folder_for`]) both buttons could
     /// only be refused, so only an address that exists is shown.
     fn idea_parts(&self, intent: &Intent, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(idea) = intent
@@ -189,8 +189,14 @@ impl IntentsPane {
             return Vec::new();
         };
         let id = intent.id;
-        let disabled = self.busy.is_some() || self.state.read(cx).feedback_commands().is_none();
-        let in_folder = works_in_folder(self.state.read(cx).model(), intent);
+        let disabled = self.busy().is_some()
+            || self
+                .services
+                .connection
+                .read(cx)
+                .feedback_commands()
+                .is_none();
+        let in_folder = works_in_folder_for(self.services.agents.read(cx).repos(), intent);
         let mut parts = Vec::new();
         match idea.pr_url.as_deref() {
             None if in_folder => {}
@@ -200,7 +206,7 @@ impl IntentsPane {
                     .outline()
                     .small()
                     .disabled(disabled)
-                    .loading(self.busy == Some(Busy::PullRequest))
+                    .loading(self.busy() == Some(Busy::PullRequest))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.ask_to_open_pull_request(id, window, cx)
                     }))
@@ -223,7 +229,7 @@ impl IntentsPane {
                 .outline()
                 .small()
                 .disabled(disabled)
-                .loading(self.busy == Some(Busy::Implementation))
+                .loading(self.busy() == Some(Busy::Implementation))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.ask_to_create_implementation(id, window, cx)
                 }))
@@ -237,7 +243,7 @@ impl IntentsPane {
     /// in one row that wraps, so more of them fit a narrow pane.
     fn action_bar(&self, intent: &Intent, paint: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
         let id = intent.id;
-        let busy = self.busy.is_some();
+        let busy = self.busy().is_some();
         let idea = self.idea_parts(intent, cx);
         let mut parts: Vec<AnyElement> = match intent.state {
             IntentState::Draft => return None,
@@ -249,16 +255,21 @@ impl IntentsPane {
                 .primary()
                 .small()
                 .disabled(busy)
-                .loading(self.busy == Some(Busy::Send))
+                .loading(self.busy() == Some(Busy::Send))
                 .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
                 .into_any_element()],
             IntentState::Queued => {
-                let state = self.state.read(cx);
-                let reason = queued_reason(
-                    state.model(),
+                let intents_state = self.services.intents.read(cx);
+                let agents_state = self.services.agents.read(cx);
+                let conn = self.services.connection.read(cx);
+                let reason = queued_reason_for(
+                    &intents_state.intents(),
+                    &agents_state.agents(),
+                    agents_state.repos(),
+                    intents_state.limits(),
                     intent,
-                    state.now().with_timezone(&Utc),
-                    &*state.zone(),
+                    conn.now().with_timezone(&Utc),
+                    &*conn.zone(),
                 );
                 vec![Label::new(reason)
                     .id(QUEUED_REASON_ID)
@@ -271,7 +282,7 @@ impl IntentsPane {
             IntentState::Sent => {
                 let agent = intent
                     .agent_id
-                    .filter(|agent| self.state.read(cx).model().agent(*agent).is_some());
+                    .filter(|agent| self.services.agents.read(cx).has_agent(*agent));
                 vec![
                     open_chat_button(agent, cx).into_any_element(),
                     Button::new(RESOLVE_ID)
@@ -279,7 +290,7 @@ impl IntentsPane {
                         .outline()
                         .small()
                         .disabled(busy)
-                        .loading(self.busy == Some(Busy::Resolve))
+                        .loading(self.busy() == Some(Busy::Resolve))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.ask_to_resolve(id, window, cx)
                         }))
@@ -338,13 +349,16 @@ impl IntentsPane {
     /// Opens the confirmation, in the words of the intent's repository;
     /// nothing while a command is in flight.
     fn ask_to_resolve(&mut self, id: IntentId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy().is_some() {
             return;
         }
-        let model = self.state.read(cx).model();
-        let in_folder = model
+        let repos = self.services.agents.read(cx).repos();
+        let in_folder = self
+            .services
+            .intents
+            .read(cx)
             .intent(id)
-            .is_some_and(|intent| works_in_folder(model, intent));
+            .is_some_and(|intent| works_in_folder_for(repos, intent));
         confirm(
             cx.entity().downgrade(),
             if in_folder {
@@ -366,7 +380,14 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() || self.state.read(cx).feedback_commands().is_none() {
+        if self.busy().is_some()
+            || self
+                .services
+                .connection
+                .read(cx)
+                .feedback_commands()
+                .is_none()
+        {
             return;
         }
         confirm(
@@ -403,7 +424,14 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() || self.state.read(cx).feedback_commands().is_none() {
+        if self.busy().is_some()
+            || self
+                .services
+                .connection
+                .read(cx)
+                .feedback_commands()
+                .is_none()
+        {
             return;
         }
         confirm(
@@ -447,11 +475,17 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(busy) = self.busy {
+        if let Some(busy) = self.busy() {
             tracing::debug!(?key, ?busy, "an intent command is already in flight");
             return;
         }
-        let Some(command) = self.state.read(cx).feedback_commands().map(make) else {
+        let Some(command) = self
+            .services
+            .connection
+            .read(cx)
+            .feedback_commands()
+            .map(make)
+        else {
             self.error = Some(NOT_CONNECTED_TEXT.to_owned());
             cx.notify();
             return;
@@ -475,21 +509,20 @@ impl IntentsPane {
     /// Selects the agent and opens its tab, as the agents pane does.
     fn open_chat(&mut self, agent: AgentId, cx: &mut Context<Self>) {
         tracing::debug!(%agent, "opening an intent's chat");
-        self.state
-            .update(cx, |state, cx| state.dispatch(Action::OpenTab(agent), cx));
+        ShellDispatcher::dispatch(&self.services, Action::OpenTab(agent), cx);
     }
 }
 
 /// "The agent could not start: …" ([`start_error_text`]), a status in
 /// `destructive`; under it "Open Settings, Secrets" when the daemon's raw
 /// error is its refusal for the agent's environment ([`sends_to_secrets`]).
-fn start_error_line(error: &str, paint: &Paint, state: &Entity<ShellState>) -> impl IntoElement {
+fn start_error_line(error: &str, paint: &Paint, chrome: &Entity<ChromeState>) -> impl IntoElement {
     let text = start_error_text(error);
     let secrets = sends_to_secrets(error).then(|| {
         h_flex()
             .px_3()
             .pb_2()
-            .child(open_secrets_button(START_ERROR_SECRETS_ID, state))
+            .child(open_secrets_button(START_ERROR_SECRETS_ID, chrome))
     });
     v_flex()
         .w_full()

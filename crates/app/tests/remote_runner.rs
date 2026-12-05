@@ -20,13 +20,13 @@ use smithagents_test_support::{scripted_config, Asked, Forwards, ScriptedRemote}
 
 #[test]
 fn a_works_answer_comes_back() {
-    let runner = RemoteRunner::start();
+    let runner = RemoteRunner::start().expect("remote runner started");
     assert_eq!(block_on(runner.run(Box::pin(async { 7 }))), Some(7));
 }
 
 #[test]
 fn a_work_that_panics_answers_none() {
-    let runner = RemoteRunner::start();
+    let runner = RemoteRunner::start().expect("remote runner started");
     assert_eq!(
         block_on(runner.run(Box::pin(async { panic!("boom") }))),
         None::<u8>
@@ -52,7 +52,7 @@ fn dropping_the_runner_ends_what_runs() {
     let dropped = Arc::new(AtomicBool::new(false));
     let guard = Guard(dropped.clone());
     let (started, under_way) = oneshot::channel();
-    let runner = RemoteRunner::start();
+    let runner = RemoteRunner::start().expect("remote runner started");
     let answer = runner.run(Box::pin(async move {
         let _guard = guard;
         let _ = started.send(());

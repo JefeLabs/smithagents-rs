@@ -177,7 +177,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
         shell_script(&bin.join("smithagentsd"), &body);
         let remote: Arc<dyn Remote> = Arc::new(SshRemote::new(fake.config(None)));
         let config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure = failure_once(&link, |f| matches!(f, LinkFailure::Stopped { .. })).await;
         assert_eq!(
             failure.message(),
@@ -205,7 +205,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
             tls: None,
         })]);
         let config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure = failure_once(&link, |f| !f.message().is_empty()).await;
         assert_eq!(
             failure.message(),
@@ -246,7 +246,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
             home.path().join("no-daemon-here"),
             VERSION.into(),
         );
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure =
             failure_once(&link, |f| matches!(f, LinkFailure::VersionMismatch { .. })).await;
         assert_eq!(

@@ -179,7 +179,8 @@ fn open_with(cx: &mut TestAppContext, runs: Vec<ActionRun>) -> Opened {
 fn sheet(cx: &mut TestAppContext, opened: &Opened, which: SheetRuns) {
     let state = opened.state.clone();
     cx.update_window(opened.window.into(), |_, window, cx| {
-        run_sheet::open(state, which, window, cx)
+        let services = state.read(cx).services().clone();
+        run_sheet::open(services, which, window, cx)
     })
     .unwrap();
     frame(cx, opened.window);

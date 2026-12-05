@@ -19,13 +19,12 @@ use super::{
     notify, notify_link_error, notify_unreachable, repo_choice_id, AgentsPane, AwaitedAgent, Paint,
     NEW_AGENT_ID, NEW_AGENT_LABEL,
 };
-use crate::link::LinkError;
 use crate::model::Action;
 use crate::view_models::{
     new_agent_plan, NewAgentPlan, RepoChoiceVm, SettingsSection, StatusMessage, DAEMON_SILENT_TEXT,
     NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
 };
-use crate::views::answered;
+use crate::views::command_slot::CommandOutcome;
 
 impl AgentsPane {
     /// The New agent button's click when it is not a picker: follows the plan
@@ -35,16 +34,16 @@ impl AgentsPane {
             return;
         }
         let plan = {
-            let state = self.state.read(cx);
-            new_agent_plan(state.model().repos(), state.last_repo_id())
+            let agents_state = self.services.agents.read(cx);
+            new_agent_plan(agents_state.repos(), agents_state.last_repo_id())
         };
         tracing::debug!(?plan, "new agent");
         match plan {
             NewAgentPlan::NeedRepo => {
                 // Settings opens on Source repositories with its path field
                 // focused.
-                self.state.update(cx, |state, cx| {
-                    state.request_settings_focus(SettingsSection::Repositories, cx)
+                self.services.chrome.update(cx, |chrome, cx| {
+                    chrome.request_settings_focus(SettingsSection::Repositories, cx)
                 });
                 notify(NotificationType::Info, None, NEED_REPO_TEXT, window, cx);
             }
@@ -57,65 +56,63 @@ impl AgentsPane {
 
     /// A repository chosen in the picker: remembered, then created in.
     fn pick_repo(&mut self, repo: RepoId, window: &mut Window, cx: &mut Context<Self>) {
-        self.state
-            .update(cx, |state, _| state.set_last_repo_id(repo));
+        self.services
+            .agents
+            .update(cx, |agents, _| agents.set_last_repo_id(repo));
         self.start_create(repo, window, cx);
     }
 
     /// Sends the create and waits for it, at most the shell's command
-    /// timeout. The task is kept in `self.create`; dropping it (the
-    /// connection dropped) gives the create up.
+    /// timeout. Cancelling or giving up drops the wait.
     fn start_create(&mut self, repo: RepoId, window: &mut Window, cx: &mut Context<Self>) {
         if self.creating() {
             tracing::debug!("a create is already in flight");
             return;
         }
-        let (create, selected_before, timeout) = {
-            let state = self.state.read(cx);
+        let (create, timeout) = {
+            let conn = self.services.connection.read(cx);
             (
-                state
-                    .agent_commands()
+                conn.agent_commands()
                     .map(|commands| commands.create_agent(repo)),
-                state.model().selected(),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
+        let selected_before = self.services.agents.read(cx).selected();
         let Some(create) = create else {
             notify_unreachable("Could not create the agent", NOT_CONNECTED_TEXT, window, cx);
             return;
         };
         tracing::debug!(%repo, "creating an agent");
-        let timer = cx.background_executor().timer(timeout);
-        self.create = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(create, timer).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_create(answer, selected_before, window, cx)
-            });
-        }));
-        cx.notify();
+        self.create_slot.spawn_in(
+            |this| &mut this.create_slot,
+            (),
+            timeout,
+            create,
+            window,
+            cx,
+            move |this, _, outcome, window, cx| {
+                this.finish_create(outcome, selected_before, window, cx);
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time.
     fn finish_create(
         &mut self,
-        answer: Option<Result<Agent, LinkError>>,
+        outcome: CommandOutcome<Agent>,
         selected_before: Option<AgentId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.create = None;
-        let Some(result) = answer else {
-            tracing::warn!("the daemon did not answer a create in time");
-            notify_unreachable("Could not create the agent", DAEMON_SILENT_TEXT, window, cx);
-            cx.notify();
-            return;
-        };
-        match result {
-            Ok(agent) => {
+        match outcome {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
+                tracing::warn!("the daemon did not answer a create in time");
+                notify_unreachable("Could not create the agent", DAEMON_SILENT_TEXT, window, cx);
+            }
+            CommandOutcome::Answered(agent) => {
                 tracing::debug!(agent = %agent.id, name = %agent.name, "agent created");
                 let text = format!("Agent {} created", agent.name);
-                self.state.update(cx, |state, cx| {
-                    state.set_status(StatusMessage::info(text), cx)
+                self.services.chrome.update(cx, |chrome, cx| {
+                    chrome.set_status(StatusMessage::info(text), false, cx);
                 });
                 self.awaiting = Some(AwaitedAgent {
                     id: agent.id,
@@ -123,9 +120,15 @@ impl AgentsPane {
                 });
                 self.select_awaited(cx);
             }
-            Err(e) => {
+            CommandOutcome::Error(e) => {
                 tracing::warn!("cannot create an agent: {e}");
-                notify_link_error(&self.state, "Could not create the agent", &e, window, cx);
+                notify_link_error(
+                    &self.services.chrome,
+                    "Could not create the agent",
+                    &e,
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -138,11 +141,11 @@ impl AgentsPane {
             return;
         };
         let untouched = {
-            let model = self.state.read(cx).model();
-            if !model.agents().iter().any(|agent| agent.id == awaited.id) {
+            let agents_state = self.services.agents.read(cx);
+            if !agents_state.has_agent(awaited.id) {
                 return;
             }
-            model.selected() == awaited.selected_before
+            agents_state.selected() == awaited.selected_before
         };
         self.awaiting = None;
         if untouched {

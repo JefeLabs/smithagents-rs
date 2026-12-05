@@ -55,21 +55,22 @@ use gpui_kit::{
     div, px, rems, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyboardButton,
     KeyboardClickEvent, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use smithagents_core::ids::AgentId;
 use smithagents_theme::native::NativeTheme;
 
 use crate::link::LinkError;
-use crate::model::{Action, Connection};
-use crate::shell_state::ShellState;
+use crate::model::Action;
+use crate::shell_state::{ChromeState, ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{
-    agent_rows, command_error_text, new_agent_plan, repo_choices, state_dot, AgentRowVm, DotStyle,
-    LeftPaneMode, NewAgentPlan, StatusMessage, DAEMON_SILENT_TEXT,
+    agent_rows_from, command_error_text, new_agent_plan, repo_choices, state_dot, AgentRowVm,
+    DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
 };
+use crate::views::command_slot::{CommandMap, CommandSlot};
 
 gpui_kit::actions!(
     smithagents_agents,
@@ -180,7 +181,7 @@ struct AwaitedAgent {
 struct AgentsNotice;
 
 pub struct AgentsPane {
-    state: Entity<ShellState>,
+    services: ShellServices,
     /// The pane's own focus, tracked on its root in both modes.
     focus: FocusHandle,
     /// One focus handle per agent, shared by its row and its marker.
@@ -194,44 +195,48 @@ pub struct AgentsPane {
     /// view.
     scroll: ScrollHandle,
     /// The create in flight, if any; the New agent button is disabled while
-    /// it runs. Dropping it gives the create up.
-    create: Option<Task<()>>,
+    /// it runs. Cancelling or giving up drops it.
+    create_slot: CommandSlot,
     awaiting: Option<AwaitedAgent>,
     /// Closes in flight, so a second request for the same agent sends
-    /// nothing. Dropping one gives it up.
-    closing: HashMap<AgentId, Task<()>>,
-    /// The connection as last seen, to notice it dropping.
-    connection: Connection,
-    _observe: Subscription,
+    /// nothing.
+    closing: CommandMap<AgentId>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl AgentsPane {
-    pub fn new(state: Entity<ShellState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            connection: state.read(cx).model().connection(),
-            _observe: cx.observe_in(&state, window, |this, _, window, cx| {
-                this.on_state_changed(window, cx)
+    pub fn new(services: ShellServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe_in(&services.agents, window, |this, _, window, cx| {
+                this.on_agents_changed(window, cx);
             }),
-            state,
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &services.connection,
+                |this, _, event: &ConnectionEvent, cx| {
+                    if matches!(event, ConnectionEvent::Dropped) {
+                        this.give_up_commands();
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        Self {
+            services,
             focus: cx.focus_handle(),
             item_focus: HashMap::new(),
             order: Vec::new(),
             new_agent_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            create: None,
+            create_slot: CommandSlot::new(),
             awaiting: None,
-            closing: HashMap::new(),
+            closing: CommandMap::new(),
+            _subscriptions: subscriptions,
         }
     }
 
-    fn on_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let connection = self.state.read(cx).model().connection();
-        let dropped =
-            self.connection == Connection::Connected && connection != Connection::Connected;
-        self.connection = connection;
-        if dropped {
-            self.give_up_commands(window, cx);
-        }
+    fn on_agents_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_awaited(cx);
         self.keep_focus_in_the_list(window, cx);
         cx.notify();
@@ -241,10 +246,14 @@ impl AgentsPane {
     /// which would drop the focus out of the pane. Move it to the agent drawn
     /// below it (else above), or to the New agent button when none is left.
     fn keep_focus_in_the_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: Vec<AgentId> = {
-            let model = self.state.read(cx).model();
-            model.agents().iter().map(|agent| agent.id).collect()
-        };
+        let ids: Vec<AgentId> = self
+            .services
+            .agents
+            .read(cx)
+            .agents()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
         let Some(gone) = self
             .item_focus
             .iter()
@@ -285,9 +294,9 @@ impl AgentsPane {
             return;
         };
         let Some(name) = self
-            .state
+            .services
+            .agents
             .read(cx)
-            .model()
             .agent(id)
             .map(|agent| agent.name.clone())
         else {
@@ -300,30 +309,19 @@ impl AgentsPane {
 
     /// The connection dropped while commands waited: their answers may never
     /// come (the daemon may still have done the work, which then arrives with
-    /// the next snapshot), so stop waiting and say so.
-    fn give_up_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = if self.create.take().is_some() {
-            Some("Could not create the agent")
-        } else if !self.closing.is_empty() {
-            Some("Could not close the agent")
-        } else {
-            None
-        };
-        self.closing.clear();
-        if let Some(title) = title {
-            tracing::warn!("the connection dropped while a command waited");
-            notify_unreachable(title, DAEMON_SILENT_TEXT, window, cx);
-        }
+    /// the next snapshot), so stop waiting and notify.
+    fn give_up_commands(&mut self) {
+        self.create_slot.give_up();
+        self.closing.give_up_all();
     }
 
     /// Whether a create is in flight.
     fn creating(&self) -> bool {
-        self.create.is_some()
+        self.create_slot.is_busy()
     }
 
     fn dispatch(&self, action: Action, cx: &mut Context<Self>) {
-        self.state
-            .update(cx, |state, cx| state.dispatch(action, cx));
+        ShellDispatcher::dispatch(&self.services, action, cx);
     }
 
     /// A click or Space on the focused item selects; the second click of a
@@ -361,9 +359,13 @@ impl AgentsPane {
     /// view.
     fn move_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (ids, selected) = {
-            let model = self.state.read(cx).model();
-            let ids: Vec<AgentId> = model.agents().iter().map(|agent| agent.id).collect();
-            (ids, model.selected())
+            let agents_state = self.services.agents.read(cx);
+            let ids: Vec<AgentId> = agents_state
+                .agents()
+                .into_iter()
+                .map(|agent| agent.id)
+                .collect();
+            (ids, agents_state.selected())
         };
         let Some(last) = ids.len().checked_sub(1) else {
             return;
@@ -553,19 +555,28 @@ impl Focusable for AgentsPane {
 impl Render for AgentsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (mode, rows, plan) = {
-            let state = self.state.read(cx);
-            let model = state.model();
-            let plan = new_agent_plan(model.repos(), state.last_repo_id());
+            let agents_state = self.services.agents.read(cx);
+            let repos = agents_state.repos();
+            let plan = new_agent_plan(repos, agents_state.last_repo_id());
             let choices = match &plan {
-                NewAgentPlan::Pick { repos, preselected } => {
-                    repo_choices(model.repos(), repos, *preselected)
-                }
+                NewAgentPlan::Pick {
+                    repos: picked,
+                    preselected,
+                } => repo_choices(repos, picked, *preselected),
                 _ => Vec::new(),
             };
-            (state.left_pane_mode(), agent_rows(model), (plan, choices))
+            (
+                self.services.chrome.read(cx).left_pane_mode(),
+                agent_rows_from(
+                    agents_state.agents(),
+                    agents_state.selected(),
+                    agents_state.tabs(),
+                ),
+                (plan, choices),
+            )
         };
         self.sync_item_focus(&rows, cx);
-        let paint = Paint::new(self.state.read(cx).shared_native_theme(), cx);
+        let paint = Paint::new(self.services.appearance.read(cx).shared_native_theme(), cx);
         let compact = mode == LeftPaneMode::Compact;
         let new_agent = self.new_agent_button(compact, plan, &paint, cx);
         let list = v_flex()
@@ -730,15 +741,15 @@ impl Paint {
 /// A failed command: a notification, and the status bar's error message
 /// "<title>: <text>".
 fn notify_failure(
-    state: &Entity<ShellState>,
+    chrome: &Entity<ChromeState>,
     title: &'static str,
     text: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let text: SharedString = text.into();
-    state.update(cx, |state, cx| {
-        state.set_status(StatusMessage::error(format!("{title}: {text}")), cx)
+    chrome.update(cx, |chrome, cx| {
+        chrome.set_status(StatusMessage::error(format!("{title}: {text}")), false, cx);
     });
     notify(NotificationType::Error, Some(title), text, window, cx);
 }
@@ -758,7 +769,7 @@ fn notify_unreachable(
 /// A command's [`LinkError`]: an unreachable daemon is a notification only,
 /// anything the daemon answered is a failure with a status.
 fn notify_link_error(
-    state: &Entity<ShellState>,
+    chrome: &Entity<ChromeState>,
     title: &'static str,
     error: &LinkError,
     window: &mut Window,
@@ -767,7 +778,7 @@ fn notify_link_error(
     let text = command_error_text(error);
     match error {
         LinkError::NotConnected | LinkError::Stopped => notify_unreachable(title, text, window, cx),
-        LinkError::Client(_) => notify_failure(state, title, text, window, cx),
+        LinkError::Client(_) => notify_failure(chrome, title, text, window, cx),
     }
 }
 

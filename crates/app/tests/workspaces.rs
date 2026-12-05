@@ -1449,7 +1449,8 @@ async fn the_token_and_the_fingerprint_are_never_in_the_list() {
     let workspace = list.workspace(&id).unwrap().clone();
     let folder = workspace_folder(&home, &id);
     let options = shell_options(&app, &workspace, &folder);
-    let (link, mut rx) = DaemonLink::start(options.link.expect("a link"));
+    let (link, mut rx) =
+        DaemonLink::start(options.link.expect("a link")).expect("daemon link started");
     tokio::time::timeout(READY_PATIENCE, async {
         while let Some(action) = rx.recv().await {
             if action == Action::ConnectionChanged(Connection::Connected) {

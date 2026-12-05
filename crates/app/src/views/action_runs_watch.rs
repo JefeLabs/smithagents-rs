@@ -26,8 +26,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{
-    Context, ElementId, Entity, IntoElement as _, SharedString, Styled as _, Subscription, Task,
-    Window,
+    Context, ElementId, IntoElement as _, SharedString, Styled as _, Subscription, Task, Window,
 };
 use smithagents_core::action::{ActionRun, RunFilter, RunState};
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
@@ -39,7 +38,7 @@ use crate::action_runs_vm::{
 };
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
-use crate::shell_state::ShellState;
+use crate::shell_state::{ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT};
 use crate::views::answered;
@@ -105,37 +104,40 @@ type Answer = Option<Result<Vec<ActionRun>, LinkError>>;
 
 /// Reads the runs of the shell's model; made by the shell.
 pub struct ActionRunsWatch {
-    state: Entity<ShellState>,
+    services: ShellServices,
     /// The two listings at connect.
     first: RunsRead,
     /// The older page asked for.
     older: RunsRead,
-    /// Whether the model was connected when it last changed.
-    connected: bool,
     /// The serial of the last news told; 0 at first.
     told: u64,
     /// How many `done` runs of each batch were told.
     done_told: HashMap<ActionBatchId, usize>,
     first_task: Option<Task<()>>,
     older_task: Option<Task<()>>,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ActionRunsWatch {
-    /// Watches `state`'s model, and reads at once when it is connected.
-    pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let connected = state.read(cx).model().connection() == Connection::Connected;
-        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
+    /// Watches `services.connection`, and reads at once when it is connected.
+    pub(crate) fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+        let connected = services.connection.read(cx).connection() == Connection::Connected;
+        let subscriptions = vec![cx.subscribe(
+            &services.connection,
+            |this, _, event: &ConnectionEvent, cx| match event {
+                ConnectionEvent::Connected => this.read_again(cx),
+                ConnectionEvent::Dropped => this.on_connection_dropped(cx),
+            },
+        )];
         let mut watch = Self {
-            state,
+            services,
             first: RunsRead::Idle,
             older: RunsRead::Idle,
-            connected,
             told: 0,
             done_told: HashMap::new(),
             first_task: None,
             older_task: None,
-            _observe: observe,
+            _subscriptions: subscriptions,
         };
         if connected {
             watch.read_again(cx);
@@ -161,11 +163,11 @@ impl ActionRunsWatch {
             return;
         }
         let (awaiting, newest, timeout) = {
-            let state = self.state.read(cx);
-            if state.model().connection() != Connection::Connected {
+            let conn = self.services.connection.read(cx);
+            if conn.connection() != Connection::Connected {
                 return;
             }
-            let Some(commands) = state.tool_commands() else {
+            let Some(commands) = conn.tool_commands() else {
                 return;
             };
             (
@@ -178,7 +180,7 @@ impl ActionRunsWatch {
                     limit: Some(FIRST_PAGE),
                     ..RunFilter::default()
                 }),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let (awaiting_timer, newest_timer) = {
@@ -204,9 +206,9 @@ impl ActionRunsWatch {
     /// only for the first [`MAX_DONE_NOTICES`] of its batch; the rest are one
     /// count. A notice that says to look first stays until it is closed.
     pub(crate) fn tell_news(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (fresh, runs) = {
-            let model = self.state.read(cx).model();
-            let runs = model.action_runs();
+        let (last_serial, pushes) = {
+            let plugins_state = self.services.plugins.read(cx);
+            let runs = plugins_state.action_runs();
             if !runs.known() {
                 return;
             }
@@ -220,42 +222,42 @@ impl ActionRunsWatch {
                 .filter(|news| news.serial > self.told)
                 .copied()
                 .collect();
-            (fresh, runs)
-        };
-        let Some(last) = fresh.last() else {
-            return;
-        };
-        self.told = last.serial;
-        let mut pushes = Vec::new();
-        for news in fresh {
-            let Some(shown) = notice(&news, runs) else {
-                continue;
+            let Some(last) = fresh.last() else {
+                return;
             };
-            let Some(run) = runs.run(news.run) else {
-                continue;
-            };
-            tracing::debug!(run = %news.run, kind = ?news.kind, "a run's news is told");
-            let ended_well = news.kind == NewsKind::Ended && run.state == RunState::Done;
-            if ended_well {
-                let told = self.done_told.entry(run.batch_id).or_insert(0);
-                *told += 1;
-                if *told > MAX_DONE_NOTICES {
-                    pushes.push(Push::More {
-                        batch: run.batch_id,
-                        label: action_label(run),
-                        more: *told - MAX_DONE_NOTICES,
-                    });
+            let mut pushes = Vec::new();
+            for news in &fresh {
+                let Some(shown) = notice(news, runs) else {
                     continue;
+                };
+                let Some(run) = runs.run(news.run) else {
+                    continue;
+                };
+                tracing::debug!(run = %news.run, kind = ?news.kind, "a run's news is told");
+                let ended_well = news.kind == NewsKind::Ended && run.state == RunState::Done;
+                if ended_well {
+                    let told = self.done_told.entry(run.batch_id).or_insert(0);
+                    *told += 1;
+                    if *told > MAX_DONE_NOTICES {
+                        pushes.push(Push::More {
+                            batch: run.batch_id,
+                            label: action_label(run),
+                            more: *told - MAX_DONE_NOTICES,
+                        });
+                        continue;
+                    }
                 }
+                pushes.push(Push::Run {
+                    run: news.run,
+                    title: shown.title,
+                    text: shown.text,
+                    error: shown.error,
+                    stays: handed_over_text(run).is_some(),
+                });
             }
-            pushes.push(Push::Run {
-                run: news.run,
-                title: shown.title,
-                text: shown.text,
-                error: shown.error,
-                stays: handed_over_text(run).is_some(),
-            });
-        }
+            (last.serial, pushes)
+        };
+        self.told = last_serial;
         for push in pushes {
             push.send(window, cx);
         }
@@ -269,19 +271,19 @@ impl ActionRunsWatch {
             return;
         }
         let (epoch, before, page, timeout) = {
-            let state = self.state.read(cx);
-            let model = state.model();
-            if model.connection() != Connection::Connected {
+            let conn = self.services.connection.read(cx);
+            if conn.connection() != Connection::Connected {
                 return;
             }
-            let runs = model.action_runs();
+            let plugins_state = self.services.plugins.read(cx);
+            let runs = plugins_state.action_runs();
             if runs.complete() {
                 return;
             }
             let Some(before) = runs.older_before() else {
                 return;
             };
-            let Some(commands) = state.tool_commands() else {
+            let Some(commands) = conn.tool_commands() else {
                 return;
             };
             // The epoch is taken as the page is asked for.
@@ -293,7 +295,7 @@ impl ActionRunsWatch {
                     limit: Some(OLDER_PAGE),
                     ..RunFilter::default()
                 }),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let timer = cx.background_executor().timer(timeout);
@@ -306,26 +308,16 @@ impl ActionRunsWatch {
         cx.notify();
     }
 
-    /// Reads again when the connection comes back, and gives every reading
-    /// up when it drops.
-    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
-        let connected = self.state.read(cx).model().connection() == Connection::Connected;
-        if connected == self.connected {
-            return;
+    /// Gives every reading up when the connection drops.
+    fn on_connection_dropped(&mut self, cx: &mut Context<Self>) {
+        if self.first_task.is_some() || self.older_task.is_some() {
+            tracing::debug!("the connection dropped while runs were being read");
         }
-        self.connected = connected;
-        if connected {
-            self.read_again(cx);
-        } else {
-            if self.first_task.is_some() || self.older_task.is_some() {
-                tracing::debug!("the connection dropped while runs were being read");
-            }
-            self.first_task = None;
-            self.older_task = None;
-            self.first = RunsRead::Idle;
-            self.older = RunsRead::Idle;
-            cx.notify();
-        }
+        self.first_task = None;
+        self.older_task = None;
+        self.first = RunsRead::Idle;
+        self.older = RunsRead::Idle;
+        cx.notify();
     }
 
     /// Both listings are over: loads the runs, or drops them and says why.
@@ -339,9 +331,11 @@ impl ActionRunsWatch {
                     "the runs of plugin actions were read"
                 );
                 self.first = RunsRead::Idle;
-                self.state.update(cx, |state, cx| {
-                    state.dispatch(Action::ActionRunsLoaded { newest, awaiting }, cx)
-                });
+                ShellDispatcher::dispatch(
+                    &self.services,
+                    Action::ActionRunsLoaded { newest, awaiting },
+                    cx,
+                );
             }
             (awaiting, newest) => {
                 let reason = [awaiting, newest]
@@ -355,9 +349,7 @@ impl ActionRunsWatch {
                         DAEMON_SILENT_TEXT.to_owned()
                     });
                 self.first = RunsRead::Failed(reason);
-                self.state.update(cx, |state, cx| {
-                    state.dispatch(Action::ActionRunsUnknown, cx)
-                });
+                ShellDispatcher::dispatch(&self.services, Action::ActionRunsUnknown, cx);
             }
         }
         cx.notify();
@@ -371,9 +363,11 @@ impl ActionRunsWatch {
             Some(Ok(page)) => {
                 tracing::debug!(count = page.len(), "an older page of runs was read");
                 self.older = RunsRead::Idle;
-                self.state.update(cx, |state, cx| {
-                    state.dispatch(Action::ActionRunsOlderLoaded { epoch, page }, cx)
-                });
+                ShellDispatcher::dispatch(
+                    &self.services,
+                    Action::ActionRunsOlderLoaded { epoch, page },
+                    cx,
+                );
             }
             Some(Err(error)) => self.older = RunsRead::Failed(reason_text(&error)),
             None => {

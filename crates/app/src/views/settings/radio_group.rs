@@ -1,0 +1,205 @@
+//! Shared radio-group widget and theme paint palette for Settings sections.
+
+use gpui_kit::base::Radio;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{v_flex, ActiveTheme as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, rems, App, Context, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
+};
+use smithagents_theme::native::NativeTheme;
+
+use crate::theme_adapter::{region_paint, token_paint, Region};
+
+gpui_kit::actions!(
+    smithagents_settings,
+    [
+        /// Move to the option before the focused one in a settings radio
+        /// group (the last after the first) and select it.
+        SelectPreviousOption,
+        /// Move to the option after the focused one in a settings radio group
+        /// (the first after the last) and select it.
+        SelectNextOption,
+    ]
+);
+
+/// Key context of a settings radio group, for its arrow keys.
+pub const RADIO_KEY_CONTEXT: &str = "SettingsRadioGroup";
+
+/// Registers the radio groups' arrow keys.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPreviousOption, Some(RADIO_KEY_CONTEXT)),
+        KeyBinding::new("left", SelectPreviousOption, Some(RADIO_KEY_CONTEXT)),
+        KeyBinding::new("down", SelectNextOption, Some(RADIO_KEY_CONTEXT)),
+        KeyBinding::new("right", SelectNextOption, Some(RADIO_KEY_CONTEXT)),
+    ]);
+}
+
+/// One option of a radio group: its label and whether it is selected.
+pub(super) struct OptionVm {
+    pub(super) label: String,
+    pub(super) selected: bool,
+}
+
+/// The colors one frame of a settings view paints with, all from the theme.
+pub(super) struct Paint {
+    pub(super) surface: Hsla,
+    pub(super) foreground: Hsla,
+    pub(super) muted_foreground: Hsla,
+    pub(super) destructive: Hsla,
+    pub(super) border: Hsla,
+    pub(super) primary: Hsla,
+    pub(super) primary_foreground: Hsla,
+    pub(super) input: Hsla,
+    pub(super) ring: Hsla,
+    pub(super) radius: Pixels,
+}
+
+impl Paint {
+    pub(super) fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
+        let (surface, foreground) = region_paint(native, Region::RightPane, cx);
+        Self {
+            surface,
+            foreground,
+            muted_foreground: token_paint(native, "muted-foreground", cx),
+            destructive: token_paint(native, "destructive", cx),
+            border: token_paint(native, "border", cx),
+            primary: token_paint(native, "primary", cx),
+            primary_foreground: token_paint(native, "primary-foreground", cx),
+            input: token_paint(native, "input", cx),
+            ring: token_paint(native, "ring", cx),
+            radius: cx.theme().radius,
+        }
+    }
+}
+
+/// A field's visible caption (its accessible name is on the control).
+pub(super) fn caption(text: &'static str, paint: &Paint) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(paint.muted_foreground)
+        .child(text)
+}
+
+/// Keeps `handles` sized to `count` tab-stop focus handles (called during
+/// initialization and state/model updates, never inside `render()`).
+pub(super) fn sync_focus_handles(handles: &mut Vec<FocusHandle>, count: usize, cx: &mut App) {
+    handles.truncate(count);
+    while handles.len() < count {
+        handles.push(cx.focus_handle().tab_stop(true));
+    }
+}
+
+/// Computes the wrapped next focus index for arrow-key navigation in a radio
+/// group without borrowing `V`.
+pub(super) fn next_handle_index(
+    handles: &[FocusHandle],
+    disabled: bool,
+    forward: bool,
+    window: &Window,
+) -> Option<usize> {
+    if disabled || handles.is_empty() {
+        return None;
+    }
+    let count = handles.len();
+    let current = handles
+        .iter()
+        .position(|handle| handle.is_focused(window))?;
+    Some(if forward {
+        (current + 1) % count
+    } else {
+        (current + count - 1) % count
+    })
+}
+
+/// Draws a radio group named `label` at `id` with one Tab stop per option and
+/// arrow keys between them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn radio_group<V: 'static>(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    options: Vec<OptionVm>,
+    handles: &[FocusHandle],
+    disabled: bool,
+    paint: &Paint,
+    on_choose: fn(&mut V, usize, &mut Window, &mut Context<V>),
+    on_step: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let count = options.len();
+    let entity = cx.entity().downgrade();
+    v_flex()
+        .id(id)
+        .role(Role::RadioGroup)
+        .test_support()
+        .aria_label(label)
+        .key_context(RADIO_KEY_CONTEXT)
+        .on_action(
+            cx.listener(move |this, _: &SelectPreviousOption, window, cx| {
+                on_step(this, false, window, cx)
+            }),
+        )
+        .on_action(cx.listener(move |this, _: &SelectNextOption, window, cx| {
+            on_step(this, true, window, cx)
+        }))
+        .gap_0p5()
+        .children(
+            options
+                .into_iter()
+                .zip(handles)
+                .enumerate()
+                .map(|(ix, (option, handle))| {
+                    let entity = entity.clone();
+                    let ring = paint.ring;
+                    Radio::new(ix)
+                        .track_focus(handle)
+                        .checked(option.selected)
+                        .disabled(disabled)
+                        .styles(|styles| styles.disabled(|style| style.opacity(0.5)))
+                        .accessibility_label(option.label.clone())
+                        .set_position(ix + 1, count)
+                        .on_change(move |_, _, window, cx| {
+                            let _ = entity.update(cx, |this, cx| on_choose(this, ix, window, cx));
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(paint.radius)
+                        .border_1()
+                        .border_color(paint.surface)
+                        .focus_visible(move |style| style.border_color(ring))
+                        .child(radio_indicator(option.selected, paint))
+                        .child(
+                            Label::new(option.label)
+                                .text_sm()
+                                .text_color(paint.foreground),
+                        )
+                }),
+        )
+}
+
+fn radio_indicator(checked: bool, paint: &Paint) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(rems(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(if checked { paint.primary } else { paint.input })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |this| {
+            this.bg(paint.primary).child(
+                div()
+                    .size(rems(0.375))
+                    .rounded_full()
+                    .bg(paint.primary_foreground),
+            )
+        })
+}

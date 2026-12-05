@@ -10,6 +10,7 @@ pub mod banner;
 pub mod bottom_pane;
 pub mod center;
 pub mod changes;
+pub mod command_slot;
 pub mod feedback;
 pub mod filter_bar;
 pub mod input_form;

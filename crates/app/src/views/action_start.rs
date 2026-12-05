@@ -35,8 +35,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use futures::channel::oneshot;
-use futures::future::{select, Either};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -44,7 +42,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Wi
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     px, AppContext as _, Context, Entity, EntityId, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window,
 };
 use smithagents_core::action::{ActionBatch, RunState};
@@ -57,18 +55,18 @@ use crate::actions_vm::{
     FORM_CANCEL_LABEL, REMOTE_FORM_NOTE, REVIEW_PLAN_LABEL, RUN_LABEL, START_SILENT_TEXT,
 };
 use crate::form_vm::action_fields;
-use crate::link::LinkError;
 use crate::model::{Action, Connection};
 use crate::sheet_vm::SheetRuns;
-use crate::shell_state::ShellState;
+use crate::shell_state::{ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, NOT_CONNECTED_TEXT};
 use crate::views::action_runs_watch::notify_run;
+use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::input_form::InputForm;
 use crate::views::keys::without_enter;
 use crate::views::question::{self, Question};
-use crate::views::{answered, run_sheet};
+use crate::views::run_sheet;
 
 /// What an [`ActionStarter`] tells those that observe it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,65 +95,42 @@ pub const ACTION_FORM_SUBMIT_ID: &str = "action-form-submit";
 /// How wide a form is.
 const FORM_WIDTH: f32 = 480.;
 
-/// A start waiting for its answer.
-struct Waiting {
-    /// Ends the wait at once, as when no answer comes: the connection
-    /// dropped.
-    give_up: Option<oneshot::Sender<()>>,
-    /// The wait; dropping it gives the start up.
-    _wait: Task<()>,
-}
-
 /// Starts a plugin's action, one at a time.
 pub struct ActionStarter {
-    state: Entity<ShellState>,
-    waiting: Option<Waiting>,
+    services: ShellServices,
+    start_slot: CommandSlot,
     /// The form on screen, kept until its dialog closes.
     form: Option<Entity<ActionForm>>,
     /// A question was opened and may still be showing.
     asking: bool,
-    /// The connection as last seen, to notice it dropping.
-    connection: Connection,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<StarterEvent> for ActionStarter {}
 
 impl ActionStarter {
-    pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
+    pub(crate) fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![cx.subscribe(
+            &services.connection,
+            |this, _, event: &ConnectionEvent, _| {
+                if matches!(event, ConnectionEvent::Dropped) && this.start_slot.is_busy() {
+                    tracing::warn!("the connection dropped while a start waited");
+                    this.start_slot.give_up();
+                }
+            },
+        )];
         Self {
-            connection: state.read(cx).model().connection(),
-            state,
-            waiting: None,
+            services,
+            start_slot: CommandSlot::new(),
             form: None,
             asking: false,
-            _observe: observe,
+            _subscriptions: subscriptions,
         }
     }
 
     /// A start waits for its answer.
     pub(crate) fn busy(&self) -> bool {
-        self.waiting.is_some()
-    }
-
-    /// When the connection drops while a start waits, gives the wait up: its
-    /// answer may never come.
-    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
-        let connection = self.state.read(cx).model().connection();
-        let dropped =
-            self.connection == Connection::Connected && connection != Connection::Connected;
-        self.connection = connection;
-        if dropped {
-            if let Some(give_up) = self
-                .waiting
-                .as_mut()
-                .and_then(|waiting| waiting.give_up.take())
-            {
-                tracing::warn!("the connection dropped while a start waited");
-                let _ = give_up.send(());
-            }
-        }
+        self.start_slot.is_busy()
     }
 
     /// Starts `offer`'s action, as the module doc says. Nothing while a
@@ -174,22 +149,22 @@ impl ActionStarter {
         }
         self.asking = false;
         let connected = {
-            let state = self.state.read(cx);
-            state.tool_commands().is_some() && state.model().connection() == Connection::Connected
+            let conn = self.services.connection.read(cx);
+            conn.tool_commands().is_some() && conn.connection() == Connection::Connected
         };
         if !connected {
             notify_failure(&offer, NOT_CONNECTED_TEXT, false, window, cx);
             return;
         }
         // An open run first: the daemon would refuse this start whole.
-        let open: Vec<_> = open_runs(&offer, self.state.read(cx).model().action_runs())
+        let open: Vec<_> = open_runs(&offer, self.services.plugins.read(cx).action_runs())
             .iter()
             .map(|run| run.id)
             .collect();
         if offer.targets.len() <= 1 {
             if let Some(id) = open.first() {
                 tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, "an open run of the action opens its sheet");
-                run_sheet::open(self.state.clone(), SheetRuns::One(*id), window, cx);
+                run_sheet::open(self.services.clone(), SheetRuns::One(*id), window, cx);
                 return;
             }
         } else if !open.is_empty() {
@@ -215,24 +190,21 @@ impl ActionStarter {
     /// Opens the form of an action with inputs. The boxes are made here,
     /// before the dialog opens, and kept until it closes.
     fn open_form(&mut self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
-        let (plugin, runtime) = {
-            let state = self.state.read(cx);
-            (
-                plugin_name(state.model().plugins(), &offer.plugin_id),
-                state.runtime_name().to_owned(),
-            )
-        };
+        let (plugin, runtime) = (
+            plugin_name(self.services.plugins.read(cx).plugins(), &offer.plugin_id),
+            self.services.meta.read(cx).runtime_name().to_owned(),
+        );
         tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, targets = offer.targets.len(), "an action's form opens");
         let remote = is_remote(&offer.action);
         let fields = action_fields(&offer.plugin_id, &offer.action.inputs);
         let input = {
-            let state = self.state.clone();
-            cx.new(|cx| InputForm::new(state, fields, window, cx))
+            let services = self.services.clone();
+            cx.new(|cx| InputForm::new(services, fields, window, cx))
         };
         let title: SharedString = action_name(&offer.action).into();
         let starter = cx.entity().downgrade();
         let form = cx.new(|_| ActionForm {
-            state: self.state.clone(),
+            services: self.services.clone(),
             subtitle: form_subtitle(&offer, &plugin).into(),
             note: if remote {
                 REMOTE_FORM_NOTE.into()
@@ -325,13 +297,10 @@ impl ActionStarter {
     /// A local action asks first: only the question's `Run` goes on to the
     /// start, for the offer the question named.
     fn ask_first(&mut self, offer: Offer, window: &mut Window, cx: &mut Context<Self>) {
-        let (plugin, runtime) = {
-            let state = self.state.read(cx);
-            (
-                plugin_name(state.model().plugins(), &offer.plugin_id),
-                state.runtime_name().to_owned(),
-            )
-        };
+        let (plugin, runtime) = (
+            plugin_name(self.services.plugins.read(cx).plugins(), &offer.plugin_id),
+            self.services.meta.read(cx).runtime_name().to_owned(),
+        );
         tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, targets = offer.targets.len(), "a local action asks first");
         let label = action_name(&offer.action);
         let asked = Question {
@@ -374,19 +343,20 @@ impl ActionStarter {
         }
         // The question (or a form) may have been open while the connection
         // dropped: say so at once rather than wait out the timeout.
-        let connected = self.state.read(cx).model().connection() == Connection::Connected;
-        let command = self
-            .state
-            .read(cx)
-            .tool_commands()
-            .filter(|_| connected)
-            .map(|commands| {
-                commands.start_action_runs(
-                    &offer.plugin_id,
-                    &offer.action.id,
-                    start_request(&offer, inputs),
-                )
-            });
+        let (command, timeout) = {
+            let conn = self.services.connection.read(cx);
+            let connected = conn.connection() == Connection::Connected;
+            (
+                conn.tool_commands().filter(|_| connected).map(|commands| {
+                    commands.start_action_runs(
+                        &offer.plugin_id,
+                        &offer.action.id,
+                        start_request(&offer, inputs),
+                    )
+                }),
+                conn.command_timeout(),
+            )
+        };
         let Some(command) = command else {
             if !self.tell_form(NOT_CONNECTED_TEXT, false, cx) {
                 notify_failure(&offer, NOT_CONNECTED_TEXT, false, window, cx);
@@ -394,47 +364,37 @@ impl ActionStarter {
             return;
         };
         tracing::debug!(plugin = %offer.plugin_id, action = %offer.action.id, targets = offer.targets.len(), "starting an action");
-        let timer = cx
-            .background_executor()
-            .timer(self.state.read(cx).command_timeout());
-        let (give_up, given_up) = oneshot::channel();
-        let wait = cx.spawn_in(window, async move |this, cx| {
-            let answer = match select(Box::pin(answered(command, timer)), given_up).await {
-                Either::Left((answer, _)) => answer,
-                Either::Right(_) => None,
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish(offer, answer, window, cx)
-            });
-        });
-        self.waiting = Some(Waiting {
-            give_up: Some(give_up),
-            _wait: wait,
-        });
         self.form_waits(true, cx);
-        cx.notify();
+        self.start_slot.spawn_in(
+            |this| &mut this.start_slot,
+            (),
+            timeout,
+            command,
+            window,
+            cx,
+            move |this, _, outcome, window, cx| {
+                this.finish(offer, outcome, window, cx);
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time or the
-    /// connection dropped.
     fn finish(
         &mut self,
         offer: Offer,
-        answer: Option<Result<ActionBatch, LinkError>>,
+        outcome: CommandOutcome<ActionBatch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.waiting = None;
         self.form_waits(false, cx);
-        match answer {
-            None => {
+        match outcome {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!("the daemon did not answer a start in time");
                 // A form says it itself and keeps its button off for good.
                 if !self.tell_form(START_SILENT_TEXT, true, cx) {
                     notify_failure(&offer, START_SILENT_TEXT, true, window, cx);
                 }
             }
-            Some(Err(error)) => {
+            CommandOutcome::Error(error) => {
                 // The error's fixed kind: its text can quote a record or
                 // hold an address.
                 tracing::warn!(error = %error.logged(), "cannot start an action");
@@ -444,7 +404,7 @@ impl ActionStarter {
                     notify_failure(&offer, &text, false, window, cx);
                 }
             }
-            Some(Ok(batch)) => {
+            CommandOutcome::Answered(batch) => {
                 // The form closes first.
                 if self.form.take().is_some() {
                     window.close_dialog(cx);
@@ -467,9 +427,7 @@ impl ActionStarter {
     ) {
         tracing::debug!(batch = %batch.id, runs = batch.runs.len(), "a start was answered");
         let runs = batch.runs.clone();
-        self.state.update(cx, |state, cx| {
-            state.dispatch(Action::ActionRunsUpserted(runs), cx)
-        });
+        ShellDispatcher::dispatch(&self.services, Action::ActionRunsUpserted(runs), cx);
         cx.emit(StarterEvent::Started);
         if is_remote(&offer.action) {
             // The sheet is the decision, also when every run failed its
@@ -479,7 +437,7 @@ impl ActionStarter {
                 [run] => SheetRuns::One(run.id),
                 _ => SheetRuns::Batch(batch.id),
             };
-            run_sheet::open(self.state.clone(), which, window, cx);
+            run_sheet::open(self.services.clone(), which, window, cx);
             return;
         }
         let label = action_name(&offer.action);
@@ -508,7 +466,7 @@ impl ActionStarter {
 /// An action's form: what the dialog draws. Its values are read from the
 /// boxes at the press of its button and nowhere else.
 struct ActionForm {
-    state: Entity<ShellState>,
+    services: ShellServices,
     offer: Offer,
     subtitle: SharedString,
     note: SharedString,
@@ -549,7 +507,7 @@ impl ActionForm {
 
 impl Render for ActionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let native = self.state.read(cx).shared_native_theme();
+        let native = self.services.appearance.read(cx).native_theme();
         let destructive = token_paint(native.as_deref(), "destructive", cx);
         let muted = cx.theme().muted_foreground;
         let submittable = !self.busy && !self.silent && self.input.read(cx).can_submit();

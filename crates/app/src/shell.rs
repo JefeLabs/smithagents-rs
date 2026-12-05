@@ -53,6 +53,7 @@
 //! notification when a tab does not open ([`ShellEvent::TabOpenFailed`]).
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::HandleEdge;
@@ -79,20 +80,23 @@ use crate::layout_store::{
     bottom_pane_extent, fitted_right_width, left_pane_extent, saved_bottom_pane, saved_dock,
     saved_left_pane, saved_window, status_bar_height, title_bar_height, with_bottom_pane,
     with_left_pane, with_right_preferred, BottomPaneLayout, LayoutStore, LeftPaneLayout,
-    SavedWindow, DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_VERSION, MIN_BOTTOM_PANE_HEIGHT, MIN_DOCK_SIZE,
+    SavedWindow, DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_FILE_NAME, LAYOUT_VERSION, MIN_BOTTOM_PANE_HEIGHT,
+    MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, SecretCommands,
     ToolCommands,
 };
 use crate::model::{Action, ShellModel};
+use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
-    Clock, ConnectionInfoSource, LinkFailureSource, RightView, ShellEvent, ShellState,
+    ChromeEvent, Clock, ConnectionInfoSource, LinkFailureSource, PluginsEvent, RightView,
+    ShellDispatcher, ShellServices, ShellState, WorkspaceAgentsEvent,
 };
 use crate::tabs::{PlaceholderHost, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::{region_paint, OsAppearance, Region, SystemAppearanceSource};
-use crate::tools_vm::{placement, rail_tools, Placement};
+use crate::tools_vm::{placement, rail_tools_from_plugins, Placement};
 use crate::update::{NoUpdater, Updater};
 use crate::view_models::{update_button, LeftPaneMode};
 use crate::views::action_runs_watch::ActionRunsWatch;
@@ -190,13 +194,45 @@ const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// `cmd-alt-i` is bound without a context too, after the inspector's; its
 /// handler is on the shell, so it acts only while the focus is in the shell.
 pub fn init(cx: &mut App) {
+    let quit_key = if cfg!(target_os = "macos") {
+        "cmd-q"
+    } else if cfg!(target_os = "windows") {
+        "alt-f4"
+    } else {
+        "ctrl-q"
+    };
+    let toggle_agents_key = if cfg!(target_os = "macos") {
+        "cmd-b"
+    } else {
+        "ctrl-b"
+    };
+    let toggle_settings_key = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    let toggle_feedback_key = if cfg!(target_os = "macos") {
+        "cmd-alt-f"
+    } else {
+        "ctrl-alt-f"
+    };
+    let toggle_intents_key = if cfg!(target_os = "macos") {
+        "cmd-alt-i"
+    } else {
+        "ctrl-alt-i"
+    };
+    let close_tab_key = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-b", ToggleAgentsPane, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-alt-b", ToggleSettingsPane, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-alt-f", ToggleFeedbackPane, Some(KEY_CONTEXT)),
-        KeyBinding::new("cmd-alt-i", ToggleIntentsPane, None),
-        KeyBinding::new("cmd-w", CloseActiveTab, Some(KEY_CONTEXT)),
+        KeyBinding::new(quit_key, Quit, None),
+        KeyBinding::new(toggle_agents_key, ToggleAgentsPane, Some(KEY_CONTEXT)),
+        KeyBinding::new(toggle_settings_key, ToggleSettingsPane, Some(KEY_CONTEXT)),
+        KeyBinding::new(toggle_feedback_key, ToggleFeedbackPane, Some(KEY_CONTEXT)),
+        KeyBinding::new(toggle_intents_key, ToggleIntentsPane, None),
+        KeyBinding::new(close_tab_key, CloseActiveTab, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(KEY_CONTEXT)),
     ]);
@@ -341,6 +377,9 @@ pub struct ShellOptions {
     /// the banner and the status bar say it. `None` is
     /// [`THIS_COMPUTER_IN_SENTENCE`](crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE).
     pub runtime_name: Option<String>,
+    /// Shared background coalescing writer; `None` uses synchronous atomic file
+    /// writes (standalone test mode).
+    pub persistence: Option<Arc<PersistenceWorker>>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -356,16 +395,20 @@ impl Render for LeftPaneResize {
 /// The main window's shell, under its root view.
 pub struct Shell {
     state: Entity<ShellState>,
+    services: ShellServices,
+    persistence: Option<Arc<PersistenceWorker>>,
     dock: Entity<DockArea>,
     /// Each right-dock rail entry's pane, as a panel of the dock's one tab
     /// group.
     right_panels: Vec<(RailEntry, PanelId)>,
     /// The left pane's content: the agents pane, in either mode.
     left_pane: Entity<AgentsPane>,
+    /// The Settings pane in the right dock.
+    settings: Entity<SettingsPane>,
     /// Drawn above the agents pane: the Workspace card the root gives the
     /// shell ([`Shell::set_workspace_card`]).
     workspace_card: Option<AnyView>,
-    /// The Intents pane, which [`ShellEvent::OpenIntent`] opens on a detail.
+    /// The Intents pane, which [`ChromeEvent::OpenIntent`] opens on a detail.
     intents: Entity<IntentsPane>,
     /// The right dock's Tool panel, and its panel in the dock's group.
     tool_panel: Entity<ToolPanel>,
@@ -380,11 +423,6 @@ pub struct Shell {
     runs_watch: Entity<ActionRunsWatch>,
     /// The Changes view, which the bottom pane draws in a tool's place.
     changes: Entity<ChangesView>,
-    /// The bottom pane shows Changes in place of its tool. Never saved.
-    changes_shown: bool,
-    /// Whether the bottom pane is open, and its height (as saved or
-    /// dragged; drawn fitted to the window).
-    bottom: BottomPaneLayout,
     /// This shell, for the saves a click asks for.
     this: WeakEntity<Shell>,
     feedback: Entity<Feedback>,
@@ -395,13 +433,11 @@ pub struct Shell {
     annotator: Option<Entity<Annotator>>,
     layout: Option<LayoutStore>,
     /// The right dock's width the user chose (a drag of its handle, or the
-    /// saved layout). It is what the layout file keeps; the width drawn is
-    /// this, fitted beside the left pane and the window
-    /// ([`fitted_right_width`]) and so never above it.
+    /// saved layout).
     preferred_right: Pixels,
-    /// The width this shell last put the right dock at, or saw it settle at.
-    /// A dock size different from this is a drag of the user's.
-    applied_right: Pixels,
+    /// Guard set around programmatic `DockArea::set_dock_size` calls so
+    /// `on_dock_notified` distinguishes user drags cleanly.
+    applying_layout: bool,
     /// The window's place and size as last observed (not updated while
     /// fullscreen).
     window_place: Option<SavedWindow>,
@@ -410,13 +446,7 @@ pub struct Shell {
     last_saved_window: Option<SavedWindow>,
     pending_save: Option<Task<()>>,
     focus: FocusHandle,
-    /// Where the focus was, outside the right panes, when one of them took
-    /// it ([`Shell::show_rail_entry`]), or when the annotator, which ends on
-    /// the Feedback pane, took it ([`Shell::open_annotator`]): closing the
-    /// dock gives it back.
     focus_before_right: Option<WeakFocusHandle>,
-    /// Where the focus was, outside the bottom pane, when the pane took it
-    /// ([`Shell::select_tool`]): closing the pane gives it back.
     focus_before_bottom: Option<WeakFocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -448,16 +478,18 @@ impl Shell {
             workspace_name,
             workspace_is_remote,
             runtime_name,
+            persistence,
         } = options;
-        let link = link.map(DaemonLink::start);
+        let link = link.and_then(|cfg| {
+            DaemonLink::start(cfg)
+                .inspect_err(|err| tracing::warn!("cannot start daemon link: {err}"))
+                .ok()
+        });
         let tab_host = match tab_host {
             Some(factory) => factory(cx),
             None => Box::new(PlaceholderHost),
         };
 
-        // The saved layout. The right dock is fitted to this window so the
-        // center keeps its minimum width; the left pane's remembered expanded
-        // width is kept as saved and only narrowed where it is drawn.
         let saved = layout.as_ref().and_then(LayoutStore::load);
         let saved_right = saved
             .as_ref()
@@ -479,84 +511,128 @@ impl Shell {
                 "restoring the layout"
             );
         }
-        // The theme: the saved settings resolved against the OS appearance.
-        // The state applies it before the first frame and follows the OS
-        // from here on.
         let system_appearance = system_appearance.unwrap_or_else(|| Rc::new(OsAppearance));
         let appearance = AppearanceRuntime::new(
             theme_set.unwrap_or_else(ThemeSet::embedded),
             settings,
             system_appearance.current(cx),
-        );
+        )
+        .with_persistence(persistence.clone());
         let state = cx.new(|cx| {
-            let mut state = ShellState::new(model, appearance, link, left, commands, app_state, cx);
+            ShellState::new_with_persistence(
+                model,
+                appearance,
+                link,
+                left,
+                commands,
+                app_state,
+                persistence.clone(),
+                cx,
+            )
+        });
+        let services = state.read(cx).services().clone();
+        services.meta.update(cx, |meta, cx| {
             if let Some(name) = workspace_name {
-                state.set_workspace_name(name);
+                meta.set_workspace_name(name, cx);
             }
-            state.set_workspace_is_remote(workspace_is_remote);
+            meta.set_workspace_is_remote(workspace_is_remote, cx);
             if let Some(name) = runtime_name {
-                state.set_runtime_name(name);
+                meta.set_runtime_name(name, cx);
             }
+        });
+        let clock_compat = clock.clone();
+        let intent_compat = intent_commands.clone();
+        let feedback_compat = feedback_commands.clone();
+        let tool_compat = tool_commands.clone();
+        let secret_compat = secret_commands.clone();
+        services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
-                state.set_command_timeout(timeout);
-            }
-            // The startup check, once: the app's updater finds nothing.
-            state.set_updater(updater.unwrap_or_else(|| Rc::new(NoUpdater)), cx);
-            if let Some(duration) = info_status_duration {
-                state.set_info_status_duration(duration);
+                conn.set_command_timeout(timeout);
             }
             if let Some(source) = connection_info {
-                state.set_connection_info(source);
+                conn.set_connection_info(source);
             }
             if let Some(source) = link_failure {
-                state.set_link_failure_source(source, cx);
+                conn.set_link_failure_source(source, &services, cx);
             }
             if let Some(commands) = intent_commands {
-                state.set_intent_commands(commands);
+                conn.set_intent_commands(commands);
             }
             if let Some(commands) = feedback_commands {
-                state.set_feedback_commands(commands);
+                conn.set_feedback_commands(commands);
             }
             if let Some(commands) = tool_commands {
-                state.set_tool_commands(commands);
+                conn.set_tool_commands(commands);
             }
             if let Some(commands) = secret_commands {
-                state.set_secret_commands(commands);
+                conn.set_secret_commands(commands);
             }
             if let Some(clock) = clock {
-                state.set_clock(clock);
+                conn.set_clock(clock);
             }
-            state.set_tab_host(
+        });
+        state.update(cx, |compat, _| {
+            if let Some(timeout) = command_timeout {
+                compat.set_command_timeout(timeout);
+            }
+            if let Some(commands) = intent_compat {
+                compat.set_intent_commands(commands);
+            }
+            if let Some(commands) = feedback_compat {
+                compat.set_feedback_commands(commands);
+            }
+            if let Some(commands) = tool_compat {
+                compat.set_tool_commands(commands);
+            }
+            if let Some(commands) = secret_compat {
+                compat.set_secret_commands(commands);
+            }
+            if let Some(clock) = clock_compat {
+                compat.set_clock(clock);
+            }
+        });
+        services.chrome.update(cx, |chrome, cx| {
+            chrome.set_updater(updater.unwrap_or_else(|| Rc::new(NoUpdater)), cx);
+            if let Some(duration) = info_status_duration {
+                chrome.set_info_status_duration(duration);
+            }
+            chrome.set_bottom_layout(bottom, cx);
+        });
+        let theme_state = services.appearance.read(cx).theme_state().clone();
+        services.agents.update(cx, |agents, cx| {
+            agents.set_tab_host(
                 tab_host,
                 page_origin.unwrap_or_else(|| DEFAULT_PAGE_ORIGIN.to_owned()),
+                theme_state,
                 cx,
             );
-            state
+            agents.attach_tab_host(&*window, cx);
         });
-        // The web engine gets the window once; the state hands it the
-        // center's rectangle after every layout that changes it.
-        state.update(cx, |state, cx| state.attach_tab_host(&*window, cx));
 
         let (dock, skin) = DockSkin::dock_area(DOCK_AREA_ID, Some(LAYOUT_VERSION), window, cx);
-        // The skin's own collapse buttons sit in the center's title bar, which
-        // the center panel replaces with its tab strip; the strip and the rail
-        // carry the toggles instead.
         skin.set_toggle_button_visible(false, cx);
-        let center = cx.new(|cx| CenterPanel::new(state.clone(), cx));
-        let settings = cx.new(|cx| SettingsPane::new(state.clone(), window, cx));
-        let intents = cx.new(|cx| IntentsPane::new(state.clone(), window, cx));
-        let left_pane = cx.new(|cx| AgentsPane::new(state.clone(), window, cx));
+        let center = cx.new(|cx| CenterPanel::new(services.clone(), cx));
+        let settings = cx.new(|cx| SettingsPane::new(services.clone(), window, cx));
+        let intents = cx.new(|cx| IntentsPane::new(services.clone(), window, cx));
+        let left_pane = cx.new(|cx| AgentsPane::new(services.clone(), window, cx));
         let feedback = cx.new(|cx| Feedback::new(feedback.unwrap_or_default(), cx));
         let feedback_pane =
-            cx.new(|cx| FeedbackPane::new(state.clone(), feedback.clone(), window, cx));
-        let hold_button = cx.new(|cx| HoldButton::new(window, cx));
-        let tool_panel = cx.new(|cx| ToolPanel::new(state.clone(), cx));
+            cx.new(|cx| FeedbackPane::new(services.clone(), feedback.clone(), window, cx));
+        let hold_button = cx.new(|cx| {
+            HoldButton::new(
+                services.chrome.clone(),
+                services.appearance.clone(),
+                window,
+                cx,
+            )
+        });
+        let tool_panel = cx.new(|cx| ToolPanel::new(services.clone(), cx));
         let tool_panel_id = PanelId::from(tool_panel.entity_id());
-        let record_panel = cx.new(|cx| RecordPanel::new(state.clone(), cx));
+        let record_panel = cx.new(|cx| RecordPanel::new(services.clone(), window, cx));
         let record_panel_id = PanelId::from(record_panel.entity_id());
-        let bottom_pane = cx.new(|_| BottomPane::new(state.clone()));
-        let runs_watch = cx.new(|cx| ActionRunsWatch::new(state.clone(), cx));
-        let changes = cx.new(|cx| ChangesView::new(state.clone(), runs_watch.clone(), cx));
+        let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
+        let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
+        let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
             (
@@ -565,14 +641,11 @@ impl Shell {
             ),
             (RailEntry::Intents, PanelId::from(intents.entity_id())),
         ];
-        // The pane the app showed last (Settings at first).
-        let shown = panel_of(&right_panels, state.read(cx).right_entry());
+        let shown = panel_of(&right_panels, services.chrome.read(cx).right_entry());
         dock.update(cx, |area, cx| {
             let center = DockLayout::tabs().panel_view(panel_handle(center), cx);
-            // One tab group for every right pane; each is visible only while
-            // it is the state's right entry, so the group draws no tab bar.
             let right = DockLayout::tabs()
-                .panel_view(panel_handle(settings), cx)
+                .panel_view(panel_handle(settings.clone()), cx)
                 .panel_view(panel_handle(feedback_pane), cx)
                 .panel_view(panel_handle(intents.clone()), cx)
                 .panel_view(panel_handle(tool_panel.clone()), cx)
@@ -580,8 +653,6 @@ impl Shell {
             area.set_center(center, window, cx);
             area.set_dock(DockPlacement::Right, right, window, cx);
             area.set_dock_size(DockPlacement::Right, right_size, window, cx);
-            // The panels stay where the shell puts them: the right dock
-            // resizes and hides, but tabs cannot be dragged between regions.
             area.set_locked(true, window, cx);
             if let Some(shown) = shown {
                 area.select_panel(shown, window, cx);
@@ -589,64 +660,63 @@ impl Shell {
             if saved_right.is_some_and(|right| !right.open) {
                 area.toggle_dock(DockPlacement::Right, window, cx);
             }
-            // The state starts knowing whether the dock is open; the
-            // subscription below tells it of each change from here on.
             let open = area.is_dock_open(DockPlacement::Right);
-            state.update(cx, |state, cx| state.set_right_dock_open(open, cx));
+            services
+                .chrome
+                .update(cx, |chrome, cx| chrome.set_right_dock_open(open, cx));
         });
 
-        let weak_state = state.downgrade();
+        let weak_appearance = services.appearance.downgrade();
         let follow_os = system_appearance.observe(
             window,
             Box::new(move |appearance, cx| {
-                let _ =
-                    weak_state.update(cx, |state, cx| state.set_system_appearance(appearance, cx));
+                let _ = weak_appearance.update(cx, |state, cx| {
+                    state.set_system_appearance(appearance, cx);
+                });
             }),
         );
         let subscriptions = vec![
-            // "System" follows the OS appearance live.
             follow_os,
-            // A theme change reaches the views through the state.
-            cx.observe(&state, |_, _, cx| cx.notify()),
-            // The runs' news (a run that ended, a plan that changed) is
-            // told in the window.
-            cx.observe_in(&state, window, |this, _, window, cx| {
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.observe_in(&services.plugins, window, |this, _, window, cx| {
                 this.runs_watch
                     .update(cx, |watch, cx| watch.tell_news(window, cx));
+                this.materialize_bottom_tool(window, cx);
+                this.materialize_right_tool(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&services.chrome, window, |this, _, window, cx| {
+                this.materialize_bottom_tool(window, cx);
+                this.materialize_right_tool(window, cx);
+                cx.notify();
             }),
             cx.subscribe(&dock, |this, _, event: &DockEvent, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     tracing::trace!("dock layout changed");
                     this.schedule_layout_save(cx);
-                    // The rail's selection follows the right dock.
                     cx.notify();
                 }
             }),
-            // A drag of the right dock's handle changes its size without a
-            // layout event; this is how the user's width is noticed.
             cx.observe_in(&dock, window, |this, _, window, cx| {
                 this.on_dock_notified(window, cx);
             }),
-            cx.subscribe_in(&state, window, |this, _, event: &ShellEvent, window, cx| {
-                match event {
-                    ShellEvent::LeftPaneChanged => {
-                        // An expanded pane needs room: the right dock gives way.
+            cx.subscribe_in(
+                &services.chrome,
+                window,
+                |this, _, event: &ChromeEvent, window, cx| match event {
+                    ChromeEvent::LeftPaneChanged => {
                         this.refit_right_dock(window, cx);
                         this.schedule_layout_save(cx);
                         cx.notify();
                     }
-                    ShellEvent::Reveal(entry) => {
+                    ChromeEvent::Reveal(entry) => {
                         tracing::debug!(source = "reveal", ?entry, "rail show");
                         this.show_rail_entry(*entry, window, cx);
                         cx.notify();
                     }
-                    // The views repaint from the state's notify; the state
-                    // already pushed the theme to the web tabs.
-                    ShellEvent::ThemeChanged => {}
-                    ShellEvent::TabOpenFailed(text) => {
-                        notify_tab_failure(text.clone(), window, cx);
-                    }
-                    ShellEvent::OpenIntent(id) => {
+                    ChromeEvent::OpenIntent(id) => {
                         tracing::debug!(source = "open intent", intent = %id, "rail show");
                         this.show_rail_entry(RailEntry::Intents, window, cx);
                         let id = *id;
@@ -655,14 +725,31 @@ impl Shell {
                         });
                         cx.notify();
                     }
-                    // The settings view handles its own focus.
-                    ShellEvent::FocusSettings(_) => {}
-                    ShellEvent::ShowRecord => {
+                    ChromeEvent::FocusSettings(_) => {}
+                    ChromeEvent::RightDockChanged | ChromeEvent::BottomPaneChanged => {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &services.agents,
+                window,
+                |_, _, event: &WorkspaceAgentsEvent, window, cx| match event {
+                    WorkspaceAgentsEvent::TabOpenFailed(text) => {
+                        notify_tab_failure(text.clone(), window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &services.plugins,
+                window,
+                |this, _, event: &PluginsEvent, window, cx| match event {
+                    PluginsEvent::ShowRecord => {
                         this.show_record(window, cx);
                         cx.notify();
                     }
-                }
-            }),
+                },
+            ),
             cx.subscribe_in(&hold_button, window, |this, _, event: &HoldEvent, window, cx| {
                 match event {
                     HoldEvent::Clicked => {
@@ -718,13 +805,15 @@ impl Shell {
             ),
             // Toggles made by the dock skin itself; the shell's own entry
             // points log theirs.
-            cx.subscribe(&dock, |_, _, event: &DockToggleEvent, _| {
+            cx.subscribe(&dock, |this, _, event: &DockToggleEvent, cx| {
                 tracing::debug!(
                     source = "dock",
                     placement = ?event.placement(),
                     open = event.is_open(),
                     "dock toggled"
                 );
+                this.tell_right_dock_open(cx);
+                cx.notify();
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 // The dock's room changed with the window.
@@ -754,7 +843,12 @@ impl Shell {
             // window still open.
             cx.on_app_quit(|this, cx| {
                 this.shut_down(None, cx);
-                async {}
+                let persistence = this.persistence.clone();
+                async move {
+                    if let Some(persistence) = persistence {
+                        let _ = persistence.flush_async(Duration::from_secs(2)).await;
+                    }
+                }
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the shell before the app quits.
@@ -769,11 +863,14 @@ impl Shell {
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        Self {
+        let mut shell = Self {
             state,
+            services,
+            persistence,
             dock,
             right_panels,
             left_pane,
+            settings,
             workspace_card: None,
             intents,
             tool_panel,
@@ -783,15 +880,13 @@ impl Shell {
             bottom_pane,
             runs_watch,
             changes,
-            changes_shown: false,
-            bottom,
             this: cx.weak_entity(),
             feedback,
             hold_button,
             annotator: None,
             layout,
             preferred_right,
-            applied_right: right_size,
+            applying_layout: false,
             window_place: window_place(window, cx),
             last_saved_layout: None,
             last_saved_window: None,
@@ -800,11 +895,50 @@ impl Shell {
             focus_before_right: None,
             focus_before_bottom: None,
             _subscriptions: subscriptions,
-        }
+        };
+        shell.materialize_bottom_tool(window, cx);
+        shell.materialize_right_tool(window, cx);
+        shell
     }
 
     pub fn state(&self) -> &Entity<ShellState> {
         &self.state
+    }
+
+    pub fn services(&self) -> &ShellServices {
+        &self.services
+    }
+
+    pub fn agents_pane(&self) -> &Entity<AgentsPane> {
+        &self.left_pane
+    }
+
+    pub fn intents_pane(&self) -> &Entity<IntentsPane> {
+        &self.intents
+    }
+
+    pub fn settings_pane(&self) -> &Entity<SettingsPane> {
+        &self.settings
+    }
+
+    /// Attaches observers to child entities (`HoldButton`, `RecordPanel`,
+    /// `BottomPane`, and all `SettingsPane` child sections) to verify pure
+    /// `render()` emits zero child `cx.notify()` calls.
+    pub fn observe_render_children(
+        &self,
+        on_notify: impl Fn() + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let mut subs = self
+            .settings
+            .update(cx, |s, cx| s.observe_child_sections(on_notify.clone(), cx));
+        let f1 = on_notify.clone();
+        subs.push(cx.observe(&self.hold_button, move |_, _, _| f1()));
+        let f2 = on_notify.clone();
+        subs.push(cx.observe(&self.record_panel, move |_, _, _| f2()));
+        let f3 = on_notify;
+        subs.push(cx.observe(&self.bottom_pane, move |_, _, _| f3()));
+        subs
     }
 
     /// Draws `card` at the top of the left pane, above the agents, in both modes.
@@ -844,7 +978,8 @@ impl Shell {
         }
         self.close_annotator(window, cx);
         let feedback = self.feedback.clone();
-        let annotator = cx.new(|cx| Annotator::new(feedback, id, window, cx));
+        let appearance = self.services.appearance.clone();
+        let annotator = cx.new(|cx| Annotator::new(feedback, appearance, id, window, cx));
         annotator.read(cx).focus_handle(cx).focus(window, cx);
         self.annotator = Some(annotator);
         cx.notify();
@@ -873,6 +1008,9 @@ impl Shell {
     pub fn shut_down(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.pending_save = None;
         self.save_layout(cx);
+        self.services
+            .command_host
+            .update(cx, |host, _| host.clear());
         if let Some(window) = window {
             if let Some(annotator) = self.annotator.take() {
                 annotator.update(cx, |annotator, cx| annotator.release(window, cx));
@@ -886,13 +1024,17 @@ impl Shell {
             }
         }
         self.shut_down_tabs(cx);
-        self.state.update(cx, |state, _| state.stop_link());
+        self.services
+            .connection
+            .update(cx, |conn, cx| conn.stop_link(cx));
     }
 
     /// Shuts the tab host down (once, whichever of quit and close comes
     /// first).
     fn shut_down_tabs(&self, cx: &mut App) {
-        self.state.update(cx, |state, _| state.shut_down_tabs());
+        self.services
+            .agents
+            .update(cx, |agents, _| agents.shut_down_tabs());
     }
 
     pub fn dock(&self) -> &Entity<DockArea> {
@@ -903,7 +1045,7 @@ impl Shell {
     /// the right dock is open and shows it, else `None` (the dock is closed,
     /// or shows a right tool).
     pub fn rail_active(&self, cx: &App) -> Option<RailEntry> {
-        let RightView::Entry(entry) = self.state.read(cx).right_view() else {
+        let RightView::Entry(entry) = self.services.chrome.read(cx).right_view(cx) else {
             return None;
         };
         self.dock
@@ -974,8 +1116,8 @@ impl Shell {
             self.focus_before_right = window.focused(cx).map(|focus| focus.downgrade());
         }
         let placement = entry.placement();
-        self.state.update(cx, |state, cx| {
-            state.set_right_view(RightView::Entry(entry), cx)
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_right_view(RightView::Entry(entry), cx)
         });
         self.dock.update(cx, |area, cx| {
             // The panel's `visible` follows the state; selecting it also
@@ -1006,15 +1148,16 @@ impl Shell {
     /// either with the focus inside gives the focus back to where it was
     /// before, or to the shell.
     pub fn select_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
-        let Some(tool) = self.state.read(cx).model().plugins().tool(id) else {
+        let Some(tool) = self.services.plugins.read(cx).plugins().tool(id) else {
             tracing::debug!(tool = %id, "the tool is not listed; nothing to show");
             return;
         };
         match placement(tool) {
             Placement::Bottom => {
-                let shown = !self.changes_shown
+                let chrome = self.services.chrome.read(cx);
+                let shown = !chrome.changes_shown()
                     && self.bottom_pane_shown(cx)
-                    && self.state.read(cx).bottom_tool() == Some(id);
+                    && chrome.bottom_tool().as_deref() == Some(id);
                 if shown {
                     self.close_bottom_pane(window, cx);
                 } else {
@@ -1022,7 +1165,8 @@ impl Shell {
                 }
             }
             Placement::Right => {
-                let shown = self.state.read(cx).right_view() == RightView::Tool(id.to_owned())
+                let shown = self.services.chrome.read(cx).right_view(cx)
+                    == RightView::Tool(id.to_owned())
                     && self.dock.read(cx).is_dock_open(DockPlacement::Right);
                 if shown {
                     let had_focus = self.right_pane_has_focus(window, cx);
@@ -1039,21 +1183,16 @@ impl Shell {
         }
     }
 
-    /// Whether the bottom pane is drawn: open, and showing Changes or its
-    /// tool listed as a bottom tool.
     pub fn bottom_pane_shown(&self, cx: &App) -> bool {
-        self.bottom.open && (self.changes_shown || self.shown_bottom_tool(cx).is_some())
+        let chrome = self.services.chrome.read(cx);
+        let bottom = chrome.bottom_layout();
+        bottom.open && (chrome.changes_shown() || self.shown_bottom_tool(cx).is_some())
     }
 
-    /// Whether the bottom pane is open on Changes.
     pub fn changes_shown(&self) -> bool {
-        self.bottom.open && self.changes_shown
+        self.services.hooks.bottom.get().open && self.services.hooks.changes_shown.get()
     }
 
-    /// The rail's click on Changes: closes the bottom pane while it shows
-    /// Changes; otherwise Changes takes the pane in place of its tool (the
-    /// tool is kept, and comes back when its button is pressed), opening it,
-    /// and its view takes the focus.
     pub fn select_changes(&mut self, window: &mut Window, cx: &mut App) {
         if self.changes_shown() {
             self.close_bottom_pane(window, cx);
@@ -1068,36 +1207,63 @@ impl Shell {
         {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }
-        self.changes_shown = true;
-        if !self.bottom.open {
-            self.bottom.open = true;
-            self.request_layout_save(cx);
-        }
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_changes_shown(true, cx);
+            let mut bottom = chrome.bottom_layout();
+            if !bottom.open {
+                bottom.open = true;
+                chrome.set_bottom_layout(bottom, cx);
+            }
+        });
+        self.request_layout_save(cx);
         self.changes.read(cx).focus_handle(cx).focus(window, cx);
         self.notify(cx);
     }
 
-    /// The bottom pane's tool while the model lists it as a bottom tool.
     fn shown_bottom_tool(&self, cx: &App) -> Option<String> {
-        let state = self.state.read(cx);
-        let id = state.bottom_tool()?;
-        let tool = state.model().plugins().tool(id)?;
-        (placement(tool) == Placement::Bottom).then(|| id.to_owned())
+        let id = self.services.chrome.read(cx).bottom_tool()?;
+        let tool = self.services.plugins.read(cx).plugins().tool(&id)?;
+        (placement(tool) == Placement::Bottom).then_some(id)
     }
 
-    /// Whether the bottom pane is open, and its height.
+    fn materialize_bottom_tool(&mut self, window: &mut Window, cx: &mut App) {
+        let chrome = self.services.chrome.read(cx);
+        let open = chrome.bottom_layout().open && !chrome.changes_shown();
+        if !open {
+            return;
+        }
+        let Some(id) = self.shown_bottom_tool(cx) else {
+            return;
+        };
+        if self.bottom_pane.read(cx).existing(&id).is_none() {
+            let _ = self
+                .bottom_pane
+                .update(cx, |pane, cx| pane.view(&id, window, cx));
+        }
+    }
+
+    fn materialize_right_tool(&mut self, window: &mut Window, cx: &mut App) {
+        let RightView::Tool(id) = self.services.chrome.read(cx).right_view(cx) else {
+            return;
+        };
+        if self.tool_panel.read(cx).existing(&id).is_none() {
+            let _ = self
+                .tool_panel
+                .update(cx, |panel, cx| panel.view(&id, window, cx));
+        }
+    }
+
     pub fn bottom_layout(&self) -> BottomPaneLayout {
-        self.bottom
+        self.services.hooks.bottom.get()
     }
 
-    /// The tools whose pane is on screen: the bottom pane's, then the right
-    /// dock's.
     pub fn shown_tools(&self, cx: &App) -> Vec<String> {
         let mut shown = Vec::new();
-        if self.bottom.open && !self.changes_shown {
+        let chrome = self.services.chrome.read(cx);
+        if chrome.bottom_layout().open && !chrome.changes_shown() {
             shown.extend(self.shown_bottom_tool(cx));
         }
-        if let RightView::Tool(id) = self.state.read(cx).right_view() {
+        if let RightView::Tool(id) = chrome.right_view(cx) {
             if self.dock.read(cx).is_dock_open(DockPlacement::Right) {
                 shown.push(id);
             }
@@ -1105,9 +1271,6 @@ impl Shell {
         shown
     }
 
-    /// The view the bottom pane or the right dock keeps for the tool `id`
-    /// (its full id), while one is alive; for tests, as
-    /// [`ToolView::table`] is.
     pub fn tool_view(&self, id: &str, cx: &App) -> Option<Entity<ToolView>> {
         self.bottom_pane
             .read(cx)
@@ -1115,8 +1278,6 @@ impl Shell {
             .or_else(|| self.tool_panel.read(cx).existing(id))
     }
 
-    /// Opens the bottom pane on tool `id` and focuses its view, remembering
-    /// where the focus was when that is outside the pane.
     fn show_bottom_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
         if !self.bottom_pane.read(cx).contains_focus(window, cx)
             && !self
@@ -1127,13 +1288,16 @@ impl Shell {
         {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }
-        self.changes_shown = false;
-        self.state
-            .update(cx, |state, cx| state.set_bottom_tool(id.to_owned(), cx));
-        if !self.bottom.open {
-            self.bottom.open = true;
-            self.request_layout_save(cx);
-        }
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_changes_shown(false, cx);
+            chrome.set_bottom_tool(id.to_owned(), cx);
+            let mut bottom = chrome.bottom_layout();
+            if !bottom.open {
+                bottom.open = true;
+                chrome.set_bottom_layout(bottom, cx);
+            }
+        });
+        self.request_layout_save(cx);
         let view = self
             .bottom_pane
             .update(cx, |pane, cx| pane.view(id, window, cx));
@@ -1141,11 +1305,9 @@ impl Shell {
         self.notify(cx);
     }
 
-    /// Closes the bottom pane (its tool is kept). A pane that held the focus
-    /// gives it back to where it was before it took it, or to the shell when
-    /// that is no longer drawn.
     fn close_bottom_pane(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.bottom.open {
+        let mut bottom = self.services.chrome.read(cx).bottom_layout();
+        if !bottom.open {
             return;
         }
         let had_focus = self.bottom_pane.read(cx).contains_focus(window, cx)
@@ -1154,7 +1316,10 @@ impl Shell {
                 .read(cx)
                 .focus_handle(cx)
                 .contains_focused(window, cx);
-        self.bottom.open = false;
+        bottom.open = false;
+        self.services
+            .chrome
+            .update(cx, |chrome, cx| chrome.set_bottom_layout(bottom, cx));
         self.request_layout_save(cx);
         if had_focus {
             let before = self
@@ -1179,8 +1344,8 @@ impl Shell {
         if !self.right_pane_has_focus(window, cx) {
             self.focus_before_right = window.focused(cx).map(|focus| focus.downgrade());
         }
-        self.state.update(cx, |state, cx| {
-            state.set_right_view(RightView::Tool(id.to_owned()), cx)
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_right_view(RightView::Tool(id.to_owned()), cx)
         });
         self.tool_panel
             .update(cx, |panel, cx| panel.view(id, window, cx));
@@ -1195,16 +1360,11 @@ impl Shell {
         self.tool_panel.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    /// Shows the selected record's detail in the right dock's Record panel
-    /// ([`ShellEvent::ShowRecord`]): makes it the right view, displays its
-    /// panel, opens the dock if it is closed and fits it. The focus stays
-    /// where it is, in the table whose row was selected, so its arrow keys
-    /// go on moving the selection; only a table in the right dock, which the
-    /// detail now covers, gives it to the Record panel.
     fn show_record(&mut self, window: &mut Window, cx: &mut App) {
         let had_focus = self.right_pane_has_focus(window, cx);
-        self.state
-            .update(cx, |state, cx| state.set_right_view(RightView::Record, cx));
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_right_view(RightView::Record, cx)
+        });
         let panel = self.record_panel_id;
         self.dock.update(cx, |area, cx| {
             area.select_panel(panel, window, cx);
@@ -1253,25 +1413,24 @@ impl Shell {
         }
         let wanted = event.bounds.bottom() - event.event.position.y;
         // The same fit as drawing: the dock area keeps its minimum.
+        let mut bottom = self.services.chrome.read(cx).bottom_layout();
         let height =
             bottom_pane_extent(wanted, event.bounds.size.height).max(MIN_BOTTOM_PANE_HEIGHT);
-        if height != self.bottom.height {
+        if height != bottom.height {
             tracing::trace!(?height, "bottom pane height");
-            self.bottom.height = height;
+            bottom.height = height;
+            self.services
+                .chrome
+                .update(cx, |chrome, cx| chrome.set_bottom_layout(bottom, cx));
             self.schedule_layout_save(cx);
             cx.notify();
         }
     }
 
-    /// Draws the right dock at its preferred width fitted to the window and
-    /// the left pane (see [`fitted_right_width`]). Called when an input
-    /// changed: the left pane's mode or width, the window's size, the dock
-    /// opening. It rewrites only the drawn width, never the preference, and
-    /// does so open or closed, so a dock opened later is already fitted.
     fn refit_right_dock(&mut self, window: &mut Window, cx: &mut App) {
-        let left = self.state.read(cx).left_pane_layout();
+        let left = self.services.chrome.read(cx).left_pane_layout();
         let fitted = fit_right(left, self.preferred_right, window);
-        self.applied_right = fitted;
+        self.applying_layout = true;
         self.dock.update(cx, |area, cx| {
             let Some(right) = area.dock_size(DockPlacement::Right) else {
                 return;
@@ -1285,12 +1444,13 @@ impl Shell {
                 area.set_dock_size(DockPlacement::Right, fitted, window, cx);
             }
         });
+        self.applying_layout = false;
     }
 
-    /// The dock changed. An open right dock whose size is not the one this
-    /// shell applied was resized by the user: that width becomes the
-    /// preference (as far as it fits).
     fn on_dock_notified(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying_layout {
+            return;
+        }
         let dock = self.dock.read(cx);
         if !dock.is_dock_open(DockPlacement::Right) {
             return;
@@ -1298,26 +1458,29 @@ impl Shell {
         let Some(size) = dock.dock_size(DockPlacement::Right) else {
             return;
         };
-        if size == self.applied_right {
+        let left = self.services.chrome.read(cx).left_pane_layout();
+        let expected = fit_right(left, self.preferred_right, window);
+        if size == expected || size == self.preferred_right {
             return;
         }
-        let left = self.state.read(cx).left_pane_layout();
         let fitted = fit_right(left, size, window);
         tracing::debug!(?size, ?fitted, "the right dock was resized by the user");
         self.preferred_right = fitted;
-        self.applied_right = fitted;
         if fitted != size {
+            self.applying_layout = true;
             self.dock.update(cx, |area, cx| {
                 area.set_dock_size(DockPlacement::Right, fitted, window, cx)
             });
+            self.applying_layout = false;
         }
         self.schedule_layout_save(cx);
     }
 
     fn on_toggle_agents(&mut self, _: &ToggleAgentsPane, _: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(source = "shortcut", "left pane toggle");
-        self.state
-            .update(cx, |state, cx| state.toggle_left_pane(cx));
+        self.services
+            .chrome
+            .update(cx, |chrome, cx| chrome.toggle_left_pane(cx));
     }
 
     /// The width `left` is drawn at in `window`: fitted beside the right
@@ -1347,24 +1510,24 @@ impl Shell {
             cx.stop_active_drag(window);
             return;
         }
-        let mut layout = self.state.read(cx).left_pane_layout();
+        let mut layout = self.services.chrome.read(cx).left_pane_layout();
         if layout.mode != LeftPaneMode::Expanded {
             return;
         }
         layout.expanded_width = event.event.position.x - event.bounds.left();
         // The same fit as drawing: the center keeps its minimum width.
         let width = self.fitted_left_width(layout, window, cx);
-        self.state
-            .update(cx, |state, cx| state.set_left_expanded_width(width, cx));
+        self.services
+            .chrome
+            .update(cx, |chrome, cx| chrome.set_left_expanded_width(width, cx));
     }
 
     fn on_close_active_tab(&mut self, _: &CloseActiveTab, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.state.read(cx).model().active_tab() else {
+        let Some(active) = self.services.agents.read(cx).active_tab() else {
             return;
         };
         tracing::debug!(source = "shortcut", agent = %active, "close tab");
-        self.state
-            .update(cx, |state, cx| state.dispatch(Action::CloseTab(active), cx));
+        ShellDispatcher::dispatch(&self.services, Action::CloseTab(active), cx);
     }
 
     fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -1379,9 +1542,9 @@ impl Shell {
     /// nothing without a tab.
     fn cycle_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
         let next = {
-            let model = self.state.read(cx).model();
-            let tabs = model.tabs();
-            let at = model
+            let agents = self.services.agents.read(cx);
+            let tabs = agents.tabs();
+            let at = agents
                 .active_tab()
                 .and_then(|active| tabs.iter().position(|tab| *tab == active));
             match (tabs.len(), at) {
@@ -1393,8 +1556,7 @@ impl Shell {
         };
         if let Some(next) = next {
             tracing::debug!(source = "shortcut", agent = %next, "switch tab");
-            self.state
-                .update(cx, |state, cx| state.dispatch(Action::OpenTab(next), cx));
+            ShellDispatcher::dispatch(&self.services, Action::OpenTab(next), cx);
         }
     }
 
@@ -1440,56 +1602,104 @@ impl Shell {
     }
 
     /// Writes the dock layout and the window bounds, each unless it equals
-    /// what was last written.
+    /// what was last written. Uses background coalesced persistence when active.
     fn save_layout(&mut self, cx: &App) {
         let Some(store) = &self.layout else {
             return;
         };
+        let chrome = self.services.chrome.read(cx);
         let state = with_bottom_pane(
             with_left_pane(
                 with_right_preferred(self.dock.read(cx).dump(cx), self.preferred_right),
-                self.state.read(cx).left_pane_layout(),
+                chrome.left_pane_layout(),
             ),
-            self.bottom,
+            chrome.bottom_layout(),
         );
         if self.last_saved_layout.as_ref() != Some(&state) {
-            match store.save(&state) {
-                Ok(()) => {
-                    tracing::debug!("saved the dock layout to {}", store.path().display());
-                    self.last_saved_layout = Some(state);
+            if let Some(worker) = &self.persistence {
+                match store.save_bytes(&state) {
+                    Ok(bytes) => {
+                        let path = store.path();
+                        worker.enqueue(
+                            store.home().to_path_buf(),
+                            LAYOUT_FILE_NAME.to_string(),
+                            bytes,
+                            Some(Box::new(move |err| {
+                                tracing::warn!(
+                                    "cannot save the dock layout to {}: {err}",
+                                    path.display()
+                                );
+                            })),
+                        );
+                        self.last_saved_layout = Some(state);
+                    }
+                    Err(e) => tracing::warn!(
+                        "cannot serialize dock layout for {}: {e}",
+                        store.path().display()
+                    ),
                 }
-                Err(e) => tracing::warn!(
-                    "cannot save the dock layout to {}: {e}",
-                    store.path().display()
-                ),
+            } else {
+                match store.save(&state) {
+                    Ok(()) => {
+                        tracing::debug!("saved the dock layout to {}", store.path().display());
+                        self.last_saved_layout = Some(state);
+                    }
+                    Err(e) => tracing::warn!(
+                        "cannot save the dock layout to {}: {e}",
+                        store.path().display()
+                    ),
+                }
             }
         }
         let Some(place) = &self.window_place else {
             return;
         };
         if self.last_saved_window.as_ref() != Some(place) {
-            match store.save_window(place) {
-                Ok(()) => {
-                    tracing::debug!(
-                        "saved the window bounds to {}",
+            if let Some(worker) = &self.persistence {
+                match store.save_window_bytes(place) {
+                    Ok(bytes) => {
+                        let path = store.window_path();
+                        worker.enqueue(
+                            store.home().to_path_buf(),
+                            WINDOW_FILE_NAME.to_string(),
+                            bytes,
+                            Some(Box::new(move |err| {
+                                tracing::warn!(
+                                    "cannot save the window bounds to {}: {err}",
+                                    path.display()
+                                );
+                            })),
+                        );
+                        self.last_saved_window = Some(place.clone());
+                    }
+                    Err(e) => tracing::warn!(
+                        "cannot serialize window bounds for {}: {e}",
                         store.window_path().display()
-                    );
-                    self.last_saved_window = Some(place.clone());
+                    ),
                 }
-                Err(e) => tracing::warn!(
-                    "cannot save the window bounds to {}: {e}",
-                    store.window_path().display()
-                ),
+            } else {
+                match store.save_window(place) {
+                    Ok(()) => {
+                        tracing::debug!(
+                            "saved the window bounds to {}",
+                            store.window_path().display()
+                        );
+                        self.last_saved_window = Some(place.clone());
+                    }
+                    Err(e) => tracing::warn!(
+                        "cannot save the window bounds to {}: {e}",
+                        store.window_path().display()
+                    ),
+                }
             }
         }
     }
 
-    /// Tells the state whether the right dock is open
-    /// ([`ShellState::right_dock_open`]).
     fn tell_right_dock_open(&self, cx: &mut App) {
         let open = self.dock.read(cx).is_dock_open(DockPlacement::Right);
-        self.state
-            .update(cx, |state, cx| state.set_right_dock_open(open, cx));
+        self.services
+            .chrome
+            .update(cx, |chrome, cx| chrome.set_right_dock_open(open, cx));
     }
 }
 
@@ -1539,50 +1749,48 @@ impl Render for Shell {
             tracing::debug!(source = "rail", tool = %id, "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
         };
-        let state = self.state.downgrade();
+        let chrome_weak = self.services.chrome.downgrade();
         let on_update = move |_: &mut Window, cx: &mut App| {
             tracing::debug!(source = "title bar", "update chip");
-            let _ = state.update(cx, |state, cx| state.install_update(cx));
+            let _ = chrome_weak.update(cx, |chrome, cx| chrome.install_update(cx));
         };
-        let expanded = self.state.read(cx).left_pane_mode() == LeftPaneMode::Expanded;
-        let has_active_tab = self.state.read(cx).model().active_tab().is_some();
+        let (expanded, left_layout, bottom, changes_shown, update_state) = {
+            let chrome = self.services.chrome.read(cx);
+            (
+                chrome.left_pane_mode() == LeftPaneMode::Expanded,
+                chrome.left_pane_layout(),
+                chrome.bottom_layout(),
+                chrome.changes_shown(),
+                chrome.update_state().clone(),
+            )
+        };
+        let has_active_tab = self.services.agents.read(cx).active_tab().is_some();
         let annotating = self.annotator.is_some();
-        let left_width = self.fitted_left_width(self.state.read(cx).left_pane_layout(), window, cx);
-        let native = self.state.read(cx).shared_native_theme();
+        let left_width = self.fitted_left_width(left_layout, window, cx);
+        let native = self.services.appearance.read(cx).shared_native_theme();
         let rail_active = self.rail_active(cx);
-        let tools = rail_tools(
-            self.state.read(cx).model(),
-            self.state.read(cx).tool_icons(),
-            &self.shown_tools(cx),
-        );
-        // The bottom pane's view while it is drawn, at its height fitted to
-        // the main row (the window less the title and status bars).
-        let bottom: Option<AnyView> = if self.bottom.open && self.changes_shown {
+        let shown = self.shown_tools(cx);
+        let (tools, awaiting) = {
+            let plugins = self.services.plugins.read(cx);
+            let tools = rail_tools_from_plugins(plugins.plugins(), plugins.tool_icons(), &shown);
+            let runs = plugins.action_runs();
+            let awaiting = if runs.known() { runs.awaiting() } else { 0 };
+            (tools, awaiting)
+        };
+        // Pure read: BottomPane views are materialized eagerly on show / plugin sync.
+        let bottom_view: Option<AnyView> = if bottom.open && changes_shown {
             Some(self.changes.clone().into())
         } else {
-            self.bottom
+            bottom
                 .open
                 .then(|| self.shown_bottom_tool(cx))
                 .flatten()
-                .map(|id| {
-                    self.bottom_pane
-                        .update(cx, |pane, cx| pane.view(&id, window, cx))
-                        .into()
-                })
+                .and_then(|id| self.bottom_pane.read(cx).existing(&id).map(Into::into))
         };
         let rem = window.rem_size();
         let main_row =
             window.viewport_size().height - title_bar_height(rem) - status_bar_height(rem);
-        let bottom_height = bottom_pane_extent(self.bottom.height, main_row);
-        // The Feedback button is its own view: it draws as the rail does.
-        let (_, rail_foreground) = region_paint(native.as_deref(), Region::Rail, cx);
-        self.hold_button.update(cx, |button, cx| {
-            button.set_selected(rail_active == Some(RailEntry::Feedback), cx);
-            button.set_icon_color(rail_foreground, cx);
-        });
-        if let Some(annotator) = &self.annotator {
-            annotator.update(cx, |annotator, cx| annotator.set_theme(native.clone(), cx));
-        }
+        let bottom_height = bottom_pane_extent(bottom.height, main_row);
         let theme = cx.theme();
         let (left_surface, _) = region_paint(native.as_deref(), Region::LeftPane, cx);
         let left_pane = div()
@@ -1632,7 +1840,7 @@ impl Render for Shell {
                     .h_full()
                     .on_drag_move(cx.listener(Self::on_bottom_pane_drag))
                     .child(div().flex_1().min_h_0().w_full().child(self.dock.clone()))
-                    .when_some(bottom, |this, view| {
+                    .when_some(bottom_view, |this, view| {
                         this.child(bottom_pane(view, bottom_height, theme.border))
                     }),
             )
@@ -1641,17 +1849,8 @@ impl Render for Shell {
                 on_select,
                 self.hold_button.clone().into_any_element(),
                 ChangesButton {
-                    selected: self.changes_shown && self.bottom.open,
-                    // Only runs that are known: a dot over runs that may be
-                    // from a daemon that has gone says what may not be so.
-                    awaiting: {
-                        let runs = self.state.read(cx).model().action_runs();
-                        if runs.known() {
-                            runs.awaiting()
-                        } else {
-                            0
-                        }
-                    },
+                    selected: changes_shown && bottom.open,
+                    awaiting,
                 },
                 on_changes,
                 tools,
@@ -1659,6 +1858,10 @@ impl Render for Shell {
                 native.as_deref(),
                 cx,
             ));
+        let status_msg = {
+            let chrome = self.services.chrome.read(cx);
+            self.services.connection.read(cx).status_message(chrome, cx)
+        };
         v_flex()
             .id("shell")
             .key_context(KEY_CONTEXT)
@@ -1684,16 +1887,12 @@ impl Render for Shell {
             .size_full()
             .child(title_bar(
                 native.as_deref(),
-                update_button(self.state.read(cx).update_state()),
+                update_button(&update_state),
                 on_update,
                 cx,
             ))
             .child(body)
-            .child(status_bar(
-                self.state.read(cx).status_message(),
-                native.as_deref(),
-                cx,
-            ))
+            .child(status_bar(status_msg, native.as_deref(), cx))
             // Last, so it covers everything above.
             .when_some(self.annotator.clone(), |this, annotator| {
                 this.child(div().absolute().inset_0().occlude().child(annotator))

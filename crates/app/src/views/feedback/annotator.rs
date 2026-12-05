@@ -60,6 +60,7 @@ use crate::feedback::text::{
     ANNOTATOR_DISCARD_KEEP, ANNOTATOR_DISCARD_TITLE, COMMENT_HINT, COMMENT_TOO_LONG_TEXT,
     MAX_BOXES, PICTURE_UNREADABLE_TEXT, TOO_MANY_BOXES_TEXT,
 };
+use crate::shell_state::AppearanceState;
 use crate::theme_adapter::{region_paint, token_paint, Region};
 
 use super::{confirm, Confirmation};
@@ -159,7 +160,7 @@ pub struct Annotator {
     badge_focus: Vec<FocusHandle>,
     /// The picture's area as last painted: pointer events convert through it.
     area: Rc<Cell<Option<Bounds<Pixels>>>>,
-    native: Option<Rc<NativeTheme>>,
+    appearance: Entity<AppearanceState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -168,6 +169,7 @@ impl Annotator {
     /// is decoded off the UI thread ([`Feedback::load_image`]).
     pub fn new(
         feedback: Entity<Feedback>,
+        appearance: Entity<AppearanceState>,
         id: AttachmentId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -199,6 +201,7 @@ impl Annotator {
         let subscriptions = vec![
             // The title counts the draft's screenshots.
             cx.observe(&feedback, |_, _, cx| cx.notify()),
+            cx.observe(&appearance, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &text,
                 window,
@@ -228,7 +231,7 @@ impl Annotator {
             closing: false,
             badge_focus: Vec::new(),
             area: Rc::default(),
-            native: None,
+            appearance,
             _subscriptions: subscriptions,
         }
     }
@@ -256,19 +259,6 @@ impl Annotator {
         if let Some(image) = self.image.take() {
             // `Some(window)`: the window being updated is skipped otherwise.
             cx.drop_image(image, Some(window));
-        }
-    }
-
-    /// The theme to paint with (the shell's, given on every frame).
-    pub(crate) fn set_theme(&mut self, native: Option<Rc<NativeTheme>>, cx: &mut Context<Self>) {
-        let same = match (&self.native, &native) {
-            (Some(held), Some(given)) => Rc::ptr_eq(held, given),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.native = native;
-            cx.notify();
         }
     }
 
@@ -884,7 +874,8 @@ impl Focusable for Annotator {
 
 impl Render for Annotator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paint = Paint::new(self.native.as_deref(), cx);
+        let native = self.appearance.read(cx).native_theme();
+        let paint = Paint::new(native.as_deref(), cx);
         let area = image_area(window.viewport_size());
         let badges = self.boxes.len();
         self.badge_focus.truncate(badges);
