@@ -833,7 +833,7 @@ impl Store {
         let row =
             sqlx::query("SELECT enabled, settings_json FROM plugin_config WHERE plugin_id = ?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.state.reader())
                 .await?;
         row.map(|r| {
             Ok(PluginConfig {
@@ -856,7 +856,7 @@ impl Store {
         .bind(id)
         .bind(i64::from(cfg.enabled))
         .bind(serde_json::to_string(&cfg.settings).map_err(corrupt)?)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
@@ -870,7 +870,7 @@ impl Store {
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn reset_plugin_state(&self, id: &str, cfg: &PluginConfig) -> Result<(), StoreError> {
         let settings = serde_json::to_string(&cfg.settings).map_err(corrupt)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         sqlx::query(
             "INSERT INTO plugin_config (plugin_id, enabled, settings_json) VALUES (?, ?, ?) \
              ON CONFLICT (plugin_id) DO UPDATE SET enabled = excluded.enabled, \
@@ -898,7 +898,7 @@ impl Store {
         let row = sqlx::query("SELECT * FROM resource_sync WHERE plugin_id = ? AND resource = ?")
             .bind(id)
             .bind(resource)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.map(|r| {
             Ok(SyncState {
@@ -948,7 +948,7 @@ impl Store {
         .bind(i64::from(s.failures))
         .bind(s.listing_id.as_deref())
         .bind(i64::from(s.listing_from_start))
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
@@ -987,7 +987,7 @@ impl Store {
         let prepared = prepare_upserts(&page.upserts, decl)?;
         let synced_at = ts(at);
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         let upserted = apply_upserts(&mut tx, id, resource, run_id, &synced_at, prepared).await?;
         let removed =
             delete_with_children(&mut tx, id, resource, page.deletes.clone(), manifest).await?;
@@ -1030,7 +1030,7 @@ impl Store {
         at: DateTime<Utc>,
         manifest: &Manifest,
     ) -> Result<Applied, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         let unseen: Vec<String> = sqlx::query_scalar(
             "SELECT item_id FROM resource_items WHERE plugin_id = ? AND resource = ? AND run_id <> ?",
         )
@@ -1063,7 +1063,7 @@ impl Store {
         // sorts after the first batch's "".
         let mut after = String::new();
         loop {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = self.state.begin_write().await?;
             let rows = sqlx::query(
                 "SELECT item_id, title, url, source_updated_at, version, fields_json \
                  FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id > ? \
@@ -1118,7 +1118,7 @@ impl Store {
         .bind(resource)
         .bind(ts(now))
         .bind(fingerprint)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
@@ -1130,7 +1130,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn delete_resource(&self, id: &str, resource: &str) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         let n = sqlx::query("DELETE FROM resource_items WHERE plugin_id = ? AND resource = ?")
             .bind(id)
             .bind(resource)
@@ -1278,7 +1278,7 @@ impl Store {
             .push(by.page_compared())
             .push(order)
             .push(" NULLS LAST, p.item_id");
-        let rows = sql.build().persistent(false).fetch_all(&self.pool).await?;
+        let rows = sql.build().persistent(false).fetch_all(self.state.reader()).await?;
 
         let page = &rows[..rows.len().min(limit as usize)];
         let next = match page.last() {
@@ -1323,7 +1323,7 @@ impl Store {
         .bind(id)
         .bind(resource)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.state.reader())
         .await?;
         row.as_ref().map(resource_item_from_row).transpose()
     }
@@ -1351,7 +1351,7 @@ impl Store {
         .bind(resource)
         .bind(field)
         .bind(i64::from(limit) + 1)
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         let more = rows.len() > limit as usize;
         let values = rows
@@ -1371,7 +1371,7 @@ impl Store {
         )
         .bind(id)
         .bind(resource)
-        .fetch_one(&self.pool)
+        .fetch_one(self.state.reader())
         .await?;
         u64::try_from(n).map_err(corrupt)
     }
@@ -1387,7 +1387,7 @@ impl Store {
              UNION SELECT resource FROM resource_sync WHERE plugin_id = ?1 ORDER BY resource",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?)
     }
 }

@@ -117,7 +117,7 @@ impl Store {
         .bind(stored_count(u.cache_creation_tokens))
         .bind(stored_count(u.cache_read_tokens))
         .bind(u.cost_usd)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         self.usage_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -130,7 +130,7 @@ impl Store {
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
     pub async fn run_usage_rows(&self) -> Result<Vec<RunUsageRow>, StoreError> {
         let rows = sqlx::query("SELECT * FROM run_usage ORDER BY ended_at, id")
-            .fetch_all(&self.pool)
+            .fetch_all(self.state.reader())
             .await?;
         rows.iter().map(run_usage_from_row).collect()
     }
@@ -157,7 +157,7 @@ impl Store {
         )
         .bind(ts(from))
         .bind(ts(to))
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         let mut sum = TurnUsage::default();
         for r in &rows {
@@ -195,7 +195,7 @@ impl Store {
     pub async fn prune_run_usage_before(&self, cutoff: DateTime<Utc>) -> Result<u64, StoreError> {
         let deleted = sqlx::query("DELETE FROM run_usage WHERE ended_at < ?")
             .bind(ts(cutoff))
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?
             .rows_affected();
         if deleted > 0 {
@@ -221,7 +221,7 @@ impl Store {
         .bind(reading.utilization)
         .bind(reading.resets_at.map(ts))
         .bind(ts(reading.seen_at))
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
@@ -233,7 +233,7 @@ impl Store {
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
     pub async fn plan_windows(&self) -> Result<Vec<PlanWindow>, StoreError> {
         let rows = sqlx::query("SELECT * FROM plan_windows ORDER BY seen_at, rowid")
-            .fetch_all(&self.pool)
+            .fetch_all(self.state.reader())
             .await?;
         rows.iter().map(plan_window_from_row).collect()
     }
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!((sum.runs, sum.input_tokens), (3, u64::MAX));
 
         sqlx::query("UPDATE run_usage SET output_tokens = -1")
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert!(matches!(

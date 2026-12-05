@@ -124,10 +124,116 @@ where
     s.parse().map_err(corrupt)
 }
 
+static STATE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+#[derive(Clone)]
+pub(super) struct DbPools {
+    /// Serialized writer connection (`max_connections = 1`).
+    writer: SqlitePool,
+    /// Concurrent read-only WAL connections (`max_connections = 4` on disk;
+    /// aliases `writer` for `:memory:` databases).
+    reader: SqlitePool,
+    /// True when opened with `sqlite::memory:` (`reader` aliases `writer`).
+    in_memory: bool,
+}
+
+impl DbPools {
+    async fn open(path: &Path, migrator: &sqlx::migrate::Migrator) -> Result<DbPools, StoreError> {
+        let path_before = path.to_path_buf();
+        tokio::task::spawn_blocking(move || restrict_db_files(&path_before))
+            .await
+            .map_err(std::io::Error::other)??;
+        let writer_opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-32000")
+            .pragma("mmap_size", "134217728")
+            .pragma("wal_autocheckpoint", "1000")
+            .optimize_on_close(true, Some(400));
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(writer_opts)
+            .await?;
+        migrator.run(&writer).await?;
+
+        let reader_opts = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .create_if_missing(false)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("query_only", "ON")
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16000")
+            .pragma("mmap_size", "134217728");
+        let reader = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(reader_opts)
+            .await?;
+
+        // The -wal and -shm files exist now; tighten any left by an older build.
+        let path_after = path.to_path_buf();
+        tokio::task::spawn_blocking(move || restrict_db_files(&path_after))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(DbPools {
+            writer,
+            reader,
+            in_memory: false,
+        })
+    }
+
+    async fn open_in_memory(migrator: &sqlx::migrate::Migrator) -> Result<DbPools, StoreError> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        migrator.run(&pool).await?;
+        Ok(DbPools {
+            reader: pool.clone(),
+            writer: pool,
+            in_memory: true,
+        })
+    }
+
+    pub(super) fn reader(&self) -> &SqlitePool {
+        &self.reader
+    }
+
+    pub(super) fn writer(&self) -> &SqlitePool {
+        &self.writer
+    }
+
+    pub(super) async fn begin_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, StoreError> {
+        Ok(self.writer.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    async fn close(&self) {
+        if !self.in_memory {
+            self.reader.close().await;
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.writer)
+                .await
+            {
+                tracing::warn!("WAL checkpoint on store close failed: {e}");
+            }
+        }
+        self.writer.close().await;
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
-    in_memory: bool,
+    pub(super) state: DbPools,
     unreadable_origins: intents::UnreadableOrigins,
     unreadable_runs: action_runs::UnreadableRuns,
     usage_generation: Arc<AtomicU64>,
@@ -147,47 +253,20 @@ impl Store {
     /// restricted, [`StoreError::Sqlx`] if opening the pool fails, or
     /// [`StoreError::Migrate`] if running migrations fails.
     pub async fn open(path: &Path) -> Result<Store, StoreError> {
-        let path_before = path.to_path_buf();
-        tokio::task::spawn_blocking(move || restrict_db_files(&path_before))
-            .await
-            .map_err(std::io::Error::other)??;
-        let opts = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5))
-            .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-32000")
-            .pragma("mmap_size", "134217728")
-            .pragma("wal_autocheckpoint", "1000")
-            .optimize_on_close(true, Some(400));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(opts)
-            .await?;
-        let store = Self::migrated(pool, false).await?;
-        // The -wal and -shm files exist now; tighten any left by an older build.
-        let path_after = path.to_path_buf();
-        tokio::task::spawn_blocking(move || restrict_db_files(&path_after))
-            .await
-            .map_err(std::io::Error::other)??;
-        Ok(store)
+        let state = DbPools::open(path, &STATE_MIGRATIONS).await?;
+        Ok(Store {
+            state,
+            unreadable_origins: intents::UnreadableOrigins::default(),
+            unreadable_runs: action_runs::UnreadableRuns::default(),
+            usage_generation: Arc::new(AtomicU64::new(0)),
+        })
     }
 
-    /// Checkpoints the WAL (truncating `-wal` when on disk) and closes the
-    /// SQLite pool cleanly, triggering `optimize_on_close`.
+    /// Closes reader connections, checkpoints the WAL (truncating `-wal` when
+    /// on disk), and closes writer connections cleanly, triggering
+    /// `optimize_on_close`.
     pub async fn close(&self) {
-        if !self.in_memory {
-            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                .execute(&self.pool)
-                .await
-            {
-                tracing::warn!("WAL checkpoint on store close failed: {e}");
-            }
-        }
-        self.pool.close().await;
+        self.state.close().await;
     }
 
     /// Opens a private in-memory database (single connection, so it is not shared).
@@ -197,19 +276,9 @@ impl Store {
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Migrate`] if opening or
     /// migrating the database fails.
     pub async fn open_in_memory() -> Result<Store, StoreError> {
-        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await?;
-        Self::migrated(pool, true).await
-    }
-
-    async fn migrated(pool: SqlitePool, in_memory: bool) -> Result<Store, StoreError> {
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        let state = DbPools::open_in_memory(&STATE_MIGRATIONS).await?;
         Ok(Store {
-            pool,
-            in_memory,
+            state,
             unreadable_origins: intents::UnreadableOrigins::default(),
             unreadable_runs: action_runs::UnreadableRuns::default(),
             usage_generation: Arc::new(AtomicU64::new(0)),
@@ -684,41 +753,62 @@ pub(super) mod tests {
         let store = Store::open(&db).await.unwrap();
         store.insert_repo(&repo("/repos/tuned")).await.unwrap();
 
-        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(journal_mode, "wal");
+        for (pool, expected_cache, expected_query_only) in [
+            (store.state.writer(), -32000_i64, 0_i64),
+            (store.state.reader(), -16000_i64, 1_i64),
+        ] {
+            let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(journal_mode, "wal");
 
-        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(synchronous, 1);
+            let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(synchronous, 1);
 
-        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(temp_store, 2);
+            let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(temp_store, 2);
 
-        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(cache_size, -32000);
+            let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(cache_size, expected_cache);
+
+            let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(mmap_size, 134_217_728);
+
+            let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(query_only, expected_query_only);
+        }
 
         let wal_autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
-            .fetch_one(&store.pool)
+            .fetch_one(store.state.writer())
             .await
             .unwrap();
         assert_eq!(wal_autocheckpoint, 1000);
 
-        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
-            .fetch_one(&store.pool)
+        let write_err = sqlx::query("DELETE FROM repos")
+            .execute(store.state.reader())
             .await
-            .unwrap();
-        assert_eq!(mmap_size, 134_217_728);
+            .unwrap_err();
+        assert!(
+            write_err.to_string().to_lowercase().contains("readonly")
+                || write_err.to_string().to_lowercase().contains("read-only"),
+            "unexpected reader write error: {write_err}"
+        );
 
         let wal = {
             let mut name = db.as_os_str().to_owned();
@@ -732,5 +822,99 @@ pub(super) mod tests {
         if wal.exists() {
             assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_and_readers_have_zero_busy_errors() {
+        use smithagents_core::agent::Role;
+        use smithagents_plugin_protocol::{Item as PluginItem, Manifest, SortDir, SyncPage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("stress.db");
+        let store = Store::open(&db).await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0);
+        let manifest = Manifest::parse(
+            "id = \"stress\"\nname = \"Stress\"\nversion = \"0.1.0\"\ncontract = 1\n\
+             host = \"in-process\"\n[[resources]]\nkind = \"issue\"\nlabel = \"Issues\"\n\
+             interval_secs = 60\n",
+        )
+        .unwrap();
+        let decl = manifest.resource("issue").unwrap().clone();
+
+        let mut writers = Vec::new();
+        for w in 0..8usize {
+            let s = store.clone();
+            let m = manifest.clone();
+            writers.push(tokio::spawn(async move {
+                for step in 0..10usize {
+                    let page = SyncPage {
+                        upserts: vec![PluginItem {
+                            id: format!("w{w}-{step}"),
+                            title: format!("Item {w} {step}"),
+                            url: None,
+                            updated_at: Some(Utc::now()),
+                            version: Some("1".into()),
+                            fields: serde_json::json!({}),
+                        }],
+                        deletes: vec![],
+                        next_cursor: None,
+                        done: true,
+                        snapshot_complete: true,
+                    };
+                    s.apply_page("stress", "issue", "r1", &page, Utc::now(), None, false, &m)
+                        .await
+                        .unwrap();
+                    s.append_message(a.id, Role::User, &format!("msg-{w}-{step}"))
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for _ in 0..8usize {
+            let s = store.clone();
+            let d = decl.clone();
+            readers.push(tokio::spawn(async move {
+                let mut max_read = Duration::ZERO;
+                for _ in 0..20usize {
+                    let t0 = std::time::Instant::now();
+                    let _ = s
+                        .list_items(
+                            "stress",
+                            &d,
+                            &ItemsQuery {
+                                limit: 25,
+                                after: None,
+                                q: None,
+                                sort: ("updated_at", SortDir::Desc),
+                                filter: None,
+                                parent: None,
+                            },
+                            Utc::now(),
+                        )
+                        .await
+                        .unwrap();
+                    let _ = s.list_messages(a.id, 0, 50).await.unwrap();
+                    max_read = max_read.max(t0.elapsed());
+                }
+                max_read
+            }));
+        }
+
+        for h in writers {
+            h.await.unwrap();
+        }
+        let mut worst_read = Duration::ZERO;
+        for h in readers {
+            worst_read = worst_read.max(h.await.unwrap());
+        }
+        assert!(
+            worst_read < Duration::from_secs(2),
+            "reader latency unexpectedly high under write load: {worst_read:?}"
+        );
+        assert_eq!(store.count_items("stress", "issue").await.unwrap(), 80);
+        assert_eq!(store.list_messages(a.id, 0, 100).await.unwrap().len(), 80);
+        store.close().await;
     }
 }

@@ -72,7 +72,7 @@ impl Store {
         .bind(s.issue_url.as_deref())
         .bind(ts(s.created_at))
         .bind(ts(s.updated_at))
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(d) if d.is_unique_violation() => {
@@ -89,7 +89,7 @@ impl Store {
     pub async fn get_submission(&self, id: SubmissionId) -> Result<Option<Submission>, StoreError> {
         let row = sqlx::query("SELECT * FROM feedback_submissions WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.as_ref().map(submission_from_row).transpose()
     }
@@ -110,7 +110,7 @@ impl Store {
         .bind(s.issue_url.as_deref())
         .bind(ts(s.updated_at))
         .bind(s.id.to_string())
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }

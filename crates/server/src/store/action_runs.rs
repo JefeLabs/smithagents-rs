@@ -137,7 +137,7 @@ impl Store {
             .iter()
             .map(Columns::of)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO action_runs (id, batch_id, plugin_id, action, resource, target, \
@@ -176,7 +176,7 @@ impl Store {
     /// stored run is left as it was.
     pub async fn save_action_run(&self, run: &RunRecord) -> Result<(), StoreError> {
         let row = Columns::of(run)?;
-        update(&self.pool, row).await
+        update(self.state.writer(), row).await
     }
 
     /// Replaces the stored runs, all of them or none: one transaction, each
@@ -191,7 +191,7 @@ impl Store {
             .iter()
             .map(Columns::of)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         for row in rows {
             // On an error the transaction is rolled back as it drops.
             update(&mut *tx, row).await?;
@@ -209,7 +209,7 @@ impl Store {
     pub async fn action_run(&self, id: ActionRunId) -> Result<Option<RunRecord>, StoreError> {
         let row = sqlx::query("SELECT id, run_json FROM action_runs WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         Ok(row
             .as_ref()
@@ -238,7 +238,7 @@ impl Store {
             Some(id) => {
                 let row = sqlx::query("SELECT proposed_at, id FROM action_runs WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.state.reader())
                     .await?;
                 let Some(row) = row else {
                     return Ok(None);
@@ -263,7 +263,7 @@ impl Store {
             let rows = listing(filter, after.as_ref(), wanted)
                 .build()
                 .persistent(false)
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?;
             read += rows.len();
             for row in &rows {
@@ -293,7 +293,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, run_json FROM action_runs WHERE open = 1 ORDER BY proposed_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows
             .iter()
@@ -316,7 +316,7 @@ impl Store {
              AND awaits_decision = 1 ORDER BY proposed_at, id",
         )
         .bind(ts(by))
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows.iter().filter_map(id_of).collect())
     }
@@ -332,7 +332,7 @@ impl Store {
         )
         .bind(RunState::Running.name())
         .bind(RunState::Proposed.name())
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows.iter().filter_map(id_of).collect())
     }
@@ -850,7 +850,7 @@ mod tests {
             "SELECT state, awaits_decision, open, target FROM action_runs WHERE id = ?",
         )
         .bind(id.to_string())
-        .fetch_one(&store.pool)
+        .fetch_one(store.state.reader())
         .await
         .unwrap();
         (
@@ -1394,7 +1394,7 @@ mod tests {
         assert!(!runs[4].run.is_open());
         sqlx::query("UPDATE action_runs SET open = 1 WHERE id = ?")
             .bind(runs[4].run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(
@@ -1452,7 +1452,7 @@ mod tests {
         .bind(ts(when))
         .bind(ts(when))
         .bind(run_json)
-        .execute(&store.pool)
+        .execute(store.state.writer())
         .await
         .unwrap();
     }
@@ -1639,12 +1639,12 @@ mod tests {
         .bind(ts(at(3)))
         .bind(ts(at(3)))
         .bind(serde_json::to_string(&hidden).unwrap())
-        .execute(&store.pool)
+        .execute(store.state.writer())
         .await
         .unwrap();
         let kind: String = sqlx::query("SELECT typeof(id) FROM action_runs WHERE proposed_at = ?")
             .bind(ts(at(3)))
-            .fetch_one(&store.pool)
+            .fetch_one(store.state.reader())
             .await
             .unwrap()
             .get(0);
@@ -1676,7 +1676,7 @@ mod tests {
         sqlx::query("UPDATE action_runs SET proposed_at = ? WHERE id = ?")
             .bind(ts(at(4)).into_bytes())
             .bind(late.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         let captured = Captured::default();
@@ -1996,7 +1996,7 @@ mod tests {
     ) -> Vec<String> {
         listing_as("EXPLAIN QUERY PLAN SELECT", filter, after, 50)
             .build()
-            .fetch_all(&store.pool)
+            .fetch_all(store.state.reader())
             .await
             .unwrap()
             .iter()
@@ -2088,7 +2088,7 @@ mod tests {
         ] {
             let steps: Vec<String> =
                 sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                    .fetch_all(&store.pool)
+                    .fetch_all(store.state.reader())
                     .await
                     .unwrap()
                     .iter()
@@ -2191,7 +2191,7 @@ mod tests {
         // A row whose id is no id is left out, as an unreadable row is.
         sqlx::query("UPDATE action_runs SET id = 'not-an-id' WHERE id = ?")
             .bind(old.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(
@@ -2218,7 +2218,7 @@ mod tests {
         sqlx::query("UPDATE action_runs SET run_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&past).unwrap())
             .bind(over.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(store.action_run(over.run.id).await.unwrap(), None);

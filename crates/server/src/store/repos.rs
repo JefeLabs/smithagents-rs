@@ -45,7 +45,7 @@ impl Store {
         .bind(repo.path.to_string_lossy().into_owned())
         .bind(source_control_json(repo.source_control.as_ref())?)
         .bind(ts(repo.created_at))
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await;
         match res {
             Ok(_) => Ok(()),
@@ -73,7 +73,7 @@ impl Store {
         sqlx::query("UPDATE repos SET source_control = ? WHERE id = ?")
             .bind(source_control_json(to)?)
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(())
     }
@@ -84,7 +84,7 @@ impl Store {
     pub async fn get_repo(&self, id: RepoId) -> Result<Option<Repo>, StoreError> {
         let row = sqlx::query("SELECT * FROM repos WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.as_ref().map(repo_from_row).transpose()
     }
@@ -94,7 +94,7 @@ impl Store {
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
     pub async fn list_repos(&self) -> Result<Vec<Repo>, StoreError> {
         let rows = sqlx::query("SELECT * FROM repos ORDER BY created_at, id")
-            .fetch_all(&self.pool)
+            .fetch_all(self.state.reader())
             .await?;
         rows.iter().map(repo_from_row).collect()
     }
@@ -105,7 +105,7 @@ impl Store {
     pub async fn repo_by_path(&self, path: &Path) -> Result<Option<Repo>, StoreError> {
         let row = sqlx::query("SELECT * FROM repos WHERE path = ?")
             .bind(path.to_string_lossy().into_owned())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.as_ref().map(repo_from_row).transpose()
     }
@@ -118,7 +118,7 @@ impl Store {
     pub async fn plain_repo_ids(&self) -> Result<HashSet<RepoId>, StoreError> {
         let ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM repos WHERE source_control IS NULL")
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?;
         ids.iter().map(|id| parse_id(id)).collect()
     }
@@ -139,7 +139,7 @@ impl Store {
                AND i.state = 'sent' \
                AND a.closed_at IS NULL",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         ids.iter().map(|id| parse_id(id)).collect()
     }
@@ -157,7 +157,7 @@ impl Store {
         } else {
             "DELETE FROM repos WHERE id = 'not an id'"
         };
-        sqlx::query(sql).execute(&self.pool).await.unwrap();
+        sqlx::query(sql).execute(self.state.writer()).await.unwrap();
     }
 }
 
