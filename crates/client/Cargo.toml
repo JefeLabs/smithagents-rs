@@ -9,14 +9,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+smithagents-ssh-options = { path = "../ssh-options" }
 smithagents-core = { path = "../core" }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["gzip", "zstd"] }
 # Default features only: `connect` + `handshake`, no TLS.
 tokio-tungstenite.workspace = true
 tokio.workspace = true
 futures.workspace = true
+fs2.workspace = true
+hmac.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 # Comparing a remote daemon's version with this app's.
 semver.workspace = true
@@ -36,6 +42,7 @@ tar.workspace = true
 rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
+smithagents-plugin-host = { path = "../plugin-host" }
 tempfile.workspace = true
 chrono.workspace = true
 smithagents-plugins-tool = { path = "../../tools/plugins" }
@@ -49,3 +56,5 @@ rustls = { workspace = true, features = ["tls12"] }
 tracing-subscriber.workspace = true
 # The events stream's silence limit, on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+flate2 = "1.1.11"
+zstd = "0.14.5"

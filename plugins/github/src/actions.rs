@@ -20,8 +20,8 @@
 //! that read `failed` after its write was done would invite a second one.
 
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::text::hidden;
-use smithagents_plugin_protocol::{
+use smithagents_plugin_sdk::text::hidden;
+use smithagents_plugin_sdk::{
     ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpResponse, PluginError,
 };
 
@@ -174,16 +174,15 @@ pub fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, Plugi
 fn plan_comment(req: &ActionRequest) -> Result<ActionPlan, PluginError> {
     let target = Target::of(req, &["issue", "pull_request"])?;
     let body = opt_str(&req.inputs, "body").ok_or_else(|| no_input("body"))?;
-    Ok(ActionPlan {
-        summary: format!("Comment on #{} in {}", target.number, target.repo()),
-        details: vec![POSTED_AS.into()],
-        requests: vec![http::write(
+    Ok(ActionPlan::new(
+        format!("Comment on #{} in {}", target.number, target.repo()),
+        vec![http::write(
             HttpMethod::Post,
             format!("{}/comments", target.issue_url()),
             &json!({ "body": body }),
         )],
-        source_version: None,
-    })
+    )
+    .with_details(vec![POSTED_AS.into()]))
 }
 
 /// The issue read, then one `PATCH` of its state, the state read its
@@ -221,12 +220,12 @@ fn plan_set_state(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan,
         State::Completed => format!("Close #{n} in {repo} as completed"),
         State::NotPlanned => format!("Close #{n} in {repo} as not planned"),
     };
-    Ok(ActionPlan {
+    Ok(ActionPlan::new(
         summary,
-        details: vec![now(n, &version)],
-        requests: vec![http::write(HttpMethod::Patch, url, &asked.body())],
-        source_version: Some(version),
-    })
+        vec![http::write(HttpMethod::Patch, url, &asked.body())],
+    )
+    .with_details(vec![now(n, &version)])
+    .with_source_version(Some(version)))
 }
 
 /// The detail of a `set_state` plan: the state of issue `n` as it was read,
@@ -318,11 +317,9 @@ pub fn complete(
             None,
         ),
     };
-    Ok(ActionOutcome {
-        message,
-        url,
-        sync: vec![target.resource.to_owned()],
-    })
+    Ok(ActionOutcome::new(message)
+        .with_url(url)
+        .with_sync(vec![target.resource.to_owned()]))
 }
 
 fn unknown_action(action: &str) -> PluginError {
@@ -361,11 +358,9 @@ fn message(body: &[u8]) -> Option<String> {
 fn link(body: &[u8]) -> Option<String> {
     let object = object(body)?;
     let raw = checked_url(object.get("html_url")?.as_str()?)?;
-    let parsed = url::Url::parse(&raw).ok()?;
-    let github = parsed.scheme() == "https"
-        && parsed.host_str() == Some("github.com")
-        && parsed.port().is_none()
-        && parsed.username().is_empty()
-        && parsed.password().is_none();
+    let after = raw.get(8..)?;
+    let is_https = raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://");
+    let authority = after.split(['/', '?', '#']).next()?;
+    let github = is_https && authority.eq_ignore_ascii_case("github.com");
     github.then_some(raw)
 }

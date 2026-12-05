@@ -26,7 +26,7 @@ args = ["plugin", "sync", "effort", ["--cursor", "{cursor}"], ["--settings", "{s
 "#;
 
 fn binding() -> ResourceCommand {
-    Manifest::parse(BASE).unwrap().resources[0]
+    Manifest::parse(BASE).unwrap().resources()[0]
         .command
         .clone()
         .unwrap()
@@ -79,10 +79,10 @@ fn an_action_with_no_command() -> String {
 #[test]
 fn a_command_plugin_parses_with_its_binding() {
     let m = Manifest::parse(BASE).unwrap();
-    assert_eq!(m.host, HostMode::Command);
-    assert_eq!(m.host.to_string(), "command");
-    assert_eq!(m.entry, None);
-    let c = m.resources[0].command.as_ref().unwrap();
+    assert_eq!(m.host(), HostMode::Command);
+    assert_eq!(m.host().to_string(), "command");
+    assert_eq!(m.entry(), None);
+    let c = m.resources()[0].command.as_ref().unwrap();
     assert_eq!((c.name.as_str(), c.timeout_secs), ("work", 60));
 }
 
@@ -159,7 +159,7 @@ fn a_placeholder_with_no_value_is_refused_never_dropped_with_its_group() {
     // ...and as a bare word.
     let bare = Manifest::parse(&with_args(r#"["x", "{settings}"]"#))
         .unwrap()
-        .resources[0]
+        .resources()[0]
         .command
         .clone()
         .unwrap();
@@ -243,9 +243,15 @@ fn a_wrong_declaration_is_refused_with_its_rule() {
     for secs in [1, 60, 300] {
         assert!(Manifest::parse(&with_timeout(secs)).is_ok());
     }
-    // An unknown key of the table is refused as every table's is.
+    // An unknown key of the table is tolerated by forward-compat parse (with note) and refused by parse_strict.
+    let extra = format!("{BASE}\nretries = 3\n");
+    let m = Manifest::parse(&extra).unwrap();
+    assert!(m
+        .notes()
+        .iter()
+        .any(|n| matches!(n, ManifestNote::UnknownField { .. })));
     assert!(matches!(
-        Manifest::parse(&format!("{BASE}\nretries = 3\n")),
-        Err(ManifestError::Toml { .. })
+        Manifest::parse_strict(&extra),
+        Err(ManifestError::UnknownField { .. })
     ));
 }

@@ -189,7 +189,10 @@ async fn the_token_is_in_no_ssh_argument_and_no_log_line() {
     assert!(has("-N"), "no forward");
     let commands = calls
         .iter()
-        .filter(|call| call.last().is_some_and(|c| c.starts_with("sh -c ")))
+        .filter(|call| {
+            call.last()
+                .is_some_and(|c| c.starts_with("sh -s -- ") || c.starts_with("sh -c "))
+        })
         .count();
     assert!(
         commands >= 3,

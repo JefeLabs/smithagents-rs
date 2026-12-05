@@ -683,7 +683,7 @@ fn the_status_bar_and_the_update_chip_paint_their_tokens_in_both_themes(cx: &mut
                 cx,
             )
         });
-        let native = set.native(&theme).unwrap();
+        let native = set.native(&theme).unwrap().unwrap();
         let (bar, chip) = bar_and_chip_colors(cx, window);
         assert_eq!(bar, token_background(&native, "card-2"), "{theme}: bar");
         // A primary pill, so it reads as a control on the card-2 bar.

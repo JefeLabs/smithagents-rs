@@ -151,7 +151,7 @@ async fn a_body_that_is_neither_shape_of_the_answer_is_an_error() {
             .await
             .expect("the client answers");
         assert!(
-            matches!(read, Err(ClientError::Http(_))),
+            matches!(read, Err(ClientError::Decode { .. })),
             "{body}: {read:?}"
         );
     }

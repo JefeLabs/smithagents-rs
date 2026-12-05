@@ -258,6 +258,10 @@ fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
             "-o",
             "ServerAliveCountMax=3",
             "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPersist=no",
+            "-o",
             "ClearAllForwardings=yes",
             "-p",
             "2222",
@@ -278,6 +282,10 @@ fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPersist=no",
             "-o",
             "ClearAllForwardings=yes",
             "--",
@@ -466,14 +474,14 @@ async fn ssh_failures_say_what_ssh_said() {
             last_line: "Host key verification failed.".into()
         }
     );
-    assert!(err.host_key_failure() && err.retried() && !err.permission_failure());
+    assert!(err.host_key_failure() && !err.retried() && !err.permission_failure());
 
     s.fake
         .fail(255, "dev@build.example: Permission denied (publickey).");
     let err = within("the call", s.ssh.run(&script("true"), &[], secs(20)))
         .await
         .unwrap_err();
-    assert!(err.permission_failure() && err.retried() && !err.host_key_failure());
+    assert!(err.permission_failure() && !err.retried() && !err.host_key_failure());
 
     s.fake.fail(
         255,
@@ -707,7 +715,7 @@ async fn the_route_comes_from_ssh_g() {
 
 /// What `Ssh::run_with_input` passes before the destination, in order: a
 /// command's options, then the copy's own.
-const INPUT_OPTIONS: [&str; 13] = [
+const INPUT_OPTIONS: [&str; 17] = [
     "-T",
     "-o",
     "BatchMode=yes",
@@ -717,6 +725,10 @@ const INPUT_OPTIONS: [&str; 13] = [
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPersist=no",
     "-o",
     "ClearAllForwardings=yes",
     "-o",
@@ -956,7 +968,7 @@ async fn echo_server() -> u16 {
 }
 
 /// What the runner's forward passes before its `-L`, in order.
-const FORWARD_OPTIONS: [&str; 18] = [
+const FORWARD_OPTIONS: [&str; 20] = [
     "-T",
     "-o",
     "BatchMode=yes",
@@ -966,13 +978,15 @@ const FORWARD_OPTIONS: [&str; 18] = [
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPersist=no",
     "-N",
     "-o",
     "ExitOnForwardFailure=yes",
     "-o",
     "StreamLocalBindMask=0177",
-    "-o",
-    "ControlMaster=no",
     "-o",
     "ControlPath=none",
 ];
@@ -1082,9 +1096,8 @@ async fn a_forward_carries_a_private_socket_to_a_loopback_port_and_ends_with_its
     );
 
     let pid = s.fake.pid(0).expect("fake-ssh wrote its pid");
-    drop(forward);
-    // Its ssh was killed first, then its socket and folder removed (a killed
-    // ssh never removes its socket).
+    forward.close().await;
+    // Its ssh was killed and reaped first, then its socket and folder removed.
     assert!(!dir.exists(), "the forward's folder is left");
     assert_gone(pid, "the forward's ssh").await;
 }
@@ -1121,7 +1134,12 @@ async fn a_forward_dropped_before_it_is_ready_leaves_nothing_behind() {
     let dir = socket_of(&s.fake.calls()[0]).parent().unwrap().to_owned();
     assert!(dir.exists());
     drop(forward);
-    assert!(!dir.exists(), "the forward's folder is left");
+    within("the forward's folder cleanup", async {
+        while dir.exists() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
     assert_gone(pid, "the forward's ssh").await;
 }
 
@@ -1223,5 +1241,75 @@ fn fake_ssh_keeps_to_its_contract() {
     assert!(
         stderr.starts_with("fake-ssh: ") && stderr.contains("BatchMode=yes"),
         "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn multiline_host_key_stderr_still_classifies_as_non_retryable() {
+    let s = setup();
+    s.fake.fail(
+        255,
+        "Host key verification failed.\n\
+         Please contact your system administrator.\n\
+         Connection closed by 192.0.2.1 port 22",
+    );
+    let err = within("the call", s.ssh.run(&script("true"), &[], secs(20)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::SshFailed {
+            last_line: "Host key verification failed.".into()
+        }
+    );
+    assert!(err.host_key_failure());
+    assert!(!err.retried());
+}
+
+#[tokio::test]
+async fn run_stdin_script_delivers_multiline_script_with_single_quotes() {
+    let s = setup();
+    let multi = Script::stdin("x='hello \\ world!'\nprintf '%s|%s\\n' \"$x\" \"$1\"\n");
+    let out = within(
+        "stdin script",
+        s.ssh.run_stdin_script(
+            &multi,
+            &words(&["arg with spaces & $(echo nope)"]),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, 0);
+    assert_eq!(
+        out.stdout,
+        "hello \\ world!|arg with spaces & $(echo nope)\n"
+    );
+}
+
+#[tokio::test]
+async fn call_with_input_propagates_non_broken_pipe_input_error() {
+    let s = setup();
+    let err = within(
+        "failing input callback",
+        s.ssh.run_with_input(
+            &script("true"),
+            &[],
+            |_w| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "tar boom",
+                ))
+            },
+            &|_| {},
+            secs(20),
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, RemoteError::BadAnswer(msg) if msg.contains("tar boom")),
+        "{err:?}"
     );
 }

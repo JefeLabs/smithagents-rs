@@ -14,6 +14,7 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use crate::action_runs::{ActionRunsModel, NewsKind, RunNews};
 use crate::intent_vm::age_text;
 use crate::model::ShellModel;
+use crate::plugins_model::PluginsModel;
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
 
 /// The label of the rail's button for the runs.
@@ -219,7 +220,15 @@ impl RunRowVm {
 
 /// The rows of the runs the model holds, newest proposal first.
 pub fn run_rows(model: &ShellModel, now: DateTime<Utc>) -> Vec<RunRowVm> {
-    let runs = model.action_runs();
+    run_rows_for(model.action_runs(), model.plugins(), now)
+}
+
+/// The rows of `runs` using `plugins` for plugin display names.
+pub fn run_rows_for(
+    runs: &ActionRunsModel,
+    plugins: &PluginsModel,
+    now: DateTime<Utc>,
+) -> Vec<RunRowVm> {
     runs.runs()
         .iter()
         .map(|run| {
@@ -239,7 +248,7 @@ pub fn run_rows(model: &ShellModel, now: DateTime<Utc>) -> Vec<RunRowVm> {
                 status: RunStatus::of(run),
                 action: action_label(run),
                 record: record_text(run),
-                plugin: plugin_name(model.plugins(), &run.plugin_id),
+                plugin: plugin_name(plugins, &run.plugin_id),
                 age: age_text(run.proposed_at, now),
                 says: said(run).unwrap_or_default(),
                 open_label: if approvable {

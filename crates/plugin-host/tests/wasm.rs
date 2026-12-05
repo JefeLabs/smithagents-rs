@@ -23,7 +23,7 @@ fn component(id: &str) -> PathBuf {
     let dir = pack_fixtures_once().dir.join(id);
     let manifest = std::fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&manifest).unwrap();
-    dir.join(manifest.entry.unwrap())
+    dir.join(manifest.entry().unwrap())
 }
 
 async fn load(engine: &WasmEngine, limits: WasmLimits) -> WasmRuntime {
@@ -37,11 +37,7 @@ async fn call(
     resource: &str,
     settings: Value,
 ) -> Result<SyncPage, CallError> {
-    let req = SyncRequest {
-        resource: resource.into(),
-        cursor: None,
-        settings,
-    };
+    let req = SyncRequest::new(resource, None, settings);
     runtime
         .sync(fixture_services().begin_call(CallPurpose::Sync), req)
         .await
@@ -226,7 +222,8 @@ async fn ten_concurrent_calls_on_one_runtime_all_succeed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cached_component_loads_again() {
     let cache = tempfile::tempdir().unwrap();
-    let engine = WasmEngine::new(Some(cache.path())).unwrap();
+    let cache_dir = cache.path().join("wasm");
+    let engine = WasmEngine::new(Some(&cache_dir)).unwrap();
     load(&engine, WasmLimits::default()).await;
     let again = load(&engine, WasmLimits::default()).await;
     let page = call(&again, "items", json!({})).await.unwrap();
@@ -274,24 +271,17 @@ async fn a_component_loaded_for_contract_1_carries_out_no_actions() {
         message: NO_ACTIONS.into(),
     };
     // `checked-note` would read the server first: nothing is called.
-    let req = ActionRequest {
-        action: "checked-note".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({ "url": server.url("/ok") }),
-    };
+    let req = ActionRequest::new(
+        "checked-note",
+        json!({}),
+        json!({ "url": server.url("/ok") }),
+    );
     let plan_call = fixture_services().begin_call(CallPurpose::Plan);
     assert_eq!(
         runtime.plan_action(plan_call, req.clone()).await,
         Err(no_actions.clone())
     );
-    let plan = ActionPlan {
-        summary: "Add a note".into(),
-        details: Vec::new(),
-        requests: Vec::new(),
-        source_version: None,
-    };
+    let plan = ActionPlan::new("Add a note", Vec::new());
     let complete_call = fixture_services().begin_call(CallPurpose::Complete);
     assert_eq!(
         runtime
@@ -303,4 +293,193 @@ async fn a_component_loaded_for_contract_1_carries_out_no_actions() {
     // And it still syncs `items` as the conformance suite checks.
     let page = call(&runtime, "items", json!({})).await.unwrap();
     assert_eq!(page.upserts.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_on_inflight_http_and_trap_leave_wasm_runtime_reusable() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let limits = WasmLimits {
+        call_timeout: Duration::from_millis(150),
+        ..WasmLimits::default()
+    };
+    let runtime = load(&engine, limits).await;
+
+    let started = Instant::now();
+    let res = call(&runtime, "http", json!({ "url": server.url("/slow") })).await;
+    assert_eq!(res, Err(CallError::Timeout));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timed-out HTTP call waited too long: {:?}",
+        started.elapsed()
+    );
+
+    let page = call(&runtime, "items", json!({})).await.unwrap();
+    assert_eq!(page.upserts.len(), 2);
+
+    assert!(matches!(
+        call(&runtime, "panic", json!({})).await,
+        Err(CallError::Crashed { .. })
+    ));
+
+    let page = call(&runtime, "items", json!({})).await.unwrap();
+    assert_eq!(page.upserts.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_dir_rejects_symlinks_lax_perms_and_unsafe_ancestors() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    let file_path = tmp.path().join("not-a-dir");
+    std::fs::write(&file_path, b"x").unwrap();
+    assert!(matches!(
+        WasmEngine::new(Some(&file_path)),
+        Err(LoadError::Refused { .. })
+    ));
+
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = tmp.path().join("link");
+    symlink(&real, &link).unwrap();
+    assert!(matches!(
+        WasmEngine::new(Some(&link)),
+        Err(LoadError::Refused { .. })
+    ));
+
+    let sym_sub = link.join("nested");
+    assert!(matches!(
+        WasmEngine::new(Some(&sym_sub)),
+        Err(LoadError::Refused { .. })
+    ));
+
+    let lax = tmp.path().join("lax");
+    std::fs::create_dir(&lax).unwrap();
+    std::fs::set_permissions(&lax, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        WasmEngine::new(Some(&lax)),
+        Err(LoadError::Refused { .. })
+    ));
+
+    let unsafe_parent = tmp.path().join("world-writable");
+    std::fs::create_dir(&unsafe_parent).unwrap();
+    std::fs::set_permissions(&unsafe_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        WasmEngine::new(Some(&unsafe_parent.join("cache"))),
+        Err(LoadError::Refused { .. })
+    ));
+
+    // Fresh leaf inside safe 0o700 parent succeeds and is created 0o700.
+    let fresh = real.join("wasm-cache");
+    assert!(WasmEngine::new(Some(&fresh)).is_ok());
+    let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compile_bomb_component_is_refused_before_compilation() {
+    use wasm_encoder::{
+        CodeSection, Component, Function, FunctionSection, Module, ModuleSection, TypeSection,
+        ValType,
+    };
+
+    let engine = WasmEngine::new(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: core module declaring 25_001 types inside a component.
+    let mut types = TypeSection::new();
+    for _ in 0..25_001 {
+        types.ty().function([], []);
+    }
+    let mut m1 = Module::new();
+    m1.section(&types);
+    let mut c1 = Component::new();
+    c1.section(&ModuleSection(&m1));
+    let p1 = dir.path().join("many-types.wasm");
+    std::fs::write(&p1, c1.finish()).unwrap();
+    assert!(matches!(
+        WasmRuntime::load(&engine, &p1, WasmLimits::default()).await,
+        Err(LoadError::Refused { .. })
+    ));
+
+    // Case 2: function body declaring 10_001 locals inside a component.
+    let mut t2 = TypeSection::new();
+    t2.ty().function([], []);
+    let mut f2 = FunctionSection::new();
+    f2.function(0);
+    let mut code = CodeSection::new();
+    let mut func = Function::new([(10_001, ValType::I32)]);
+    func.instruction(&wasm_encoder::Instruction::End);
+    code.function(&func);
+    let mut m2 = Module::new();
+    m2.section(&t2);
+    m2.section(&f2);
+    m2.section(&code);
+    let mut c2 = Component::new();
+    c2.section(&ModuleSection(&m2));
+    let p2 = dir.path().join("many-locals.wasm");
+    std::fs::write(&p2, c2.finish()).unwrap();
+    assert!(matches!(
+        WasmRuntime::load(&engine, &p2, WasmLimits::default()).await,
+        Err(LoadError::Refused { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_component_passes_structural_precheck_and_loads() {
+    let engine = WasmEngine::new(None).unwrap();
+    let path = component("github");
+    WasmRuntime::load_with_actions(&engine, &path, WasmLimits::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_contract3_batch_and_sigv4_work_over_wasm() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let runtime =
+        WasmRuntime::load_with_actions(&engine, &component("fixture-wasm"), WasmLimits::default())
+            .await
+            .unwrap();
+    let svc = fixture_services();
+
+    let batch_page = runtime
+        .sync(
+            svc.begin_call(CallPurpose::Sync),
+            SyncRequest::new("batch", None, json!({ "url": server.url("/ok") })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_page.upserts[0].fields["statuses"],
+        json!([200, 200, 200])
+    );
+    assert!(server.last_headers().get("x-fixture-auth").is_some());
+
+    let sigv4_page = runtime
+        .sync(
+            svc.begin_call(CallPurpose::Sync),
+            SyncRequest::new("sigv4", None, json!({ "url": server.url("/ok") })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sigv4_page.upserts[0].fields["status"], json!(200));
+    let headers = server.last_headers();
+    let auth = headers.get("authorization").unwrap().to_str().unwrap();
+    assert!(auth.starts_with("AWS4-HMAC-SHA256 "), "{auth}");
+    assert!(headers.get("x-amz-date").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostcall_fuel_exhaustion_maps_to_limit_hostcall() {
+    let engine = WasmEngine::new(None).unwrap();
+    let runtime = load(&engine, WasmLimits::default()).await;
+    let err = call(&runtime, "hostcall-bomb", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err, limit("hostcall"));
 }

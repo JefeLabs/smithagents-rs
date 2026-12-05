@@ -1,50 +1,14 @@
-//! The Source repositories section: the daemon's repositories, and an "Add
-//! repository" form: which of the three the folder is ([`ADD_CHOICES`]: a
-//! folder with no source control, selected first, an existing git
-//! repository, or a new one), above a field for its path (typed, or chosen
-//! with the native folder picker; a new repository's folder is missing or
-//! empty).
-//!
-//! The path is one on the daemon's machine. For a runtime on another
-//! machine
-//! ([`ShellState::workspace_is_remote`](crate::shell_state::ShellState::workspace_is_remote))
-//! the field's label says so ([`repo_path_label`]: "Repository path on
-//! <name>"), and nothing here looks at this computer's folders for it: there
-//! is no "Browse…" (the native picker shows this computer's folders), and a
-//! path is never resolved on this computer's disk. `~` is the daemon's
-//! machine's home
-//! ([`ShellState::repo_path_home`](crate::shell_state::ShellState::repo_path_home)).
-//!
-//! The add flow: [`validate_repo_path_input_in`] with that home first (a
-//! refusal shows under the field and sends nothing; a URL says cloning is not
-//! supported yet), then `add_repo` with the choice through the commands seam.
-//! While it runs, the choice, the field and its buttons are disabled, so a
-//! second Enter or click sends nothing; it is given up after the shell's
-//! command timeout, or when the connection drops, with "The daemon did not
-//! answer". The daemon may still finish it: when a repository matching the path
-//! appears in the model afterwards, that line and the field clear as on
-//! success. On success the field clears; the repository itself arrives through
-//! the model (`Action::RepoAdded`, which also sets the "Repository added"
-//! status). On failure our sentence for the daemon's answer shows under the
-//! field and the typed text stays. The git choices are always offered: where
-//! git cannot run, the daemon's `git_not_installed` says so there.
-//!
-//! Each row says its source control ("Source control: None", or "Source
-//! control: Git, default branch main") and has the button that turns it on
-//! or off. Turning it off for the repository intents and feedback use asks
-//! first (Cancel is the default, as Enter); the others switch at once. One
-//! switch at a time; nothing is optimistic: the row changes when the daemon's
-//! answer reaches the model (`Action::RepoUpdated`). A refusal's sentence
-//! shows in the row, and a switch that gets no answer is given up as an add
-//! is.
+//! The Source repositories section: the daemon's repositories and the
+//! "Add repository" form.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -52,22 +16,27 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Role, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, Window,
+    div, App, AppContext as _, Context, ElementId, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window,
 };
-use smithagents_core::agent::Repo;
+use smithagents_core::agent::{AddSourceControl, Repo};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
 
-use super::appearance::{Choice, OptionVm};
-use super::{caption, Paint, SentAdd, SettingsPane};
-use crate::link::LinkError;
+use super::radio_group::{
+    caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
+};
+use crate::shell_state::{
+    AppearanceState, ConnectionEvent, ConnectionState, IntentsState, WorkspaceAgentsState,
+    WorkspaceMeta,
+};
 use crate::view_models::{
     repo_error_text, repo_matches_sent_path, repo_rows, validate_repo_path_input_in, RepoRowVm,
     ADD_CHOICES, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, NO_REPOS_TEXT,
 };
-use crate::views::answered;
+use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::workspace_vm::repo_path_label;
 
 /// Element id of the list of repositories.
@@ -93,81 +62,159 @@ pub const REPO_PATH_LABEL_ID: &str = "repo-path-label";
 pub const ADD_CHOICES_ID: &str = "repo-add-choices";
 pub const ADD_CHOICES_LABEL: &str = "Source control";
 
-/// The row button of a repository without source control, and of one with.
 const TURN_ON_LABEL: &str = "Turn on source control";
 const TURN_OFF_LABEL: &str = "Turn off source control";
-/// What turning it off for the repository intents and feedback use asks.
 const TURN_OFF_TITLE: &str = "Turn off source control?";
 const TURN_OFF_META_QUESTION: &str =
     "Intents and feedback use this repository. With source control off they can no longer use it. Turn it off?";
-/// Element ids of that question's title, text and buttons.
 pub const TURN_OFF_TITLE_ID: &str = "repo-turn-off-title";
 pub const TURN_OFF_DESCRIPTION_ID: &str = "repo-turn-off-description";
 pub const TURN_OFF_CANCEL_ID: &str = "repo-turn-off-cancel";
 pub const TURN_OFF_CONFIRM_ID: &str = "repo-turn-off-confirm";
 
-/// Element id of the line under the list that says why choosing the meta
-/// repository failed (a status).
 pub const REPO_META_ERROR_ID: &str = "repo-meta-error";
-/// What the tag on the meta repository's row says.
 pub const META_TAG: &str = "Intents and feedback";
-/// The button that makes a repository the meta repository.
 const USE_META_LABEL: &str = "Use for intents and feedback";
-
 pub(super) const PATH_PLACEHOLDER: &str = "/path/to/a/folder";
 
-/// Element id of a repository's row.
 pub fn repo_row_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-row-{id}").into())
 }
 
-/// Element id of the tag on the meta repository's row (a [`Tag`] reading
-/// [`META_TAG`]).
 pub fn repo_meta_tag_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-meta-{id}").into())
 }
 
-/// Element id of a row's "Use for intents and feedback" button.
 pub fn repo_use_meta_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-use-meta-{id}").into())
 }
 
-/// Element id of a row's source control line (a label).
 pub fn repo_source_control_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-source-control-{id}").into())
 }
 
-/// Element id of a row's "Turn on source control" or "Turn off source
-/// control" button.
 pub fn repo_switch_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-switch-{id}").into())
 }
 
-/// Element id of the line in a row that says why its switch failed (a
-/// status).
 pub fn repo_switch_error_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-switch-error-{id}").into())
 }
 
-impl SettingsPane {
-    /// Sends the choice of `id` as the meta repository. Nothing is
-    /// optimistic: the tag moves when the daemon's answer reaches the model
-    /// (`Action::FeedbackSettingsLoaded`). Does nothing while a choice is in
-    /// flight.
+struct SentAdd {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    known: HashSet<RepoId>,
+}
+
+pub(super) struct RepositoriesSection {
+    appearance: Entity<AppearanceState>,
+    agents: Entity<WorkspaceAgentsState>,
+    intents: Entity<IntentsState>,
+    connection: Entity<ConnectionState>,
+    meta: Entity<WorkspaceMeta>,
+    path_input: Entity<InputState>,
+    add_choice: AddSourceControl,
+    add_choice_focus: Vec<FocusHandle>,
+    path_error: Option<String>,
+    add_slot: CommandSlot<()>,
+    sent: Option<SentAdd>,
+    given_up: Option<SentAdd>,
+    browsing: Option<Task<()>>,
+    meta_slot: CommandSlot<RepoId>,
+    meta_error: Option<String>,
+    switch_slot: CommandSlot<RepoId>,
+    switch_error: Option<(RepoId, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RepositoriesSection {
+    pub(super) fn new(
+        appearance: Entity<AppearanceState>,
+        agents: Entity<WorkspaceAgentsState>,
+        intents: Entity<IntentsState>,
+        connection: Entity<ConnectionState>,
+        meta: Entity<WorkspaceMeta>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(PATH_PLACEHOLDER));
+        let mut add_choice_focus = Vec::new();
+        sync_focus_handles(&mut add_choice_focus, ADD_CHOICES.len(), cx);
+        let subscriptions = vec![
+            cx.observe(&appearance, |_, _, cx| cx.notify()),
+            cx.observe_in(&agents, window, |this, _, window, cx| {
+                this.notice_late_add(window, cx);
+                cx.notify();
+            }),
+            cx.observe(&intents, |_, _, cx| cx.notify()),
+            cx.observe(&meta, |_, _, cx| cx.notify()),
+            cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
+                if matches!(event, ConnectionEvent::Dropped) {
+                    let gave_up = this.add_slot.give_up()
+                        | this.meta_slot.give_up()
+                        | this.switch_slot.give_up();
+                    if gave_up {
+                        cx.notify();
+                    }
+                }
+            }),
+            cx.subscribe_in(
+                &path_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_repo(window, cx),
+                    InputEvent::Change => {
+                        if this.path_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
+        ];
+        Self {
+            appearance,
+            agents,
+            intents,
+            connection,
+            meta,
+            path_input,
+            add_choice: ADD_CHOICES[0].0,
+            add_choice_focus,
+            path_error: None,
+            add_slot: CommandSlot::new(),
+            sent: None,
+            given_up: None,
+            browsing: None,
+            meta_slot: CommandSlot::new(),
+            meta_error: None,
+            switch_slot: CommandSlot::new(),
+            switch_error: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn focus_path_input(&self, window: &mut Window, cx: &mut App) {
+        self.path_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn choose_meta_repo(&mut self, id: RepoId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.meta_command.is_some() {
+        if self.meta_slot.is_busy() {
             tracing::debug!("a meta repository change is already in flight");
             return;
         }
         let (command, timeout) = {
-            let state = self.state.read(cx);
+            let conn = self.connection.read(cx);
             (
-                state.feedback_commands().map(|commands| {
+                conn.feedback_commands().map(|commands| {
                     commands.set_feedback_settings(FeedbackSettings {
                         meta_repo_id: Some(id),
                     })
                 }),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let Some(command) = command else {
@@ -177,48 +224,42 @@ impl SettingsPane {
         };
         tracing::debug!(repo = %id, "choosing the meta repository");
         self.meta_error = None;
-        let timer = cx.background_executor().timer(timeout);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(command, timer).await;
-            let _ = this.update(cx, |this, cx| this.finish_meta_repo(answer, cx));
-        });
-        self.meta_command = Some((id, task));
-        cx.notify();
+        self.meta_slot.spawn_in(
+            |this| &mut this.meta_slot,
+            id,
+            timeout,
+            command,
+            window,
+            cx,
+            |this, _, outcome, _, cx| {
+                match outcome {
+                    CommandOutcome::Answered(stored) => {
+                        tracing::debug!(?stored, "feedback settings stored");
+                    }
+                    CommandOutcome::Error(e) => {
+                        tracing::warn!("cannot set the meta repository: {e}");
+                        this.meta_error = Some(repo_error_text(&e));
+                    }
+                    CommandOutcome::TimedOut => {
+                        tracing::warn!(
+                            "the daemon did not answer a meta repository change in time"
+                        );
+                        this.meta_error = Some(DAEMON_SILENT_TEXT.to_owned());
+                    }
+                    CommandOutcome::Disconnected => {
+                        tracing::warn!(
+                            "the connection dropped while a meta repository change waited"
+                        );
+                        this.meta_error = Some(DAEMON_SILENT_TEXT.to_owned());
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time. On success
-    /// the model already holds the stored settings (the link sent them).
-    fn finish_meta_repo(
-        &mut self,
-        answer: Option<Result<FeedbackSettings, LinkError>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.meta_command = None;
-        match answer {
-            None => {
-                tracing::warn!("the daemon did not answer a meta repository change in time");
-                self.meta_error = Some(DAEMON_SILENT_TEXT.to_owned());
-            }
-            Some(Ok(stored)) => tracing::debug!(?stored, "feedback settings stored"),
-            Some(Err(e)) => {
-                tracing::warn!("cannot set the meta repository: {e}");
-                self.meta_error = Some(repo_error_text(&e));
-            }
-        }
-        cx.notify();
-    }
-
-    /// Stops waiting for the change in flight (the connection dropped).
-    pub(super) fn give_up_meta_repo(&mut self) {
-        tracing::warn!("the connection dropped while a meta repository change waited");
-        self.meta_command = None;
-        self.meta_error = Some(DAEMON_SILENT_TEXT.to_owned());
-    }
-
-    /// The add form's choice `ix` of [`ADD_CHOICES`] is selected; nothing
-    /// while an add runs.
-    pub(super) fn choose_add_choice(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.adding.is_some() {
+    fn choose_add_choice(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.add_slot.is_busy() {
             return;
         }
         let Some((choice, _)) = ADD_CHOICES.get(ix) else {
@@ -229,20 +270,31 @@ impl SettingsPane {
         cx.notify();
     }
 
-    /// The row button of `id`: turning its source control off for the meta
-    /// repository asks first; anything else is sent at once. Nothing while
-    /// a switch is in flight.
+    fn step_add_choice(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = next_handle_index(
+            &self.add_choice_focus,
+            self.add_slot.is_busy(),
+            forward,
+            window,
+        ) else {
+            return;
+        };
+        tracing::debug!(choice = "AddSourceControl", next, "radio group arrow key");
+        self.add_choice_focus[next].focus(window, cx);
+        self.choose_add_choice(next, window, cx);
+    }
+
     fn ask_to_switch(&mut self, id: RepoId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.switching.is_some() {
+        if self.switch_slot.is_busy() {
             tracing::debug!("a source control switch is already in flight");
             return;
         }
-        let row = {
-            let model = self.state.read(cx).model();
-            repo_rows(model.repos(), model.feedback_settings())
-                .into_iter()
-                .find(|row| row.id == id)
-        };
+        let row = repo_rows(
+            self.agents.read(cx).repos(),
+            self.intents.read(cx).feedback_settings(),
+        )
+        .into_iter()
+        .find(|row| row.id == id);
         let Some(row) = row else {
             return;
         };
@@ -253,9 +305,6 @@ impl SettingsPane {
         }
     }
 
-    /// Sends the switch of `id`'s source control. Nothing is optimistic: the
-    /// row changes when the daemon's answer reaches the model
-    /// (`Action::RepoUpdated`, which the link sends).
     fn switch_source_control(
         &mut self,
         id: RepoId,
@@ -263,16 +312,15 @@ impl SettingsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.switching.is_some() {
+        if self.switch_slot.is_busy() {
             return;
         }
         let (command, timeout) = {
-            let state = self.state.read(cx);
+            let conn = self.connection.read(cx);
             (
-                state
-                    .agent_commands()
+                conn.agent_commands()
                     .map(|commands| commands.set_source_control(id, on)),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let Some(command) = command else {
@@ -282,55 +330,43 @@ impl SettingsPane {
         };
         tracing::debug!(repo = %id, on, "switching a repository's source control");
         self.switch_error = None;
-        let timer = cx.background_executor().timer(timeout);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(command, timer).await;
-            let _ = this.update(cx, |this, cx| this.finish_switch(id, answer, cx));
-        });
-        self.switching = Some((id, task));
-        cx.notify();
+        self.switch_slot.spawn_in(
+            |this| &mut this.switch_slot,
+            id,
+            timeout,
+            command,
+            window,
+            cx,
+            |this, id, outcome, _, cx| {
+                match outcome {
+                    CommandOutcome::Answered(repo) => {
+                        tracing::debug!(repo = %repo.id, plain = repo.is_plain(), "source control switched");
+                    }
+                    CommandOutcome::Error(e) => {
+                        tracing::warn!(repo = %id, "cannot switch the source control: {e}");
+                        this.switch_error = Some((id, repo_error_text(&e)));
+                    }
+                    CommandOutcome::TimedOut => {
+                        tracing::warn!(repo = %id, "the daemon did not answer a source control switch in time");
+                        this.switch_error = Some((id, DAEMON_SILENT_TEXT.to_owned()));
+                    }
+                    CommandOutcome::Disconnected => {
+                        tracing::warn!("the connection dropped while a source control switch waited");
+                        this.switch_error = Some((id, DAEMON_SILENT_TEXT.to_owned()));
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time.
-    fn finish_switch(
-        &mut self,
-        id: RepoId,
-        answer: Option<Result<Repo, LinkError>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.switching = None;
-        match answer {
-            None => {
-                tracing::warn!(repo = %id, "the daemon did not answer a source control switch in time");
-                self.switch_error = Some((id, DAEMON_SILENT_TEXT.to_owned()));
-            }
-            Some(Ok(repo)) => {
-                tracing::debug!(repo = %repo.id, plain = repo.is_plain(), "source control switched");
-            }
-            Some(Err(e)) => {
-                tracing::warn!(repo = %id, "cannot switch the source control: {e}");
-                self.switch_error = Some((id, repo_error_text(&e)));
-            }
-        }
-        cx.notify();
-    }
-
-    /// Stops waiting for the switch in flight (the connection dropped).
-    pub(super) fn give_up_switch(&mut self) {
-        tracing::warn!("the connection dropped while a source control switch waited");
-        if let Some((id, _)) = self.switching.take() {
-            self.switch_error = Some((id, DAEMON_SILENT_TEXT.to_owned()));
-        }
-    }
-
-    /// Validates the typed path and, if it is acceptable, sends the add.
-    pub(super) fn submit_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.adding.is_some() {
+    fn submit_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.add_slot.is_busy() {
             tracing::debug!("an add is already in flight");
             return;
         }
         let raw = self.path_input.read(cx).value();
-        let home = self.state.read(cx).repo_path_home();
+        let home = self.connection.read(cx).repo_path_home(cx);
         let path = match validate_repo_path_input_in(&raw, home.as_deref()) {
             Ok(path) => path,
             Err(text) => {
@@ -342,12 +378,11 @@ impl SettingsPane {
         };
         let choice = self.add_choice;
         let (add, timeout) = {
-            let state = self.state.read(cx);
+            let conn = self.connection.read(cx);
             (
-                state
-                    .agent_commands()
+                conn.agent_commands()
                     .map(|commands| commands.add_repo(&path, choice)),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let Some(add) = add else {
@@ -355,15 +390,13 @@ impl SettingsPane {
             cx.notify();
             return;
         };
-        // No path: one can hold a user's home, here or on another machine.
         tracing::debug!(?choice, "adding a repository");
         self.path_error = None;
         self.given_up = None;
         self.sent = Some(SentAdd {
             known: self
-                .state
+                .agents
                 .read(cx)
-                .model()
                 .repos()
                 .iter()
                 .map(|repo| repo.id)
@@ -371,36 +404,40 @@ impl SettingsPane {
             path,
             canonical: None,
         });
-        let timer = cx.background_executor().timer(timeout);
-        self.adding = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(add, timer).await;
-            let _ = this.update_in(cx, |this, window, cx| this.finish_add(answer, window, cx));
-        }));
-        cx.notify();
+        self.add_slot.spawn_in(
+            |this| &mut this.add_slot,
+            (),
+            timeout,
+            add,
+            window,
+            cx,
+            |this, (), outcome, window, cx| this.finish_add(outcome, window, cx),
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time.
     fn finish_add(
         &mut self,
-        answer: Option<Result<Repo, LinkError>>,
+        outcome: CommandOutcome<Repo>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match answer {
-            None => {
+        match outcome {
+            CommandOutcome::TimedOut => {
                 tracing::warn!("the daemon did not answer an add in time");
                 self.give_up_add(cx);
             }
-            Some(Ok(repo)) => {
-                self.adding = None;
+            CommandOutcome::Disconnected => {
+                tracing::warn!("the connection dropped while an add waited");
+                self.give_up_add(cx);
+            }
+            CommandOutcome::Answered(repo) => {
                 self.sent = None;
                 tracing::debug!(repo = %repo.id, "repository added");
                 self.path_error = None;
                 self.path_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
-            Some(Err(e)) => {
-                self.adding = None;
+            CommandOutcome::Error(e) => {
                 self.sent = None;
                 tracing::warn!("cannot add the repository: {e}");
                 self.path_error = Some(repo_error_text(&e));
@@ -409,14 +446,8 @@ impl SettingsPane {
         cx.notify();
     }
 
-    /// Stops waiting for the add in flight (timeout, connection drop) and
-    /// says so; its repository may still appear later
-    /// ([`SettingsPane::notice_late_add`]). The path is resolved on disk
-    /// for a runtime on this computer only: another machine's path says
-    /// nothing of this computer's folders.
-    pub(super) fn give_up_add(&mut self, cx: &App) {
-        let remote = self.state.read(cx).workspace_is_remote();
-        self.adding = None;
+    fn give_up_add(&mut self, cx: &App) {
+        let remote = self.meta.read(cx).workspace_is_remote();
         self.given_up = self.sent.take().map(|mut sent| {
             if !remote {
                 sent.canonical = std::fs::canonicalize(&sent.path).ok();
@@ -426,14 +457,11 @@ impl SettingsPane {
         self.path_error = Some(DAEMON_SILENT_TEXT.to_owned());
     }
 
-    /// A given-up add whose repository has now appeared (the daemon finished
-    /// it after all): the "did not answer" line goes, and the field clears if
-    /// it still holds that path.
-    pub(super) fn notice_late_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn notice_late_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(given_up) = &self.given_up else {
             return;
         };
-        let arrived = self.state.read(cx).model().repos().iter().any(|repo| {
+        let arrived = self.agents.read(cx).repos().iter().any(|repo| {
             !given_up.known.contains(&repo.id)
                 && repo_matches_sent_path(&given_up.path, given_up.canonical.as_deref(), &repo.path)
         });
@@ -445,7 +473,7 @@ impl SettingsPane {
             self.path_error = None;
         }
         let typed = self.path_input.read(cx).value();
-        let home = self.state.read(cx).repo_path_home();
+        let home = self.connection.read(cx).repo_path_home(cx);
         if validate_repo_path_input_in(&typed, home.as_deref())
             .ok()
             .as_ref()
@@ -455,16 +483,12 @@ impl SettingsPane {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.given_up = None;
-        cx.notify();
     }
 
-    /// Opens the native folder picker; the folder chosen fills the field
-    /// (it is not added until Add or Enter). Never for a runtime on
-    /// another machine: the picker shows this computer's folders.
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.adding.is_some()
+        if self.add_slot.is_busy()
             || self.browsing.is_some()
-            || self.state.read(cx).workspace_is_remote()
+            || self.meta.read(cx).workspace_is_remote()
         {
             return;
         }
@@ -485,7 +509,6 @@ impl SettingsPane {
                             this.fill_path(path, window, cx);
                         }
                     }
-                    // Cancelled, or the picker went away.
                     Ok(Ok(None)) | Err(_) => {}
                     Ok(Err(e)) => {
                         tracing::warn!("the folder picker failed: {e:#}");
@@ -506,27 +529,26 @@ impl SettingsPane {
             input.focus(window, cx);
         });
     }
+}
 
-    pub(super) fn repositories_content(
-        &self,
-        paint: &Paint,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let rows = {
-            let model = self.state.read(cx).model();
-            repo_rows(model.repos(), model.feedback_settings())
-        };
-        let adding = self.adding.is_some();
+impl Render for RepositoriesSection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paint = Paint::new(self.appearance.read(cx).native_theme(), cx);
+        let rows = repo_rows(
+            self.agents.read(cx).repos(),
+            self.intents.read(cx).feedback_settings(),
+        );
+        let adding = self.add_slot.is_busy();
         let (path_label, remote) = {
-            let state = self.state.read(cx);
+            let meta = self.meta.read(cx);
             (
-                repo_path_label(state.runtime_name(), state.workspace_is_remote()),
-                state.workspace_is_remote(),
+                repo_path_label(meta.runtime_name(), meta.workspace_is_remote()),
+                meta.workspace_is_remote(),
             )
         };
-        let choosing = self.meta_command.as_ref().map(|(id, _)| *id);
+        let choosing = self.meta_slot.key().copied();
         let switches = Switches {
-            busy: self.switching.as_ref().map(|(id, _)| *id),
+            busy: self.switch_slot.key().copied(),
             error: self.switch_error.clone(),
         };
         let choices = ADD_CHOICES
@@ -540,7 +562,6 @@ impl SettingsPane {
             .w_full()
             .gap_3()
             .child(if rows.is_empty() {
-                // A `Label` is in the accessibility tree; plain text is not.
                 Label::new(NO_REPOS_TEXT)
                     .id(REPOS_EMPTY_ID)
                     .text_xs()
@@ -556,7 +577,7 @@ impl SettingsPane {
                     .gap_2()
                     .children(
                         rows.into_iter()
-                            .map(|row| repo_row(row, choosing, &switches, paint, cx)),
+                            .map(|row| repo_row(row, choosing, &switches, &paint, cx)),
                     )
                     .into_any_element()
             })
@@ -576,8 +597,18 @@ impl SettingsPane {
                 v_flex()
                     .w_full()
                     .gap_1p5()
-                    .child(caption("Add repository", paint))
-                    .child(self.radio_group(Choice::AddSourceControl, choices, paint, cx))
+                    .child(caption("Add repository", &paint))
+                    .child(radio_group(
+                        ADD_CHOICES_ID,
+                        ADD_CHOICES_LABEL,
+                        choices,
+                        &self.add_choice_focus,
+                        adding,
+                        &paint,
+                        Self::choose_add_choice,
+                        Self::step_add_choice,
+                        cx,
+                    ))
                     .child(
                         Label::new(path_label.clone())
                             .id(REPO_PATH_LABEL_ID)
@@ -592,8 +623,6 @@ impl SettingsPane {
                             .disabled(adding),
                     )
                     .when_some(self.path_error.clone(), |this, text| {
-                        // The input has no way to point at its error, so the
-                        // line is a status that announces itself.
                         this.child(
                             div()
                                 .id(REPO_PATH_ERROR_ID)
@@ -640,23 +669,17 @@ impl SettingsPane {
     }
 }
 
-/// The source control switch as the rows draw it: the repository whose
-/// switch is in flight, and the last failed one with its sentence.
 struct Switches {
     busy: Option<RepoId>,
     error: Option<(RepoId, String)>,
 }
 
-/// A repository: its name over its full path and its source control, with
-/// the meta tag or the button that makes it the meta repository, the button
-/// that turns its source control on or off, and why that last failed.
-/// `choosing` is the repository whose meta choice is in flight.
 fn repo_row(
     row: RepoRowVm,
     choosing: Option<RepoId>,
     switches: &Switches,
     paint: &Paint,
-    cx: &Context<SettingsPane>,
+    cx: &Context<RepositoriesSection>,
 ) -> impl IntoElement {
     let id = row.id;
     let switch_error = switches
@@ -752,20 +775,19 @@ fn repo_row(
         })
 }
 
-/// Asks before turning off the source control of the repository intents
-/// and feedback use ([`TURN_OFF_META_QUESTION`]), with Cancel (focused, and
-/// what Enter does) and a "Turn off source control" button, the only way to
-/// go ahead.
-fn confirm_turn_off(pane: WeakEntity<SettingsPane>, id: RepoId, window: &mut Window, cx: &mut App) {
+fn confirm_turn_off(
+    section: WeakEntity<RepositoriesSection>,
+    id: RepoId,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let cancel_focus = cx.focus_handle();
-    // The builder runs again whenever the dialog layer rebuilds; focus only
-    // on the first run, so a rebuild never steals the focus back.
     let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
+    crate::views::overlay::open_alert_dialog(window, cx, move |alert, window, cx| {
         if first_build.replace(false) {
             cancel_focus.focus(window, cx);
         }
-        let pane = pane.clone();
+        let section = section.clone();
         alert
             .title(
                 Label::new(TURN_OFF_TITLE)
@@ -777,8 +799,6 @@ fn confirm_turn_off(pane: WeakEntity<SettingsPane>, id: RepoId, window: &mut Win
                     .id(TURN_OFF_DESCRIPTION_ID)
                     .text_color(cx.theme().muted_foreground),
             )
-            // Enter dispatches the dialog's `Confirm`, which runs this: here it
-            // dismisses, like Cancel. Returning `true` closes the dialog.
             .on_ok(|_, _, _| true)
             .footer(
                 DialogFooter::new()
@@ -794,8 +814,8 @@ fn confirm_turn_off(pane: WeakEntity<SettingsPane>, id: RepoId, window: &mut Win
                             .label(TURN_OFF_LABEL)
                             .danger()
                             .on_click(move |_, window, cx| {
-                                let _ = pane.update(cx, |pane, cx| {
-                                    pane.switch_source_control(id, false, window, cx)
+                                let _ = section.update(cx, |section, cx| {
+                                    section.switch_source_control(id, false, window, cx)
                                 });
                                 window.close_dialog(cx);
                             }),

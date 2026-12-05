@@ -64,8 +64,8 @@ fn the_typed_fixture_is_what_the_plan_says() {
             "repository"
         ]
     );
-    assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
-    assert!(matches!(&m.notes[0], ManifestNote::UnknownRole { field, .. } if field == "plain"));
+    assert_eq!(m.notes().len(), 1, "{:?}", m.notes());
+    assert!(matches!(&m.notes()[0], ManifestNote::UnknownRole { field, .. } if field == "plain"));
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn each_field_type_takes_its_own_condition() {
     assert!(matches!(
         got["updated_at"],
         Condition::Time {
-            older_than: Some(Span { secs: 259_200 }),
+            older_than: Some(Span { secs: 259_200, .. }),
             ..
         }
     ));
@@ -161,7 +161,7 @@ fn ranges_and_times_take_any_of_their_bounds() {
             after: None,
             before: Some(Utc.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).unwrap()),
             older_than: None,
-            newer_than: Some(Span { secs: 3600 })
+            newer_than: Some(Span::from_secs(3600))
         }
     );
     assert!(matches!(
@@ -172,8 +172,11 @@ fn ranges_and_times_take_any_of_their_bounds() {
         Condition::Time {
             after: Some(_),
             before: Some(_),
-            older_than: Some(Span { secs: 86_400 }),
-            newer_than: Some(Span { secs: 1_209_600 })
+            older_than: Some(Span { secs: 86_400, .. }),
+            newer_than: Some(Span {
+                secs: 1_209_600,
+                ..
+            })
         }
     ));
 }
@@ -450,10 +453,10 @@ fn canonical_text_ignores_the_order_and_repeats_of_values() {
 
 #[test]
 fn spans() {
-    assert_eq!(Span::parse("90m"), Some(Span { secs: 5400 }));
-    assert_eq!(Span::parse("2w"), Some(Span { secs: 1_209_600 }));
-    assert_eq!(Span::parse("1h"), Some(Span { secs: 3600 }));
-    assert_eq!(Span::parse("9999d"), Some(Span { secs: 863_913_600 }));
+    assert_eq!(Span::parse("90m"), Some(Span::from_secs(5400)));
+    assert_eq!(Span::parse("2w"), Some(Span::from_secs(1_209_600)));
+    assert_eq!(Span::parse("1h"), Some(Span::from_secs(3600)));
+    assert_eq!(Span::parse("9999d"), Some(Span::from_secs(863_913_600)));
     for bad in [
         "0d", "3", "d", "1.5h", "10000d", " 3d", "3d ", "", "03d", "3D", "3s", "-3d", "3dd", "٣d",
     ] {
@@ -463,16 +466,11 @@ fn spans() {
 
 #[test]
 fn the_longest_span_of_each_unit_parses() {
-    assert_eq!(Span::parse("9999m"), Some(Span { secs: 599_940 }));
-    assert_eq!(Span::parse("9999h"), Some(Span { secs: 35_996_400 }));
-    assert_eq!(Span::parse("9999d"), Some(Span { secs: 863_913_600 }));
+    assert_eq!(Span::parse("9999m"), Some(Span::from_secs(599_940)));
+    assert_eq!(Span::parse("9999h"), Some(Span::from_secs(35_996_400)));
+    assert_eq!(Span::parse("9999d"), Some(Span::from_secs(863_913_600)));
     // More seconds than a u32 holds.
-    assert_eq!(
-        Span::parse("9999w"),
-        Some(Span {
-            secs: 6_047_395_200
-        })
-    );
+    assert_eq!(Span::parse("9999w"), Some(Span::from_secs(6_047_395_200)));
 }
 
 #[test]

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 /// `token: "<redacted>"` (see [`DaemonToken`]) and hides the fingerprint
 /// (see [`Fingerprint`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DaemonInfo {
     pub pid: u32,
     pub port: u16,
@@ -25,6 +26,7 @@ pub struct DaemonInfo {
 /// Where a daemon started with `--listen` serves HTTPS: the port it really
 /// bound and the fingerprint of the certificate it made at its start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TlsEndpoint {
     pub port: u16,
     pub fingerprint: Fingerprint,
@@ -39,6 +41,8 @@ pub struct TlsEndpoint {
 /// error or a panic message cannot carry it by accident. The only way to its
 /// text is [`Fingerprint::as_str`]. In the lockfile it is the plain string.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "String"))]
 #[serde(try_from = "String", into = "String")]
 pub struct Fingerprint(String);
 
@@ -121,6 +125,8 @@ impl From<Fingerprint> for String {
 /// `==` is not constant-time: it is for a client telling its own tokens
 /// apart. The daemon checks a request's token with a constant-time compare.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "String"))]
 #[serde(transparent)]
 pub struct DaemonToken(String);
 
@@ -162,20 +168,29 @@ impl From<&str> for DaemonToken {
 pub struct DaemonVersion {
     pub version: String,
     pub protocol: u32,
+    pub schema_hash: Option<String>,
 }
 
 impl DaemonVersion {
-    /// [`crate::VERSION`] and [`crate::PROTOCOL`].
+    /// [`crate::VERSION`], [`crate::PROTOCOL`], and [`crate::WIRE_SCHEMA_HASH`].
     pub fn this_build() -> Self {
         Self {
             version: crate::VERSION.to_owned(),
             protocol: crate::PROTOCOL,
+            schema_hash: Some(crate::WIRE_SCHEMA_HASH.to_owned()),
         }
     }
 
-    /// `smithagentsd <version> protocol <n>`
+    /// `smithagentsd <version> protocol <n> schema <hash>` (or without `schema <hash>`
+    /// when `schema_hash` is `None`).
     pub fn line(&self) -> String {
-        format!("smithagentsd {} protocol {}", self.version, self.protocol)
+        match &self.schema_hash {
+            Some(hash) => format!(
+                "smithagentsd {} protocol {} schema {}",
+                self.version, self.protocol, hash
+            ),
+            None => format!("smithagentsd {} protocol {}", self.version, self.protocol),
+        }
     }
 
     /// The line `--version` prints, with or without its line break, else
@@ -185,22 +200,34 @@ impl DaemonVersion {
     pub fn parse_line(text: &str) -> Option<Self> {
         let line = text.trim_end_matches(['\n', '\r']);
         let mut words = line.split(' ');
-        let (Some("smithagentsd"), Some(version), Some("protocol"), Some(protocol), None) = (
-            words.next(),
-            words.next(),
-            words.next(),
-            words.next(),
-            words.next(),
-        ) else {
+        let (Some("smithagentsd"), Some(version), Some("protocol"), Some(protocol)) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
             return None;
         };
         if !Self::is_version(version) || !protocol.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
+        let protocol = protocol.parse().ok()?;
+        let schema_hash = match (words.next(), words.next(), words.next()) {
+            (None, None, None) => None,
+            (Some("schema"), Some(hash), None) if Self::is_schema_hash(hash) => {
+                Some(hash.to_owned())
+            }
+            _ => return None,
+        };
         Some(Self {
             version: version.to_owned(),
-            protocol: protocol.parse().ok()?,
+            protocol,
+            schema_hash,
         })
+    }
+
+    /// Whether `text` can be a daemon's wire schema hash: 1 to
+    /// [`MAX_VERSION_CHARS`] ASCII alphanumeric characters.
+    pub fn is_schema_hash(text: &str) -> bool {
+        (1..=MAX_VERSION_CHARS).contains(&text.len())
+            && text.bytes().all(|b| b.is_ascii_alphanumeric())
     }
 
     /// Whether `text` can be a daemon's version: 1 to [`MAX_VERSION_CHARS`]
@@ -235,6 +262,7 @@ pub const LISTEN_IN_USE: &str = "address in use";
 /// The home names a user: it goes only to a client that holds the token,
 /// and is never logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostInfo {
     pub os: String,
     pub arch: String,
@@ -275,6 +303,75 @@ pub fn lockfile_path(home: &Path) -> PathBuf {
     home.join("run").join("daemon.json")
 }
 
+/// `GET /v1/health`.
+///
+/// Fields added after the first version are defaulted when absent, so the
+/// answer of a daemon of another version still decodes and is reported as a
+/// version mismatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Health {
+    pub version: String,
+    /// The wire protocol the daemon speaks (`smithagents_core::PROTOCOL` of
+    /// its build); 0 from a daemon built before it reported one.
+    #[serde(default)]
+    pub protocol: u32,
+    /// Truncated SHA-256 of the wire schema (`smithagents_core::WIRE_SCHEMA_HASH`);
+    /// `None` from a daemon built before schema hashes were reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_hash: Option<String>,
+    pub pid: u32,
+    /// Identifies this daemon process. It changes when the daemon restarts,
+    /// and with it the event sequence: seqs seen before are then void.
+    #[serde(default)]
+    pub instance_id: String,
+    /// Seq of the latest event this daemon published (0 before the first).
+    #[serde(default)]
+    pub latest_seq: u64,
+    pub running_agents: usize,
+    pub ws_clients: usize,
+    /// Whether the daemon could run git the last time something asked for
+    /// git (adding or switching a repository); `None` until then, since the
+    /// daemon runs no git before it is asked to.
+    #[serde(default)]
+    pub git: Option<bool>,
+    /// The machine the daemon runs on; `None` from a daemon built before it
+    /// said so. Its `user_home` is a path on that machine.
+    #[serde(default)]
+    pub host: Option<HostInfo>,
+}
+
+/// JSON error `{ "error": <code>, "message": <text> }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+}
+
+/// Query parameters for `GET /v1/identify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IdentifyQuery {
+    pub nonce: String,
+}
+
+/// Response of `GET /v1/identify?nonce=<32-hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IdentifyResponse {
+    pub pid: u32,
+    pub hmac: String,
+}
+
+/// Query parameters for `GET /v1/events`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EventsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
 /// Reads the lockfile; `Ok(None)` when it does not exist.
 pub fn read_lockfile(home: &Path) -> io::Result<Option<DaemonInfo>> {
     match std::fs::read_to_string(lockfile_path(home)) {
@@ -295,6 +392,7 @@ mod tests {
         let v = DaemonVersion {
             version: "0.1.0".into(),
             protocol: 2,
+            schema_hash: None,
         };
         assert_eq!(v.line(), "smithagentsd 0.1.0 protocol 2");
         assert_eq!(
@@ -302,6 +400,21 @@ mod tests {
             Some(v.clone())
         );
         assert_eq!(DaemonVersion::parse_line(&v.line()), Some(v));
+
+        let with_schema = DaemonVersion {
+            version: "0.1.0".into(),
+            protocol: 9,
+            schema_hash: Some("0123456789abcdef".into()),
+        };
+        assert_eq!(
+            with_schema.line(),
+            "smithagentsd 0.1.0 protocol 9 schema 0123456789abcdef"
+        );
+        assert_eq!(
+            DaemonVersion::parse_line(&with_schema.line()),
+            Some(with_schema)
+        );
+
         for bad in [
             "",
             "smithagentsd 0.1.0",
@@ -310,6 +423,9 @@ mod tests {
             "smithagentsd 0.1.0 protocol x",
             "smithagentsd 0.1.0 protocol +2",
             "smithagentsd 0.1.0 protocol 2 more",
+            "smithagentsd 0.1.0 protocol 2 schema",
+            "smithagentsd 0.1.0 protocol 2 schema bad_hash",
+            "smithagentsd 0.1.0 protocol 2 schema abc extra",
             "smithagentsd 0.1.0 protocol 2\nmore",
             "usage: smithagentsd [--home <dir>]",
         ] {
@@ -334,7 +450,8 @@ mod tests {
                 DaemonVersion::parse_line(&format!("smithagentsd {good} protocol 5")),
                 Some(DaemonVersion {
                     version: good.to_owned(),
-                    protocol: 5
+                    protocol: 5,
+                    schema_hash: None,
                 })
             );
         }

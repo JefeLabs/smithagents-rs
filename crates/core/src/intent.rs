@@ -11,6 +11,7 @@ use crate::limits::Limits;
 use crate::plugin::RecordRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntentKind {
     NewFeature,
@@ -49,6 +50,7 @@ impl IntentKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntentState {
     Draft,
@@ -60,6 +62,7 @@ pub enum IntentState {
 
 /// Where a draft is in the polish pipeline. `Failed.pass` is the pass to re-run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Phase {
     Polishing { pass: u8 },
@@ -69,6 +72,7 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SeedSource {
     Chat {
@@ -81,6 +85,7 @@ pub enum SeedSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Seed {
     pub source: SeedSource,
     pub text: String,
@@ -90,12 +95,14 @@ pub struct Seed {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Unanswered,
@@ -104,6 +111,7 @@ pub enum Answer {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Question {
     pub id: QuestionId,
     pub text: String,
@@ -112,6 +120,7 @@ pub struct Question {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
     Pending,
@@ -120,6 +129,7 @@ pub enum ItemStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Item {
     pub id: ItemId,
     pub text: String,
@@ -133,6 +143,7 @@ pub struct Item {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Content {
     pub title: String,
     pub kind: IntentKind,
@@ -146,6 +157,7 @@ pub struct Content {
 
 /// `(accepted-or-answered, total)` per section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Counters {
     pub questions: (u32, u32),
     pub preconditions: (u32, u32),
@@ -203,6 +215,7 @@ impl Content {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Intent {
     pub id: IntentId,
     pub repo_id: RepoId,
@@ -212,10 +225,30 @@ pub struct Intent {
     pub seed: Seed,
     pub content: Content,
     pub agent_id: Option<AgentId>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub created_at: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub updated_at: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub queued_at: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub sent_at: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub resolved_at: Option<DateTime<Utc>>,
     /// Set by the queue when a start attempt fails, cleared on success.
     pub last_start_error: Option<String>,
@@ -234,6 +267,7 @@ pub struct Intent {
 /// What an intent was made from. Wire: `{"feedback": {…}}` or
 /// `{"record": {"plugin_id", "resource", "id"}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntentOrigin {
     /// A feedback submission: its files are on a branch of the intent's
@@ -284,6 +318,7 @@ impl Intent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum VersionAuthor {
     Seed,
@@ -293,11 +328,16 @@ pub enum VersionAuthor {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IntentVersion {
     pub intent_id: IntentId,
     pub version: u32,
     pub author: VersionAuthor,
     pub content: Content,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub at: DateTime<Utc>,
 }
 
@@ -337,13 +377,54 @@ pub fn slugify(title: &str) -> String {
 
 /// Filter for listing intents.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IntentFilter {
     pub state: Option<IntentState>,
     pub repo_id: Option<RepoId>,
 }
 
+/// Query parameters for `GET /v1/intents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListIntentsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Body of `POST /v1/intents/{id}/items/{iid}/edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EditItemRequest {
+    pub text: String,
+}
+
+/// Body of `PUT /v1/intents/{id}/program`: the member must be present, a
+/// program word or `null` (the runtime's default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetIntentProgramRequest {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub program: Option<AgentProgram>,
+}
+
+/// Body of `POST /v1/intents/{id}/pull-request` and
+/// `POST /v1/intents/{id}/implementation`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IdeaActionRequest {
+    #[serde(default)]
+    pub public_acknowledged: bool,
+}
+
 /// What to seed a new intent from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SeedInput {
     Chat {
@@ -355,6 +436,7 @@ pub enum SeedInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateIntentRequest {
     pub repo_id: Option<RepoId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +448,7 @@ pub struct CreateIntentRequest {
 /// plugin's ticket record. The daemon reads the seed from the record it
 /// stores, so the request carries only the record's address.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecordIntentRequest {
     pub record: RecordRef,
     /// Used when no source repository is the record's own.
@@ -375,6 +458,7 @@ pub struct RecordIntentRequest {
 
 /// Partial update of an intent's content; `None` fields are left alone.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Patch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -388,12 +472,15 @@ pub struct Patch {
 
 /// Answer to a question. Wire: `{"option_id":".."}` or `{"skip":true}`.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "AnswerWire"))]
 pub enum AnswerInput {
     Option(String),
     Skip,
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum AnswerWire {
     Option { option_id: String },
@@ -425,6 +512,7 @@ impl<'de> Deserialize<'de> for AnswerInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAction {
     Accept,
@@ -433,6 +521,7 @@ pub enum ReviewAction {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentDefaults {
     pub queue_limit: Option<u32>,
     /// A record without `limits` (stored before they existed, or sent
@@ -450,6 +539,7 @@ pub struct AgentDefaults {
 
 /// The model and effort of each agent program, in the agent defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramSettings {
     #[serde(default)]
     pub claude_code: ProgramDefaults,
@@ -472,6 +562,7 @@ impl ProgramSettings {
 
 /// One program's model and effort.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramDefaults {
     /// None: the provider's `default_model` when its manifest has one, else the program's own.
     #[serde(default)]

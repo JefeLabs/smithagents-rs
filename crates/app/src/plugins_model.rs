@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use smithagents_core::plugin::{PluginStatus, ResourceStatus, ToolInfo};
 
 /// The plugins and the tools of one daemon, as the model has them.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PluginsModel {
     /// Every plugin's status, as the last load gave it with the events since
     /// merged in; `None` before a load, and after one that failed.

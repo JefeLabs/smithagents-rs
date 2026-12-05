@@ -28,12 +28,12 @@ use gpui_kit::{
 use smithagents_core::ids::ActionRunId;
 
 use crate::action_runs_vm::{
-    changes_of_text, review_all_label, run_rows, RunRowVm, CHANGES_LABEL, NO_RUNS_TEXT,
+    changes_of_text, review_all_label, run_rows_for, RunRowVm, CHANGES_LABEL, NO_RUNS_TEXT,
     RUNS_UNREAD_TEXT, SHOW_OLDER_LABEL,
 };
 use crate::model::Connection;
 use crate::sheet_vm::SheetRuns;
-use crate::shell_state::ShellState;
+use crate::shell_state::ShellServices;
 use crate::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
@@ -79,27 +79,30 @@ pub fn changes_review_all_id(run: ActionRunId) -> ElementId {
 
 /// The Changes view.
 pub struct ChangesView {
-    state: Entity<ShellState>,
+    services: ShellServices,
     watch: Entity<ActionRunsWatch>,
     focus: FocusHandle,
-    _observe_state: gpui_kit::Subscription,
-    _observe_watch: gpui_kit::Subscription,
+    _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
 impl ChangesView {
     pub(crate) fn new(
-        state: Entity<ShellState>,
+        services: ShellServices,
         watch: Entity<ActionRunsWatch>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe_state = cx.observe(&state, |_, _, cx| cx.notify());
-        let observe_watch = cx.observe(&watch, |_, _, cx| cx.notify());
+        let subscriptions = vec![
+            cx.observe(&services.plugins, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.observe(&services.meta, |_, _, cx| cx.notify()),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&watch, |_, _, cx| cx.notify()),
+        ];
         Self {
-            state,
+            services,
             watch,
             focus: cx.focus_handle(),
-            _observe_state: observe_state,
-            _observe_watch: observe_watch,
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -158,22 +161,27 @@ fn cut(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
 
 impl Render for ChangesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let native = self.state.read(cx).shared_native_theme();
+        let native = self.services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let muted = token_paint(native.as_deref(), "muted-foreground", cx);
         let destructive = token_paint(native.as_deref(), "destructive", cx);
         let border = cx.theme().border;
         let (commands, connected, known, complete, rows, runtime) = {
-            let state = self.state.read(cx);
-            let model = state.model();
-            let runs = model.action_runs();
+            let plugins_state = self.services.plugins.read(cx);
+            let conn = self.services.connection.read(cx);
+            let meta = self.services.meta.read(cx);
+            let runs = plugins_state.action_runs();
             (
-                state.tool_commands().is_some(),
-                model.connection() == Connection::Connected,
+                conn.tool_commands().is_some(),
+                conn.connection() == Connection::Connected,
                 runs.known(),
                 runs.complete(),
-                run_rows(model, state.now().with_timezone(&Utc)),
-                state.runtime_name().to_owned(),
+                run_rows_for(
+                    runs,
+                    plugins_state.plugins(),
+                    conn.now().with_timezone(&Utc),
+                ),
+                meta.runtime_name().to_owned(),
             )
         };
         let (first, older) = {
@@ -302,7 +310,7 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let status = token_paint(
-            self.state.read(cx).shared_native_theme().as_deref(),
+            self.services.appearance.read(cx).native_theme().as_deref(),
             row.status.token(),
             cx,
         );
@@ -314,7 +322,7 @@ impl ChangesView {
             .accessibility_label(row.open_label)
             .on_click(cx.listener(move |this, _, window, cx| {
                 tracing::debug!(run = %id, "opening a run from Changes");
-                run_sheet::open(this.state.clone(), SheetRuns::One(id), window, cx)
+                run_sheet::open(this.services.clone(), SheetRuns::One(id), window, cx)
             }));
         let review_all = row.review_all.map(|(batch, count)| {
             let label = review_all_label(count);
@@ -325,7 +333,7 @@ impl ChangesView {
                 .accessibility_label(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     tracing::debug!(batch = %batch, count, "opening a batch from Changes");
-                    run_sheet::open(this.state.clone(), SheetRuns::Batch(batch), window, cx)
+                    run_sheet::open(this.services.clone(), SheetRuns::Batch(batch), window, cx)
                 }))
         });
         let label = SharedString::from(row.accessible_label());

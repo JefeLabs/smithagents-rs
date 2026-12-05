@@ -6,15 +6,16 @@
 //! `word`, the name those lines call it by (`claude` for Claude Code).
 
 use std::collections::VecDeque;
+use std::io;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::stream::{BoxStream, StreamExt};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,6 +25,12 @@ use crate::child_env::GroupKiller;
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
+/// Maximum bytes accepted from a structured run's stdout (8 MiB).
+pub(crate) const MAX_STRUCTURED_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes accepted for a single event line from a turn's stdout (16 MiB).
+pub(crate) const MAX_EVENT_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes kept for a single line of a child's stderr (64 KiB).
+pub(crate) const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 /// What a failure's message puts before the tail of the program's stderr;
 /// the masker looks for it with the mark of a cut after it ([`tail_of`]). A
 /// harness that puts a cut tail in a failure of its own uses these words and
@@ -101,16 +108,104 @@ fn spawn_prompt_writer(
     }))
 }
 
+/// Outcome of [`read_bounded_line`].
+enum BoundedLine {
+    Eof,
+    Line,
+    Overflow { drained: bool },
+}
+
+/// Reads bytes up to the next `\n` (stripping a trailing `\r\n` or `\n`) into
+/// `buf`, without allocating or buffering more than `max_bytes`.
+///
+/// Cancellation-safe when `buf` is owned by the caller across `select!` polls:
+/// bytes consumed before a cancellation stay in `buf`, and the caller clears
+/// `buf` only after consuming a completed [`BoundedLine::Line`] or
+/// [`BoundedLine::Overflow`].
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let total = buf.len() + pos;
+            if total > max_bytes {
+                let take = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(pos + 1);
+                return Ok(BoundedLine::Overflow { drained: true });
+            }
+            buf.extend_from_slice(&available[..pos]);
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::Line);
+        }
+        let avail_len = available.len();
+        if buf.len() + avail_len > max_bytes {
+            let take = max_bytes.saturating_sub(buf.len());
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(avail_len);
+            return Ok(BoundedLine::Overflow { drained: false });
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+/// Discards bytes from `reader` through the next `\n` (or EOF) without
+/// allocating.
+async fn discard_until_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
 /// Drains stderr concurrently so a full pipe can never block the child,
-/// keeping its tail.
+/// keeping its tail with bounded per-line memory.
 fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()>, StderrTail) {
     let tail: StderrTail = Arc::default();
     let task = AbortOnDrop(tokio::spawn({
         let tail = Arc::clone(&tail);
         async move {
-            let mut lines = BufReader::new(&mut stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                keep_line(&mut lock_tail(&tail), line);
+            let mut reader = BufReader::new(&mut stderr);
+            let mut buf = Vec::new();
+            loop {
+                match read_bounded_line(&mut reader, &mut buf, MAX_STDERR_LINE_BYTES).await {
+                    Ok(BoundedLine::Eof) | Err(_) => break,
+                    Ok(BoundedLine::Line) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        buf.clear();
+                        keep_line(&mut lock_tail(&tail), line);
+                    }
+                    Ok(BoundedLine::Overflow { drained }) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        buf.clear();
+                        keep_line(&mut lock_tail(&tail), line);
+                        if !drained && discard_until_newline(&mut reader).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
             // Ensure the pipe is fully drained even after a read error.
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -225,7 +320,8 @@ pub(crate) fn turn_events(
         let mut group = GroupKiller::of(child.id());
         let _stdin_task = stdin_task;
         let mut stderr_task = stderr_task;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut stdout_reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
         let mut status = None;
         // When the program exited; the deadlines below only apply from then
         // on.
@@ -253,7 +349,7 @@ pub(crate) fn turn_events(
                     exited_at = Some(Instant::now());
                     continue;
                 }
-                l = lines.next_line() => l,
+                l = read_bounded_line(&mut stdout_reader, &mut line_buf, MAX_EVENT_LINE_BYTES) => l,
                 // Everything the program printed was in the pipe when it
                 // exited and has been read; only a process it left behind can
                 // still hold stdout open, so stop waiting for the end.
@@ -261,12 +357,19 @@ pub(crate) fn turn_events(
                     if exited_at.is_some() => break,
             };
             match line {
-                Ok(Some(line)) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    match parser.line(&line) {
-                        Ok(events) => {
+                Ok(BoundedLine::Line) => {
+                    let parsed = std::str::from_utf8(&line_buf)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                        .map(|s| {
+                            if s.trim().is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                parser.line(s)
+                            }
+                        });
+                    line_buf.clear();
+                    match parsed {
+                        Ok(Ok(events)) => {
                             for ev in events {
                                 if tx.send(ev).await.is_err() {
                                     give_up(&group).await;
@@ -274,11 +377,24 @@ pub(crate) fn turn_events(
                                 }
                             }
                         }
-                        Err(e) => tracing::warn!("skipping unparsable {word} line: {e}"),
+                        Ok(Err(e)) => tracing::warn!("skipping unparsable {word} line: {e}"),
+                        Err(e) => {
+                            read_error = Some(e);
+                            break;
+                        }
                     }
                 }
-                Ok(None) => break,
+                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::Overflow { .. }) => {
+                    line_buf.clear();
+                    read_error = Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stdout line exceeded 16 MiB limit",
+                    ));
+                    break;
+                }
                 Err(e) => {
+                    line_buf.clear();
                     read_error = Some(e);
                     break;
                 }
@@ -384,26 +500,54 @@ pub(crate) async fn run_to_end(
     let stdin_task = spawn_prompt_writer(stdin, prompt, word);
     let (stderr_task, tail) = spawn_stderr_tail(stderr);
 
-    // Output is collected as it arrives so what was printed before the
-    // program exited is kept even if a process it left behind holds the pipe
-    // open.
+    // Output is collected as it arrives up to `MAX_STRUCTURED_STDOUT_BYTES`
+    // so what was printed before the program exited is kept even if a process
+    // it left behind holds the pipe open, without risking daemon OOM.
     let out: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let (overflow_tx, mut overflow_rx) = oneshot::channel::<()>();
     let mut stdout_task = AbortOnDrop(tokio::spawn({
         let out = Arc::clone(&out);
         async move {
+            let mut total = 0usize;
             let mut buf = [0u8; 8192];
             while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf).await {
                 if n == 0 {
                     break;
                 }
+                if total + n > MAX_STRUCTURED_STDOUT_BYTES {
+                    let _ = overflow_tx.send(());
+                    return false;
+                }
+                total += n;
                 out.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend_from_slice(&buf[..n]);
             }
+            true
         }
     }));
 
-    let waited = tokio::time::timeout(timeout, child.wait()).await;
+    let waited = {
+        let mut wait_fut = std::pin::pin!(tokio::time::timeout(timeout, child.wait()));
+        tokio::select! {
+            biased;
+            res = &mut overflow_rx => {
+                if res.is_ok() {
+                    None
+                } else {
+                    Some(wait_fut.await)
+                }
+            }
+            waited = &mut wait_fut => Some(waited),
+        }
+    };
+    let Some(waited) = waited else {
+        group.kill();
+        let _ = child.kill().await;
+        return Err(HarnessError::InvalidOutput(
+            "command stdout exceeded 8 MiB limit".into(),
+        ));
+    };
     let status = match waited {
         Err(_) => {
             group.kill();
@@ -419,7 +563,13 @@ pub(crate) async fn run_to_end(
         }
     };
     // Everything the program printed was in the pipe when it exited.
-    let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, &mut stdout_task.0).await;
+    if let Ok(Ok(false)) = tokio::time::timeout(DRAIN_AFTER_EXIT, &mut stdout_task.0).await {
+        group.kill();
+        let _ = child.kill().await;
+        return Err(HarnessError::InvalidOutput(
+            "command stdout exceeded 8 MiB limit".into(),
+        ));
+    }
     drop(stdout_task);
     let stdout =
         String::from_utf8_lossy(&out.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
@@ -566,5 +716,173 @@ mod tests {
         );
         let exact = VecDeque::from(["x".repeat(STDERR_MAX_BYTES)]);
         assert_eq!(tail_of(&exact), "x".repeat(STDERR_MAX_BYTES));
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        use rustix::process::{test_kill_process, Pid};
+        let Some(pid) = Pid::from_raw(pid) else {
+            return false;
+        };
+        test_kill_process(pid).is_ok()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_group_dead(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "background child {pid} survived process-group kill"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_cap_and_strips_line_endings() {
+        let data = b"hello\r\nworld\n1234567890\n1234567890abcdef\nnext\r\ntail";
+        let mut reader = BufReader::with_capacity(4, &data[..]);
+        let mut buf = Vec::new();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 8).await.unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(buf, b"hello");
+        buf.clear();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 8).await.unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(buf, b"world");
+        buf.clear();
+
+        let res = read_bounded_line(&mut reader, &mut buf, 8).await.unwrap();
+        assert!(matches!(res, BoundedLine::Overflow { drained: true }));
+        assert_eq!(buf, b"12345678");
+        buf.clear();
+
+        let res = read_bounded_line(&mut reader, &mut buf, 8).await.unwrap();
+        assert!(matches!(res, BoundedLine::Overflow { drained: false }));
+        assert_eq!(buf, b"12345678");
+        buf.clear();
+        discard_until_newline(&mut reader).await.unwrap();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 8).await.unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(buf, b"next");
+        buf.clear();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 8).await.unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(buf, b"tail");
+        buf.clear();
+
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 8).await.unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_to_end_rejects_10_mib_stdout_and_kills_process_group() {
+        let cwd = tempfile::tempdir().unwrap();
+        let pid_file = cwd.path().join("bg.pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; awk 'BEGIN {{ s = sprintf(\"%01024d\", 0); for (i = 0; i < 10240; i++) printf \"%s\", s }}'; wait",
+            pid_file.display()
+        );
+        let cmd = command(Path::new("/bin/sh"), vec!["-c".into(), script], cwd.path());
+        let child = spawn(cmd, cwd.path(), "sh").await.unwrap();
+        let bg_pid = tokio::spawn({
+            let pid_file = pid_file.clone();
+            async move { wait_for_pid_file(&pid_file).await }
+        });
+
+        let err = match run_to_end(child, String::new(), Duration::from_secs(30), "sh").await {
+            Ok(_) => panic!("10 MiB stdout must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, HarnessError::InvalidOutput(msg) if msg.contains("8 MiB")),
+            "unexpected error: {err:?}"
+        );
+        let pid = bg_pid.await.unwrap();
+        assert_process_group_dead(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_events_rejects_20_mib_single_line_and_kills_process_group() {
+        let cwd = tempfile::tempdir().unwrap();
+        let pid_file = cwd.path().join("bg.pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; awk 'BEGIN {{ s = sprintf(\"%01024d\", 0); for (i = 0; i < 20480; i++) printf \"%s\", s }}'; wait",
+            pid_file.display()
+        );
+        let cmd = command(Path::new("/bin/sh"), vec!["-c".into(), script], cwd.path());
+        let child = spawn(cmd, cwd.path(), "sh").await.unwrap();
+
+        let events: Vec<_> = turn_events(child, String::new(), Lines, "sh")
+            .collect()
+            .await;
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert_process_group_dead(pid).await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(HarnessEvent::Failed { message }) if message.contains("16 MiB")
+            ),
+            "expected Failed event with 16 MiB limit, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stderr_tail_caps_oversized_line_and_keeps_subsequent_lines() {
+        let cwd = tempfile::tempdir().unwrap();
+        let script = "awk 'BEGIN { s = sprintf(\"%01024d\", 0); for (i = 0; i < 128; i++) printf \"%s\", s; printf \"\\nfinal stderr line\\n\" }' >&2; exit 2";
+        let cmd = command(
+            Path::new("/bin/sh"),
+            vec!["-c".into(), script.into()],
+            cwd.path(),
+        );
+        let child = spawn(cmd, cwd.path(), "sh").await.unwrap();
+        let events: Vec<_> = turn_events(child, String::new(), Lines, "sh")
+            .collect()
+            .await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(HarnessEvent::Failed { message })
+                    if message.contains("final stderr line")
+                        && message.len() <= STDERR_MAX_BYTES + 256
+            ),
+            "expected bounded stderr tail with final line, got {events:?}"
+        );
     }
 }

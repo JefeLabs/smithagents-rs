@@ -12,7 +12,7 @@ mod work_standin;
 use std::time::Instant;
 
 use futures::{Stream, StreamExt};
-use smithagents_client::{Client, PluginItemsParams};
+use smithagents_client::{Client, EventStreamError, PluginItemsParams};
 use smithagents_core::event::EventKind;
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_workbrokr::{MANIFEST, PLUGIN_ID};
@@ -26,7 +26,7 @@ use work_standin::StandIn;
 /// changes). Fails the test at its patience, with the daemon's log.
 async fn wait_for_plugin(
     d: &CopiedDaemon,
-    events: &mut (impl Stream<Item = smithagents_core::event::Event> + Unpin),
+    events: &mut (impl Stream<Item = Result<smithagents_core::event::Event, EventStreamError>> + Unpin),
     what: &str,
     done: impl Fn(&PluginStatus) -> bool,
 ) -> PluginStatus {
@@ -39,7 +39,7 @@ async fn wait_for_plugin(
         let left = deadline.saturating_duration_since(Instant::now());
         // Until an event about the plugin comes.
         let came = tokio::time::timeout(left, async {
-            while let Some(event) = events.next().await {
+            while let Some(Ok(event)) = events.next().await {
                 if matches!(&event.kind, EventKind::PluginUpdated(p) if p.id == PLUGIN_ID) {
                     return true;
                 }
@@ -58,7 +58,7 @@ async fn wait_for_plugin(
 /// Waits until the plugin's resource `kind` has listed once without error.
 async fn wait_for_resource_synced(
     d: &CopiedDaemon,
-    events: &mut (impl Stream<Item = smithagents_core::event::Event> + Unpin),
+    events: &mut (impl Stream<Item = Result<smithagents_core::event::Event, EventStreamError>> + Unpin),
     kind: &str,
 ) {
     wait_for_plugin(d, events, &format!("{kind} is listed"), |p| {

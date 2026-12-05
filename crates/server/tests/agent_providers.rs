@@ -23,8 +23,8 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{HostMode, Manifest, PlanWindows, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager,
-    AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
+    embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginBackend,
+    PluginManager, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
 };
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -77,7 +77,7 @@ fn builtin(text: &str) -> LoadedPlugin {
     LoadedPlugin {
         manifest: Manifest::parse(text).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(Arc::new(Refusing)),
+        backend: Ok(PluginBackend::Code(Arc::new(Refusing))),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -188,7 +188,7 @@ async fn each_plugin_says_what_it_provides_in_the_table_s_order() {
         "{}{resource}[[tools]]\nid = \"open\"\nlabel = \"Open\"\nresource = \"items\"\n",
         head("tools")
     ));
-    tools.manifest.resources.clear();
+    tools.manifest.clear_resources_for_test();
     let m = start(
         vec![
             builtin(&format!("{}{resource}", head("records"))),
@@ -909,13 +909,7 @@ impl PluginRuntime for Quiet {
 
     async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(SyncPage {
-            upserts: vec![],
-            deletes: vec![],
-            next_cursor: None,
-            done: true,
-            snapshot_complete: false,
-        })
+        Ok(SyncPage::new(vec![]).with_done(true))
     }
 }
 
@@ -954,7 +948,7 @@ async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_an
     let runtime = Arc::new(Quiet::default());
     let m = start(
         vec![LoadedPlugin {
-            runtime: Ok(runtime.clone()),
+            backend: Ok(PluginBackend::Code(runtime.clone())),
             ..builtin(&provider)
         }],
         bin.path(),
@@ -992,12 +986,12 @@ async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_an
 #[test]
 fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
     let plugins = embedded_plugins();
-    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id.as_ref()).collect();
+    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
     assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
     let get = |id: &str| {
         plugins
             .iter()
-            .find(|p| p.manifest.id.as_ref() == id)
+            .find(|p| p.manifest.id().as_ref() == id)
             .unwrap()
     };
     for (id, name, command, label, min, url, mise) in [
@@ -1034,23 +1028,23 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
         assert_eq!(p.origin, Origin::Builtin);
         assert_eq!(
             (
-                m.name.as_str(),
-                m.version.to_string().as_str(),
-                m.contract,
-                m.host
+                m.name(),
+                m.version().to_string().as_str(),
+                m.contract(),
+                m.host()
             ),
             (name, "0.1.0", 1, HostMode::InProcess)
         );
         assert!(
-            m.resources.is_empty()
-                && m.tools.is_empty()
-                && m.hosts.is_empty()
-                && m.secrets.is_empty()
-                && m.settings.is_empty()
-                && m.provides.secrets.is_none()
+            m.resources().is_empty()
+                && m.tools().is_empty()
+                && m.hosts().is_empty()
+                && m.secrets().is_empty()
+                && m.settings().is_empty()
+                && m.provides().secrets.is_none()
         );
-        assert_eq!(m.commands.len(), 1);
-        let c = &m.commands[0];
+        assert_eq!(m.commands().len(), 1);
+        let c = &m.commands()[0];
         assert_eq!((c.name.as_str(), c.label.as_str()), (command, label));
         assert_eq!(
             c.min_version.as_ref().map(ToString::to_string).as_deref(),
@@ -1061,10 +1055,17 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
         assert_eq!(c.install.get("mise").map(String::as_str), Some(mise));
         assert_eq!(c.install.len(), 1);
         assert!(c.env.is_empty());
-        let b = m.provides.agent.as_ref().unwrap().command.as_ref().unwrap();
+        let b = m
+            .provides()
+            .agent
+            .as_ref()
+            .unwrap()
+            .command
+            .as_ref()
+            .unwrap();
         assert_eq!(b.command, command);
     }
-    let role = |id: &str| get(id).manifest.provides.agent.clone().unwrap();
+    let role = |id: &str| get(id).manifest.provides().agent.clone().unwrap();
     let claude = role(CLAUDE_CODE_PLUGIN_ID);
     assert_eq!(
         claude.sign_in_variables, CLAUDE_CODE_SIGN_IN_VARIABLES,
@@ -1126,7 +1127,7 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
 fn no_variable_is_in_two_agent_providers_rules() {
     let mut seen = std::collections::BTreeSet::new();
     for p in embedded_plugins() {
-        if let Some(role) = &p.manifest.provides.agent {
+        if let Some(role) = &p.manifest.provides().agent {
             for name in role.sign_in_names() {
                 assert!(seen.insert(name.to_owned()), "{name} twice");
             }
@@ -1141,7 +1142,7 @@ fn each_program_s_name_and_adapter_are_its_built_in_plugin_s() {
     for plugin in embedded_plugins() {
         let Some(binding) = plugin
             .manifest
-            .provides
+            .provides()
             .agent
             .as_ref()
             .and_then(|r| r.command.as_ref())
@@ -1152,9 +1153,9 @@ fn each_program_s_name_and_adapter_are_its_built_in_plugin_s() {
             .expect("a built-in provider's adapter is a program's");
         assert_eq!(
             program.name(),
-            plugin.manifest.name,
+            plugin.manifest.name(),
             "{}",
-            plugin.manifest.id
+            plugin.manifest.id()
         );
         programs.push(program);
     }

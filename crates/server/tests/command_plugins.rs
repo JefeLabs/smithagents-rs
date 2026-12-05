@@ -24,7 +24,7 @@ use smithagents_plugin_host::{Secret, SecretError, SecretSource};
 use smithagents_plugin_protocol::{Manifest, PluginId};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    CommandHost, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager,
+    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginBackend, PluginManager,
 };
 use smithagents_server::store::Store;
 use work_standin::{standin, StandIn, WORK_TOKEN};
@@ -159,7 +159,7 @@ async fn started(origin: Origin, manifest: String) -> Efforts {
     let loaded = vec![LoadedPlugin {
         manifest: Manifest::parse(&manifest).unwrap(),
         origin,
-        runtime: Ok(CommandHost::runtime()),
+        backend: Ok(PluginBackend::Command),
         icons: Vec::new(),
         notes: Vec::new(),
     }];

@@ -295,7 +295,7 @@ args = ["sync", ["--cursor", "{cursor}"]]
 "#,
     )
     .unwrap()
-    .resources[0]
+    .resources()[0]
         .command
         .clone()
         .unwrap();

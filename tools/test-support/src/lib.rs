@@ -77,7 +77,7 @@ pub fn daemon_bin() -> &'static Path {
                 "build",
                 "--quiet",
                 "-p",
-                "smithagents-server",
+                "smithagentsd",
                 "--bin",
                 "smithagentsd",
             ])

@@ -1,0 +1,257 @@
+{
+  "agents": [
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220001",
+      "intent_id": null,
+      "name": "Mercury 1",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "idle",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220002",
+      "intent_id": null,
+      "name": "Mercury 2",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "working",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220003",
+      "intent_id": null,
+      "name": "Mercury 3",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "quiet",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220004",
+      "intent_id": null,
+      "name": "Mercury 4",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "done",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220005",
+      "intent_id": null,
+      "name": "Mercury 5",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "blocked",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": null,
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220006",
+      "intent_id": null,
+      "name": "Mercury 6",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "waiting",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": "2023-11-14T22:14:20Z",
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220007",
+      "intent_id": null,
+      "name": "Mercury 7",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "stopped",
+      "worktree_path": "/tmp/repo/worktree"
+    },
+    {
+      "branch": "feature/wire-contract",
+      "closed_at": "2023-11-14T22:14:20Z",
+      "color": {
+        "c": 0.11999999731779099,
+        "h": 190.0,
+        "l": 0.7200000286102295
+      },
+      "created_at": "2023-11-14T22:13:20Z",
+      "harness_session_id": null,
+      "id": "22222222-2222-4222-8222-222222220008",
+      "intent_id": null,
+      "name": "Mercury 8",
+      "program": "claude_code",
+      "repo_id": "11111111-1111-4111-8111-111111111111",
+      "state": "dead",
+      "worktree_path": "/tmp/repo/worktree"
+    }
+  ],
+  "error": {
+    "error": "not_found",
+    "message": "agent not found"
+  },
+  "events": [
+    {
+      "at": "2023-11-14T22:15:00Z",
+      "kind": {
+        "data": {
+          "branch": "feature/wire-contract",
+          "closed_at": null,
+          "color": {
+            "c": 0.11999999731779099,
+            "h": 190.0,
+            "l": 0.7200000286102295
+          },
+          "created_at": "2023-11-14T22:13:20Z",
+          "harness_session_id": null,
+          "id": "22222222-2222-4222-8222-222222220002",
+          "intent_id": null,
+          "name": "Mercury 2",
+          "program": "claude_code",
+          "repo_id": "11111111-1111-4111-8111-111111111111",
+          "state": "working",
+          "worktree_path": "/tmp/repo/worktree"
+        },
+        "type": "agent_updated"
+      },
+      "seq": 10
+    },
+    {
+      "at": "2023-11-14T22:15:01Z",
+      "kind": {
+        "data": {
+          "agent_id": "22222222-2222-4222-8222-222222220001",
+          "created_at": "2023-11-14T22:13:31Z",
+          "id": "33333333-3333-4333-8333-333333330002",
+          "role": "assistant",
+          "seq": 2,
+          "text": "message for assistant"
+        },
+        "type": "message_appended"
+      },
+      "seq": 11
+    },
+    {
+      "at": "2023-11-14T22:15:02Z",
+      "kind": {
+        "data": {
+          "agent_id": "22222222-2222-4222-8222-222222220001",
+          "text": "partial"
+        },
+        "type": "turn_delta"
+      },
+      "seq": 12
+    },
+    {
+      "at": "2023-11-14T22:15:03Z",
+      "kind": {
+        "data": {
+          "agent_id": "22222222-2222-4222-8222-222222220001"
+        },
+        "type": "agent_closed"
+      },
+      "seq": 13
+    }
+  ],
+  "health": {
+    "git": true,
+    "host": {
+      "arch": "aarch64",
+      "os": "macos",
+      "user_home": "/Users/example"
+    },
+    "instance_id": "instance-golden",
+    "latest_seq": 13,
+    "pid": 4242,
+    "protocol": 9,
+    "running_agents": 1,
+    "schema_hash": "573602dffc487eb4",
+    "version": "0.1.0",
+    "ws_clients": 0
+  },
+  "messages": [
+    {
+      "agent_id": "22222222-2222-4222-8222-222222220001",
+      "created_at": "2023-11-14T22:13:30Z",
+      "id": "33333333-3333-4333-8333-333333330001",
+      "role": "user",
+      "seq": 1,
+      "text": "message for user"
+    },
+    {
+      "agent_id": "22222222-2222-4222-8222-222222220001",
+      "created_at": "2023-11-14T22:13:31Z",
+      "id": "33333333-3333-4333-8333-333333330002",
+      "role": "assistant",
+      "seq": 2,
+      "text": "message for assistant"
+    },
+    {
+      "agent_id": "22222222-2222-4222-8222-222222220001",
+      "created_at": "2023-11-14T22:13:32Z",
+      "id": "33333333-3333-4333-8333-333333330003",
+      "role": "tool",
+      "seq": 3,
+      "text": "message for tool"
+    }
+  ]
+}

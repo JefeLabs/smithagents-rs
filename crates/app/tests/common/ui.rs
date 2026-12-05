@@ -204,6 +204,7 @@ pub fn dark_native() -> NativeTheme {
     ThemeSet::embedded()
         .native(&theme_state(Appearance::Dark).theme)
         .unwrap()
+        .unwrap()
 }
 
 /// A row of Changes is tall and its pane is low: this scrolls the list of

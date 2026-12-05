@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::manifest::ResourceDecl;
-use crate::types::{is_web_url, Item};
 use crate::vocabulary::Tone;
+use smithagents_plugin_sdk::{is_web_url, Item};
 
 /// The tags one `tags` value may hold.
 pub(crate) const MAX_TAGS: usize = 50;
@@ -64,7 +64,6 @@ impl FieldType {
 
 /// A value an `enum` field is known to take.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct EnumValue {
     /// The value as the plugin's items give it: 1 to 128 characters.
@@ -80,7 +79,6 @@ pub struct EnumValue {
 
 /// A member of a resource's items' `fields`, and what its value is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct FieldDecl {
     /// The key in an item's `fields`: see [`FieldDecl::is_valid_key`].

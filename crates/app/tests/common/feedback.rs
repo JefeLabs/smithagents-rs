@@ -88,6 +88,7 @@ impl FeedbackSetup {
                 picker: Some(picker),
                 frame_hop: Some(frame_hop),
                 picture_timeout: None,
+                persistence: None,
             }),
             ..Default::default()
         }

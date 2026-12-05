@@ -19,8 +19,8 @@ use serde_json::{Map, Number, Value};
 
 use crate::fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS, MAX_TAGS, MAX_TAG_CHARS};
 use crate::manifest::{check_text, Manifest, ManifestError, MAX_LABEL_CHARS};
-use crate::text::hidden;
-use crate::types::{is_blank_text, is_web_url, Item, MAX_URL_BYTES};
+use smithagents_plugin_sdk::text::hidden;
+use smithagents_plugin_sdk::{is_blank_text, is_web_url, Item, MAX_URL_BYTES};
 
 /// The most actions a plugin declares.
 pub const MAX_ACTIONS: usize = 32;
@@ -78,7 +78,6 @@ const REFUSED_EXIT_CODES: RangeInclusive<i32> = 1..=255;
 /// whole, or of its own. Like every part of a manifest, it can gain fields:
 /// outside this crate one is made by parsing, not written out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ActionDecl {
     /// `^[a-z][a-z0-9_-]{0,31}$`, unique in the plugin.
@@ -127,7 +126,6 @@ impl Effect {
 
 /// The records an action applies to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AppliesTo {
     /// The manifest's `resource`: one kind, or a list of kinds. After
@@ -178,7 +176,6 @@ impl Scope {
 
 /// Something a person gives an action, drawn as a setting is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct InputDecl {
     /// After [`Manifest::parse`], a field key's form
@@ -208,7 +205,6 @@ pub struct InputDecl {
 
 /// Where an input takes its choices from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct OptionsFrom {
     /// A resource kind of the manifest.
@@ -218,7 +214,6 @@ pub struct OptionsFrom {
 /// `[actions.command]`: an action fulfilled by one of the manifest's
 /// commands, which the daemon runs without a shell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ActionCommand {
     /// The `name` of one of the manifest's `[[commands]]`.
@@ -252,6 +247,7 @@ pub(crate) fn default_timeout() -> u32 {
 /// One argument of a command binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum CommandArg {
     /// One argument, a placeholder or a word as it is.
     Word(String),
@@ -633,7 +629,7 @@ fn number_text(n: &Number) -> String {
 impl Manifest {
     /// The action `id`.
     pub fn action(&self, id: &str) -> Option<&ActionDecl> {
-        self.actions.iter().find(|a| a.id == id)
+        self.actions().iter().find(|a| a.id == id)
     }
 }
 
@@ -684,7 +680,7 @@ fn is_action_id(id: &str) -> bool {
 /// the binding. Runs once the resources and commands are checked.
 pub(crate) fn check_actions(m: &Manifest) -> Result<(), ManifestError> {
     let mut seen = HashSet::new();
-    for a in &m.actions {
+    for a in m.actions() {
         if !is_action_id(&a.id) {
             return Err(ManifestError::BadActionId(a.id.clone()));
         }
@@ -714,7 +710,7 @@ pub(crate) fn check_actions(m: &Manifest) -> Result<(), ManifestError> {
             None if a.effect == Effect::Local => {
                 return Err(ManifestError::LocalNeedsCommand { action: action() });
             }
-            None if m.contract < ACTIONS_CONTRACT => {
+            None if m.contract() < ACTIONS_CONTRACT => {
                 return Err(ManifestError::ActionNeedsContract { action: action() });
             }
             None => {}
@@ -829,7 +825,7 @@ pub(crate) fn check_words(
 /// The checks of action `a`'s command binding `c`, given the manifest `m`.
 fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), ManifestError> {
     let action = || a.id.clone();
-    if !m.commands.iter().any(|d| d.name == c.name) {
+    if !m.commands().iter().any(|d| d.name == c.name) {
         return Err(ManifestError::ActionUnknownCommand { action: action() });
     }
     let bad_args = |why| ManifestError::BadActionArgs {

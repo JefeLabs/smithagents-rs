@@ -16,8 +16,11 @@ use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, S
 use tokio::time::Instant;
 
 use super::page::{self, CommandFailure};
-use super::{clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, Problem};
-use crate::intents::panic_text;
+use super::{
+    clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, PluginBackend,
+    Problem,
+};
+use crate::lifecycle::panic_detail;
 use crate::plugins::settings;
 use crate::store::StoreError;
 
@@ -26,18 +29,19 @@ const NO_PROGRESS: &str = "the plugin did not advance its cursor";
 /// which has no code (the manager runs the command itself).
 const CALL_FAILED: &str = "the plugin could not be called";
 
-/// Ends the run's bookkeeping however the run ends: frees the plugin, counts
-/// the run out and wakes the scheduler.
+/// Ends the run's bookkeeping however the run ends: frees the resource slot,
+/// counts the run out and wakes the scheduler.
 struct RunGuard<'a> {
     inner: &'a Inner,
     plugin: Option<&'a Managed>,
+    kind: &'a str,
     token: u64,
 }
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         if let Some(plugin) = self.plugin {
-            plugin.end_run(self.token);
+            plugin.end_run(self.kind, self.token);
         }
         self.inner.active.send_modify(|n| *n = n.saturating_sub(1));
         self.inner.wake.notify_one();
@@ -78,6 +82,7 @@ pub(super) async fn run(inner: Arc<Inner>, id: String, kind: String, token: u64)
     let _guard = RunGuard {
         inner: &inner,
         plugin,
+        kind: &kind,
         token,
     };
     let Some(plugin) = plugin else {
@@ -91,7 +96,7 @@ pub(super) async fn run(inner: Arc<Inner>, id: String, kind: String, token: u64)
     };
     let body = AssertUnwindSafe(body(&inner, plugin, &kind, token, &mut progress));
     if let Err(panic) = body.catch_unwind().await {
-        let end = End::Panicked(format!("the sync panicked: {}", panic_text(&*panic)));
+        let end = End::Panicked(format!("the sync panicked: {}", panic_detail(&*panic)));
         finish(&inner, plugin, &kind, token, &progress, end).await;
     }
 }
@@ -100,10 +105,10 @@ async fn body(inner: &Inner, plugin: &Managed, kind: &str, token: u64, progress:
     // A slot first: at most `max_concurrent` calls run at once. The
     // semaphore is closed at shutdown.
     let Ok(_permit) = Arc::clone(&inner.permits).acquire_owned().await else {
-        return give_up(inner, plugin, token).await;
+        return give_up(inner, plugin, kind, token).await;
     };
     let Some(call) = ready(inner, plugin, kind, progress.generation).await else {
-        return give_up(inner, plugin, token).await;
+        return give_up(inner, plugin, kind, token).await;
     };
     progress.started_at = Some(inner.now());
     inner.publish_status(plugin).await;
@@ -113,8 +118,8 @@ async fn body(inner: &Inner, plugin: &Managed, kind: &str, token: u64, progress:
 
 /// Ends a run that will not call the plugin, and says the resource is not
 /// syncing any more: earlier statuses may have said it was.
-async fn give_up(inner: &Inner, plugin: &Managed, token: u64) {
-    plugin.end_run(token);
+async fn give_up(inner: &Inner, plugin: &Managed, kind: &str, token: u64) {
+    plugin.end_run(kind, token);
     inner.publish_status(plugin).await;
 }
 
@@ -127,6 +132,7 @@ struct Call<'a> {
     listing_id: Option<String>,
     listing_from_start: bool,
     generation: u64,
+    listing_generation: u64,
 }
 
 /// Checks that the run may call the plugin. Settings that do not validate,
@@ -142,12 +148,17 @@ async fn ready<'a>(
         return None;
     }
     let loaded = plugin.loaded.as_ref().ok()?;
-    let (stored, sync) = {
+    let (stored, sync, listing_generation) = {
         let live = plugin.live();
-        if inner.stopping.load(Ordering::SeqCst) || !live.enabled || live.is_failed() {
+        if inner.stopping.load(Ordering::SeqCst) || !live.enabled {
             return None;
         }
-        (live.settings.clone(), live.resource(kind)?.sync.clone())
+        let resource = live.resource(kind)?;
+        (
+            live.settings.clone(),
+            resource.sync.clone(),
+            resource.listing_generation,
+        )
     };
     // The status already says NeedsSettings.
     let settings = settings::effective(&plugin.manifest, &stored).ok()?;
@@ -192,6 +203,7 @@ async fn ready<'a>(
         listing_id: sync.listing_id,
         listing_from_start: sync.listing_from_start,
         generation,
+        listing_generation,
     })
 }
 
@@ -199,9 +211,9 @@ async fn ready<'a>(
 /// with the source's sentence that says why (which names no value).
 async fn missing_secrets(inner: &Inner, plugin: &Managed) -> Vec<(String, String)> {
     let mut missing = Vec::new();
-    for decl in &plugin.manifest.secrets {
+    for decl in plugin.manifest.secrets() {
         if let Err(Unresolved(sentence)) =
-            inner.secrets.resolve(&plugin.manifest.id, &decl.key).await
+            inner.secrets.resolve(plugin.manifest.id(), &decl.key).await
         {
             missing.push((decl.key.clone(), sentence));
         }
@@ -251,11 +263,7 @@ async fn fetch(
         if interrupted(inner, plugin, call.generation) {
             return End::Interrupted;
         }
-        let request = SyncRequest {
-            resource: kind.to_string(),
-            cursor: cursor.clone(),
-            settings: call.settings.clone(),
-        };
+        let request = SyncRequest::new(kind, cursor.clone(), call.settings.clone());
         // A resource bound to a command is listed by running it, as the
         // manager runs an action's command; the plugin's runtime has no
         // code to call for it.
@@ -271,13 +279,20 @@ async fn fetch(
                 Ok(page) => page,
                 Err(failure) => return End::Command(failure),
             },
-            None => {
-                let handle = call.loaded.services.begin_call(CallPurpose::Sync);
-                match call.loaded.runtime.sync(handle, request).await {
-                    Ok(page) => page,
-                    Err(e) => return End::Call(e),
+            None => match &call.loaded.backend {
+                PluginBackend::Code(rt) => {
+                    let handle = call.loaded.services.begin_call(CallPurpose::Sync);
+                    match rt.sync(handle, request).await {
+                        Ok(page) => page,
+                        Err(e) => return End::Call(e),
+                    }
                 }
-            }
+                PluginBackend::Command | PluginBackend::ManifestOnly => {
+                    return End::Call(CallError::Contract {
+                        message: "this plugin has no code to sync this resource".into(),
+                    });
+                }
+            },
         };
         if !page.done && page.next_cursor == cursor {
             return End::NoProgress;
@@ -290,14 +305,31 @@ async fn fetch(
                 return End::Fields(e);
             }
         }
-        if let Err(e) = store_page(inner, plugin, kind, &listing_id, whole, &page, progress).await {
-            return End::Store(e);
+        if let Err(e) = store_page(
+            inner,
+            plugin,
+            kind,
+            &listing_id,
+            whole,
+            call.listing_generation,
+            &page,
+            progress,
+        )
+        .await
+        {
+            return match e {
+                WriteAbort::Interrupted => End::Interrupted,
+                WriteAbort::Store(msg) => End::Store(msg),
+            };
         }
         if page.done {
             if page.snapshot_complete && whole {
-                match sweep(inner, plugin, kind, &listing_id).await {
+                match sweep(inner, plugin, kind, &listing_id, call.listing_generation).await {
                     Ok(n) => progress.deleted = progress.deleted.saturating_add(n),
-                    Err(e) => return End::Store(format!("cannot remove unseen items: {e}")),
+                    Err(SweepAbort::Interrupted) => return End::Interrupted,
+                    Err(SweepAbort::Store(e)) => {
+                        return End::Store(format!("cannot remove unseen items: {e}"))
+                    }
                 }
             }
             return End::Finished;
@@ -305,6 +337,16 @@ async fn fetch(
         cursor = page.next_cursor;
     }
     End::Finished
+}
+
+enum WriteAbort {
+    Interrupted,
+    Store(String),
+}
+
+enum SweepAbort {
+    Interrupted,
+    Store(StoreError),
 }
 
 fn new_id() -> String {
@@ -316,21 +358,30 @@ fn new_id() -> String {
 /// disagree: the resource's own, and that of each resource whose listing the
 /// page's deletes restarted. After a done page the listing is over and the
 /// next one starts at the beginning.
+#[allow(clippy::too_many_arguments)]
 async fn store_page(
     inner: &Inner,
     plugin: &Managed,
     kind: &str,
     listing_id: &str,
     whole: bool,
+    listing_generation: u64,
     page: &SyncPage,
     progress: &mut Progress,
-) -> Result<(), String> {
+) -> Result<(), WriteAbort> {
     let (next_id, next_from_start) = if page.done {
         (None, true)
     } else {
         (Some(listing_id), whole)
     };
     let _writes = plugin.sync_writes.lock().await;
+    if plugin
+        .live()
+        .resource(kind)
+        .is_some_and(|r| r.listing_generation != listing_generation)
+    {
+        return Err(WriteAbort::Interrupted);
+    }
     let at = inner.now();
     let applied = inner
         .store
@@ -345,7 +396,7 @@ async fn store_page(
             &plugin.manifest,
         )
         .await
-        .map_err(|e| format!("cannot store the page: {e}"))?;
+        .map_err(|e| WriteAbort::Store(format!("cannot store the page: {e}")))?;
     progress.upserted = progress.upserted.saturating_add(applied.upserted);
     progress.deleted = progress.deleted.saturating_add(applied.deleted);
     let mut live = plugin.live();
@@ -367,13 +418,22 @@ async fn sweep(
     plugin: &Managed,
     kind: &str,
     listing_id: &str,
-) -> Result<u32, StoreError> {
+    listing_generation: u64,
+) -> Result<u32, SweepAbort> {
     let _writes = plugin.sync_writes.lock().await;
+    if plugin
+        .live()
+        .resource(kind)
+        .is_some_and(|r| r.listing_generation != listing_generation)
+    {
+        return Err(SweepAbort::Interrupted);
+    }
     let at = inner.now();
     let applied = inner
         .store
         .delete_unseen(&plugin.id, kind, listing_id, at, &plugin.manifest)
-        .await?;
+        .await
+        .map_err(SweepAbort::Store)?;
     restart(inner, &mut plugin.live(), &applied.restarted, at);
     Ok(applied.deleted)
 }
@@ -381,10 +441,9 @@ async fn sweep(
 /// Moves the in-memory state of each resource the store just restarted as
 /// the store moved its row, with the same `at`: its listing starts again
 /// from the beginning, and it is due at once. The caller holds the plugin's
-/// `sync_writes`, so no save of an older state comes between. Nor can a page
-/// of an older listing come after: the store restarts only resources other
-/// than the one this run lists, and a plugin runs one resource at a time
-/// (`schedule::can_start`), so no run of a restarted resource is in flight.
+/// `sync_writes`, so no save of an older state comes between, and bumping
+/// `listing_generation` causes any concurrent in-flight run of the restarted
+/// child resource to discard its stale page before writing.
 fn restart(inner: &Inner, live: &mut Live, restarted: &[String], at: DateTime<Utc>) {
     if restarted.is_empty() {
         return;
@@ -400,6 +459,7 @@ fn restart(inner: &Inner, live: &mut Live, restarted: &[String], at: DateTime<Ut
         r.sync.listing_from_start = true;
         r.sync.next_due_at = Some(at);
         r.due = now;
+        r.listing_generation += 1;
     }
     inner.wake.notify_one();
 }
@@ -434,8 +494,30 @@ struct Effect {
     reason: &'static str,
 }
 
-fn effect(end: End, mode: HostMode) -> Effect {
-    let command = mode == HostMode::Command;
+/// How errors and logs are redacted for the resource's run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redaction {
+    /// Command-backed resource: log and status show fixed phrases only.
+    CommandFixed,
+    /// Code-backed resource: standard cleaned error messages.
+    Standard,
+}
+
+fn redaction_for(plugin: &Managed, kind: &str) -> Redaction {
+    let is_command = plugin.manifest.host() == HostMode::Command
+        || plugin
+            .manifest
+            .resource(kind)
+            .is_some_and(|decl| decl.command.is_some());
+    if is_command {
+        Redaction::CommandFixed
+    } else {
+        Redaction::Standard
+    }
+}
+
+fn effect(end: End, redaction: Redaction) -> Effect {
+    let command = redaction == Redaction::CommandFixed;
     // The fixed phrase for a command plugin, none for the others.
     let reason = |fixed: &'static str| if command { fixed } else { "" };
     // What the status shows: the sentence, or for a command plugin the fixed
@@ -535,46 +617,16 @@ fn effect(end: End, mode: HostMode) -> Effect {
                 ),
                 CallError::Plugin(PluginError::Http { .. } | PluginError::Other { .. })
                 | CallError::Limit { .. }
-                | CallError::Contract { .. } => failed(error, Next::Backoff, None, CALL_FAILED),
-                // A native call that timed out or crashed may stop the
-                // plugin ([`stopped_by`]).
-                e @ (CallError::Timeout | CallError::Crashed { .. }) => {
-                    let problem = stopped_by(&e, mode, &error);
-                    failed(error, Next::Backoff, problem, CALL_FAILED)
-                }
+                | CallError::Contract { .. }
+                | CallError::Timeout
+                | CallError::Crashed { .. } => failed(error, Next::Backoff, None, CALL_FAILED),
                 // An action's errors: a sync that answers with one is
                 // retried like `Other`.
-                CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. }) => {
-                    failed(error, Next::Backoff, None, CALL_FAILED)
-                }
+                CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. })
+                | CallError::Plugin(_) => failed(error, Next::Backoff, None, CALL_FAILED),
             }
         }
     }
-}
-
-/// The problem a call into a plugin running in `mode` leaves it in when its
-/// error `e` (shown as `error`) stops it until the daemon restarts, or
-/// `None`: a native call that timed out still holds its thread, and a
-/// library that crashed may be left in any state. The one rule a sync's
-/// call and an action's call are both read by.
-pub(super) fn stopped_by(e: &CallError, mode: HostMode, error: &str) -> Option<Problem> {
-    // Every mode named, so that a new one is decided here, not left running.
-    let stops = match e {
-        CallError::Timeout => match mode {
-            HostMode::Dylib | HostMode::InProcess => true,
-            HostMode::Wasm | HostMode::Process | HostMode::Command => false,
-        },
-        CallError::Crashed { .. } => match mode {
-            HostMode::Dylib => true,
-            HostMode::InProcess | HostMode::Wasm | HostMode::Process | HostMode::Command => false,
-        },
-        CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => false,
-    };
-    stops.then(|| Problem::Failed {
-        message: clean_message(&format!(
-            "{error}; it will not run again until the daemon restarts"
-        )),
-    })
 }
 
 /// Records how the run ended, saves the state and publishes the events.
@@ -586,18 +638,18 @@ async fn finish(
     progress: &Progress,
     end: End,
 ) {
-    let mode = match &plugin.loaded {
-        Ok(loaded) => loaded.runtime.mode(),
-        Err(_) => return,
-    };
+    if plugin.loaded.is_err() {
+        return;
+    }
+    let redaction = redaction_for(plugin, kind);
     if matches!(&end, End::Call(CallError::Plugin(PluginError::Auth { .. }))) {
         // The service refused the credentials: after a fresh sign-in the
         // next run must ask the source again, not reuse what it cached.
-        inner.secrets.forget(&plugin.manifest.id);
+        inner.secrets.forget(plugin.manifest.id());
     }
-    let effect = effect(end, mode);
+    let effect = effect(end, redaction);
     if let Some(error) = &effect.error {
-        if mode == HostMode::Command {
+        if redaction == Redaction::CommandFixed {
             // A fixed reason only: the sentence may name a record's id.
             let reason = effect.reason;
             tracing::warn!(plugin = %plugin.id, resource = %kind, reason, "a command plugin's sync failed");
@@ -641,9 +693,11 @@ async fn finish(
                 r.due = now;
                 r.sync.next_due_at = Some(wall);
             }
+            if r.running == Some(token) {
+                r.running = None;
+            }
         }
         match effect.problem {
-            Some(stop @ Problem::Failed { .. }) => live.problem = Some(stop),
             Some(
                 held @ (Problem::NeedsAuth { .. }
                 | Problem::NeedsSettings { .. }
@@ -653,11 +707,8 @@ async fn finish(
                     live.problem = Some(held);
                 }
             }
-            None if effect.ok && !live.is_failed() => live.problem = None,
+            None if effect.ok => live.problem = None,
             None => {}
-        }
-        if live.running.as_ref().is_some_and(|r| r.token == token) {
-            live.running = None;
         }
     }
     inner.persist(plugin, kind).await;
@@ -683,10 +734,10 @@ mod tests {
     #[test]
     fn a_panic_of_a_command_plugin_shows_nothing_of_its_text() {
         let text = "the sync panicked: record e1-9f2c says more";
-        let command = effect(End::Panicked(text.into()), HostMode::Command);
+        let command = effect(End::Panicked(text.into()), Redaction::CommandFixed);
         assert_eq!(command.error.as_deref(), Some("the sync panicked"));
         assert_eq!(command.reason, "the sync panicked");
-        let wasm = effect(End::Panicked(text.into()), HostMode::Wasm);
+        let wasm = effect(End::Panicked(text.into()), Redaction::Standard);
         assert_eq!(wasm.error.as_deref(), Some(text));
         assert_eq!(wasm.reason, "");
     }
@@ -696,10 +747,10 @@ mod tests {
     #[test]
     fn a_store_error_of_a_command_plugin_is_its_fixed_reason() {
         let said = "cannot store the page: item e1-9f2c is bad";
-        let command = effect(End::Store(said.into()), HostMode::Command);
+        let command = effect(End::Store(said.into()), Redaction::CommandFixed);
         assert_eq!(command.error.as_deref(), Some("the page could not be kept"));
         assert_eq!(command.reason, "the page could not be kept");
-        let wasm = effect(End::Store(said.into()), HostMode::Wasm);
+        let wasm = effect(End::Store(said.into()), Redaction::Standard);
         assert_eq!(wasm.error.as_deref(), Some(said));
     }
 }

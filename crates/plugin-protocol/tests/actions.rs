@@ -111,14 +111,7 @@ fn command_of(text: &str) -> ActionCommand {
 
 /// The record `id` of `effort` with these `fields`.
 fn item(id: &str, fields: Value) -> Item {
-    Item {
-        id: id.into(),
-        title: "Ship the widget".into(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, "Ship the widget").with_fields(fields)
 }
 
 fn bad_input(input: &str, why: &'static str) -> ManifestError {
@@ -148,7 +141,7 @@ fn text_inputs(n: usize) -> String {
 fn an_action_is_read_with_its_command_binding() {
     assert_eq!((MAX_ACTIONS, MAX_SELECTION, ACTIONS_CONTRACT), (32, 50, 2));
     let m = parse(&work_finish()).unwrap();
-    assert_eq!(m.actions.len(), 1);
+    assert_eq!(m.actions().len(), 1);
     assert!(m.action("nope").is_none());
     let a = m.action("finish").unwrap();
     assert_eq!((a.id.as_str(), a.label.as_str()), ("finish", "Finish"));
@@ -216,16 +209,30 @@ fn an_action_is_read_with_its_command_binding() {
             scope
         );
     }
-    // An unknown effect or scope, or an unknown key, is not a manifest.
+    // An unknown enum value fails TOML deserialization; an unknown key is tolerated by
+    // forward-compat parse (with ManifestNote::UnknownField) and refused by parse_strict.
     for (from, to) in [
         ("effect = \"local\"", "effect = \"elsewhere\""),
         ("scope = \"row\"", "scope = \"all\""),
         ("output = \"json\"", "output = \"text\""),
-        ("label = \"Finish\"", "label = \"Finish\"\nshell = true"),
     ] {
         let err = parse(&change(&work_finish(), from, to)).unwrap_err();
         assert!(matches!(err, ManifestError::Toml { .. }), "{to}: {err:?}");
     }
+    let extra = change(
+        &work_finish(),
+        "label = \"Finish\"",
+        "label = \"Finish\"\nshell = true",
+    );
+    let m = parse(&extra).unwrap();
+    assert!(m
+        .notes()
+        .iter()
+        .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == "actions[0].shell")));
+    assert!(matches!(
+        Manifest::parse_strict(&extra),
+        Err(ManifestError::UnknownField { path }) if path == "actions[0].shell"
+    ));
 }
 
 #[test]
@@ -235,22 +242,29 @@ fn a_binding_takes_no_key_it_does_not_know_and_an_action_needs_its_effect() {
         let at = text.find(needle).expect("the needle is in the text");
         Some(text[..at].matches('\n').count() + 1)
     };
-    // A binding cannot be given a shell or variables of its own: an
-    // unknown key in `[actions.command]` is not a manifest, and the error
-    // points at that key.
-    for (to, key) in [
-        ("output = \"json\"\nshell = true\n", "shell = true"),
+    // A binding cannot be given unknown keys under strict parsing: `parse` records
+    // `ManifestNote::UnknownField` and `parse_strict` refuses with `UnknownField`.
+    for (to, path) in [
+        (
+            "output = \"json\"\nshell = true\n",
+            "actions[0].command.shell",
+        ),
         (
             "output = \"json\"\n\n[actions.command.env]\nTOKEN = \"token\"\n",
-            "[actions.command.env]",
+            "actions[0].command.env",
         ),
     ] {
         let text = change(&work_finish(), "output = \"json\"\n", to);
+        let m = parse(&text).unwrap();
+        assert!(
+            m.notes()
+                .iter()
+                .any(|n| matches!(n, ManifestNote::UnknownField { path: p } if p == path)),
+            "{to}"
+        );
         assert_eq!(
-            parse(&text).unwrap_err(),
-            ManifestError::Toml {
-                line: line_of(&text, key)
-            },
+            Manifest::parse_strict(&text).unwrap_err(),
+            ManifestError::UnknownField { path: path.into() },
             "{to}"
         );
     }
@@ -273,7 +287,7 @@ fn a_manifest_without_actions_reads_as_before() {
         include_str!("fixtures/typed.toml"),
         include_str!("../../server/src/plugins/embedded/feedback.toml"),
     ] {
-        assert!(Manifest::parse(text).unwrap().actions.is_empty());
+        assert!(Manifest::parse(text).unwrap().actions().is_empty());
     }
 }
 
@@ -1433,7 +1447,7 @@ inputs = [
     );
     let two = change(&one, "contract = 1", "contract = 2");
     let m = parse(&two).unwrap();
-    assert_eq!(m.contract, ACTIONS_CONTRACT);
+    assert_eq!(m.contract(), ACTIONS_CONTRACT);
     let a = m.action("comment").unwrap();
     assert!(a.fulfilled_by_code() && a.command.is_none());
     assert_eq!(a.effect, Effect::Remote);

@@ -5,6 +5,7 @@ pub mod repo;
 pub mod upload;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,15 +32,17 @@ use self::issue::{
     file_names, issue_body, marker, no_mentions_in_body, no_mentions_in_title, permalink_base,
     render_issue, seed_tail, seed_text, IssueInput,
 };
-use self::repo::{find_committed, place_and_commit, FileSource, FolderFile};
+use self::repo::{find_committed, place_and_commit_tracked, FileSource, FolderFile};
 use self::upload::{Staged, StagingDir, UploadLimits};
 use crate::git::{self, exit_status_text};
 use crate::intents::{CreateExtras, IntentError, IntentService};
 use crate::paths::{ensure_private_real_dir, Paths};
 use crate::plugins::{clean_message, PluginManager};
 use crate::polish::MAX_SEED_BYTES;
+use crate::repo_coord::RepoCoordinator;
 use crate::service::AgentService;
 use crate::store::{Store, StoreError, Submission};
+use crate::tasks::{DetachedError, TaskScope};
 
 /// Settings key of [`FeedbackSettings`].
 const FEEDBACK_KEY: &str = "feedback";
@@ -195,6 +198,9 @@ pub enum FeedbackError {
     /// repository loses its source control after the commit.
     #[error("Feedback needs a repository with source control.")]
     NeedsSourceControl,
+    /// A detached feedback task panicked or was cancelled.
+    #[error("internal error")]
+    Panicked,
 }
 
 /// Why a GitHub issue or pull request was refused for a public repository.
@@ -239,6 +245,7 @@ impl FeedbackError {
             Self::PublicNotAcknowledged(_) => "public_not_acknowledged",
             Self::OriginUnreadable => "origin_unreadable",
             Self::NeedsSourceControl => "needs_source_control",
+            Self::Panicked => "internal",
         }
     }
 
@@ -264,7 +271,7 @@ impl FeedbackError {
             | Self::NeedsSourceControl => StatusCode::CONFLICT,
             Self::Invalid(_) | Self::UnsupportedFile(_) => StatusCode::BAD_REQUEST,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Store(_) | Self::Git { .. } | Self::Io { .. } => {
+            Self::Store(_) | Self::Git { .. } | Self::Io { .. } | Self::Panicked => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             Self::Intent(e) => e.status_and_code().0,
@@ -302,6 +309,8 @@ struct Parts {
     intents: IntentService,
     /// Whether an idea intent's agent is still working.
     agents: AgentService,
+    repo_coord: RepoCoordinator,
+    tasks: TaskScope,
     plugins: PluginManager,
     paths: Paths,
     /// Where `gh` runs: the daemon's home, absolute.
@@ -437,8 +446,10 @@ impl FeedbackService {
         store: Store,
         intents: IntentService,
         agents: AgentService,
+        repo_coord: RepoCoordinator,
         plugins: PluginManager,
         paths: Paths,
+        tasks: TaskScope,
     ) -> Self {
         // A command runs only in an absolute directory. The home is one unless
         // no home directory was found; then it is made absolute here.
@@ -452,6 +463,8 @@ impl FeedbackService {
             parts: Arc::new(Parts {
                 intents,
                 agents,
+                repo_coord,
+                tasks,
                 plugins,
                 paths,
                 gh_dir,
@@ -468,6 +481,23 @@ impl FeedbackService {
                 faults: Mutex::default(),
             }),
         }
+    }
+
+    pub(crate) async fn detached<T, F, Fut>(&self, op: F) -> Result<T, FeedbackError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FeedbackService) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, FeedbackError>> + Send + 'static,
+    {
+        let svc = self.clone();
+        self.parts
+            .tasks
+            .run_detached(op(svc))
+            .await
+            .map_err(|e| match e {
+                DetachedError::Service(e) => e,
+                DetachedError::Panicked | DetachedError::Cancelled => FeedbackError::Panicked,
+            })
     }
 
     /// Test hook: replaces [`GH_TIMEOUT`] (a real process ignores tokio's
@@ -625,44 +655,57 @@ impl FeedbackService {
     /// (`RepoNotFound`), or names a plain folder (`NeedsSourceControl`), is
     /// refused and the stored value stays. Returns what was stored. Checked
     /// and stored while no repository can be switched
-    /// ([`AgentService::hold_repos`]), so the choice never names a
+    /// (`RepoCoordinator::with_repo_lock`), so the choice never names a
     /// repository that lost its source control meanwhile.
     pub async fn set_settings(
         &self,
         settings: FeedbackSettings,
     ) -> Result<FeedbackSettings, FeedbackError> {
-        let _repos = self.parts.agents.hold_repos().await;
-        if let Some(id) = settings.meta_repo_id {
-            let repo = self
-                .store
-                .get_repo(id)
-                .await?
-                .ok_or(FeedbackError::RepoNotFound)?;
-            require_source_control(&repo)?;
-        }
-        self.store.set_setting(FEEDBACK_KEY, &settings).await?;
-        Ok(settings)
+        self.detached(move |svc| async move {
+            svc.parts
+                .repo_coord
+                .clone()
+                .with_repo_lock(|| async move {
+                    if let Some(id) = settings.meta_repo_id {
+                        let repo = svc
+                            .store
+                            .get_repo(id)
+                            .await?
+                            .ok_or(FeedbackError::RepoNotFound)?;
+                        require_source_control(&repo)?;
+                    }
+                    svc.store.set_setting(FEEDBACK_KEY, &settings).await?;
+                    Ok(settings)
+                })
+                .await
+        })
+        .await
     }
 
     /// Clears the stored META choice when the repository it names has no
     /// source control: `PATCH /v1/repos/{id}` calls it once it turned a
     /// repository's source control off, in the same request. Under
-    /// [`AgentService::hold_repos`], so a choice made after the repository
+    /// `RepoCoordinator::with_repo_lock`, so a choice made after the repository
     /// had its source control turned on again is kept.
     pub async fn clear_plain_meta_repo(&self) -> Result<(), FeedbackError> {
-        let _repos = self.parts.agents.hold_repos().await;
-        let stored: Option<FeedbackSettings> = self.store.get_setting(FEEDBACK_KEY).await?;
-        let Some(mut settings) = stored else {
-            return Ok(());
-        };
-        let Some(id) = settings.meta_repo_id else {
-            return Ok(());
-        };
-        if self.store.get_repo(id).await?.is_some_and(|r| r.is_plain()) {
-            settings.meta_repo_id = None;
-            self.store.set_setting(FEEDBACK_KEY, &settings).await?;
-        }
-        Ok(())
+        self.parts
+            .repo_coord
+            .clone()
+            .with_repo_lock(|| async move {
+                let stored: Option<FeedbackSettings> = self.store.get_setting(FEEDBACK_KEY).await?;
+                let Some(mut settings) = stored else {
+                    return Ok(());
+                };
+                let Some(id) = settings.meta_repo_id else {
+                    return Ok(());
+                };
+                if self.store.get_repo(id).await?.is_some_and(|r| r.is_plain()) {
+                    settings.meta_repo_id = None;
+                    self.store.set_setting(FEEDBACK_KEY, &settings).await?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// `NeedsSourceControl` when repository `id` is a plain folder. A
@@ -808,28 +851,31 @@ impl FeedbackService {
     /// step after the commit is in the answer's `failed`, not an error, and
     /// undoes nothing.
     pub async fn submit(&self, staged: Staged) -> Result<FeedbackOutcome, FeedbackError> {
-        let _running = Running::start(&self.parts.running);
-        let id = staged.request.submission_id;
-        let _own = self.parts.ids.lock(id).await;
-        let recorded = self.store.get_submission(id).await?;
-        let repo_id = recorded
-            .as_ref()
-            .map_or(staged.request.repo_id, |s| s.repo_id);
-        self.refuse_plain(repo_id).await?;
-        // Before the turn, since `gh` can take seconds. A recorded
-        // submission is otherwise continued, never refused.
-        let recorded = recorded.is_some();
-        let precheck = if recorded {
-            None
-        } else {
-            Some(self.precheck(&staged.request).await?)
-        };
-        let gh_checked = !recorded && staged.request.send_as == SendAs::GithubIssue;
-        let submission = {
-            let _turn = self.parts.submitting.lock().await;
-            self.record(staged, precheck).await?
-        };
-        self.finish(submission, gh_checked).await
+        self.detached(move |svc| async move {
+            let _running = Running::start(&svc.parts.running);
+            let id = staged.request.submission_id;
+            let _own = svc.parts.ids.lock(id).await;
+            let recorded = svc.store.get_submission(id).await?;
+            let repo_id = recorded
+                .as_ref()
+                .map_or(staged.request.repo_id, |s| s.repo_id);
+            svc.refuse_plain(repo_id).await?;
+            // Before the turn, since `gh` can take seconds. A recorded
+            // submission is otherwise continued, never refused.
+            let recorded = recorded.is_some();
+            let precheck = if recorded {
+                None
+            } else {
+                Some(svc.precheck(&staged.request).await?)
+            };
+            let gh_checked = !recorded && staged.request.send_as == SendAs::GithubIssue;
+            let submission = {
+                let _turn = svc.parts.submitting.lock().await;
+                svc.record(staged, precheck).await?
+            };
+            svc.finish(submission, gh_checked).await
+        })
+        .await
     }
 
     /// Runs the steps of the recorded submission `id` that have not
@@ -838,16 +884,19 @@ impl FeedbackService {
     /// whose repository has become a plain folder is refused
     /// (`NeedsSourceControl`) before anything runs.
     pub async fn retry(&self, id: SubmissionId) -> Result<FeedbackOutcome, FeedbackError> {
-        let _running = Running::start(&self.parts.running);
-        let _own = self.parts.ids.lock(id).await;
-        let recorded = self
-            .store
-            .get_submission(id)
-            .await?
-            .ok_or(FeedbackError::SubmissionNotFound)?;
-        self.refuse_plain(recorded.repo_id).await?;
-        tracing::info!(submission_id = %id, "retrying a feedback submission");
-        self.finish(recorded, false).await
+        self.detached(move |svc| async move {
+            let _running = Running::start(&svc.parts.running);
+            let _own = svc.parts.ids.lock(id).await;
+            let recorded = svc
+                .store
+                .get_submission(id)
+                .await?
+                .ok_or(FeedbackError::SubmissionNotFound)?;
+            svc.refuse_plain(recorded.repo_id).await?;
+            tracing::info!(submission_id = %id, "retrying a feedback submission");
+            svc.finish(recorded, false).await
+        })
+        .await
     }
 
     /// The submission's record: the stored one, the one of a commit made
@@ -861,7 +910,7 @@ impl FeedbackService {
     ) -> Result<Submission, FeedbackError> {
         let id = staged.request.submission_id;
         if let Some(recorded) = self.store.get_submission(id).await? {
-            drop(staged);
+            staged.dir.remove().await;
             tracing::info!(submission_id = %id, "continuing a recorded feedback submission");
             return Ok(recorded);
         }
@@ -903,7 +952,7 @@ impl FeedbackService {
                 created_at: now,
                 updated_at: now,
             };
-            drop(staged);
+            staged.dir.remove().await;
             // Nothing to undo when it fails: the commit stays findable.
             self.insert_record(&submission).await?;
             return Ok(submission);
@@ -915,7 +964,7 @@ impl FeedbackService {
         let created = (self.clock)();
         let files = folder_files(&staged, created)?;
         // An idea package goes on `idea/<slug>`.
-        let (placement, commit) = place_and_commit(
+        let (placement, commit) = place_and_commit_tracked(
             &repo,
             &staged.title,
             created.date_naive(),
@@ -923,6 +972,7 @@ impl FeedbackService {
             &files,
             id,
             staged.dir.path(),
+            Some(self.parts.tasks.clone()),
         )
         .await
         .inspect_err(|e| {
@@ -943,7 +993,7 @@ impl FeedbackService {
             created_at: created,
             updated_at: created,
         };
-        drop(staged);
+        staged.dir.remove().await;
         if let Err(e) = self.insert_record(&submission).await {
             // No branch without its record: take back the one just made,
             // unless it has moved on since.
@@ -1268,15 +1318,20 @@ impl FeedbackService {
         req: CreateIntentRequest,
         extras: CreateExtras,
     ) -> Result<Intent, FeedbackError> {
-        let _repos = self.parts.agents.hold_repos().await;
-        if let Some(repo_id) = req.repo_id {
-            self.refuse_plain(repo_id).await?;
-        }
         self.parts
-            .intents
-            .create_with(req, extras)
+            .repo_coord
+            .clone()
+            .with_repo_lock(|| async move {
+                if let Some(repo_id) = req.repo_id {
+                    self.refuse_plain(repo_id).await?;
+                }
+                self.parts
+                    .intents
+                    .create_inline(req, extras)
+                    .await
+                    .map_err(FeedbackError::Intent)
+            })
             .await
-            .map_err(FeedbackError::Intent)
     }
 
     /// For an issue: `git push origin <branch>:<branch>`, then the issue,
@@ -1403,18 +1458,23 @@ impl FeedbackService {
             });
         }
         let body = issue_text(s, repo, github).await?;
-        let scratch = StagingDir::scratch(&self.staging_root(), s.id).map_err(|e| {
-            tracing::warn!(submission_id = %s.id, step = "create_issue", kind = ?e.kind(), "could not write the issue's body");
-            body_failure()
-        })?;
+        let scratch = StagingDir::scratch(&self.staging_root(), s.id)
+            .await
+            .map_err(|e| {
+                tracing::warn!(submission_id = %s.id, step = "create_issue", kind = ?e.kind(), "could not write the issue's body");
+                body_failure()
+            })?;
         let body_file = scratch.path().join(BODY_FILE);
-        tokio::fs::write(&body_file, body).await.map_err(|e| {
+        if let Err(e) = tokio::fs::write(&body_file, body).await {
             tracing::warn!(submission_id = %s.id, step = "create_issue", kind = ?e.kind(), "could not write the issue's body");
-            body_failure()
-        })?;
+            scratch.remove().await;
+            return Err(body_failure());
+        }
         let title = no_mentions_in_title(&s.title);
         let label = label_for(s.request.kind);
-        match create_issue(&gh, github, &title, &body_file, label).await {
+        let outcome = create_issue(&gh, github, &title, &body_file, label).await;
+        scratch.remove().await;
+        match outcome {
             Ok(url) => {
                 locked(&self.parts.unconfirmed).remove(&s.id);
                 Ok(url)

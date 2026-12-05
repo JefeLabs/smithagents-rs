@@ -109,7 +109,7 @@ impl Deref for FileStore {
 impl FileStore {
     async fn connect(&self) -> SqliteConnection {
         SqliteConnectOptions::new()
-            .filename(&self.db)
+            .filename(Store::cache_db_path(&self.db))
             .connect()
             .await
             .unwrap()
@@ -140,14 +140,7 @@ async fn store_and_three_level_manifest() -> (FileStore, Manifest) {
 }
 
 fn fields_item(id: &str, fields: serde_json::Value) -> Item {
-    Item {
-        id: id.into(),
-        title: id.to_uppercase(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, id.to_uppercase()).with_fields(fields)
 }
 
 /// Stores one page of `kind` for the plugin `p`, outside any listing.
@@ -284,24 +277,17 @@ async fn seed_three_levels(store: &Store, m: &Manifest) {
 }
 
 fn item(id: &str, title: &str, updated: Option<&str>) -> Item {
-    Item {
-        id: id.into(),
-        title: title.into(),
-        url: Some(format!("https://example.com/{id}")),
-        updated_at: updated.map(time),
-        version: Some("1".into()),
-        fields: json!({"n": id}),
-    }
+    Item::new(id, title)
+        .with_url(Some(format!("https://example.com/{id}")))
+        .with_updated_at(updated.map(time))
+        .with_version(Some("1".into()))
+        .with_fields(json!({"n": id}))
 }
 
 fn page(upserts: Vec<Item>, deletes: &[&str], cursor: Option<&str>) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: deletes.iter().map(|s| (*s).into()).collect(),
-        next_cursor: cursor.map(Into::into),
-        done: false,
-        snapshot_complete: false,
-    }
+    SyncPage::new(upserts)
+        .with_deletes(deletes.iter().map(|s| (*s).into()).collect())
+        .with_next_cursor(cursor.map(Into::into))
 }
 
 const AT: &str = "2026-11-26T10:00:00Z";
@@ -845,25 +831,30 @@ async fn each_changed_column_counts_once() {
         .await
         .unwrap();
     let variants: Vec<Item> = vec![
-        Item {
-            title: "A2".into(),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.title = "A2".into();
+            it
         },
-        Item {
-            url: None,
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.url = None;
+            it
         },
-        Item {
-            updated_at: None,
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.updated_at = None;
+            it
         },
-        Item {
-            version: Some("2".into()),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.version = Some("2".into());
+            it
         },
-        Item {
-            fields: json!({"n": "other"}),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.fields = json!({"n": "other"});
+            it
         },
     ];
     for (i, v) in variants.into_iter().enumerate() {
@@ -1088,7 +1079,7 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
         .unwrap();
 
     let mut conn = SqliteConnectOptions::new()
-        .filename(&db)
+        .filename(Store::cache_db_path(&db))
         .connect()
         .await
         .unwrap();
@@ -1439,34 +1430,30 @@ async fn migrating_from_a_database_at_0002_keeps_existing_rows() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.db");
     {
-        let store = Store::open(&db).await.unwrap();
-        store
-            .insert_repo(&smithagents_core::agent::Repo {
-                id: "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35".parse().unwrap(),
-                path: "/tmp/r".into(),
-                source_control: Some(smithagents_core::agent::SourceControl::Git {
-                    default_branch: "main".into(),
-                }),
-                created_at: time(AT),
-            })
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repos (id, path, default_branch, created_at) VALUES (?, ?, ?, ?)")
+            .bind("2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35")
+            .bind("/tmp/r")
+            .bind("main")
+            .bind(AT)
+            .execute(&pool)
             .await
             .unwrap();
+        pool.close().await;
     }
-    // Make it look like a database that never ran 0003.
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&db)
-        .connect()
-        .await
-        .unwrap();
-    for sql in [
-        "DROP TABLE plugin_config",
-        "DROP TABLE resource_sync",
-        "DROP TABLE resource_items",
-        "DELETE FROM _sqlx_migrations WHERE version = 3",
-    ] {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
-    }
-    conn.close().await.unwrap();
 
     let store = Store::open(&db).await.unwrap();
     assert_eq!(store.list_repos().await.unwrap().len(), 1);
@@ -2099,9 +2086,10 @@ async fn sorts_by_a_field_with_nulls_last_both_ways() {
 async fn title_text_and_datetime_fields_sort_by_their_values() {
     // The title ignores case; "Alpha" and "alpha" tie, so their ids decide.
     let store = Store::open_in_memory().await.unwrap();
-    let titled = |id: &str, title: &str| Item {
-        title: title.into(),
-        ..fields_item(id, json!({}))
+    let titled = |id: &str, title: &str| {
+        let mut it = fields_item(id, json!({}));
+        it.title = title.into();
+        it
     };
     apply(
         &store,
@@ -2256,10 +2244,7 @@ async fn older_than_is_measured_from_now() {
     let store = Store::open_in_memory().await.unwrap();
     let issue = |id: &str, ago: Option<TimeDelta>| {
         let at = ago.map(|ago| now - ago);
-        Item {
-            updated_at: at,
-            ..fields_item(id, json!({ "created_at": at.map(|t| t.to_rfc3339()) }))
-        }
+        fields_item(id, json!({ "created_at": at.map(|t| t.to_rfc3339()) })).with_updated_at(at)
     };
     apply(
         &store,
@@ -2294,9 +2279,8 @@ async fn older_than_is_measured_from_now() {
 async fn a_time_bound_holds_its_own_instant_after_and_not_before() {
     let (t1, t2) = ("2026-05-01T12:00:00.25Z", "2026-05-01T12:00:00.5Z");
     let store = Store::open_in_memory().await.unwrap();
-    let issue = |id: &str, at: &str| Item {
-        updated_at: Some(time(at)),
-        ..fields_item(id, json!({ "created_at": at }))
+    let issue = |id: &str, at: &str| {
+        fields_item(id, json!({ "created_at": at })).with_updated_at(Some(time(at)))
     };
     apply(
         &store,
@@ -2339,10 +2323,7 @@ async fn a_span_reaching_before_the_calendar_begins_leaves_nothing_older() {
         &typed_manifest(),
         "issue",
         vec![
-            Item {
-                updated_at: Some(time(AT)),
-                ..fields_item("dated", json!({ "created_at": AT }))
-            },
+            fields_item("dated", json!({ "created_at": AT })).with_updated_at(Some(time(AT))),
             fields_item("undated", json!({})),
         ],
         &[],
@@ -2592,9 +2573,8 @@ async fn a_forged_token_is_refused() {
 #[tokio::test]
 async fn updated_at_ascending_lists_oldest_first_and_the_undated_last() {
     let store = Store::open_in_memory().await.unwrap();
-    let dated = |id: &str, updated: Option<&str>| Item {
-        updated_at: updated.map(time),
-        ..fields_item(id, json!({}))
+    let dated = |id: &str, updated: Option<&str>| {
+        fields_item(id, json!({})).with_updated_at(updated.map(time))
     };
     apply(
         &store,
@@ -2632,9 +2612,8 @@ async fn items_stored_before_their_fields_were_typed_still_list() {
     // Review Focus 1: applied under an untyped manifest, queried under the
     // typed one, with no rebuild in between.
     let store = Store::open_in_memory().await.unwrap();
-    let issue = |id: &str, updated: Option<&str>| Item {
-        updated_at: updated.map(time),
-        ..fields_item(id, json!({"status": "open", "comments": 3}))
+    let issue = |id: &str, updated: Option<&str>| {
+        fields_item(id, json!({"status": "open", "comments": 3})).with_updated_at(updated.map(time))
     };
     apply(
         &store,
@@ -2863,4 +2842,752 @@ async fn a_condition_holding_quotes_and_percent_signs_matches_them_literally() {
     assert_eq!(matching(json!({"status": ["won't fix"]})).await, ["s1"]);
     assert_eq!(matching(json!({"status": ["won%t fix"]})).await, ["s2"]);
     assert_eq!(matching(json!({"repository": "o'brien/50%"})).await, ["s1"]);
+}
+
+#[tokio::test]
+async fn config_epoch_ignores_stale_sync_rows_after_simulated_crash_during_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    let cache = Store::cache_db_path(&db);
+    let store = Store::open(&db).await.unwrap();
+
+    store
+        .set_plugin_config(
+            "p",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"v": 1}),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "run1",
+            &page(vec![fields_item("i1", json!({}))], &[], Some("cur-1")),
+            time(AT),
+            Some("run1"),
+            true,
+            &typed_manifest(),
+        )
+        .await
+        .unwrap();
+    store
+        .save_sync_state(
+            "p",
+            "issue",
+            &SyncState {
+                cursor: Some("cur-1".into()),
+                failures: 4,
+                last_error: Some("old error".into()),
+                listing_id: Some("run1".into()),
+                listing_from_start: true,
+                ..SyncState::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .restart_listing("p", "issue", "fp-old", time(AT))
+        .await
+        .unwrap();
+
+    // Normal reset bumps config_epoch to 1 and deletes resource_sync.
+    store
+        .reset_plugin_state(
+            "p",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"v": 2}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let state_epoch: i64 = {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&db)
+            .connect()
+            .await
+            .unwrap();
+        let e: i64 =
+            sqlx::query_scalar("SELECT config_epoch FROM plugin_config WHERE plugin_id = 'p'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        conn.close().await.unwrap();
+        e
+    };
+    assert_eq!(state_epoch, 1);
+
+    // Simulate a crash between Step 1 (state DB config_epoch bumped) and Step 2
+    // (cache DB DELETE FROM resource_sync): insert a stale resource_sync row
+    // carrying an older config_epoch (0) with a stale cursor, failures, and schema.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, failures, last_error, \
+             listing_id, listing_from_start, schema, config_epoch) \
+             VALUES ('p', 'issue', 'stale-cur', 9, 'stale-err', 'old-run', 1, 'stale-fp', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    // `sync_state` ignores the stale row and returns default.
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    // `known_resources` includes items but does not count stale-epoch sync-only rows.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, config_epoch) \
+             VALUES ('p', 'ghost', 'c', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    assert_eq!(store.known_resources("p").await.unwrap(), ["issue"]);
+
+    // Subsequent `apply_page` stamps the new config_epoch (1) and clears stale
+    // failures / last_error / schema from the overwritten stale row.
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "run2",
+            &page(vec![], &[], Some("new-cur")),
+            time(AT),
+            Some("run2"),
+            true,
+            &typed_manifest(),
+        )
+        .await
+        .unwrap();
+    let recovered = store.sync_state("p", "issue").await.unwrap();
+    assert_eq!(recovered.cursor.as_deref(), Some("new-cur"));
+    assert_eq!(recovered.failures, 0);
+    assert_eq!(recovered.last_error, None);
+    assert_eq!(recovered.schema, None);
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn upgrading_pre_split_database_drops_legacy_cache_tables_and_keeps_durable_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("smithagents.db");
+    let repo_id = "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35";
+    let intent_id = "3b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c36";
+
+    // Seed a pre-split DB at migration 0011 containing both durable state and
+    // legacy plugin cache rows inside `smithagents.db`.
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(repo_id)
+            .bind("/repos/legacy")
+            .bind(
+                serde_json::to_string(&smithagents_core::agent::SourceControl::Git {
+                    default_branch: "main".into(),
+                })
+                .unwrap(),
+            )
+            .bind(AT)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+             content_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(intent_id)
+        .bind(repo_id)
+        .bind("keep-me")
+        .bind("draft")
+        .bind(r#"{"kind":"review"}"#)
+        .bind(r#"{"source":"text","text":"seed"}"#)
+        .bind(
+            serde_json::to_string(&smithagents_core::intent::Content {
+                title: "Keep".into(),
+                kind: smithagents_core::intent::IntentKind::Bug,
+                current_behavior: "b".into(),
+                questions: vec![],
+                preconditions: vec![],
+                criteria: vec![],
+                stories: vec![],
+                depends_on: vec![],
+            })
+            .unwrap(),
+        )
+        .bind(AT)
+        .bind(AT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_config (plugin_id, enabled, settings_json) VALUES (?, ?, ?)",
+        )
+        .bind("p")
+        .bind(1_i64)
+        .bind(r#"{"org":"acme"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor) VALUES ('p', 'issue', 'old')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_items (plugin_id, resource, item_id, title, fields_json, synced_at, run_id) \
+             VALUES ('p', 'issue', 'old-1', 'Old Item', '{}', ?, 'r0')",
+        )
+        .bind(AT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_item_values (plugin_id, resource, item_id, field, ord, text, text_fold) \
+             VALUES ('p', 'issue', 'old-1', 'status', 0, 'open', 'open')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    let store = Store::open(&db).await.unwrap();
+
+    // Durable state survived untouched.
+    assert_eq!(store.list_repos().await.unwrap().len(), 1);
+    assert!(store
+        .get_intent(intent_id.parse().unwrap())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store.plugin_config("p").await.unwrap(),
+        Some(PluginConfig {
+            enabled: true,
+            settings: json!({"org": "acme"}),
+        })
+    );
+
+    // Legacy cache tables were dropped from `smithagents.db`.
+    let mut state_conn = SqliteConnectOptions::new()
+        .filename(&db)
+        .connect()
+        .await
+        .unwrap();
+    for legacy in ["resource_items", "resource_item_values", "resource_sync"] {
+        let present: Option<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .bind(legacy)
+                .fetch_optional(&mut state_conn)
+                .await
+                .unwrap();
+        assert!(present.is_none(), "legacy table {legacy} still present");
+    }
+    state_conn.close().await.unwrap();
+
+    // Cache DB starts clean and accepts fresh syncs.
+    assert_eq!(store.count_items("p", "issue").await.unwrap(), 0);
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![fields_item("fresh-1", json!({"status": "open"}))],
+        &[],
+    )
+    .await;
+    assert_eq!(store.count_items("p", "issue").await.unwrap(), 1);
+    assert!(Store::cache_db_path(&db).exists());
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
+    use sqlx::Row;
+
+    let fs = file_store().await;
+    let m = typed_manifest();
+
+    let titles = [
+        ("i1", "Fix \"quoted\" parser bug"),
+        ("i2", "Glob * wildcard * match"),
+        ("i3", "Hyphen-separated-value"),
+        ("i4", "Colon:delimited:field"),
+        ("i5", "Boolean AND OR NOT operators"),
+        ("i6", "100% pass_rate\\slash"),
+        ("i7", "CaseInsensitiveTitle"),
+        ("i8", "ab"),
+        ("i9", "x\0y nul middle"),
+    ];
+    let items: Vec<Item> = titles
+        .iter()
+        .map(|(id, title)| {
+            Item::new(*id, *title)
+                .with_updated_at(Some(time(AT)))
+                .with_version(Some("1".into()))
+        })
+        .collect();
+    apply(&fs, &m, "issue", items, &[]).await;
+
+    // 1. Verify EXPLAIN QUERY PLAN uses resource_items_fts virtual table index
+    //    for the full `Store::list_items` query shape.
+    let mut conn = fs.connect().await;
+    let plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN \
+         SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
+                o.synced_at, p.sort_value \
+         FROM ( \
+             SELECT i.item_id AS item_id, i.source_updated_at AS sort_value \
+             FROM resource_items_fts fts \
+             CROSS JOIN resource_items i \
+             WHERE fts.resource_items_fts MATCH '\"parser\"' \
+               AND i.rowid = fts.rowid \
+               AND i.plugin_id = 'p' AND i.resource = 'issue' \
+               AND i.title LIKE '%parser%' ESCAPE '\\' \
+             ORDER BY i.source_updated_at DESC NULLS LAST, i.item_id LIMIT 51 \
+         ) p \
+         JOIN resource_items o ON o.plugin_id = 'p' AND o.resource = 'issue' AND o.item_id = p.item_id \
+         ORDER BY p.sort_value DESC NULLS LAST, p.item_id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.get::<String, _>("detail"))
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|d| d.contains("SCAN fts VIRTUAL TABLE INDEX")),
+        "expected FTS5 virtual table index in query plan: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|d| d.contains("SCAN i") || d.contains("SEARCH i USING INDEX resource_items_list")),
+        "unexpected full scan of resource_items: {plan:?}"
+    );
+    conn.close().await.unwrap();
+
+    let search = |q_str: &str| {
+        let store = &fs.store;
+        let q_owned = q_str.to_owned();
+        async move {
+            let mut ids: Vec<String> = list(store, "issue", 50, None, Some(&q_owned))
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+
+    // 1- and 2-char fallback to LIKE.
+    assert_eq!(search("ab").await, ["i8"]);
+    assert_eq!(search("10").await, ["i6"]);
+
+    // >= 3-char ASCII case-insensitive substring matches.
+    assert_eq!(search("insensitiv").await, ["i7"]);
+    assert_eq!(search("CASEINSENSITIVE").await, ["i7"]);
+
+    // FTS5 metacharacters & LIKE wildcards & NUL.
+    assert_eq!(search("\"quoted\"").await, ["i1"]);
+    assert_eq!(search("* wildcard *").await, ["i2"]);
+    assert_eq!(search("-separated-").await, ["i3"]);
+    assert_eq!(search(":delimited:").await, ["i4"]);
+    assert_eq!(search("AND OR NOT").await, ["i5"]);
+    assert_eq!(search("AND").await, ["i5"]);
+    assert_eq!(search("100%").await, ["i6"]);
+    assert_eq!(search("pass_rate").await, ["i6"]);
+    assert_eq!(search("rate\\slash").await, ["i6"]);
+    assert_eq!(search("x\0y").await, ["i9"]);
+}
+
+#[tokio::test]
+async fn fts5_triggers_stay_in_sync_across_updates_deletes_and_rollbacks() {
+    let fs = file_store().await;
+    let m = three_level_manifest();
+
+    // Seed parent -> child -> grandchild + extra items.
+    let org = |id: &str, title: &str| {
+        let mut it = fields_item(id, json!({}));
+        it.title = title.into();
+        it
+    };
+    let repo_item = |id: &str, title: &str, org_id: &str| {
+        let mut it = fields_item(id, json!({ "org": org_id }));
+        it.title = title.into();
+        it
+    };
+    let branch = |id: &str, title: &str, repo_id: &str| {
+        let mut it = fields_item(id, json!({ "repository": repo_id }));
+        it.title = title.into();
+        it
+    };
+
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r1",
+            &page(
+                vec![org("o1", "Alpha Org"), org("o2", "Beta Org")],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    fs.store
+        .apply_page(
+            "p",
+            "repository",
+            "r1",
+            &page(
+                vec![
+                    repo_item("repo1", "CascadeRepoOne", "o1"),
+                    repo_item("repo2", "KeepRepoTwo", "o2"),
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    fs.store
+        .apply_page(
+            "p",
+            "branch",
+            "r1",
+            &page(
+                vec![
+                    branch("b1", "CascadeBranchOne", "repo1"),
+                    branch("b2", "KeepBranchTwo", "repo2"),
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+
+    // Update title via apply_page (AFTER UPDATE OF title trigger).
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r2",
+            &page(
+                vec![
+                    org("o1", "Alpha Org"),         // unchanged -> bumps run_id only
+                    org("o2", "Gamma Renamed Org"), // title updated
+                ],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("Alpha"))
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["o1"]
+    );
+    assert!(list(&fs.store, "org", 10, None, Some("Beta"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("Gamma"))
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["o2"]
+    );
+
+    // Rolled-back apply_page must not leave ghost FTS entries.
+    {
+        let mut conn = fs.connect().await;
+        sqlx::query(
+            "CREATE TRIGGER boom_fts BEFORE INSERT ON resource_items WHEN NEW.item_id = 'boom' \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    let err = fs
+        .store
+        .apply_page(
+            "p",
+            "org",
+            "r3",
+            &page(
+                vec![org("o3", "PhantomRolledBack"), org("boom", "BoomItem")],
+                &[],
+                None,
+            ),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await;
+    assert!(err.is_err());
+    assert!(list(&fs.store, "org", 10, None, Some("Phantom"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // Cascade delete (delete_with_children) removes parent + children from FTS.
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r4",
+            &page(vec![], &["o1"], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert!(list(&fs.store, "repository", 10, None, Some("CascadeRepo"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(list(&fs.store, "branch", 10, None, Some("CascadeBranch"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // delete_unseen removes unseen items from FTS.
+    fs.store
+        .delete_unseen("p", "org", "r_missing", time(AT), &m)
+        .await
+        .unwrap();
+    assert!(list(&fs.store, "org", 10, None, Some("Gamma"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(list(&fs.store, "branch", 10, None, Some("KeepBranch"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+
+    // delete_resource removes remaining items from FTS.
+    fs.store
+        .apply_page(
+            "p",
+            "org",
+            "r5",
+            &page(vec![org("o4", "WipeMeOut")], &[], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        list(&fs.store, "org", 10, None, Some("WipeMe"))
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    fs.store.delete_resource("p", "org").await.unwrap();
+    assert!(list(&fs.store, "org", 10, None, Some("WipeMe"))
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+}
+
+#[tokio::test]
+async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
+    use std::time::{Duration, Instant};
+
+    let fs = file_store().await;
+    let m = untyped_manifest();
+    let decl = untyped_resource("r");
+
+    // Insert 20,000 items across 20 pages of 1,000 items each; 5 items contain "needle-xyz".
+    for batch in 0..20usize {
+        let upserts: Vec<Item> = (0..1000usize)
+            .map(|i| {
+                let idx = batch * 1000 + i;
+                let title = if idx % 4000 == 123 {
+                    format!("Important needle-xyz issue number {idx}")
+                } else {
+                    format!("Routine background maintenance task #{idx}")
+                };
+                Item::new(format!("id-{idx:05}"), title)
+                    .with_updated_at(Some(time(AT) + TimeDelta::seconds(idx as i64)))
+                    .with_version(Some("1".into()))
+            })
+            .collect();
+        fs.store
+            .apply_page(
+                "p",
+                "r",
+                "run1",
+                &page(upserts, &[], None),
+                time(AT),
+                None,
+                false,
+                &m,
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(fs.store.count_items("p", "r").await.unwrap(), 20_000);
+
+    {
+        use sqlx::Row;
+        let mut conn = fs.connect().await;
+        let plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN \
+             SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
+                    o.synced_at, p.sort_value \
+             FROM ( \
+                 SELECT i.item_id AS item_id, i.source_updated_at AS sort_value \
+                 FROM resource_items_fts fts \
+                 CROSS JOIN resource_items i \
+                 WHERE fts.resource_items_fts MATCH '\"needle-xyz\"' \
+                   AND i.rowid = fts.rowid \
+                   AND i.plugin_id = 'p' AND i.resource = 'r' \
+                   AND i.title LIKE '%needle-xyz%' ESCAPE '\\' \
+                 ORDER BY i.source_updated_at DESC NULLS LAST, i.item_id LIMIT 51 \
+             ) p \
+             JOIN resource_items o ON o.plugin_id = 'p' AND o.resource = 'r' AND o.item_id = p.item_id \
+             ORDER BY p.sort_value DESC NULLS LAST, p.item_id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("fts") && d.contains("VIRTUAL TABLE INDEX")),
+            "expected FTS5 virtual table index in 20k plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.contains("resource_items_list") || d.contains("SCAN i")),
+            "unexpected scan of resource_items in 20k plan: {plan:?}"
+        );
+        conn.close().await.unwrap();
+    }
+
+    // Warm reader page cache, then measure search latency.
+    let query = ItemsQuery {
+        limit: 50,
+        after: None,
+        q: Some("needle-xyz"),
+        sort: ("updated_at", SortDir::Desc),
+        filter: None,
+        parent: None,
+    };
+    for _ in 0..4 {
+        let warmup = fs
+            .store
+            .list_items("p", &decl, &query, time(AT))
+            .await
+            .unwrap();
+        assert_eq!(warmup.items.len(), 5);
+    }
+
+    let started = Instant::now();
+    let res = fs
+        .store
+        .list_items("p", &decl, &query, time(AT))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res.items.len(), 5);
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "20k-item FTS5 search took {elapsed:?} (budget 5ms)"
+    );
 }

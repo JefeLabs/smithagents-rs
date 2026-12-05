@@ -74,7 +74,7 @@ use crate::actions_vm::{
 use crate::model::Connection;
 use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
-use crate::shell_state::{RightView, SelectedRecord, ShellState};
+use crate::shell_state::{PluginsState, RightView, SelectedRecord, ShellServices};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{
     placement, plugin_name, plugin_state_text, sync_error_text, tool_label, waits_for_a_secret,
@@ -132,7 +132,7 @@ pub enum ToolViewEvent {
 
 /// One tool's view, in the bottom pane or the right dock.
 pub struct ToolView {
-    state: Entity<ShellState>,
+    services: ShellServices,
     tool_id: String,
     placement: Placement,
     focus: FocusHandle,
@@ -149,12 +149,7 @@ pub struct ToolView {
     /// A focus handle for each action's button (the kit gives the focus back
     /// to it when a question closes), by the row it is in and its id.
     action_focus: HashMap<(Row, String), FocusHandle>,
-    _observe: Subscription,
-    _observe_table: Subscription,
-    _selection: Subscription,
-    _filters: Subscription,
-    _observe_starter: Subscription,
-    _started: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// A row of action buttons.
@@ -168,20 +163,15 @@ impl ToolView {
     /// The view of the tool `tool_id` (its full id), drawn where
     /// `placement` says. Its table reads its first page now.
     pub fn new(
-        state: Entity<ShellState>,
+        services: ShellServices,
         tool_id: String,
         placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (delegate, first) = ToolTable::new(&state, &tool_id, cx);
-        let (seen, connected) = {
-            let model = state.read(cx).model();
-            (
-                delegate.revisions(model.plugins()),
-                model.connection() == Connection::Connected,
-            )
-        };
+        let (delegate, first) = ToolTable::new(&services, &tool_id, cx);
+        let seen = delegate.revisions(services.plugins.read(cx).plugins());
+        let connected = services.connection.read(cx).connection() == Connection::Connected;
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_movable(false)
@@ -191,13 +181,6 @@ impl ToolView {
             table.update(cx, |table, cx| table.delegate_mut().send(vec![first], cx));
         }
         // It reads the model at every render, and what the table says.
-        let observe = cx.observe(&state, |this, _, cx| {
-            this.follow_state(cx);
-            cx.notify();
-        });
-        let observe_table = cx.observe(&table, |_, _, cx| cx.notify());
-        // The table keeps its selection on the record it shows, and a record
-        // the person selects is the shell's selected record.
         let selection = cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
             let row = match event {
                 TableEvent::SelectRow(row) => Some(*row),
@@ -215,13 +198,14 @@ impl ToolView {
                     resource,
                     item,
                 };
-                this.state
-                    .update(cx, |state, cx| state.select_record(record, cx));
+                this.services
+                    .plugins
+                    .update(cx, |plugins, cx| plugins.select_record(record, cx));
             }
         });
         // The one place a changed filter reaches the table: it reads its
         // first page again under it.
-        let filter_bar = cx.new(|cx| FilterBar::new(state.clone(), table.clone(), cx));
+        let filter_bar = cx.new(|cx| FilterBar::new(services.clone(), table.clone(), cx));
         let filters = cx.subscribe(&filter_bar, |this, _, event: &FilterBarEvent, cx| {
             let FilterBarEvent::Changed(filter) = event;
             this.table.update(cx, |table, cx| {
@@ -229,19 +213,31 @@ impl ToolView {
             });
         });
         let starter = cx.new({
-            let state = state.clone();
-            |cx| ActionStarter::new(state, cx)
+            let services = services.clone();
+            |cx| ActionStarter::new(services, cx)
         });
-        // The buttons follow a start; the marks are cleared once the runs
-        // exist.
-        let observe_starter = cx.observe(&starter, |_, _, cx| cx.notify());
-        let started = cx.subscribe(&starter, |this, _, event: &StarterEvent, cx| {
-            let StarterEvent::Started = event;
-            this.table
-                .update(cx, |table, cx| table.delegate_mut().clear_marks(cx));
-        });
+        let subscriptions = vec![
+            cx.observe(&services.plugins, |this, _, cx| {
+                this.follow_state(cx);
+                cx.notify();
+            }),
+            cx.observe(&services.connection, |this, _, cx| {
+                this.follow_state(cx);
+                cx.notify();
+            }),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&table, |_, _, cx| cx.notify()),
+            selection,
+            filters,
+            cx.observe(&starter, |_, _, cx| cx.notify()),
+            cx.subscribe(&starter, |this, _, event: &StarterEvent, cx| {
+                let StarterEvent::Started = event;
+                this.table
+                    .update(cx, |table, cx| table.delegate_mut().clear_marks(cx));
+            }),
+        ];
         let mut view = Self {
-            state,
+            services,
             tool_id,
             placement,
             focus: cx.focus_handle(),
@@ -251,12 +247,7 @@ impl ToolView {
             connected,
             starter,
             action_focus: HashMap::new(),
-            _observe: observe,
-            _observe_table: observe_table,
-            _selection: selection,
-            _filters: filters,
-            _observe_starter: observe_starter,
-            _started: started,
+            _subscriptions: subscriptions,
         };
         view.offer_marks(cx);
         view
@@ -267,9 +258,9 @@ impl ToolView {
     fn offer_marks(&mut self, cx: &mut Context<Self>) {
         let offered = {
             let table = self.table.read(cx).delegate();
-            self.state
+            self.services
+                .plugins
                 .read(cx)
-                .model()
                 .plugins()
                 .plugin(table.plugin())
                 .is_some_and(|plugin| !selection_actions(plugin, &table.view().resource).is_empty())
@@ -297,13 +288,12 @@ impl ToolView {
     /// between the reconnect's load and the link being usable).
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
-        let (connected, revisions) = {
-            let model = self.state.read(cx).model();
-            (
-                model.connection() == Connection::Connected,
-                self.table.read(cx).delegate().revisions(model.plugins()),
-            )
-        };
+        let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+        let revisions = self
+            .table
+            .read(cx)
+            .delegate()
+            .revisions(self.services.plugins.read(cx).plugins());
         let dropped = self.connected && !connected;
         let reconnected = !self.connected && connected;
         self.connected = connected;
@@ -366,9 +356,9 @@ impl ToolView {
         let busy = self.starter.read(cx).busy();
         let (plugin_id, resource) = self.plugin_and_resource(cx);
         let actions: Vec<ActionInfo> = self
-            .state
+            .services
+            .plugins
             .read(cx)
-            .model()
             .plugins()
             .plugin(&plugin_id)
             .map(|plugin| {
@@ -432,9 +422,9 @@ impl ToolView {
     ) {
         let (plugin_id, resource) = self.plugin_and_resource(cx);
         let still = self
-            .state
+            .services
+            .plugins
             .read(cx)
-            .model()
             .plugins()
             .plugin(&plugin_id)
             .is_some_and(|plugin| {
@@ -477,9 +467,9 @@ impl ToolView {
         let busy = self.starter.read(cx).busy();
         let (plugin_id, resource) = self.plugin_and_resource(cx);
         let actions: Vec<ActionInfo> = self
-            .state
+            .services
+            .plugins
             .read(cx)
-            .model()
             .plugins()
             .plugin(&plugin_id)
             .map(|plugin| {
@@ -573,9 +563,9 @@ impl ToolView {
                 .zip(drawn)
                 .all(|(target, id)| target.id == *id);
         let still = self
-            .state
+            .services
+            .plugins
             .read(cx)
-            .model()
             .plugins()
             .plugin(&plugin_id)
             .is_some_and(|plugin| {
@@ -654,7 +644,8 @@ impl ToolView {
     /// is said only while its plugin's state is not: the failure that put a
     /// plugin in a state is most often its last error too, and is said once.
     fn said(&self, cx: &App) -> Option<Said> {
-        let plugins = self.state.read(cx).model().plugins();
+        let plugins_state = self.services.plugins.read(cx);
+        let plugins = plugins_state.plugins();
         let tool = plugins.tool(&self.tool_id)?;
         let name = plugin_name(plugins, &tool.plugin_id);
         let state = plugin_state_text(&name, &tool.state);
@@ -713,7 +704,7 @@ fn status_line(
 
 impl Render for ToolView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let native = self.state.read(cx).shared_native_theme();
+        let native = self.services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let destructive = token_paint(native.as_deref(), "destructive", cx);
         let muted = token_paint(native.as_deref(), "muted-foreground", cx);
@@ -794,7 +785,7 @@ impl Render for ToolView {
                             .flex_none()
                             .px_3()
                             .pb_2()
-                            .child(open_secrets_button(TOOL_SECRETS_ID, &self.state)),
+                            .child(open_secrets_button(TOOL_SECRETS_ID, &self.services.chrome)),
                     )
                 })
                 .when_some(said.sync_error, |this, text| {
@@ -849,10 +840,10 @@ pub(crate) fn prune_views<V>(
     views: &mut HashMap<String, V>,
     view: impl Fn(&V) -> &Entity<ToolView>,
     at: Placement,
-    state: &Entity<ShellState>,
+    plugins_state: &Entity<PluginsState>,
     cx: &App,
 ) {
-    let plugins = state.read(cx).model().plugins();
+    let plugins = plugins_state.read(cx).plugins();
     let before = views.len();
     views.retain(|id, kept| {
         plugins.tool(id).is_some_and(|tool| {
@@ -869,27 +860,36 @@ pub(crate) fn prune_views<V>(
 }
 
 /// The right dock's Tool panel: it shows the right-placed tool the state's
-/// [`ShellState::right_view`] names, through a [`ToolView`] of its own for
+/// [`ChromeState::right_view`] names, through a [`ToolView`] of its own for
 /// each tool id it has shown and the model still lists. It is visible, and
 /// the rail's built-in panes are not, while the right view is a tool.
 pub(crate) struct ToolPanel {
-    state: Entity<ShellState>,
+    services: ShellServices,
     views: HashMap<String, Entity<ToolView>>,
     focus: FocusHandle,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ToolPanel {
-    pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&state, |panel, state, cx| {
-            prune_views(&mut panel.views, |view| view, Placement::Right, &state, cx);
-            cx.notify();
-        });
+    pub(crate) fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&services.plugins, |panel, plugins, cx| {
+                prune_views(
+                    &mut panel.views,
+                    |view| view,
+                    Placement::Right,
+                    &plugins,
+                    cx,
+                );
+                cx.notify();
+            }),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+        ];
         Self {
-            state,
+            services,
             views: HashMap::new(),
             focus: cx.focus_handle(),
-            _observe: observe,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -908,8 +908,9 @@ impl ToolPanel {
         if let Some(view) = self.views.get(id) {
             return view.clone();
         }
-        let state = self.state.clone();
-        let view = cx.new(|cx| ToolView::new(state, id.to_owned(), Placement::Right, window, cx));
+        let services = self.services.clone();
+        let view =
+            cx.new(|cx| ToolView::new(services, id.to_owned(), Placement::Right, window, cx));
         self.views.insert(id.to_owned(), view.clone());
         view
     }
@@ -923,7 +924,10 @@ impl BasePanel for ToolPanel {
     /// Drawn only while the right view is a tool, so the dock's group has
     /// one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        matches!(self.state.read(cx).right_view(), RightView::Tool(_))
+        matches!(
+            self.services.chrome.read(cx).right_view(cx),
+            RightView::Tool(_)
+        )
     }
 
     /// The dock is locked to the shell's layout; its panels never close.
@@ -969,7 +973,7 @@ impl Focusable for ToolPanel {
 
 impl Render for ToolPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = match self.state.read(cx).right_view() {
+        let view = match self.services.chrome.read(cx).right_view(cx) {
             RightView::Tool(id) => Some(self.view(&id, window, cx)),
             RightView::Entry(_) | RightView::Record => None,
         };

@@ -38,6 +38,11 @@ impl Paths {
         self.home.join("smithagents.db")
     }
 
+    /// Sibling plugin cache database (`<home>/smithagents-cache.db`).
+    pub fn plugin_cache_db_path(&self) -> PathBuf {
+        crate::store::Store::cache_db_path(&self.db_path())
+    }
+
     /// Agent worktrees live under here, one folder per repository (see
     /// [`Paths::repo_worktrees_dir`]).
     pub fn worktrees_dir(&self) -> PathBuf {
@@ -220,29 +225,33 @@ pub fn ensure_private_real_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::other("not a real directory"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.uid() != rustix::process::geteuid().as_raw() {
-                    return Err(io::Error::other("owned by another user"));
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(dir)?;
-        }
-        Err(e) => return Err(e),
-    }
     #[cfg(unix)]
-    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    {
+        use rustix::fs::{fchmod, fstat, open, Mode, OFlags};
+
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let fd = open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io::Error::other(format!("not a real directory: {e}")))?;
+        let meta = fstat(&fd).map_err(io::Error::from)?;
+        if meta.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::other("owned by another user"));
+        }
+        fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
     Ok(())
 }
 
@@ -263,6 +272,10 @@ mod tests {
         assert_eq!(custom.home, PathBuf::from("/state"));
         assert_eq!(custom.run_dir(), PathBuf::from("/state/run"));
         assert_eq!(custom.db_path(), PathBuf::from("/state/smithagents.db"));
+        assert_eq!(
+            custom.plugin_cache_db_path(),
+            PathBuf::from("/state/smithagents-cache.db")
+        );
         assert_eq!(custom.worktrees_dir(), PathBuf::from("/state/worktrees"));
         assert_eq!(
             custom.feedback_tmp_dir(),

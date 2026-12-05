@@ -375,3 +375,65 @@ fn primary_must_stand_out_from_card_2() {
         "{e:?}"
     );
 }
+
+#[test]
+fn build_script_fails_on_out_of_gamut_fixture_token() {
+    let out_dir = std::path::Path::new(env!("OUT_DIR"));
+    let pkg_build_dir = out_dir.parent().unwrap().parent().unwrap();
+    let exe_name = format!("build_script_build{}", std::env::consts::EXE_SUFFIX);
+    let script = std::fs::read_dir(pkg_build_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path().join("out").join(&exe_name)))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "expected compiled build_script_build under {}",
+                pkg_build_dir.display()
+            )
+        });
+
+    let root = tempfile::tempdir().unwrap();
+    let manifest_dir = root.path().join("crates/theme");
+    let tokens_dir = root.path().join("design/tokens");
+    let themes_dir = tokens_dir.join("themes");
+    let fake_out = root.path().join("out");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    std::fs::create_dir_all(&fake_out).unwrap();
+
+    let real_tokens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/tokens");
+    std::fs::copy(real_tokens.join("base.json"), tokens_dir.join("base.json")).unwrap();
+    std::fs::copy(
+        real_tokens.join("agent-palette.json"),
+        tokens_dir.join("agent-palette.json"),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(real_tokens.join("themes")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            std::fs::copy(&path, themes_dir.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+
+    // Corrupt smith-dark.json with an out-of-gamut color token.
+    let dark_path = themes_dir.join("smith-dark.json");
+    let mut dark: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dark_path).unwrap()).unwrap();
+    dark["colors"]["background"] = serde_json::json!({ "l": 0.7, "c": 0.4, "h": 150.0 });
+    std::fs::write(&dark_path, serde_json::to_string_pretty(&dark).unwrap()).unwrap();
+
+    let output = std::process::Command::new(&script)
+        .env("CARGO_MANIFEST_DIR", &manifest_dir)
+        .env("OUT_DIR", &fake_out)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "build script unexpectedly succeeded on out-of-gamut token"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("cargo:error="),
+        "expected cargo:error= output, got: {stdout}"
+    );
+}

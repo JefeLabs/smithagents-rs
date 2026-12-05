@@ -76,13 +76,17 @@ pub use install::{
     install_stops, run_install, Asked, InstallEvent, InstallKind, Step, StepNote, Unanswered,
 };
 pub use machine::{
-    parse_machine, parse_tools, BinFolder, BinOthers, Machine, MachineCheck, Tool, ToolFound, Tools,
+    parse_machine, parse_own_connection, parse_tools, BinFolder, BinOthers, Machine, MachineCheck,
+    Tool, ToolFound, Tools,
 };
-pub use ops::{DaemonLog, Remote, SshRemote, FINDER_FIXED_DIRS};
+pub use ops::{
+    parse_activate, parse_copy, parse_log, parse_start, parse_stop, DaemonLog, Remote, SshRemote,
+    FINDER_FIXED_DIRS,
+};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
 pub use scripts::{
-    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
-    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    copy_unpack_command, extract_framed, new_nonce, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT,
+    LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

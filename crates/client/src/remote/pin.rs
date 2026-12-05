@@ -1,22 +1,11 @@
 //! The pinned connection: TLS 1.3 to a daemon's HTTPS listener, trusting
 //! the one certificate whose SHA-256 is the fingerprint read with the token
 //! from the daemon's lockfile.
-//!
-//! The pin is the whole trust. The daemon's certificate is self-signed and
-//! names nothing, so no WebPKI or platform policy is applied (any would
-//! refuse it): names, dates and the system's root certificates play no
-//! part. The handshake's signature is still verified against the pinned
-//! certificate's key, with aws-lc-rs's TLS 1.3 algorithms, so a peer that
-//! shows the certificate without holding its key is refused too.
-//!
-//! Nothing is written on the connection before [`connect_pinned`] returns
-//! it, which is only after a handshake that passed the pin: a peer that
-//! fails it gets no byte of a request.
 
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -24,7 +13,8 @@ use rustls::client::Resumption;
 use rustls::crypto::{verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerIncompatible, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, PeerIncompatible,
+    SignatureScheme,
 };
 use smithagents_core::daemon::Fingerprint;
 use socket2::{SockRef, TcpKeepalive};
@@ -61,37 +51,59 @@ pub enum PinError {
     Handshake(io::Error),
 }
 
-/// An idle connection is probed after this long without traffic, so a
-/// remote that vanished (asleep, a changed network) is noticed: the system
-/// then reports the connection dead, which ends whatever is carried on it.
+/// An idle connection is probed after this long without traffic.
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 /// Then a probe this often...
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 /// ...and this many unanswered ones end the connection.
 const KEEPALIVE_PROBES: u32 = 3;
 
+static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+
+fn crypto_provider() -> &'static Arc<CryptoProvider> {
+    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+/// Strips surrounding `[` / `]` from a bracketed IPv6 literal before
+/// `TcpStream::connect((host, port))`.
+pub(super) fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Builds a pinned TLS 1.3 `ClientConfig` once per route/fingerprint.
+pub(super) fn pinned_client_config(
+    fingerprint: &Fingerprint,
+) -> Result<Arc<ClientConfig>, PinError> {
+    let provider = Arc::clone(crypto_provider());
+    let verifier = Arc::new(PinnedCertificate::new(
+        fingerprint.clone(),
+        provider.signature_verification_algorithms,
+    ));
+    client_config(provider, verifier).map_err(|e| PinError::Handshake(io::Error::other(e)))
+}
+
 /// TCP to host:port (5 s), then a TLS 1.3 handshake (10 s, ALPN http/1.1)
 /// accepted only when the certificate's SHA-256 is `fingerprint` and the
-/// handshake's signature verifies against that certificate. Names, dates and
-/// the system's roots play no part.
-///
-/// No TLS session is resumed: every connection is a full handshake whose
-/// certificate is checked against the pin. The connection is kept alive by
-/// TCP probes: idle 30 s, then one every 10 s, three unanswered end it.
+/// handshake's signature verifies against that certificate.
 pub async fn connect_pinned(
     host: &str,
     port: u16,
     fingerprint: &Fingerprint,
 ) -> Result<TlsStream<TcpStream>, PinError> {
-    // One provider for the configuration and the verifier's algorithms.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = Arc::new(PinnedCertificate::new(
-        fingerprint.clone(),
-        provider.signature_verification_algorithms,
-    ));
-    let config = client_config(provider, Arc::clone(&verifier))
-        .map_err(|e| PinError::Handshake(io::Error::other(e)))?;
-    let tcp = match tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect((host, port))).await {
+    let config = pinned_client_config(fingerprint)?;
+    connect_pinned_with(host, port, config).await
+}
+
+/// [`connect_pinned`] using a pre-built `Arc<ClientConfig>`.
+pub(super) async fn connect_pinned_with(
+    host: &str,
+    port: u16,
+    config: Arc<ClientConfig>,
+) -> Result<TlsStream<TcpStream>, PinError> {
+    let bare = bare_host(host);
+    let tcp = match tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect((bare, port))).await {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(e)) => return Err(PinError::Unreachable(e)),
         Err(_) => {
@@ -99,8 +111,6 @@ pub async fn connect_pinned(
             return Err(PinError::Unreachable(late));
         }
     };
-    // Requests and the events socket's frames are small: none waits for an
-    // acknowledgement of the one before.
     let _ = tcp.set_nodelay(true);
     let probes = TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
@@ -112,7 +122,7 @@ pub async fn connect_pinned(
     let handshake = TlsConnector::from(config).connect(unused_name(), tcp);
     match tokio::time::timeout(HANDSHAKE_LIMIT, handshake).await {
         Ok(Ok(tls)) => Ok(tls),
-        Ok(Err(_)) if verifier.refused() => Err(PinError::Mismatch),
+        Ok(Err(ref e)) if is_pin_refused(e) => Err(PinError::Mismatch),
         Ok(Err(e)) if ended(&e) => Err(PinError::Closed),
         Ok(Err(e)) => Err(PinError::Handshake(e)),
         Err(_) => {
@@ -120,6 +130,38 @@ pub async fn connect_pinned(
             Err(PinError::Handshake(late))
         }
     }
+}
+
+/// Marker error returned from [`PinnedCertificate`] when the peer's certificate
+/// or signature does not match the pinned fingerprint.
+#[derive(Debug)]
+struct PinRefused;
+
+impl fmt::Display for PinRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("pinned certificate verification refused the peer")
+    }
+}
+
+impl std::error::Error for PinRefused {}
+
+fn is_pin_refused(err: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = current {
+        if let Some(rustls_err) = e.downcast_ref::<Error>() {
+            if matches!(
+                rustls_err,
+                Error::InvalidCertificate(CertificateError::Other(other))
+                    if other.0.downcast_ref::<PinRefused>().is_some()
+            ) {
+                return true;
+            }
+        }
+        current = e.source();
+    }
+    false
 }
 
 /// Whether a failed handshake's error says the connection ended or was
@@ -134,9 +176,8 @@ fn ended(e: &io::Error) -> bool {
     )
 }
 
-/// TLS 1.3 only, ALPN `http/1.1`, `provider` (aws-lc-rs, named by the
-/// caller: never a process default), `verifier` as the only trust, no
-/// session resumed and no name sent.
+/// TLS 1.3 only, ALPN `http/1.1`, `provider`, `verifier` as the only trust,
+/// no session resumed and no name sent.
 fn client_config(
     provider: Arc<CryptoProvider>,
     verifier: Arc<PinnedCertificate>,
@@ -152,34 +193,24 @@ fn client_config(
     Ok(Arc::new(config))
 }
 
-/// The name rustls is given for the server. Names play no part: none is
-/// sent (SNI is off), no session is kept under it, and the verifier ignores
-/// it, so a fixed one serves every host.
+/// The name rustls is given for the server.
 fn unused_name() -> ServerName<'static> {
     ServerName::IpAddress(std::net::IpAddr::from(Ipv4Addr::LOCALHOST).into())
 }
 
 /// Accepts the one certificate whose SHA-256 is the fingerprint, from a
-/// peer that signs the handshake with that certificate's key, and
-/// remembers when it refused the peer, so [`connect_pinned`] can tell a
-/// peer that is not the daemon from a handshake that failed otherwise.
-///
-/// Its `Debug` shows no digit of the fingerprint ([`Fingerprint`]'s is
-/// redacted).
+/// peer that signs the handshake with that certificate's key.
 #[derive(Debug)]
 struct PinnedCertificate {
     fingerprint: Fingerprint,
     algorithms: WebPkiSupportedAlgorithms,
-    refused: AtomicBool,
 }
 
 impl PinnedCertificate {
-    /// `algorithms`: those of the provider the configuration is built with.
     fn new(fingerprint: Fingerprint, algorithms: WebPkiSupportedAlgorithms) -> Self {
         Self {
             fingerprint,
             algorithms,
-            refused: AtomicBool::new(false),
         }
     }
 
@@ -187,22 +218,8 @@ impl PinnedCertificate {
         Fingerprint::of_der(certificate) == self.fingerprint
     }
 
-    /// `error`, having noted that the peer was refused.
-    fn refuse(&self, error: Error) -> Error {
-        self.refused.store(true, Ordering::SeqCst);
-        error
-    }
-
-    /// Whether the peer was refused: another certificate, or one it could
-    /// not sign for.
-    fn refused(&self) -> bool {
-        self.refused.load(Ordering::SeqCst)
-    }
-
     fn not_pinned(&self) -> Error {
-        self.refuse(Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure,
-        ))
+        Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(PinRefused))))
     }
 }
 
@@ -222,7 +239,6 @@ impl ServerCertVerifier for PinnedCertificate {
         }
     }
 
-    /// Never called (only TLS 1.3 is offered), and refuses if it were.
     fn verify_tls12_signature(
         &self,
         _message: &[u8],
@@ -234,9 +250,6 @@ impl ServerCertVerifier for PinnedCertificate {
         ))
     }
 
-    /// The signature must verify against the pinned certificate's key. rustls
-    /// hands this the certificate it just gave [`Self::verify_server_cert`];
-    /// it is checked against the pin again so this check stands on its own.
     fn verify_tls13_signature(
         &self,
         message: &[u8],
@@ -246,7 +259,7 @@ impl ServerCertVerifier for PinnedCertificate {
         if !self.is_pinned(cert) {
             return Err(self.not_pinned());
         }
-        verify_tls13_signature(message, cert, dss, &self.algorithms).map_err(|e| self.refuse(e))
+        verify_tls13_signature(message, cert, dss, &self.algorithms).map_err(|_| self.not_pinned())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

@@ -66,7 +66,7 @@ use crate::filters_vm::{
 };
 use crate::link::LinkError;
 use crate::model::Connection;
-use crate::shell_state::ShellState;
+use crate::shell_state::ShellServices;
 // For the links of the module's doc.
 #[cfg(doc)]
 use crate::table_vm::MAX_SORT_COLUMNS;
@@ -232,7 +232,7 @@ enum Entry {
 
 /// The filter chips of one tool's view, above its table.
 pub struct FilterBar {
-    state: Entity<ShellState>,
+    services: ShellServices,
     table: Entity<TableState<ToolTable>>,
     /// Each chip's focus by its key, so the focus goes back to it.
     focus: HashMap<String, FocusHandle>,
@@ -248,7 +248,7 @@ pub struct FilterBar {
     /// The menu drawn now, as its builder made it, so an answer can fill it.
     popup: Rc<RefCell<Option<WeakEntity<PopupMenu>>>>,
     openings: u64,
-    _observe: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<FilterBarEvent> for FilterBar {}
@@ -256,16 +256,17 @@ impl EventEmitter<FilterBarEvent> for FilterBar {}
 impl FilterBar {
     /// The bar of the table `table`, whose view, fields and filter it shows.
     pub(crate) fn new(
-        state: Entity<ShellState>,
+        services: ShellServices,
         table: Entity<TableState<ToolTable>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = [
-            cx.observe(&state, |_, _, cx| cx.notify()),
+        let subscriptions = vec![
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&table, |_, _, cx| cx.notify()),
         ];
         Self {
-            state,
+            services,
             table,
             focus: HashMap::new(),
             sort_focus: cx.focus_handle(),
@@ -276,7 +277,7 @@ impl FilterBar {
             menu: None,
             popup: Rc::new(RefCell::new(None)),
             openings: 0,
-            _observe: observe,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -386,18 +387,19 @@ impl FilterBar {
             _ask: None,
         };
         if matches!(editor, Editor::Values | Editor::OneRecord) {
-            let command = {
-                let state = self.state.read(cx);
+            let (command, timeout) = {
+                let conn = self.services.connection.read(cx);
                 let table = self.table.read(cx).delegate();
-                let connected = state.model().connection() == Connection::Connected;
-                state.tool_commands().filter(|_| connected).map(|commands| {
-                    commands.plugin_values(table.plugin(), &table.view().resource, key)
-                })
+                let connected = conn.connection() == Connection::Connected;
+                (
+                    conn.tool_commands().filter(|_| connected).map(|commands| {
+                        commands.plugin_values(table.plugin(), &table.view().resource, key)
+                    }),
+                    conn.command_timeout(),
+                )
             };
             if let Some(command) = command {
-                let timer = cx
-                    .background_executor()
-                    .timer(self.state.read(cx).command_timeout());
+                let timer = cx.background_executor().timer(timeout);
                 menu.values = Values::Loading;
                 menu._ask = Some(cx.spawn_in(window, async move |bar, cx| {
                     let answer = answered(command, timer).await;
@@ -911,6 +913,7 @@ impl FilterBar {
                         fill_menu(menu, entries, &bar, &menu_key)
                     })
                     .on_open_change(move |open, window, cx| {
+                        crate::views::overlay::set_menu_occluded(*open, window, cx);
                         let _ = opened.update(cx, |bar, cx| {
                             if *open {
                                 bar.menu_opened(&key, editor, window, cx)
@@ -929,22 +932,25 @@ impl FilterBar {
     fn sort_button(&self, name: String, cx: &mut Context<Self>) -> AnyElement {
         let name = SharedString::from(name);
         let bar = cx.entity().downgrade();
-        Button::new(SORT_BUTTON_ID)
-            .label(SORT_LABEL)
-            .accessibility_label(name.clone())
-            .tooltip(name)
-            .outline()
-            .small()
-            .flex_none()
-            .track_focus(&self.sort_focus)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        crate::views::overlay::dropdown_menu_with_anchor(
+            Button::new(SORT_BUTTON_ID)
+                .label(SORT_LABEL)
+                .accessibility_label(name.clone())
+                .tooltip(name)
+                .outline()
+                .small()
+                .flex_none()
+                .track_focus(&self.sort_focus),
+            Anchor::TopRight,
+            move |menu, _, cx| {
                 let entries = bar
                     .upgrade()
                     .map(|bar| bar.read(cx).sort_entries(cx))
                     .unwrap_or_default();
                 fill_sort_menu(menu, entries, &bar)
-            })
-            .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 
     /// The editor line: its input or inputs, `Apply` while what is typed is
@@ -1035,7 +1041,7 @@ impl Render for FilterBar {
         if chips_now.is_empty() && !reset && sort.is_none() {
             return div().into_any_element();
         }
-        let native = self.state.read(cx).shared_native_theme();
+        let native = self.services.appearance.read(cx).native_theme();
         let (_, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let paint = Paint {
             foreground,

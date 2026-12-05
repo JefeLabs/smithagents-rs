@@ -195,7 +195,8 @@ fn sheet(
 ) {
     let state = state.clone();
     cx.update_window(window.into(), |_, window, cx| {
-        run_sheet::open(state, which, window, cx)
+        let services = state.read(cx).services().clone();
+        run_sheet::open(services, which, window, cx)
     })
     .unwrap();
     frame(cx, window);

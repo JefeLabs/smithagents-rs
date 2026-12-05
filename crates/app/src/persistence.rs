@@ -1,0 +1,411 @@
+//! Background coalescing persistence worker for atomic file writes.
+//!
+//! Runs a single dedicated OS thread (`"smithagents-persist"`) so `write_all` +
+//! `sync_all` + atomic rename never blocks the GPUI main thread.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use futures::channel::oneshot;
+
+use crate::atomic_file;
+
+type FileKey = (PathBuf, String);
+type ErrorCallback = Box<dyn FnOnce(io::Error) + Send>;
+
+struct PendingWrite {
+    bytes: Vec<u8>,
+    on_errors: Vec<ErrorCallback>,
+    waiters: Vec<oneshot::Sender<io::Result<()>>>,
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    order: VecDeque<FileKey>,
+    entries: HashMap<FileKey, PendingWrite>,
+    flushes: Vec<oneshot::Sender<()>>,
+    shutdown: bool,
+}
+
+/// Coalescing background writer owned by [`AppRoot`](crate::app_root::AppRoot).
+///
+/// - Writes to **different** files execute in FIFO arrival order.
+/// - Multiple writes to the **same** `(dir, file_name)` while queued coalesce
+///   to the latest bytes while preserving all confirmation waiters.
+pub struct PersistenceWorker {
+    queue: Arc<(Mutex<PendingQueue>, Condvar)>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    timed_out: AtomicBool,
+}
+
+impl std::fmt::Debug for PersistenceWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistenceWorker").finish_non_exhaustive()
+    }
+}
+
+impl PersistenceWorker {
+    /// Starts the dedicated persistence thread (`"smithagents-persist"`).
+    pub fn start() -> io::Result<Self> {
+        let queue = Arc::new((Mutex::new(PendingQueue::default()), Condvar::new()));
+        let worker_queue = queue.clone();
+        let thread = std::thread::Builder::new()
+            .name("smithagents-persist".into())
+            .spawn(move || worker_loop(&worker_queue))?;
+        Ok(Self {
+            queue,
+            thread: Mutex::new(Some(thread)),
+            timed_out: AtomicBool::new(false),
+        })
+    }
+
+    /// Enqueues a non-blocking, fire-and-forget coalesced write.
+    pub fn enqueue(
+        &self,
+        dir: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+        on_error: Option<ErrorCallback>,
+    ) {
+        self.push_job(dir, file_name, bytes, on_error, None);
+    }
+
+    /// Enqueues a coalesced write and resolves once it has durably landed on
+    /// disk (or failed).
+    pub fn write_confirmed(
+        &self,
+        dir: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'static {
+        let (tx, rx) = oneshot::channel();
+        self.push_job(dir, file_name, bytes, None, Some(tx));
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Err(io::Error::other("persistence worker stopped")))
+        }
+    }
+
+    /// Drains all currently queued writes off the calling thread, bounded by
+    /// `timeout`. Returns `true` if the queue flushed within `timeout`, `false`
+    /// if `timeout` elapsed first.
+    pub fn flush_async(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let (tx, rx) = oneshot::channel::<()>();
+        {
+            let (lock, cv) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                drop(guard);
+                let _ = tx.send(());
+            } else {
+                guard.flushes.push(tx);
+                cv.notify_one();
+            }
+        }
+        let worker = self.clone();
+        async move {
+            let (done_tx, done_rx) = oneshot::channel::<bool>();
+            let waiter = std::thread::Builder::new()
+                .name("smithagents-persist-flush".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + timeout;
+                    let mut rx = rx;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(Some(())) => {
+                                let _ = done_tx.send(true);
+                                return;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                // Sender dropped => worker exited.
+                                let _ = done_tx.send(true);
+                                return;
+                            }
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            worker.timed_out.store(true, Ordering::SeqCst);
+                            let _ = done_tx.send(false);
+                            return;
+                        }
+                        let step = (deadline - now).min(Duration::from_millis(5));
+                        std::thread::sleep(step);
+                    }
+                });
+            if waiter.is_err() {
+                return false;
+            }
+            done_rx.await.unwrap_or(false)
+        }
+    }
+
+    fn push_job(
+        &self,
+        dir: PathBuf,
+        file_name: String,
+        bytes: Vec<u8>,
+        on_error: Option<ErrorCallback>,
+        waiter: Option<oneshot::Sender<io::Result<()>>>,
+    ) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutdown {
+            if let Some(tx) = waiter {
+                let _ = tx.send(Err(io::Error::other("persistence worker shut down")));
+            }
+            if let Some(cb) = on_error {
+                cb(io::Error::other("persistence worker shut down"));
+            }
+            return;
+        }
+        let key = (dir, file_name);
+        if let Some(existing) = guard.entries.get_mut(&key) {
+            existing.bytes = bytes;
+            if let Some(cb) = on_error {
+                existing.on_errors.push(cb);
+            }
+            if let Some(tx) = waiter {
+                existing.waiters.push(tx);
+            }
+        } else {
+            guard.order.push_back(key.clone());
+            guard.entries.insert(
+                key,
+                PendingWrite {
+                    bytes,
+                    on_errors: on_error.into_iter().collect(),
+                    waiters: waiter.into_iter().collect(),
+                },
+            );
+        }
+        cv.notify_one();
+    }
+}
+
+impl Drop for PersistenceWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            cv.notify_all();
+        }
+        if !self.timed_out.load(Ordering::SeqCst) {
+            if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+enum NextWork {
+    Write { key: FileKey, job: PendingWrite },
+    Flush(Vec<oneshot::Sender<()>>),
+    Exit,
+}
+
+fn worker_loop(queue: &(Mutex<PendingQueue>, Condvar)) {
+    let (lock, cv) = queue;
+    loop {
+        let next = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(key) = guard.order.pop_front() {
+                    if let Some(job) = guard.entries.remove(&key) {
+                        break NextWork::Write { key, job };
+                    }
+                    continue;
+                }
+                if !guard.flushes.is_empty() {
+                    let flushes = std::mem::take(&mut guard.flushes);
+                    break NextWork::Flush(flushes);
+                }
+                if guard.shutdown {
+                    break NextWork::Exit;
+                }
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match next {
+            NextWork::Write {
+                key: (dir, file_name),
+                job,
+            } => {
+                let result = atomic_file::write_private(&dir, &file_name, &job.bytes);
+                match result {
+                    Ok(()) => {
+                        for tx in job.waiters {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let kind = err.kind();
+                        let msg = err.to_string();
+                        for tx in job.waiters {
+                            let _ = tx.send(Err(io::Error::new(kind, msg.clone())));
+                        }
+                        for cb in job.on_errors {
+                            cb(io::Error::new(kind, msg.clone()));
+                        }
+                    }
+                }
+            }
+            NextWork::Flush(flushes) => {
+                for tx in flushes {
+                    let _ = tx.send(());
+                }
+            }
+            NextWork::Exit => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    use futures::executor::block_on;
+
+    use super::*;
+
+    #[test]
+    fn coalesces_latest_write_per_file_and_preserves_fifo_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().to_path_buf();
+        let path_b = dir.path().to_path_buf();
+
+        // Hold the worker's queue lock so we can inspect queue coalescing deterministically.
+        let worker = Arc::new(PersistenceWorker::start().unwrap());
+        {
+            let (lock, _) = &*worker.queue;
+            let _guard = lock.lock().unwrap();
+            // Worker is idle waiting on condvar; dropping _guard is tested below,
+            // wait: push_job locks worker.queue, so let's test coalescing on a
+            // detached queue + end-to-end persistence on worker.
+        }
+
+        // Direct queue coalescing invariant: 1 queue slot per key, latest bytes,
+        // preserving FIFO across distinct files and accumulating all confirmation waiters.
+        let worker2 = PersistenceWorker {
+            queue: Arc::new((Mutex::new(PendingQueue::default()), Condvar::new())),
+            thread: Mutex::new(None),
+            timed_out: AtomicBool::new(false),
+        };
+        let mut w1 = Vec::new();
+        for payload in [b"a1".to_vec(), b"a2".to_vec(), b"a3".to_vec()] {
+            let (tx, rx) = oneshot::channel();
+            w1.push(rx);
+            worker2.push_job(path_a.clone(), "a.json".to_owned(), payload, None, Some(tx));
+        }
+        worker2.push_job(
+            path_b.clone(),
+            "b.json".to_owned(),
+            b"b1".to_vec(),
+            None,
+            None,
+        );
+        worker2.push_job(
+            path_a.clone(),
+            "a.json".to_owned(),
+            b"a4".to_vec(),
+            None,
+            None,
+        );
+        {
+            let (lock, _) = &*worker2.queue;
+            let q = lock.lock().unwrap();
+            assert_eq!(q.order.len(), 2, "coalesced keys occupy one FIFO slot each");
+            assert_eq!(q.order[0].1, "a.json");
+            assert_eq!(q.order[1].1, "b.json");
+            let entry_a = &q.entries[&(path_a.clone(), "a.json".to_owned())];
+            assert_eq!(entry_a.bytes, b"a4");
+            assert_eq!(entry_a.waiters.len(), 3, "every waiter is preserved");
+        }
+        // Drain worker2 queue manually through the same worker_loop Exit path:
+        {
+            let (lock, _) = &*worker2.queue;
+            let mut q = lock.lock().unwrap();
+            q.shutdown = true;
+        }
+        worker_loop(&worker2.queue);
+        for rx in w1 {
+            assert!(block_on(rx).unwrap().is_ok());
+        }
+        assert_eq!(fs::read(dir.path().join("a.json")).unwrap(), b"a4");
+        assert_eq!(fs::read(dir.path().join("b.json")).unwrap(), b"b1");
+
+        // End-to-end FIFO + flush_async on the live background thread:
+        worker.enqueue(
+            dir.path().to_path_buf(),
+            "first.txt".to_owned(),
+            b"one".to_vec(),
+            None,
+        );
+        worker.enqueue(
+            dir.path().to_path_buf(),
+            "second.txt".to_owned(),
+            b"two".to_vec(),
+            None,
+        );
+        worker.enqueue(
+            dir.path().to_path_buf(),
+            "first.txt".to_owned(),
+            b"one-updated".to_vec(),
+            None,
+        );
+        assert!(block_on(worker.flush_async(Duration::from_secs(2))));
+        assert_eq!(
+            fs::read(dir.path().join("first.txt")).unwrap(),
+            b"one-updated"
+        );
+        assert_eq!(fs::read(dir.path().join("second.txt")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn write_confirmed_barriers_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Arc::new(PersistenceWorker::start().unwrap());
+
+        let ok = block_on(worker.write_confirmed(
+            dir.path().to_path_buf(),
+            "ok.json".to_owned(),
+            br#"{"ok":true}"#.to_vec(),
+        ));
+        assert!(ok.is_ok());
+        assert_eq!(
+            fs::read(dir.path().join("ok.json")).unwrap(),
+            br#"{"ok":true}"#
+        );
+
+        // Parent path is an existing regular file => atomic write fails and error propagates.
+        let file_as_dir = dir.path().join("not_a_dir");
+        fs::write(&file_as_dir, b"file").unwrap();
+        let err_cb = Arc::new(AtomicBool::new(false));
+        let err_flag = err_cb.clone();
+        worker.enqueue(
+            file_as_dir.clone(),
+            "bad.json".to_owned(),
+            b"data".to_vec(),
+            Some(Box::new(move |_| {
+                err_flag.store(true, AtomicOrdering::SeqCst);
+            })),
+        );
+        let res =
+            block_on(worker.write_confirmed(file_as_dir, "bad2.json".to_owned(), b"data".to_vec()));
+        assert!(res.is_err());
+        assert!(block_on(worker.flush_async(Duration::from_secs(2))));
+        assert!(err_cb.load(AtomicOrdering::SeqCst));
+    }
+}

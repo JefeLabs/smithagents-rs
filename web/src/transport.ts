@@ -9,14 +9,26 @@ function lastUserText(messages: UIMessage[]): string {
 
 export function makeTransport(cfg: HostConfig): DefaultChatTransport<UIMessage> {
   return new DefaultChatTransport<UIMessage>({
-    api: `${cfg.baseUrl}/v1/agents/${encodeURIComponent(cfg.agentId)}/chat`,
-    headers: () => ({ Authorization: `Bearer ${cfg.token}` }),
+    api: cfg.bridge
+      ? `/v1/agents/${encodeURIComponent(cfg.agentId)}/chat`
+      : `${cfg.baseUrl}/v1/agents/${encodeURIComponent(cfg.agentId)}/chat`,
+    headers: (): Record<string, string> => (cfg.bridge ? {} : { Authorization: `Bearer ${cfg.token}` }),
     prepareSendMessagesRequest: ({ messages }) => ({ body: { text: lastUserText(messages) } }),
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       let res: Response;
       try {
-        res = await globalThis.fetch(input, init);
+        if (cfg.bridge) {
+          let text = "";
+          if (typeof init?.body === "string") {
+            const parsed = JSON.parse(init.body) as { text?: unknown };
+            if (typeof parsed.text === "string") text = parsed.text;
+          }
+          res = await cfg.bridge.openChatStream(cfg.agentId, text, init?.signal ?? undefined);
+        } else {
+          res = await globalThis.fetch(input, init);
+        }
       } catch (e) {
+        if (e instanceof ApiError) throw e;
         if (e instanceof DOMException && e.name === "AbortError") throw e;
         throw new ApiError(0, "network", "Could not reach the daemon.");
       }

@@ -1,8 +1,9 @@
 //! The plugin manager: every plugin's state, when each of its resources
 //! syncs, the runs themselves, and the events they publish.
 //!
-//! - [`schedule`]: one task wakes at the earliest due time and starts runs, at
-//!   most one per plugin; a semaphore keeps `max_concurrent` calls at once.
+//! - [`schedule`]: one task wakes at the earliest due time and starts runs, up
+//!   to `max_concurrent_per_plugin` per plugin; a semaphore keeps `max_concurrent`
+//!   calls at once.
 //! - [`run`]: one run of one resource: settings, commands and secrets checks,
 //!   pages, outcome.
 //! - [`status`]: the [`PluginStatus`] the API and events carry.
@@ -18,10 +19,9 @@
 //! [`PluginsView`] of the manager, never the manager itself.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
-//! which tests replace. A call into a plugin is never cancelled: a native
-//! runtime marks itself stopped only when its own timeout fires, so a dropped
-//! call would leave a stuck thread behind a plugin that looks healthy.
-//! Disabling, new settings and shutdown take effect between pages.
+//! which tests replace. Timeouts and dropped futures cancel cooperative HTTP
+//! calls via `CallCancel`, and disabling, new settings and shutdown take effect
+//! between pages.
 
 mod actions;
 mod commands;
@@ -81,6 +81,8 @@ const BUILT_IN_SORTS: [&str; 2] = ["title", "updated_at"];
 pub struct ManagerConfig {
     /// Plugin calls running at once, across all plugins.
     pub max_concurrent: usize,
+    /// Resources of a single plugin syncing at once (clamped to at least 1).
+    pub max_concurrent_per_plugin: usize,
     /// Pages one run may fetch before it waits for the next interval.
     pub pages_per_run: u32,
     /// The first retry delay after a failure; it doubles with each failure.
@@ -101,7 +103,8 @@ pub struct ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> ManagerConfig {
         ManagerConfig {
-            max_concurrent: 4,
+            max_concurrent: 8,
+            max_concurrent_per_plugin: 2,
             pages_per_run: 20,
             backoff_min: Duration::from_secs(30),
             backoff_max: Duration::from_secs(30 * 60),
@@ -113,11 +116,32 @@ impl Default for ManagerConfig {
     }
 }
 
-/// A discovered plugin and its runtime, or why the runtime could not be built.
+/// How a loaded plugin executes syncs and actions.
+#[derive(Clone)]
+pub enum PluginBackend {
+    /// Executable plugin code (`WasmRuntime` in production; `LinkedRuntime` in Rust tests).
+    Code(Arc<dyn PluginRuntime>),
+    /// Manifest-only built-in plugin (`workbrokr`): resources and actions run declared commands.
+    Command,
+    /// Manifest-only embedded plugin (`feedback`, `claude-code`, `agy`, `codex`): no resources.
+    ManifestOnly,
+}
+
+impl fmt::Debug for PluginBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginBackend::Code(rt) => f.debug_tuple("Code").field(&rt.mode()).finish(),
+            PluginBackend::Command => f.write_str("Command"),
+            PluginBackend::ManifestOnly => f.write_str("ManifestOnly"),
+        }
+    }
+}
+
+/// A discovered plugin and its backend, or why the backend could not be built.
 pub struct LoadedPlugin {
     pub manifest: Manifest,
     pub origin: Origin,
-    pub runtime: Result<Arc<dyn PluginRuntime>, String>,
+    pub backend: Result<PluginBackend, String>,
     /// The icon files that loaded ([`Discovered::icons`](super::Discovered::icons)).
     pub icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured, such as an icon file that was
@@ -420,6 +444,8 @@ struct Inner {
     plugins: BTreeMap<String, Managed>,
     /// One permit per call allowed at once; closed at shutdown.
     permits: Arc<Semaphore>,
+    /// Maximum resources of one plugin allowed to sync concurrently.
+    max_concurrent_per_plugin: usize,
     /// Wakes the scheduler: a run ended, or a plugin or resource changed.
     wake: Arc<Notify>,
     /// Runs started and not yet ended.
@@ -479,7 +505,7 @@ struct Managed {
 }
 
 struct Loaded {
-    runtime: Arc<dyn PluginRuntime>,
+    backend: PluginBackend,
     services: Arc<HostServices>,
 }
 
@@ -502,7 +528,6 @@ struct Live {
     /// Bumped by new settings and by enabling: a run that started before
     /// stops after its current call, and its outcome does not hold the plugin.
     generation: u64,
-    running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
     /// The answer of the last check of the plugin's commands, and the check
@@ -526,14 +551,6 @@ enum Problem {
         commands: Vec<MissingCommand>,
         message: String,
     },
-    /// Until the daemon restarts: a native call is stuck or crashed.
-    Failed { message: String },
-}
-
-struct Running {
-    kind: String,
-    /// Tells this run's end from a later run's start.
-    token: u64,
 }
 
 struct ResourceLive {
@@ -546,6 +563,10 @@ struct ResourceLive {
     /// Also asked for by an action's run that handed requests to the
     /// service ([`Inner::request_sync`]), only while the plugin is not held.
     forced: bool,
+    /// Token of this resource's active run, if syncing right now.
+    running: Option<u64>,
+    /// Bumped whenever a parent-resource delete cascades a restart onto this resource.
+    listing_generation: u64,
 }
 
 impl Managed {
@@ -570,7 +591,7 @@ impl Managed {
     /// one rule for both the icon a status names and the file a route
     /// serves, so that the two always agree.
     fn shown_icon<'a>(&'a self, tool: Option<&'a ToolDecl>) -> Option<ShownIcon<'a>> {
-        let own = || self.declared_icon(self.manifest.icon.as_ref(), None);
+        let own = || self.declared_icon(self.manifest.icon(), None);
         match tool {
             None => own(),
             Some(t) => self
@@ -598,11 +619,13 @@ impl Managed {
         }
     }
 
-    /// Clears `running` if run `token` still holds it.
-    fn end_run(&self, token: u64) {
+    /// Clears `running` on resource `kind` if run `token` still holds it.
+    fn end_run(&self, kind: &str, token: u64) {
         let mut live = self.live();
-        if live.running.as_ref().is_some_and(|r| r.token == token) {
-            live.running = None;
+        if let Some(r) = live.resource_mut(kind) {
+            if r.running == Some(token) {
+                r.running = None;
+            }
         }
     }
 }
@@ -616,6 +639,13 @@ impl Live {
         self.resources.iter_mut().find(|r| r.kind == kind)
     }
 
+    fn running_count(&self) -> usize {
+        self.resources
+            .iter()
+            .filter(|r| r.running.is_some())
+            .count()
+    }
+
     /// Why the plugin needs settings, if it does: its stored settings do not
     /// validate, or a run was told so by the plugin.
     fn settings_problem(&self) -> Option<&str> {
@@ -624,33 +654,15 @@ impl Live {
         }
         match &self.problem {
             Some(Problem::NeedsSettings { message }) => Some(message),
-            Some(
-                Problem::NeedsAuth { .. } | Problem::NeedsSetup { .. } | Problem::Failed { .. },
-            )
-            | None => None,
-        }
-    }
-
-    fn is_failed(&self) -> bool {
-        match &self.problem {
-            Some(Problem::Failed { .. }) => true,
-            Some(
-                Problem::NeedsAuth { .. }
-                | Problem::NeedsSettings { .. }
-                | Problem::NeedsSetup { .. },
-            )
-            | None => false,
+            Some(Problem::NeedsAuth { .. } | Problem::NeedsSetup { .. }) | None => None,
         }
     }
 
     /// New settings or enabling: forget failures, auth, settings and setup
-    /// problems and the last command check (a stopped plugin stays stopped),
-    /// and make everything due now.
+    /// problems and the last command check, and make everything due now.
     fn reset(&mut self, now: Instant, wall: DateTime<Utc>) {
         self.generation += 1;
-        if !self.is_failed() {
-            self.problem = None;
-        }
+        self.problem = None;
         self.command_checks.forget();
         for r in &mut self.resources {
             r.sync.failures = 0;
@@ -721,7 +733,24 @@ impl PluginManager {
         plugins: Vec<LoadedPlugin>,
         cfg: ManagerConfig,
     ) -> Result<PluginManager, ManagerError> {
-        Self::launch(store, bus, secrets, plugins, cfg, Arc::new(Utc::now)).await
+        let (manager, ()) = Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), |_, _| {
+            (secrets, ())
+        })
+        .await?;
+        Ok(manager)
+    }
+
+    /// Atomically constructs [`PluginManager`] and a coupled secret source (such
+    /// as [`crate::secrets::SecretsService`]) via [`Arc::new_cyclic`], so the
+    /// secret source holds an immutable [`PluginsView`] before any task starts.
+    pub async fn start_with_secrets<S>(
+        store: Store,
+        bus: EventBus,
+        plugins: Vec<LoadedPlugin>,
+        cfg: ManagerConfig,
+        make_secrets: impl FnOnce(PluginsView, &[LoadedPlugin]) -> (Arc<dyn SecretSource>, S),
+    ) -> Result<(PluginManager, S), ManagerError> {
+        Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), make_secrets).await
     }
 
     /// [`Self::start`] with a wall clock of the test's choosing.
@@ -734,67 +763,90 @@ impl PluginManager {
         cfg: ManagerConfig,
         clock: WallClock,
     ) -> Result<PluginManager, ManagerError> {
-        Self::launch(store, bus, secrets, plugins, cfg, clock).await
+        let (manager, ()) =
+            Self::launch(store, bus, plugins, cfg, clock, |_, _| (secrets, ())).await?;
+        Ok(manager)
     }
 
-    async fn launch(
+    async fn launch<S>(
         store: Store,
         bus: EventBus,
-        secrets: Arc<dyn SecretSource>,
         plugins: Vec<LoadedPlugin>,
         cfg: ManagerConfig,
         clock: WallClock,
-    ) -> Result<PluginManager, ManagerError> {
+        make_secrets: impl FnOnce(PluginsView, &[LoadedPlugin]) -> (Arc<dyn SecretSource>, S),
+    ) -> Result<(PluginManager, S), ManagerError> {
         let mut ids = HashSet::new();
-        let plugins: Vec<LoadedPlugin> = plugins
+        let mut plugins: Vec<LoadedPlugin> = plugins
             .into_iter()
             .filter(|plugin| {
-                let first = ids.insert(plugin.manifest.id.to_string());
+                let first = ids.insert(plugin.manifest.id().to_string());
                 if !first {
-                    tracing::warn!(plugin = %plugin.manifest.id, "a plugin id is listed twice; the first is kept");
+                    tracing::warn!(plugin = %plugin.manifest.id(), "a plugin id is listed twice; the first is kept");
                 }
                 first
             })
             // As discovery refuses it, should a list bypass discovery.
             .filter(|plugin| {
                 let refused =
-                    plugin.origin == Origin::Installed && plugin.manifest.provides.agent.is_some();
+                    plugin.origin == Origin::Installed && plugin.manifest.provides().agent.is_some();
                 if refused {
-                    tracing::warn!(plugin = %plugin.manifest.id, reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
+                    tracing::warn!(plugin = %plugin.manifest.id(), reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
                 }
                 !refused
             })
             .collect();
         let (agents, sentences) = agents::honour(&plugins);
-        let mut managed = BTreeMap::new();
-        for (mut plugin, sentences) in plugins.into_iter().zip(sentences) {
-            let id = plugin.manifest.id.to_string();
-            plugin.notes.extend(sentences);
-            let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
-            managed.insert(id, plugin);
+        for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
+            plugin.notes.extend(extra_notes);
         }
-        let actions = actions::ActionsState::new(managed.keys(), cfg.home);
+        let mut prepared = Vec::with_capacity(plugins.len());
+        let mut action_ids = Vec::with_capacity(plugins.len());
+        for plugin in &plugins {
+            let id = plugin.manifest.id().to_string();
+            let prep = prepare_stored(&store, &clock, &id, &plugin.manifest, plugin.origin).await?;
+            action_ids.push(id);
+            prepared.push(prep);
+        }
+        let commands = match (cfg.commands.mise_home(), &cfg.home) {
+            (None, Some(home)) => cfg.commands.with_mise_home(home.clone()),
+            _ => cfg.commands,
+        };
+        let actions = actions::ActionsState::new(action_ids.iter(), cfg.home);
         let (active, _) = watch::channel(0);
-        let inner = Arc::new(Inner {
-            store,
-            bus,
-            secrets,
-            clock,
-            pages_per_run: cfg.pages_per_run.max(1),
-            backoff_min: cfg.backoff_min,
-            backoff_max: cfg.backoff_max,
-            plugins: managed,
-            permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
-            wake: Arc::new(Notify::new()),
-            active,
-            commands: cfg.commands,
-            installing: AtomicBool::new(false),
-            next_token: AtomicU64::new(1),
-            stopping: AtomicBool::new(false),
-            scheduler: Mutex::new(None),
-            agents,
-            actions,
-            mise: cfg.mise,
+        let mut built_extra = None;
+        let inner = Arc::new_cyclic(|weak| {
+            let view = PluginsView(weak.clone());
+            let (secrets, extra) = make_secrets(view, &plugins);
+            built_extra = Some(extra);
+            let mut managed = BTreeMap::new();
+            for (plugin, prep) in plugins.into_iter().zip(prepared) {
+                let id = plugin.manifest.id().to_string();
+                let m = build_managed(plugin, prep, &secrets, &cfg.http, &clock);
+                managed.insert(id, m);
+            }
+            Inner {
+                store,
+                bus,
+                secrets,
+                clock,
+                pages_per_run: cfg.pages_per_run.max(1),
+                backoff_min: cfg.backoff_min,
+                backoff_max: cfg.backoff_max,
+                plugins: managed,
+                permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
+                max_concurrent_per_plugin: cfg.max_concurrent_per_plugin.max(1),
+                wake: Arc::new(Notify::new()),
+                active,
+                commands,
+                installing: AtomicBool::new(false),
+                next_token: AtomicU64::new(1),
+                stopping: AtomicBool::new(false),
+                scheduler: Mutex::new(None),
+                agents,
+                actions,
+                mise: cfg.mise,
+            }
         });
         // Nothing else can change a run yet: the scheduler and the sweep's
         // task start below, and no route has the manager before this
@@ -811,7 +863,8 @@ impl PluginManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
         actions::life::start_sweeping(&inner);
-        Ok(PluginManager { inner })
+        let extra = built_extra.ok_or(ManagerError::Disabled)?;
+        Ok((PluginManager { inner }, extra))
     }
 
     /// Every plugin, sorted by id. Their statuses are read together, so the
@@ -843,34 +896,43 @@ impl PluginManager {
             .values()
             .filter(|plugin| plugin.live().enabled)
             .collect();
-        plugins
-            .sort_by_cached_key(|plugin| (plugin.manifest.name.to_lowercase(), plugin.id.clone()));
-        let mut out = Vec::new();
-        for plugin in plugins {
-            out.extend(status::tools(&self.inner, plugin).await);
-        }
-        out
+        plugins.sort_by_cached_key(|plugin| {
+            (plugin.manifest.name().to_lowercase(), plugin.id.clone())
+        });
+        futures::future::join_all(
+            plugins
+                .into_iter()
+                .map(|plugin| status::tools(&self.inner, plugin)),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Everything that can be composed: every enabled plugin, sorted by id,
     /// with its resources and their fields and its views; and the
     /// vocabulary.
     pub async fn catalog(&self) -> Catalog {
-        let mut plugins = Vec::new();
-        for plugin in self.inner.plugins.values() {
-            if !plugin.live().enabled {
-                continue;
-            }
-            let status = status::status(&self.inner, plugin).await;
-            plugins.push(CatalogPlugin {
+        let statuses = futures::future::join_all(
+            self.inner
+                .plugins
+                .values()
+                .filter(|plugin| plugin.live().enabled)
+                .map(|plugin| status::status(&self.inner, plugin)),
+        )
+        .await;
+        let plugins = statuses
+            .into_iter()
+            .map(|status| CatalogPlugin {
                 id: status.id,
                 name: status.name,
                 state: status.state,
                 resources: status.resources,
                 views: status.views,
                 actions: status.actions,
-            });
-        }
+            })
+            .collect();
         Catalog {
             filter_grammar: FILTER_GRAMMAR,
             plugins,
@@ -890,7 +952,7 @@ impl PluginManager {
             Some(tool) => Some(
                 plugin
                     .manifest
-                    .tools
+                    .tools()
                     .iter()
                     .find(|t| t.id == tool)
                     .ok_or(ManagerError::UnknownTool)?,
@@ -935,7 +997,7 @@ impl PluginManager {
             }
         }
         if enabled {
-            inner.secrets.forget(&plugin.manifest.id);
+            inner.secrets.forget(plugin.manifest.id());
             inner.persist_all(plugin).await;
         }
         inner.wake.notify_one();
@@ -955,7 +1017,8 @@ impl PluginManager {
     pub async fn set_settings(&self, id: &str, value: Value) -> Result<PluginStatus, ManagerError> {
         let inner = &self.inner;
         let plugin = inner.plugin(id)?;
-        settings::effective(&plugin.manifest, &value).map_err(ManagerError::InvalidSettings)?;
+        let effective =
+            settings::effective(&plugin.manifest, &value).map_err(ManagerError::InvalidSettings)?;
         {
             let _config = plugin.config_writes.lock().await;
             if plugin.is_unreadable() {
@@ -972,12 +1035,15 @@ impl PluginManager {
                 };
                 inner.store.set_plugin_config(id, &config).await?;
                 let mut live = plugin.live();
+                if let Ok(loaded) = &plugin.loaded {
+                    loaded.services.set_hosts_from_settings(&effective);
+                }
                 live.settings = value;
                 live.settings_error = None;
                 live.reset(Instant::now(), inner.now());
             }
         }
-        inner.secrets.forget(&plugin.manifest.id);
+        inner.secrets.forget(plugin.manifest.id());
         inner.persist_all(plugin).await;
         inner.wake.notify_one();
         Ok(inner.publish_status(plugin).await)
@@ -993,20 +1059,16 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         {
             let mut live = plugin.live();
-            if live.resource(resource).is_none() {
+            let Some(running) = live.resource(resource).map(|r| r.running.is_some()) else {
                 return Err(ManagerError::UnknownResource);
-            }
-            if !plugin.can_run()
-                || !live.enabled
-                || live.is_failed()
-                || self.inner.stopping.load(Ordering::SeqCst)
-            {
+            };
+            if !plugin.can_run() || !live.enabled || self.inner.stopping.load(Ordering::SeqCst) {
                 return Err(ManagerError::Disabled);
             }
             if let Some(message) = live.settings_problem() {
                 return Err(ManagerError::InvalidSettings(message.to_string()));
             }
-            if live.running.as_ref().is_some_and(|r| r.kind == resource) {
+            if running {
                 return Err(ManagerError::Busy);
             }
             if let Some(r) = live.resource_mut(resource) {
@@ -1014,7 +1076,7 @@ impl PluginManager {
             }
             live.command_checks.forget();
         }
-        self.inner.secrets.forget(&plugin.manifest.id);
+        self.inner.secrets.forget(plugin.manifest.id());
         self.inner.wake.notify_one();
         Ok(())
     }
@@ -1159,7 +1221,7 @@ impl PluginManager {
         let secrets = match self
             .inner
             .secrets
-            .command_env(&plugin.manifest.id, decl)
+            .command_env(plugin.manifest.id(), decl)
             .await
         {
             Ok(secrets) => secrets,
@@ -1447,11 +1509,7 @@ impl Inner {
     /// a command, which the user asks for, does not ask this.
     fn commands_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
         let live = plugin.live();
-        if !plugin.can_run()
-            || !live.enabled
-            || live.is_failed()
-            || self.stopping.load(Ordering::SeqCst)
-        {
+        if !plugin.can_run() || !live.enabled || self.stopping.load(Ordering::SeqCst) {
             return Err(ManagerError::Disabled);
         }
         Ok(())
@@ -1504,7 +1562,11 @@ impl Inner {
         self.store.reset_plugin_state(&plugin.id, &config).await?;
         tracing::warn!(plugin = %plugin.id, "replaced the plugin's unreadable stored state with a fresh one");
         let mut live = plugin.live();
-        live.settings_error = settings::effective(&plugin.manifest, &config.settings).err();
+        let effective = settings::effective(&plugin.manifest, &config.settings);
+        if let (Ok(eff), Ok(loaded)) = (&effective, &plugin.loaded) {
+            loaded.services.set_hosts_from_settings(eff);
+        }
+        live.settings_error = effective.err();
         live.enabled = config.enabled;
         live.settings = config.settings;
         for r in &mut live.resources {
@@ -1543,7 +1605,7 @@ impl Inner {
     }
 
     async fn persist_all(&self, plugin: &Managed) {
-        for decl in &plugin.manifest.resources {
+        for decl in plugin.manifest.resources() {
             self.persist(plugin, &decl.kind).await;
         }
     }
@@ -1608,18 +1670,18 @@ async fn read_stored(
         }
     };
     for kind in store.known_resources(id).await? {
-        if !manifest.resources.iter().any(|r| r.kind == kind) {
+        if !manifest.resources().iter().any(|r| r.kind == kind) {
             let removed = store.delete_resource(id, &kind).await?;
             tracing::info!(plugin = %id, resource = %kind, removed, "removed a resource the plugin no longer declares");
         }
     }
-    let mut syncs = Vec::with_capacity(manifest.resources.len());
-    for decl in &manifest.resources {
+    let mut syncs = Vec::with_capacity(manifest.resources().len());
+    for decl in manifest.resources() {
         syncs.push(store.sync_state(id, &decl.kind).await?);
     }
     // Only once every row was read: nothing is written for a plugin one of
     // whose rows cannot be.
-    for (decl, sync) in manifest.resources.iter().zip(&mut syncs) {
+    for (decl, sync) in manifest.resources().iter().zip(&mut syncs) {
         apply_declaration(store, id, decl, sync, now).await?;
     }
     Ok(Stored { config, syncs })
@@ -1672,26 +1734,22 @@ fn is_unreadable_row(e: &StoreError) -> bool {
     )
 }
 
-/// Builds one plugin's state from its stored rows. A row that cannot be
-/// decoded leaves the plugin `LoadFailed` (see [`Managed::unreadable_state`]);
-/// any other store error fails the start.
-async fn prepare(
+struct PreparedStored {
+    stored: Stored,
+    unreadable_state: bool,
+}
+
+/// Reads one plugin's stored rows. A row that cannot be decoded leaves the
+/// plugin `LoadFailed` (see [`Managed::unreadable_state`]); any other store
+/// error fails the start.
+async fn prepare_stored(
     store: &Store,
-    secrets: &Arc<dyn SecretSource>,
-    http: &HttpPolicy,
     clock: &WallClock,
-    plugin: LoadedPlugin,
-) -> Result<Managed, ManagerError> {
-    let LoadedPlugin {
-        manifest,
-        origin,
-        runtime,
-        icons,
-        notes,
-    } = plugin;
-    let id = manifest.id.to_string();
-    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await
-    {
+    id: &str,
+    manifest: &Manifest,
+    origin: Origin,
+) -> Result<PreparedStored, ManagerError> {
+    let (stored, unreadable_state) = match read_stored(store, id, manifest, origin, clock()).await {
         Ok(stored) => (stored, false),
         Err(e) if is_unreadable_row(&e) => {
             // The error may quote what the row holds: the id only.
@@ -1699,33 +1757,66 @@ async fn prepare(
             let stored = Stored {
                 config: PluginConfig {
                     enabled: false,
-                    settings: settings::defaults(&manifest),
+                    settings: settings::defaults(manifest),
                 },
-                syncs: vec![SyncState::default(); manifest.resources.len()],
+                syncs: vec![SyncState::default(); manifest.resources().len()],
             };
             (stored, true)
         }
         Err(e) => return Err(e.into()),
     };
-    let loaded = match runtime {
+    Ok(PreparedStored {
+        stored,
+        unreadable_state,
+    })
+}
+
+/// Builds one plugin's in-memory state synchronously inside [`Arc::new_cyclic`].
+fn build_managed(
+    plugin: LoadedPlugin,
+    prep: PreparedStored,
+    secrets: &Arc<dyn SecretSource>,
+    http: &HttpPolicy,
+    clock: &WallClock,
+) -> Managed {
+    let LoadedPlugin {
+        manifest,
+        origin,
+        backend,
+        icons,
+        notes,
+    } = plugin;
+    let id = manifest.id().to_string();
+    let PreparedStored {
+        stored,
+        unreadable_state,
+    } = prep;
+    let Stored { config, syncs } = stored;
+    let loaded = match backend {
         Err(message) => Err(clean_message(&message)),
         // Only a built-in plugin's command is run: one handed over from
         // elsewhere never has one run, whatever its manifest says.
-        Ok(_) if manifest.host == HostMode::Command && origin != Origin::Builtin => {
+        Ok(_) if manifest.host() == HostMode::Command && origin != Origin::Builtin => {
             Err("an installed plugin's commands are not run".to_owned())
         }
-        Ok(runtime) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
-            Ok(services) => Ok(Loaded {
-                runtime,
-                services: Arc::new(services),
-            }),
+        Ok(backend) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
+            Ok(services) => {
+                if !manifest.hosts_from_settings().is_empty() {
+                    if let Ok(eff) = settings::effective(&manifest, &config.settings) {
+                        services.set_hosts_from_settings(&eff);
+                    }
+                }
+                Ok(Loaded {
+                    backend,
+                    services: Arc::new(services),
+                })
+            }
             Err(e) => Err(services_failure(&e).to_string()),
         },
     };
-    let Stored { config, syncs } = stored;
     let (now, wall) = (Instant::now(), clock());
     let resources = manifest
-        .resources
+        .resources()
         .iter()
         .zip(syncs)
         .map(|(decl, sync)| ResourceLive {
@@ -1733,23 +1824,25 @@ async fn prepare(
             interval: Duration::from_secs(decl.interval_secs.into()),
             due: due_from(sync.next_due_at, now, wall),
             forced: false,
+            running: None,
+            listing_generation: 0,
             sync,
         })
         .collect();
     let settings_error = settings::effective(&manifest, &config.settings).err();
     let unapproved_commands = match origin {
         Origin::Builtin => false,
-        Origin::Installed => !manifest.commands.is_empty(),
+        Origin::Installed => !manifest.commands().is_empty(),
     };
     // A note about a word the host does not know quotes the manifest, at
     // any length.
     let not_honoured = manifest
-        .notes
+        .notes()
         .iter()
         .map(|note| clean_message(&note.to_string()))
         .chain(notes.iter().map(|note| clean_message(note)))
         .collect();
-    Ok(Managed {
+    Managed {
         id,
         origin,
         loaded,
@@ -1763,7 +1856,6 @@ async fn prepare(
             settings_error,
             problem: None,
             generation: 0,
-            running: None,
             resources,
             command_checks: commands::CommandChecks::default(),
         }),
@@ -1771,7 +1863,7 @@ async fn prepare(
         sync_writes: tokio::sync::Mutex::new(()),
         looked_up: AtomicBool::new(false),
         manifest,
-    })
+    }
 }
 
 #[cfg(test)]

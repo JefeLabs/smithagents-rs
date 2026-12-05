@@ -20,7 +20,7 @@ const CSP = (hash: string) =>
     "style-src-attr 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
-    "connect-src http://127.0.0.1:* http://localhost:*",
+    "connect-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
   ].join("; ");

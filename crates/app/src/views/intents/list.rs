@@ -11,7 +11,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,7 +26,7 @@ use super::{
     CARD_HEADING_ID, CARD_LINE_ID, CARD_META_ID, CARD_SLUG_ID, CARD_TITLE_ID, INTENTS_EMPTY_ID,
     INTENTS_FILTER_ID, INTENTS_NEW_ID, INTENTS_TITLE_ID, INTENT_LIST_ID, TITLE,
 };
-use crate::intent_vm::{intent_cards, list_empty_text, IntentCardVm, IntentFilterChoice};
+use crate::intent_vm::{intent_cards_for, list_empty_text_for, IntentCardVm, IntentFilterChoice};
 use crate::views::agents::status_dot;
 use crate::views::pane_heading;
 
@@ -47,11 +47,18 @@ impl IntentsPane {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (cards, empty) = {
-            let state = self.state.read(cx);
-            let model = state.model();
+            let intents_state = self.services.intents.read(cx);
+            let intents = intents_state.intents();
+            let agents = self.services.agents.read(cx).agents();
+            let conn = self.services.connection.read(cx);
             (
-                intent_cards(model, self.filter, state.now()),
-                list_empty_text(model, self.filter),
+                intent_cards_for(&intents, &agents, self.filter, conn.now()),
+                list_empty_text_for(
+                    &intents,
+                    intents_state.intents_loaded(),
+                    conn.connection(),
+                    self.filter,
+                ),
             )
         };
         self.sync_card_focus(&cards, cx);
@@ -124,19 +131,16 @@ impl IntentsPane {
                     .flex_none()
                     .items_center()
                     .gap_0p5()
-                    .child(
+                    .child(crate::views::overlay::dropdown_menu_with_anchor(
                         Button::new(INTENTS_FILTER_ID)
                             .icon(Icon::new(IconName::ListFilter).text_color(paint.foreground))
                             .ghost()
                             .small()
                             .tooltip(FILTER_LABEL)
-                            .accessibility_label(FILTER_LABEL)
-                            // At the pane's right edge: the menu opens to the
-                            // left.
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                filter_menu(menu, current, &pane)
-                            }),
-                    )
+                            .accessibility_label(FILTER_LABEL),
+                        Anchor::TopRight,
+                        move |menu, _, _| filter_menu(menu, current, &pane),
+                    ))
                     .child(
                         Button::new(INTENTS_NEW_ID)
                             .icon(Icon::new(IconName::Plus).text_color(paint.foreground))

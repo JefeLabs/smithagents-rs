@@ -3,8 +3,6 @@
 //! says of the answer; and, for a start, the match the button waits for.
 //! What each action offers is the module doc of [`super`].
 
-use futures::channel::oneshot;
-use futures::future::{select, Either, LocalBoxFuture};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -39,41 +37,22 @@ use crate::record_actions_vm::{
     START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL, START_AGENT_SILENT_TEXT, START_AGENT_TITLE,
     START_FAILED_TITLE,
 };
-use crate::shell_state::{RightView, SelectedRecord};
+use crate::shell_state::{RightView, SelectedRecord, ShellDispatcher};
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::StatusMessage;
 use crate::views::answered;
+use crate::views::command_slot::CommandOutcome;
 use crate::views::question::{self, Question};
 
 /// The title of the notification of a create that failed.
 const CREATE_FAILED_TITLE: &str = "Could not create the intent";
 
-/// The command a [`Creating`] waits for.
+/// The command [`RecordPanel::command_slot`] waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Command {
+pub(super) enum Command {
     CreateIntent,
     StartAgent,
 }
-
-/// A command asked of the daemon for a record, waiting for its answer: the
-/// pane's one at a time.
-pub(super) struct Creating {
-    /// The record it was asked for: only while the pane still shows it does
-    /// the answer open what was made.
-    record: RecordKey,
-    /// Which command it waits for: its button is the one loading.
-    command: Command,
-    /// Ends the wait at once, as when no answer comes: the connection
-    /// dropped.
-    pub(super) give_up: Option<oneshot::Sender<()>>,
-    /// The wait; dropping it gives the command up.
-    _wait: Task<()>,
-}
-
-/// What a command's answer is handed to, `None` when none came: the pane,
-/// with a window to say it in.
-type Finish<T> =
-    fn(&mut RecordPanel, Option<Result<T, LinkError>>, &mut Window, &mut Context<RecordPanel>);
 
 /// A start the selected record offers: the record, and its repository and
 /// branch as [`host_actions`] gives them.
@@ -137,13 +116,14 @@ impl RecordPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.creating.is_some() {
+        if self.command_slot.is_busy() {
             return;
         }
         let asked = {
-            let state = self.state.read(cx);
-            let plugins = state.model().plugins();
-            let shown = state
+            let plugins_state = self.services.plugins.read(cx);
+            let plugins = plugins_state.plugins();
+            let agents_state = self.services.agents.read(cx);
+            let shown = plugins_state
                 .selected_record()
                 .filter(|record| RecordKey::of(record) == *drawn);
             if shown.is_none() {
@@ -159,8 +139,8 @@ impl RecordPanel {
                 let repo = ticket_repo(
                     &record.item,
                     fields,
-                    state.model().repos(),
-                    state.last_repo_id(),
+                    agents_state.repos(),
+                    agents_state.last_repo_id(),
                 );
                 let question = create_intent_question(&record.item, fields, &plugin, &repo);
                 let request = RecordIntentRequest {
@@ -200,7 +180,7 @@ impl RecordPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.creating.is_some() {
+        if self.command_slot.is_busy() {
             tracing::debug!("a create is already in flight");
             return;
         }
@@ -209,82 +189,54 @@ impl RecordPanel {
             resource: request.record.resource.clone(),
             id: request.record.id.clone(),
         };
-        let command = self
-            .state
-            .read(cx)
-            .tool_commands()
-            .map(|commands| commands.record_intent(request));
+        let (command, timeout) = {
+            let conn = self.services.connection.read(cx);
+            (
+                conn.tool_commands()
+                    .map(|commands| commands.record_intent(request)),
+                conn.command_timeout(),
+            )
+        };
         let Some(command) = command else {
             notify_failure(intent_error_text(&LinkError::NotConnected), window, cx);
             return;
         };
         tracing::debug!("creating an intent from a record");
-        self.wait_for(
-            key,
-            Command::CreateIntent,
+        self.command_slot.spawn_in(
+            |this| &mut this.command_slot,
+            (key, Command::CreateIntent),
+            timeout,
             command,
-            Self::finish_create,
             window,
             cx,
+            |this, (record, _), outcome, window, cx| {
+                this.finish_create(record, outcome, window, cx);
+            },
         );
     }
 
-    /// Waits for `command`, asked for `record`, at most the shell's command
-    /// timeout, raced against the pane's give-up when the connection drops,
-    /// and hands its answer to `finish` (`None`: no answer). It is the
-    /// pane's one command in flight until then.
-    fn wait_for<T: 'static>(
-        &mut self,
-        record: RecordKey,
-        waits_for: Command,
-        command: LocalBoxFuture<'static, Result<T, LinkError>>,
-        finish: Finish<T>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let timer = cx
-            .background_executor()
-            .timer(self.state.read(cx).command_timeout());
-        let (give_up, given_up) = oneshot::channel();
-        let wait = cx.spawn_in(window, async move |this, cx| {
-            let answer = match select(Box::pin(answered(command, timer)), given_up).await {
-                Either::Left((answer, _)) => answer,
-                Either::Right(_) => None,
-            };
-            let _ = this.update_in(cx, |this, window, cx| finish(this, answer, window, cx));
-        });
-        self.creating = Some(Creating {
-            record,
-            command: waits_for,
-            give_up: Some(give_up),
-            _wait: wait,
-        });
-        cx.notify();
-    }
-
-    /// `answer` is `None` when the daemon did not answer in time or the
-    /// connection dropped. The intent opens only while the pane still shows
-    /// the record it was asked for.
+    /// `outcome` is [`CommandOutcome::TimedOut`] or [`CommandOutcome::Disconnected`]
+    /// when the daemon did not answer in time or the connection dropped. The
+    /// intent opens only while the pane still shows the record it was asked for.
     fn finish_create(
         &mut self,
-        answer: Option<Result<Intent, LinkError>>,
+        record: RecordKey,
+        outcome: CommandOutcome<Intent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(creating) = self.creating.take() else {
-            return;
-        };
-        match answer {
-            None => {
+        match outcome {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!("the daemon did not answer a create in time");
                 notify_failure(CREATE_INTENT_SILENT_TEXT, window, cx);
             }
-            Some(Ok(intent)) => {
-                let shown = self.shows(&creating.record, cx) && self.focus.is_rendered(window);
+            CommandOutcome::Answered(intent) => {
+                let shown = self.shows(&record, cx) && self.focus.is_rendered(window);
                 tracing::debug!(intent = %intent.id, shown, "intent created from a record");
                 if shown {
-                    self.state
-                        .update(cx, |state, cx| state.open_intent(intent.id, cx));
+                    self.services
+                        .chrome
+                        .update(cx, |chrome, cx| chrome.open_intent(intent.id, cx));
                 } else {
                     notify(
                         NotificationType::Success,
@@ -295,7 +247,7 @@ impl RecordPanel {
                     );
                 }
             }
-            Some(Err(e)) => {
+            CommandOutcome::Error(e) => {
                 match &e {
                     // The code only: the daemon's message can quote the
                     // record's text.
@@ -313,19 +265,20 @@ impl RecordPanel {
 
     /// Whether the right dock's view is the detail of `record`.
     fn shows(&self, record: &RecordKey, cx: &App) -> bool {
-        let state = self.state.read(cx);
-        state.right_view() == RightView::Record
-            && state
+        self.services.chrome.read(cx).right_view(cx) == RightView::Record
+            && self
+                .services
+                .plugins
+                .read(cx)
                 .selected_record()
                 .is_some_and(|selected| RecordKey::of(selected) == *record)
     }
 
     /// The start the selected record offers now ([`host_actions`]), if any.
     fn offered_start(&self, cx: &App) -> Option<Offered> {
-        let state = self.state.read(cx);
-        let record = state.selected_record()?;
-        let resource = state
-            .model()
+        let plugins_state = self.services.plugins.read(cx);
+        let record = plugins_state.selected_record()?;
+        let resource = plugins_state
             .plugins()
             .resource(&record.plugin_id, &record.resource);
         let shape = resource.and_then(|resource| resource.shape.as_deref());
@@ -353,6 +306,17 @@ impl RecordPanel {
         if self.offered_start(cx).as_ref() != Some(&kept.offered) {
             tracing::debug!("the record shown changed; its match is dropped");
             self.matched = None;
+        }
+    }
+
+    /// Drops an in-flight repo-match ask when the connection drops so it does
+    /// not stay stuck in [`Matched::Asking`] across reconnects.
+    pub(super) fn drop_asking_match(&mut self) {
+        if let Some(kept) = self.matched.as_mut() {
+            if matches!(kept.answer, Matched::Asking { .. }) {
+                tracing::debug!("the connection dropped; an asking match is marked unanswered");
+                kept.answer = Matched::Unanswered;
+            }
         }
     }
 
@@ -417,12 +381,11 @@ impl RecordPanel {
             return;
         }
         let (command, timeout) = {
-            let state = self.state.read(cx);
+            let conn = self.services.connection.read(cx);
             (
-                state
-                    .tool_commands()
+                conn.tool_commands()
                     .map(|commands| commands.repo_match(&offered.repository, &offered.branch)),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let answer = match command {
@@ -495,9 +458,10 @@ impl RecordPanel {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let actions = {
-            let state = self.state.read(cx);
-            let shape = state
-                .model()
+            let shape = self
+                .services
+                .plugins
+                .read(cx)
                 .plugins()
                 .resource(&record.plugin_id, &record.resource)
                 .and_then(|resource| resource.shape.as_deref());
@@ -538,9 +502,9 @@ impl RecordPanel {
 
     /// Whether `command`, for `record`, is the one waiting.
     fn waits_for(&self, command: Command, record: &RecordKey) -> bool {
-        self.creating
-            .as_ref()
-            .is_some_and(|creating| creating.command == command && creating.record == *record)
+        self.command_slot
+            .key()
+            .is_some_and(|(kept_record, kept_cmd)| *kept_cmd == command && *kept_record == *record)
     }
 
     /// "Create an intent from this…" on `record`'s detail: disabled while a
@@ -552,7 +516,7 @@ impl RecordPanel {
             .outline()
             .small()
             .track_focus(&self.create_focus)
-            .disabled(self.creating.is_some())
+            .disabled(self.command_slot.is_busy())
             .loading(self.waits_for(Command::CreateIntent, record))
             .on_click(cx.listener({
                 let drawn = record.clone();
@@ -588,7 +552,7 @@ impl RecordPanel {
             .outline()
             .small()
             .track_focus(&self.start_focus)
-            .disabled(self.creating.is_some())
+            .disabled(self.command_slot.is_busy())
             .loading(loading)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.ask_to_start_agent(&drawn, window, cx)),
@@ -602,7 +566,7 @@ impl RecordPanel {
     /// command waits, nor unless the selected record still offers exactly
     /// that start and the kept match is still the one that answered it.
     fn ask_to_start_agent(&mut self, drawn: &Start, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating.is_some() {
+        if self.command_slot.is_busy() {
             return;
         }
         let still = self.offered_start(cx).as_ref() == Some(&drawn.offered)
@@ -617,10 +581,11 @@ impl RecordPanel {
             return;
         }
         let asked = {
-            let state = self.state.read(cx);
-            let plugins = state.model().plugins();
-            let place = start_place(state.runtime_name(), state.workspace_is_remote());
-            state.selected_record().and_then(|record| {
+            let plugins_state = self.services.plugins.read(cx);
+            let plugins = plugins_state.plugins();
+            let meta = self.services.meta.read(cx);
+            let place = start_place(meta.runtime_name(), meta.workspace_is_remote());
+            plugins_state.selected_record().and_then(|record| {
                 let resource = plugins.resource(&record.plugin_id, &record.resource)?;
                 let shape = resource.shape.as_deref()?;
                 let plugin = plugin_name(plugins, &record.plugin_id);
@@ -647,13 +612,19 @@ impl RecordPanel {
     /// branch, in the repository its match named: what the question named,
     /// whatever is selected by then. Nothing while another command waits.
     fn start_agent(&mut self, start: Start, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating.is_some() {
+        if self.command_slot.is_busy() {
             tracing::debug!("a command is already in flight");
             return;
         }
-        let command = self.state.read(cx).tool_commands().map(|commands| {
-            commands.create_agent_from_branch(start.repo_id, &start.offered.branch)
-        });
+        let (command, timeout) = {
+            let conn = self.services.connection.read(cx);
+            (
+                conn.tool_commands().map(|commands| {
+                    commands.create_agent_from_branch(start.repo_id, &start.offered.branch)
+                }),
+                conn.command_timeout(),
+            )
+        };
         let Some(command) = command else {
             let text = start_agent_error_text(&LinkError::NotConnected);
             notify(
@@ -666,31 +637,32 @@ impl RecordPanel {
             return;
         };
         tracing::debug!(repo = %start.repo_id, "starting an agent from a record's branch");
-        self.wait_for(
-            start.offered.record,
-            Command::StartAgent,
+        self.command_slot.spawn_in(
+            |this| &mut this.command_slot,
+            (start.offered.record, Command::StartAgent),
+            timeout,
             command,
-            Self::finish_start,
             window,
             cx,
+            |this, (record, _), outcome, window, cx| {
+                this.finish_start(record, outcome, window, cx);
+            },
         );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time or the
-    /// connection dropped. The agent's chat opens only while the pane still
-    /// shows the record it was asked for; else a notification says where
-    /// the agent is.
+    /// `outcome` is [`CommandOutcome::TimedOut`] or [`CommandOutcome::Disconnected`]
+    /// when the daemon did not answer in time or the connection dropped. The
+    /// agent's chat opens only while the pane still shows the record it was asked
+    /// for; else a notification says where the agent is.
     fn finish_start(
         &mut self,
-        answer: Option<Result<Agent, LinkError>>,
+        record: RecordKey,
+        outcome: CommandOutcome<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(starting) = self.creating.take() else {
-            return;
-        };
-        match answer {
-            None => {
+        match outcome {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!("the daemon did not answer a start in time");
                 notify(
                     NotificationType::Error,
@@ -700,17 +672,17 @@ impl RecordPanel {
                     cx,
                 );
             }
-            Some(Ok(agent)) => {
-                let shown = self.shows(&starting.record, cx) && self.focus.is_rendered(window);
+            CommandOutcome::Answered(agent) => {
+                let shown = self.shows(&record, cx) && self.focus.is_rendered(window);
                 tracing::debug!(agent = %agent.id, shown, "agent started from a record's branch");
                 let text = format!("Agent {} created", agent.name);
-                self.state.update(cx, |state, cx| {
-                    state.set_status(StatusMessage::info(text), cx)
+                self.services.chrome.update(cx, |chrome, cx| {
+                    chrome.set_status(StatusMessage::info(text), false, cx);
                 });
                 if shown {
                     self.opening = Some(Opening {
                         agent: agent.id,
-                        record: starting.record,
+                        record,
                         window: window.window_handle(),
                     });
                     self.open_started(Some(window), cx);
@@ -724,7 +696,7 @@ impl RecordPanel {
                     );
                 }
             }
-            Some(Err(e)) => {
+            CommandOutcome::Error(e) => {
                 match &e {
                     // The code only, as for a create.
                     LinkError::Client(ClientError::Api { status, code, .. }) => {
@@ -757,13 +729,7 @@ impl RecordPanel {
         let Some(id) = self.opening.as_ref().map(|opening| opening.agent) else {
             return;
         };
-        let known = self
-            .state
-            .read(cx)
-            .model()
-            .agents()
-            .iter()
-            .any(|agent| agent.id == id);
+        let known = self.services.agents.read(cx).has_agent(id);
         if !known {
             return;
         }
@@ -772,8 +738,7 @@ impl RecordPanel {
         };
         if self.shows(&opening.record, cx) {
             tracing::debug!(agent = %id, "opening the chat of an agent started from a record");
-            self.state
-                .update(cx, |state, cx| state.dispatch(Action::OpenTab(id), cx));
+            ShellDispatcher::dispatch(&self.services, Action::OpenTab(id), cx);
             return;
         }
         tracing::debug!(agent = %id, "the pane no longer shows the record the agent was started from");

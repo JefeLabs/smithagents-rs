@@ -182,7 +182,8 @@ fn show(cx: &mut TestAppContext, opened: &Opened, inputs: &[InputInfo]) -> Entit
     let fields = action_fields("work", inputs);
     let form = cx
         .update_window(opened.window.into(), |_, window, cx| {
-            let form = cx.new(|cx| InputForm::new(state, fields, window, cx));
+            let services = state.read(cx).services().clone();
+            let form = cx.new(|cx| InputForm::new(services, fields, window, cx));
             let shown = form.clone();
             window.open_dialog(cx, move |dialog, _, _| dialog.child(shown.clone()));
             form

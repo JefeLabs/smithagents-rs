@@ -1342,7 +1342,10 @@ fn every_region_paints_its_token_color(cx: &mut TestAppContext) {
     let mercury = agent("Mercury");
     let (window, _shell) = open_shell(cx, connected_with_tab(&mercury));
     let set = ThemeSet::embedded();
-    let native = set.native(&theme_state(Appearance::Dark).theme).unwrap();
+    let native = set
+        .native(&theme_state(Appearance::Dark).theme)
+        .unwrap()
+        .unwrap();
     let painted = painted_regions(cx, window);
 
     for (region, got) in [
@@ -1390,7 +1393,7 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
     });
     let light = painted_regions(cx, window);
 
-    let native = set.native(&light_state.theme).unwrap();
+    let native = set.native(&light_state.theme).unwrap().unwrap();
     for (region, got) in [
         (Region::LeftPane, light.left_pane),
         (Region::Rail, light.rail),
@@ -1467,7 +1470,10 @@ fn the_center_pane_paints_its_own_token_not_the_background(cx: &mut TestAppConte
         },
         (1200., 800.),
     );
-    let native = set.native(&theme_state(Appearance::Dark).theme).unwrap();
+    let native = set
+        .native(&theme_state(Appearance::Dark).theme)
+        .unwrap()
+        .unwrap();
     let painted = painted_regions(cx, window);
     assert_eq!(painted.center, token_background(&native, "selection"));
     assert_ne!(painted.center, token_background(&native, "background"));

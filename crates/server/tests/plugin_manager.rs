@@ -37,11 +37,11 @@ use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin,
-    PluginManager, WallClock,
+    PluginBackend, PluginManager, WallClock,
 };
 use smithagents_server::secrets::{CheckScope, SecretsService};
 use smithagents_server::store::{PluginConfig, Store, StoreError};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, Barrier, Semaphore};
 use tokio::time::Instant;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -164,6 +164,7 @@ impl Env {
             &plugins,
             cfg.commands.clone(),
             self.bus.clone(),
+            None,
         );
         let m = self
             .start_cfg(plugins, Arc::new(service.clone()), cfg)
@@ -255,7 +256,7 @@ fn builtin(manifest: Manifest, runtime: Arc<dyn PluginRuntime>) -> LoadedPlugin 
     LoadedPlugin {
         manifest,
         origin: Origin::Builtin,
-        runtime: Ok(runtime),
+        backend: Ok(PluginBackend::Code(runtime)),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -406,25 +407,15 @@ impl PluginRuntime for Scripted {
 
 fn items(range: Range<u32>) -> Vec<Item> {
     range
-        .map(|n| Item {
-            id: format!("item-{n}"),
-            title: format!("Item {n}"),
-            url: None,
-            updated_at: None,
-            version: None,
-            fields: json!({}),
-        })
+        .map(|n| Item::new(format!("item-{n}"), format!("Item {n}")))
         .collect()
 }
 
 fn page(upserts: Vec<Item>, next: Option<&str>, done: bool) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: vec![],
-        next_cursor: next.map(Into::into),
-        done,
-        snapshot_complete: done,
-    }
+    SyncPage::new(upserts)
+        .with_next_cursor(next.map(Into::into))
+        .with_done(done)
+        .with_snapshot_complete(done)
 }
 
 fn ok(p: SyncPage) -> Reply {
@@ -1097,44 +1088,7 @@ async fn messages_are_capped_at_one_kib_and_carry_no_control_characters() {
 // Failures of the runtime
 
 #[tokio::test]
-async fn a_timeout_in_dylib_mode_fails_the_plugin_and_stops_its_schedule() {
-    let env = env().await;
-    let rt = Scripted::with_mode(HostMode::Dylib, |_| fail(CallError::Timeout));
-    let m = env
-        .start(vec![builtin(
-            manifest("stuck", &[("items", 60)], ""),
-            rt.runtime(),
-        )])
-        .await;
-    m.run_due().await;
-    let s = status(&m, "stuck").await;
-    let PluginState::Failed { message } = &s.state else {
-        panic!("expected Failed, got {:?}", s.state);
-    };
-    assert!(message.contains("timed out"), "{message}");
-    assert_eq!(
-        resource(&s, "items").last_error.as_deref(),
-        Some("the plugin call timed out")
-    );
-
-    env.advance(secs(7200)).await;
-    m.run_due().await;
-    m.set_settings("stuck", json!({})).await.unwrap();
-    m.set_enabled("stuck", true).await.unwrap();
-    m.run_due().await;
-    assert_eq!(rt.calls(), 1, "a stopped plugin is not called again");
-    assert!(matches!(
-        m.sync_now("stuck", "items").await,
-        Err(ManagerError::Disabled)
-    ));
-    assert!(matches!(
-        status(&m, "stuck").await.state,
-        PluginState::Failed { .. }
-    ));
-}
-
-#[tokio::test]
-async fn a_linked_timeout_fails_the_plugin_but_a_wasm_timeout_only_backs_off() {
+async fn linked_and_wasm_timeouts_only_back_off_without_failing_the_plugin() {
     let env = env().await;
     let linked = Scripted::with_mode(HostMode::InProcess, |_| fail(CallError::Timeout));
     let wasm = Scripted::with_mode(HostMode::Wasm, |_| fail(CallError::Timeout));
@@ -1146,55 +1100,47 @@ async fn a_linked_timeout_fails_the_plugin_but_a_wasm_timeout_only_backs_off() {
         .await;
     m.run_due().await;
 
-    let PluginState::Failed { message } = status(&m, "linked").await.state else {
-        panic!("expected Failed");
-    };
-    assert!(
-        message.starts_with("the plugin call timed out"),
-        "{message}"
-    );
-    let s = status(&m, "sandboxed").await;
-    assert_eq!(s.state, PluginState::Ready);
-    let r = resource(&s, "items");
-    assert_eq!(r.last_error.as_deref(), Some("the plugin call timed out"));
-    assert_eq!(r.next_due_at, Some(env.at(30)));
+    for id in ["linked", "sandboxed"] {
+        let s = status(&m, id).await;
+        assert_eq!(s.state, PluginState::Ready, "{id}");
+        let r = resource(&s, "items");
+        assert_eq!(r.last_error.as_deref(), Some("the plugin call timed out"));
+        assert_eq!(r.next_due_at, Some(env.at(30)));
+    }
 
     env.advance(secs(30)).await;
     m.run_due().await;
-    assert_eq!((linked.calls(), wasm.calls()), (1, 2));
+    assert_eq!((linked.calls(), wasm.calls()), (2, 2));
 }
 
 #[tokio::test]
-async fn a_crash_fails_a_dylib_plugin_but_only_backs_off_a_linked_one() {
+async fn crashes_in_linked_and_wasm_runtimes_only_back_off_without_failing_the_plugin() {
     let env = env().await;
     let crash = || {
         fail(CallError::Crashed {
             message: "boom".into(),
         })
     };
-    let native = Scripted::with_mode(HostMode::Dylib, move |_| crash());
+    let wasm = Scripted::with_mode(HostMode::Wasm, move |_| crash());
     let linked = Scripted::new(move |_| crash());
     let m = env
         .start(vec![
-            builtin(manifest("native", &[("items", 60)], ""), native.runtime()),
+            builtin(manifest("sandboxed", &[("items", 60)], ""), wasm.runtime()),
             builtin(manifest("linked", &[("items", 60)], ""), linked.runtime()),
         ])
         .await;
     m.run_due().await;
 
-    let PluginState::Failed { message } = status(&m, "native").await.state else {
-        panic!("expected Failed");
-    };
-    assert!(message.starts_with("the plugin crashed: boom"), "{message}");
-    let s = status(&m, "linked").await;
-    assert_eq!(s.state, PluginState::Ready);
-    assert_eq!(
-        resource(&s, "items").last_error.as_deref(),
-        Some("the plugin crashed: boom")
-    );
+    for id in ["sandboxed", "linked"] {
+        let s = status(&m, id).await;
+        assert_eq!(s.state, PluginState::Ready, "{id}");
+        let r = resource(&s, "items");
+        assert_eq!(r.last_error.as_deref(), Some("the plugin crashed: boom"));
+        assert_eq!(r.next_due_at, Some(env.at(30)));
+    }
     env.advance(secs(30)).await;
     m.run_due().await;
-    assert_eq!((native.calls(), linked.calls()), (1, 2));
+    assert_eq!((wasm.calls(), linked.calls()), (2, 2));
 }
 
 #[tokio::test]
@@ -1204,7 +1150,7 @@ async fn a_plugin_that_failed_to_load_is_listed_and_never_runs() {
         .start(vec![LoadedPlugin {
             manifest: manifest("broken", &[("items", 60)], ""),
             origin: Origin::Installed,
-            runtime: Err("cannot load:\nbad module".into()),
+            backend: Err("cannot load:\nbad module".into()),
             icons: Vec::new(),
             notes: Vec::new(),
         }])
@@ -1266,6 +1212,40 @@ async fn a_plugin_that_panics_does_not_stop_the_others_schedule() {
     assert_eq!(steady.calls(), 4);
     assert!(panicky.calls() >= 2, "the panicking plugin is retried");
     assert_eq!(status(&m, "panicky").await.state, PluginState::Ready);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_plugin_that_panics_with_a_formatted_string_withholds_the_message() {
+    let env = env().await;
+    let panicky = Scripted::new(|_| {
+        Box::pin(async {
+            let secret = "sk-formatted-panic-secret-1234";
+            panic!("secret leaked in panic: {secret}");
+        })
+    });
+    let m = env
+        .start(vec![builtin(
+            manifest("panicky-dynamic", &[("items", 60)], ""),
+            panicky.runtime(),
+        )])
+        .await;
+
+    until_status(
+        &m,
+        "panicky-dynamic",
+        "the withheld panic is recorded",
+        |s| {
+            let r = resource(s, "items");
+            !r.syncing && r.last_error.is_some()
+        },
+    )
+    .await;
+
+    let s = status(&m, "panicky-dynamic").await;
+    let err = resource(&s, "items").last_error.as_deref().unwrap();
+    assert_eq!(err, "the sync panicked: (message withheld)");
+    assert!(!err.contains("sk-formatted-panic-secret-1234"));
     m.shutdown().await;
 }
 
@@ -1374,6 +1354,17 @@ impl FileStore {
     async fn exec(&self, sql: &'static str) {
         use sqlx::Connection;
         let mut conn = self.connect().await;
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    async fn cache_exec(&self, sql: &'static str) {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(Store::cache_db_path(&self.db))
+            .connect()
+            .await
+            .unwrap();
         sqlx::query(sql).execute(&mut conn).await.unwrap();
         conn.close().await.unwrap();
     }
@@ -1550,7 +1541,7 @@ async fn new_settings_repair_an_unreadable_plugin_and_keep_its_items() {
         )
         .await
         .unwrap();
-    fs.exec("UPDATE resource_sync SET failures = 'many' WHERE plugin_id = 'mended'")
+    fs.cache_exec("UPDATE resource_sync SET failures = 'many' WHERE plugin_id = 'mended'")
         .await;
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let note = "[[settings]]\nkey = \"note\"\nlabel = \"Note\"\nkind = \"text\"\n";
@@ -2077,42 +2068,45 @@ async fn new_settings_mid_run_stop_its_pages_and_run_again_with_them() {
 #[tokio::test]
 async fn a_queued_sync_now_starts_through_the_scheduler_when_the_running_resource_ends() {
     let env = env().await;
-    // One permit: the first run of `slow` passes, its second waits.
-    let gate = Arc::new(Semaphore::new(1));
+    // Two permits: `slow` and `mid` fill the plugin's two slots, while `quick` waits.
+    let gate = Arc::new(Semaphore::new(2));
     let watch = DropWatch::default();
     let rt = {
         let (gate, watch) = (gate.clone(), watch.clone());
         Scripted::new(move |req| match req.resource.as_str() {
-            "slow" => gated(&gate, &watch, page(items(0..1), None, true)),
+            "slow" | "mid" => gated(&gate, &watch, page(items(0..1), None, true)),
             _ => ok(page(items(0..1), None, true)),
         })
     };
     let count = |kind: &str| rt.requests().iter().filter(|r| r.resource == kind).count();
     let m = env
         .start(vec![builtin(
-            manifest("queued", &[("slow", 60), ("quick", 3600)], ""),
+            manifest("queued", &[("slow", 60), ("mid", 60), ("quick", 3600)], ""),
             rt.runtime(),
         )])
         .await;
     m.run_due().await;
-    assert_eq!((count("slow"), count("quick")), (1, 1));
+    assert_eq!((count("slow"), count("mid"), count("quick")), (1, 1, 1));
 
     // From here on only the scheduler task starts runs.
     env.advance(secs(60) + TICK).await;
-    until("slow is called again", || count("slow") == 2).await;
+    until("slow and mid are both called again", || {
+        count("slow") == 2 && count("mid") == 2
+    })
+    .await;
     m.sync_now("queued", "quick").await.unwrap();
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(count("quick"), 1, "waits for the running resource");
-    gate.add_permits(1);
+    assert_eq!(count("quick"), 1, "waits for a running slot on the plugin");
+    gate.add_permits(2);
     let now = Some(env.now());
     until_status(&m, "queued", "quick ran again", |s| {
         let r = resource(s, "quick");
         r.last_ok_at == now && !r.syncing
     })
     .await;
-    assert_eq!((count("slow"), count("quick")), (2, 2));
+    assert_eq!((count("slow"), count("mid"), count("quick")), (2, 2, 2));
     assert!(!watch.dropped());
 }
 
@@ -2140,7 +2134,7 @@ async fn a_run_given_up_while_queued_ends_its_syncing_state() {
     let gate = Arc::new(Semaphore::new(0));
     let mut runtimes = vec![];
     let mut plugins = vec![];
-    for n in 0..5 {
+    for n in 0..9 {
         let gate = gate.clone();
         let rt = Scripted::new(move |_| {
             let gate = gate.clone();
@@ -2156,8 +2150,8 @@ async fn a_run_given_up_while_queued_ends_its_syncing_state() {
         runtimes.push(rt);
     }
     let m = env.start(plugins).await;
-    until("four calls are in flight", || {
-        runtimes.iter().filter(|rt| rt.calls() == 1).count() == 4
+    until("eight calls are in flight", || {
+        runtimes.iter().filter(|rt| rt.calls() == 1).count() == 8
     })
     .await;
     let waiting = runtimes.iter().position(|rt| rt.calls() == 0).unwrap();
@@ -2165,7 +2159,7 @@ async fn a_run_given_up_while_queued_ends_its_syncing_state() {
     assert!(resource(&status(&m, &id).await, "items").syncing);
 
     m.set_enabled(&id, false).await.unwrap();
-    gate.add_permits(5);
+    gate.add_permits(9);
     m.run_due().await;
     assert_eq!(runtimes[waiting].calls(), 0);
     let events = env.drain();
@@ -2175,14 +2169,14 @@ async fn a_run_given_up_while_queued_ends_its_syncing_state() {
 }
 
 #[tokio::test]
-async fn at_most_four_runs_at_once() {
+async fn at_most_eight_runs_at_once() {
     let env = env().await;
     let gate = Arc::new(Semaphore::new(0));
     let current = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
     let mut plugins = vec![];
-    for n in 0..5 {
+    for n in 0..9 {
         let (gate, current, peak, entered) =
             (gate.clone(), current.clone(), peak.clone(), entered.clone());
         let rt = Scripted::new(move |_| {
@@ -2206,19 +2200,19 @@ async fn at_most_four_runs_at_once() {
         let m = m.clone();
         async move { m.run_due().await }
     });
-    until("four calls are in flight", || {
-        current.load(Ordering::SeqCst) == 4
+    until("eight calls are in flight", || {
+        current.load(Ordering::SeqCst) == 8
     })
     .await;
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
-    assert_eq!(entered.load(Ordering::SeqCst), 4, "a fifth call started");
+    assert_eq!(entered.load(Ordering::SeqCst), 8, "a ninth call started");
 
-    gate.add_permits(5);
+    gate.add_permits(9);
     pass.await.unwrap();
-    assert_eq!(entered.load(Ordering::SeqCst), 5);
-    assert_eq!(peak.load(Ordering::SeqCst), 4);
+    assert_eq!(entered.load(Ordering::SeqCst), 9);
+    assert_eq!(peak.load(Ordering::SeqCst), 8);
 }
 
 /// Calls `shutdown` and moves the clock until it returns; returns how long it took.
@@ -2365,14 +2359,7 @@ fn untyped_manifest() -> Manifest {
 }
 
 fn issue(id: &str, fields: serde_json::Value) -> Item {
-    Item {
-        id: id.into(),
-        title: format!("Issue {id}"),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, format!("Issue {id}")).with_fields(fields)
 }
 
 /// The four issues of the typed fixture's table, none with an `updated_at`.
@@ -2535,13 +2522,11 @@ async fn the_error_of_a_refused_page_is_cleaned_and_capped() {
     let env = env().await;
     // An id of almost 4 KiB, the most the contract allows, with a line
     // break, an escape sequence and a bidi override.
-    let bad = Item {
-        title: "Bad".into(),
-        ..issue(
-            &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
-            json!({"comments": "many"}),
-        )
-    };
+    let mut bad = issue(
+        &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
+        json!({"comments": "many"}),
+    );
+    bad.title = "Bad".into();
     let rt = Scripted::new(move |req| ok(typed_listing(&req, vec![bad.clone()])));
     let m = env
         .start(vec![builtin(typed_manifest(), rt.runtime())])
@@ -2566,17 +2551,15 @@ async fn a_refused_page_deletes_nothing_and_is_asked_for_again() {
         ok(match (req.resource.as_str(), req.cursor.as_deref()) {
             ("issue", None) => page(vec![issue("old", json!({}))], Some("1"), false),
             // It deletes `old`, and its second item's `created_at` is no time.
-            ("issue", Some("1")) => SyncPage {
-                deletes: vec!["old".into()],
-                ..page(
-                    vec![
-                        issue("good", json!({})),
-                        issue("bad", json!({"created_at": "yesterday"})),
-                    ],
-                    Some("2"),
-                    false,
-                )
-            },
+            ("issue", Some("1")) => page(
+                vec![
+                    issue("good", json!({})),
+                    issue("bad", json!({"created_at": "yesterday"})),
+                ],
+                Some("2"),
+                false,
+            )
+            .with_deletes(vec!["old".into()]),
             _ => page(vec![], None, true),
         })
     });
@@ -2749,7 +2732,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
     let stored = env.store.sync_state("typed", "issue").await.unwrap();
 
     // The database refuses every value row, so the rebuild of `issue` fails.
-    fs.exec(
+    fs.cache_exec(
         "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
          BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
     )
@@ -2780,7 +2763,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
 
     // Once the database takes value rows again, the next start rebuilds
     // them and restarts the listing.
-    fs.exec("DROP TRIGGER refuse_values").await;
+    fs.cache_exec("DROP TRIGGER refuse_values").await;
     let gate = Arc::new(Semaphore::new(0));
     let again = gated_pages(&gate);
     let m = env
@@ -2807,14 +2790,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
 /// Repositories with the ids `ids`, which declare no fields.
 fn repositories(ids: &[&str]) -> Vec<Item> {
     ids.iter()
-        .map(|id| Item {
-            id: (*id).into(),
-            title: format!("Repository {id}"),
-            url: None,
-            updated_at: None,
-            version: None,
-            fields: json!({}),
-        })
+        .map(|id| Item::new(*id, format!("Repository {id}")))
         .collect()
 }
 
@@ -3559,7 +3535,7 @@ async fn an_installed_plugin_declaring_the_secrets_role_is_held_and_runs_nothing
         &[("items", 60)],
         &format!("{GH_COMMAND}{role}"),
     );
-    assert!(manifest.provides.secrets.is_some());
+    assert!(manifest.provides().secrets.is_some());
     let m = env
         .start_cfg(
             vec![installed(manifest, rt.runtime())],
@@ -4271,30 +4247,30 @@ async fn a_check_that_ends_after_sync_now_does_not_overwrite_the_newer_one() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("racing", &[("a", 60), ("b", 60)], GH_COMMAND),
+                manifest("racing", &[("a", 60), ("b", 60), ("c", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
             commands_cfg(dir.path()),
         )
         .await;
-    // The run of `a` starts its check and waits in the old gh.
+    // The runs of `a` and `b` fill the plugin's two slots and wait in the old gh.
     let runs = {
         let m = m.clone();
         tokio::spawn(async move { m.run_due().await })
     };
     file_appears(started).await;
 
-    // Meanwhile a new gh is installed and `b` is asked for, which checks
+    // Meanwhile a new gh is installed and `c` is asked for, which checks
     // again; then the old check ends, finding the old version.
     replace_script(dir.path(), "gh", "echo 'gh version 2.41.0'");
-    m.sync_now("racing", "b").await.unwrap();
+    m.sync_now("racing", "c").await.unwrap();
     std::fs::write(&go, "").unwrap();
     runs.await.unwrap();
 
-    // `b` ran on the new check (the old result was not kept for it), and
-    // then `a`, no longer held. Had the old result been kept, neither would.
-    assert_eq!(rt.calls(), 2);
+    // `c` ran on the new check (the old result was not kept for it), and
+    // then `a` and `b`, no longer held. Had the old result been kept, none would.
+    assert_eq!(rt.calls(), 3);
     assert_eq!(status(&m, "racing").await.state, PluginState::Ready);
 }
 
@@ -4918,7 +4894,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
     let secret = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
     let calm = || Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let (off, ready, unset_up, quiet) = (calm(), calm(), calm(), calm());
-    let stuck = Scripted::with_mode(HostMode::Dylib, |_| fail(CallError::Timeout));
+    let stuck = Scripted::with_mode(HostMode::InProcess, |_| fail(CallError::Timeout));
     let erring = Scripted::new(|_| fail(other("upstream is down")));
     let picky = Scripted::new(|_| {
         fail(CallError::Plugin(PluginError::Settings {
@@ -4949,7 +4925,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
             unset_up.runtime(),
         ),
         LoadedPlugin {
-            runtime: Err("cannot load".into()),
+            backend: Err("cannot load".into()),
             ..builtin(
                 manifest("broken", &[("items", 60)], secret),
                 calm().runtime(),
@@ -4988,7 +4964,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
     let states = [
         ("off", "Disabled"),
         ("ready", "Ready"),
-        ("stuck", "Failed"),
+        ("stuck", "Ready"),
         ("erring", "Ready"),
         ("picky", "NeedsSettings"),
         ("refused", "NeedsAuth { missing: [], "),
@@ -5028,7 +5004,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
     let usable = [
         ("off", false),
         ("ready", true),
-        ("stuck", false),
+        ("stuck", true),
         ("erring", true),
         ("picky", true),
         ("refused", true),
@@ -5174,11 +5150,11 @@ async fn a_renewal_during_a_run_of_the_plugin_lets_its_call_end_and_runs_it_agai
 #[test]
 fn the_daemon_s_own_plugins_give_their_commands_no_secret() {
     for plugin in embedded_plugins() {
-        for command in &plugin.manifest.commands {
+        for command in plugin.manifest.commands() {
             assert!(
                 command.env.is_empty(),
                 "{} {}",
-                plugin.manifest.id,
+                plugin.manifest.id(),
                 command.name
             );
         }
@@ -5193,5 +5169,214 @@ fn the_default_config_installs_no_mise_anywhere() {
     assert_eq!(
         (mise.release(), mise.destination(), mise.url()),
         (None, None, None)
+    );
+}
+
+#[tokio::test]
+async fn per_resource_concurrency_runs_two_resources_in_parallel_with_barrier() {
+    let env = env().await;
+    let barrier = Arc::new(Barrier::new(2));
+    let current = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let rt = {
+        let (barrier, current, peak) = (barrier.clone(), current.clone(), peak.clone());
+        Scripted::new(move |req| {
+            let (barrier, current, peak) = (barrier.clone(), current.clone(), peak.clone());
+            let kind = req.resource.clone();
+            Box::pin(async move {
+                let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if matches!(kind.as_str(), "a" | "b") {
+                    tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+                        .await
+                        .expect("two resources of one plugin must run concurrently");
+                }
+                current.fetch_sub(1, Ordering::SeqCst);
+                Ok(page(vec![], None, true))
+            })
+        })
+    };
+    let m = env
+        .start(vec![builtin(
+            manifest("multi", &[("a", 60), ("b", 60), ("c", 60)], ""),
+            rt.runtime(),
+        )])
+        .await;
+    m.run_due().await;
+    assert_eq!(rt.calls(), 3);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn sync_now_on_idle_resource_runs_while_another_resource_syncs() {
+    let env = env().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let slow_entered = Arc::new(AtomicUsize::new(0));
+    let fast_calls = Arc::new(AtomicUsize::new(0));
+    let rt = {
+        let (gate, slow_entered, fast_calls) =
+            (gate.clone(), slow_entered.clone(), fast_calls.clone());
+        Scripted::new(move |req| {
+            let (gate, slow_entered, fast_calls) =
+                (gate.clone(), slow_entered.clone(), fast_calls.clone());
+            let kind = req.resource.clone();
+            Box::pin(async move {
+                if kind == "slow" {
+                    if slow_entered.fetch_add(1, Ordering::SeqCst) == 1 {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                } else {
+                    fast_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(page(vec![], None, true))
+            })
+        })
+    };
+    let m = env
+        .start(vec![builtin(
+            manifest("split", &[("slow", 60), ("fast", 3600)], ""),
+            rt.runtime(),
+        )])
+        .await;
+    m.run_due().await;
+    assert_eq!(
+        (
+            slow_entered.load(Ordering::SeqCst),
+            fast_calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+
+    env.advance(secs(60) + TICK).await;
+    until("second slow call is held", || {
+        slow_entered.load(Ordering::SeqCst) == 2
+    })
+    .await;
+
+    assert!(matches!(
+        m.sync_now("split", "slow").await,
+        Err(ManagerError::Busy)
+    ));
+    m.sync_now("split", "fast").await.unwrap();
+    until("fast completed while slow is still held", || {
+        fast_calls.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(resource(&status(&m, "split").await, "slow").syncing);
+
+    gate.add_permits(1);
+    until_status(&m, "split", "slow finished", |s| {
+        !resource(s, "slow").syncing
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn parent_delete_cascade_discards_in_flight_child_page_and_resets_cursor() {
+    let env = env().await;
+    let listings = Arc::new(AtomicUsize::new(0));
+    let child_held = Arc::new(AtomicBool::new(false));
+    let child_gate = Arc::new(Semaphore::new(0));
+    let rt = {
+        let (listings, child_held, child_gate) =
+            (listings.clone(), child_held.clone(), child_gate.clone());
+        Scripted::new(move |req| {
+            let (listings, child_held, child_gate) =
+                (listings.clone(), child_held.clone(), child_gate.clone());
+            Box::pin(async move {
+                if req.resource == "repository" {
+                    let ids: &[&str] = match listings.fetch_add(1, Ordering::SeqCst) {
+                        0 => &["r1", "r2"],
+                        _ => &["r2"],
+                    };
+                    return Ok(page(repositories(ids), None, true));
+                }
+                if req.cursor.as_deref() == Some("2") {
+                    child_held.store(true, Ordering::SeqCst);
+                    child_gate.acquire().await.unwrap().forget();
+                    return Ok(page(
+                        vec![issue(
+                            "stale-after-cascade",
+                            json!({"repository": "r1", "comments": 99}),
+                        )],
+                        Some("3"),
+                        true,
+                    ));
+                }
+                Ok(typed_pages(&req))
+            })
+        })
+    };
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    assert_eq!(issue_cursors(&rt), [None, Some("1".into())]);
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("2")
+    );
+
+    // Start the next issue sync (cursor "2") and hold it mid-fetch.
+    m.sync_now("typed", "issue").await.unwrap();
+    let driver = tokio::spawn({
+        let m = m.clone();
+        async move { m.run_due().await }
+    });
+    until("issue is held mid-fetch on cursor 2", || {
+        child_held.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // Delete parent r1 concurrently while issue is still mid-fetch.
+    m.sync_now("typed", "repository").await.unwrap();
+    until("repository removed r1 and restarted child cursor", || {
+        listings.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    for attempt in 0..=10_000 {
+        let state = env.store.sync_state("typed", "issue").await.unwrap();
+        if state.cursor.is_none() {
+            break;
+        }
+        assert!(
+            attempt < 10_000,
+            "cursor was not reset by cascade: {state:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Release the held issue fetch: its stale page must be discarded and the
+    // restarted listing must run from cursor `None` (never `Some("3")`).
+    child_gate.add_permits(1);
+    driver.await.unwrap();
+    m.run_due().await;
+
+    let ids = issue_ids(&m, sorted("title")).await;
+    assert!(
+        !ids.iter().any(|id| id == "stale-after-cascade"),
+        "stale page leaked past cascade: {ids:?}"
+    );
+    assert_eq!(ids, ["a", "b", "c", "d"]);
+    let cursors = issue_cursors(&rt);
+    assert_eq!(
+        cursors,
+        [
+            None,
+            Some("1".into()),
+            Some("2".into()),
+            None,
+            Some("1".into())
+        ],
+        "{cursors:?}"
     );
 }

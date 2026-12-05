@@ -14,10 +14,12 @@ pub mod polish;
 pub mod programs;
 pub mod queue;
 pub mod record_intent;
+pub mod repo_coord;
 pub mod repo_identity;
 pub mod secrets;
 pub mod service;
 pub mod store;
+pub mod tasks;
 #[cfg(test)]
 mod test_log;
 pub mod tls;

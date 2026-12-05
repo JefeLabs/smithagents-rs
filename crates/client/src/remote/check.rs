@@ -45,71 +45,94 @@ pub struct CheckReport {
     pub running: Option<DaemonInfo>,
 }
 
-/// The keys of the check, each its first value. The script prints each one
-/// once, before anything a value of its could carry onto a line of its own
-/// (a lockfile of more than one line, say): what it printed itself wins.
-#[derive(Default)]
-struct Keys<'a> {
-    os: Option<&'a str>,
-    arch: Option<&'a str>,
-    user_home: Option<&'a str>,
-    home: Option<&'a str>,
-    daemon: Option<&'a str>,
-    running: Option<&'a str>,
-    lock: Option<&'a str>,
-}
-
 /// Lines before `smithagents_check=1` are ignored; without it, NoCheck. Unknown keys are
 /// ignored. A `lock=` that is not a lockfile is BadAnswer.
 ///
+#[derive(serde::Deserialize)]
+struct StatusJson {
+    running: bool,
+    #[serde(default)]
+    lock: Option<DaemonInfo>,
+}
+
+/// Extract a sentinel-framed check report and parse it.
+pub fn parse_check_framed(stdout: &str, nonce: &str) -> Result<CheckReport, RemoteError> {
+    let framed = super::scripts::extract_framed(stdout, nonce)
+        .map_err(|_| RemoteError::NoCheck)?
+        .join("\n");
+    parse_check(&framed)
+}
+
 /// A key given twice keeps its first value (see `Keys`). The homes are kept
 /// as text, a quote or a control character included: nothing of a report
 /// is passed back to a script here. An `os` or `arch` this app does not
 /// know is kept in lower case. A check that ran prints `os`, `arch`,
-/// `home`, `daemon` and `running`; one that leaves any out, or prints an
-/// empty home, is BadAnswer.
+/// `home`, `daemon` and `running` (or `status_json`); one that leaves any out,
+/// or prints an empty home, is BadAnswer.
 pub fn parse_check(stdout: &str) -> Result<CheckReport, RemoteError> {
+    if let Some(err) = stdout.lines().find_map(|line| line.strip_prefix("error=")) {
+        return Err(RemoteError::BadAnswer(err.to_owned()));
+    }
     let mut lines = stdout.lines();
     if !lines.by_ref().any(|line| line == MARKER) {
         return Err(RemoteError::NoCheck);
     }
-    let mut keys = Keys::default();
+    let mut os = None;
+    let mut arch = None;
+    let mut user_home = None;
+    let mut home = None;
+    let mut daemon = None;
+    let mut running = None;
+    let mut lock = None;
+    let mut status_json = None;
     for line in lines {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let slot = match key {
-            "os" => &mut keys.os,
-            "arch" => &mut keys.arch,
-            "user_home" => &mut keys.user_home,
-            "home" => &mut keys.home,
-            "daemon" => &mut keys.daemon,
-            "running" => &mut keys.running,
-            "lock" => &mut keys.lock,
+            "os" => &mut os,
+            "arch" => &mut arch,
+            "user_home" => &mut user_home,
+            "home" => &mut home,
+            "daemon" => &mut daemon,
+            "running" => &mut running,
+            "lock" => &mut lock,
+            "status_json" => &mut status_json,
             _ => continue,
         };
         slot.get_or_insert(value);
     }
     let missing = |key: &str| RemoteError::BadAnswer(format!("the check printed no {key}"));
-    let home = keys.home.filter(|home| !home.is_empty());
-    let report = CheckReport {
-        os: rust_os(keys.os.ok_or_else(|| missing("os"))?),
-        arch: rust_arch(keys.arch.ok_or_else(|| missing("arch"))?),
-        user_home: keys
-            .user_home
-            .filter(|home| !home.is_empty())
-            .map(str::to_owned),
-        home: home.ok_or_else(|| missing("home"))?.to_owned(),
-        daemon: daemon_found(keys.daemon.ok_or_else(|| missing("daemon"))?),
-        running: match keys.running.ok_or_else(|| missing("running"))? {
+    let home = home.filter(|home| !home.is_empty());
+    let running_info = if let Some(raw_json) = status_json {
+        let parsed: StatusJson = serde_json::from_str(raw_json).map_err(|_| {
+            RemoteError::BadAnswer("the check's status_json is not valid JSON".to_owned())
+        })?;
+        if parsed.running {
+            Some(parsed.lock.ok_or_else(|| {
+                RemoteError::BadAnswer("a running daemon came without its lockfile".to_owned())
+            })?)
+        } else {
+            None
+        }
+    } else {
+        match running.ok_or_else(|| missing("running"))? {
             "0" => None,
-            "1" => Some(read_lock(keys.lock)?),
+            "1" => Some(read_lock(lock)?),
             _ => {
                 return Err(RemoteError::BadAnswer(
                     "the check's running is neither 0 nor 1".to_owned(),
                 ))
             }
-        },
+        }
+    };
+    let report = CheckReport {
+        os: rust_os(os.ok_or_else(|| missing("os"))?),
+        arch: rust_arch(arch.ok_or_else(|| missing("arch"))?),
+        user_home: user_home.filter(|home| !home.is_empty()).map(str::to_owned),
+        home: home.ok_or_else(|| missing("home"))?.to_owned(),
+        daemon: daemon_found(daemon.ok_or_else(|| missing("daemon"))?),
+        running: running_info,
     };
     Ok(report)
 }
@@ -184,6 +207,17 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
         },
         protocol => protocol,
     };
+    let order = match order {
+        Ordering::Equal
+            if matches!(
+                (&running.schema_hash, &needed.schema_hash),
+                (Some(r), Some(n)) if r != n
+            ) =>
+        {
+            Ordering::Less
+        }
+        other => other,
+    };
     match order {
         Ordering::Less => VersionOrder::Older,
         Ordering::Equal => VersionOrder::Same,
@@ -195,7 +229,7 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
 mod tests {
     use super::*;
     use crate::remote::{
-        Script, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+        ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
         OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
     };
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
@@ -257,7 +291,8 @@ mod tests {
             r.daemon,
             DaemonFound::Found(DaemonVersion {
                 version: "0.1.0".into(),
-                protocol: 2
+                protocol: 2,
+                schema_hash: None,
             })
         );
         assert_eq!(r.running, None);
@@ -303,7 +338,8 @@ mod tests {
             found("daemon=smithagentsd 0.3.0-beta.1 protocol 9"),
             DaemonFound::Found(DaemonVersion {
                 version: "0.3.0-beta.1".into(),
-                protocol: 9
+                protocol: 9,
+                schema_hash: None,
             })
         );
         // A line that is not the version line: a daemon this app cannot use.
@@ -420,7 +456,8 @@ mod tests {
             r.daemon,
             DaemonFound::Found(DaemonVersion {
                 version: "0.1.0".into(),
-                protocol: 2
+                protocol: 2,
+                schema_hash: None,
             })
         );
         assert_eq!(r.running, None);
@@ -489,7 +526,25 @@ mod tests {
         let v = |version: &str, protocol| DaemonVersion {
             version: version.into(),
             protocol,
+            schema_hash: None,
         };
+        let vs = |version: &str, protocol, hash: Option<&str>| DaemonVersion {
+            version: version.into(),
+            protocol,
+            schema_hash: hash.map(str::to_owned),
+        };
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, Some("aaa")), &vs("0.1.0", 2, Some("bbb"))),
+            VersionOrder::Older
+        );
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, Some("aaa")), &vs("0.1.0", 2, Some("aaa"))),
+            VersionOrder::Same
+        );
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, None), &vs("0.1.0", 2, Some("aaa"))),
+            VersionOrder::Same
+        );
         assert_eq!(
             version_order(&v("0.1.0", 2), &v("0.1.0", 2)),
             VersionOrder::Same
@@ -544,9 +599,13 @@ mod tests {
 
     #[test]
     fn the_scripts_travel_in_single_quotes() {
-        // Task 4's review: the scripts are `Script`s; building each one checks it.
-        // The compiler already refuses one that would not pass: this says the
-        // rule where it can be read. No `!` either, for csh and tcsh.
+        // `copy_unpack_command` travels over `sh -c '...'` because stdin carries the
+        // binary tar stream; it must remain single-line and single-quote-safe.
+        let collapsed = super::super::copy_unpack_command();
+        assert!(super::super::ssh::ShellWord::new(collapsed).is_ok());
+        assert!(!collapsed.contains(['\'', '\\', '!', '\n', '\r']));
+        // All other scripts are delivered via stdin (`sh -s -- <args>`), so they
+        // remain non-empty POSIX shell scripts without NUL bytes.
         for script in [
             CHECK_SCRIPT,
             START_SCRIPT,
@@ -558,8 +617,8 @@ mod tests {
             TOOLS_SCRIPT,
             OWN_CONNECTION_SCRIPT,
         ] {
-            assert!(Script::new(script.as_str()).is_ok());
-            assert!(!script.as_str().contains(['\'', '\\', '!', '\n', '\r']));
+            assert!(!script.as_str().is_empty());
+            assert!(!script.as_str().contains('\0'));
         }
     }
 }

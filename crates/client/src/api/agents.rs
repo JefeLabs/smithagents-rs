@@ -1,0 +1,188 @@
+//! Repository, agent, and message endpoints.
+
+use std::path::Path;
+
+use smithagents_core::agent::{
+    AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CreateAgentRequest, Repo,
+    RepoMatch, SendMessageRequest, SetSourceControlRequest, SwitchSourceControl,
+};
+use smithagents_core::ids::{AgentId, RepoId};
+
+use super::{Client, MAX_ANSWER_BYTES, MAX_MESSAGE_PAGES, MESSAGE_PAGE};
+use crate::error::ClientError;
+
+impl Client {
+    /// Adds the folder at `path` as a repository, with the source control
+    /// `choice` says: none, the git repository it is in, or a new one.
+    pub async fn add_repo(
+        &self,
+        path: &Path,
+        choice: AddSourceControl,
+    ) -> Result<Repo, ClientError> {
+        let body = AddRepoRequest {
+            path: path.to_path_buf(),
+            source_control: Some(choice),
+        };
+        self.fetch_mutation(self.http.post(self.url("/v1/repos")).json(&body))
+            .await
+    }
+
+    /// Turns source control on (git) or off for repository `id`; answered
+    /// with the repository as it then is.
+    pub async fn set_source_control(&self, id: RepoId, on: bool) -> Result<Repo, ClientError> {
+        let body = SetSourceControlRequest {
+            source_control: if on {
+                SwitchSourceControl::Git
+            } else {
+                SwitchSourceControl::None
+            },
+        };
+        self.fetch_mutation(
+            self.http
+                .patch(self.url(&format!("/v1/repos/{id}")))
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn list_repos(&self) -> Result<Vec<Repo>, ClientError> {
+        self.fetch_read(self.http.get(self.url("/v1/repos"))).await
+    }
+
+    /// Which source repository has the `origin` the identity `repository`
+    /// (`<host>/<owner>/<name>`) names, and whether it has the local branch
+    /// `branch`.
+    pub async fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> Result<RepoMatch, ClientError> {
+        let mut url = self.parse_url("/v1/repos/match")?;
+        url.query_pairs_mut()
+            .append_pair("repository", repository)
+            .append_pair("branch", branch);
+        self.fetch_read(self.http.get(url)).await
+    }
+
+    pub async fn create_agent(&self, repo_id: RepoId) -> Result<Agent, ClientError> {
+        self.create_agent_with(&CreateAgentRequest {
+            repo_id,
+            base: None,
+            program: None,
+        })
+        .await
+    }
+
+    /// An idle agent on a new branch cut from the local branch `base` of
+    /// repository `repo_id`.
+    pub async fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> Result<Agent, ClientError> {
+        self.create_agent_with(&CreateAgentRequest {
+            repo_id,
+            base: Some(base.to_owned()),
+            program: None,
+        })
+        .await
+    }
+
+    /// An idle agent that runs as `program`, as [`Self::create_agent`] makes one.
+    pub async fn create_agent_with_program(
+        &self,
+        repo_id: RepoId,
+        program: AgentProgram,
+    ) -> Result<Agent, ClientError> {
+        self.create_agent_with(&CreateAgentRequest {
+            repo_id,
+            base: None,
+            program: Some(program),
+        })
+        .await
+    }
+
+    /// Creates an agent from a full [`CreateAgentRequest`] (supporting both `base` and `program`).
+    pub async fn create_agent_with(&self, req: &CreateAgentRequest) -> Result<Agent, ClientError> {
+        self.fetch_mutation(self.http.post(self.url("/v1/agents")).json(req))
+            .await
+    }
+
+    pub async fn list_agents(&self, include_closed: bool) -> Result<Vec<Agent>, ClientError> {
+        let url = self.url(&format!("/v1/agents?include_closed={include_closed}"));
+        self.fetch_read(self.http.get(url)).await
+    }
+
+    pub async fn get_agent(&self, id: AgentId) -> Result<Agent, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}"));
+        self.fetch_read(self.http.get(url)).await
+    }
+
+    pub async fn close_agent(&self, id: AgentId) -> Result<(), ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/close"));
+        self.send_mutation(self.http.post(url)).await
+    }
+
+    /// Queues `text` for the agent and returns the stored user message; the
+    /// turn runs in the daemon and reports through [`Client::events`].
+    pub async fn send_message(&self, id: AgentId, text: &str) -> Result<ChatMessage, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/messages"));
+        let body = SendMessageRequest {
+            text: text.to_owned(),
+        };
+        self.fetch_mutation(self.http.post(url).json(&body)).await
+    }
+
+    /// One page of messages for `id` with `seq > after_seq`, up to `limit` items.
+    pub async fn messages_page(
+        &self,
+        id: AgentId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<ChatMessage>, ClientError> {
+        let url = self.url(&format!(
+            "/v1/agents/{id}/messages?after={after_seq}&limit={limit}"
+        ));
+        self.fetch_read(self.http.get(url)).await
+    }
+
+    /// Every message of the agent with `seq > after_seq`, oldest first,
+    /// fetched page by page up to [`MAX_MESSAGE_PAGES`] pages and cumulative
+    /// [`MAX_ANSWER_BYTES`].
+    pub async fn messages(
+        &self,
+        id: AgentId,
+        after_seq: u64,
+    ) -> Result<Vec<ChatMessage>, ClientError> {
+        let mut all = Vec::new();
+        let mut after = after_seq;
+        let mut total_bytes = 0usize;
+        for page_index in 0..MAX_MESSAGE_PAGES {
+            let url = self.url(&format!(
+                "/v1/agents/{id}/messages?after={after}&limit={MESSAGE_PAGE}"
+            ));
+            let (page, bytes): (Vec<ChatMessage>, usize) = self
+                .fetch_raw_with_timeout(self.http.get(url), self.timeouts.read)
+                .await?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_bytes > MAX_ANSWER_BYTES {
+                return Err(ClientError::ResponseTooLarge {
+                    limit_bytes: MAX_ANSWER_BYTES,
+                });
+            }
+            let full = page.len() == MESSAGE_PAGE;
+            let last_seq = page.last().map_or(after, |m| m.seq);
+            all.extend(page);
+            if !full || last_seq <= after {
+                return Ok(all);
+            }
+            if page_index + 1 == MAX_MESSAGE_PAGES {
+                return Err(ClientError::ResponseTooLarge {
+                    limit_bytes: MAX_ANSWER_BYTES,
+                });
+            }
+            after = last_seq;
+        }
+        Ok(all)
+    }
+}

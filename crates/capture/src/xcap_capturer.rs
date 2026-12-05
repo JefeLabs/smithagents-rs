@@ -71,6 +71,7 @@ impl Capturer for XcapCapturer {
 fn our_window(window: &xcap::Window, pid: u32) -> Result<WindowInfo, xcap::XCapError> {
     Ok(WindowInfo {
         pid,
+        window_id: window.id().ok(),
         x: window.x()?,
         y: window.y()?,
         width: window.width()?,

@@ -28,14 +28,16 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
 };
 use smithagents_server::plugins::{
-    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager,
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
 };
 use smithagents_server::programs::{
     unknown_version_sentence, MissingWhy, ProgramService, Unusable, REFUSES_FOR, USABLE_FOR,
 };
 use smithagents_server::secrets::AgentEnv;
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -85,7 +87,7 @@ fn builtin(text: &str) -> LoadedPlugin {
     LoadedPlugin {
         manifest: Manifest::parse(text).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(Arc::new(Refusing)),
+        backend: Ok(PluginBackend::Code(Arc::new(Refusing))),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -576,7 +578,7 @@ async fn programs_updated_is_published_on_a_change_only() {
     let m = manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await;
     let service = ProgramService::new(m.clone());
     let mut events = bus.subscribe(None).unwrap().live;
-    service.start(bus.clone());
+    let _handle = service.start(bus.clone(), CancellationToken::new());
     // The start's check: unchecked to ok.
     next_programs_updated(&mut events).await;
     // The first check a person asks for checks git too, which the start did
@@ -605,7 +607,7 @@ async fn a_program_installed_by_hand_is_published_when_a_message_finds_it() {
     let service =
         ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
     let mut events = bus.subscribe(None).unwrap().live;
-    service.start(bus.clone());
+    let _handle = service.start(bus.clone(), CancellationToken::new());
     // Nothing to find: the start's check ends in `missing`, a change from
     // unchecked.
     next_programs_updated(&mut events).await;
@@ -630,11 +632,10 @@ async fn a_turn_that_finds_no_file_fails_at_once_and_the_program_is_checked_agai
     let service =
         ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await);
     let mut events = bus.subscribe(None).unwrap().live;
-    service.start(bus.clone());
+    let _handle = service.start(bus.clone(), CancellationToken::new());
     next_programs_updated(&mut events).await;
     assert!(service.runnable(AgentProgram::ClaudeCode).await.is_ok());
-    let programs = Programs::new();
-    programs.connect(service.clone());
+    let programs = Programs::new(service.clone(), TaskScope::new());
     std::fs::remove_file(&claude).unwrap();
     let cwd = TempDir::new().unwrap();
     // Two turns at once: both fail at once, and one re-check follows. The
@@ -977,10 +978,10 @@ fn structured(program: AgentProgram, cwd: &Path) -> StructuredRequest {
 async fn the_seam_runs_the_file_the_check_found_with_the_pinned_command_line() {
     let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     wrapped_claude(bin.path(), records.path());
-    let programs = Programs::new();
-    programs.connect(ProgramService::new(
-        manager(CommandFinder::new(vec![bin.path().into()])).await,
-    ));
+    let programs = Programs::new(
+        ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let events: Vec<_> = programs
         .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
@@ -1028,8 +1029,11 @@ async fn the_seam_runs_the_file_the_check_found_with_the_pinned_command_line() {
 }
 
 #[tokio::test]
-async fn before_it_is_connected_a_run_says_this_daemon_cannot_run_the_program_yet() {
-    let programs = Programs::new();
+async fn without_agent_providers_a_run_says_this_daemon_cannot_run_the_program_yet() {
+    let programs = Programs::new(
+        ProgramService::new(manager_of(vec![], CommandFinder::new(Vec::new())).await),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let err = programs
         .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
@@ -1055,10 +1059,12 @@ async fn before_it_is_connected_a_run_says_this_daemon_cannot_run_the_program_ye
 async fn under_the_guard_a_turn_and_a_pass_run_nothing_and_say_why() {
     let bin = TempDir::new().unwrap();
     stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
-    let programs = Programs::new();
-    programs.connect(ProgramService::new(
-        manager(CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude")).await,
-    ));
+    let programs = Programs::new(
+        ProgramService::new(
+            manager(CommandFinder::new(vec![bin.path().into()]).never_looked_up("claude")).await,
+        ),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let turn_err = programs
         .run_turn(turn(AgentProgram::ClaudeCode, cwd.path()))
@@ -1084,8 +1090,7 @@ async fn a_pass_says_its_polish_sentence_when_the_plugin_is_turned_off() {
     wrapped_claude(bin.path(), records.path());
     let m = manager(CommandFinder::new(vec![bin.path().into()])).await;
     let service = ProgramService::new(m.clone());
-    let programs = Programs::new();
-    programs.connect(service);
+    let programs = Programs::new(service, TaskScope::new());
     let id = m
         .agent_providers()
         .into_iter()
@@ -1129,10 +1134,10 @@ async fn the_seam_gives_the_harness_the_version_its_status_read() {
             ("FAKE_CLAUDE_EXIT", "1"),
         ],
     );
-    let programs = Programs::new();
-    programs.connect(ProgramService::new(
-        manager(CommandFinder::new(vec![bin.path().into()])).await,
-    ));
+    let programs = Programs::new(
+        ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let err = programs
         .run_structured(structured(AgentProgram::ClaudeCode, cwd.path()))
@@ -1155,14 +1160,16 @@ async fn a_provider_s_default_model_is_given_when_the_runtime_names_none() {
         "[provides.agent]\n",
         "[provides.agent]\ndefault_model = \"example-model\"\n",
     );
-    let programs = Programs::new();
-    programs.connect(ProgramService::new(
-        manager_of(
-            vec![builtin(&text)],
-            CommandFinder::new(vec![bin.path().into()]),
-        )
-        .await,
-    ));
+    let programs = Programs::new(
+        ProgramService::new(
+            manager_of(
+                vec![builtin(&text)],
+                CommandFinder::new(vec![bin.path().into()]),
+            )
+            .await,
+        ),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
     programs
@@ -1196,10 +1203,10 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pa
     let logs = logs();
     let (bin, records) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     wrapped_claude(bin.path(), records.path());
-    let programs = Programs::new();
-    programs.connect(ProgramService::new(
-        manager(CommandFinder::new(vec![bin.path().into()])).await,
-    ));
+    let programs = Programs::new(
+        ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await),
+        TaskScope::new(),
+    );
     let cwd = TempDir::new().unwrap();
     let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
     for bad in ["-p rm", "opus plan", "-x"] {
@@ -1250,14 +1257,16 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pa
         "[provides.agent]\n",
         "[provides.agent]\ndefault_model = \"example-model\"\n",
     );
-    let modelled = Programs::new();
-    modelled.connect(ProgramService::new(
-        manager_of(
-            vec![builtin(&text)],
-            CommandFinder::new(vec![bin.path().into()]),
-        )
-        .await,
-    ));
+    let modelled = Programs::new(
+        ProgramService::new(
+            manager_of(
+                vec![builtin(&text)],
+                CommandFinder::new(vec![bin.path().into()]),
+            )
+            .await,
+        ),
+        TaskScope::new(),
+    );
     let args = || std::fs::read_to_string(records.path().join("args")).unwrap();
     let stored_bad_as_the_service_reads_it = turn(AgentProgram::ClaudeCode, cwd.path());
     modelled

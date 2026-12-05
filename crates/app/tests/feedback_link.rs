@@ -130,7 +130,7 @@ async fn the_created_intent_is_in_the_model_when_the_answer_arrives() {
     fs::write(&shot, png(32, 24)).unwrap();
     fs::write(&annotated, png(32, 24)).unwrap();
 
-    let (link, mut rx) = DaemonLink::start(config(&home, &commands));
+    let (link, mut rx) = DaemonLink::start(config(&home, &commands)).expect("daemon link started");
     let mut model = ShellModel::new();
     until_connected(&mut rx, &mut model).await;
     let repo = within(

@@ -86,14 +86,17 @@ use gpui_kit::component::{h_flex, v_flex, ThemeStyled as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, px, Anchor, AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context,
-    ElementId, Empty, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ElementId, Empty, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
 };
 
 use crate::app_root::AppRoot;
+use crate::engine::{OcclusionGuard, OverlayLayer};
 use crate::limits_vm::{RuntimeInfoVm, NO_READINGS_TEXT};
-use crate::shell_state::ShellState;
+use crate::shell_state::{
+    AppearanceState, ChromeState, ConnectionState, IntentsState, ShellServices, WorkspaceMeta,
+};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
@@ -171,9 +174,14 @@ enum Choice {
 /// The card of one shell's Workspace.
 pub struct WorkspaceCard {
     root: WeakEntity<AppRoot>,
-    /// The shell's state, held weakly: see the module's doc.
-    state: WeakEntity<ShellState>,
-    workspace: Workspace,
+    /// The shell's domain slices, held weakly so the card never retains a
+    /// closed shell.
+    meta: WeakEntity<WorkspaceMeta>,
+    connection: WeakEntity<ConnectionState>,
+    appearance: WeakEntity<AppearanceState>,
+    intents: WeakEntity<IntentsState>,
+    chrome: WeakEntity<ChromeState>,
+    fallback_workspace: Workspace,
     /// The keyboard's stop that shows the runtime's popover: the runtime's
     /// line in the expanded card, the card itself in the compact one.
     info_focus: FocusHandle,
@@ -181,8 +189,8 @@ pub struct WorkspaceCard {
     /// Where the last frame drew the card's bottom edge: the popover under
     /// it is given the room down to the window's edge, and scrolls beyond.
     card_bottom: Rc<Cell<Pixels>>,
-    _observe: Subscription,
-    _escape: Subscription,
+    popover_occlusion: Option<OcclusionGuard>,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Whether the runtime's popover shows: where the pointer is, and what
@@ -210,11 +218,11 @@ struct InfoState {
 }
 
 impl WorkspaceCard {
-    /// The card of `workspace`, whose shell's state is `state`; its menu's
-    /// choices go to `root`.
+    /// The card of `workspace`, observing [`ShellServices`] (`services.meta`
+    /// is the single source of truth); its menu's choices go to `root`.
     pub fn new(
         root: WeakEntity<AppRoot>,
-        state: Entity<ShellState>,
+        services: ShellServices,
         workspace: Workspace,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -234,15 +242,27 @@ impl WorkspaceCard {
                 }
             });
         });
+        let subscriptions = vec![
+            cx.observe(&services.meta, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.intents, |_, _, cx| cx.notify()),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            escape,
+        ];
         Self {
-            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
-            _escape: escape,
+            meta: services.meta.downgrade(),
+            connection: services.connection.downgrade(),
+            appearance: services.appearance.downgrade(),
+            intents: services.intents.downgrade(),
+            chrome: services.chrome.downgrade(),
             info_focus: cx.focus_handle().tab_stop(true),
             info: InfoState::default(),
             card_bottom: Rc::default(),
-            state: state.downgrade(),
+            popover_occlusion: None,
             root,
-            workspace,
+            fallback_workspace: workspace,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -291,6 +311,7 @@ impl WorkspaceCard {
         self.info.hovered = false;
         self.info.timer = None;
         self.info.shown_in = None;
+        self.popover_occlusion = None;
         cx.notify();
     }
 
@@ -300,6 +321,7 @@ impl WorkspaceCard {
         if open {
             self.info.hovered = false;
             self.info.timer = None;
+            self.popover_occlusion = None;
         }
         cx.notify();
     }
@@ -307,20 +329,11 @@ impl WorkspaceCard {
     /// What the card's menu tells the card when it opens or closes.
     fn menu_listener(&self, cx: &Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let card = cx.weak_entity();
-        move |open, _, cx| {
+        move |open, window, cx| {
             let open = *open;
+            crate::views::overlay::set_menu_occluded(open, window, cx);
             let _ = card.update(cx, |card, cx| card.menu_changed(open, cx));
         }
-    }
-
-    /// The card's Workspace is now `workspace`, as the list holds it after
-    /// a saved change: its name and its runtime's (the line, the tooltip,
-    /// the popover's first lines, the names said to assistive technology)
-    /// show on the next frame. The connection's sentences are made from the
-    /// shell's state, with the name the link was started with, and stay.
-    pub(crate) fn set_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
-        self.workspace = workspace;
-        cx.notify();
     }
 }
 
@@ -341,28 +354,37 @@ struct Paint {
 
 impl Render for WorkspaceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = self.state.upgrade() else {
+        let (Some(meta), Some(conn), Some(appearance), Some(intents), Some(chrome)) = (
+            self.meta.upgrade(),
+            self.connection.upgrade(),
+            self.appearance.upgrade(),
+            self.intents.upgrade(),
+            self.chrome.upgrade(),
+        ) else {
             // Nothing is drawn: Escape is no longer the popover's.
             self.info.shown_in = None;
+            self.popover_occlusion = None;
             return Empty.into_any_element();
         };
         let (vm, info, mode, native) = {
-            let state = state.read(cx);
-            let banner = state.banner();
-            let info = state.runtime_info();
+            let meta = meta.read(cx);
+            let workspace = meta.workspace().unwrap_or(&self.fallback_workspace);
+            let conn = conn.read(cx);
+            let banner = conn.banner(cx);
+            let info = intents.read(cx).runtime_info(conn);
             let held = info.as_ref().is_some_and(|info| info.held.is_some());
             (
                 card_vm(
-                    &self.workspace,
-                    state.runtime_name(),
-                    &state.model().connection(),
+                    workspace,
+                    meta.runtime_name(),
+                    &conn.connection(),
                     banner.as_ref(),
-                    state.model().data_path(),
+                    conn.data_path(),
                     held,
                 ),
                 info,
-                state.left_pane_mode(),
-                state.shared_native_theme(),
+                chrome.read(cx).left_pane_mode(),
+                appearance.read(cx).native_theme(),
             )
         };
         let native = native.as_deref();
@@ -399,6 +421,16 @@ impl Render for WorkspaceCard {
             && !page_shown
             && !annotating;
         self.info.shown_in = open.then(|| window.window_handle());
+        if open {
+            if self.popover_occlusion.is_none() {
+                self.popover_occlusion = self
+                    .root
+                    .upgrade()
+                    .map(|root| root.read(cx).engine().occlude(OverlayLayer::Popover));
+            }
+        } else {
+            self.popover_occlusion = None;
+        }
 
         let is_compact = mode == LeftPaneMode::Compact;
         let lines = info_lines(&vm, info.as_ref());

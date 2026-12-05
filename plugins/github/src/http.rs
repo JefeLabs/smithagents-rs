@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use smithagents_plugin_protocol::{
+use smithagents_plugin_sdk::{
     Auth, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, PluginError,
 };
 
@@ -135,20 +135,22 @@ fn transport_error(err: HttpError) -> PluginError {
             "the host refused the request: {}",
             shorten(&reason)
         )),
+        other_err => PluginError::Http {
+            message: format!(
+                "could not reach GitHub: {}",
+                shorten(&other_err.to_string())
+            ),
+        },
     }
 }
 
 /// GET `url` as JSON. `repo` names the repository for error messages.
 pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginError> {
-    let req = HttpRequest {
-        method: HttpMethod::Get,
-        url: url.to_string(),
-        headers: headers(),
-        body: None,
-        auth: Some(Auth::Bearer {
+    let req = HttpRequest::get(url)
+        .with_headers(headers())
+        .with_auth(Some(Auth::Bearer {
             secret: "token".into(),
-        }),
-    };
+        }));
     let resp = host.http(req).map_err(transport_error)?;
     match resp.status {
         200..=299 => {}
@@ -211,13 +213,10 @@ fn headers() -> Vec<(String, String)> {
 pub fn write(method: HttpMethod, url: String, body: &Value) -> HttpRequest {
     let mut headers = headers();
     headers.push(("Content-Type".into(), "application/json".into()));
-    HttpRequest {
-        method,
-        url,
-        headers,
-        body: Some(body.to_string().into_bytes()),
-        auth: Some(Auth::Bearer {
+    HttpRequest::new(method, url)
+        .with_headers(headers)
+        .with_body(Some(body.to_string().into_bytes()))
+        .with_auth(Some(Auth::Bearer {
             secret: "token".into(),
-        }),
-    }
+        }))
 }

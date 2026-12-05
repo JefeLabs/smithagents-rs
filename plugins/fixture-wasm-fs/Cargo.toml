@@ -12,4 +12,4 @@ workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-smithagents-plugin-protocol = { path = "../../crates/plugin-protocol", features = ["wasm-guest"] }
+smithagents-plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm-guest"] }

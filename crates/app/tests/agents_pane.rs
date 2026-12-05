@@ -1385,7 +1385,7 @@ fn a_theme_switch_recolors_the_row_accents(cx: &mut TestAppContext) {
         )
     });
     let light = accent_and_dot(cx);
-    let native = set.native(&light_state.theme).unwrap();
+    let native = set.native(&light_state.theme).unwrap().unwrap();
     assert_eq!(
         light.0,
         Background::from(srgb_to_hsla(agent_accent(&native, mercury.color.h)))

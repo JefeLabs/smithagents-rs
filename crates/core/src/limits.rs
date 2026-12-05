@@ -19,6 +19,7 @@ pub const GIB: u64 = 1 << 30;
 /// The limits the owner sets, part of the agent defaults. `None` (or `0` on
 /// the wire) and `false` are off; a record without a field reads it as off.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct Limits {
     /// Holds while the mean CPU use of the last minute is above it.
@@ -131,6 +132,7 @@ fn in_range<T: PartialOrd + Display>(
 
 /// The tokens and cost one run reported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TurnUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -151,6 +153,7 @@ impl TurnUsage {
 
 /// The plan's answer to the latest request in a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     Allowed,
@@ -160,10 +163,15 @@ pub enum PlanStatus {
 
 /// What one line of the agent CLI said about a plan window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RateLimitReading {
     pub status: PlanStatus,
     /// The window's name as the CLI wrote it, or `unknown`.
     pub window: String,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub resets_at: Option<DateTime<Utc>>,
     /// The share of the window used, 0 to 1, when known.
     pub utilization: Option<f64>,
@@ -171,16 +179,26 @@ pub struct RateLimitReading {
 
 /// The newest reading of one plan window, with when it was read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlanWindow {
     pub window: String,
     pub status: PlanStatus,
     pub utilization: Option<f64>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub resets_at: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub seen_at: DateTime<Utc>,
 }
 
 /// Memory a program can still get, and the machine's memory, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MemoryReading {
     pub available_bytes: u64,
     pub total_bytes: u64,
@@ -188,6 +206,7 @@ pub struct MemoryReading {
 
 /// Space the daemon's user can still write on a disk, and its size, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiskReading {
     pub available_bytes: u64,
     pub total_bytes: u64,
@@ -196,6 +215,7 @@ pub struct DiskReading {
 /// One disk the daemon watches: the home (`repo_id: None`) or a
 /// repository's folder. The numbers are `None` while they cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiskStatus {
     pub repo_id: Option<RepoId>,
     pub available_bytes: Option<u64>,
@@ -204,6 +224,7 @@ pub struct DiskStatus {
 
 /// The machine as last read. A reading that cannot be taken is `None`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MachineStatus {
     /// The mean CPU use of the last minute, 0 to 100.
     pub cpu_percent: Option<f64>,
@@ -214,8 +235,17 @@ pub struct MachineStatus {
 
 /// The runs of one period, from `from` to `to`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PeriodUsage {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub from: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub to: DateTime<Utc>,
     pub counted_tokens: u64,
     pub input_tokens: u64,
@@ -229,6 +259,7 @@ pub struct PeriodUsage {
 
 /// The usage of the current day and week.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UsageStatus {
     pub day: PeriodUsage,
     pub week: PeriodUsage,
@@ -236,23 +267,40 @@ pub struct UsageStatus {
 
 /// A limit crossed now. On the wire: `{"kind": "<snake_case hold>", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Hold {
     /// The plan refuses requests. `resets_at` is `None` when the reading's
     /// reset time was not believed; `until` is when the queue tries again.
     Plan {
         window: String,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::opt_date_time")
+        )]
         resets_at: Option<DateTime<Utc>>,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::date_time")
+        )]
         until: DateTime<Utc>,
     },
     TokensWeek {
         used: u64,
         budget: u64,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::date_time")
+        )]
         until: DateTime<Utc>,
     },
     TokensDay {
         used: u64,
         budget: u64,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::date_time")
+        )]
         until: DateTime<Utc>,
     },
     /// Free space under the floor: at the home (`repo_id: None`) it holds
@@ -272,6 +320,10 @@ pub enum Hold {
     },
     /// An intent's agent started less than a minute ago.
     Spacing {
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::date_time")
+        )]
         until: DateTime<Utc>,
     },
 }
@@ -293,7 +345,12 @@ impl Hold {
 /// what holds the queue: the holds on every intent first, then the `disk`
 /// holds of repositories.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LimitsStatus {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub at: DateTime<Utc>,
     pub machine: MachineStatus,
     pub usage: UsageStatus,

@@ -2,8 +2,8 @@ id = "github"
 name = "GitHub"
 version = "0.1.0"
 contract = 2
-host = "dylib"
-entry = "libsmithagents_plugin_github_dylib.dylib"
+host = "wasm"
+entry = "smithagents_plugin_github_wasm.wasm"
 icon = "github"
 hosts = ["api.github.com"]
 

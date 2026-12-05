@@ -6,11 +6,13 @@
 //! ([`crate::shell_state::ShellState::set_appearance`]).
 
 use std::io;
+use std::sync::Arc;
 
 use smithagents_theme::state::{AppearanceSettings, ThemeController, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
-use crate::settings::AppSettingsStore;
+use crate::persistence::PersistenceWorker;
+use crate::settings::{AppSettingsStore, SETTINGS_FILE_NAME};
 
 /// What one settings change did.
 #[derive(Debug, Default)]
@@ -27,6 +29,7 @@ pub struct AppearanceRuntime {
     settings: AppearanceSettings,
     /// `None` keeps the settings in memory only.
     store: Option<AppSettingsStore>,
+    persistence: Option<Arc<PersistenceWorker>>,
 }
 
 impl AppearanceRuntime {
@@ -47,7 +50,13 @@ impl AppearanceRuntime {
             controller: ThemeController::new(set.clone(), settings.clone(), system),
             settings,
             store,
+            persistence: None,
         }
+    }
+
+    pub fn with_persistence(mut self, persistence: Option<Arc<PersistenceWorker>>) -> Self {
+        self.persistence = persistence;
+        self
     }
 
     pub fn set(&self) -> &'static ThemeSet {
@@ -74,10 +83,30 @@ impl AppearanceRuntime {
         }
         self.settings = settings.clone();
         let state = self.controller.update_settings(settings);
-        let save_error = self
-            .store
-            .as_ref()
-            .and_then(|store| store.save(&self.settings).err());
+        let save_error = self.store.as_ref().and_then(|store| {
+            if let Some(worker) = &self.persistence {
+                match store.save_bytes(&self.settings) {
+                    Ok(bytes) => {
+                        let path = store.path();
+                        worker.enqueue(
+                            store.home().to_path_buf(),
+                            SETTINGS_FILE_NAME.to_string(),
+                            bytes,
+                            Some(Box::new(move |err| {
+                                tracing::warn!(
+                                    "saving app settings to {} failed: {err}",
+                                    path.display()
+                                );
+                            })),
+                        );
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            } else {
+                store.save(&self.settings).err()
+            }
+        });
         AppearanceChange { state, save_error }
     }
 

@@ -1,0 +1,499 @@
+use super::*;
+
+impl AgentService {
+    /// Records the user's message and starts a turn, returning the message.
+    /// Agents in any open state may be messaged (a `Dead` agent resumes its
+    /// session); only one turn per agent runs at a time, and only one among
+    /// the agents that work in place in one plain folder: while another's
+    /// runs, the message is refused with `FolderBusy` and not kept.
+    ///
+    /// Once the agent (and its folder) is claimed, the agent environment is
+    /// resolved ([`Self::agent_env`]); while it does not resolve, the message
+    /// is refused with `AgentEnvUnresolved` and not kept. The turn is given
+    /// its variables, and what it prints is masked.
+    pub async fn send_message(
+        &self,
+        id: AgentId,
+        text: String,
+    ) -> Result<ChatMessage, ServiceError> {
+        let (agent, reservation) = self.reserve_turn(id).await?;
+        // Once the agent is claimed and before its environment resolves: a
+        // program that cannot run keeps nothing, and the dropped reservation
+        // releases the agent and its folder.
+        if let Some(programs) = self.programs() {
+            if let Err(unusable) = programs.runnable(agent.program).await {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_message());
+                self.log_refusal(id, &refused);
+                return Err(refused);
+            }
+            self.inner
+                .program_refusal_warned
+                .store(false, Ordering::Relaxed);
+        }
+        let env = match self.agent_env(agent.program).await {
+            Ok(env) => env,
+            Err(e) => {
+                self.log_refusal(id, &e);
+                return Err(e);
+            }
+        };
+        self.start_turn(id, text, env, reservation).await
+    }
+
+    /// `send_message` with an environment resolved already: an intent's
+    /// start resolves it once, before it makes anything, and gives it to its
+    /// agent's first message, which does not ask the source again.
+    pub(crate) async fn send_message_with(
+        &self,
+        id: AgentId,
+        text: String,
+        env: AgentEnv,
+    ) -> Result<ChatMessage, ServiceError> {
+        let (_, reservation) = self.reserve_turn(id).await?;
+        self.start_turn(id, text, env, reservation).await
+    }
+
+    /// Claims open agent `id` for a turn, and the folder too for an agent
+    /// that works in place; the agent it loaded comes beside the claim.
+    pub(super) async fn reserve_turn(
+        &self,
+        id: AgentId,
+    ) -> Result<(Agent, Reservation), ServiceError> {
+        let mut reservation = self.reserve(id, Slot::Turn)?;
+        let agent = self.open_agent(id).await?;
+        // An agent made while its repository had source control keeps its
+        // own worktree, so only one that works in place takes the folder.
+        if agent.works_in_place() {
+            reservation.claim_folder(agent.repo_id)?;
+        }
+        Ok((agent, reservation))
+    }
+
+    /// Records the user's message and spawns its turn, given `env`.
+    pub(super) async fn start_turn(
+        &self,
+        id: AgentId,
+        text: String,
+        env: AgentEnv,
+        reservation: Reservation,
+    ) -> Result<ChatMessage, ServiceError> {
+        let message = self.append(id, Role::User, &text).await?;
+        // Nothing below awaits before the spawn, so a caller that stops waiting
+        // cannot leave a recorded message without a turn. The task sets `Working`.
+        let svc = self.clone();
+        let message_id = message.id;
+        self.inner
+            .tasks
+            .spawn(async move { svc.run_turn(id, message_id, text, env, reservation).await });
+        Ok(message)
+    }
+
+    /// Logs a message refused for its environment by the failure's class and
+    /// the agent, never its sentence: at `warn` for the first refusal since
+    /// an environment last resolved, else at `debug`.
+    pub(super) fn log_refusal(&self, id: AgentId, e: &ServiceError) {
+        let logged = e.logged();
+        let flag = match e {
+            ServiceError::ProgramUnavailable(_) => &self.inner.program_refusal_warned,
+            _ => &self.inner.refusal_warned,
+        };
+        if flag.swap(true, Ordering::Relaxed) {
+            tracing::debug!(agent_id = %id, "{logged}");
+        } else {
+            tracing::warn!(agent_id = %id, "{logged}");
+        }
+    }
+
+    /// Number of agents with a turn in flight (state `Working` or `Quiet`).
+    pub fn running_agent_count(&self) -> usize {
+        self.inner
+            .reserved()
+            .agents
+            .values()
+            .filter(|slot| **slot == Slot::Turn)
+            .count()
+    }
+
+    /// Whether a turn is in flight for agent `id`: from the moment
+    /// `send_message` accepts the message until the turn's final state is
+    /// recorded. That is state `Working` or `Quiet`, plus the instant before
+    /// the turn's task records `Working`.
+    pub fn turn_in_flight(&self, id: AgentId) -> bool {
+        self.inner.reserved().agents.get(&id) == Some(&Slot::Turn)
+    }
+
+    /// A turn is in flight among the in-place agents of `repo`: from the
+    /// moment `send_message` accepts its message until its final state is
+    /// recorded, as [`Self::turn_in_flight`] says of the agent.
+    pub fn folder_busy(&self, repo: RepoId) -> bool {
+        self.inner.reserved().folders.contains(&repo)
+    }
+
+    /// Atomically claims `id` for `slot`, failing if it is already claimed.
+    pub(super) fn reserve(&self, id: AgentId, slot: Slot) -> Result<Reservation, ServiceError> {
+        match self.inner.reserved().agents.entry(id) {
+            Entry::Occupied(held) => Err(match held.get() {
+                Slot::Turn => ServiceError::TurnInProgress,
+                Slot::Closing => ServiceError::AgentClosed,
+            }),
+            Entry::Vacant(free) => {
+                free.insert(slot);
+                Ok(Reservation {
+                    inner: Arc::clone(&self.inner),
+                    id,
+                    folder: None,
+                    armed: true,
+                })
+            }
+        }
+    }
+
+    pub(super) async fn append(
+        &self,
+        id: AgentId,
+        role: Role,
+        text: &str,
+    ) -> Result<ChatMessage, ServiceError> {
+        let message = self.inner.store.append_message(id, role, text).await?;
+        self.inner
+            .bus
+            .publish(EventKind::MessageAppended(message.clone()));
+        Ok(message)
+    }
+
+    /// Persists `state` and returns the updated agent, without publishing.
+    pub(super) async fn persist_state(
+        &self,
+        id: AgentId,
+        state: AgentState,
+    ) -> Result<Agent, ServiceError> {
+        self.inner.store.update_agent_state(id, state).await?;
+        self.inner
+            .store
+            .get_agent(id)
+            .await?
+            .ok_or(ServiceError::AgentNotFound)
+    }
+
+    pub(super) async fn set_state(
+        &self,
+        id: AgentId,
+        state: AgentState,
+    ) -> Result<(), ServiceError> {
+        let agent = self.persist_state(id, state).await?;
+        self.inner.bus.publish(EventKind::AgentUpdated(agent));
+        Ok(())
+    }
+
+    /// Owns the turn from start to final state. Store errors and panics inside
+    /// the turn are recorded as a failure, so the agent always ends `Done` or `Dead`.
+    ///
+    /// The turn has one [`Masker`], made from `env`: it masks the turn's
+    /// stream, and each failure that does not come through it, before that
+    /// is kept or logged.
+    pub(super) async fn run_turn(
+        self,
+        id: AgentId,
+        message_id: MessageId,
+        prompt: String,
+        env: AgentEnv,
+        reservation: Reservation,
+    ) {
+        let masker = Arc::new(Masker::new(&env));
+        let end = match AssertUnwindSafe(self.drive_turn(id, message_id, prompt, env, &masker))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(end)) => end,
+            Ok(Err(e)) => {
+                self.abort_turn(id, &e.to_string(), &e.logged(), &masker)
+                    .await
+            }
+            Err(panic) => {
+                let cause = crate::lifecycle::panic_message(&*panic);
+                self.abort_turn(id, &cause, &cause, &masker).await
+            }
+        };
+        let state = match end {
+            TurnEnd::Done => AgentState::Done,
+            TurnEnd::Dead => AgentState::Dead,
+        };
+        match self.persist_state(id, state).await {
+            Ok(agent) => reservation.release_with(EventKind::AgentUpdated(agent)),
+            // The reservation is still released when it drops here.
+            Err(e) => tracing::error!(
+                agent_id = %id,
+                "could not record the end of a turn: {}",
+                masker.mask_for_log(&e.logged())
+            ),
+        }
+        self.inner.deltas.prune(id);
+    }
+
+    pub(super) async fn drive_turn(
+        &self,
+        id: AgentId,
+        message_id: MessageId,
+        prompt: String,
+        env: AgentEnv,
+        masker: &Arc<Masker>,
+    ) -> Result<TurnEnd, ServiceError> {
+        self.set_state(id, AgentState::Working).await?;
+        // Read fresh: the previous turn may have recorded a new session id.
+        let agent = self
+            .inner
+            .store
+            .get_agent(id)
+            .await?
+            .ok_or(ServiceError::AgentNotFound)?;
+        let mut session = agent.harness_session_id.clone();
+        let mut recorder = TurnRecorder {
+            monitor: self.limits(),
+            agent_id: id,
+            intent_id: agent.intent_id,
+            usage_reported: false,
+        };
+        // Its program's model and effort, as they are now: a change of the
+        // agent defaults reaches the next turn. A stored model that is not
+        // a model name is no model, and is logged by its kind alone.
+        let defaults = self.inner.store.agent_defaults().await?;
+        let settings = defaults.programs.of(agent.program);
+        let request = TurnRequest {
+            program: agent.program,
+            prompt,
+            cwd: agent.worktree_path,
+            resume_session_id: agent.harness_session_id,
+            model: crate::harness::programs::read_model(settings.model.clone(), "a turn"),
+            effort: settings.effort,
+            system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
+            env,
+        };
+        // Everything that reads the turn's events reads them masked: the loop
+        // below, and `wait_for_exit` after the turn's end.
+        let started = tokio::select! {
+            biased;
+            _ = self.inner.tasks.cancelled() => {
+                return self.record_failure(id, None, "daemon shutting down").await;
+            }
+            res = self.inner.harness.run_turn(request) => res,
+        };
+        let mut stream = match started {
+            Ok(stream) => masked_events(stream, Arc::clone(masker)),
+            // Before any event: the error's text, masked on its own.
+            Err(e) => {
+                return self
+                    .record_failure(id, None, &masker.mask(&e.to_string()))
+                    .await
+            }
+        };
+        let mut reply = Reply::default();
+        let mut quiet = false;
+        let cancel = self.inner.tasks.token();
+        loop {
+            let next = if quiet {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(stream);
+                        return self
+                            .record_failure(id, reply.take(), "daemon shutting down")
+                            .await;
+                    }
+                    next = stream.next() => next,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(stream);
+                        return self
+                            .record_failure(id, reply.take(), "daemon shutting down")
+                            .await;
+                    }
+                    res = tokio::time::timeout(self.inner.quiet_after, stream.next()) => {
+                        match res {
+                            Ok(next) => next,
+                            Err(_silent) => {
+                                quiet = true;
+                                self.set_state(id, AgentState::Quiet).await?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(event) = next else {
+                return self.record_failure(id, reply.take(), STREAM_ENDED).await;
+            };
+            if quiet {
+                quiet = false;
+                self.set_state(id, AgentState::Working).await?;
+            }
+            match event {
+                HarnessEvent::SessionStarted { session_id } => {
+                    self.save_session(id, &mut session, session_id).await?;
+                }
+                HarnessEvent::TextBlockStarted => reply.start_block(),
+                HarnessEvent::AssistantText { text } => {
+                    reply.push(&text);
+                    self.inner.deltas.publish(id, message_id, text);
+                }
+                HarnessEvent::ToolUse { name, summary } => {
+                    // The text so far came before this call.
+                    self.save_reply(id, &mut reply).await?;
+                    let text = if summary.is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {summary}")
+                    };
+                    self.append(id, Role::Tool, &text).await?;
+                }
+                HarnessEvent::TurnCompleted {
+                    session_id,
+                    is_error,
+                    result_text,
+                } => {
+                    self.save_session(id, &mut session, session_id).await?;
+                    if is_error {
+                        let reason = result_text
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "the turn ended with an error".into());
+                        let end = self.record_failure(id, reply.take(), &reason).await?;
+                        wait_for_exit(id, stream, &mut recorder, &cancel).await;
+                        return Ok(end);
+                    }
+                    self.save_reply(id, &mut reply).await?;
+                    // The result repeats the final text, which normally
+                    // streamed already; it is only used when nothing did.
+                    if !reply.taken_any {
+                        if let Some(text) = result_text.filter(|t| !t.trim().is_empty()) {
+                            self.append(id, Role::Assistant, &text).await?;
+                        }
+                    }
+                    // The reply is complete, but a process that then fails still failed.
+                    return match wait_for_exit(id, stream, &mut recorder, &cancel).await {
+                        Some(failure) => self.record_failure(id, None, &failure).await,
+                        None => Ok(TurnEnd::Done),
+                    };
+                }
+                HarnessEvent::Failed { message } => {
+                    return self.record_failure(id, reply.take(), &message).await;
+                }
+                HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
+                HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
+            }
+        }
+    }
+
+    pub(super) async fn save_session(
+        &self,
+        id: AgentId,
+        current: &mut Option<String>,
+        session_id: String,
+    ) -> Result<(), ServiceError> {
+        if session_id.is_empty() || current.as_deref() == Some(session_id.as_str()) {
+            return Ok(());
+        }
+        self.inner
+            .store
+            .set_harness_session(id, &session_id)
+            .await?;
+        *current = Some(session_id);
+        Ok(())
+    }
+
+    /// Saves the pending assistant text, if any, as its own message.
+    pub(super) async fn save_reply(
+        &self,
+        id: AgentId,
+        reply: &mut Reply,
+    ) -> Result<(), ServiceError> {
+        if let Some(text) = reply.take() {
+            self.append(id, Role::Assistant, &text).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the text streamed but not yet saved (`partial`), then records the
+    /// failure. The session id is kept.
+    ///
+    /// Both are masked already, each on its own (never the two joined: a
+    /// failure's stderr tail is found by the harness's words, which an agent
+    /// can write too); the daemon's prefix goes before `reason` after that.
+    pub(super) async fn record_failure(
+        &self,
+        id: AgentId,
+        partial: Option<String>,
+        reason: &str,
+    ) -> Result<TurnEnd, ServiceError> {
+        if let Some(partial) = partial {
+            self.append(id, Role::Assistant, &partial).await?;
+        }
+        self.append(id, Role::Assistant, &format!("{FAILURE_PREFIX}{reason}"))
+            .await?;
+        Ok(TurnEnd::Dead)
+    }
+
+    /// Best-effort failure record for a turn that could not finish normally,
+    /// of `cause` (an error's text, or a panic's): kept masked by name, and
+    /// logged as `logged` (the error's [`ServiceError::logged`]) masked for
+    /// the log, which names no variable. Each is masked on its own, before
+    /// the daemon's words go before it.
+    pub(super) async fn abort_turn(
+        &self,
+        id: AgentId,
+        cause: &str,
+        logged: &str,
+        masker: &Masker,
+    ) -> TurnEnd {
+        tracing::error!(agent_id = %id, "turn aborted: {}", masker.mask_for_log(logged));
+        let reason = format!("turn aborted: {}", masker.mask(cause));
+        if let Err(e) = self.record_failure(id, None, &reason).await {
+            tracing::error!(
+                agent_id = %id,
+                "could not record turn failure: {}",
+                masker.mask_for_log(&e.logged())
+            );
+        }
+        TurnEnd::Dead
+    }
+}
+
+/// Drains the rest of a completed turn's stream, bounded by [`EXIT_GRACE`], and
+/// returns the first failure reported (such as a non-zero exit). The order of
+/// the CLI's lines is not documented, so a usage report or a reading of the
+/// plan that comes after the result is recorded too. Only the wait for the
+/// next event is bounded, so a record is never cut off half saved.
+pub(super) async fn wait_for_exit(
+    id: AgentId,
+    mut stream: BoxStream<'static, HarnessEvent>,
+    recorder: &mut TurnRecorder,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+    let mut failure = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::debug!(agent_id = %id, "stopping harness exit drain on shutdown");
+                return failure;
+            }
+            res = tokio::time::timeout_at(deadline, stream.next()) => {
+                match res {
+                    Ok(Some(HarnessEvent::Failed { message })) => {
+                        failure.get_or_insert(message);
+                    }
+                    Ok(Some(HarnessEvent::Usage(usage))) => recorder.usage(&usage).await,
+                    Ok(Some(HarnessEvent::RateLimit(reading))) => recorder.plan(&reading).await,
+                    Ok(Some(_)) => {}
+                    Ok(None) => return failure,
+                    Err(_) => {
+                        tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -102,7 +102,7 @@ fn a_typed_resource_parses_and_implied_fields_become_filterable() {
     assert!(issue.role_field(Role::Labels).is_none());
     assert!(issue.field("nope").is_none());
     assert!(m.resource("nope").is_none());
-    assert!(m.notes.is_empty());
+    assert!(m.notes().is_empty());
 
     let repository = m.resource("repository").unwrap();
     assert!(repository.parent_field().is_none());
@@ -159,25 +159,25 @@ fn a_field_declared_without_its_options_takes_the_defaults() {
 #[test]
 fn a_resource_without_fields_parses_as_before() {
     let m = Manifest::parse(&base_with_one_resource()).unwrap();
-    assert!(m.resources[0].fields.is_empty() && m.resources[0].shape.is_none());
-    assert!(m.notes.is_empty());
+    assert!(m.resources()[0].fields.is_empty() && m.resources()[0].shape.is_none());
+    assert!(m.notes().is_empty());
 }
 
 #[test]
 fn an_unknown_role_shape_or_category_loads_and_is_noted() {
     let m = Manifest::parse(&manifest_with_unknown_vocabulary()).unwrap();
-    assert_eq!(m.notes.len(), 3, "{:?}", m.notes);
-    assert!(m.notes.iter().any(
+    assert_eq!(m.notes().len(), 3, "{:?}", m.notes());
+    assert!(m.notes().iter().any(
         |n| matches!(n, ManifestNote::UnknownShape { resource, shape } if resource == "issue" && shape == "galaxy")
     ));
-    assert!(m.notes.iter().any(
+    assert!(m.notes().iter().any(
         |n| matches!(n, ManifestNote::UnknownRole { resource, field, role } if resource == "issue" && field == "plain" && role == "mood")
     ));
-    assert!(m.notes.iter().any(
+    assert!(m.notes().iter().any(
         |n| matches!(n, ManifestNote::UnknownCategory { resource, field, category } if resource == "issue" && field == "state" && category == "someday")
     ));
     // What the plugin's status reports: one sentence each.
-    for note in &m.notes {
+    for note in m.notes() {
         let shown = note.to_string();
         assert!(
             !shown.contains('\n') && shown.contains("\"issue\""),
@@ -195,7 +195,7 @@ fn an_unknown_role_does_not_satisfy_a_known_shape() {
     let state = field("state", "enum", "role = \"Status\"");
     let m = Manifest::parse(&(base() + &resource("issue", "") + &state)).unwrap();
     assert_eq!(
-        m.notes,
+        m.notes(),
         [ManifestNote::UnknownRole {
             resource: "issue".into(),
             field: "state".into(),
@@ -222,16 +222,14 @@ fn a_category_unknown_on_several_values_of_one_field_is_noted_once() {
             "values = [{ value = \"a\", label = \"A\", category = \"someday\" }, \
                        { value = \"b\", label = \"B\", category = \"someday\" }]",
         );
-    assert_eq!(Manifest::parse(&text).unwrap().notes.len(), 1);
+    assert_eq!(Manifest::parse(&text).unwrap().notes().len(), 1);
 }
 
 #[test]
-fn an_unknown_type_or_tone_or_key_refuses_the_manifest() {
+fn an_unknown_type_or_tone_refuses_and_unknown_key_notes() {
     for bad in [
         "type = \"colour\"",
         "type = \"enum\"\nvalues = [{ value = \"a\", label = \"A\", tone = \"pink\" }]",
-        "type = \"text\"\nwidth = 3",
-        "type = \"enum\"\nvalues = [{ value = \"a\", label = \"A\", colour = \"red\" }]",
     ] {
         let text = base() + &resource_with_field_body(bad);
         assert!(
@@ -239,12 +237,48 @@ fn an_unknown_type_or_tone_or_key_refuses_the_manifest() {
             "{bad}"
         );
     }
+    for (extra, expected_path) in [
+        ("type = \"text\"\nwidth = 3", "resources[0].fields[0].width"),
+        (
+            "type = \"enum\"\nvalues = [{ value = \"a\", label = \"A\", colour = \"red\" }]",
+            "resources[0].fields[0].values[0].colour",
+        ),
+    ] {
+        let text = base() + &resource_with_field_body(extra);
+        let m = Manifest::parse(&text).unwrap();
+        assert!(
+            m.notes()
+                .iter()
+                .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == expected_path)),
+            "{extra}: {:?}",
+            m.notes()
+        );
+        assert_eq!(
+            Manifest::parse_strict(&text).unwrap_err(),
+            ManifestError::UnknownField {
+                path: expected_path.into()
+            },
+            "{extra}"
+        );
+    }
 }
 
 #[test]
 fn a_manifest_cannot_write_its_own_notes() {
     let text = base() + "notes = []\n" + &resource("issue", "");
-    assert!(matches!(refusal(&text), ManifestError::Toml { .. }));
+    let m = Manifest::parse(&text).unwrap();
+    assert_eq!(
+        m.notes(),
+        [ManifestNote::UnknownField {
+            path: "notes".into()
+        }]
+    );
+    assert_eq!(
+        Manifest::parse_strict(&text).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "notes".into()
+        }
+    );
 }
 
 /// `count` fields named `<prefix><n>` of type `ty` with `extra`.
@@ -817,7 +851,7 @@ fn a_shape_with_every_role_it_needs_loads() {
         + &field("base", "text", "role = \"base_branch\"")
         + &field("author", "tags", "role = \"author\"");
     let m = Manifest::parse(&text).unwrap();
-    assert!(m.notes.is_empty());
+    assert!(m.notes().is_empty());
     let pull = m.resource("pull").unwrap();
     assert_eq!(pull.role_field(Role::Repository).unwrap().key, "repository");
     assert_eq!(pull.role_field(Role::BaseBranch).unwrap().key, "base");

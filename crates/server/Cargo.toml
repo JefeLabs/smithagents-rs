@@ -12,6 +12,7 @@ workspace = true
 smithagents-core = { path = "../core" }
 smithagents-plugin-protocol = { path = "../plugin-protocol" }
 smithagents-plugin-host = { path = "../plugin-host" }
+aho-corasick.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
 serde.workspace = true
 tokio.workspace = true
@@ -22,15 +23,16 @@ thiserror.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 tokio-stream.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
+hmac.workspace = true
 axum.workspace = true
 subtle.workspace = true
 sha2.workspace = true
 fs2.workspace = true
 rand.workspace = true
 rustix = { workspace = true, features = ["process", "fs"] }
-tracing-subscriber.workspace = true
-tower-http.workspace = true
+tower-http = { workspace = true, features = ["compression-gzip", "compression-zstd"] }
 toml_edit.workspace = true
 # The machine's CPU use and memory, for the limits. 0.31.4 is the copy GPUI
 # already brings into `Cargo.lock`, so the lock keeps one.
@@ -44,10 +46,6 @@ semver.workspace = true
 
 [features]
 test-util = []
-
-[[bin]]
-name = "smithagentsd"
-path = "src/bin/smithagentsd.rs"
 
 [[test]]
 name = "api"
@@ -71,6 +69,7 @@ tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 log = "0.4"
 smithagents-plugin-fixture = { path = "../../plugins/fixture" }
 smithagents-plugin-github = { path = "../../plugins/github" }
+smithagents-plugin-protocol = { path = "../plugin-protocol", features = ["test-util"] }
 smithagents-plugin-workbrokr = { path = "../../plugins/workbrokr" }
 smithagents-client = { path = "../client" }
 # The tripwires' checks of a test daemon's log (`no_program_looked_up`,
@@ -82,6 +81,8 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
+flate2 = "1.1.11"
+zstd = "0.14.5"
 # A client limited to TLS 1.2, to see the HTTPS listener refuse it.
 rustls = { workspace = true, features = ["tls12"] }
 

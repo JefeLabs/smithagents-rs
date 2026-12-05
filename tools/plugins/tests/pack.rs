@@ -1,14 +1,13 @@
 //! Packing the fixtures: valid manifests beside real components, and packing
 //! that is safe to repeat while another packer writes the same directory.
 
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
 use std::path::Path;
 
 use smithagents_plugin_protocol::{HostMode, Manifest, SettingKind};
 use smithagents_plugins_tool::{pack, pack_fixtures_once, PackOptions};
 
-const FIXTURES: [&str; 3] = ["fixture-dylib", "fixture-wasm", "fixture-wasm-fs"];
+const FIXTURES: [&str; 2] = ["fixture-wasm", "fixture-wasm-fs"];
 
 /// What every mode runs.
 const SHARED: [&str; 9] = [
@@ -21,13 +20,13 @@ fn check_fixture(dir: &Path, id: &str) {
     let dir = dir.join(id);
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), id);
-    assert_eq!(manifest.hosts, ["fixture.invalid"]);
-    assert_eq!(manifest.secrets.len(), 1);
-    assert_eq!(manifest.secrets[0].key, "token");
-    assert_eq!(manifest.secrets[0].hosts, ["fixture.invalid"]);
+    assert_eq!(manifest.id().as_ref(), id);
+    assert_eq!(manifest.hosts(), ["fixture.invalid"]);
+    assert_eq!(manifest.secrets().len(), 1);
+    assert_eq!(manifest.secrets()[0].key, "token");
+    assert_eq!(manifest.secrets()[0].hosts, ["fixture.invalid"]);
     let settings: Vec<_> = manifest
-        .settings
+        .settings()
         .iter()
         .map(|s| (s.key.as_str(), s.kind))
         .collect();
@@ -35,22 +34,16 @@ fn check_fixture(dir: &Path, id: &str) {
         settings,
         [("url", SettingKind::Text), ("ms", SettingKind::Text)]
     );
-    let kinds: Vec<_> = manifest.resources.iter().map(|r| r.kind.as_str()).collect();
-    let entry_name = manifest.entry.unwrap();
+    let kinds: Vec<_> = manifest
+        .resources()
+        .iter()
+        .map(|r| r.kind.as_str())
+        .collect();
+    let entry_name = manifest.entry().unwrap().to_owned();
     let entry = fs::read(dir.join(&entry_name)).unwrap();
-    if id == "fixture-dylib" {
-        assert_eq!(manifest.host, HostMode::Dylib);
-        assert_eq!(kinds, [&SHARED[..], &["stale-call"]].concat());
-        assert_eq!(
-            entry_name,
-            format!("{DLL_PREFIX}smithagents_plugin_fixture_dylib{DLL_SUFFIX}")
-        );
-        assert!(!entry.starts_with(b"\0asm"), "the entry is WebAssembly");
-    } else {
-        assert_eq!(manifest.host, HostMode::Wasm);
-        assert_eq!(kinds, [&SHARED[..], &["forever", "spin", "bloat"]].concat());
-        assert!(entry.starts_with(b"\0asm"), "the entry is not WebAssembly");
-    }
+    assert_eq!(manifest.host(), HostMode::Wasm);
+    assert_eq!(kinds, [&SHARED[..], &["forever", "spin", "bloat"]].concat());
+    assert!(entry.starts_with(b"\0asm"), "the entry is not WebAssembly");
     for file in [dir.join("plugin.toml"), dir.join(&entry_name)] {
         assert_not_writable_by_others(&file);
     }
@@ -78,19 +71,18 @@ fn the_fixtures_are_packed_with_valid_manifests() {
     }
 }
 
-/// GitHub's own manifest, with the entry named for this platform, beside a
-/// real library.
+/// GitHub's own manifest beside a real WebAssembly component.
 fn check_github(dir: &Path) {
     let dir = dir.join("github");
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), "github");
-    assert_eq!(manifest.host, HostMode::Dylib);
-    assert_eq!(manifest.hosts, ["api.github.com"]);
-    assert_eq!(manifest.commands[0].name, "gh");
-    assert_eq!(manifest.resources.len(), 4);
-    let entry = format!("{DLL_PREFIX}smithagents_plugin_github_dylib{DLL_SUFFIX}");
-    assert_eq!(manifest.entry.as_deref(), Some(entry.as_str()));
+    assert_eq!(manifest.id().as_ref(), "github");
+    assert_eq!(manifest.host(), HostMode::Wasm);
+    assert_eq!(manifest.hosts(), ["api.github.com"]);
+    assert_eq!(manifest.commands()[0].name, "gh");
+    assert_eq!(manifest.resources().len(), 4);
+    let entry = "smithagents_plugin_github_wasm.wasm";
+    assert_eq!(manifest.entry(), Some(entry));
     // Everything but the entry line is the source file's text.
     let source = include_str!("../../../plugins/github/plugin.toml");
     let without_entry = |text: &str| -> Vec<String> {
@@ -100,9 +92,15 @@ fn check_github(dir: &Path) {
             .collect()
     };
     assert_eq!(without_entry(&text), without_entry(source));
-    assert!(!fs::read(dir.join(&entry)).unwrap().starts_with(b"\0asm"));
-    for file in [dir.join("plugin.toml"), dir.join(&entry)] {
+    assert!(fs::read(dir.join(entry)).unwrap().starts_with(b"\0asm"));
+    for file in [dir.join("plugin.toml"), dir.join(entry)] {
         assert_not_writable_by_others(&file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
     }
 }
 
@@ -120,7 +118,7 @@ fn folders_others_can_write_are_tightened() {
     // refuses a plugins folder, or a plugin's folder, that others can write.
     let out = tempfile::tempdir().unwrap();
     let root = out.path().join("plugins");
-    for dir in [root.clone(), root.join("fixture-dylib")] {
+    for dir in [root.clone(), root.join("fixture-wasm")] {
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
     }
@@ -193,20 +191,13 @@ fn concurrent_packs_into_one_directory_both_succeed() {
     }
     check_github(out.path());
     // Only the packed files remain: no temporary files.
-    let library = format!("{DLL_PREFIX}smithagents_plugin_fixture_dylib{DLL_SUFFIX}");
-    for (id, entry) in [
-        ("fixture-dylib", library.as_str()),
-        ("fixture-wasm", "smithagents_plugin_fixture_wasm.wasm"),
-    ] {
-        let mut names: Vec<_> = fs::read_dir(out.path().join(id))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        let mut expected = vec![entry, "plugin.toml"];
-        expected.sort();
-        assert_eq!(names, expected);
-    }
+    let mut names: Vec<_> = fs::read_dir(out.path().join("fixture-wasm"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    let expected = vec!["plugin.toml", "smithagents_plugin_fixture_wasm.wasm"];
+    assert_eq!(names, expected);
 }
 
 #[test]
@@ -230,9 +221,9 @@ fn check_workbrokr(dir: &Path) {
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     assert_eq!(text, include_str!("../../../plugins/workbrokr/plugin.toml"));
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), "workbrokr");
-    assert_eq!(manifest.host, HostMode::Command);
-    assert_eq!(manifest.entry, None);
+    assert_eq!(manifest.id().as_ref(), "workbrokr");
+    assert_eq!(manifest.host(), HostMode::Command);
+    assert_eq!(manifest.entry(), None);
     let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -32,22 +32,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::FutureExt;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::limits::{
-    DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, PlanWindow,
-    RateLimitReading, TurnUsage, UsageStatus,
+    DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, PeriodUsage,
+    PlanWindow, RateLimitReading, TurnUsage, UsageStatus,
 };
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
 use super::rules::{self, Cadence, CpuWindow, Inputs, Readings};
-use super::{day_of, week_of, MachineProbe, StartGate, WallClock};
+use super::{day_of, week_of, MachineProbe, Period, StartGate, WallClock};
 use crate::events::EventBus;
-use crate::intents::{panic_text, stored_agent_defaults};
+use crate::lifecycle::panic_detail;
 use crate::queue::Kicker;
 use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
@@ -58,6 +58,8 @@ pub const DISK_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// [`DISKS_EVERY`]: super::rules::DISKS_EVERY
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// Retention horizon for `run_usage` rows pruned at startup and local-day rollover.
+pub const RUN_USAGE_RETENTION: TimeDelta = TimeDelta::days(30);
 
 /// Watches the machine, the usage and the plan, and says what holds the
 /// queue. Clones share one monitor.
@@ -97,10 +99,26 @@ struct Inner {
     /// The disks (`None`: the home's) whose last read has not ended, given
     /// up on or not.
     reading: Arc<Mutex<HashSet<Option<RepoId>>>>,
-    /// Wakes the queue's scheduler; `None` until one is connected.
-    kicker: Mutex<Option<Kicker>>,
+    /// Wakes the queue's scheduler, when connected.
+    kicker: Option<Kicker>,
     /// The intents the scheduler's last pass found a limit keeping waiting.
     waiting: AtomicUsize,
+    /// Cached day/week usage sums, valid while `(usage_generation, day_period, week_period)` match.
+    usage_cache: Mutex<Option<CachedUsage>>,
+    /// Local calendar date of the most recent `run_usage` retention prune.
+    last_pruned_day: Mutex<Option<NaiveDate>>,
+    /// Number of times `status()` queried SQLite for `usage_between` (for tests).
+    #[cfg(any(test, feature = "test-util"))]
+    usage_db_reads: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct CachedUsage {
+    generation: u64,
+    day_period: Period,
+    week_period: Period,
+    day: PeriodUsage,
+    week: PeriodUsage,
 }
 
 /// The machine as last sampled.
@@ -143,6 +161,7 @@ impl LimitsMonitor {
         home: PathBuf,
         probe: Arc<dyn MachineProbe>,
         clock: Arc<dyn WallClock>,
+        kicker: Option<Kicker>,
     ) -> Self {
         let started = clock.now();
         Self {
@@ -165,8 +184,12 @@ impl LimitsMonitor {
                 unlisted: AtomicBool::new(false),
                 held_by: Mutex::default(),
                 reading: Arc::default(),
-                kicker: Mutex::default(),
+                kicker,
                 waiting: AtomicUsize::new(0),
+                usage_cache: Mutex::default(),
+                last_pruned_day: Mutex::default(),
+                #[cfg(any(test, feature = "test-util"))]
+                usage_db_reads: AtomicUsize::new(0),
             }),
             disk_timeout: DISK_TIMEOUT,
         }
@@ -190,6 +213,40 @@ impl LimitsMonitor {
         self.sample(true).await;
     }
 
+    /// Deletes `run_usage` rows older than [`RUN_USAGE_RETENTION`] before now.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if deleting from the store fails.
+    pub async fn prune_old_usage(&self) -> Result<u64, StoreError> {
+        let now = self.inner.clock.now();
+        let today = self.inner.clock.local_date(now);
+        let cutoff = now - RUN_USAGE_RETENTION;
+        let deleted = self.inner.store.prune_run_usage_before(cutoff).await?;
+        *lock(&self.inner.last_pruned_day) = Some(today);
+        Ok(deleted)
+    }
+
+    async fn prune_on_day_rollover(&self, now: DateTime<Utc>) {
+        let today = self.inner.clock.local_date(now);
+        let due = lock(&self.inner.last_pruned_day).is_none_or(|d| d != today);
+        if !due {
+            return;
+        }
+        let cutoff = now - RUN_USAGE_RETENTION;
+        match self.inner.store.prune_run_usage_before(cutoff).await {
+            Ok(deleted) => {
+                *lock(&self.inner.last_pruned_day) = Some(today);
+                if deleted > 0 {
+                    debug!(deleted, "pruned old run_usage rows");
+                }
+            }
+            Err(e) => {
+                warn!("pruning old run_usage rows failed: {e}");
+            }
+        }
+    }
+
     /// The daemon's sample at start, before the queue's first pass. While a
     /// limit is on (or the limits cannot be read) it is taken and waited
     /// for: the gate answers from the last sample, and before the first a
@@ -198,7 +255,9 @@ impl LimitsMonitor {
     /// included: none is taken here, and [`Self::spawn_sampler`] takes the
     /// first at once.
     pub async fn sample_at_start(&self) {
-        match stored_agent_defaults(&self.inner.store).await {
+        let now = self.inner.clock.now();
+        self.prune_on_day_rollover(now).await;
+        match self.inner.store.agent_defaults().await {
             Ok(defaults) if defaults.limits.is_off() => {}
             _ => self.sample_now().await,
         }
@@ -220,6 +279,7 @@ impl LimitsMonitor {
     async fn sample(&self, disks: bool) {
         let _one = self.inner.sampling.lock().await;
         let at = self.inner.clock.now();
+        self.prune_on_day_rollover(at).await;
         let (cpu, memory) = self.read_cpu_and_memory().await;
         let disks = if disks {
             self.read_disks().await
@@ -255,18 +315,14 @@ impl LimitsMonitor {
                 every.tick().await;
                 let sample = AssertUnwindSafe(monitor.sample_next(&mut cadence));
                 if let Err(panic) = sample.catch_unwind().await {
-                    error!("a sample of the machine panicked: {}", panic_text(&*panic));
+                    error!(
+                        "a sample of the machine panicked: {}",
+                        panic_detail(&*panic)
+                    );
                 }
             }
         });
         SamplerHandle { task: Some(task) }
-    }
-
-    /// Connects the queue's scheduler, which a sample wakes while a limit
-    /// keeps intents waiting. The daemon connects it once the scheduler has
-    /// started.
-    pub fn set_kicker(&self, kicker: Kicker) {
-        *lock(&self.inner.kicker) = Some(kicker);
     }
 
     /// The scheduler's count after a pass (`Startable::waiting`): of the
@@ -281,7 +337,7 @@ impl LimitsMonitor {
     /// intents a limit may hold, and the next sample runs the pass again.
     /// With every limit off, none does, as before there were limits.
     pub async fn pass_failed(&self) {
-        match stored_agent_defaults(&self.inner.store).await {
+        match self.inner.store.agent_defaults().await {
             Ok(defaults) if defaults.limits.is_off() => self.set_waiting(0),
             _ => {
                 self.inner.waiting.fetch_max(1, Ordering::SeqCst);
@@ -298,8 +354,7 @@ impl LimitsMonitor {
     }
 
     fn kick_queue(&self) {
-        let kicker = lock(&self.inner.kicker).clone();
-        if let Some(kicker) = kicker {
+        if let Some(kicker) = self.inner.kicker.as_ref() {
             kicker.kick();
         }
     }
@@ -308,10 +363,41 @@ impl LimitsMonitor {
     pub async fn status(&self) -> Result<LimitsStatus, StoreError> {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let limits = stored_agent_defaults(&inner.store).await?.limits;
-        let (day, week) = (day_of(&*inner.clock, now), week_of(&*inner.clock, now));
-        let day = inner.store.usage_between(day.from, day.to).await?;
-        let week = inner.store.usage_between(week.from, week.to).await?;
+        let limits = inner.store.agent_defaults().await?.limits;
+        let (day_period, week_period) = (day_of(&*inner.clock, now), week_of(&*inner.clock, now));
+        let gen = inner.store.usage_generation();
+        let cached = lock(&inner.usage_cache)
+            .as_ref()
+            .filter(|c| {
+                c.generation == gen && c.day_period == day_period && c.week_period == week_period
+            })
+            .map(|c| (c.day.clone(), c.week.clone()));
+        let (day, week) = match cached {
+            Some(pair) => pair,
+            None => {
+                #[cfg(any(test, feature = "test-util"))]
+                inner.usage_db_reads.fetch_add(1, Ordering::Relaxed);
+                let day = inner
+                    .store
+                    .usage_between(day_period.from, day_period.to)
+                    .await?;
+                let week = inner
+                    .store
+                    .usage_between(week_period.from, week_period.to)
+                    .await?;
+                let mut cache = lock(&inner.usage_cache);
+                if cache.as_ref().is_none_or(|c| c.generation <= gen) {
+                    *cache = Some(CachedUsage {
+                        generation: gen,
+                        day_period,
+                        week_period,
+                        day: day.clone(),
+                        week: week.clone(),
+                    });
+                }
+                (day, week)
+            }
+        };
         let plan = inner.store.plan_windows().await?;
         let repos = inner.store.list_repos().await?;
 
@@ -590,6 +676,14 @@ impl LimitsMonitor {
     /// How many disk reads have not ended, given up on or not.
     pub(super) fn disk_reads_running(&self) -> usize {
         lock(&self.inner.reading).len()
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl LimitsMonitor {
+    /// Number of times `status()` executed SQL `usage_between` reads (cache misses).
+    pub fn usage_db_reads(&self) -> usize {
+        self.inner.usage_db_reads.load(Ordering::Relaxed)
     }
 }
 

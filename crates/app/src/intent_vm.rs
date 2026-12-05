@@ -5,11 +5,12 @@ use std::ops::RangeInclusive;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AgentState, Repo};
+use smithagents_core::agent::{Agent, AgentState, Repo};
 use smithagents_core::ids::{IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Phase, Question,
 };
+use smithagents_core::limits::LimitsStatus;
 use smithagents_core::text;
 
 use crate::limits_vm::{hold_for, hold_reason, LocalZone};
@@ -327,11 +328,11 @@ pub struct IntentCardVm {
     pub a11y_label: String,
 }
 
-fn card(model: &ShellModel, intent: &Intent, now: DateTime<FixedOffset>) -> IntentCardVm {
+fn card(agents: &[&Agent], intent: &Intent, now: DateTime<FixedOffset>) -> IntentCardVm {
     let agent = intent
         .agent_id
         .filter(|_| intent.state == IntentState::Sent)
-        .and_then(|id| model.agent(id));
+        .and_then(|id| agents.iter().copied().find(|a| a.id == id));
     let state = intent_state_label(intent);
     let mut meta = vec![
         created_text(intent.created_at, *now.offset()),
@@ -364,20 +365,42 @@ pub fn intent_cards(
     filter: IntentFilterChoice,
     now: DateTime<FixedOffset>,
 ) -> Vec<IntentCardVm> {
-    model
-        .intents()
-        .into_iter()
+    let intents = model.intents();
+    let agents = model.agents();
+    intent_cards_for(&intents, &agents, filter, now)
+}
+
+/// The cards the list draws from pre-fetched `intents` and `agents`.
+pub fn intent_cards_for(
+    intents: &[&Intent],
+    agents: &[&Agent],
+    filter: IntentFilterChoice,
+    now: DateTime<FixedOffset>,
+) -> Vec<IntentCardVm> {
+    intents
+        .iter()
+        .copied()
         .filter(|intent| filter.matches(intent))
-        .map(|intent| card(model, intent, now))
+        .map(|intent| card(agents, intent, now))
         .collect()
 }
 
 /// What the list says instead of cards, if anything.
 pub fn list_empty_text(model: &ShellModel, filter: IntentFilterChoice) -> Option<&'static str> {
-    if !model.intents_loaded() && model.connection() != Connection::Connected {
+    let intents = model.intents();
+    list_empty_text_for(&intents, model.intents_loaded(), model.connection(), filter)
+}
+
+/// What the list says instead of cards, from pre-fetched intent state.
+pub fn list_empty_text_for(
+    intents: &[&Intent],
+    intents_loaded: bool,
+    connection: Connection,
+    filter: IntentFilterChoice,
+) -> Option<&'static str> {
+    if !intents_loaded && connection != Connection::Connected {
         return Some(NOT_CONNECTED_TEXT);
     }
-    let intents = model.intents();
     if intents.is_empty() {
         Some("No intents yet. Press + to describe what you want.")
     } else if intents.iter().any(|intent| filter.matches(intent)) {
@@ -583,6 +606,10 @@ pub struct DependencyVm {
 
 pub fn dependency_vm(model: &ShellModel, item: &Item) -> DependencyVm {
     let target = item.intent_ref.and_then(|id| model.intent(id));
+    dependency_vm_for(target, item)
+}
+
+pub fn dependency_vm_for(target: Option<&Intent>, item: &Item) -> DependencyVm {
     DependencyVm {
         item_id: item.id,
         slug: target.map(|intent| intent.slug.clone()),
@@ -608,13 +635,36 @@ pub fn queued_reason(
     now: DateTime<Utc>,
     zone: &dyn LocalZone,
 ) -> String {
+    let intents = model.intents();
+    let agents = model.agents();
+    queued_reason_for(
+        &intents,
+        &agents,
+        model.repos(),
+        model.limits(),
+        intent,
+        now,
+        zone,
+    )
+}
+
+pub fn queued_reason_for(
+    intents: &[&Intent],
+    agents: &[&Agent],
+    repos: &[Repo],
+    limits: Option<&LimitsStatus>,
+    intent: &Intent,
+    now: DateTime<Utc>,
+    zone: &dyn LocalZone,
+) -> String {
+    let find_intent = |id| intents.iter().copied().find(|i| i.id == id);
     let waiting: Vec<&str> = intent
         .content
         .depends_on
         .iter()
         .filter(|item| item.status == ItemStatus::Accepted)
         .filter_map(|item| item.intent_ref)
-        .filter_map(|id| match model.intent(id) {
+        .filter_map(|id| match find_intent(id) {
             Some(target) if target.state == IntentState::Resolved => None,
             Some(target) => Some(target.slug.as_str()),
             None => Some("another intent"),
@@ -623,15 +673,15 @@ pub fn queued_reason(
     if !waiting.is_empty() {
         return format!("Waiting for {} to be resolved.", waiting.join(", "));
     }
-    if works_in_folder(model, intent) {
-        if let Some(holder) = folder_holder(model, intent) {
+    if works_in_folder_for(repos, intent) {
+        if let Some(holder) = folder_holder_for(intents, agents, intent) {
             return format!(
                 "Waiting for \"{}\" to be resolved or its agent closed. One intent works in \
                  this folder at a time.",
                 holder.content.title
             );
         }
-        let busy = model.agents().into_iter().any(|agent| {
+        let busy = agents.iter().copied().any(|agent| {
             agent.repo_id == intent.repo_id
                 && agent.works_in_place()
                 && matches!(agent.state, AgentState::Working | AgentState::Quiet)
@@ -640,10 +690,7 @@ pub fn queued_reason(
             return "Waiting: another agent is working in this folder.".to_owned();
         }
     }
-    if let Some(hold) = model
-        .limits()
-        .and_then(|status| hold_for(status, intent.repo_id))
-    {
+    if let Some(hold) = limits.and_then(|status| hold_for(status, intent.repo_id)) {
         return hold_reason(hold, now, zone);
     }
     "Waiting for a free agent slot.".to_owned()
@@ -653,17 +700,21 @@ pub fn queued_reason(
 /// intents that is Sent while the model still has its agent (it holds the
 /// folder until it is Resolved or its agent is closed); of several, the one
 /// sent first.
-fn folder_holder<'a>(model: &'a ShellModel, intent: &Intent) -> Option<&'a Intent> {
-    model
-        .intents()
-        .into_iter()
+fn folder_holder_for<'a>(
+    intents: &[&'a Intent],
+    agents: &[&Agent],
+    intent: &Intent,
+) -> Option<&'a Intent> {
+    intents
+        .iter()
+        .copied()
         .filter(|other| {
             other.id != intent.id
                 && other.repo_id == intent.repo_id
                 && other.state == IntentState::Sent
                 && other
                     .agent_id
-                    .is_some_and(|agent| model.agent(agent).is_some())
+                    .is_some_and(|id| agents.iter().any(|a| a.id == id))
         })
         .min_by_key(|other| (other.sent_at.unwrap_or(other.updated_at), other.id.0))
 }
@@ -672,8 +723,11 @@ fn folder_holder<'a>(model: &'a ShellModel, intent: &Intent) -> Option<&'a Inten
 /// agent works in the folder itself, on no branch, so resolving it means the
 /// work is finished there rather than landed on a default branch.
 pub fn works_in_folder(model: &ShellModel, intent: &Intent) -> bool {
-    model
-        .repos()
+    works_in_folder_for(model.repos(), intent)
+}
+
+pub fn works_in_folder_for(repos: &[Repo], intent: &Intent) -> bool {
+    repos
         .iter()
         .any(|repo| repo.id == intent.repo_id && repo.is_plain())
 }
@@ -793,7 +847,14 @@ fn daemon_text(error: &LinkError) -> String {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => "The daemon link has stopped".to_owned(),
         LinkError::Client(
-            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+            ClientError::Timeout
+            | ClientError::Connect(_)
+            | ClientError::Transport(_)
+            | ClientError::Decode { .. }
+            | ClientError::ResponseTooLarge { .. }
+            | ClientError::WebSocket(_)
+            | ClientError::EventsHandshakeTooLarge
+            | ClientError::InvalidPathSegment,
         ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {

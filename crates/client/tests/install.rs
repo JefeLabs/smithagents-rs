@@ -27,8 +27,7 @@ use std::time::{Duration, Instant};
 use smithagents_client::remote::{
     install_stops, run_install, tar_len, BinFolder, BinOthers, Bundle, BundleRoots, Connector,
     DaemonFound, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError,
-    SshRemote, Step, StepNote, Unanswered, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT,
-    MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    SshRemote, Step, StepNote, Unanswered,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -366,21 +365,11 @@ async fn an_install_on_an_older_daemon_asks_for_the_upgrade() {
     }
 }
 
-/// Which script each call of `calls` ran: its last argument is
-/// `sh -c '<script>' smithagents <arguments>`. A port-forward (`-N`) runs
-/// none: it is `forward`.
+/// Which script each call of `calls` ran: stdin scripts run
+/// `sh -s -- '<nonce>' ...`, `copy` runs `sh -c '...' smithagents ...`,
+/// and a port-forward (`-N`) runs none (`"forward"`).
 fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
-    let scripts = [
-        ("check", CHECK_SCRIPT),
-        ("start", START_SCRIPT),
-        ("copy", COPY_SCRIPT),
-        ("activate", ACTIVATE_SCRIPT),
-        ("stop", STOP_SCRIPT),
-        ("log", LOG_SCRIPT),
-        ("machine", MACHINE_SCRIPT),
-        ("tools", TOOLS_SCRIPT),
-        ("own connection", OWN_CONNECTION_SCRIPT),
-    ];
+    let mut seen_copy = false;
     calls
         .iter()
         .map(|call| {
@@ -388,12 +377,37 @@ fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
                 return "forward";
             }
             let command = call.last().unwrap();
-            scripts
-                .iter()
-                .find(|(_, script)| {
-                    command.starts_with(&format!("sh -c '{}' smithagents", script.as_str()))
-                })
-                .map_or("another", |(name, _)| *name)
+            if command.starts_with("sh -c ") {
+                seen_copy = true;
+                return "copy";
+            }
+            if command.starts_with("sh -s -- ") {
+                if call.windows(2).any(|w| w == ["-o", "ControlPath=none"]) {
+                    return "own connection";
+                }
+                // Count single-quoted arguments after `sh -s --`:
+                // check/stop/log: 2, start: 3, tools/machine/activate: 4.
+                let rest = &command["sh -s -- ".len()..];
+                let mut parts = Vec::new();
+                let mut cur = rest;
+                while let Some(stripped) = cur.strip_prefix('\'') {
+                    if let Some(end) = stripped.find('\'') {
+                        parts.push(&stripped[..end]);
+                        cur = stripped[end + 1..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                return match parts.len() {
+                    4 if parts[1] == "/opt/homebrew/bin" => "tools",
+                    4 if seen_copy => "activate",
+                    4 => "machine",
+                    3 => "start",
+                    2 => "check",
+                    _ => "another",
+                };
+            }
+            "another"
         })
         .collect()
 }
