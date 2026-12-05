@@ -529,17 +529,16 @@ pub(crate) async fn run_to_end(
 
     let waited = {
         let mut wait_fut = std::pin::pin!(tokio::time::timeout(timeout, child.wait()));
-        loop {
-            tokio::select! {
-                biased;
-                res = &mut overflow_rx => {
-                    if res.is_ok() {
-                        break None;
-                    }
-                    break Some(wait_fut.await);
+        tokio::select! {
+            biased;
+            res = &mut overflow_rx => {
+                if res.is_ok() {
+                    None
+                } else {
+                    Some(wait_fut.await)
                 }
-                waited = &mut wait_fut => break Some(waited),
             }
+            waited = &mut wait_fut => Some(waited),
         }
     };
     let Some(waited) = waited else {
