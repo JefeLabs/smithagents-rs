@@ -66,6 +66,10 @@ struct PendingQueue {
 /// - Updates ([`FileUpdate`]) to the same file never coalesce: each is made
 ///   from what the file holds after the writes queued before it, in order;
 ///   whole bytes queued after them replace them.
+/// - A failure is told to its own callbacks only: an update's to that
+///   update's, whole bytes' to theirs. When whole bytes replace pending
+///   updates, the updates' failure callbacks are dropped with them, and the
+///   bytes' own callbacks report a failure of the write.
 pub struct PersistenceWorker {
     queue: Arc<(Mutex<PendingQueue>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
