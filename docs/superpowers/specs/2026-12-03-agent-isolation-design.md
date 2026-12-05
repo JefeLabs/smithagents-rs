@@ -1,6 +1,8 @@
 # Agent isolation: folder, worktree or container (Design)
 
-Status: written 2026-12-03 for roadmap part B4. Not yet reviewed by the
+Status: written 2026-12-03 for roadmap part B4; checked again on 2026-12-05
+against `main` after the cleanup (`b426656`, merged into the branch as
+`1796cb6`): see "After the cleanup of 2026-12-05". Not yet reviewed by the
 coordinator or the owner. Branch `feat/agent-isolation`, cut from `main` at
 `7c81503`.
 
@@ -79,44 +81,110 @@ container, and its work leaves it as a pushed branch for a pull request.
 
 ## Constraints (from what is built)
 
-- **The seam of a turn.** `Programs::run_turn` (`harness/programs.rs`) takes a
-  `TurnRequest` (`harness/mod.rs`) whose `cwd` is a host folder and whose
-  `env` is the agent's variables; `ClaudeCodeHarness` builds the command
-  line (`build_args`) and spawns the file with `run::command`, `run::spawn`;
+- **The seam of a turn.** `Programs::run_turn` (`harness/programs.rs`) asks
+  `ProgramService::runnable(program)` (`crates/server/src/programs.rs`) for a
+  `ProgramRun` (the host's file, its version, the binding's fixed variables,
+  default model and sign-in rules), then hands a `TurnRequest`
+  (`harness/mod.rs`, whose `cwd` is a host folder and whose `env` is the
+  agent's variables) to `ClaudeCodeHarness` (`harness/claude.rs`), which
+  builds the command line (the free function `build_args`) and spawns the
+  file with `run::command`, `run::spawn` (`harness/run.rs`);
   `run::turn_events` writes the prompt to stdin and feeds each stdout line to
-  a parser. The runner kills the process group when a stream is dropped
-  (`GroupKiller`). A container run must be the same pipe: prompt on stdin,
-  events on stdout, so the parser is unchanged.
-- **The environment** is built in one place, `child_env::agent_process_env`
-  (the daemon's own variables, then the given ones, then the binding's fixed
-  ones, then the mise pair). A given value is exposed only there.
+  a parser, a line at most 16 MiB (`MAX_EVENT_LINE_BYTES`) and each stderr
+  line at most 64 KiB (`MAX_STDERR_LINE_BYTES`). The runner kills the process
+  group when a stream is dropped (`GroupKiller`, `child_env.rs`). A container
+  run must be the same pipe: prompt on stdin, events on stdout, so the parser
+  and the bounds are unchanged.
+- **The environment** of an agent's process is built in one place,
+  `child_env::agent_process_env` (the daemon's own variables but plugin
+  secrets, then the given ones, then the binding's fixed ones, then the mise
+  pair). A given value is exposed only there. The cleanup's allowed lists
+  (`crates/plugin-host/src/secrets.rs`: `BASE_ENV_ALLOWLIST`,
+  `PLATFORM_ENV_ALLOWLIST`, `GH_ENV_ALLOWLIST`, `PROVIDER_ENV_ALLOWLIST`,
+  applied by `set_command_env`) govern what the plugin host runs (a plugin's
+  command, a `--version`, mise, a `secrets.toml` command); an agent's own
+  process still takes the daemon's environment as step 1 says, so a
+  container agent's empty snapshot (below) is a real narrowing.
+- **The lookup.** `CommandFinder` (`crates/plugin-host/src/commands.rs`)
+  searches the daemon's `PATH`, SmithAgents' own mise shims
+  (`<home>/mise/data/shims`), the user's mise shims, `/opt/homebrew/bin`,
+  `/usr/local/bin` and `~/.local/bin`, and keeps a file only when every
+  folder on the way to it, and on the way to where its links lead, passes
+  the folder rule (`is_trusted_dir`, `is_trusted_executable`): owned by root
+  or the daemon's user and writable by neither its group nor others (one
+  narrow case: the user's private group). A folder its group can write is
+  passed over, with a log line that says `chmod g-w`. On a Mac,
+  `/opt/homebrew/bin`, `/usr/local/bin`, Homebrew's `Cellar` and
+  `/Applications` are `0775`, group `admin` (`/Applications` as macOS ships
+  it, owned by root), so each is passed over. A flag's file (`--claude-bin`)
+  is an override: any regular executable file, links followed, whoever owns
+  it, since the person who started the daemon chose it.
 - **The guard.** `.cargo/config.toml` sets `SMITHAGENTS_NO_PROGRAM_LOOKUP=1`
-  for everything cargo runs; a program is found only by its flag
-  (`--claude-bin`). A new program the daemon runs needs the same pair: an
-  environment guard and a flag.
-- **Agents.** `Agent` has `worktree_path`, `branch: Option<String>` (stored
-  as `''` for none), `harness_session_id`, `program`. `works_in_place()` is
-  `branch.is_none()` and is what takes a plain folder's claim
-  (`reserve_turn`). `create_agent_at` (`service.rs`) makes the worktree and
-  the row, and takes the worktree back when the row cannot be saved. A
-  restart marks `Working` and `Quiet` agents `Dead` (`store.rs`), and a dead
-  agent resumes its session on the next message.
-- **Intents.** `IntentService::launch_agent` (`intents.rs`) composes a brief
-  (`brief::compose(intent, deps, in_place)`), makes the agent with the
-  intent's program, then sends the first message with the environment it
-  resolved once. Feedback intents start from a branch that exists on this
-  computer (`base_branch`, `feedback_origin`).
+  (and `SMITHAGENTS_NO_MISE_INSTALL=1`) for everything cargo runs; a program
+  is found only by its flag (`--claude-bin`, `--agy-bin`, `--codex-bin`,
+  `--work-bin`, parsed in `crates/smithagentsd/src/main.rs`; the remote
+  subcommands skip them as `WRAPPER_FLAGS` in `remote_ops.rs`). The daemon
+  logs `GUARD_NOTICE` once at start; the canary tests are in
+  `crates/smithagentsd/tests/daemon_process.rs`. A new program the daemon
+  runs needs the same pair: an environment guard and a flag.
+- **Agents.** `Agent` (`crates/core/src/agent.rs`) has `worktree_path`,
+  `branch: Option<String>` (stored as `''` for none), `harness_session_id`,
+  `program`. `works_in_place()` is `branch.is_none()` and is what takes a
+  plain folder's claim (`AgentService::reserve_turn`, `service/turn.rs`).
+  `create_agent_at` (`service/agents.rs`) runs under the daemon's one
+  agent-creation lock (`repo_coord::with_create_lock`), makes the worktree
+  and the row, and takes the worktree back when the row cannot be saved
+  (`discard_unsaved`); the route calls it through
+  `create_agent_with_program`, which checks the program first. A restart
+  marks `Working` and `Quiet` agents `Dead`
+  (`Store::mark_stale_running_agents_dead`, `store/agents.rs`, called from
+  `crates/smithagentsd/src/main.rs`), and a dead agent resumes its session on
+  the next message.
+- **Intents.** `IntentService::launch_agent` (`intents/execution.rs`)
+  composes a brief (`brief::compose(intent, deps, in_place)`, `brief.rs`),
+  makes the agent with the intent's program, then sends the first message
+  with the environment it resolved once. Feedback intents start from a branch
+  that exists on this computer (`base_branch`, `feedback_origin()`).
 - **Agent defaults** are one JSON record in `settings`, read with serde
   defaults (`core::intent::AgentDefaults`); adding a field needs no
-  migration. Routes `GET` and `PUT /v1/settings/agent-defaults`.
-- **Wire.** `smithagents_core::PROTOCOL` is 9 on `main`. Migrations are
-  `0001` to `0010`; `0011` and `0012` are taken by plans being written.
-- **Secrets.** A1's `AgentEnvSource::agent_env(program)` gives a turn its
-  variables; a pointer is an environment variable's name, a command or a
-  provider reference; nothing stores a value.
+  migration. Routes `GET` and `PUT /v1/settings/agent-defaults`; the `PUT`
+  body is `AgentDefaultsRequest` (`intents/mod.rs`), whose newer members are
+  optional (absent keeps what is stored, decision 119), checked by
+  `IntentService::put_agent_defaults` (`intents/lifecycle.rs`).
+- **Wire.** `smithagents_core::PROTOCOL` is 9 on `main`. Wire types derive
+  `schemars::JsonSchema`; `tools/contractgen` writes
+  `crates/core/wire-schema.json` and `web/src/generated/wire.ts` (its
+  TypeScript `Agent` is written by hand in `build_wire_ts`), and
+  `WIRE_SCHEMA_HASH` is built from that schema (`crates/core/build.rs`); the
+  golden agents are `crates/server/tests/fixtures/wire_golden.json`.
+- **Store.** Two databases: the state, `smithagents.db`
+  (`crates/server/migrations/`, `0001` to `0012` on `main`, `0011` and `0012`
+  the cleanup's), and the plugin cache, `smithagents-cache.db`
+  (`migrations_cache/`). The agents table is the state's. The next numbers
+  are given out by decision 127: this part's is `0015`.
+- **Secrets.** `AgentService::agent_env(program)` (`service/mod.rs`) gives a
+  turn its variables: it asks A1's `AgentEnvSource::agent_env_except`
+  (`secrets/agent_env.rs`), another program's sign-in variables left
+  unresolved; a pointer is an environment variable's name, a command or a
+  provider reference; nothing stores a value. `secrets.toml` holds one table
+  per plugin id and `[agent_env]` (`secrets/file.rs`); any other table makes
+  the whole file unusable (`[NAME] is not a plugin id`).
 - **Limits** are owned by each daemon [owner, 2026-11-28]: an agent's
   container counts against its runtime's daemon (`running_agent_count`
   counts a reserved turn, whatever runs it).
+- **The app** (Area 8 cut its state into parts, `crates/app/src/shell_state/`):
+  the agent defaults are kept by `IntentsState`, the agents by
+  `WorkspaceAgentsState`. Settings' Agent defaults section
+  (`views/settings/agent_defaults.rs`) has "Agents working at once" and
+  writes the whole record through `DefaultsCoordinator` (shared with the
+  limits section), one write at a time. The program rows and the app's read
+  of `GET /v1/programs` are E1's sixth plan, not built (the client's
+  `programs()` and `check_programs()` are, `crates/client/src/api/programs.rs`).
+  New agent (`views/agents/new_agent.rs`) is a button that makes the agent at
+  once, or opens a repository picker when there are several; it has no form.
+  The New Workspace form (`views/workspaces/form.rs`) asks `Runtime`: `This
+  computer` or `Another machine, over SSH` (B3's first plan). A runtime's
+  entry in `app-workspaces.json` keeps keys this version does not know.
 
 ## Words
 
@@ -124,8 +192,10 @@ An agent's **isolation** (its strategy). **Folder**, **worktree**,
 **container**: the names in the app, the guides, the code and the wire
 (`folder`, `worktree`, `container`). A **runtime** is where a daemon runs
 and is never the container of one agent. "Docker" names the engine only
-where a person must act on it. The sentences below are read by the
-vocabulary tests (`tests/vocabulary.rs`).
+where a person must act on it. `crates/server/tests/vocabulary.rs` keeps the
+word Workspace out of every line of the daemon's and the core's source, so
+the daemon's sentences below are read by it; no test reads the guides, whose
+words a review checks.
 
 ## Approaches considered
 
@@ -225,26 +295,41 @@ pub struct ContainerSettings {
     pub image: Option<String>,
     #[serde(default = "4096")] pub memory_mb: u32,   // 512 to 65536
     #[serde(default = "2.0")]  pub cpus: f32,        // 0.5 to 64, in steps of 0.5
+    /// Docker's program as the owner set it; `None`: looked up (see "The
+    /// container engine"). Added after the cleanup.
+    #[serde(default)]          pub engine_file: Option<PathBuf>,
 }
 ```
 
-On the wire (`GET /v1/settings/agent-defaults`, `PUT` takes the same shape;
-a record without `isolation` reads as the defaults):
+Each new wire type (`Isolation`, `IsolationSettings`, `ContainerSettings`,
+`Delivery`, the engine's status, the Deliver answer, the close body) derives
+`schemars::JsonSchema` under the `schema` feature, as `Agent` does, and is
+listed in `tools/contractgen`.
+
+On the wire (`GET /v1/settings/agent-defaults`; a stored record without
+`isolation` reads as the defaults):
 
 ```json
 { "queue_limit": null, "limits": { "...": "as built" }, "program": "claude_code",
   "programs": { "...": "as built" },
   "isolation": { "default": "worktree",
-                 "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } } }
+                 "container": { "image": null, "memory_mb": 4096, "cpus": 2.0,
+                                "engine_file": null } } }
 ```
 
-A `PUT` refuses (400 `invalid_isolation_settings`, "The container settings
-are not valid: memory is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a
-name like `name:tag`.") a memory or CPU outside its range and an image
-reference that is longer than 255 bytes, starts with `-`, or holds a
-character outside `A-Z a-z 0-9 . _ / : @ -`. The default `container` is
-**accepted when set**, whatever the engine says: it is a setting, and each
-agent made then is checked (`container_unavailable` says why).
+The `PUT` body, `AgentDefaultsRequest`, gains `isolation` as decision 119
+gave it `program` and `programs`: optional, absent keeps what is stored (an
+app from before this part saves its queue limit without resetting the
+isolation), present replaces it whole, never `null`. A `PUT` refuses (400
+`invalid_isolation_settings`, "The container settings are not valid: memory
+is 512 to 65536 MB, CPUs 0.5 to 64, an image is a name like `name:tag`, and
+Docker's program is a full path.") a memory or CPU outside its range, an
+image reference that is longer than 255 bytes, starts with `-`, or holds a
+character outside `A-Z a-z 0-9 . _ / : @ -`, and an `engine_file` that is
+not absolute or is longer than 1024 bytes (whether a file is there is the
+check's to say, not the `PUT`'s). The default `container` is **accepted
+when set**, whatever the engine says: it is a setting, and each agent made
+then is checked (`container_unavailable` says why).
 
 `POST /v1/agents` takes an optional `isolation` (`"worktree"` or
 `"container"`; absent or `null` means the runtime's default for a repository
@@ -286,7 +371,8 @@ The app also asks the question at runtime setup, where the owner put it: see
 - `harness_session_id` works as ever: the session is in the home volume, so
   a resumed turn finds it.
 
-**Migration `0013_agent_isolation.sql`:**
+**Migration `0015_agent_isolation.sql`** (the state database,
+`crates/server/migrations/`; decision 127 gives this part `0015`):
 
 ```sql
 ALTER TABLE agents ADD COLUMN isolation TEXT NOT NULL DEFAULT 'worktree';
@@ -294,31 +380,68 @@ UPDATE agents SET isolation = 'folder' WHERE branch = '';
 ALTER TABLE agents ADD COLUMN delivery_json TEXT;
 ```
 
-`PROTOCOL` becomes `main`'s number plus one when this part merges (the
-coordinator sets it, decision 11 of the record).
+The store reads agents with `SELECT *` (`store/agents.rs`), so the two
+columns are read where the row is mapped and written by
+`insert_agent_with_append`.
+
+`PROTOCOL` becomes `main`'s number plus one when this part's first plan
+merges (other plans may take 10 first; the coordinator sets it, decision 11
+of the record). The same plan regenerates the schema and the TypeScript
+with `tools/contractgen` (so `WIRE_SCHEMA_HASH` changes) and adds
+`isolation` and `delivery` to the golden agents.
 
 ### The container engine
 
-The daemon drives the **`docker` command line** only [my call]. It is found
-as a plugin's command is (`plugins/agents.rs`'s lookup: the daemon's `PATH`
-folders, mise's shims folder is not searched, then `/opt/homebrew/bin`,
-`/usr/local/bin`, `~/.local/bin`, and the folder Docker Desktop's own
-installer links its command into, as the builder verifies on macOS), or by
-the flag `--docker-bin PATH`. Nothing is run through a shell.
+The daemon drives the **`docker` command line** only [my call]. Which file,
+first match wins:
+
+1. the flag `--docker-bin PATH` (`crates/smithagentsd/src/main.rs`, and in
+   `remote_ops.rs`'s `WRAPPER_FLAGS`), an override as `--claude-bin` is;
+2. the setting `isolation.container.engine_file`, also an override (any
+   regular executable file, links followed, whoever owns it: the owner
+   chose it, after the check showed why the lookup passed it over);
+3. the lookup: a `CommandFinder::new` of the daemon's `PATH` folders,
+   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` (no mise shims
+   folder: mise does not install Docker), under the folder rule every
+   command meets.
+
+Nothing is run through a shell. *Changed after the cleanup:* the setting is
+new, and so is the state `passed_over`. On a Mac with Docker Desktop the
+lookup never finds `docker`: Docker Desktop links it into `/usr/local/bin`
+(and `~/.docker/bin`), both links lead into `/Applications/Docker.app`, and
+`/Applications` is `0775`, owned by root, group `admin`, as macOS ships it.
+`chmod g-w /usr/local/bin` does not change that, and SmithAgents never asks
+anyone to change `/Applications`. A daemon the app starts is given no flag
+(`SpawnOptions.args` is empty), and so is one a remote runtime's
+`smithagentsd start` starts, so the flag alone would leave the Mac, the main
+platform, without containers; the setting reaches every daemon through the
+API it already has.
 
 | State | When | Sentence a person reads |
 |---|---|---|
 | `ready` | `docker version --format '{{.Server.Version}}'` printed a version of 20.10 or later | none |
-| `not_installed` | no file found | `Docker is not installed. SmithAgents does not install it: get it from docker.com or your system's package manager, then press Check.` |
+| `not_installed` | no `docker` file in any lookup folder | `Docker is not installed. SmithAgents does not install it: get it from docker.com or your system's package manager, then press Check.` |
+| `passed_over` | a `docker` is in a lookup folder, but a folder on the way to it, or to where its link leads, fails the folder rule | `Docker was found at FILE, but SmithAgents does not run it from there: FOLDER, on the way to it, can be changed by other accounts of this computer (its group can write it). Press Use this file to run it anyway, or start the daemon with --docker-bin FILE.` |
+| `file_unusable` | the flag's or the setting's file is not a regular executable file | `The Docker program given (FILE) is not a file that can be run. Give another in Settings, or clear it to look Docker up.` (with `--docker-bin`: `... Start the daemon with another --docker-bin.`) |
 | `not_running` | the command exists; it could not reach an engine | `Docker is installed but not running. Start it, then press Check.` |
 | `too_old` | a server older than 20.10 | `Docker 19.3.0 is older than SmithAgents needs (20.10 or later).` |
 | `guarded` | the guard is on and no flag | `Containers do not run here: this daemon was started with SMITHAGENTS_NO_ENGINE_LOOKUP=1 and no --docker-bin (the repository sets that variable for everything cargo runs). Start it with SMITHAGENTS_NO_ENGINE_LOOKUP=0 to use containers.` |
 
+- **Passed over** is told by a new `CommandFinder::passed_over(name) ->
+  Option<PassedOver>` in the plugin host (`PassedOver { file, folder }`):
+  asked only when the lookup found nothing, it gives the first `<dir>/docker`
+  that is an executable file (links followed) and the first folder the rule
+  refused on the way to it. The rule itself does not change. The sentence
+  may name a path, since the person reads it about their own computer; the
+  daemon's log takes the state's name only.
 - **The guard** is the environment variable `SMITHAGENTS_NO_ENGINE_LOOKUP`,
   exactly `1` guards, set to `1` in `.cargo/config.toml` beside the program
   guard, with the same daemon log line once at start, naming no path, and
-  the same canary tests (a `docker` on `PATH` that writes a file; the file
-  never appears while cargo runs the tests).
+  the same canary tests in `crates/smithagentsd/tests/daemon_process.rs` (a
+  `docker` on `PATH` that writes a file; the file never appears while cargo
+  runs the tests). Under the guard only `--docker-bin` counts: the setting
+  is not used and the state is `guarded`, so no stored path reaches a real
+  engine under cargo.
 - The check runs when a person presses Check, and before the first container
   of a daemon's run; its answer is kept for 60 seconds as a program's is
   (`USABLE_FOR`), and refused on an answer younger than 10 seconds
@@ -331,17 +454,34 @@ the flag `--docker-bin PATH`. Nothing is run through a shell.
 
 ```json
 "container_engine": { "state": "ready", "version": "27.3.1", "sentence": null,
+  "file": "/path/to/docker", "from": "setting",
   "image": { "name": "smithagents-agent:1", "state": "present", "sentence": null } }
 ```
 
   `image.state` is `present`, `missing`, `building` or `failed` (see "The
-  image"). Without a container agent and with the default not `container`
-  the field is still there, with state `unknown` and no `version`: reading
-  the status runs nothing.
+  image"). `file` is the file used, or, for `passed_over`, the one found
+  and passed over (what **Use this file** saves), else `null`; `from` is
+  `flag`, `setting`, `lookup` or `null` (added after the cleanup). Without a
+  container agent and with the default not `container` the field is still
+  there, with state `unknown` and no `version`: reading the status runs
+  nothing. The member is `#[serde(default)]` in `ProgramsStatus`, so an app
+  reads an older daemon's answer.
 - The daemon's own environment is not given to the engine's command whole:
-  it gets `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, and every variable that
-  starts with `DOCKER_` or `XDG_` or `CONTAINER_` (the engine's own
-  settings, a context, a remote engine). Nothing else.
+  it gets the names of `ENGINE_ENV_ALLOWLIST` (`child_env.rs`), each when the
+  daemon has it: `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`,
+  `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` (a rootless engine's socket),
+  `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
+  `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, and the plugin host's
+  `PLATFORM_ENV_ALLOWLIST` (made `pub`: on a Mac `SSH_AUTH_SOCK`,
+  `__CF_USER_TEXT_ENCODING`, `SECURITYSESSIONID`, which the Keychain's
+  credential helper needs when a build pulls its base image). Nothing else
+  of the daemon's, and none of its `SMITHAGENTS_` names; then, for a run,
+  the container's own variables (below), which `-e NAME` hands on by name.
+  *Changed after the cleanup:* exact names,
+  as Area 3's lists are, in place of the prefixes `DOCKER_`, `XDG_` and
+  `CONTAINER_`, which would let an unknown variable (a CI's
+  `DOCKER_PASSWORD`) through; Podman's `CONTAINER_*` go, as Podman is not a
+  named engine.
 
 ### The image
 
@@ -371,6 +511,9 @@ image has the folders.
 - **A failed build** leaves `image.state: "failed"` with the last line of the
   engine's output, masked and cut to 300 characters. Never retried by
   itself.
+- **A build in progress keeps the daemon up**: it counts in the idle
+  monitor's sum in `crates/smithagentsd/src/main.rs`, as an install does, so
+  a daemon with no app connected does not stop in the middle of one.
 - This is the "install with mise when asked" rule [owner, 2026-11-29] applied
   inside an image; the daemon installs nothing on the owner's computer.
 
@@ -378,7 +521,7 @@ image has the folders.
 
 Only **Claude Code** runs in a container in this part [my call]. A program is
 given a container if its adapter exposes its command line apart from its
-spawn (`ClaudeCodeHarness::build_args` is that today) and its sign-in can be
+spawn (`harness/claude.rs`'s `build_args` is that today) and its sign-in can be
 carried by variables. agy keeps its login in the system keyring, one per
 operating system user, which a container has no way to use (agent-programs
 design, "Where a login is kept"), so it would need a `GEMINI_API_KEY`
@@ -388,12 +531,24 @@ program is not Claude Code is refused `container_program_unsupported`:
 worktree.` (with the program's own name from `AgentProgram::name`). Adding
 one later is one more arm and the image's package.
 
+**The program check of a container agent** asks for the program's binding,
+not for the computer's file: a new `ProgramService::binding(program)` gives
+the provider's fixed variables, default model and sign-in rules, and
+refuses only as `TurnedOff` and `Unsupported` do (with their sentences); a
+`Missing` or `TooOld` file on the computer does not refuse a container
+agent, at creation or at a turn, since the program that runs is the
+image's. *Changed after the cleanup:* the design had a container turn take
+the host's check as every turn does; the cleanup's folder rule now passes
+over a `claude` in Homebrew's folders, which would refuse container agents
+for a file they never run.
+
 ### The sign-in and the secrets of a container agent
 
 The container's environment is **not** the daemon's. It is exactly:
 
 1. the variables the agent environment resolved for the program
-   (`AgentEnvSource::agent_env`: what `secrets.toml`'s `[agent_env]` names),
+   (`AgentService::agent_env(program)`: what `secrets.toml`'s `[agent_env]`
+   names, another program's sign-in left out),
 2. the binding's `fixed_env`, and
 3. the mise pair (`NO_MISE_INSTALL_ON_RUN`), plus `HOME=/home/agent`.
 
@@ -415,17 +570,19 @@ host `PATH`, no host `CLAUDE_CONFIG_DIR`, no other program's token.
   A container agent needs a token variable in the environment, the one
   `claude setup-token` prints (`CLAUDE_CODE_OAUTH_TOKEN`, a pointer in
   `[agent_env]`; sign-in design, fact 2). When the resolved environment
-  holds none the rule of the program assigns
-  (`SignInRule::assigns`), the turn and the creation are refused
+  holds none of the variables of the program's rule
+  (`ProgramSignIn::variables`, `crates/core/src/secrets.rs`; its `folder`,
+  `CLAUDE_CONFIG_DIR`, does not count, though `ProgramSignIn::assigns`
+  counts it), the turn and the creation are refused
   `container_sign_in_needs_token`: `Claude Code's sign-in on this runtime is
   kept in a folder or in the machine's own login, which a container cannot
   use. Give it a token: add CLAUDE_CODE_OAUTH_TOKEN to [agent_env] in
   secrets.toml (claude setup-token prints one).` A2's assignment record, when
   built, only sharpens this sentence; B4 does not need A2.
-- **A name the engine's command itself needs** (`PATH`, `HOME`, `USER`,
-  `TMPDIR`, `LANG`, anything starting `DOCKER_`, `XDG_` or `CONTAINER_`)
-  cannot be given to a container this way, because `-e NAME` would read the
-  daemon's value for it. Refused `container_env_collision`: `The variable NAME
+- **A name the engine's command itself needs** (one of
+  `ENGINE_ENV_ALLOWLIST`, above) cannot be given to a container this way,
+  because `-e NAME` would read the daemon's value for it. Refused
+  `container_env_collision`: `The variable NAME
   is one the container engine's command needs here, so an agent in a
   container cannot be given it. Use another name.` (the name is from the
   owner's own `secrets.toml`, as the existing "not set" sentences name it).
@@ -435,8 +592,10 @@ host `PATH`, no host `CLAUDE_CONFIG_DIR`, no other program's token.
 
 ### What a container agent does, end to end
 
-**Creating it** (`create_agent_at`, isolation `container`). Checked in this
-order, before anything is made, each a 409 with its code and sentence:
+**Creating it** (`create_agent_with_program` then `create_agent_at`,
+`service/agents.rs`, isolation `container`; the program is checked by its
+binding, as "Programs" says). Checked in this order, before anything is
+made, each a 409 with its code and sentence:
 repository has source control (`needs_source_control`); no `base` or commit
 (`container_from_branch`: `A container starts from the remote's default
 branch, not from a branch of this computer.`); a remote named `origin`
@@ -476,8 +635,10 @@ user information). A daemon stopped mid-way can leave volumes: the start-up
 sweep removes the ones whose label names this daemon and whose agent has no
 row.
 
-**A turn.** `send_message` does what it does today (reserve, program check,
-environment), plus, for a container agent, before the message is kept: the
+**A turn.** `send_message` (`service/turn.rs`) does what it does today
+(reserve, program check, environment; the program checked by its binding
+for a container agent), plus, for a container agent, before the message is
+kept: the
 engine is `ready`, both volumes exist (`docker volume inspect`, otherwise
 409 `container_work_missing`: `The work of this agent's container is gone:
 its volume was removed outside SmithAgents. Close the agent.`). Then the
@@ -516,9 +677,12 @@ docker run --rm -i --init --name sa-<id12>
   the container guard runs `docker rm -f sa-<id12>`, waited for at most 10
   seconds, ignored if the container is already gone. Killing the engine's
   client alone would not stop the program inside; the guard is what does.
-- **Stop at the daemon's end and restart.** The daemon's stop path runs the
-  same removal for every container turn in flight. After a crash the
-  start-up sweep (`docker ps -aq --filter label=smithagents.home=<h>`, then
+- **Stop at the daemon's end and restart.** The daemon's stop path
+  (`crates/smithagentsd/src/main.rs`, after `tasks.shutdown(SHUTDOWN_GRACE)`
+  cancels the turns and before `store.close()`) runs the same removal for
+  every container turn in flight. After a crash the start-up sweep (in the
+  same file, after `mark_stale_running_agents_dead`;
+  `docker ps -aq --filter label=smithagents.home=<h>`, then
   `docker rm -f`) removes containers this daemon's earlier process left, and
   runs only when at least one agent is a container one, so a daemon without
   such agents never runs the engine. Agents `Working` or `Quiet` are `Dead`
@@ -533,7 +697,8 @@ docker run --rm -i --init --name sa-<id12>
   in the engine's virtual machine and does not, which the guide says.
 
 **Closing the agent** (`POST /v1/agents/{id}/close`, which today takes no
-body, takes an optional `{"discard_undelivered": true}`). For a container
+body and answers 204, `api/repos_agents.rs`, takes an optional
+`{"discard_undelivered": true}`; an empty body stays valid). For a container
 agent the daemon asks the volumes (one setup-style container, `git status
 --porcelain` and `git rev-parse HEAD`, 20 seconds at most) whether the
 branch holds work the last delivery does not. If it does, and the body does
@@ -563,6 +728,11 @@ in it.
   `x-access-token`, which GitHub accepts for a token). A1's resolver reads
   it; the secrets service lists it among the secrets it checks (a task of the
   second plan). Nothing of it goes into the agent's environment.
+  `secrets/file.rs` knows it as its second table that is not a plugin's,
+  beside `AGENT_ENV` (a plugin id has no `_`, so none can be named so), and
+  `user` is the one plain value the file holds, being no secret. A daemon
+  from before this part refuses a whole `secrets.toml` that has the table
+  (`[container_git] is not a plugin id`), which the guide says.
 - **200**, the agent as updated (its `delivery` set, `agent_updated`
   published) plus the facts a pull request needs:
 
@@ -620,19 +790,27 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
 
 - An intent's agent takes the runtime's default isolation unless the intent
   is one that starts from a branch of this computer (above). The queue is
-  unchanged: a container agent holds no folder (`held_folders` concerns
-  plain repositories only), and counts as a running agent for the limit.
+  unchanged: a container agent holds no folder (`held_folders`,
+  `intents/execution.rs`, concerns plain repositories only), and counts as a
+  running agent for the limit.
 - A container refusal is the intent's **start error** with the same sentence
-  (the existing mechanism: `agent_start_error`, shown on the intent, retried
-  by the queue as its other start errors are). It never starts the intent as
-  a worktree.
+  (the existing mechanism: `agent_start_error`, `intents/execution.rs`,
+  shown on the intent, retried by the queue as its other start errors are;
+  `launch_agent`'s program check takes the binding for a container agent as
+  `send_message` does). It never starts the intent as a worktree.
 - The polish pass is never in a container: it reads the repository on the
   computer, with the read-only tools it has today.
 
 ### The app
 
-- **Settings, "Agent defaults", a group "Isolation"**, placed after the
-  program rows:
+- **Settings, "Agent defaults", a group "Isolation"**
+  (`views/settings/agent_defaults.rs`), placed after the program rows when
+  E1's sixth plan has built them, else after "Agents working at once". The
+  engine's line needs the programs status, which the app does not read yet:
+  whichever of E1's sixth plan and this part's app plan comes first makes
+  the app read `GET /v1/programs` (the client's `programs()`) on connect and
+  on `programs_updated`, and keep it beside the agent defaults in
+  `IntentsState` (`shell_state/domains.rs`):
   - A radio **Worktree** (selected first) / **Container** with the help
     `A worktree is a folder of its own under this runtime's home. A container
     runs the agent in Docker on a clone of the repository: it can touch
@@ -641,7 +819,13 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
     Repositories without source control always work in their folder.`
   - Beside it, one line from the engine's status, with its mark: the state's
     sentence above, or `Docker 27.3.1 is ready.`, and a **Check** button
-    (`POST /v1/programs/check`).
+    (`POST /v1/programs/check`, the client's `check_programs()`).
+  - **Docker's program** row (added after the cleanup): empty, with the help
+    `Empty: SmithAgents looks Docker up. On a Mac, Docker Desktop's docker
+    is passed over (it lives under /Applications); give its path here.`, or
+    the path set. On `passed_over` the line offers **Use this file**, which
+    saves the found file as `engine_file` and checks again; **Clear** empties
+    it.
   - **Image** row: `smithagents-agent:1 is built.` / `smithagents-agent:1 is
     not built yet.` with **Build image**; the confirmation `Build the agent
     image? It downloads about a gigabyte and takes a few minutes. Nothing is
@@ -653,24 +837,31 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
     this much.`
   - Under it: `Delivering needs a token for the repository's host in
     secrets.toml, under [container_git]. The agent never holds it.`
-  - Saved with the rest of the defaults (the existing Save).
+  - Saved as the section saves its other choices: the whole record through
+    `DefaultsCoordinator`, one write at a time.
 - **The runtime's setup question.** [owner, 2026-11-28: "when setting up a
   runtime for local, the user would have an additional question regarding
   isolation strategy, where worktree is the default, docker would be an
-  option".] The New Workspace form's local runtime gains a row **Agent
-  isolation**: Worktree (default) / Container. A daemon does not exist while
-  the form is filled, so the app keeps the choice with the runtime's entry
-  in its list as an optional key `isolation` (older builds keep keys they do
-  not know) and sends it once, as `PUT /v1/settings/agent-defaults`, the
-  first time it connects to that runtime's daemon, then removes the key. A
-  remote runtime gets the same row when B3's form asks its setup questions.
-  This is the last task of the app's plan and may move to B3's plan if the
-  form is reworked first.
-- **New agent**: when the open repository has source control and the engine
-  is not `unknown` or the default is `container`, a small select **Isolation**
-  (Worktree, Container) with the runtime's default selected. A choice the
-  engine cannot meet is still offered; the refusal's sentence is shown.
-  A plain repository shows no select (the existing sentence for a folder).
+  option".] The New Workspace form (`views/workspaces/form.rs`) gains a row
+  **Agent isolation**: Worktree (default) / Container, under its `Runtime`
+  choice, for `This computer` and for `Another machine, over SSH` alike (B3's
+  first plan built that choice; a daemon there runs its agents' containers
+  there). A daemon does not exist while the form is filled, so the app keeps
+  the choice with the runtime's object in `app-workspaces.json` as an
+  optional key `isolation` (`workspaces.rs`: a key a version does not know is
+  kept and written back) and sends it once, as `PUT
+  /v1/settings/agent-defaults` with `isolation` alone beside the queue limit
+  and limits it read, the first time it connects to that runtime's daemon,
+  then removes the key. This is the last task of the app's plan and may move
+  to B3's plan if the form is reworked first.
+- **New agent** (`views/agents/new_agent.rs`, a button and a repository
+  picker, no form): when a repository has source control and the engine is
+  not `unknown` or the default is `container`, the button always opens the
+  picker, and that repository has two entries: its name (the runtime's
+  default isolation) and `<name> in a container` (or `<name> in a worktree`
+  when the default is container), which sends `isolation`. A choice the
+  engine cannot meet is still offered; the refusal's sentence is shown. A
+  plain repository has its one entry, as today.
 - **Agent rows and the chat header** show a mark **Container** (the mark
   **Folder** and **Worktree** are not drawn: they are what every agent had
   until now) and, for a container agent, no branch path.
@@ -691,7 +882,16 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
 A new `docs/isolation.md`: the three strategies, what a container can and
 cannot touch, the token it needs, how to build or name an image, what
 delivering does and the compare page, the limits (CPU and memory floors on
-Docker Desktop), and "Real runs needed". `docs/limits.md` and
+Docker Desktop), that `[container_git]` needs this part's daemon (an older
+one refuses the file), and "Real runs needed". On finding Docker it says, in
+these words: `On Linux, docker in /usr/bin is found. On a Mac, Docker
+Desktop's docker is never found by the lookup: its links in /usr/local/bin
+and ~/.docker/bin lead into /Applications, which every administrator of the
+Mac can change, and SmithAgents does not run a program from such a folder.
+Press Use this file in Settings, or give its path there, or start the daemon
+with --docker-bin /usr/local/bin/docker. Where the check names a folder of
+your own that its group can write, chmod g-w on that folder lets the lookup
+find docker there; do not change /Applications.` `docs/limits.md` and
 `docs/workspaces.md` get one paragraph each; `docs/agent-programs.md` gets
 "Claude Code alone runs in a container".
 
@@ -712,6 +912,12 @@ Docker Desktop), and "Real runs needed". `docs/limits.md` and
 - Logs and messages: the daemon logs agent ids, state names and exit
   statuses; never an argument value, an environment value, the home path or a
   remote's user information. Failure tails go through the masker first.
+- Docker's program set in Settings (`engine_file`) is a file the daemon runs
+  that the folder rule did not choose. Only the token's holder can set it,
+  and that holder can already run any program as the owner (an agent's
+  turn), so it gives nothing new; Settings shows the path, the check says
+  why the lookup passed it over before **Use this file** is offered, and
+  under cargo's guard the setting is not used.
 
 ## How it is tested (no engine, no program, no network)
 
@@ -737,7 +943,16 @@ Docker Desktop), and "Real runs needed". `docs/limits.md` and
   `agent_process_env` with an empty snapshot holds only the given, fixed and
   mise variables; the collision rule; a refusal per code in "Creating it",
   in that order; the failure sentence per exit status; the sweep's filter
-  holds the label and runs only with a container agent.
+  holds the label and runs only with a container agent. Added after the
+  cleanup: which file is Docker's (flag, then setting, then lookup; under the
+  guard the flag only), as a function of those inputs that runs nothing;
+  `CommandFinder::passed_over` in `crates/plugin-host/tests/commands.rs`,
+  with a temporary folder made `0775` (group-writable) holding an executable
+  `docker`, and one whose link leads into such a folder, as that file's
+  folder-rule tests do; the engine's environment holds the allowed names
+  only (an ambient `DOCKER_PASSWORD` and `AWS_SECRET_ACCESS_KEY` never reach
+  it); a container agent's program check passes with the computer's
+  `claude` missing and refuses when its provider is turned off.
 - **Integration tests** (the daemon through its routes, the fake engine): a
   container agent is created (volumes, clone, branch, row); a turn streams
   and saves a session, and a second turn passes `--resume`; two container
@@ -753,8 +968,10 @@ Docker Desktop), and "Real runs needed". `docs/limits.md` and
 - **No value leaks:** a test gives the environment a recognisable secret and
   asserts the fake engine's recorded arguments, the daemon's log, every
   answer and every stored message do not hold it, with the masker on.
-- **The guard:** `SMITHAGENTS_NO_ENGINE_LOOKUP=1` under cargo; tests of the
-  daemon that start one without `--docker-bin` find `guarded`; a canary
+- **The guard** (`crates/smithagentsd/tests/daemon_process.rs`, beside the
+  program guard's): `SMITHAGENTS_NO_ENGINE_LOOKUP=1` under cargo; tests of
+  the daemon that start one without `--docker-bin` find `guarded`, also with
+  `engine_file` set; a canary
   test puts a `docker` that writes a file first on `PATH` and asserts it is
   never run; a daemon with no container agent never calls the fake engine
   at start (the recorded log is empty). Never prove the tripwire by removing
@@ -768,15 +985,22 @@ taken from the client's environment, `--memory`, `--cpus`, `--pids-limit`,
 (https://docs.docker.com/engine/containers/run/) and the volumes page
 (https://docs.docker.com/engine/storage/volumes/: a new volume copies the
 image's folder at its mount point, owner included).
-- **Vocabulary:** every new sentence is read by `tests/vocabulary.rs`; the
-  docs by its guide checks.
-- **The app:** view-model tests for the Settings group, the select, the
-  marks, the Deliver and close texts, with no window.
+- **Vocabulary:** every new sentence of the daemon is in its source, which
+  `crates/server/tests/vocabulary.rs` reads for the word Workspace; the
+  guide's words are a review's to check.
+- **The app:** view-model tests for the Settings group (the Docker's program
+  row and Use this file among them), the picker's entries, the marks, the
+  Deliver and close texts, with no window.
+- **Wire:** `tools/contractgen`'s check and `crates/core/tests/wire_schema.rs`
+  (the hash and the golden agents) pass with the new members.
 
 ### Real runs needed (each is the owner's to allow)
 
 1. `docker version` against this computer's engine, to see the state and the
-   version line. Free, changes nothing.
+   version line. Free, changes nothing. On this Mac the daemon reaches
+   Docker Desktop's `docker` only through the setting or `--docker-bin`;
+   before that, the check's `passed_over` line is read once (it runs no
+   program: it reads folder modes).
 2. Build the image (network, minutes, about a gigabyte), then `docker run
    --rm smithagents-agent:1 claude --version` and `git --version`.
 3. One small turn of Claude Code in a container with a token made by
@@ -793,16 +1017,24 @@ image's folder at its mount point, owner included).
 
 ## Compatibility
 
-- `PROTOCOL`: `main`'s number plus one when merged. `Agent` gains
-  `isolation` and `delivery`; `AgentDefaults` gains `isolation`;
-  `GET /v1/programs` gains `container_engine`; the new routes are
-  `POST /v1/agents/{id}/deliver` and `POST /v1/container-image/build`;
-  `POST /v1/agents` and `POST /v1/agents/{id}/close` take new optional
-  fields. `EventKind` is unchanged. An older app against this daemon is
-  refused by the protocol check; an older daemon is reported by the banner.
-- Migration `0013`. A daemon built from an older `main` refuses a database
-  that has run it (decision 19's rule); the guide says to copy the database
-  first.
+- `PROTOCOL`: `main`'s number plus one when this part's first plan merges
+  (other plans may take 10 first). `Agent` gains `isolation` and `delivery`;
+  `AgentDefaults` gains `isolation` (with `engine_file`);
+  `ProgramsStatus` (`GET /v1/programs`) gains `container_engine`; the new
+  routes are `POST /v1/agents/{id}/deliver` and `POST
+  /v1/container-image/build`; `POST /v1/agents` (`CreateAgentRequest`,
+  `crates/core/src/agent.rs`) and `POST /v1/agents/{id}/close` take new
+  optional fields. `tools/contractgen` writes the schema and the TypeScript
+  again and `WIRE_SCHEMA_HASH` changes. `EventKind` is unchanged. An older
+  app against this daemon is refused by the protocol check (the client's
+  `EnsureError::ProtocolMismatch`, and the remote check's); an older daemon
+  is reported by the banner.
+- Migration `0015`, in the state database. A daemon built from an older
+  `main` refuses a database that has run it (decision 19's rule: sqlx's
+  migrator refuses a migration it does not know); the guide says to copy the
+  database first.
+- `secrets.toml`: a file with `[container_git]` is refused whole by a daemon
+  from before this part; the guide says so.
 - Existing agents: `folder` where `branch = ''`, `worktree` otherwise;
   nothing for the owner to do; the default stays `worktree`, so nothing
   changes until the owner chooses.
@@ -813,45 +1045,98 @@ image's folder at its mount point, owner included).
   (502), `needs_remote`, `remote_not_https`, `undelivered_work`,
   `needs_container`, `nothing_to_deliver`, `delivery_credential_missing`,
   `delivery_failed` (502), `image_building`. All 409 unless said; each has a
-  case in `ServiceError::status_and_code`, `logged()` and the vocabulary
-  test, and a sentence above.
+  case in `ServiceError::status_and_code` and `logged()` (`service/error.rs`;
+  `invalid_isolation_settings` is `IntentError`'s, `intents/error.rs`, as
+  the defaults' other refusals are) and a sentence above, which the
+  vocabulary test reads with the rest of the daemon's source.
+
+## After the cleanup of 2026-12-05
+
+Checked against `main` at `b426656`. What changed in this design, and why:
+
+- Docker's program can also be set in Settings (`engine_file`), with a new
+  check state `passed_over` and **Use this file**: the cleanup's folder rule
+  never finds Docker Desktop's `docker` on a Mac (its link leads into
+  `/Applications`, `0775` root:admin), and no daemon the app or a remote
+  start makes is given `--docker-bin`.
+- The engine's environment is an exact list (`ENGINE_ENV_ALLOWLIST`, with
+  the plugin host's platform list), not prefixes, as Area 3's lists are; the
+  collision rule follows that list.
+- A container agent's program check takes the program's binding, not the
+  computer's file: the folder rule now passes over a Homebrew `claude`,
+  which a container agent never runs.
+- `isolation` in the defaults' `PUT` is optional and kept when absent
+  (`AgentDefaultsRequest`, decision 119), so an older app keeps it.
+- Migration `0013` became `0015` (decision 127), in the state database.
+- `PROTOCOL` is raised by the first plan that merges; the wire change also
+  goes through `tools/contractgen`, `WIRE_SCHEMA_HASH` and the golden agents.
+- Files and functions renamed by the cleanup are named where they are now
+  (`service/agents.rs`, `service/turn.rs`, `intents/execution.rs`,
+  `store/agents.rs`, `crates/smithagentsd/src/main.rs` and its tests,
+  `AgentService::agent_env`, `ProgramSignIn::variables`).
+- The app: New agent is a button and a picker, so the per-agent choice is a
+  picker entry, not a select; the programs status is not read by the app
+  yet, so one plan makes it read; the New form's SSH choice is built, so the
+  setup row serves both kinds of runtime.
+- `[container_git]` is a table an older daemon refuses the whole
+  `secrets.toml` for; said in Compatibility and the guide.
+- The vocabulary test reads only the daemon's and the core's source for the
+  word Workspace; the design no longer says it reads the guides.
+- The clone is kept out of the agent-creation lock `create_agent_at` holds
+  (left to the builder how), and an image build counts as busy for the idle
+  exit: the first text missed both.
 
 ## Suggested split into plans
 
-Built in order; each at most twelve tasks.
+Built in order; each at most twelve tasks. The plans' code meets the lints
+rules.md lists (no `.unwrap()` or `.expect()` outside tests, `# Errors` on a
+public function returning a `Result`, no function over about 100 lines) and
+never raises the gate's counted warnings.
 
-1. **The record and the engine** (about 8 tasks). `Isolation`,
-   `IsolationSettings`, the agent's `isolation` and `delivery` fields, the
-   migration, the protocol number, agent defaults and their validation;
-   `docker` lookup, the guard, `.cargo/config.toml`, the check and its
-   state, `container_engine` in the programs status; `fake-docker` and its
-   tests; the daemon's log line. Needs nothing not built.
-2. **The container agent in the daemon** (about 11 tasks). The argument
-   builders and the `TurnPlace` seam; the empty-snapshot environment, the
+1. **The record and the engine** (about 10 tasks). `Isolation`,
+   `IsolationSettings` (with `engine_file`), the agent's `isolation` and
+   `delivery` fields, the migration, the protocol number, `tools/contractgen`
+   and the golden agents, agent defaults and their validation (the optional
+   `isolation` of `AgentDefaultsRequest`); `--docker-bin` (and its place in
+   `WRAPPER_FLAGS`), the setting, the lookup, `CommandFinder::passed_over`
+   in the plugin host, `ENGINE_ENV_ALLOWLIST`, the guard,
+   `.cargo/config.toml`, the check and its states, `container_engine` in the
+   programs status; `fake-docker` and its tests; the daemon's log line.
+   Needs nothing not built.
+2. **The container agent in the daemon** (about 12 tasks). The argument
+   builders and the `TurnPlace` seam; `ProgramService::binding` and the
+   program check of a container agent; the empty-snapshot environment, the
    collision and sign-in rules; creating (volumes, clone, branch, row, take-
    back); the turn, resume and failure texts; the guard that removes a
    container, the sweep and the stop path; close and `undelivered_work`;
    `[container_git]` in A1's secrets code; Deliver; the brief's place; intents
    and the exception for branches. Needs A1's agent environment (built) and,
    for a sharper sign-in sentence only, A2's assignment (not needed).
-3. **The image, the app and the guides** (about 9 tasks). The Dockerfile text
-   and `POST /v1/container-image/build`; Settings' Isolation group; the New
-   agent select; the marks; Deliver and close texts; the New Workspace form's
-   row and its first-connect push; `docs/isolation.md` and the other guides;
-   the rebuilt acceptance list. Needs plan 2, and, for the form's row, the
-   Add runtime form of the workspace-runtimes design.
+3. **The image, the app and the guides** (about 10 tasks). The Dockerfile
+   text and `POST /v1/container-image/build`; the app's read of the programs
+   status (unless E1's sixth plan has merged it); Settings' Isolation group
+   with Docker's program and Use this file; New agent's picker entries; the
+   marks; Deliver and close texts; the New Workspace form's row and its
+   first-connect push; `docs/isolation.md` and the other guides; the rebuilt
+   acceptance list. Needs plan 2.
 
 What each needs from parts not built: **A2** nothing (a token variable is
 enough); **A3** nothing to merge, and the pull request is its action; **B2**
 nothing (a container as a runtime is another part; the isolation setting is
-per daemon, so it applies unchanged inside one); **B3** the New form row for
-a remote runtime.
+per daemon, so it applies unchanged inside one); **B3** nothing: the New
+form's `Runtime` choice is built, and the row goes under it (if B3's second
+plan reworks the form first, the row moves with it); **E1** nothing: its
+sixth plan's program rows, when merged, come before the Isolation group.
 
 ## Left to the builder
 
-- The exact lookup folders for `docker` on macOS and Linux, and the first
-  Docker version that has every flag used (20.10 is the floor named here and
-  is checked against the flags' documentation pages).
+- The first Docker version that has every flag used (20.10 is the floor
+  named here and is checked against the flags' documentation pages).
+- How the clone stays out of the daemon's one agent-creation lock, which
+  `create_agent_at` holds from the name's choice to the row: a name and id
+  held as taken while the volumes and the clone are made outside it, the row
+  saved under it again, is one way. A clone of minutes must not hold every
+  other New agent.
 - The Dockerfile's content and versions, the SHA-256 of mise's release, the
   base image's digest.
 - The shell text of the credential helper, kept to one function with no
@@ -859,8 +1144,8 @@ a remote runtime.
 - How the sweep lists and filters, how long each engine call may take (the
   numbers named are limits to keep), and where the engine service lives
   (beside `ProgramService`).
-- The layout and spacing of the Settings group and of the select, in the
-  app's voice.
+- The layout and spacing of the Settings group and of the picker's entries,
+  in the app's voice.
 - The `--init` flag's effect on the exit status read, and whether `docker
   run` forwards a TERM to the program in time to matter (the guard makes it
   not matter).
@@ -888,10 +1173,27 @@ a remote runtime.
 9. **The model sign-in must be a token variable** in `[agent_env]`; an
    own-folder login or a machine login cannot reach a container.
 10. **Claude Code only** in a container for now; agy (keyring) and Codex
-    (parked) are refused with a sentence.
-11. **The engine is the `docker` command**, found like a plugin's command or
-    given by `--docker-bin`; the daemon never installs it; the guard is
-    `SMITHAGENTS_NO_ENGINE_LOOKUP`.
+    (parked) are refused with a sentence. *Changed after the cleanup:* a
+    container agent's program check asks for the program's binding only
+    (`ProgramService::binding`), not for a `claude` on the computer, which
+    the cleanup's folder rule may now pass over and which a container agent
+    never runs. Cost if wrong: a container agent is made where the computer
+    has no usable `claude`, which is harmless, since the image's runs.
+11. **The engine is the `docker` command**, given by `--docker-bin`, by
+    Docker's program in Settings (`engine_file`), or found by the lookup
+    under the folder rule every command meets; the daemon never installs it;
+    the guard is `SMITHAGENTS_NO_ENGINE_LOOKUP`, under which only the flag
+    counts. *Changed after the cleanup:* the setting and the state
+    `passed_over` are new. The cleanup's rule refuses a folder its group can
+    write, and Docker Desktop's link leads into `/Applications` (`0775`,
+    root:admin, as macOS ships it), so the lookup never finds it on a Mac,
+    even after `chmod g-w /usr/local/bin`; neither the app's daemon nor a
+    remote start is given a flag. Cost if wrong: one setting, one state and
+    one button; the other way is an app-side `docker_bin` key passed as
+    `--docker-bin` when the app starts a local daemon (no remote runtime,
+    and only at the daemon's next start), or the coordinator ruling that the
+    `admin` group, whose members can become root, may write a folder the
+    rule accepts.
 12. **The image is built only when asked**, from a Dockerfile in the daemon,
     with mise (checked by checksum); or the owner names an image. The daemon
     never pulls one.
@@ -908,7 +1210,11 @@ a remote runtime.
     and is not shown; no field is renamed.
 18. **The New Workspace form's isolation row** is kept in the app's list entry
     and sent at first connect, as the daemon does not exist when the form is
-    filled; it may move to B3's plan.
+    filled; it may move to B3's plan. *Changed after the cleanup:* the row
+    serves both `This computer` and `Another machine, over SSH`, since that
+    choice is built on `main` (B3's first plan; the first text had a remote
+    runtime wait for B3's form, which it had missed). Cost if wrong: one row
+    hidden for the SSH choice.
 19. **The daemon runs the engine only when a container agent or setting
     exists**, never at start otherwise.
 20. **Docker Desktop's numbers:** the machine's memory and CPU readings do not
