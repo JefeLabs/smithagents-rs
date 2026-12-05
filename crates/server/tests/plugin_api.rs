@@ -28,16 +28,18 @@ use smithagents_plugin_protocol::{
     HostApi, Item, Manifest, Plugin, PluginError, SyncPage, SyncRequest,
 };
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedIcon, LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
@@ -160,21 +162,39 @@ async fn app(
     };
     paths.ensure_dirs().unwrap();
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    });
+    let sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
         service.clone(),
-        paths.clone(),
+        store.clone(),
+        bus.clone(),
     );
-    let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
 
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -191,22 +211,34 @@ async fn app(
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         manager.clone(),
         paths,
+        tasks.clone(),
     );
     let state = AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins: manager,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -225,7 +257,11 @@ async fn app(
 }
 
 impl Fx {
-    async fn send(&self, req: Request<Body>) -> (StatusCode, Value) {
+    async fn send(&self, mut req: Request<Body>) -> (StatusCode, Value) {
+        if !req.headers().contains_key(header::HOST) {
+            req.headers_mut()
+                .insert(header::HOST, header::HeaderValue::from_static("127.0.0.1"));
+        }
         let resp = router(self.state.clone()).oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -342,6 +378,7 @@ async fn get_status(fx: &Fx, path: &str) -> (StatusCode, Value) {
 async fn raw_get(fx: &Fx, path: &str) -> Response {
     let req = Request::builder()
         .uri(path)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();
@@ -746,6 +783,7 @@ async fn a_client_that_drops_an_enable_request_does_not_cancel_it() {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/plugins/fixture/enable")
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();
@@ -942,6 +980,7 @@ fn install_request(uri: &str) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(uri)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap()
@@ -1261,6 +1300,7 @@ async fn a_plugin_list_whose_caller_gives_up_keeps_its_answer() {
     .await;
     let list = Request::builder()
         .uri("/v1/plugins")
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();
@@ -1847,6 +1887,7 @@ async fn a_get_whose_caller_gives_up_still_ends_what_node_started() {
     .await;
     let plan = Request::builder()
         .uri("/v1/plugins/needs-npm/commands/example-cli/install")
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();

@@ -153,6 +153,7 @@ impl Fixture {
             &plugins,
             CommandFinder::new(vec![bin.clone()]),
             bus.clone(),
+            None,
         );
         Fixture {
             _dir: dir,

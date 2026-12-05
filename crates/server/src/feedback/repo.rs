@@ -31,6 +31,7 @@ use super::issue::{branch_name, folder_path, issue_slug, with_suffix};
 use super::{FeedbackError, PREPARE_FOLDER, USE_NAME};
 use crate::git::{self, exit_status_text, CommitError, GitError, PushError};
 use crate::paths::ensure_private_real_dir;
+use crate::tasks::TaskScope;
 
 /// The longest a push may take.
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -122,10 +123,25 @@ pub async fn place_and_commit(
     id: SubmissionId,
     scratch: &Path,
 ) -> Result<(Placement, String), FeedbackError> {
+    place_and_commit_tracked(repo, title, date, idea, files, id, scratch, None).await
+}
+
+pub(crate) async fn place_and_commit_tracked(
+    repo: &Repo,
+    title: &str,
+    date: NaiveDate,
+    idea: bool,
+    files: &[FolderFile],
+    id: SubmissionId,
+    scratch: &Path,
+    tasks: Option<TaskScope>,
+) -> Result<(Placement, String), FeedbackError> {
     let mut retried = false;
     loop {
         let placement = place(repo, title, date, idea).await?;
-        match commit_folder(repo, &placement, files, title, id, scratch).await {
+        match commit_folder_tracked(repo, &placement, files, title, id, scratch, tasks.clone())
+            .await
+        {
             Ok(commit) => return Ok((placement, commit)),
             Err(FeedbackError::NameTaken) if !retried => retried = true,
             Err(e) => return Err(e),
@@ -167,18 +183,38 @@ pub async fn commit_folder(
     id: SubmissionId,
     scratch: &Path,
 ) -> Result<String, FeedbackError> {
+    commit_folder_tracked(repo, placement, files, title, id, scratch, None).await
+}
+
+pub(crate) async fn commit_folder_tracked(
+    repo: &Repo,
+    placement: &Placement,
+    files: &[FolderFile],
+    title: &str,
+    id: SubmissionId,
+    scratch: &Path,
+    tasks: Option<TaskScope>,
+) -> Result<String, FeedbackError> {
     let root = repo.path.as_path();
     // No git runs for a plain folder.
     default_branch(repo)?;
     check_names(placement, files)?;
     check_branch(root, &placement.branch).await?;
     require_default_branch(repo).await?;
-    ensure_private_real_dir(scratch).map_err(FeedbackError::io(PREPARE_FOLDER))?;
-    let scratch = std::fs::canonicalize(scratch).map_err(FeedbackError::io(PREPARE_FOLDER))?;
+    let scratch_check = scratch.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_private_real_dir(&scratch_check))
+        .await
+        .map_err(io::Error::other)
+        .map_err(FeedbackError::io(PREPARE_FOLDER))?
+        .map_err(FeedbackError::io(PREPARE_FOLDER))?;
+    let scratch = tokio::fs::canonicalize(scratch)
+        .await
+        .map_err(FeedbackError::io(PREPARE_FOLDER))?;
 
     // Armed before anything is created: a panic or a dropped future removes
     // the worktree in `Drop`; every other way out goes through `remove`.
-    let worktree = TempWorktree::new(root, scratch.join(WORKTREE_DIR), git::local_timeout());
+    let mut worktree = TempWorktree::new(root, scratch.join(WORKTREE_DIR), git::local_timeout());
+    worktree.tasks = tasks;
     let committed = commit_in_worktree(repo, &worktree, placement, files, title, id).await;
     worktree.remove().await;
     if committed.is_ok() {
@@ -262,7 +298,7 @@ async fn create_branch(
         .join("heads");
     let lock = refs.join(format!("{branch}.lock"));
     worktree.hold_branch_lock(BranchLock {
-        existed: lock.exists(),
+        existed: tokio::fs::try_exists(&lock).await.unwrap_or(false),
         path: lock,
         commit: commit.to_string(),
     });
@@ -278,7 +314,7 @@ async fn create_branch(
     );
     if killed {
         if let Some(lock) = lock {
-            lock.release();
+            lock.release_async().await;
         }
     }
     let now = git::rev_parse(root, &format!("refs/heads/{branch}"))
@@ -806,12 +842,25 @@ impl BranchLock {
             }
         }
     }
+
+    async fn release_async(&self) {
+        if self.existed {
+            return;
+        }
+        if let Ok(content) = tokio::fs::read(&self.path).await {
+            let content = content.trim_ascii();
+            if content.is_empty() || content == self.commit.as_bytes() {
+                let _ = tokio::fs::remove_file(&self.path).await;
+            }
+        }
+    }
 }
 
 /// The temporary worktree. [`TempWorktree::remove`] removes its registration
 /// (`git worktree remove --force --force`) and its directory; when it is not
 /// reached (a panic, the future being dropped) `Drop` does the same,
-/// blocking, and also removes a branch lock file this run's killed git left.
+/// offloaded onto Tokio's blocking pool when inside a runtime, and also
+/// removes a branch lock file this run's killed git left.
 struct TempWorktree {
     repo_root: PathBuf,
     /// Canonical, as git lists it.
@@ -828,6 +877,8 @@ struct TempWorktree {
     gate: Arc<Mutex<bool>>,
     /// The time each git command of the cleanup may take.
     timeout: Duration,
+    /// Optional task scope to track async drop cleanup.
+    tasks: Option<TaskScope>,
 }
 
 impl TempWorktree {
@@ -840,6 +891,7 @@ impl TempWorktree {
             branch_lock: Mutex::new(None),
             gate: Arc::default(),
             timeout,
+            tasks: None,
         }
     }
 
@@ -870,7 +922,7 @@ impl TempWorktree {
             tracing::warn!("could not remove a temporary feedback worktree: {e}");
         }
         if let Some(lock) = self.take_branch_lock() {
-            lock.release();
+            lock.release_async().await;
         }
         self.removed = true;
     }
@@ -889,20 +941,45 @@ impl Drop for TempWorktree {
         }
         let mut stopped = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         *stopped = true;
-        if self.registered.load(Ordering::SeqCst)
-            && !git::remove_worktree_at_blocking(&self.repo_root, &self.dir, self.timeout)
-            && self.dir.exists()
-        {
-            tracing::warn!("could not remove a temporary feedback worktree from its repository");
-        }
-        match std::fs::remove_dir_all(&self.dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                tracing::warn!("could not remove a temporary feedback worktree: {e}");
+        drop(stopped);
+
+        let repo_root = std::mem::take(&mut self.repo_root);
+        let dir = std::mem::take(&mut self.dir);
+        let registered = self.registered.load(Ordering::SeqCst);
+        let timeout = self.timeout;
+        let branch_lock = self.take_branch_lock();
+        let tasks = self.tasks.take();
+
+        let cleanup = move || {
+            if registered
+                && !git::remove_worktree_at_blocking(&repo_root, &dir, timeout)
+                && dir.exists()
+            {
+                tracing::warn!(
+                    "could not remove a temporary feedback worktree from its repository"
+                );
             }
-            _ => {}
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    tracing::warn!("could not remove a temporary feedback worktree: {e}");
+                }
+                _ => {}
+            }
+            if let Some(lock) = branch_lock {
+                lock.release();
+            }
+        };
+
+        if let Some(tasks) = tasks {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tasks.spawn_blocking(cleanup);
+                return;
+            }
         }
-        if let Some(lock) = self.take_branch_lock() {
-            lock.release();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -984,6 +1061,10 @@ mod tests {
             panic!("a bug while the worktree exists");
         });
         assert!(task.await.unwrap_err().is_panic());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dir.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(!dir.exists());
         assert_eq!(git(&root, &["worktree", "list"]).lines().count(), 1);
     }
@@ -1209,5 +1290,26 @@ mod tests {
             "Fix the zoom"
         );
         assert_eq!(one_line("a\u{2028}b"), "a b");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn temp_worktree_drop_does_not_stall_current_thread_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_dir = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("file.txt"), b"hello").unwrap();
+
+        let scope = TaskScope::new();
+        let mut wt = TempWorktree::new(tmp.path(), wt_dir.clone(), Duration::from_secs(2));
+        wt.tasks = Some(scope.clone());
+
+        let sleeper = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            42usize
+        });
+        drop(wt);
+        assert_eq!(sleeper.await.unwrap(), 42);
+        assert!(scope.shutdown(Duration::from_secs(5)).await);
+        assert!(!wt_dir.exists());
     }
 }

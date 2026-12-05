@@ -28,24 +28,29 @@ use smithagents_core::limits::{
 };
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::brief::{compose, DepSummary, OUTSIDE_TICKET_MARK};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::git::GitError;
 use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
-use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::intents::{IntentError, IntentService, IntentServiceConfig, PolishRunner};
 use smithagents_server::limits::rules::Cadence;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-use smithagents_server::programs::ProgramService;
+use smithagents_server::programs::{ProgramService, ProgramServiceHandle};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
-use smithagents_server::service::{AgentService, CreateAgentOptions, ServiceError};
+use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::service::{
+    AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
+};
 use smithagents_server::store::{RunKind, RunUsageRow, Store};
+use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 /// Upper bound for anything the tests wait on; only guards against a hang.
 const WAIT: Duration = Duration::from_secs(10);
@@ -183,11 +188,14 @@ struct Fx {
     db: PathBuf,
     store: Store,
     bus: EventBus,
+    deltas: DeltaHub,
+    tasks: TaskScope,
     paths: Paths,
     h: Arc<GateHarness>,
     agents: AgentService,
     svc: IntentService,
     sched: Option<SchedulerHandle>,
+    _program_handle: Option<ProgramServiceHandle>,
     repo: Repo,
     repo_dir: PathBuf,
     /// The limits monitor connected to `agents`, the machine it reads and
@@ -206,29 +214,23 @@ async fn fx() -> Fx {
 /// intent service, a limits monitor over a starved machine with a refusing
 /// plan (every limit off) and a running scheduler, which the monitor wakes.
 async fn fx_with(quiet_after: Duration) -> Fx {
+    fx_build(quiet_after, None).await
+}
+
+async fn fx_build(quiet_after: Duration, programs: Option<ProgramService>) -> Fx {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("smithagents.db");
     let store = Store::open(&db).await.unwrap();
     let bus = EventBus::new(4096);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: tmp.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
     let h = Arc::new(GateHarness::new());
-    let agents = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        h.clone(),
-        paths.clone(),
-        quiet_after,
-    );
-    let repo_dir = tmp.path().join("repo");
-    common::init_repo(&repo_dir);
-    let repo = agents
-        .add_repo(&repo_dir, AddSourceControl::Git)
-        .await
-        .unwrap();
-    let svc = service(&store, &bus, &h, &agents, &paths);
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
     let probe = ScriptedProbe::starved();
     let clock = Arc::new(FixedClock::new(
         now(),
@@ -240,22 +242,59 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         paths.home.clone(),
         Arc::new(probe.clone()),
         clock.clone(),
+        Some(kicker.clone()),
     );
-    agents.set_limits(limits.clone());
+    let agents = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: h.clone(),
+        paths: paths.clone(),
+        quiet_after,
+        tasks: tasks.clone(),
+        repo_coord,
+        limits: Some(limits.clone()),
+        programs,
+        agent_env: None,
+    });
+    let repo_dir = tmp.path().join("repo");
+    common::init_repo(&repo_dir);
+    let repo = agents
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let svc = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: h.clone(),
+        agents: agents.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    })
+    .with_polish_runner(Arc::new(NoPolish));
     limits.record_plan(&refusing_plan()).await.unwrap();
     limits.sample_now().await;
-    let sched = Scheduler::start(svc.clone(), agents.clone(), store.clone(), bus.clone());
-    limits.set_kicker(sched.kicker());
+    let sched = Scheduler::spawn(
+        sched_rx,
+        svc.clone(),
+        agents.clone(),
+        store.clone(),
+        bus.clone(),
+    );
     Fx {
         tmp,
         db,
         store,
         bus,
+        deltas,
+        tasks,
         paths,
         h,
         agents,
         svc,
         sched: Some(sched),
+        _program_handle: None,
         repo,
         repo_dir,
         probe,
@@ -269,15 +308,61 @@ async fn fx_with(quiet_after: Duration) -> Fx {
 /// holds a stand-in `claude` (`--version` prints `2.1.332 (Claude Code)`),
 /// publishing on `fx.bus`, the bus the scheduler follows.
 async fn fx_with_programs() -> (Fx, PluginManager) {
-    let fx = fx().await;
-    let bin = fx.tmp.path().join("program-bin");
+    let base = fx().await;
+    let bin = base.tmp.path().join("program-bin");
     std::fs::create_dir(&bin).unwrap();
     stand_in_claude(&bin);
-    let plugins = program_manager(&fx, CommandFinder::new(vec![bin])).await;
+    let plugins = program_manager(&base, CommandFinder::new(vec![bin])).await;
     let service = ProgramService::new(plugins.clone());
-    fx.agents.set_programs(service.clone());
-    service.start(fx.bus.clone());
-    (fx, plugins)
+    let (kicker, sched_rx) = Scheduler::channel();
+    let mut base = base;
+    base.sched.take().unwrap().shutdown().await;
+    let limits = LimitsMonitor::new(
+        base.store.clone(),
+        base.bus.clone(),
+        base.paths.home.clone(),
+        Arc::new(base.probe.clone()),
+        base.clock.clone(),
+        Some(kicker.clone()),
+    );
+    let repo_coord = RepoCoordinator::new(base.store.clone(), base.paths.clone());
+    let agents = AgentService::new(AgentServiceConfig {
+        store: base.store.clone(),
+        bus: base.bus.clone(),
+        deltas: base.deltas.clone(),
+        harness: base.h.clone(),
+        paths: base.paths.clone(),
+        quiet_after: NEVER_QUIET,
+        tasks: base.tasks.clone(),
+        repo_coord,
+        limits: Some(limits.clone()),
+        programs: Some(service.clone()),
+        agent_env: None,
+    });
+    let svc = IntentService::new(IntentServiceConfig {
+        store: base.store.clone(),
+        bus: base.bus.clone(),
+        harness: base.h.clone(),
+        agents: agents.clone(),
+        paths: base.paths.clone(),
+        kicker: Some(kicker),
+        tasks: base.tasks.clone(),
+    })
+    .with_polish_runner(Arc::new(NoPolish));
+    let sched = Scheduler::spawn(
+        sched_rx,
+        svc.clone(),
+        agents.clone(),
+        base.store.clone(),
+        base.bus.clone(),
+    );
+    let handle = service.start(base.bus.clone(), CancellationToken::new());
+    base.agents = agents;
+    base.svc = svc;
+    base.limits = limits;
+    base.sched = Some(sched);
+    base._program_handle = Some(handle);
+    (base, plugins)
 }
 
 /// A `claude` that answers `--version` and does nothing else.
@@ -322,23 +407,6 @@ fn refusing_plan() -> RateLimitReading {
         resets_at: Some(now() + TimeDelta::hours(1)),
         utilization: Some(1.0),
     }
-}
-
-fn service(
-    store: &Store,
-    bus: &EventBus,
-    h: &Arc<GateHarness>,
-    agents: &AgentService,
-    paths: &Paths,
-) -> IntentService {
-    IntentService::new(
-        store.clone(),
-        bus.clone(),
-        h.clone(),
-        agents.clone(),
-        paths.clone(),
-    )
-    .with_polish_runner(Arc::new(NoPolish))
 }
 
 fn accepted(text: &str, target: Option<IntentId>) -> Item {
@@ -2432,17 +2500,39 @@ async fn restart_starts_an_intent_whose_dependency_resolved_while_down() {
     f.mark_resolved(base.id).await;
 
     // A fresh daemon: new services and scheduler over the same store.
-    let agents = AgentService::new(
+    let (kicker, sched_rx) = Scheduler::channel();
+    let limits = LimitsMonitor::new(
         f.store.clone(),
         f.bus.clone(),
-        f.h.clone(),
-        f.paths.clone(),
-        NEVER_QUIET,
+        f.paths.home.clone(),
+        Arc::new(f.probe.clone()),
+        f.clock.clone(),
+        Some(kicker.clone()),
     );
-    agents.set_limits(f.limits.clone());
-    let svc = service(&f.store, &f.bus, &f.h, &agents, &f.paths);
-    let sched = Scheduler::start(svc, agents, f.store.clone(), f.bus.clone());
-    f.limits.set_kicker(sched.kicker());
+    let agents = AgentService::new(AgentServiceConfig {
+        store: f.store.clone(),
+        bus: f.bus.clone(),
+        deltas: f.deltas.clone(),
+        harness: f.h.clone(),
+        paths: f.paths.clone(),
+        quiet_after: NEVER_QUIET,
+        tasks: f.tasks.clone(),
+        repo_coord: RepoCoordinator::new(f.store.clone(), f.paths.clone()),
+        limits: Some(limits),
+        programs: None,
+        agent_env: None,
+    });
+    let svc = IntentService::new(IntentServiceConfig {
+        store: f.store.clone(),
+        bus: f.bus.clone(),
+        harness: f.h.clone(),
+        agents: agents.clone(),
+        paths: f.paths.clone(),
+        kicker: Some(kicker),
+        tasks: f.tasks.clone(),
+    })
+    .with_polish_runner(Arc::new(NoPolish));
+    let _sched = Scheduler::spawn(sched_rx, svc, agents, f.store.clone(), f.bus.clone());
     let sent = f.wait_sent(x.id).await;
     let agent = f.agent(sent.agent_id.unwrap()).await;
     assert_eq!(agent.intent_id, Some(x.id));

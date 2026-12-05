@@ -42,17 +42,19 @@ use smithagents_plugin_protocol::{
 };
 use smithagents_plugins_tool::pack_fixtures_once;
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::polish::RECORD_SEED_NOTE;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{PlanToSend, PluginConfig, Store};
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -60,7 +62,6 @@ use tokio::sync::{broadcast, Semaphore};
 use tower::ServiceExt;
 
 const PATIENCE: Duration = Duration::from_secs(60);
-const DAEMON: &str = env!("CARGO_BIN_EXE_smithagentsd");
 
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -93,7 +94,7 @@ impl Daemon {
         let tmp = tempfile::tempdir().unwrap();
         chmod(tmp.path(), 0o755);
         let bin = tmp.path().join("smithagentsd");
-        fs::copy(DAEMON, &bin).unwrap();
+        fs::copy(smithagents_test_support::daemon_bin(), &bin).unwrap();
         chmod(&bin, 0o755);
         let root = tmp.path().join("plugins");
         fs::create_dir(&root).unwrap();
@@ -806,21 +807,39 @@ async fn github_on(store: Store) -> Github {
     };
     paths.ensure_dirs().unwrap();
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness.clone()),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    });
+    let sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
         service.clone(),
-        paths.clone(),
+        store.clone(),
+        bus.clone(),
     );
-    let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
 
     let mut manifest =
         Manifest::parse(include_str!("../../../plugins/github/plugin.toml")).unwrap();
@@ -860,22 +879,34 @@ async fn github_on(store: Store) -> Github {
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         manager.clone(),
         paths,
+        tasks.clone(),
     );
     let state = AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins: manager,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(DAEMON_TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -897,6 +928,7 @@ impl Github {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
@@ -1914,6 +1946,7 @@ async fn a_records_address_names_a_stored_ticket_or_nothing() {
         let req = Request::builder()
             .method(Method::POST)
             .uri(FROM_RECORD)
+            .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.clone()))

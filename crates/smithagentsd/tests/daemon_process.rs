@@ -36,11 +36,14 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_smithagentsd");
-const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
+const FAKE_CLAUDE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/tests/bin/fake-claude"
+);
 /// A turn that says hello and completes, for `FAKE_CLAUDE_FIXTURE`.
 const HELLO_TURN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/claude_stream_hello.jsonl"
+    "/../server/tests/fixtures/claude_stream_hello.jsonl"
 );
 /// Upper bound for anything the daemon should do promptly (start, answer, exit).
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -384,7 +387,7 @@ async fn until_closed(stream: &mut (impl AsyncRead + Unpin), within: Duration) -
 
 /// A CORS preflight for `GET /v1/health`, as a browser sends it.
 const PREFLIGHT: &str = "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-    Origin: https://build.example\r\nAccess-Control-Request-Method: GET\r\n\
+    Origin: http://localhost:5173\r\nAccess-Control-Request-Method: GET\r\n\
     Access-Control-Request-Headers: authorization\r\n\r\n";
 
 /// A kept-alive `GET <path>` with `token` as its bearer token when given.
@@ -992,7 +995,7 @@ async fn over_https_a_preflight_is_answered_as_on_loopback_and_then_closed() {
     assert_eq!(status, 200, "{headers:?}");
     let on_loopback = cors(&headers);
     assert!(
-        on_loopback.contains(&"access-control-allow-origin: *".to_owned()),
+        on_loopback.contains(&"access-control-allow-origin: http://localhost:5173".to_owned()),
         "{headers:?}"
     );
 
@@ -1032,7 +1035,7 @@ async fn the_loopback_port_keeps_its_cors_and_its_connections() {
     assert!(
         headers
             .iter()
-            .any(|h| h == "access-control-allow-origin: *"),
+            .any(|h| h == "access-control-allow-origin: http://localhost:5173"),
         "{headers:?}"
     );
     assert!(
@@ -2871,7 +2874,7 @@ fn every_test_has_installing_mise_taken_away() {
 fn every_cleared_environment_keeps_both_switches() {
     const KEPT: [(&str, &str); 7] = [
         (
-            "crates/server/tests/daemon_process.rs",
+            "crates/smithagentsd/tests/daemon_process.rs",
             "spawn_in_env sets them",
         ),
         (

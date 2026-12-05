@@ -400,15 +400,39 @@ async fn tool_using_turn_is_saved_in_the_order_it_happened() {
         let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
         let agent = new_agent(&client, &home.scratch().join("repo")).await;
 
+        let info = read_lockfile(home.path()).unwrap().unwrap();
         let mut events = client.events(None).await.unwrap();
-        client.send_message(agent.id, "hello").await.unwrap();
-        // Collect the live deltas on the way to the end of the turn.
+        let sse = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/v1/agents/{}/chat",
+                info.port, agent.id
+            ))
+            .bearer_auth(info.token.expose())
+            .json(&serde_json::json!({ "text": "hello" }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         let mut deltas = String::new();
+        for block in sse.split("\n\n") {
+            if let Some(data) = block.strip_prefix("data: ") {
+                if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                    if chunk["type"] == "text-delta" {
+                        if let Some(d) = chunk["delta"].as_str() {
+                            deltas.push_str(d);
+                        }
+                    }
+                }
+            }
+        }
+        // Events WebSocket carries lifecycle updates without TurnDelta.
         let end = within("the turn", async {
             while let Some(Ok(event)) = events.next().await {
                 match event.kind {
-                    EventKind::TurnDelta { agent_id, text } if agent_id == agent.id => {
-                        deltas.push_str(&text);
+                    EventKind::TurnDelta { .. } => {
+                        panic!("TurnDelta must not be published on /v1/events");
                     }
                     EventKind::AgentUpdated(a)
                         if a.id == agent.id

@@ -179,7 +179,7 @@ async fn carry(inner: &Inner, id: ActionRunId) {
 /// it can be cancelled, and the sweep ends it, as it ends one whose
 /// cancellation here cannot be saved (it keeps its record until then).
 async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunRecord)> {
-    let _one_change = inner.actions.transitions.lock().await;
+    let _one_change = inner.actions.transitions.lock(id).await;
     let mut record = match inner.store.action_run(id).await {
         Ok(Some(record)) => record,
         Ok(None) => return None,
@@ -431,7 +431,7 @@ impl Run<'_> {
     /// whether it was saved. When it was not, the count is put back.
     async fn note_sending(&mut self, n: usize) -> bool {
         let inner = self.inner;
-        let _one_change = inner.actions.transitions.lock().await;
+        let _one_change = inner.actions.transitions.lock(self.record.run.id).await;
         self.record.run.requests_sent = count(n);
         let run = &self.record.run;
         match inner.store.save_action_run(&self.record).await {
@@ -457,7 +457,7 @@ impl Run<'_> {
     /// too: the stored run is `running`, and the sweep ends it.
     async fn conflict(self, send: PlanToSend, shown: RunPlan, digest: String) {
         let inner = self.inner;
-        let _one_change = inner.actions.transitions.lock().await;
+        let _one_change = inner.actions.transitions.lock(self.record.run.id).await;
         let mut record = self.record;
         let why = if record.run.plan.as_ref() == Some(&shown) {
             NothingDone::PlanChangedUnseen
@@ -587,7 +587,7 @@ impl Run<'_> {
     async fn finish(mut self, state: RunState, error: Option<String>, also: &[String]) {
         let inner = self.inner;
         {
-            let _one_change = inner.actions.transitions.lock().await;
+            let _one_change = inner.actions.transitions.lock(self.record.run.id).await;
             end(&mut self.record.run, state, error, inner.now());
             if save_and_announce(inner, &self.record).await {
                 inner.actions.release(&self.record.run);

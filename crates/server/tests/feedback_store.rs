@@ -21,12 +21,14 @@ use smithagents_core::intent::{
 };
 use smithagents_core::palette::palette;
 use smithagents_core::plugin::RecordRef;
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
-use smithagents_server::service::AgentService;
+use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{Store, StoreError, Submission};
+use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
 
@@ -268,19 +270,35 @@ impl std::io::Write for Captured {
 /// under `dir` and an agent program that is never run.
 fn intent_service(store: &Store, dir: &Path) -> IntentService {
     let bus = EventBus::new(16);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: dir.join("home"),
     };
     paths.ensure_dirs().unwrap();
     let harness = Arc::new(FakeHarness::scripted(vec![]));
-    let agents = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        harness.clone(),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    IntentService::new(store.clone(), bus, harness, agents, paths)
+    let agents = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas,
+        harness: harness.clone(),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus,
+        harness,
+        agents,
+        paths,
+        kicker: None,
+        tasks,
+    })
 }
 
 /// `origin_json` of intent `id`, as the row holds it.

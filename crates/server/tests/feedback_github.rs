@@ -28,18 +28,20 @@ use smithagents_core::feedback::{AttachmentKind, FeedbackRequest, SubmissionId};
 use smithagents_core::ids::IntentId;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::issue::{file_names, render_issue, FileKind, IssueInput};
 use smithagents_server::feedback::repo::{place_and_commit, FileSource, FolderFile};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::intents::{IntentError, IntentService, IntentServiceConfig, PolishRunner};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{Store, Submission};
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -140,22 +142,40 @@ async fn fixture_with(opts: Opts) -> Fx {
     };
     paths.ensure_dirs().unwrap();
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    )
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    })
     .with_polish_runner(Arc::new(NoPolish));
-    let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
+    let sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
+        service.clone(),
+        store.clone(),
+        bus.clone(),
+    );
     let fake = FakeCommands::new(&tmp.path().join("fakes"), opts.gh, false);
     let plugins = PluginManager::start(
         store.clone(),
@@ -174,13 +194,21 @@ async fn fixture_with(opts: Opts) -> Fx {
         let minutes = Arc::clone(&minutes);
         Arc::new(move || start() + chrono::Duration::minutes(minutes.load(Ordering::SeqCst)))
     };
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let mut feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths.clone(),
+        tasks.clone(),
     )
     .with_clock(clock);
     if let Some(timeout) = opts.gh_timeout {
@@ -194,9 +222,13 @@ async fn fixture_with(opts: Opts) -> Fx {
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -214,7 +246,11 @@ async fn fixture_with(opts: Opts) -> Fx {
 
 impl Fx {
     /// The answer's status and its body as text.
-    async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+    async fn send(&self, mut req: Request<Body>) -> (StatusCode, String) {
+        if !req.headers().contains_key(header::HOST) {
+            req.headers_mut()
+                .insert(header::HOST, header::HeaderValue::from_static("127.0.0.1"));
+        }
         let resp = router(self.state.clone()).oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -230,6 +266,7 @@ impl Fx {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(match body {
@@ -352,6 +389,17 @@ impl Fx {
         }
     }
 
+    async fn wait_feedback_tmp_empty(&self, what: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.feedback_tmp_is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "feedback tmp not empty: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// The calls of the fake `gh` that start with `prefix`.
     fn calls_starting(&self, prefix: &str) -> Vec<String> {
         self.fake
@@ -397,7 +445,7 @@ impl Fx {
         if let Some(bare) = bare {
             assert_eq!(git_out(bare, &["for-each-ref"]), "", "{}", expected.2);
         }
-        assert!(self.feedback_tmp_is_empty(), "{}", expected.2);
+        self.wait_feedback_tmp_empty(expected.2).await;
         assert!(
             self.calls_starting("issue").is_empty(),
             "{:?}",
@@ -620,7 +668,8 @@ async fn an_issue_submission_pushes_and_creates_the_issue() {
     assert!(row.pushed);
     assert_eq!(row.issue_url.as_deref(), Some(ISSUE_URL));
     // The body file is gone and the user's checkout is untouched.
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after github issue")
+        .await;
     assert_eq!(git_out(&repo.path, &["status", "--porcelain"]), "");
     assert_eq!(git_out(&repo.path, &["branch", "--show-current"]), "main");
 }
@@ -985,7 +1034,8 @@ async fn a_failed_push_keeps_the_commit_and_retry_pushes_and_creates() {
         BRANCH
     );
     assert_eq!(fx.calls_starting("issue create").len(), 1);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after push and issue")
+        .await;
 }
 
 #[tokio::test]
@@ -1038,6 +1088,7 @@ async fn a_repository_that_loses_source_control_after_the_commit_is_not_pushed()
                 let req = Request::builder()
                     .method(Method::PATCH)
                     .uri(format!("/v1/repos/{repo_id}"))
+                    .header(header::HOST, "127.0.0.1")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                     .body(Body::from(json!({"source_control": "none"}).to_string()))
@@ -1773,7 +1824,8 @@ async fn unpushed_default_branch_commits_are_never_published() {
     // Nothing was made, and origin never saw M1.
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after unpushed commits refusal")
+        .await;
     assert_eq!(git_out(&bare, &["rev-parse", "main"]), m0);
     assert!(!has_object(&bare, &m1));
     assert!(
@@ -1870,7 +1922,8 @@ async fn a_public_repository_needs_the_users_acknowledgement() {
     );
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after public not acknowledged")
+        .await;
     assert_eq!(git_out(&bare, &["for-each-ref"]), "");
     assert!(
         fx.calls_starting("issue").is_empty(),
@@ -2005,7 +2058,8 @@ async fn a_plain_intent_to_a_public_repository_needs_the_acknowledgement() {
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
     assert_eq!(fx.intent_count().await, 0);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after unacknowledged meta repo")
+        .await;
 
     // Acknowledged, under the same id: the intent is made (and the daemon
     // pushes nothing itself).

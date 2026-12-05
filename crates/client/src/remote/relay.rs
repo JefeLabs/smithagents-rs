@@ -621,12 +621,24 @@ async fn admit_tcp(
         return;
     };
     match classify_tcp_head(&head, shared.token().as_ref()) {
-        TcpGate::CorsPreflight => {
-            let reply = b"HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\n\
-                access-control-allow-methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-                access-control-allow-headers: authorization, content-type\r\n\
-                access-control-max-age: 600\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
-            let _ = local.write_all(reply).await;
+        TcpGate::CorsPreflightAllowed(origin) => {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\naccess-control-allow-origin: {origin}\r\nvary: origin\r\n\
+                 access-control-allow-methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+                 access-control-allow-headers: authorization, content-type\r\n\
+                 access-control-max-age: 600\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+            );
+            let _ = local.write_all(reply.as_bytes()).await;
+            let _ = local.shutdown().await;
+        }
+        TcpGate::CorsPreflightForbidden => {
+            const BODY: &str = r#"{"error":"forbidden_origin","message":"origin is not allowed"}"#;
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+            let _ = local.write_all(reply.as_bytes()).await;
             let _ = local.shutdown().await;
         }
         TcpGate::Authorized => {
@@ -651,9 +663,57 @@ async fn admit_tcp(
 }
 
 enum TcpGate {
-    CorsPreflight,
+    CorsPreflightAllowed(String),
+    CorsPreflightForbidden,
     Authorized,
     Unauthorized,
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_loopback_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.contains('/')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(after_bracket) = raw.strip_prefix("[::1]") {
+        return match after_bracket {
+            "" => true,
+            rest => rest.strip_prefix(':').is_some_and(is_valid_port),
+        };
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (raw, None),
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    host_ok && port.is_none_or(is_valid_port)
+}
+
+fn is_loopback_or_app_origin(s: &str) -> bool {
+    if s == "smithagents://app"
+        || s == "tauri://localhost"
+        || s == "http://tauri.localhost"
+        || s == "https://tauri.localhost"
+    {
+        return true;
+    }
+    let Some(rest) = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_valid_loopback_host(rest)
 }
 
 async fn peek_http_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
@@ -695,7 +755,28 @@ fn classify_tcp_head(head: &[u8], expected: Option<&DaemonToken>) -> TcpGate {
         return TcpGate::Unauthorized;
     };
     if method.eq_ignore_ascii_case("OPTIONS") {
-        return TcpGate::CorsPreflight;
+        let mut origin: Option<&str> = None;
+        let mut duplicate_origin = false;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("origin") {
+                    if origin.is_some() {
+                        duplicate_origin = true;
+                        break;
+                    }
+                    origin = Some(value.trim());
+                }
+            }
+        }
+        if !duplicate_origin {
+            if let Some(orig) = origin.filter(|o| is_loopback_or_app_origin(o)) {
+                return TcpGate::CorsPreflightAllowed(orig.to_owned());
+            }
+        }
+        return TcpGate::CorsPreflightForbidden;
     }
     let Some(expected) = expected else {
         return TcpGate::Unauthorized;
@@ -982,5 +1063,60 @@ mod tests {
             received.starts_with(b"GET /v1/health"),
             "nothing was carried"
         );
+    }
+
+    #[test]
+    fn tcp_gate_allows_loopback_and_app_preflight_and_rejects_untrusted_origins() {
+        for allowed in [
+            "smithagents://app",
+            "tauri://localhost",
+            "http://localhost:5173",
+            "https://127.0.0.1:4242",
+            "http://[::1]:8080",
+            "http://[::1]",
+        ] {
+            let req = format!(
+                "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {allowed}\r\n\r\n"
+            );
+            assert!(
+                matches!(
+                    classify_tcp_head(req.as_bytes(), None),
+                    TcpGate::CorsPreflightAllowed(ref o) if o == allowed
+                ),
+                "expected allowed preflight for {allowed}"
+            );
+        }
+
+        for rejected in [
+            "https://evil.example",
+            "http://localhost:5173/path",
+            "http://127.0.0.1@evil.example",
+            "http://localhost:0",
+            "http://[::1]:99999",
+            "http://localhost?x=1",
+        ] {
+            let req = format!(
+                "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {rejected}\r\n\r\n"
+            );
+            assert!(
+                matches!(
+                    classify_tcp_head(req.as_bytes(), None),
+                    TcpGate::CorsPreflightForbidden
+                ),
+                "expected forbidden preflight for {rejected}"
+            );
+        }
+
+        let missing_origin = b"OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert!(matches!(
+            classify_tcp_head(missing_origin, None),
+            TcpGate::CorsPreflightForbidden
+        ));
+
+        let dup_origin = b"OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: smithagents://app\r\nOrigin: https://evil.example\r\n\r\n";
+        assert!(matches!(
+            classify_tcp_head(dup_origin, None),
+            TcpGate::CorsPreflightForbidden
+        ));
     }
 }

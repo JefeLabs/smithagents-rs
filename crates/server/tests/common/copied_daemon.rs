@@ -24,8 +24,6 @@ use tempfile::TempDir;
 /// How long a test waits for anything the daemon does.
 pub const PATIENCE: Duration = Duration::from_secs(60);
 
-const DAEMON: &str = env!("CARGO_BIN_EXE_smithagentsd");
-
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -49,7 +47,7 @@ impl CopiedDaemon {
         let tmp = tempfile::tempdir().unwrap();
         chmod(tmp.path(), 0o755);
         let bin = tmp.path().join("smithagentsd");
-        fs::copy(DAEMON, &bin).unwrap();
+        fs::copy(smithagents_test_support::daemon_bin(), &bin).unwrap();
         chmod(&bin, 0o755);
         let root = tmp.path().join("plugins");
         fs::create_dir(&root).unwrap();

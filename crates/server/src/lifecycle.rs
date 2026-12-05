@@ -4,6 +4,7 @@
 //! Only the process holding the instance lock writes or removes the lockfile,
 //! so two daemons never race on it.
 
+use std::any::Any;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -20,6 +21,8 @@ use tokio::time::Instant;
 use crate::paths::{ensure_private_dir, write_private_file, Paths};
 
 const INSTANCE_LOCK_FILE: &str = "daemon.lock";
+const LOCK_RETRY_ATTEMPTS: usize = 5;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 const TOKEN_BYTES: usize = 32;
 const INSTANCE_ID_BYTES: usize = 8;
 const MIN_IDLE_SAMPLE: Duration = Duration::from_millis(10);
@@ -96,6 +99,10 @@ pub struct InstanceLock {
 
 /// Takes an exclusive, non-blocking lock on `<home>/run/daemon.lock`, creating
 /// `run/` with mode 0700 if needed.
+///
+/// Retries briefly on contention so a concurrent client liveness probe (which
+/// transiently locks `daemon.lock` for a moment to check whether a daemon is
+/// alive) does not cause a spurious [`LockError::AlreadyRunning`].
 pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, LockError> {
     let dir = ensure_run_dir(paths)?;
     let mut opts = OpenOptions::new();
@@ -103,13 +110,19 @@ pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, LockError> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let file = opts.open(dir.join(INSTANCE_LOCK_FILE))?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(InstanceLock { _file: file }),
-        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Err(LockError::AlreadyRunning)
+    let contended = fs2::lock_contended_error().raw_os_error();
+    for attempt in 0..LOCK_RETRY_ATTEMPTS {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(InstanceLock { _file: file }),
+            Err(e) if e.raw_os_error() == contended => {
+                if attempt + 1 < LOCK_RETRY_ATTEMPTS {
+                    std::thread::sleep(LOCK_RETRY_DELAY);
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
     }
+    Err(LockError::AlreadyRunning)
 }
 
 /// Creates the home and `run/` in it (mode 0700 both), tightening existing
@@ -197,6 +210,29 @@ pub fn write_panic_line(
         None => format!("smithagentsd: a thread panicked: {message}\n"),
     };
     out.write_all(line.as_bytes())
+}
+
+/// Extracts a string message from a caught panic payload, falling back to a
+/// fixed placeholder for non-string payloads.
+pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/// Formats a caught panic payload for turn failure records.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("panic: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("panic: {s}")
+    } else {
+        "panic".into()
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +461,39 @@ mod tests {
             "fired {:?} after",
             finished.elapsed()
         );
+    }
+
+    #[test]
+    fn acquire_instance_lock_retries_transient_probe_contention() {
+        let (_tmp, paths) = temp_paths();
+        let held = acquire_instance_lock(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+
+        let reacquired = acquire_instance_lock(&paths)
+            .expect("transient ~60ms lock holder should clear within the retry window");
+        holder.join().unwrap();
+        drop(reacquired);
+    }
+
+    #[test]
+    fn acquire_instance_lock_returns_already_running_when_held_past_retry_window() {
+        let (_tmp, paths) = temp_paths();
+        let held = acquire_instance_lock(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+
+        let err = acquire_instance_lock(&paths)
+            .expect_err("lock held past the retry window must report AlreadyRunning");
+        assert!(
+            matches!(err, LockError::AlreadyRunning),
+            "expected AlreadyRunning, got {err:?}"
+        );
+        holder.join().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

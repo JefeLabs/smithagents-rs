@@ -551,6 +551,11 @@ async fn a_missing_default_branch_is_refused_and_nothing_is_created() {
     );
     assert_eq!(git(fx.root(), &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.worktree_lines(), 1);
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
 }
 
@@ -606,6 +611,11 @@ async fn a_failed_commit_leaves_no_branch_and_no_worktree() {
     assert_eq!(err.status().as_u16(), 409);
     assert!(!git::branch_exists(fx.root(), BRANCH).await.unwrap());
     assert_eq!(fx.worktree_lines(), 1);
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
 
     // Once an identity is set, the same name is free and the commit works.
@@ -798,6 +808,11 @@ async fn a_plain_folder_is_refused_before_git_runs() {
     }
     // The upload is where it was, and no worktree was made.
     assert!(scratch.join("upload").join("file-1").is_file());
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
 }
 
@@ -885,6 +900,11 @@ async fn a_name_starting_with_a_dash_is_refused_before_git_runs() {
         assert!(invalid_input(&err), "{branch}: {err:?}");
     }
     assert_eq!(git(fx.root(), &["branch", "--list"]), "* main");
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
     assert_eq!(fx.worktree_lines(), 1);
 }
@@ -996,6 +1016,11 @@ async fn a_dropped_commit_leaves_no_worktree() {
             assert!(Instant::now() < deadline, "the worktree never appeared");
             tokio::task::yield_now().await;
         }
+    }
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!scratch.join("wt").exists());
     assert_eq!(fx.worktree_lines(), 1);
@@ -1657,6 +1682,11 @@ async fn a_name_taken_since_placing_is_reported_and_nothing_is_created() {
         git(fx.root(), &["rev-parse", BRANCH]),
         git(fx.root(), &["rev-parse", "main"])
     );
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
     assert!(
         scratch.join("upload/file-1").exists(),
@@ -1778,6 +1808,11 @@ async fn a_git_that_never_returns_is_stopped_and_cleaned_up() {
     assert!(!git::branch_exists(fx.root(), &placement.branch)
         .await
         .unwrap());
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
     assert_eq!(fx.worktree_lines(), 1);
     assert!(!process_running(&placement.branch), "git still runs");
@@ -1803,6 +1838,11 @@ async fn dropping_a_hung_commit_kills_git_and_cleans_up() {
     assert!(!git::branch_exists(fx.root(), &placement.branch)
         .await
         .unwrap());
+    // `TempWorktree::drop` offloads removal to Tokio's blocking pool; wait briefly for it to complete.
+    let wt_deadline = Instant::now() + Duration::from_secs(5);
+    while scratch.join("wt").exists() && Instant::now() < wt_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!scratch.join("wt").exists());
     assert_eq!(fx.worktree_lines(), 1);
 }

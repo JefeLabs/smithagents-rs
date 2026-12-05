@@ -1,0 +1,136 @@
+use super::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error("repo not found")]
+    RepoNotFound,
+    #[error("agent not found")]
+    AgentNotFound,
+    #[error("agent is closed")]
+    AgentClosed,
+    #[error("a turn is already in progress for this agent")]
+    TurnInProgress,
+    #[error("this repository has no source control")]
+    NeedsSourceControl,
+    /// A turn of another agent that works in the same plain folder is in
+    /// flight: one agent works in a folder at a time.
+    #[error("Another agent is working in this folder.")]
+    FolderBusy,
+    /// Source control cannot be switched while an agent of the repository
+    /// is open.
+    #[error("this repository has an agent that is not closed")]
+    RepoInUse,
+    /// A plain folder would contain, or lie inside, another repository's
+    /// folder or the daemon's home.
+    #[error("the folder overlaps another repository of this daemon, or the daemon's home")]
+    RepoOverlaps,
+    /// Source control cannot be turned off while an intent Feedback made for
+    /// the repository is not Resolved: it starts from a branch.
+    #[error("this repository has feedback intents that are not resolved")]
+    FeedbackIntentsOpen,
+    #[error("git: {0}")]
+    Git(#[from] GitError),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    /// A branch to start from is not a name a local branch can have.
+    #[error("that is not a valid branch name")]
+    InvalidBranch,
+    /// The repository has no local branch of the name to start from.
+    #[error("the repository has no local branch of that name")]
+    BranchNotFound,
+    /// The branch to start from is in a partial clone that lacks some of
+    /// its files, and they are not fetched for it.
+    #[error(
+        "some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start"
+    )]
+    BranchNotFetched,
+    /// The git in use could run a hook on the files of the branch to start
+    /// from, or could not be asked whether it would.
+    #[error(
+        "the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out"
+    )]
+    CheckoutNotSafe,
+    /// A variable of the agent environment does not resolve: the message is
+    /// not kept. The source's sentence, unchanged: it names the variables of
+    /// `[agent_env]`, keys of `secrets.toml`, so it is never logged
+    /// ([`ServiceError::logged`]).
+    #[error("{0}")]
+    AgentEnvUnresolved(String),
+    /// The agent's program cannot run on this runtime: nothing is kept (a
+    /// message), nothing is made (New agent). The program's own sentence,
+    /// unchanged: it can name the file a flag gave, so it is never logged
+    /// ([`ServiceError::logged`]).
+    #[error("{0}")]
+    ProgramUnavailable(String),
+}
+
+/// What the log says of a refusal for a program that is not usable: never
+/// its sentence.
+pub(crate) const PROGRAM_UNAVAILABLE_CLASS: &str = "the program cannot run here";
+
+impl ServiceError {
+    /// The error as the daemon's log gives it: its message, but for
+    /// `AgentEnvUnresolved` only its class, `the agent's environment could
+    /// not be put together`, which names no variable; and for a git error
+    /// `git failed: ` and its code, since git's words quote a branch or a
+    /// folder named after an intent's slug, which a model's title made.
+    pub(crate) fn logged(&self) -> Cow<'_, str> {
+        match self {
+            Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
+            Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
+            // Every other variant by name, so that a new one is logged only
+            // once someone decides how: these are fixed texts, and the
+            // store's error.
+            Self::RepoNotFound
+            | Self::AgentNotFound
+            | Self::AgentClosed
+            | Self::TurnInProgress
+            | Self::NeedsSourceControl
+            | Self::FolderBusy
+            | Self::RepoInUse
+            | Self::RepoOverlaps
+            | Self::FeedbackIntentsOpen
+            | Self::InvalidBranch
+            | Self::BranchNotFound
+            | Self::BranchNotFetched
+            | Self::CheckoutNotSafe
+            | Self::Store(_) => Cow::Owned(self.to_string()),
+        }
+    }
+
+    /// The HTTP status and the stable code this error is answered with.
+    pub fn status_and_code(&self) -> (StatusCode, &'static str) {
+        use StatusCode as S;
+        match self {
+            Self::RepoNotFound => (S::NOT_FOUND, "repo_not_found"),
+            Self::AgentNotFound => (S::NOT_FOUND, "agent_not_found"),
+            Self::AgentClosed => (S::CONFLICT, "agent_closed"),
+            Self::TurnInProgress => (S::CONFLICT, "turn_in_progress"),
+            Self::NeedsSourceControl => (S::CONFLICT, "needs_source_control"),
+            Self::FolderBusy => (S::CONFLICT, "folder_busy"),
+            Self::RepoInUse => (S::CONFLICT, "repo_in_use"),
+            Self::RepoOverlaps => (S::CONFLICT, "repo_overlaps"),
+            Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
+            Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
+            Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
+            Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
+            Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
+            Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),
+            Self::Git(GitError::NotRepoRoot) => (S::BAD_REQUEST, "not_repo_root"),
+            Self::Git(GitError::PathNotFound(_)) => (S::BAD_REQUEST, "path_not_found"),
+            Self::Git(GitError::NotAGitRepo) => (S::BAD_REQUEST, "not_a_git_repo"),
+            Self::Git(GitError::BareRepo) => (S::BAD_REQUEST, "bare_repo"),
+            Self::Git(GitError::NoDefaultBranch) => (S::BAD_REQUEST, "no_default_branch"),
+            Self::Git(GitError::BranchExists(_)) => (S::CONFLICT, "branch_exists"),
+            Self::Git(GitError::WorktreeExists(_)) => (S::CONFLICT, "worktree_exists"),
+            Self::Git(_) => (S::INTERNAL_SERVER_ERROR, "git_error"),
+            Self::Store(StoreError::DuplicateRepoPath) => (S::CONFLICT, "repo_exists"),
+            Self::Store(_) => (S::INTERNAL_SERVER_ERROR, "store_error"),
+            Self::InvalidBranch => (S::BAD_REQUEST, "invalid_branch"),
+            Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
+            Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
+            Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
+        }
+    }
+}

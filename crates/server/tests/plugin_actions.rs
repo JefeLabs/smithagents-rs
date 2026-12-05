@@ -49,17 +49,19 @@ use smithagents_plugin_protocol::{
     Item, LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::{router, ApiError, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
 };
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{PlanToSend, PluginConfig, RunRecord, Store};
+use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection;
 use tempfile::TempDir;
@@ -4822,28 +4824,47 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
         home: home.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
         bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
+        None,
     );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         manager.clone(),
         paths,
+        tasks.clone(),
     );
     Api {
         state: AppState {
@@ -4851,9 +4872,13 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
             intents,
             feedback,
             bus: bus.clone(),
+            deltas,
             store: store.clone(),
             plugins: manager.clone(),
             secrets,
+            limits: None,
+            programs: None,
+            tasks,
             token: Arc::from(DAEMON_TOKEN),
             instance_id: Arc::from("0123456789abcdef"),
             ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -4868,6 +4893,7 @@ fn request(method: Method, uri: &str, body: Option<String>) -> axum::http::Reque
     axum::http::Request::builder()
         .method(method)
         .uri(uri)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.map_or_else(Body::empty, Body::from))

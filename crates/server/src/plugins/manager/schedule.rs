@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{run, Inner, Live, Managed, Problem, Running};
-use crate::intents::panic_text;
+use crate::lifecycle::panic_text;
 
 /// Whether the plugin can start a run now: loaded and allowed to run,
 /// enabled, not stopped, and not running one already.
