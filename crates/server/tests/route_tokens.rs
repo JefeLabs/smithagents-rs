@@ -229,7 +229,7 @@ fn arguments(code: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
 fn fn_body(code: &str, name: &str) -> (usize, usize) {
     let head = format!("fn {name}(");
     let found: Vec<usize> = code.match_indices(&head).map(|(i, _)| i).collect();
-    assert_eq!(found.len(), 1, "one `{head}` in src/api.rs");
+    assert_eq!(found.len(), 1, "one `{head}` in src/api/mod.rs");
     let params = found[0] + head.len() - 1;
     let open = closing(code, params) + code[closing(code, params)..].find('{').unwrap();
     (open + 1, closing(code, open))
@@ -267,7 +267,7 @@ struct Declared {
 /// The routes `routes()` in `src/api.rs` declares. Panics, naming the line,
 /// at a shape this reading does not know (so it is taught, never skipped).
 fn declared() -> Declared {
-    let source = include_str!("../src/api.rs");
+    let source = include_str!("../src/api/mod.rs");
     let code = masked(source);
     let (from, to) = fn_body(&code, "routes");
     assert!(
@@ -294,7 +294,7 @@ fn declared() -> Declared {
         let line = line_of(&code, call.at);
         if n >= first_layer && call.name != "layer" {
             declared.misplaced.push(format!(
-                "src/api.rs:{line}: `.{}(` after the token's layer in routes(): what it adds \
+                "src/api/mod.rs:{line}: `.{}(` after the token's layer in routes(): what it adds \
                  is served without the token",
                 call.name
             ));
@@ -305,19 +305,19 @@ fn declared() -> Declared {
             // Reported as misplaced: the token does not cover it.
             _ if n >= first_layer => continue,
             other => {
-                panic!("src/api.rs:{line}: `.{other}(` in routes(): teach this test what it serves")
+                panic!("src/api/mod.rs:{line}: `.{other}(` in routes(): teach this test what it serves")
             }
         }
         let args = arguments(&code, call.args.0, call.args.1);
         assert_eq!(
             args.len(),
             2,
-            "src/api.rs:{line}: a route has a path and its methods"
+            "src/api/mod.rs:{line}: a route has a path and its methods"
         );
         let path = source[args[0].0..args[0].1].trim();
         assert!(
             path.starts_with('"') && path.ends_with('"') && path.len() >= 2,
-            "src/api.rs:{line}: a route's path is a string literal here, so it can be read"
+            "src/api/mod.rs:{line}: a route's path is a string literal here, so it can be read"
         );
         let path = path[1..path.len() - 1].to_owned();
         let mut methods = BTreeSet::new();
@@ -338,7 +338,7 @@ fn declared() -> Declared {
                 // A route's own layer, inside the token's.
                 "layer" => continue,
                 other => panic!(
-                    "src/api.rs:{line}: `{other}` in a route's methods: teach this test \
+                    "src/api/mod.rs:{line}: `{other}` in a route's methods: teach this test \
                      what it serves"
                 ),
             };
@@ -346,7 +346,7 @@ fn declared() -> Declared {
         }
         assert!(
             !methods.is_empty(),
-            "src/api.rs:{line}: a route with no method"
+            "src/api/mod.rs:{line}: a route with no method"
         );
         declared.routes.push((methods, path));
     }
@@ -443,7 +443,7 @@ fn routes_are_added_only_in_routes_before_the_token_s_layer() {
             test_files.insert(dir.join(format!("{name}.rs")));
             test_files.insert(dir.join(&name));
         }
-        if file.ends_with("src/api.rs") {
+        if file.ends_with("src/api/mod.rs") {
             let (from, to) = fn_body(&code, "routes");
             code.replace_range(from..to, &" ".repeat(to - from));
         }
@@ -520,7 +520,13 @@ async fn state(tmp: &TempDir) -> AppState {
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
