@@ -739,9 +739,15 @@ fn a_whole_run_logs_nothing_the_machine_or_the_owner_said(cx: &mut TestAppContex
 
     let scripted = ScriptedRemote::new(scripted_config(None, None));
     let link_remote = ScriptedRemote::new(scripted_config(None, None));
-    link_remote.answer_checks(vec![Err(RemoteError::SshFailed {
-        last_line: SSH_LINE.into(),
-    })]);
+    link_remote.answer_checks(vec![
+        Err(RemoteError::SshFailed {
+            last_line: "ssh: connect to host logged-host.example port 22: Connection refused"
+                .into(),
+        }),
+        Err(RemoteError::SshFailed {
+            last_line: SSH_LINE.into(),
+        }),
+    ]);
     let port = free_port();
     let list = json!({"version": 1, "last_opened": null,
         "workspaces": [
