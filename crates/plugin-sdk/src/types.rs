@@ -23,6 +23,10 @@ pub const MAX_VERSION_BYTES: usize = 4 * 1024;
 
 /// The most requests of an [`ActionPlan`]; it has at least one.
 pub const MAX_PLAN_REQUESTS: usize = 10;
+/// The most requests in a single [`HostApi::http_batch`] call.
+pub const MAX_BATCH_REQUESTS: usize = 25;
+/// The most header entries in [`Auth::Headers`].
+pub const MAX_HEADER_AUTH: usize = 4;
 /// The most details of an [`ActionPlan`].
 pub const MAX_PLAN_DETAILS: usize = 20;
 /// The most bytes of a plan's summary, and of each of its details.
@@ -496,6 +500,24 @@ pub enum HttpMethod {
     Delete,
 }
 
+/// One named header filled from a secret in [`Auth::Headers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HeaderAuth {
+    pub name: String,
+    pub secret: String,
+}
+
+impl HeaderAuth {
+    /// Builds a [`HeaderAuth`] naming `name` filled from `secret`.
+    pub fn new(name: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            secret: secret.into(),
+        }
+    }
+}
+
 /// How the host authenticates a request. The fields name secrets; the host injects the values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -510,6 +532,16 @@ pub enum Auth {
     },
     /// The header `name` with the value of `secret`.
     Header { name: String, secret: String },
+    /// Multiple named headers (up to [`MAX_HEADER_AUTH`]), each filled from its secret.
+    Headers { headers: Vec<HeaderAuth> },
+    /// AWS Signature Version 4 request signing computed by the host.
+    AwsSigV4 {
+        access_key_secret: String,
+        secret_key_secret: String,
+        session_token_secret: Option<String>,
+        region: String,
+        service: String,
+    },
 }
 
 mod b64 {
@@ -551,16 +583,16 @@ mod b64 {
 
     pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
         let bytes = input.as_bytes();
-        if bytes.len() % 4 != 0 {
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        if !rem.is_empty() {
             return Err("invalid base64 length");
         }
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-        let chunks = bytes.chunks_exact(4);
-        let last_idx = bytes.len() / 4 - 1;
-        for (idx, chunk) in chunks.enumerate() {
+        let mut out = Vec::with_capacity(chunks.len() * 3);
+        let last_idx = chunks.len() - 1;
+        for (idx, chunk) in chunks.iter().enumerate() {
             let is_last = idx == last_idx;
             let pad2 = is_last && chunk[2] == b'=' && chunk[3] == b'=';
             let pad1 = is_last && !pad2 && chunk[3] == b'=';
@@ -777,6 +809,14 @@ pub trait HostApi {
     /// [`HttpError`] when the host refuses the request or no answer comes;
     /// see its variants.
     fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// Executes a batch of up to [`MAX_BATCH_REQUESTS`] requests, returning one
+    /// result per request in the input order. Default implementation runs each
+    /// request sequentially through [`HostApi::http`].
+    fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        reqs.into_iter().map(|req| self.http(req)).collect()
+    }
+
     /// Writes one line to the daemon's log, under the plugin's name. The
     /// host cleans the text and caps how much one call may log; never log
     /// a secret.

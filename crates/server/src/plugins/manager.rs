@@ -1013,7 +1013,8 @@ impl PluginManager {
     pub async fn set_settings(&self, id: &str, value: Value) -> Result<PluginStatus, ManagerError> {
         let inner = &self.inner;
         let plugin = inner.plugin(id)?;
-        settings::effective(&plugin.manifest, &value).map_err(ManagerError::InvalidSettings)?;
+        let effective =
+            settings::effective(&plugin.manifest, &value).map_err(ManagerError::InvalidSettings)?;
         {
             let _config = plugin.config_writes.lock().await;
             if plugin.is_unreadable() {
@@ -1030,6 +1031,9 @@ impl PluginManager {
                 };
                 inner.store.set_plugin_config(id, &config).await?;
                 let mut live = plugin.live();
+                if let Ok(loaded) = &plugin.loaded {
+                    loaded.services.set_hosts_from_settings(&effective);
+                }
                 live.settings = value;
                 live.settings_error = None;
                 live.reset(Instant::now(), inner.now());
@@ -1554,7 +1558,11 @@ impl Inner {
         self.store.reset_plugin_state(&plugin.id, &config).await?;
         tracing::warn!(plugin = %plugin.id, "replaced the plugin's unreadable stored state with a fresh one");
         let mut live = plugin.live();
-        live.settings_error = settings::effective(&plugin.manifest, &config.settings).err();
+        let effective = settings::effective(&plugin.manifest, &config.settings);
+        if let (Ok(eff), Ok(loaded)) = (&effective, &plugin.loaded) {
+            loaded.services.set_hosts_from_settings(eff);
+        }
+        live.settings_error = effective.err();
         live.enabled = config.enabled;
         live.settings = config.settings;
         for r in &mut live.resources {
@@ -1779,6 +1787,7 @@ fn build_managed(
         stored,
         unreadable_state,
     } = prep;
+    let Stored { config, syncs } = stored;
     let loaded = match backend {
         Err(message) => Err(clean_message(&message)),
         // Only a built-in plugin's command is run: one handed over from
@@ -1787,14 +1796,20 @@ fn build_managed(
             Err("an installed plugin's commands are not run".to_owned())
         }
         Ok(backend) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
-            Ok(services) => Ok(Loaded {
-                backend,
-                services: Arc::new(services),
-            }),
+            Ok(services) => {
+                if !manifest.hosts_from_settings().is_empty() {
+                    if let Ok(eff) = settings::effective(&manifest, &config.settings) {
+                        services.set_hosts_from_settings(&eff);
+                    }
+                }
+                Ok(Loaded {
+                    backend,
+                    services: Arc::new(services),
+                })
+            }
             Err(e) => Err(services_failure(&e).to_string()),
         },
     };
-    let Stored { config, syncs } = stored;
     let (now, wall) = (Instant::now(), clock());
     let resources = manifest
         .resources()

@@ -436,3 +436,50 @@ async fn github_component_passes_structural_precheck_and_loads() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixture_contract3_batch_and_sigv4_work_over_wasm() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let runtime =
+        WasmRuntime::load_with_actions(&engine, &component("fixture-wasm"), WasmLimits::default())
+            .await
+            .unwrap();
+    let svc = fixture_services();
+
+    let batch_page = runtime
+        .sync(
+            svc.begin_call(CallPurpose::Sync),
+            SyncRequest::new("batch", None, json!({ "url": server.url("/ok") })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_page.upserts[0].fields["statuses"],
+        json!([200, 200, 200])
+    );
+    assert!(server.last_headers().get("x-fixture-auth").is_some());
+
+    let sigv4_page = runtime
+        .sync(
+            svc.begin_call(CallPurpose::Sync),
+            SyncRequest::new("sigv4", None, json!({ "url": server.url("/ok") })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sigv4_page.upserts[0].fields["status"], json!(200));
+    let headers = server.last_headers();
+    let auth = headers.get("authorization").unwrap().to_str().unwrap();
+    assert!(auth.starts_with("AWS4-HMAC-SHA256 "), "{auth}");
+    assert!(headers.get("x-amz-date").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostcall_fuel_exhaustion_maps_to_limit_hostcall() {
+    let engine = WasmEngine::new(None).unwrap();
+    let runtime = load(&engine, WasmLimits::default()).await;
+    let err = call(&runtime, "hostcall-bomb", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err, limit("hostcall"));
+}

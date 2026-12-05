@@ -244,11 +244,11 @@ fn a_secret_host_must_be_a_manifest_host() {
     );
     let malformed = SAMPLE.replace(
         "label = \"Personal access token\"",
-        "label = \"Personal access token\"\nhosts = [\"*.github.com\"]",
+        "label = \"Personal access token\"\nhosts = [\"*github.com\"]",
     );
     assert_eq!(
         err(&malformed),
-        ManifestError::BadHost("*.github.com".into())
+        ManifestError::BadHost("*github.com".into())
     );
 }
 
@@ -259,7 +259,9 @@ fn contract_must_be_supported() {
     let two = SAMPLE.replace("contract = 1", "contract = 2");
     assert!(Manifest::parse(&two).is_ok());
     let three = SAMPLE.replace("contract = 1", "contract = 3");
-    assert_eq!(err(&three), ManifestError::UnsupportedContract(3));
+    assert!(Manifest::parse(&three).is_ok());
+    let four = SAMPLE.replace("contract = 1", "contract = 4");
+    assert_eq!(err(&four), ManifestError::UnsupportedContract(4));
 }
 
 #[test]
@@ -311,7 +313,10 @@ fn bad_hosts() {
     for h in [
         "https://api.github.com",
         "api.github.com:443",
-        "*.github.com",
+        "*.com",
+        "*github.com",
+        "a.*.com",
+        "*",
         "127.0.0.1",
         "[::1]",
         "api.github.com.",
@@ -338,6 +343,8 @@ fn bad_hosts() {
 fn good_hosts() {
     for h in [
         "api.github.com",
+        "*.github.com",
+        "*.s3.us-east-1.amazonaws.com",
         "fixture.invalid",
         "a.b",
         "x1.example",
@@ -2004,4 +2011,140 @@ fn the_guides_command_manifest_example_parses() {
     let manifest = Manifest::parse(example).unwrap();
     assert_eq!(format!("{}", manifest.id()), "efforts");
     assert!(manifest.notes().is_empty(), "{:?}", manifest.notes());
+}
+
+#[test]
+fn hosts_from_settings_requires_text_or_list_setting() {
+    let base = r#"
+id = "jira"
+name = "Jira"
+version = "0.1.0"
+contract = 3
+host = "wasm"
+entry = "jira.wasm"
+hosts_from_settings = ["site_url", "extra_sites"]
+
+[[settings]]
+key = "site_url"
+label = "Site URL"
+kind = "text"
+
+[[settings]]
+key = "extra_sites"
+label = "Extra sites"
+kind = "list"
+"#;
+    let m = Manifest::parse(base).unwrap();
+    assert_eq!(m.hosts_from_settings(), ["site_url", "extra_sites"]);
+
+    // Missing setting key fails.
+    let missing = base.replace(
+        "hosts_from_settings = [\"site_url\", \"extra_sites\"]",
+        "hosts_from_settings = [\"nope\"]",
+    );
+    assert!(matches!(
+        Manifest::parse(&missing),
+        Err(ManifestError::UnknownHostsSetting(k)) if k == "nope"
+    ));
+
+    // Non-text/list setting kind fails.
+    let wrong_kind = base.replace("kind = \"list\"", "kind = \"bool\"");
+    assert!(matches!(
+        Manifest::parse(&wrong_kind),
+        Err(ManifestError::UnknownHostsSetting(k)) if k == "extra_sites"
+    ));
+
+    // Command host mode cannot declare hosts_from_settings.
+    let cmd = base
+        .replace("host = \"wasm\"", "host = \"command\"")
+        .replace("entry = \"jira.wasm\"\n", "");
+    assert!(matches!(
+        Manifest::parse(&cmd),
+        Err(ManifestError::CommandHostHosts)
+    ));
+}
+
+#[test]
+fn sync_post_rules_validate_host_prefix_and_targets() {
+    let base = r#"
+id = "aws-cost"
+name = "AWS Cost"
+version = "0.1.0"
+contract = 3
+host = "wasm"
+entry = "cost.wasm"
+hosts = ["ce.us-east-1.amazonaws.com", "*.execute-api.us-east-1.amazonaws.com"]
+allow_public_get = true
+
+[[sync_post]]
+host = "CE.us-east-1.amazonaws.com"
+path_prefix = "/v1/query"
+allowed_targets = ["AWSInsightsIndexService.GetCostAndUsage"]
+
+[[sync_post]]
+host = "*.execute-api.us-east-1.amazonaws.com"
+path_prefix = "/prod"
+"#;
+    let m = Manifest::parse(base).unwrap();
+    assert!(m.allow_public_get());
+    assert_eq!(m.sync_post().len(), 2);
+    assert_eq!(m.sync_post()[0].host, "ce.us-east-1.amazonaws.com");
+    assert_eq!(m.sync_post()[0].path_prefix, "/v1/query");
+    assert_eq!(
+        m.sync_post()[0].allowed_targets,
+        ["AWSInsightsIndexService.GetCostAndUsage"]
+    );
+
+    for bad_prefix in [
+        "v1/query",
+        "/v1/../admin",
+        "/v1/%2e%2e/admin",
+        "/v1/%2f/admin",
+        "/v1/%5c/admin",
+        "/v1\\admin",
+        "/v1?x=1",
+        "/v1#frag",
+        "/v1 bad",
+    ] {
+        let toml = base.replace(
+            "path_prefix = \"/v1/query\"",
+            &format!("path_prefix = {bad_prefix:?}"),
+        );
+        assert!(
+            matches!(
+                Manifest::parse(&toml),
+                Err(ManifestError::BadSyncPost { .. })
+            ),
+            "expected BadSyncPost for {bad_prefix:?}"
+        );
+    }
+
+    let bad_target = base.replace(
+        "allowed_targets = [\"AWSInsightsIndexService.GetCostAndUsage\"]",
+        "allowed_targets = [\"bad target\"]",
+    );
+    assert!(matches!(
+        Manifest::parse(&bad_target),
+        Err(ManifestError::BadSyncPost { .. })
+    ));
+
+    let cmd = base
+        .replace("host = \"wasm\"", "host = \"command\"")
+        .replace("entry = \"cost.wasm\"\n", "");
+    assert!(matches!(
+        Manifest::parse(&cmd),
+        Err(ManifestError::CommandHostHosts)
+    ));
+}
+
+#[test]
+fn wildcard_host_matches_checks_at_least_one_label_and_suffix() {
+    use smithagents_plugin_protocol::host_matches;
+    assert!(host_matches("*.github.com", "api.github.com"));
+    assert!(host_matches("*.github.com", "a.b.github.com"));
+    assert!(!host_matches("*.github.com", "github.com"));
+    assert!(!host_matches("*.github.com", "evilgithub.com"));
+    assert!(!host_matches("*.github.com", ".github.com"));
+    assert!(!host_matches("*.github.com", "a..github.com"));
+    assert!(host_matches("api.github.com", "API.GITHUB.COM"));
 }

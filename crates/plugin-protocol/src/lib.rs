@@ -50,10 +50,10 @@ pub use fields::{
 };
 pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR, MAX_FILTER_BYTES};
 pub use manifest::{
-    normalise_host, AgentCommand, AgentRole, CommandDecl, CommandSource, HostMode, Manifest,
-    ManifestError, ManifestNote, PlanWindows, PluginId, PluginIdError, Provides, ResourceDecl,
-    SecretDecl, SecretsCommand, SecretsRole, SettingDecl, SettingKind, SettingsError,
-    MAX_COMMAND_ENV, REFERENCE_PLACEHOLDER,
+    host_matches, normalise_host, normalise_host_pattern, AgentCommand, AgentRole, CommandDecl,
+    CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PlanWindows, PluginId,
+    PluginIdError, Provides, ResourceDecl, SecretDecl, SecretsCommand, SecretsRole, SettingDecl,
+    SettingKind, SettingsError, SyncPostDecl, MAX_COMMAND_ENV, REFERENCE_PLACEHOLDER,
 };
 pub use resource_command::{
     is_usable_cursor, parse_command_page, PageError, ResourceCommand, SyncPageCommandExt,

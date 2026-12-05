@@ -656,6 +656,19 @@ impl ResourceDecl {
 /// [`Manifest`] value because its fields are private behind read-only
 /// accessors. A later build may read more from the file: this type and the
 /// declarations in it can gain fields.
+/// `[[sync_post]]`: permits `POST` during a `Sync` call to a declared host
+/// pattern, normalized path prefix, and optional `X-Amz-Target` allow-list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SyncPostDecl {
+    pub host: String,
+    pub path_prefix: String,
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+}
+
+const MAX_SYNC_POST: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Manifest {
@@ -667,7 +680,9 @@ pub struct Manifest {
     entry: Option<String>,
     icon: Option<IconDecl>,
     hosts: Vec<String>,
+    hosts_from_settings: Vec<String>,
     allow_public_get: bool,
+    sync_post: Vec<SyncPostDecl>,
     commands: Vec<CommandDecl>,
     secrets: Vec<SecretDecl>,
     settings: Vec<SettingDecl>,
@@ -694,7 +709,11 @@ struct RawManifest {
     #[serde(default)]
     hosts: Vec<String>,
     #[serde(default)]
+    hosts_from_settings: Vec<String>,
+    #[serde(default)]
     allow_public_get: bool,
+    #[serde(default)]
+    sync_post: Vec<SyncPostDecl>,
     #[serde(default)]
     commands: Vec<CommandDecl>,
     #[serde(default)]
@@ -1061,6 +1080,10 @@ pub enum ManifestError {
     ResourceTimeout { resource: String, secs: u32 },
     #[error("action {action:?}: an action of a plugin whose host is command must be fulfilled by a command")]
     CommandHostAction { action: String },
+    #[error("hosts_from_settings names unknown or non-string setting {0:?}")]
+    UnknownHostsSetting(String),
+    #[error("[[sync_post]] rule is invalid: {reason}")]
+    BadSyncPost { reason: String },
     #[error("unknown manifest field {path:?}")]
     UnknownField { path: String },
 }
@@ -1274,6 +1297,10 @@ impl ManifestError {
             ManifestError::CommandHostAction { .. } => {
                 "an action of a plugin whose host is command must be fulfilled by a command"
             }
+            ManifestError::UnknownHostsSetting(_) => {
+                "hosts_from_settings names a setting that is missing or not a text/list setting"
+            }
+            ManifestError::BadSyncPost { .. } => "a sync_post rule is not valid",
             ManifestError::UnknownField { .. } => "the manifest contains an unknown field",
         }
     }
@@ -1325,6 +1352,88 @@ pub fn normalise_host(raw: &str) -> Result<String, ManifestError> {
         return Err(ManifestError::BadHost(raw.to_string()));
     }
     Ok(host)
+}
+
+/// Normalises either an exact DNS name (via [`normalise_host`]) or a suffix
+/// wildcard pattern `*.domain.tld` (requiring at least two DNS labels after
+/// `*.`, so `*.com` and `*github.com` are rejected).
+///
+/// # Errors
+///
+/// [`ManifestError::BadHost`] when `raw` is neither a plain DNS host nor a
+/// valid `*.domain.tld` suffix wildcard.
+pub fn normalise_host_pattern(raw: &str) -> Result<String, ManifestError> {
+    if let Some(rest) = raw.strip_prefix("*.") {
+        let norm = normalise_host(rest).map_err(|_| ManifestError::BadHost(raw.to_string()))?;
+        let pattern = format!("*.{norm}");
+        if pattern.len() > 253 {
+            return Err(ManifestError::BadHost(raw.to_string()));
+        }
+        Ok(pattern)
+    } else {
+        normalise_host(raw)
+    }
+}
+
+/// Whether `host` matches an exact DNS host or a suffix wildcard pattern
+/// `*.domain.tld` (requiring at least one subdomain label before `.domain.tld`).
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let Some(dot_idx) = host.len().checked_sub(suffix.len() + 1) else {
+            return false;
+        };
+        dot_idx > 0
+            && host.as_bytes()[dot_idx] == b'.'
+            && host[dot_idx + 1..].eq_ignore_ascii_case(suffix)
+            && host[..dot_idx].split('.').all(|label| !label.is_empty())
+    } else {
+        pattern.eq_ignore_ascii_case(host)
+    }
+}
+
+fn check_sync_post_decl(sp: &SyncPostDecl) -> Result<(), ManifestError> {
+    let err = |reason: &str| ManifestError::BadSyncPost {
+        reason: reason.to_owned(),
+    };
+    if sp.path_prefix.is_empty()
+        || sp.path_prefix.len() > 256
+        || !sp.path_prefix.starts_with('/')
+        || sp
+            .path_prefix
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err(
+            "path_prefix must start with '/' and be 1..=256 non-control non-whitespace chars",
+        ));
+    }
+    let lower = sp.path_prefix.to_ascii_lowercase();
+    if lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains('\\')
+        || lower.contains('?')
+        || lower.contains('#')
+    {
+        return Err(err(
+            "path_prefix must not contain traversal, query, fragment, or escaped slashes",
+        ));
+    }
+    if sp.allowed_targets.len() > 64 {
+        return Err(err("more than 64 allowed_targets"));
+    }
+    if sp.allowed_targets.iter().any(|t| {
+        t.is_empty()
+            || t.len() > 128
+            || !t.is_ascii()
+            || t.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return Err(err(
+            "allowed_targets entries must be 1..=128 non-whitespace ASCII chars",
+        ));
+    }
+    Ok(())
 }
 
 impl Manifest {
@@ -1403,7 +1512,9 @@ impl Manifest {
             entry: raw.entry,
             icon: raw.icon,
             hosts: raw.hosts,
+            hosts_from_settings: raw.hosts_from_settings,
             allow_public_get: raw.allow_public_get,
+            sync_post: raw.sync_post,
             commands: raw.commands,
             secrets: raw.secrets,
             settings: raw.settings,
@@ -1436,7 +1547,7 @@ impl Manifest {
         m.hosts = m
             .hosts
             .iter()
-            .map(|h| normalise_host(h))
+            .map(|h| normalise_host_pattern(h))
             .collect::<Result<_, _>>()?;
 
         let mut seen = HashSet::new();
@@ -1511,21 +1622,25 @@ impl Manifest {
                 }
             }
             if s.hosts.is_empty() {
-                // Bound to the only host, or the manifest must say where it
-                // may go; a secret only commands use goes nowhere, also when
-                // the manifest has exactly one host.
+                // Bound to the only static host (when no dynamic settings hosts
+                // are declared), or the manifest must say where it may go; a
+                // secret only commands use goes nowhere.
                 match m.hosts.as_slice() {
                     _ if env_keys.contains(&s.key) => {}
-                    [only] => s.hosts = vec![only.clone()],
+                    [only] if m.hosts_from_settings.is_empty() => s.hosts = vec![only.clone()],
                     _ => return Err(ManifestError::SecretHostsRequired(s.key.clone())),
                 }
             } else {
                 s.hosts = s
                     .hosts
                     .iter()
-                    .map(|h| normalise_host(h))
+                    .map(|h| normalise_host_pattern(h))
                     .collect::<Result<_, _>>()?;
-                if let Some(host) = s.hosts.iter().find(|h| !m.hosts.contains(h)) {
+                if let Some(host) = s.hosts.iter().find(|h| {
+                    !m.hosts
+                        .iter()
+                        .any(|mh| mh == *h || (!h.starts_with("*.") && host_matches(mh, h)))
+                }) {
                     return Err(ManifestError::SecretHostNotDeclared {
                         key: s.key.clone(),
                         host: host.clone(),
@@ -1546,6 +1661,33 @@ impl Manifest {
             })?;
             if s.default.as_ref().is_some_and(|d| !s.kind.accepts(d)) {
                 return Err(ManifestError::BadDefault(s.key.clone()));
+            }
+        }
+        if !m.hosts_from_settings.is_empty() {
+            if matches!(m.host, HostMode::Command) {
+                return Err(ManifestError::CommandHostHosts);
+            }
+            for key in &m.hosts_from_settings {
+                let valid = m.settings.iter().any(|s| {
+                    &s.key == key && matches!(s.kind, SettingKind::Text | SettingKind::List)
+                });
+                if !valid {
+                    return Err(ManifestError::UnknownHostsSetting(key.clone()));
+                }
+            }
+        }
+        if !m.sync_post.is_empty() {
+            if matches!(m.host, HostMode::Command) {
+                return Err(ManifestError::CommandHostHosts);
+            }
+            if m.sync_post.len() > MAX_SYNC_POST {
+                return Err(ManifestError::BadSyncPost {
+                    reason: format!("more than {MAX_SYNC_POST} sync_post rules"),
+                });
+            }
+            for sp in &mut m.sync_post {
+                sp.host = normalise_host_pattern(&sp.host)?;
+                check_sync_post_decl(sp)?;
             }
         }
         let mut seen = HashSet::new();
@@ -1625,8 +1767,16 @@ impl Manifest {
         &self.hosts
     }
 
+    pub fn hosts_from_settings(&self) -> &[String] {
+        &self.hosts_from_settings
+    }
+
     pub fn allow_public_get(&self) -> bool {
         self.allow_public_get
+    }
+
+    pub fn sync_post(&self) -> &[SyncPostDecl] {
+        &self.sync_post
     }
 
     pub fn commands(&self) -> &[CommandDecl] {
@@ -2228,7 +2378,9 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
         "entry",
         "icon",
         "hosts",
+        "hosts_from_settings",
         "allow_public_get",
+        "sync_post",
         "commands",
         "secrets",
         "settings",
@@ -2240,6 +2392,15 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
     ];
     inspect_table(table, "", TOP_KEYS, out, |key, path, val, out| match key {
         "icon" => inspect_icon(val, path, out),
+        "sync_post" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &["host", "path_prefix", "allowed_targets"],
+                out,
+                |_, _, _, _| {},
+            );
+        }),
         "commands" => inspect_array(val, path, out, |t, p, out| {
             inspect_table(
                 t,

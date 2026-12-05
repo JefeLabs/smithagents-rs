@@ -9,8 +9,8 @@
 
 use serde_json::{json, Value};
 use smithagents_plugin_sdk::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Item, Plugin, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HeaderAuth, HostApi, HttpMethod, HttpRequest,
+    HttpResponse, Item, LogLevel, Plugin, PluginError, SyncPage, SyncRequest,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -147,6 +147,50 @@ impl Plugin for Fixture {
                     block.resize(1024 * 1024, 1);
                     held.push(block);
                 }
+            }
+            "hostcall-bomb" => {
+                let msg = "x".repeat(9 * 1024 * 1024);
+                host.log(LogLevel::Info, &msg);
+                Ok(empty_done())
+            }
+            "batch" => {
+                let url = setting_url(&req.settings)?;
+                let reqs = (0..3)
+                    .map(|i| {
+                        HttpRequest::get(format!("{url}/{i}")).with_auth(Some(Auth::Headers {
+                            headers: vec![HeaderAuth::new("X-Fixture-Auth", "token")],
+                        }))
+                    })
+                    .collect();
+                let statuses: Vec<u16> = host
+                    .http_batch(reqs)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|r| r.status).map_err(|e| PluginError::Http {
+                            message: e.to_string(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut it = item("batch-1".into());
+                it.fields = json!({ "statuses": statuses });
+                Ok(page(vec![it], None, true))
+            }
+            "sigv4" => {
+                let url = setting_url(&req.settings)?;
+                let resp = host
+                    .http(HttpRequest::get(url).with_auth(Some(Auth::AwsSigV4 {
+                        access_key_secret: "token".into(),
+                        secret_key_secret: "token".into(),
+                        session_token_secret: None,
+                        region: "us-east-1".into(),
+                        service: "sts".into(),
+                    })))
+                    .map_err(|e| PluginError::Http {
+                        message: e.to_string(),
+                    })?;
+                let mut it = item("sigv4-1".into());
+                it.fields = json!({ "status": resp.status });
+                Ok(page(vec![it], None, true))
             }
             other => Err(PluginError::Other {
                 message: format!("unknown resource {other:?}"),

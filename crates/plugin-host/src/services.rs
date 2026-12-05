@@ -1,15 +1,21 @@
 //! What one plugin's calls reach: HTTP under the policy, secret injection and logging.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use futures::stream::{self, StreamExt};
+use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION};
+use sha2::{Digest, Sha256};
 use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
-    Auth, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
+    host_matches, normalise_host, Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel,
+    Manifest, PluginId, SyncPostDecl, MAX_BATCH_REQUESTS, MAX_HEADER_AUTH,
 };
 
 use crate::http::{self, denied, HttpPolicy};
@@ -19,6 +25,8 @@ const MAX_LOG_BYTES: usize = 2 * 1024;
 /// Lines one call may log; the rest are dropped, so a plugin cannot flood the
 /// daemon's log.
 const MAX_LOG_LINES: u64 = 100;
+/// Concurrent HTTP requests allowed per `http_batch` call.
+const MAX_BATCH_CONCURRENCY: usize = 8;
 /// Transport error message when an in-flight call is cancelled on timeout or drop.
 pub(crate) const CALL_CANCELLED: &str = "the plugin call was cancelled";
 
@@ -112,10 +120,19 @@ pub enum ServicesError {
     Client(String),
 }
 
+#[derive(Debug, Default, Clone)]
+struct EffectiveHosts {
+    declared: Vec<String>,
+    from_settings: Vec<String>,
+}
+
 /// One plugin's host services, shared by all of its calls.
 pub struct HostServices {
     plugin: PluginId,
-    hosts: Vec<String>,
+    hosts: ArcSwap<EffectiveHosts>,
+    hosts_from_settings: Vec<String>,
+    allow_public_get: bool,
+    sync_post: Vec<SyncPostDecl>,
     /// Each declared secret and the hosts it may be sent to.
     secret_hosts: HashMap<String, Vec<String>>,
     secrets: Arc<dyn SecretSource>,
@@ -131,7 +148,7 @@ impl HostServices {
     ) -> Result<HostServices, ServicesError> {
         // `Manifest::parse` refuses dotted quads; this also catches the spellings
         // a URL parser still reads as an address, such as `0x7f.0x0.0x0.0x1`.
-        let hosts = manifest
+        let declared = manifest
             .hosts()
             .iter()
             .map(|host| {
@@ -141,11 +158,17 @@ impl HostServices {
                     Ok(host.to_ascii_lowercase())
                 }
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let client = http::client().map_err(|e| ServicesError::Client(e.to_string()))?;
         Ok(HostServices {
             plugin: manifest.id().clone(),
-            hosts,
+            hosts: ArcSwap::from_pointee(EffectiveHosts {
+                declared,
+                from_settings: Vec::new(),
+            }),
+            hosts_from_settings: manifest.hosts_from_settings().to_vec(),
+            allow_public_get: manifest.allow_public_get(),
+            sync_post: manifest.sync_post().to_vec(),
             secret_hosts: manifest
                 .secrets()
                 .iter()
@@ -155,6 +178,46 @@ impl HostServices {
             policy,
             client,
         })
+    }
+
+    /// Recomputes dynamic hosts bound via `hosts_from_settings` in the plugin
+    /// manifest. Safe to call concurrently with active plugin calls.
+    pub fn set_hosts_from_settings(&self, settings: &serde_json::Value) {
+        if self.hosts_from_settings.is_empty() {
+            return;
+        }
+        let mut parsed = Vec::new();
+        let mut seen = HashSet::new();
+        for key in &self.hosts_from_settings {
+            let Some(val) = settings.get(key) else {
+                continue;
+            };
+            match val {
+                serde_json::Value::String(raw) => {
+                    if let Some(host) = parse_setting_host(raw) {
+                        if seen.insert(host.clone()) {
+                            parsed.push(host);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if let Some(raw) = item.as_str() {
+                            if let Some(host) = parse_setting_host(raw) {
+                                if seen.insert(host.clone()) {
+                                    parsed.push(host);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.hosts.rcu(|current| EffectiveHosts {
+            declared: current.declared.clone(),
+            from_settings: parsed.clone(),
+        });
     }
 
     /// Starts one call with its own request budget.
@@ -196,9 +259,9 @@ impl HostServices {
             )));
         }
         match host {
-            Some(host) if !allowed.iter().any(|h| h.eq_ignore_ascii_case(host)) => Err(denied(
-                format!("secret {key:?} is not allowed for host {host:?}"),
-            )),
+            Some(host) if !allowed.iter().any(|h| host_matches(h, host)) => Err(denied(format!(
+                "secret {key:?} is not allowed for host {host:?}"
+            ))),
             _ => Ok(()),
         }
     }
@@ -224,23 +287,27 @@ impl HostServices {
 
     /// The header `auth` asks for, with the secret values filled in by the
     /// host, and the [`Masks`] of what the host added, made from the very
-    /// values it sends. Every check runs before any secret is resolved. The
-    /// one place a credential's header is made, for a plugin's own call and
-    /// for the daemon's send alike, so the two deliver the same bytes and
-    /// the masks always describe what was sent.
+    /// Every header resolved for `auth`, marked sensitive, and the masks for
+    /// them and for the secrets they carry; secrets are read only after every
+    /// policy check has passed, so the masks always describe what was sent.
+    #[allow(clippy::too_many_arguments)]
     async fn credential(
         &self,
         auth: &Auth,
         host: Option<&str>,
         rules: Rules,
-    ) -> Result<(HeaderName, HeaderValue, Masks), HttpError> {
+        method: &reqwest::Method,
+        url: &reqwest::Url,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(Vec<(HeaderName, HeaderValue)>, Masks), HttpError> {
         match auth {
             Auth::Bearer { secret } => {
                 self.check_secret(secret, host)?;
                 let value = self.secret(secret).await?;
                 let header = sensitive(format!("Bearer {}", value.expose()), secret)?;
                 let masks = Masks::of(&header, &[&value]);
-                Ok((AUTHORIZATION, header, masks))
+                Ok((vec![(AUTHORIZATION, header)], masks))
             }
             Auth::Basic {
                 user_secret,
@@ -253,7 +320,7 @@ impl HostServices {
                 let pair = format!("{}:{}", user.expose(), password.expose());
                 let header = sensitive(format!("Basic {}", STANDARD.encode(pair)), user_secret)?;
                 let masks = Masks::of(&header, &[&user, &password]);
-                Ok((AUTHORIZATION, header, masks))
+                Ok((vec![(AUTHORIZATION, header)], masks))
             }
             Auth::Header { name, secret } => {
                 let name = http::auth_header_name(name, rules)?;
@@ -261,12 +328,149 @@ impl HostServices {
                 let value = self.secret(secret).await?;
                 let header = sensitive(value.expose().to_string(), secret)?;
                 let masks = Masks::of(&header, &[&value]);
-                Ok((name, header, masks))
+                Ok((vec![(name, header)], masks))
+            }
+            Auth::Headers { headers: specs } => self.credential_headers(specs, host, rules).await,
+            Auth::AwsSigV4 {
+                access_key_secret,
+                secret_key_secret,
+                session_token_secret,
+                region,
+                service,
+            } => {
+                self.credential_sigv4(
+                    access_key_secret,
+                    secret_key_secret,
+                    session_token_secret.as_deref(),
+                    region,
+                    service,
+                    host,
+                    method,
+                    url,
+                    headers,
+                    body,
+                )
+                .await
             }
             _ => Err(HttpError::Denied {
                 reason: "unsupported authentication method".into(),
             }),
         }
+    }
+
+    async fn credential_headers(
+        &self,
+        specs: &[smithagents_plugin_protocol::HeaderAuth],
+        host: Option<&str>,
+        rules: Rules,
+    ) -> Result<(Vec<(HeaderName, HeaderValue)>, Masks), HttpError> {
+        if specs.is_empty() || specs.len() > MAX_HEADER_AUTH {
+            return Err(denied(format!(
+                "Auth::Headers requires 1 to {MAX_HEADER_AUTH} headers"
+            )));
+        }
+        let mut names = Vec::with_capacity(specs.len());
+        let mut seen = HashSet::with_capacity(specs.len());
+        for spec in specs {
+            let name = http::auth_header_name(&spec.name, rules)?;
+            if !seen.insert(name.clone()) {
+                return Err(denied(format!("duplicate auth header {name}")));
+            }
+            self.check_secret(&spec.secret, host)?;
+            names.push((name, spec.secret.as_str()));
+        }
+        let mut pairs = Vec::with_capacity(names.len());
+        let mut resolved_secrets = Vec::with_capacity(names.len());
+        for (name, key) in names {
+            let secret = self.secret(key).await?;
+            let value = sensitive(secret.expose().to_string(), key)?;
+            pairs.push((name, value));
+            resolved_secrets.push(secret);
+        }
+        let masks = Masks::sorted(
+            pairs
+                .iter()
+                .flat_map(|(_, value)| {
+                    let whole = value.as_bytes();
+                    let after_scheme = whole
+                        .iter()
+                        .position(|b| *b == b' ')
+                        .map(|blank| &whole[blank + 1..])
+                        .filter(|part| part.len() >= MIN_MASKED_BYTES);
+                    std::iter::once(whole).chain(after_scheme)
+                })
+                .chain(
+                    resolved_secrets
+                        .iter()
+                        .map(|s| s.expose().as_bytes())
+                        .filter(|s| s.len() >= MIN_MASKED_BYTES),
+                ),
+        );
+        Ok((pairs, masks))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn credential_sigv4(
+        &self,
+        access_key_secret: &str,
+        secret_key_secret: &str,
+        session_token_secret: Option<&str>,
+        region: &str,
+        service: &str,
+        host: Option<&str>,
+        method: &reqwest::Method,
+        url: &reqwest::Url,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(Vec<(HeaderName, HeaderValue)>, Masks), HttpError> {
+        validate_sigv4_scope(region, service)?;
+        self.check_secret(access_key_secret, host)?;
+        self.check_secret(secret_key_secret, host)?;
+        if let Some(tok) = session_token_secret {
+            self.check_secret(tok, host)?;
+        }
+        let access_key = self.secret(access_key_secret).await?;
+        let secret_key = self.secret(secret_key_secret).await?;
+        let session_token = match session_token_secret {
+            Some(tok) => Some(self.secret(tok).await?),
+            None => None,
+        };
+        let (signed_headers, signature) = sign_aws_sigv4(
+            method,
+            url,
+            headers,
+            body,
+            access_key.expose(),
+            secret_key.expose(),
+            session_token.as_ref().map(Secret::expose),
+            region,
+            service,
+            chrono::Utc::now(),
+        )?;
+        let mut mask_slices: Vec<&[u8]> = vec![
+            signature.as_bytes(),
+            access_key.expose().as_bytes(),
+            secret_key.expose().as_bytes(),
+        ];
+        if let Some(tok) = &session_token {
+            mask_slices.push(tok.expose().as_bytes());
+        }
+        let auth_val = signed_headers
+            .iter()
+            .find(|(n, _)| *n == AUTHORIZATION)
+            .map(|(_, v)| v.as_bytes());
+        let tok_val = signed_headers
+            .iter()
+            .find(|(n, _)| n.as_str() == "x-amz-security-token")
+            .map(|(_, v)| v.as_bytes());
+        let masks = Masks::sorted(
+            auth_val.into_iter().chain(tok_val).chain(
+                mask_slices
+                    .into_iter()
+                    .filter(|part| part.len() >= MIN_MASKED_BYTES),
+            ),
+        );
+        Ok((signed_headers, masks))
     }
 
     /// Every check the daemon's send ([`SendHandle::http`]) makes of a
@@ -290,9 +494,29 @@ impl HostServices {
     /// Every check of `req` by `rules` but the budget, in the order a
     /// request is checked; no secret is resolved.
     fn check(&self, req: &HttpRequest, rules: Rules) -> Result<Checked, HttpError> {
-        let target = http::check_url(&req.url, &self.hosts, &self.policy)?;
-        let method = http::check_method(rules, req.method)?;
+        let hosts = self.hosts.load();
+        let target = http::check_url(
+            &req.url,
+            |host| {
+                hosts.declared.iter().any(|p| host_matches(p, host))
+                    || hosts
+                        .from_settings
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(host))
+            },
+            self.allow_public_get,
+            req.method,
+            req.auth.is_some(),
+            &self.policy,
+        )?;
         let headers = http::plugin_headers(&req.headers, rules)?;
+        let sync_post_allowed =
+            if rules == Rules::Call(CallPurpose::Sync) && req.method == HttpMethod::Post {
+                self.sync_post_matches(&target, &req.url, &headers)?
+            } else {
+                false
+            };
+        let method = http::check_method(rules, req.method, sync_post_allowed)?;
         // An empty body is no body.
         if let Some(body) = req.body.as_ref().filter(|b| !b.is_empty()) {
             if body.len() > self.policy.max_request_bytes {
@@ -303,6 +527,7 @@ impl HostServices {
             }
             match rules {
                 Rules::Send => {}
+                Rules::Call(CallPurpose::Sync) if method == reqwest::Method::POST => {}
                 Rules::Call(CallPurpose::Sync) => {
                     return Err(denied("a sync may not send a request body"));
                 }
@@ -316,10 +541,12 @@ impl HostServices {
         }
         if let Some(auth) = &req.auth {
             let fills = self.check_auth(auth, target.host.as_deref(), rules)?;
-            if headers.contains_key(&fills) {
-                return Err(denied(format!(
-                    "a request may not set the {fills} header that its credential fills"
-                )));
+            for name in &fills {
+                if headers.contains_key(name) {
+                    return Err(denied(format!(
+                        "a request may not set the {name} header that its credential fills"
+                    )));
+                }
             }
         }
         Ok(Checked {
@@ -329,18 +556,56 @@ impl HostServices {
         })
     }
 
+    fn sync_post_matches(
+        &self,
+        target: &http::Target,
+        raw_url: &str,
+        headers: &HeaderMap,
+    ) -> Result<bool, HttpError> {
+        if self.sync_post.is_empty() || target.is_public_get {
+            return Ok(false);
+        }
+        if raw_url_has_traversal(raw_url) {
+            return Err(denied(
+                "sync POST URL contains disallowed path traversal or escaped separators",
+            ));
+        }
+        let path = target.url.path();
+        let x_amz_targets: Vec<&HeaderValue> = headers.get_all("x-amz-target").iter().collect();
+        for sp in &self.sync_post {
+            let host_ok = target
+                .host
+                .as_deref()
+                .is_none_or(|h| host_matches(&sp.host, h));
+            if !host_ok || !path_has_prefix(path, &sp.path_prefix) {
+                continue;
+            }
+            if sp.allowed_targets.is_empty() {
+                return Ok(true);
+            }
+            if x_amz_targets.len() == 1 {
+                if let Ok(val) = x_amz_targets[0].to_str() {
+                    if sp.allowed_targets.iter().any(|allowed| allowed == val) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The checks of `auth` that come before any secret is resolved: the
-    /// header it fills, which is the answer, and each secret it names.
+    /// headers it fills, and each secret it names.
     fn check_auth(
         &self,
         auth: &Auth,
         host: Option<&str>,
         rules: Rules,
-    ) -> Result<HeaderName, HttpError> {
+    ) -> Result<Vec<HeaderName>, HttpError> {
         match auth {
             Auth::Bearer { secret } => {
                 self.check_secret(secret, host)?;
-                Ok(AUTHORIZATION)
+                Ok(vec![AUTHORIZATION])
             }
             Auth::Basic {
                 user_secret,
@@ -348,12 +613,52 @@ impl HostServices {
             } => {
                 self.check_secret(user_secret, host)?;
                 self.check_secret(password_secret, host)?;
-                Ok(AUTHORIZATION)
+                Ok(vec![AUTHORIZATION])
             }
             Auth::Header { name, secret } => {
                 let name = http::auth_header_name(name, rules)?;
                 self.check_secret(secret, host)?;
-                Ok(name)
+                Ok(vec![name])
+            }
+            Auth::Headers { headers: specs } => {
+                if specs.is_empty() || specs.len() > MAX_HEADER_AUTH {
+                    return Err(denied(format!(
+                        "Auth::Headers requires 1 to {MAX_HEADER_AUTH} headers"
+                    )));
+                }
+                let mut out = Vec::with_capacity(specs.len());
+                let mut seen = HashSet::with_capacity(specs.len());
+                for spec in specs {
+                    let name = http::auth_header_name(&spec.name, rules)?;
+                    if !seen.insert(name.clone()) {
+                        return Err(denied(format!("duplicate auth header {name}")));
+                    }
+                    self.check_secret(&spec.secret, host)?;
+                    out.push(name);
+                }
+                Ok(out)
+            }
+            Auth::AwsSigV4 {
+                access_key_secret,
+                secret_key_secret,
+                session_token_secret,
+                region,
+                service,
+            } => {
+                validate_sigv4_scope(region, service)?;
+                self.check_secret(access_key_secret, host)?;
+                self.check_secret(secret_key_secret, host)?;
+                if let Some(tok) = session_token_secret {
+                    self.check_secret(tok, host)?;
+                }
+                let mut fills = vec![AUTHORIZATION, HeaderName::from_static("x-amz-date")];
+                if session_token_secret.is_some() {
+                    fills.push(HeaderName::from_static("x-amz-security-token"));
+                }
+                if service == "s3" {
+                    fills.push(HeaderName::from_static("x-amz-content-sha256"));
+                }
+                Ok(fills)
             }
             _ => Err(HttpError::Denied {
                 reason: "unsupported authentication method".into(),
@@ -366,7 +671,8 @@ impl fmt::Debug for HostServices {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostServices")
             .field("plugin", &self.plugin)
-            .field("hosts", &self.hosts)
+            .field("hosts", &self.hosts.load())
+            .field("allow_public_get", &self.allow_public_get)
             .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
@@ -511,7 +817,7 @@ pub struct CallCancel(tokio::sync::watch::Sender<bool>);
 impl CallCancel {
     /// Signals cancellation to any in-flight `Call::http` await and future calls.
     pub fn cancel(&self) {
-        let _ = self.0.send(true);
+        self.0.send_replace(true);
     }
 
     /// Whether cancellation has been signalled.
@@ -596,17 +902,28 @@ impl Call {
         let mut masks = Masks::default();
         if let Some(auth) = &req.auth {
             let host = target.host.as_deref();
-            let (name, value, added) = tokio::select! {
+            let body_bytes = body.as_deref().unwrap_or(&[]);
+            let (added_headers, added_masks) = tokio::select! {
                 biased;
                 () = wait_cancelled(&mut cancel_rx) => {
                     return Err(HttpError::Transport {
                         message: CALL_CANCELLED.into(),
                     });
                 }
-                res = services.credential(auth, host, self.rules) => res?,
+                res = services.credential(
+                    auth,
+                    host,
+                    self.rules,
+                    &method,
+                    &target.url,
+                    &headers,
+                    body_bytes,
+                ) => res?,
             };
-            headers.insert(name, value);
-            masks = added;
+            for (name, value) in added_headers {
+                headers.insert(name, value);
+            }
+            masks = added_masks;
         }
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let answer = tokio::select! {
@@ -626,6 +943,33 @@ impl Call {
         } else {
             Ok(within_read_bound(answer, policy.max_response_bytes))
         }
+    }
+
+    async fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        if self.is_cancelled() {
+            return reqs
+                .into_iter()
+                .map(|_| {
+                    Err(HttpError::Transport {
+                        message: CALL_CANCELLED.into(),
+                    })
+                })
+                .collect();
+        }
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        if reqs.len() > MAX_BATCH_REQUESTS {
+            let msg = format!(
+                "batch has {} requests, max {MAX_BATCH_REQUESTS}",
+                reqs.len()
+            );
+            return reqs.into_iter().map(|_| Err(denied(msg.clone()))).collect();
+        }
+        stream::iter(reqs.into_iter().map(|req| self.http(req)))
+            .buffered(MAX_BATCH_CONCURRENCY)
+            .collect()
+            .await
     }
 }
 
@@ -731,7 +1075,7 @@ impl CallHandle {
 
     /// Cancels this call, aborting any in-flight `http` await and refusing future ones.
     pub fn cancel(&self) {
-        let _ = self.0.cancel_tx.send(true);
+        self.0.cancel_tx.send_replace(true);
     }
 
     /// Whether this call has been cancelled.
@@ -767,6 +1111,13 @@ impl CallHandle {
     ///   plugin.
     pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.0.http(req).await
+    }
+
+    /// Sends up to [`MAX_BATCH_REQUESTS`] requests concurrently (max 8 in flight),
+    /// sharing this call's request budget and cancellation handle, and returns
+    /// answers in the input order.
+    pub async fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        self.0.http_batch(reqs).await
     }
 
     /// Logs a plugin message as a tracing event carrying the plugin id. Control
@@ -827,6 +1178,291 @@ fn log_text(message: &str, max: usize) -> String {
         out.push_str(&piece);
     }
     out
+}
+
+fn parse_setting_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let url = reqwest::Url::parse(trimmed).ok()?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port_or_known_default() != Some(443)
+        {
+            return None;
+        }
+        let domain = url.domain()?;
+        let host = normalise_host(domain).ok()?;
+        (!http::is_ip_host(&host)).then_some(host)
+    } else {
+        let host = normalise_host(trimmed).ok()?;
+        (!http::is_ip_host(&host)).then_some(host)
+    }
+}
+
+fn raw_url_has_traversal(raw_url: &str) -> bool {
+    let after_scheme = raw_url.split_once("://").map_or(raw_url, |(_, rest)| rest);
+    let raw_path = after_scheme
+        .find('/')
+        .map_or("", |idx| &after_scheme[idx..])
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let lower = raw_path.to_ascii_lowercase();
+    lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains('\\')
+}
+
+fn path_has_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || (prefix.ends_with('/') && path.starts_with(prefix))
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn validate_sigv4_scope(region: &str, service: &str) -> Result<(), HttpError> {
+    let valid_part = |s: &str| {
+        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !valid_part(region) {
+        return Err(denied("invalid AWS SigV4 region"));
+    }
+    if !valid_part(service) {
+        return Err(denied("invalid AWS SigV4 service"));
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| denied("invalid AWS SigV4 HMAC key"))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn uri_encode(input: &str, keep_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/');
+        if unreserved {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn uri_encode_bytes(bytes: &[u8], keep_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/');
+        if unreserved {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+fn canonical_query_string(url: &reqwest::Url) -> String {
+    let Some(query) = url.query() else {
+        return String::new();
+    };
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            let dk = uri_encode_bytes(&percent_decode_bytes(k), false);
+            let dv = uri_encode_bytes(&percent_decode_bytes(v), false);
+            (dk, dv)
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn collapse_header_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_space = false;
+    for ch in raw.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(ch);
+            in_space = false;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_aws_sigv4(
+    method: &reqwest::Method,
+    url: &reqwest::Url,
+    headers: &HeaderMap,
+    body: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    region: &str,
+    service: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(Vec<(HeaderName, HeaderValue)>, String), HttpError> {
+    if access_key.is_empty() || secret_key.is_empty() {
+        return Err(denied("AWS SigV4 credentials must not be empty"));
+    }
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = hex_lower(&Sha256::digest(body));
+
+    let mut added = Vec::new();
+    let amz_date_val =
+        HeaderValue::from_str(&amz_date).map_err(|_| denied("invalid AWS SigV4 date header"))?;
+    added.push((HeaderName::from_static("x-amz-date"), amz_date_val));
+    if let Some(tok) = session_token {
+        let tok_val = sensitive(tok.to_string(), "session_token")?;
+        added.push((HeaderName::from_static("x-amz-security-token"), tok_val));
+    }
+    if service == "s3" {
+        let hash_val = HeaderValue::from_str(&payload_hash)
+            .map_err(|_| denied("invalid AWS SigV4 payload hash header"))?;
+        added.push((HeaderName::from_static("x-amz-content-sha256"), hash_val));
+    }
+
+    let host_val = match (url.host_str(), url.port()) {
+        (Some(h), Some(p)) => format!("{h}:{p}"),
+        (Some(h), None) => h.to_string(),
+        _ => return Err(denied("the URL has no host")),
+    };
+
+    let mut canon_headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    canon_headers.insert("host".to_string(), vec![host_val]);
+    for (name, value) in headers {
+        let val = value
+            .to_str()
+            .map_err(|_| denied(format!("non-UTF8 header {name}")))?;
+        canon_headers
+            .entry(name.as_str().to_ascii_lowercase())
+            .or_default()
+            .push(collapse_header_whitespace(val));
+    }
+    for (name, value) in &added {
+        let val = value
+            .to_str()
+            .map_err(|_| denied(format!("invalid header {name}")))?;
+        canon_headers
+            .entry(name.as_str().to_ascii_lowercase())
+            .or_default()
+            .push(collapse_header_whitespace(val));
+    }
+
+    let mut canonical_headers_str = String::new();
+    let mut signed_headers_list = Vec::with_capacity(canon_headers.len());
+    for (name, values) in canon_headers {
+        let _ = writeln!(canonical_headers_str, "{name}:{}", values.join(","));
+        signed_headers_list.push(name);
+    }
+    let signed_headers = signed_headers_list.join(";");
+
+    let canonical_uri = if service == "s3" {
+        uri_encode_bytes(&percent_decode_bytes(url.path()), true)
+    } else {
+        uri_encode(url.path(), true)
+    };
+    let canonical_query = canonical_query_string(url);
+    let canonical_request = format!(
+        "{}\n{canonical_uri}\n{canonical_query}\n{canonical_headers_str}\n{signed_headers}\n{payload_hash}",
+        method.as_str()
+    );
+
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let request_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{request_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    )?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+
+    let auth_header = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    let auth_val = sensitive(auth_header, "aws_sigv4")?;
+    added.push((AUTHORIZATION, auth_val));
+    Ok((added, signature))
 }
 
 #[cfg(test)]
@@ -1118,5 +1754,175 @@ mod tests {
             "expected all 4 concurrent HTTP/2 streams on 1 TCP connection"
         );
         server_task.abort();
+    }
+
+    #[test]
+    fn aws_sigv4_matches_aws_test_vector_get_vanilla_query_order_key() {
+        use chrono::TimeZone;
+
+        // Official AWS SigV4 Test Suite vector: get-vanilla-query-order-key
+        let ts = chrono::Utc
+            .with_ymd_and_hms(2015, 8, 30, 12, 36, 0)
+            .unwrap();
+        let url = reqwest::Url::parse("https://example.amazonaws.com/?Param2=value2&Param1=value1")
+            .unwrap();
+        let (added, sig) = sign_aws_sigv4(
+            &reqwest::Method::GET,
+            &url,
+            &HeaderMap::new(),
+            b"",
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            None,
+            "us-east-1",
+            "service",
+            ts,
+        )
+        .unwrap();
+        let auth = added
+            .iter()
+            .find(|(n, _)| *n == AUTHORIZATION)
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            sig,
+            "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+        );
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+        );
+    }
+
+    #[test]
+    fn wildcard_hosts_hosts_from_settings_and_allow_public_get() {
+        let toml = r#"
+id = "dyn-plug"
+name = "Dynamic"
+version = "0.1.0"
+contract = 3
+host = "wasm"
+entry = "dyn.wasm"
+hosts = ["*.github.com"]
+hosts_from_settings = ["site_url", "extra_hosts"]
+allow_public_get = true
+
+[[secrets]]
+key = "tok"
+label = "Token"
+hosts = ["*.github.com"]
+
+[[settings]]
+key = "site_url"
+label = "Site URL"
+kind = "text"
+
+[[settings]]
+key = "extra_hosts"
+label = "Extra"
+kind = "list"
+"#;
+        let m = Manifest::parse(toml).unwrap();
+        let svc = HostServices::new(
+            &m,
+            Arc::new(crate::StaticSecrets(HashMap::new())),
+            HttpPolicy::default(),
+        )
+        .unwrap();
+
+        // Wildcard matches subdomain with auth, rejects apex & suffix spoofing.
+        assert!(svc
+            .check(
+                &HttpRequest::get("https://api.github.com/user").with_auth(Some(Auth::Bearer {
+                    secret: "tok".into()
+                })),
+                Rules::Call(CallPurpose::Sync)
+            )
+            .is_ok());
+        assert!(matches!(
+            svc.check(
+                &HttpRequest::get("https://github.com/user").with_auth(Some(Auth::Bearer {
+                    secret: "tok".into()
+                })),
+                Rules::Call(CallPurpose::Sync)
+            ),
+            Err(HttpError::Denied { .. })
+        ));
+
+        // allow_public_get permits unauthenticated GET/HEAD to undeclared host,
+        // refuses auth and refuses POST.
+        assert!(svc
+            .check(
+                &HttpRequest::get("https://public.example.org/data"),
+                Rules::Call(CallPurpose::Sync)
+            )
+            .is_ok());
+        assert!(matches!(
+            svc.check(
+                &HttpRequest::get("https://public.example.org/data").with_auth(Some(
+                    Auth::Bearer {
+                        secret: "tok".into()
+                    }
+                )),
+                Rules::Call(CallPurpose::Sync)
+            ),
+            Err(HttpError::Denied { .. })
+        ));
+        assert!(matches!(
+            svc.check(
+                &HttpRequest::post("https://public.example.org/data"),
+                Rules::Send
+            ),
+            Err(HttpError::Denied { .. })
+        ));
+
+        // hosts_from_settings dynamically admits POST (under Send) to configured https/domain hosts,
+        // ignores non-https/IP entries, and replaces previous hosts on reload.
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://tenant1.corp.example/api"),
+                Rules::Send
+            )
+            .is_err());
+        svc.set_hosts_from_settings(&serde_json::json!({
+            "site_url": "https://tenant1.corp.example/base",
+            "extra_hosts": ["extra.corp.example", "http://insecure.example", "127.0.0.1"]
+        }));
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://tenant1.corp.example/api"),
+                Rules::Send
+            )
+            .is_ok());
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://extra.corp.example/api"),
+                Rules::Send
+            )
+            .is_ok());
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://insecure.example/api"),
+                Rules::Send
+            )
+            .is_err());
+        svc.set_hosts_from_settings(&serde_json::json!({
+            "site_url": "https://tenant2.corp.example",
+            "extra_hosts": []
+        }));
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://tenant1.corp.example/api"),
+                Rules::Send
+            )
+            .is_err());
+        assert!(svc
+            .check(
+                &HttpRequest::post("https://tenant2.corp.example/api"),
+                Rules::Send
+            )
+            .is_ok());
     }
 }

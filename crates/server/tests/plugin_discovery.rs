@@ -869,10 +869,10 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
     let older = install_fixture(&installed, "fixture-wasm", "fixture-one");
     let manifest = older.join("plugin.toml");
     let text = fs::read_to_string(&manifest).unwrap();
-    assert!(text.contains("contract = 2\n"), "{text}");
+    assert!(text.contains("contract = 3\n"), "{text}");
     fs::write(
         &manifest,
-        text.replacen("contract = 2\n", "contract = 1\n", 1),
+        text.replacen("contract = 3\n", "contract = 1\n", 1),
     )
     .unwrap();
     let (found, rejected) = discover(None, &installed);
@@ -885,7 +885,7 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
         contracts,
         [
             ("fixture-one".to_string(), 1),
-            ("fixture-wasm".to_string(), 2)
+            ("fixture-wasm".to_string(), 3)
         ]
     );
 

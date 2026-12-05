@@ -414,21 +414,38 @@ fn head(body: &[u8], max: usize) -> &[u8] {
 /// names, never a value.
 fn credential(auth: &Auth) -> Credential {
     let (header, secrets) = match auth {
-        Auth::Bearer { secret } => ("Authorization", vec![secret.clone()]),
+        Auth::Bearer { secret } => ("Authorization".to_owned(), vec![secret.clone()]),
         Auth::Basic {
             user_secret,
             password_secret,
         } => (
-            "Authorization",
+            "Authorization".to_owned(),
             vec![user_secret.clone(), password_secret.clone()],
         ),
-        Auth::Header { name, secret } => (name.as_str(), vec![secret.clone()]),
-        _ => ("", Vec::new()),
+        Auth::Header { name, secret } => (name.clone(), vec![secret.clone()]),
+        Auth::Headers { headers } => (
+            headers
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            headers.iter().map(|h| h.secret.clone()).collect(),
+        ),
+        Auth::AwsSigV4 {
+            access_key_secret,
+            secret_key_secret,
+            session_token_secret,
+            ..
+        } => {
+            let mut secrets = vec![access_key_secret.clone(), secret_key_secret.clone()];
+            if let Some(tok) = session_token_secret {
+                secrets.push(tok.clone());
+            }
+            ("Authorization".to_owned(), secrets)
+        }
+        _ => (String::new(), Vec::new()),
     };
-    Credential {
-        header: header.to_owned(),
-        secrets,
-    }
+    Credential { header, secrets }
 }
 
 /// The method as HTTP writes it.
