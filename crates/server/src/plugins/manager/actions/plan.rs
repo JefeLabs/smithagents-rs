@@ -212,13 +212,9 @@ pub(super) async fn plan_target(
             return Planned::Failed("this plugin has no code for actions".into());
         }
     };
-    let req = ActionRequest {
-        action: decl.id.clone(),
-        resource: resource.map(str::to_owned),
-        target: target.map(item_of),
-        inputs: inputs.clone(),
-        settings: settings.clone(),
-    };
+    let req = ActionRequest::new(decl.id.clone(), inputs.clone(), settings.clone())
+        .with_resource(resource.map(str::to_owned))
+        .with_target(target.map(item_of));
     let call = loaded.services.begin_call(CallPurpose::Plan);
     let e = match rt.plan_action(call, req).await {
         Ok(plan) => return proposal(&loaded.services, plan),
@@ -237,7 +233,7 @@ pub(super) fn failed_call(inner: &Inner, plugin: &Managed, e: &CallError) -> Str
     if matches!(e, CallError::Plugin(PluginError::Auth { .. })) {
         // The service refused the credentials: what was cached is not
         // asked for again.
-        inner.secrets.forget(&plugin.manifest.id);
+        inner.secrets.forget(plugin.manifest.id());
     }
     clean_message(&e.to_string())
 }
@@ -317,21 +313,20 @@ fn credential_within_bound(request: &HttpRequest) -> Result<(), HttpError> {
                 ),
             })
         }
-        Some(Auth::Bearer { .. } | Auth::Basic { .. } | Auth::Header { .. }) | None => Ok(()),
+        Some(Auth::Bearer { .. } | Auth::Basic { .. } | Auth::Header { .. }) | None | Some(_) => {
+            Ok(())
+        }
     }
 }
 
 /// A stored record as the contract's [`Item`], exactly as the store holds
 /// it.
 pub(super) fn item_of(stored: &ResourceItem) -> Item {
-    Item {
-        id: stored.id.clone(),
-        title: stored.title.clone(),
-        url: stored.url.clone(),
-        updated_at: stored.updated_at,
-        version: stored.version.clone(),
-        fields: stored.fields.clone(),
-    }
+    Item::new(stored.id.clone(), stored.title.clone())
+        .with_url(stored.url.clone())
+        .with_updated_at(stored.updated_at)
+        .with_version(stored.version.clone())
+        .with_fields(stored.fields.clone())
 }
 
 /// `request` as a person approving it is shown it: its method, where it
@@ -419,20 +414,38 @@ fn head(body: &[u8], max: usize) -> &[u8] {
 /// names, never a value.
 fn credential(auth: &Auth) -> Credential {
     let (header, secrets) = match auth {
-        Auth::Bearer { secret } => ("Authorization", vec![secret.clone()]),
+        Auth::Bearer { secret } => ("Authorization".to_owned(), vec![secret.clone()]),
         Auth::Basic {
             user_secret,
             password_secret,
         } => (
-            "Authorization",
+            "Authorization".to_owned(),
             vec![user_secret.clone(), password_secret.clone()],
         ),
-        Auth::Header { name, secret } => (name.as_str(), vec![secret.clone()]),
+        Auth::Header { name, secret } => (name.clone(), vec![secret.clone()]),
+        Auth::Headers { headers } => (
+            headers
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            headers.iter().map(|h| h.secret.clone()).collect(),
+        ),
+        Auth::AwsSigV4 {
+            access_key_secret,
+            secret_key_secret,
+            session_token_secret,
+            ..
+        } => {
+            let mut secrets = vec![access_key_secret.clone(), secret_key_secret.clone()];
+            if let Some(tok) = session_token_secret {
+                secrets.push(tok.clone());
+            }
+            ("Authorization".to_owned(), secrets)
+        }
+        _ => (String::new(), Vec::new()),
     };
-    Credential {
-        header: header.to_owned(),
-        secrets,
-    }
+    Credential { header, secrets }
 }
 
 /// The method as HTTP writes it.
@@ -444,6 +457,7 @@ fn method_name(method: HttpMethod) -> &'static str {
         HttpMethod::Put => "PUT",
         HttpMethod::Patch => "PATCH",
         HttpMethod::Delete => "DELETE",
+        _ => "UNKNOWN",
     }
 }
 
@@ -493,13 +507,9 @@ mod tests {
 
     /// A `POST` with one header `X-Note: value` and the plain body "hello".
     fn shown_with_header(value: &str) -> PlannedRequest {
-        let request = HttpRequest {
-            method: HttpMethod::Post,
-            url: "https://fixture.invalid/note".into(),
-            headers: vec![("X-Note".into(), value.into())],
-            body: Some(b"hello".to_vec()),
-            auth: None,
-        };
+        let request = HttpRequest::post("https://fixture.invalid/note")
+            .with_headers(vec![("X-Note".into(), value.into())])
+            .with_body(Some(b"hello".to_vec()));
         let to = PlannedTarget {
             host: "fixture.invalid".into(),
             path: "/note".into(),
@@ -531,15 +541,11 @@ mod tests {
 
     #[test]
     fn a_credential_header_longer_than_its_bound_is_refused() {
-        let with = |name: String| HttpRequest {
-            method: HttpMethod::Post,
-            url: "https://fixture.invalid/note".into(),
-            headers: Vec::new(),
-            body: None,
-            auth: Some(Auth::Header {
+        let with = |name: String| {
+            HttpRequest::post("https://fixture.invalid/note").with_auth(Some(Auth::Header {
                 name,
                 secret: "key".into(),
-            }),
+            }))
         };
         assert!(credential_within_bound(&with("x".repeat(MAX_CREDENTIAL_HEADER_BYTES))).is_ok());
         assert_eq!(

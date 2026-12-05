@@ -46,21 +46,32 @@ pub(crate) fn denied(reason: impl Into<String>) -> HttpError {
     }
 }
 
-/// One plugin's client: no redirects, no proxy, no cookie store, and every
-/// name resolved through [`PublicOnly`].
-pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
+/// One plugin's client builder: no redirects, no proxy, no cookie store,
+/// every name resolved through [`PublicOnly`], and HTTP/2 pooling/keepalive.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(PublicOnly)
         .user_agent(USER_AGENT)
-        .build()
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(false)
+        .pool_idle_timeout(Some(Duration::from_secs(60)))
+}
+
+/// One plugin's client: no redirects, no proxy, no cookie store, and every
+/// name resolved through [`PublicOnly`].
+pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
+    client_builder().build()
 }
 
 /// Whether a URL parser reads `host` as an IP address (or cannot read it as a
 /// name at all), as it does for `0x7f.0x0.0x0.0x1` or `2130706433`.
 pub(crate) fn is_ip_host(host: &str) -> bool {
-    Url::parse(&format!("https://{host}/")).map_or(true, |url| url.domain().is_none())
+    let check = host.strip_prefix("*.").unwrap_or(host);
+    Url::parse(&format!("https://{check}/")).map_or(true, |url| url.domain().is_none())
 }
 
 /// Where a checked request goes.
@@ -68,13 +79,18 @@ pub(crate) struct Target {
     pub(crate) url: Url,
     /// The declared host, or `None` for `http://127.0.0.1` under the loopback exemption.
     pub(crate) host: Option<String>,
+    /// True only when permitted via `allow_public_get` on a host outside `EffectiveHosts`.
+    pub(crate) is_public_get: bool,
 }
 
-/// Checks where a request goes: `https` to a declared host on port 443, or,
-/// under the loopback exemption, `http://127.0.0.1`.
+/// Checks where a request goes: `https` to a declared (or public-get) host on
+/// port 443, or, under the loopback exemption, `http://127.0.0.1`.
 pub(crate) fn check_url(
     raw: &str,
-    hosts: &[String],
+    host_allowed: impl Fn(&str) -> bool,
+    allow_public_get: bool,
+    method: HttpMethod,
+    has_auth: bool,
     policy: &HttpPolicy,
 ) -> Result<Target, HttpError> {
     let url = Url::parse(raw).map_err(|e| denied(format!("invalid URL: {e}")))?;
@@ -85,7 +101,11 @@ pub(crate) fn check_url(
         && url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
     {
-        return Ok(Target { url, host: None });
+        return Ok(Target {
+            url,
+            host: None,
+            is_public_get: false,
+        });
     }
     if url.scheme() != "https" {
         return Err(denied(format!(
@@ -99,22 +119,40 @@ pub(crate) fn check_url(
         (None, Some(_)) => return Err(denied("IP address hosts are not allowed")),
         (None, None) => return Err(denied("the URL has no host")),
     };
-    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-        return Err(denied(format!(
-            "host {host:?} is not declared in the plugin manifest"
-        )));
+    let declared = host_allowed(&host);
+    if !declared {
+        if !allow_public_get {
+            return Err(denied(format!(
+                "host {host:?} is not declared in the plugin manifest"
+            )));
+        }
+        if has_auth {
+            return Err(denied(format!(
+                "host {host:?} is only allowed via allow_public_get without auth"
+            )));
+        }
+        if !matches!(method, HttpMethod::Get | HttpMethod::Head) {
+            return Err(denied(format!(
+                "host {host:?} is only allowed via allow_public_get for GET or HEAD"
+            )));
+        }
     }
     match url.port_or_known_default() {
         Some(443) => Ok(Target {
             url,
             host: Some(host),
+            is_public_get: !declared,
         }),
         Some(port) => Err(denied(format!("port {port} is not allowed; only 443"))),
         None => Err(denied("the URL has no port")),
     }
 }
 
-pub(crate) fn check_method(rules: Rules, method: HttpMethod) -> Result<Method, HttpError> {
+pub(crate) fn check_method(
+    rules: Rules,
+    method: HttpMethod,
+    sync_post_allowed: bool,
+) -> Result<Method, HttpError> {
     let method = match method {
         HttpMethod::Get => Method::GET,
         HttpMethod::Head => Method::HEAD,
@@ -122,11 +160,13 @@ pub(crate) fn check_method(rules: Rules, method: HttpMethod) -> Result<Method, H
         HttpMethod::Put => Method::PUT,
         HttpMethod::Patch => Method::PATCH,
         HttpMethod::Delete => Method::DELETE,
+        _ => return Err(denied("unsupported HTTP method")),
     };
     match rules {
         Rules::Call(CallPurpose::Sync) if method == Method::GET || method == Method::HEAD => {
             Ok(method)
         }
+        Rules::Call(CallPurpose::Sync) if method == Method::POST && sync_post_allowed => Ok(method),
         Rules::Call(CallPurpose::Sync) => Err(denied(format!(
             "{method} is not allowed during a sync; only GET and HEAD"
         ))),
@@ -184,9 +224,9 @@ fn dashed(name: &HeaderName) -> String {
     name.as_str().replace('_', "-")
 }
 
-/// `Accept-Encoding`, in either spelling ([`dashed`]): the daemon's send
-/// sets it itself (`identity`), so that an answer comes back as its masks
-/// can read it.
+/// `Accept-Encoding`, in either spelling ([`dashed`]): the host always sets
+/// it itself (`identity`), so that every answer comes back unencoded and its
+/// masks can read it.
 fn accept_encoding(name: &HeaderName) -> bool {
     dashed(name) == "accept-encoding"
 }
@@ -194,13 +234,10 @@ fn accept_encoding(name: &HeaderName) -> bool {
 /// The headers no request checked by `rules` may carry, as a plugin's
 /// header or as the one `auth` fills: a method override in every call,
 /// since it would make the method checked or shown not the one done; in
-/// the daemon's send, a path override too; and in every request of an
-/// action ([`Rules::of_an_action`]: the send, and a plan's and a
-/// completion's own reads), an `Accept-Encoding`, which the host sets.
+/// the daemon's send, a path override too; and in every request, an
+/// `Accept-Encoding`, which the host sets.
 fn overrides(name: &HeaderName, rules: Rules) -> bool {
-    method_override(name)
-        || (rules == Rules::Send && path_override(name))
-        || (rules.of_an_action() && accept_encoding(name))
+    method_override(name) || (rules == Rules::Send && path_override(name)) || accept_encoding(name)
 }
 
 /// Headers a plugin may not set itself: credentials (`Authorization`,
@@ -275,11 +312,7 @@ pub(crate) async fn send(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        Ok(HttpResponse::new(status, headers, body))
     };
     tokio::time::timeout(policy.timeout, exchange)
         .await

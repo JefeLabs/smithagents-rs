@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use smithagents_plugin_github::GitHub;
-use smithagents_plugin_protocol::{
+use smithagents_plugin_sdk::{
     Auth, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError,
     SyncPage, SyncRequest,
 };
@@ -43,14 +43,11 @@ impl Scripted {
 
     /// Exactly the headers given, no more.
     pub fn on_raw(self, url: &str, status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> Self {
-        let resp = HttpResponse {
-            status,
-            headers: headers
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            body,
-        };
+        let headers = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let resp = HttpResponse::new(status, headers, body);
         self.routes.lock().unwrap().insert(url.to_string(), resp);
         self
     }
@@ -100,11 +97,7 @@ pub fn settings(repos: &[&str]) -> Value {
 }
 
 pub fn request(resource: &str, cursor: Option<&str>, settings: Value) -> SyncRequest {
-    SyncRequest {
-        resource: resource.into(),
-        cursor: cursor.map(str::to_string),
-        settings,
-    }
+    SyncRequest::new(resource, cursor.map(str::to_string), settings)
 }
 
 /// Run one sync call and check the page against the contract.

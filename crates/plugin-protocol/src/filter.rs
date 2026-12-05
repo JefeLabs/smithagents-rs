@@ -39,6 +39,7 @@ const UPDATED_AT: &str = "updated_at";
 /// A length of time as a filter writes it: `^[1-9][0-9]{0,3}(m|h|d|w)$`, in
 /// minutes, hours, days or weeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Span {
     /// A `u64`: the longest span, `9999w`, is more seconds than a `u32`
     /// holds.
@@ -46,6 +47,11 @@ pub struct Span {
 }
 
 impl Span {
+    /// Constructs a [`Span`] from `secs` seconds.
+    pub fn from_secs(secs: u64) -> Self {
+        Self { secs }
+    }
+
     /// `None` for text not of that form.
     pub fn parse(text: &str) -> Option<Span> {
         let (unit, digits) = text.as_bytes().split_last()?;

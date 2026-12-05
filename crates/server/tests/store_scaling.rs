@@ -403,13 +403,10 @@ async fn batched_apply_page_equivalence_and_throughput() {
     // Seed parent repositories and child branches so parent-delete cascades and
     // restart_listings are exercised alongside the 500-item issue page.
     let repos: Vec<PluginItem> = (0..10)
-        .map(|n| PluginItem {
-            id: format!("r{n}"),
-            title: format!("Repo {n}"),
-            url: None,
-            updated_at: Some(at),
-            version: Some("1".into()),
-            fields: json!({}),
+        .map(|n| {
+            PluginItem::new(format!("r{n}"), format!("Repo {n}"))
+                .with_updated_at(Some(at))
+                .with_version(Some("1".into()))
         })
         .collect();
     store
@@ -417,13 +414,9 @@ async fn batched_apply_page_equivalence_and_throughput() {
             "p",
             "repository",
             "run0",
-            &SyncPage {
-                upserts: repos,
-                deletes: vec![],
-                next_cursor: None,
-                done: true,
-                snapshot_complete: true,
-            },
+            &SyncPage::new(repos)
+                .with_done(true)
+                .with_snapshot_complete(true),
             at,
             Some("run0"),
             true,
@@ -434,18 +427,17 @@ async fn batched_apply_page_equivalence_and_throughput() {
 
     // 500-item page of issues (with 4 indexed fields each -> ~2000 value rows).
     let initial_items: Vec<PluginItem> = (0..500)
-        .map(|n| PluginItem {
-            id: format!("item-{n:03}"),
-            title: format!("Issue {n:03}"),
-            url: Some(format!("https://example.invalid/issues/{n}")),
-            updated_at: Some(at + TimeDelta::seconds(n)),
-            version: Some("1".into()),
-            fields: json!({
-                "status": if n % 2 == 0 { "open" } else { "closed" },
-                "labels": ["bug", "ui"],
-                "comments": n,
-                "repository": format!("r{}", n % 10),
-            }),
+        .map(|n| {
+            PluginItem::new(format!("item-{n:03}"), format!("Issue {n:03}"))
+                .with_url(Some(format!("https://example.invalid/issues/{n}")))
+                .with_updated_at(Some(at + TimeDelta::seconds(n)))
+                .with_version(Some("1".into()))
+                .with_fields(json!({
+                    "status": if n % 2 == 0 { "open" } else { "closed" },
+                    "labels": ["bug", "ui"],
+                    "comments": n,
+                    "repository": format!("r{}", n % 10),
+                }))
         })
         .collect();
 
@@ -455,13 +447,7 @@ async fn batched_apply_page_equivalence_and_throughput() {
             "p",
             "issue",
             "run1",
-            &SyncPage {
-                upserts: initial_items.clone(),
-                deletes: vec![],
-                next_cursor: Some("c1".into()),
-                done: false,
-                snapshot_complete: false,
-            },
+            &SyncPage::new(initial_items.clone()).with_next_cursor(Some("c1".into())),
             at,
             Some("l1"),
             true,
@@ -504,13 +490,9 @@ async fn batched_apply_page_equivalence_and_throughput() {
             "p",
             "issue",
             "run2",
-            &SyncPage {
-                upserts: mixed_upserts,
-                deletes: vec!["item-010".into(), "item-999".into()],
-                next_cursor: Some("c2".into()),
-                done: false,
-                snapshot_complete: false,
-            },
+            &SyncPage::new(mixed_upserts)
+                .with_deletes(vec!["item-010".into(), "item-999".into()])
+                .with_next_cursor(Some("c2".into())),
             at + TimeDelta::seconds(10),
             Some("l1"),
             true,
@@ -561,13 +543,10 @@ async fn batched_apply_page_equivalence_and_throughput() {
             "p",
             "repository",
             "run3",
-            &SyncPage {
-                upserts: vec![],
-                deletes: vec!["r0".into()],
-                next_cursor: None,
-                done: true,
-                snapshot_complete: true,
-            },
+            &SyncPage::new(vec![])
+                .with_deletes(vec!["r0".into()])
+                .with_done(true)
+                .with_snapshot_complete(true),
             at + TimeDelta::seconds(30),
             None,
             false,

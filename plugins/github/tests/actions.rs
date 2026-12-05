@@ -21,20 +21,15 @@ const NO_REPOSITORY: &str = "this record names no repository or number";
 /// A record of `resource` as the daemon stores it: its `repository` and
 /// `number` as the plugin's sync writes them.
 fn record(resource: &str, repository: Value, number: Value) -> Item {
-    Item {
-        id: "github.com/octo-org/widgets#7".into(),
-        title: "Widget does not spin".into(),
-        url: Some("https://github.com/octo-org/widgets/issues/7".into()),
-        updated_at: None,
-        version: None,
-        fields: json!({
+    Item::new("github.com/octo-org/widgets#7", "Widget does not spin")
+        .with_fields(json!({
             "repository": repository,
             "number": number,
             "reference": "#7",
             "status": "open",
             "body": format!("a {resource}"),
-        }),
-    }
+        }))
+        .with_url(Some("https://github.com/octo-org/widgets/issues/7".into()))
 }
 
 /// Issue or pull request `n` of `octo-org/widgets`.
@@ -43,13 +38,9 @@ fn numbered(resource: &str, n: u64) -> Item {
 }
 
 fn action(name: &str, resource: &str, target: Item, inputs: Value) -> ActionRequest {
-    ActionRequest {
-        action: name.into(),
-        resource: Some(resource.into()),
-        target: Some(target),
-        inputs,
-        settings: settings(&["octo-org/widgets"]),
-    }
+    ActionRequest::new(name, inputs, settings(&["octo-org/widgets"]))
+        .with_resource(Some(resource.into()))
+        .with_target(Some(target))
 }
 
 /// `comment` on record `n` of `resource`, saying `body`.
@@ -124,9 +115,12 @@ fn refused(message: &str) -> PluginError {
 #[test]
 fn the_manifest_declares_the_two_actions_under_contract_2() {
     let m = Manifest::parse(include_str!("../plugin.toml")).unwrap();
-    assert_eq!(m.contract, 2);
+    assert_eq!(m.contract(), 2);
     assert_eq!(
-        m.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        m.actions()
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>(),
         ["comment", "set_state"]
     );
     let comment = m.action("comment").unwrap();
@@ -533,11 +527,11 @@ fn completed(req: ActionRequest, status: u16, body: &[u8]) -> Result<ActionOutco
         "set_state" => plan_of(json!({"state": "open"}), "completed").unwrap(),
         _ => GitHub.plan_action(&Scripted::new(), req.clone()).unwrap(),
     };
-    let answer = HttpResponse {
+    let answer = HttpResponse::new(
         status,
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: body.to_vec(),
-    };
+        vec![("Content-Type".into(), "application/json".into())],
+        body.to_vec(),
+    );
     // Completing reads nothing: `Scripted` knows no address.
     GitHub.complete_action(&Scripted::new(), req, plan, vec![answer])
 }
@@ -558,11 +552,9 @@ fn githubs_answer_becomes_the_outcome_or_the_reason() {
             201,
             &json!({"id": 1, "html_url": link, "body": "Looks right."})
         ),
-        Ok(ActionOutcome {
-            message: "Commented on #7".into(),
-            url: Some(link.into()),
-            sync: vec!["issue".into()],
-        })
+        Ok(ActionOutcome::new("Commented on #7")
+            .with_url(Some(link.into()))
+            .with_sync(vec!["issue".into()]))
     );
     // On a pull request, its own resource is synced.
     let on_pull = completed(
@@ -590,11 +582,9 @@ fn githubs_answer_becomes_the_outcome_or_the_reason() {
     ] {
         assert_eq!(
             completed(set_state_of(7, state), 200, &issue),
-            Ok(ActionOutcome {
-                message: message.into(),
-                url: Some("https://github.com/octo-org/widgets/issues/7".into()),
-                sync: vec!["issue".into()],
-            })
+            Ok(ActionOutcome::new(message)
+                .with_url(Some("https://github.com/octo-org/widgets/issues/7".into()))
+                .with_sync(vec!["issue".into()]))
         );
     }
 
@@ -640,30 +630,27 @@ fn any_other_2xx_is_an_accepted_request_not_a_failure() {
     for status in [202, 203, 204, 205, 206, 299] {
         assert_eq!(
             comment_answered(status, &json!({"html_url": link, "message": "Queued"})),
-            Ok(ActionOutcome {
-                message: format!("GitHub accepted the request for #7 (status {status})"),
-                url: None,
-                sync: vec!["issue".into()],
-            }),
+            Ok(ActionOutcome::new(format!(
+                "GitHub accepted the request for #7 (status {status})"
+            ))
+            .with_sync(vec!["issue".into()])),
             "{status}"
         );
     }
     assert_eq!(
         completed(set_state_of(7, "completed"), 202, b""),
-        Ok(ActionOutcome {
-            message: "GitHub accepted the request for #7 (status 202)".into(),
-            url: None,
-            sync: vec!["issue".into()],
-        })
+        Ok(
+            ActionOutcome::new("GitHub accepted the request for #7 (status 202)")
+                .with_sync(vec!["issue".into()])
+        )
     );
     let on_pull = completed(comment_on("pull_request", 8, "Looks right."), 204, b"");
     assert_eq!(
         on_pull,
-        Ok(ActionOutcome {
-            message: "GitHub accepted the request for #8 (status 204)".into(),
-            url: None,
-            sync: vec!["pull_request".into()],
-        })
+        Ok(
+            ActionOutcome::new("GitHub accepted the request for #8 (status 204)")
+                .with_sync(vec!["pull_request".into()])
+        )
     );
 }
 

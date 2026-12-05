@@ -45,3 +45,55 @@ world plugin-v2 {
   export plan-action: func(req: action-request) -> result<action-plan, action-error>;
   export complete-action: func(req: action-request, plan: action-plan, responses: list<http-response>) -> result<action-outcome, action-error>;
 }
+
+interface types-v3 {
+  use types.{http-method, http-response, http-error};
+  record header-auth { name: string, secret: string }
+  record aws-sigv4-auth {
+    access-key-secret: string,
+    secret-key-secret: string,
+    session-token-secret: option<string>,
+    region: string,
+    service: string,
+  }
+  variant auth-v3 {
+    bearer(string),
+    basic(tuple<string, string>),
+    header(tuple<string, string>),
+    headers(list<header-auth>),
+    aws-sigv4(aws-sigv4-auth),
+  }
+  record http-request-v3 {
+    method: http-method,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: option<list<u8>>,
+    auth: option<auth-v3>,
+  }
+}
+
+interface host-v3 {
+  use types.{http-response, http-error, log-level};
+  use types-v3.{http-request-v3 as request};
+  http-request: func(req: request) -> result<http-response, http-error>;
+  http-batch: func(reqs: list<request>) -> list<result<http-response, http-error>>;
+  log: func(level: log-level, message: string);
+}
+
+interface actions-v3 {
+  use types.{item, http-response};
+  use types-v3.{http-request-v3};
+  record action-request-v3 { action: string, %resource: option<string>, target: option<item>, inputs: string, settings: string }
+  record action-plan-v3 { summary: string, details: list<string>, requests: list<http-request-v3>, source-version: option<string> }
+  record action-outcome-v3 { message: string, url: option<string>, sync: list<string> }
+  variant action-error-v3 { auth(string), rate-limited(tuple<u32, string>), settings(string), http(string), other(string), refused(string), conflict(string) }
+}
+
+world plugin-v3 {
+  import host-v3;
+  use types.{sync-request, sync-page, plugin-error, http-response};
+  use actions-v3.{action-request-v3, action-plan-v3, action-outcome-v3, action-error-v3};
+  export sync: func(req: sync-request) -> result<sync-page, plugin-error>;
+  export plan-action: func(req: action-request-v3) -> result<action-plan-v3, action-error-v3>;
+  export complete-action: func(req: action-request-v3, plan: action-plan-v3, responses: list<http-response>) -> result<action-outcome-v3, action-error-v3>;
+}

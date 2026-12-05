@@ -12,8 +12,8 @@ use smithagents_plugin_host::{
     CallError, CallPurpose, LinkedRuntime, PluginRuntime, MAX_ABANDONED,
 };
 use smithagents_plugin_protocol::{
-    ActionPlan, ActionRequest, HostApi, HostMode, HttpMethod, HttpRequest, Plugin, PluginError,
-    SyncPage, SyncRequest, NO_ACTIONS,
+    ActionPlan, ActionRequest, HostApi, HostMode, HttpRequest, Plugin, PluginError, SyncPage,
+    SyncRequest, NO_ACTIONS,
 };
 
 use common::{fixture_services, TestServer};
@@ -39,11 +39,7 @@ fn the_linked_runtime_reports_in_process_mode() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_string_ms_setting_is_accepted() {
     let services = fixture_services();
-    let req = SyncRequest {
-        resource: "sleep".into(),
-        cursor: None,
-        settings: json!({ "ms": "1" }),
-    };
+    let req = SyncRequest::new("sleep", None, json!({ "ms": "1" }));
     let page = runtime()
         .sync(services.begin_call(CallPurpose::Sync), req)
         .await
@@ -61,13 +57,7 @@ struct Contract1Only;
 
 impl Plugin for Contract1Only {
     fn sync(&self, _host: &dyn HostApi, _req: SyncRequest) -> Result<SyncPage, PluginError> {
-        Ok(SyncPage {
-            upserts: Vec::new(),
-            deletes: Vec::new(),
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::empty_done(true))
     }
 }
 
@@ -78,13 +68,11 @@ async fn a_contract_1_plugin_without_actions_returns_no_actions() {
     let no_actions = CallError::Contract {
         message: NO_ACTIONS.into(),
     };
-    let req = ActionRequest {
-        action: "checked-note".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({ "url": server.url("/ok") }),
-    };
+    let req = ActionRequest::new(
+        "checked-note",
+        json!({}),
+        json!({ "url": server.url("/ok") }),
+    );
     assert_eq!(
         runtime
             .plan_action(
@@ -94,12 +82,7 @@ async fn a_contract_1_plugin_without_actions_returns_no_actions() {
             .await,
         Err(no_actions.clone())
     );
-    let plan = ActionPlan {
-        summary: "Add a note".into(),
-        details: Vec::new(),
-        requests: Vec::new(),
-        source_version: None,
-    };
+    let plan = ActionPlan::new("Add a note", Vec::new());
     assert_eq!(
         runtime
             .complete_action(
@@ -125,24 +108,12 @@ impl Plugin for HttpSyncPlugin {
             .unwrap()
             .to_owned();
         let resp = host
-            .http(HttpRequest {
-                method: HttpMethod::Get,
-                url,
-                headers: Vec::new(),
-                body: None,
-                auth: None,
-            })
+            .http(HttpRequest::get(url))
             .map_err(|e| PluginError::Other {
                 message: e.to_string(),
             })?;
         assert_eq!(resp.status, 200);
-        Ok(SyncPage {
-            upserts: Vec::new(),
-            deletes: Vec::new(),
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::empty_done(true))
     }
 }
 
@@ -155,11 +126,7 @@ async fn a_slow_http_timeout_cancels_the_blocking_call_and_recovers() {
     let res = runtime
         .sync(
             fixture_services().begin_call(CallPurpose::Sync),
-            SyncRequest {
-                resource: "items".into(),
-                cursor: None,
-                settings: json!({ "url": server.url("/slow") }),
-            },
+            SyncRequest::new("items", None, json!({ "url": server.url("/slow") })),
         )
         .await;
     assert_eq!(res, Err(CallError::Timeout));
@@ -182,11 +149,7 @@ async fn a_slow_http_timeout_cancels_the_blocking_call_and_recovers() {
     let ok = runtime
         .sync(
             fixture_services().begin_call(CallPurpose::Sync),
-            SyncRequest {
-                resource: "items".into(),
-                cursor: None,
-                settings: json!({ "url": server.url("/ok") }),
-            },
+            SyncRequest::new("items", None, json!({ "url": server.url("/ok") })),
         )
         .await;
     assert!(ok.is_ok(), "{ok:?}");
@@ -205,13 +168,7 @@ impl Plugin for BlockingPlugin {
         while !*open {
             open = cvar.wait(open).unwrap();
         }
-        Ok(SyncPage {
-            upserts: Vec::new(),
-            deletes: Vec::new(),
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::empty_done(true))
     }
 }
 
@@ -226,11 +183,7 @@ async fn stuck_calls_ignoring_cancel_trip_circuit_breaker_and_recover() {
         Arc::clone(&plugin) as Arc<dyn Plugin>,
         Duration::from_millis(80),
     );
-    let req = || SyncRequest {
-        resource: "items".into(),
-        cursor: None,
-        settings: json!({}),
-    };
+    let req = || SyncRequest::new("items", None, json!({}));
 
     for expected in 1..=MAX_ABANDONED {
         let res = runtime

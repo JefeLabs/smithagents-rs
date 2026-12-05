@@ -289,7 +289,7 @@ impl SecretsService {
     ) -> SecretsService {
         let mut kept = BTreeMap::new();
         for loaded in plugins {
-            kept.entry(loaded.manifest.id.to_string())
+            kept.entry(loaded.manifest.id().to_string())
                 .or_insert_with(|| Plugin::new(loaded));
         }
         SecretsService {
@@ -579,10 +579,10 @@ impl Plugin {
             Origin::Installed => false,
         };
         Plugin {
-            id: manifest.id.clone(),
-            name: manifest.name.clone(),
+            id: manifest.id().clone(),
+            name: manifest.name().to_owned(),
             secrets: manifest
-                .secrets
+                .secrets()
                 .iter()
                 .map(|decl| Declared {
                     key: decl.key.clone(),
@@ -606,7 +606,7 @@ impl Plugin {
 fn own_command(manifest: &Manifest, decl: &SecretDecl) -> Option<Source> {
     let source = decl.from_command.as_ref()?;
     let command = manifest
-        .commands
+        .commands()
         .iter()
         .find(|c| c.name == source.command)?;
     Some(Source::PluginCommand {

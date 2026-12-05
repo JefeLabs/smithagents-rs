@@ -19,9 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use smithagents_plugin_host::{CallPurpose, HostServices, HttpPolicy, StaticSecrets};
-use smithagents_plugin_protocol::{
-    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, Manifest,
-};
+use smithagents_plugin_protocol::{Auth, HttpError, HttpRequest, HttpResponse, Manifest};
 
 const TOKEN: &str = "tok-5ecret-value-1";
 const USER: &str = "usr-5ecret-value-2";
@@ -191,13 +189,9 @@ async fn server() -> Server {
 }
 
 fn post(port: u16, path: &str, auth: Auth) -> HttpRequest {
-    HttpRequest {
-        method: HttpMethod::Post,
-        url: format!("http://127.0.0.1:{port}{path}"),
-        headers: Vec::new(),
-        body: Some(b"a note".to_vec()),
-        auth: Some(auth),
-    }
+    HttpRequest::post(format!("http://127.0.0.1:{port}{path}"))
+        .with_body(Some(b"a note".to_vec()))
+        .with_auth(Some(auth))
 }
 
 /// The body the server answers with, its four echoes as given.
@@ -318,15 +312,12 @@ async fn the_send_masks_what_the_host_added_in_the_body_and_the_headers() {
 }
 
 #[tokio::test]
-async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
+async fn every_authenticated_read_is_masked_including_sync() {
     let server = server().await;
     let port = server.port;
     let services = services();
-    let get = |auth| HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..post(port, "/echo", auth)
-    };
+    let get =
+        |auth| HttpRequest::get(format!("http://127.0.0.1:{port}/echo")).with_auth(Some(auth));
     let bearer = || Auth::Bearer {
         secret: "token".into(),
     };
@@ -334,29 +325,10 @@ async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
         user_secret: "user".into(),
         password_secret: "password".into(),
     };
-    let basic = format!("{USER}:{PASSWORD}");
-    let basic = STANDARD.encode(basic);
 
-    // A sync's answer, as it came: contract 1's read, byte for byte.
-    let call = services.begin_call(CallPurpose::Sync);
-    let answer = call.http(get(bearer())).await.unwrap();
-    assert_eq!(
-        answer.body,
-        body(&format!("Bearer {TOKEN}"), TOKEN, USER, PASSWORD)
-    );
-    assert_eq!(server.last("accept-encoding"), None);
-    let answer = call.http(get(basic_auth())).await.unwrap();
-    assert_eq!(
-        echoes(&answer),
-        (
-            Some(format!("Basic {basic}").as_str()),
-            Some(basic.as_str())
-        )
-    );
-
-    // A plan's and a completion's own read: masked as the send's answer
-    // is, asked for without an encoding, and never an encoded body.
-    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
+    // Every call (Sync, Plan, Complete) sends `Accept-Encoding: identity`,
+    // masks credentials in body and headers, and strips encoded bodies.
+    for purpose in [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete] {
         let call = services.begin_call(purpose);
         let answer = call.http(get(bearer())).await.unwrap();
         assert_eq!(
@@ -397,11 +369,8 @@ async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
             "{purpose:?}"
         );
         // An answer that says it is encoded: its headers, masked, no body.
-        let gzip = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..post(port, "/gzip", bearer())
-        };
+        let gzip =
+            HttpRequest::get(format!("http://127.0.0.1:{port}/gzip")).with_auth(Some(bearer()));
         let answer = call.http(gzip).await.unwrap();
         assert!(answer.body.is_empty(), "{purpose:?}: {:?}", answer.body);
         assert_eq!(
@@ -431,10 +400,8 @@ async fn a_named_headers_token_after_its_scheme_word_is_masked() {
     assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
 }
 
-/// What a plan shows must be what is sent: a request of an action that
-/// sets the header its credential fills is refused, at the proposal and at
-/// the send, since the host's header would replace it. A sync's request is
-/// left as contract 1 had it: the host's header replaces the plugin's.
+/// Every request whose caller sets the header its credential fills is refused
+/// (including `Sync`, `Plan`, `Complete`, and `Send`).
 #[tokio::test]
 async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
     let server = server().await;
@@ -451,12 +418,10 @@ async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
         services.begin_send().http(req.clone()).await,
         Err(refused.clone())
     );
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..req
-    };
-    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
+    let mut get =
+        HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port)).with_auth(Some(named()));
+    get.headers.push(("x-api-key".into(), "shown".into()));
+    for purpose in [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete] {
         let call = services.begin_call(purpose);
         assert_eq!(
             call.http(get.clone()).await,
@@ -465,7 +430,7 @@ async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
         );
     }
     assert_eq!(server.count(), 0);
-    // The same header beside another credential is the plan's own.
+    // The same header beside another credential is allowed.
     let mut other = post(
         server.port,
         "/echo",
@@ -475,13 +440,6 @@ async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
     );
     other.headers.push(("X-Api-Key".into(), "shown".into()));
     assert!(services.check_request(&other).is_ok());
-    // A sync: sent, with the host's value in the plugin's place.
-    let call = services.begin_call(CallPurpose::Sync);
-    assert_eq!(call.http(get).await.unwrap().status, 200);
-    assert_eq!(
-        server.last("x-api-key").as_deref(),
-        Some(API_KEY.as_bytes())
-    );
 }
 
 /// `req` with one header of the plan's own, `name: gzip`.
@@ -497,7 +455,7 @@ fn denied(reason: &str) -> HttpError {
 }
 
 #[tokio::test]
-async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_a_sync() {
+async fn an_accept_encoding_is_refused_in_every_request() {
     let server = server().await;
     let services = services();
     let bearer = || Auth::Bearer {
@@ -526,13 +484,13 @@ async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_
     let refused = denied("auth may not set the accept-encoding header");
     assert_eq!(services.check_request(&req), Err(refused.clone()));
     assert_eq!(services.begin_send().http(req).await, Err(refused));
-    // A plan's and a completion's own read: refused as the send's is.
-    for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
-        let get = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..with_header(post(server.port, "/echo", bearer()), "Accept-Encoding")
-        };
+    // Sync, Plan, and Complete calls are all refused if they set Accept-Encoding.
+    for purpose in [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete] {
+        let get = with_header(
+            HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port))
+                .with_auth(Some(bearer())),
+            "Accept-Encoding",
+        );
         assert_eq!(
             services.begin_call(purpose).http(get).await,
             Err(denied("a plugin may not set the accept-encoding header")),
@@ -540,23 +498,10 @@ async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_
         );
     }
     assert_eq!(server.count(), 0);
-
-    // A sync's request is sent as it was: its own encoding asked for.
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..with_header(post(server.port, "/echo", bearer()), "Accept-Encoding")
-    };
-    let call = services.begin_call(CallPurpose::Sync);
-    assert_eq!(call.http(get).await.unwrap().status, 200);
-    assert_eq!(
-        server.last("accept-encoding").as_deref(),
-        Some(&b"gzip"[..])
-    );
 }
 
 #[tokio::test]
-async fn the_send_asks_for_no_encoding_and_hands_on_no_encoded_body() {
+async fn every_request_asks_for_identity_and_strips_encoded_body_when_masked() {
     let server = server().await;
     let services = services();
     let send = services.begin_send();
@@ -583,22 +528,20 @@ async fn the_send_asks_for_no_encoding_and_hands_on_no_encoded_body() {
         .unwrap();
     assert_eq!(answer.body, body("[secret]", "[secret]", USER, PASSWORD));
 
-    // A sync's answer that says it is encoded is given as it came.
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..post(server.port, "/gzip", bearer())
-    };
+    // A sync with auth also asks for identity and drops an encoded body.
+    let get = HttpRequest::get(format!("http://127.0.0.1:{}/gzip", server.port))
+        .with_auth(Some(bearer()));
     let answer = services
         .begin_call(CallPurpose::Sync)
         .http(get)
         .await
         .unwrap();
-    assert_eq!(server.last("accept-encoding"), None);
     assert_eq!(
-        answer.body,
-        body(&format!("Bearer {TOKEN}"), TOKEN, USER, PASSWORD)
+        server.last("accept-encoding").as_deref(),
+        Some(&b"identity"[..])
     );
+    assert!(answer.body.is_empty(), "{:?}", answer.body);
+    assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
 }
 
 #[tokio::test]
@@ -638,11 +581,8 @@ async fn a_send_and_a_call_deliver_the_same_credential() {
             .await
             .unwrap();
         let sent = server.last(header);
-        let get = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..post(server.port, "/echo", auth)
-        };
+        let get = HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port))
+            .with_auth(Some(auth));
         services
             .begin_call(CallPurpose::Sync)
             .http(get)

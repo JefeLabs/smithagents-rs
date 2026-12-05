@@ -6993,6 +6993,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -7958,7 +7959,7 @@ name = "smithagents-plugin-fixture"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7966,14 +7967,14 @@ name = "smithagents-plugin-fixture-wasm"
 version = "0.1.0"
 dependencies = [
  "smithagents-plugin-fixture",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
 name = "smithagents-plugin-fixture-wasm-fs"
 version = "0.1.0"
 dependencies = [
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7984,7 +7985,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smithagents-plugin-protocol",
- "url",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7992,21 +7993,29 @@ name = "smithagents-plugin-github-wasm"
 version = "0.1.0"
 dependencies = [
  "smithagents-plugin-github",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
 name = "smithagents-plugin-host"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "chrono",
+ "futures",
+ "hmac 0.12.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rand 0.10.4",
+ "rcgen",
  "reqwest",
  "roxmltree 0.21.2",
  "rustix 1.1.6",
+ "rustls",
  "semver",
  "serde_json",
  "sha2 0.10.9",
@@ -8017,8 +8026,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "wasm-encoder 0.263.0",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-io",
@@ -8028,14 +8040,24 @@ dependencies = [
 name = "smithagents-plugin-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "chrono",
  "semver",
  "serde",
  "serde_json",
+ "smithagents-plugin-sdk",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "smithagents-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "wit-bindgen 0.63.0",
 ]
 
@@ -8053,6 +8075,7 @@ dependencies = [
  "smithagents-plugin-protocol",
  "tempfile",
  "thiserror 2.0.21",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]

@@ -168,6 +168,10 @@ impl HostApi for LinkedHost {
         self.handle.block_on(self.call.http(req))
     }
 
+    fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        self.handle.block_on(self.call.http_batch(reqs))
+    }
+
     fn log(&self, level: LogLevel, message: &str) {
         self.call.log(level, message);
     }

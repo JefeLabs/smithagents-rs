@@ -106,7 +106,7 @@ impl CommandChecks {
 
 /// The plugin's commands that cannot be used, from a check at most 60 s old.
 pub(super) async fn missing_commands(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
-    if plugin.manifest.commands.is_empty() {
+    if plugin.manifest.commands().is_empty() {
         return Vec::new();
     }
     checked(inner, plugin, COMMAND_CHECK_TTL)
@@ -204,9 +204,9 @@ impl Checking<'_> {
     /// reader that joined.
     async fn run(self, inner: &Inner) -> Arc<CommandCheck> {
         let plugin = self.plugin;
-        let mut states = Vec::with_capacity(plugin.manifest.commands.len());
+        let mut states = Vec::with_capacity(plugin.manifest.commands().len());
         let mut missing = Vec::new();
-        for decl in &plugin.manifest.commands {
+        for decl in plugin.manifest.commands() {
             note_lookup(inner, plugin, decl);
             let state = inner
                 .commands
@@ -250,7 +250,7 @@ impl Drop for Checking<'_> {
 /// The manifest's `[provides.agent.command]` binding, when it names `decl`.
 fn agent_binding<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Option<&'a AgentCommand> {
     manifest
-        .provides
+        .provides()
         .agent
         .as_ref()
         .and_then(|role| role.command.as_ref())
@@ -348,7 +348,7 @@ pub(super) fn setup_message(commands: &[MissingCommand]) -> String {
 /// daemon does not point the user at what a third-party manifest names.
 pub(super) fn unapproved(manifest: &Manifest) -> Vec<MissingCommand> {
     manifest
-        .commands
+        .commands()
         .iter()
         .map(|decl| MissingCommand {
             name: decl.name.clone(),
@@ -402,7 +402,7 @@ pub(super) fn builtin_command<'a>(
     builtin(plugin)?;
     plugin
         .manifest
-        .commands
+        .commands()
         .iter()
         .find(|c| c.name == name)
         .ok_or(ManagerError::UnknownCommand)
@@ -443,8 +443,8 @@ pub(super) async fn install(
     plugin.live().command_checks.forget();
     // Nor may a secrets provider's "not installed", remembered for its
     // references: a provider has no resources, and returns just below.
-    inner.secrets.forget(&plugin.manifest.id);
-    if plugin.manifest.resources.is_empty() {
+    inner.secrets.forget(plugin.manifest.id());
+    if plugin.manifest.resources().is_empty() {
         return Ok(installed);
     }
     // As `check_now`: no held answer is taken, and the forgetting above let
@@ -531,7 +531,7 @@ mod tests {
         for plugin in embedded_plugins() {
             let manifest = &plugin.manifest;
             let Some(binding) = manifest
-                .provides
+                .provides()
                 .agent
                 .as_ref()
                 .and_then(|role| role.command.as_ref())
@@ -539,7 +539,7 @@ mod tests {
                 continue;
             };
             let decl = manifest
-                .commands
+                .commands()
                 .iter()
                 .find(|c| c.name == binding.command)
                 .expect("the binding's command is declared");
@@ -547,21 +547,21 @@ mod tests {
             if binding.adapter == "codex" {
                 want.push(("CODEX_HOME", "/dev/null/codex"));
             }
-            assert_eq!(check_env(manifest, decl), want, "{}", manifest.id);
+            assert_eq!(check_env(manifest, decl), want, "{}", manifest.id());
             // Never part of what a run is given.
             assert!(
                 !fixed_env(manifest, decl)
                     .iter()
                     .any(|(name, _)| *name == "CODEX_HOME"),
                 "{}",
-                manifest.id
+                manifest.id()
             );
             programs.push(binding.adapter.clone());
         }
         assert_eq!(programs, ["claude_code", "agy", "codex"]);
         // A command no binding names is given nothing.
         let feedback = &embedded_plugins()[0].manifest;
-        for decl in &feedback.commands {
+        for decl in feedback.commands() {
             assert!(check_env(feedback, decl).is_empty(), "{}", decl.name);
         }
     }

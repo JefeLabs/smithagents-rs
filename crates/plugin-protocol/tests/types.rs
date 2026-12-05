@@ -4,24 +4,13 @@ use serde_json::json;
 use smithagents_plugin_protocol::*;
 
 fn item(id: &str) -> Item {
-    Item {
-        id: id.into(),
-        title: "t".into(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields: json!({}),
-    }
+    Item::new(id, "t").with_fields(json!({}))
 }
 
 fn page(upserts: Vec<Item>) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: vec![],
-        next_cursor: None,
-        done: true,
-        snapshot_complete: true,
-    }
+    SyncPage::new(upserts)
+        .with_done(true)
+        .with_snapshot_complete(true)
 }
 
 #[test]
@@ -181,15 +170,12 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
 }
 
 fn request() -> HttpRequest {
-    HttpRequest {
-        method: HttpMethod::Post,
-        url: "https://api.github.com/x".into(),
-        headers: vec![("accept".into(), "json".into())],
-        body: Some(vec![1, 2, 3]),
-        auth: Some(Auth::Bearer {
+    HttpRequest::post("https://api.github.com/x")
+        .with_body(Some(vec![1, 2, 3]))
+        .with_headers(vec![("accept".into(), "json".into())])
+        .with_auth(Some(Auth::Bearer {
             secret: "token".into(),
-        }),
-    }
+        }))
 }
 
 #[test]
@@ -197,26 +183,22 @@ fn http_types_round_trip_with_base64_bodies() {
     let req = round_trip(request());
     assert_eq!(req["body"], "AQID");
 
-    let resp = HttpResponse {
-        status: 200,
-        headers: vec![],
-        body: vec![1, 2, 3],
-    };
+    let resp = HttpResponse::new(200, vec![], vec![1, 2, 3]);
     let reply = round_trip(resp);
     assert_eq!(reply["body"], "AQID");
 }
 
 #[test]
 fn header_lookup_is_case_insensitive() {
-    let resp = HttpResponse {
-        status: 200,
-        headers: vec![
+    let resp = HttpResponse::new(
+        200,
+        vec![
             ("Content-Type".into(), "a".into()),
             ("link".into(), "next".into()),
             ("Link".into(), "later".into()),
         ],
-        body: vec![],
-    };
+        vec![],
+    );
     assert_eq!(resp.header("LINK"), Some("next"));
     assert_eq!(resp.header("missing"), None);
 }
@@ -245,27 +227,16 @@ fn the_crates_in_the_contract_are_named_through_it() {
     // the versions the contract was built with, whatever it depends on itself.
     use smithagents_plugin_protocol::{chrono, semver, serde_json};
 
-    let item = Item {
-        id: "a".into(),
-        title: "A".into(),
-        url: None,
-        updated_at: Some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
-        version: None,
-        fields: serde_json::json!({}),
-    };
-    let page = SyncPage {
-        upserts: vec![item],
-        deletes: vec![],
-        next_cursor: None,
-        done: true,
-        snapshot_complete: false,
-    };
+    let item = Item::new("a", "A")
+        .with_fields(serde_json::json!({}))
+        .with_updated_at(Some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH));
+    let page = SyncPage::new(vec![item]).with_done(true);
     assert_eq!(page.validate(), Ok(()));
     let manifest = smithagents_plugin_protocol::Manifest::parse(
         "id = \"github\"\nname = \"GitHub\"\nversion = \"1.2.3\"\ncontract = 1\nhost = \"in-process\"\n",
     )
     .unwrap();
-    assert_eq!(manifest.version, semver::Version::new(1, 2, 3));
+    assert_eq!(manifest.version(), &semver::Version::new(1, 2, 3));
 }
 
 /// A run of `comment` on issue 7 of a made-up repository.
@@ -273,52 +244,54 @@ fn action_request() -> ActionRequest {
     let mut issue = item("7");
     issue.updated_at = Some(chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap());
     issue.fields = json!({"repository": "octo-org/widgets"});
-    ActionRequest {
-        action: "comment".into(),
-        resource: Some("issue".into()),
-        target: Some(issue),
-        inputs: json!({"body": "Looks good."}),
-        settings: json!({"repositories": ["octo-org/widgets"]}),
-    }
+    ActionRequest::new(
+        "comment",
+        json!({"body": "Looks good."}),
+        json!({"repositories": ["octo-org/widgets"]}),
+    )
+    .with_resource(Some("issue".into()))
+    .with_target(Some(issue))
 }
 
 /// A plan of `n` requests, each a comment on its own issue.
 fn plan(n: usize) -> ActionPlan {
-    ActionPlan {
-        summary: "Comment on octo-org/widgets#7".into(),
-        details: vec!["The comment: Looks good.".into()],
-        requests: (0..n)
-            .map(|k| HttpRequest {
-                method: HttpMethod::Post,
-                url: format!(
+    ActionPlan::new(
+        "Comment on octo-org/widgets#7",
+        (0..n)
+            .map(|k| {
+                HttpRequest::post(format!(
                     "https://api.github.com/repos/octo-org/widgets/issues/{}/comments",
                     7 + k
-                ),
-                headers: vec![("accept".into(), "application/vnd.github+json".into())],
-                body: Some(br#"{"body":"Looks good."}"#.to_vec()),
-                auth: Some(Auth::Bearer {
+                ))
+                .with_body(Some(br#"{"body":"Looks good."}"#.to_vec()))
+                .with_headers(vec![(
+                    "accept".into(),
+                    "application/vnd.github+json".into(),
+                )])
+                .with_auth(Some(Auth::Bearer {
                     secret: "token".into(),
-                }),
+                }))
             })
             .collect(),
-        source_version: Some("2026-01-02T03:04:05Z".into()),
-    }
+    )
+    .with_details(vec!["The comment: Looks good.".into()])
+    .with_source_version(Some("2026-01-02T03:04:05Z".into()))
 }
 
 fn response(status: u16) -> HttpResponse {
-    HttpResponse {
+    HttpResponse::new(
         status,
-        headers: vec![("content-type".into(), "application/json".into())],
-        body: br#"{"id":1}"#.to_vec(),
-    }
+        vec![("content-type".into(), "application/json".into())],
+        br#"{"id":1}"#.to_vec(),
+    )
 }
 
 fn outcome(url: Option<&str>) -> ActionOutcome {
-    ActionOutcome {
-        message: "Commented".into(),
-        url: url.map(Into::into),
-        sync: vec!["issue".into()],
+    let mut o = ActionOutcome::new("Commented").with_sync(vec!["issue".into()]);
+    if let Some(url) = url {
+        o = o.with_url(Some(url.into()));
     }
+    o
 }
 
 #[test]
@@ -349,13 +322,7 @@ fn the_action_types_round_trip() {
         json!({"type": "conflict", "message": "moved"})
     );
     // An action's request without a target or a resource.
-    round_trip(ActionRequest {
-        action: "tidy".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({}),
-    });
+    round_trip(ActionRequest::new("tidy", json!({}), json!({})));
 }
 
 #[test]

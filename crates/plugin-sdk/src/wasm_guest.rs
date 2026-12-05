@@ -12,21 +12,23 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
 use crate::types::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpError, HttpMethod, HttpRequest,
-    HttpResponse, Item, LogLevel, Plugin, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HeaderAuth, HostApi, HttpError, HttpMethod,
+    HttpRequest, HttpResponse, Item, LogLevel, Plugin, PluginError, SyncPage, SyncRequest,
 };
 
 #[doc(hidden)]
 pub mod bindings {
     wit_bindgen::generate!({
         path: "wit/plugin.wit",
-        world: "plugin-v2",
+        world: "plugin-v3",
         pub_export_macro: true,
         export_macro_name: "export",
     });
 }
 
-use bindings::smithagents::plugin::{actions as wit_actions, host, types as wit};
+use bindings::smithagents::plugin::{
+    actions_v3 as wit_actions, host_v3 as host, types as wit, types_v3 as wit_v3,
+};
 
 #[doc(hidden)]
 pub use bindings::Guest;
@@ -38,8 +40,8 @@ pub use wit::{
 };
 #[doc(hidden)]
 pub use wit_actions::{
-    ActionError as WitActionError, ActionOutcome as WitActionOutcome, ActionPlan as WitActionPlan,
-    ActionRequest as WitActionRequest,
+    ActionErrorV3 as WitActionError, ActionOutcomeV3 as WitActionOutcome,
+    ActionPlanV3 as WitActionPlan, ActionRequestV3 as WitActionRequest,
 };
 
 /// Runs one `sync` export call: a fresh `P` per call, as each call gets a
@@ -49,11 +51,7 @@ pub fn sync<P: Plugin + Default>(req: WitSyncRequest) -> Result<WitSyncPage, Wit
     let settings: Value = serde_json::from_str(&req.settings).map_err(|e| {
         WitPluginError::Other(format!("the host sent settings that are not JSON: {e}"))
     })?;
-    let req = SyncRequest {
-        resource: req.resource,
-        cursor: req.cursor,
-        settings,
-    };
+    let req = SyncRequest::new(req.resource, req.cursor, settings);
     P::default()
         .sync(&WasmHost, req)
         .map(page_to_wit)
@@ -80,12 +78,12 @@ pub fn complete_action<P: Plugin + Default>(
     responses: Vec<WitHttpResponse>,
 ) -> Result<WitActionOutcome, WitActionError> {
     let req = action_request_from_wit(req)?;
-    let plan = ActionPlan {
-        summary: plan.summary,
-        details: plan.details,
-        requests: plan.requests.into_iter().map(request_from_wit).collect(),
-        source_version: plan.source_version,
-    };
+    let plan = ActionPlan::new(
+        plan.summary,
+        plan.requests.into_iter().map(request_from_wit).collect(),
+    )
+    .with_details(plan.details)
+    .with_source_version(plan.source_version);
     let responses = responses.into_iter().map(response_from_wit).collect();
     P::default()
         .complete_action(&WasmHost, req, plan, responses)
@@ -107,6 +105,14 @@ impl HostApi for WasmHost {
             .map_err(http_error_from_wit)
     }
 
+    fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        let wit_reqs: Vec<wit_v3::HttpRequestV3> = reqs.into_iter().map(request_to_wit).collect();
+        host::http_batch(&wit_reqs)
+            .into_iter()
+            .map(|r| r.map(response_from_wit).map_err(http_error_from_wit))
+            .collect()
+    }
+
     fn log(&self, level: LogLevel, message: &str) {
         let level = match level {
             LogLevel::Debug => wit::LogLevel::Debug,
@@ -118,8 +124,8 @@ impl HostApi for WasmHost {
     }
 }
 
-fn request_to_wit(req: HttpRequest) -> wit::HttpRequest {
-    wit::HttpRequest {
+fn request_to_wit(req: HttpRequest) -> wit_v3::HttpRequestV3 {
+    wit_v3::HttpRequestV3 {
         method: match req.method {
             HttpMethod::Get => wit::HttpMethod::Get,
             HttpMethod::Head => wit::HttpMethod::Head,
@@ -132,46 +138,76 @@ fn request_to_wit(req: HttpRequest) -> wit::HttpRequest {
         headers: req.headers,
         body: req.body,
         auth: req.auth.map(|auth| match auth {
-            Auth::Bearer { secret } => wit::Auth::Bearer(secret),
+            Auth::Bearer { secret } => wit_v3::AuthV3::Bearer(secret),
             Auth::Basic {
                 user_secret,
                 password_secret,
-            } => wit::Auth::Basic((user_secret, password_secret)),
-            Auth::Header { name, secret } => wit::Auth::Header((name, secret)),
+            } => wit_v3::AuthV3::Basic((user_secret, password_secret)),
+            Auth::Header { name, secret } => wit_v3::AuthV3::Header((name, secret)),
+            Auth::Headers { headers } => wit_v3::AuthV3::Headers(
+                headers
+                    .into_iter()
+                    .map(|h| wit_v3::HeaderAuth {
+                        name: h.name,
+                        secret: h.secret,
+                    })
+                    .collect(),
+            ),
+            Auth::AwsSigV4 {
+                access_key_secret,
+                secret_key_secret,
+                session_token_secret,
+                region,
+                service,
+            } => wit_v3::AuthV3::AwsSigv4(wit_v3::AwsSigv4Auth {
+                access_key_secret,
+                secret_key_secret,
+                session_token_secret,
+                region,
+                service,
+            }),
         }),
     }
 }
 
-fn request_from_wit(req: wit::HttpRequest) -> HttpRequest {
-    HttpRequest {
-        method: match req.method {
-            wit::HttpMethod::Get => HttpMethod::Get,
-            wit::HttpMethod::Head => HttpMethod::Head,
-            wit::HttpMethod::Post => HttpMethod::Post,
-            wit::HttpMethod::Put => HttpMethod::Put,
-            wit::HttpMethod::Patch => HttpMethod::Patch,
-            wit::HttpMethod::Delete => HttpMethod::Delete,
+fn request_from_wit(req: wit_v3::HttpRequestV3) -> HttpRequest {
+    let method = match req.method {
+        wit::HttpMethod::Get => HttpMethod::Get,
+        wit::HttpMethod::Head => HttpMethod::Head,
+        wit::HttpMethod::Post => HttpMethod::Post,
+        wit::HttpMethod::Put => HttpMethod::Put,
+        wit::HttpMethod::Patch => HttpMethod::Patch,
+        wit::HttpMethod::Delete => HttpMethod::Delete,
+    };
+    let auth = req.auth.map(|auth| match auth {
+        wit_v3::AuthV3::Bearer(secret) => Auth::Bearer { secret },
+        wit_v3::AuthV3::Basic((user_secret, password_secret)) => Auth::Basic {
+            user_secret,
+            password_secret,
         },
-        url: req.url,
-        headers: req.headers,
-        body: req.body,
-        auth: req.auth.map(|auth| match auth {
-            wit::Auth::Bearer(secret) => Auth::Bearer { secret },
-            wit::Auth::Basic((user_secret, password_secret)) => Auth::Basic {
-                user_secret,
-                password_secret,
-            },
-            wit::Auth::Header((name, secret)) => Auth::Header { name, secret },
-        }),
-    }
+        wit_v3::AuthV3::Header((name, secret)) => Auth::Header { name, secret },
+        wit_v3::AuthV3::Headers(headers) => Auth::Headers {
+            headers: headers
+                .into_iter()
+                .map(|h| HeaderAuth::new(h.name, h.secret))
+                .collect(),
+        },
+        wit_v3::AuthV3::AwsSigv4(s) => Auth::AwsSigV4 {
+            access_key_secret: s.access_key_secret,
+            secret_key_secret: s.secret_key_secret,
+            session_token_secret: s.session_token_secret,
+            region: s.region,
+            service: s.service,
+        },
+    });
+    HttpRequest::new(method, req.url)
+        .with_headers(req.headers)
+        .with_body(req.body)
+        .with_auth(auth)
 }
 
 fn response_from_wit(resp: wit::HttpResponse) -> HttpResponse {
-    HttpResponse {
-        status: resp.status,
-        headers: resp.headers,
-        body: resp.body,
-    }
+    HttpResponse::new(resp.status, resp.headers, resp.body)
 }
 
 fn http_error_from_wit(err: wit::HttpError) -> HttpError {
@@ -235,11 +271,8 @@ fn action_request_from_wit(req: WitActionRequest) -> Result<ActionRequest, WitAc
     };
     let target = match req.target {
         None => None,
-        Some(item) => Some(Item {
-            id: item.id,
-            title: item.title,
-            url: item.url,
-            updated_at: item
+        Some(item) => {
+            let updated_at = item
                 .updated_at
                 .map(|t| {
                     DateTime::parse_from_rfc3339(&t)
@@ -250,18 +283,23 @@ fn action_request_from_wit(req: WitActionRequest) -> Result<ActionRequest, WitAc
                             ))
                         })
                 })
-                .transpose()?,
-            version: item.version,
-            fields: json("fields", &item.fields)?,
-        }),
+                .transpose()?;
+            Some(
+                Item::new(item.id, item.title)
+                    .with_url(item.url)
+                    .with_updated_at(updated_at)
+                    .with_version(item.version)
+                    .with_fields(json("fields", &item.fields)?),
+            )
+        }
     };
-    Ok(ActionRequest {
-        action: req.action,
-        resource: req.resource,
-        target,
-        inputs: json("inputs", &req.inputs)?,
-        settings: json("settings", &req.settings)?,
-    })
+    Ok(ActionRequest::new(
+        req.action,
+        json("inputs", &req.inputs)?,
+        json("settings", &req.settings)?,
+    )
+    .with_resource(req.resource)
+    .with_target(target))
 }
 
 fn plan_to_wit(plan: ActionPlan) -> WitActionPlan {

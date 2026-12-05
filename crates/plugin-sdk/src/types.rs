@@ -1,22 +1,32 @@
 use std::collections::HashSet;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::text::hidden;
 
-const MAX_ITEMS: usize = 500;
-const MAX_FIELDS_BYTES: usize = 64 * 1024;
-const MAX_TITLE_CHARS: usize = 512;
-const MAX_ID_BYTES: usize = 4 * 1024;
-const MAX_CURSOR_BYTES: usize = 4 * 1024;
-pub(crate) const MAX_URL_BYTES: usize = 4 * 1024;
-const MAX_VERSION_BYTES: usize = 4 * 1024;
+/// The most upserts or deletes in one [`SyncPage`].
+pub const MAX_PAGE_ITEMS: usize = 500;
+/// The most bytes of an [`Item::fields`] JSON object.
+pub const MAX_FIELDS_BYTES: usize = 64 * 1024;
+/// The most characters of an [`Item::title`].
+pub const MAX_TITLE_CHARS: usize = 512;
+/// The most bytes of an [`Item::id`].
+pub const MAX_ID_BYTES: usize = 4 * 1024;
+/// The most bytes of a [`SyncPage::next_cursor`] or [`SyncRequest::cursor`].
+pub const MAX_CURSOR_BYTES: usize = 4 * 1024;
+/// The most bytes of an [`Item::url`] or [`ActionOutcome::url`].
+pub const MAX_URL_BYTES: usize = 4 * 1024;
+/// The most bytes of an [`Item::version`].
+pub const MAX_VERSION_BYTES: usize = 4 * 1024;
 
 /// The most requests of an [`ActionPlan`]; it has at least one.
 pub const MAX_PLAN_REQUESTS: usize = 10;
+/// The most requests in a single [`HostApi::http_batch`] call.
+pub const MAX_BATCH_REQUESTS: usize = 25;
+/// The most header entries in [`Auth::Headers`].
+pub const MAX_HEADER_AUTH: usize = 4;
 /// The most details of an [`ActionPlan`].
 pub const MAX_PLAN_DETAILS: usize = 20;
 /// The most bytes of a plan's summary, and of each of its details.
@@ -35,6 +45,7 @@ pub const MAX_PLAN_HEADER_BYTES: usize = 8 * 1024;
 
 /// One sync call: which resource to fetch, from which cursor, with which settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SyncRequest {
     /// The kind of resource to list, as the manifest declares it.
     pub resource: String,
@@ -48,8 +59,20 @@ pub struct SyncRequest {
     pub settings: Value,
 }
 
+impl SyncRequest {
+    /// Builds a sync request for `resource` with optional `cursor` and `settings`.
+    pub fn new(resource: impl Into<String>, cursor: Option<String>, settings: Value) -> Self {
+        Self {
+            resource: resource.into(),
+            cursor,
+            settings,
+        }
+    }
+}
+
 /// One record a plugin reports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Item {
     /// What identifies the record within its resource: not empty, at most
     /// 4 KiB, and once per page.
@@ -68,9 +91,52 @@ pub struct Item {
     pub fields: Value,
 }
 
+impl Item {
+    /// Builds an item with `id` and `title`, no URL/timestamp/version, and empty `fields` (`{}`).
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            url: None,
+            updated_at: None,
+            version: None,
+            fields: Value::Object(Map::new()),
+        }
+    }
+
+    /// Sets [`Item::url`].
+    #[must_use]
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.url = url;
+        self
+    }
+
+    /// Sets [`Item::updated_at`].
+    #[must_use]
+    pub fn with_updated_at(mut self, updated_at: Option<DateTime<Utc>>) -> Self {
+        self.updated_at = updated_at;
+        self
+    }
+
+    /// Sets [`Item::version`].
+    #[must_use]
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Sets [`Item::fields`].
+    #[must_use]
+    pub fn with_fields(mut self, fields: Value) -> Self {
+        self.fields = fields;
+        self
+    }
+}
+
 /// One page of a sync. A page that breaks a limit or a shape rule
 /// ([`SyncPage::validate`]) is refused as a whole.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SyncPage {
     /// Items to insert or replace: at most 500.
     pub upserts: Vec<Item>,
@@ -90,6 +156,59 @@ pub struct SyncPage {
     /// only when the plugin really listed everything. A listing whose
     /// beginning the daemon did not see deletes nothing, whatever this says.
     pub snapshot_complete: bool,
+}
+
+impl SyncPage {
+    /// Builds a page with `upserts`, empty `deletes`, no cursor, `done = false`,
+    /// `snapshot_complete = false`.
+    pub fn new(upserts: Vec<Item>) -> Self {
+        Self {
+            upserts,
+            deletes: Vec::new(),
+            next_cursor: None,
+            done: false,
+            snapshot_complete: false,
+        }
+    }
+
+    /// Builds an empty final page (`done = true`).
+    pub fn empty_done(snapshot_complete: bool) -> Self {
+        Self {
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            next_cursor: None,
+            done: true,
+            snapshot_complete,
+        }
+    }
+
+    /// Sets [`SyncPage::deletes`].
+    #[must_use]
+    pub fn with_deletes(mut self, deletes: Vec<String>) -> Self {
+        self.deletes = deletes;
+        self
+    }
+
+    /// Sets [`SyncPage::next_cursor`].
+    #[must_use]
+    pub fn with_next_cursor(mut self, next_cursor: Option<String>) -> Self {
+        self.next_cursor = next_cursor;
+        self
+    }
+
+    /// Sets [`SyncPage::done`].
+    #[must_use]
+    pub fn with_done(mut self, done: bool) -> Self {
+        self.done = done;
+        self
+    }
+
+    /// Sets [`SyncPage::snapshot_complete`].
+    #[must_use]
+    pub fn with_snapshot_complete(mut self, snapshot_complete: bool) -> Self {
+        self.snapshot_complete = snapshot_complete;
+        self
+    }
 }
 
 /// A page that breaks the contract's size or shape limits.
@@ -143,21 +262,106 @@ pub enum ContractError {
     PlanHeadersTooLarge,
 }
 
-/// An absolute `http` or `https` URL with a host, written out plainly: no
-/// spaces or control characters, which a URL parser would silently drop.
-pub(crate) fn is_web_url(raw: &str) -> bool {
+impl ContractError {
+    /// A fixed sentence for this error that quotes no id, count, or text from
+    /// the payload.
+    pub fn fixed_sentence(&self) -> &'static str {
+        match self {
+            ContractError::TooManyUpserts(_) => "the page has more than 500 upserts",
+            ContractError::TooManyDeletes(_) => "the page has more than 500 deletes",
+            ContractError::FieldsTooLarge(_) => "an item's fields are larger than 64 KiB",
+            ContractError::FieldsNotObject(_) => "an item's fields is not an object",
+            ContractError::TitleTooLong(_) => "an item's title is longer than 512 characters",
+            ContractError::UrlTooLong(_) => "an item's url is longer than 4 KiB",
+            ContractError::BadUrl(_) => {
+                "an item's url is not an absolute http or https URL with a host, without spaces or control characters"
+            }
+            ContractError::VersionTooLong(_) => "an item's version is longer than 4 KiB",
+            ContractError::DuplicateId(_) => "an id is repeated in the page",
+            ContractError::EmptyId => "an item has an empty id",
+            ContractError::IdTooLong => "an id is longer than 4 KiB",
+            ContractError::CursorTooLong => "the next_cursor is longer than 4 KiB",
+            _ => "a limit of the contract",
+        }
+    }
+}
+
+/// Splits an absolute `http://` or `https://` URL (with no whitespace or
+/// control characters) into `(lowercase_scheme, authority, rest)`.
+fn split_web_url(raw: &str) -> Option<(&'static str, &str, &str)> {
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, after_scheme) = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        ("https", &raw[8..])
+    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        ("http", &raw[7..])
+    } else {
+        return None;
+    };
+    let end_auth = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..end_auth];
+    let rest = &after_scheme[end_auth..];
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if !is_valid_hostport(hostport) {
+        return None;
+    }
+    Some((scheme, authority, rest))
+}
+
+fn is_valid_hostport(hostport: &str) -> bool {
+    if hostport.is_empty() {
         return false;
     }
-    url::Url::parse(raw).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
-    })
+    if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|p| p.is_empty() || p.parse::<u16>().is_ok());
+    }
+    let (host, port) = match hostport.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(p) = port {
+        if !p.is_empty() && p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// An absolute `http` or `https` URL with a host, written out plainly: no
+/// spaces or control characters, which a URL parser would silently drop.
+pub fn is_web_url(raw: &str) -> bool {
+    split_web_url(raw).is_some()
 }
 
 /// Blank: nothing is left once white space and [hidden](crate::text::hidden)
 /// characters are set aside. The one rule for a plan's summary and a
 /// required text input.
-pub(crate) fn is_blank_text(text: &str) -> bool {
+pub fn is_blank_text(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace() || hidden(c))
 }
 
@@ -181,10 +385,10 @@ impl SyncPage {
     /// title over 512 characters; a url that is not a plain absolute `http`
     /// or `https` address; `fields` that is not an object or exceeds 64 KiB.
     pub fn validate(&self) -> Result<(), ContractError> {
-        if self.upserts.len() > MAX_ITEMS {
+        if self.upserts.len() > MAX_PAGE_ITEMS {
             return Err(ContractError::TooManyUpserts(self.upserts.len()));
         }
-        if self.deletes.len() > MAX_ITEMS {
+        if self.deletes.len() > MAX_PAGE_ITEMS {
             return Err(ContractError::TooManyDeletes(self.deletes.len()));
         }
         if self
@@ -243,6 +447,7 @@ impl SyncPage {
 /// to the user and must not hold a secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PluginError {
     /// The source refused the credentials. The daemon shows the plugin as
     /// needing sign-in, drops the secret values it cached for it, and stops
@@ -282,9 +487,10 @@ pub enum PluginError {
 }
 
 /// The method of an [`HttpRequest`]. During a sync the host allows only
-/// `Get` and `Head`.
+/// `Get` and `Head` (and `Post` only when declared under `[[sync_post]]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HttpMethod {
     Get,
     Head,
@@ -294,9 +500,28 @@ pub enum HttpMethod {
     Delete,
 }
 
+/// One named header filled from a secret in [`Auth::Headers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HeaderAuth {
+    pub name: String,
+    pub secret: String,
+}
+
+impl HeaderAuth {
+    /// Builds a [`HeaderAuth`] naming `name` filled from `secret`.
+    pub fn new(name: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            secret: secret.into(),
+        }
+    }
+}
+
 /// How the host authenticates a request. The fields name secrets; the host injects the values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Auth {
     /// `Authorization: Bearer <value of secret>`.
     Bearer { secret: String },
@@ -307,6 +532,99 @@ pub enum Auth {
     },
     /// The header `name` with the value of `secret`.
     Header { name: String, secret: String },
+    /// Multiple named headers (up to [`MAX_HEADER_AUTH`]), each filled from its secret.
+    Headers { headers: Vec<HeaderAuth> },
+    /// AWS Signature Version 4 request signing computed by the host.
+    AwsSigV4 {
+        access_key_secret: String,
+        secret_key_secret: String,
+        session_token_secret: Option<String>,
+        region: String,
+        service: String,
+    },
+}
+
+mod b64 {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+            out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+            if chunk.len() > 1 {
+                out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TABLE[(triple & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn val(b: u8) -> Result<u32, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
+            b'a'..=b'z' => Ok(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Ok(u32::from(b - b'0' + 52)),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character"),
+        }
+    }
+
+    pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
+        let bytes = input.as_bytes();
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err("invalid base64 length");
+        }
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(chunks.len() * 3);
+        let last_idx = chunks.len() - 1;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx == last_idx;
+            let pad2 = is_last && chunk[2] == b'=' && chunk[3] == b'=';
+            let pad1 = is_last && !pad2 && chunk[3] == b'=';
+            if !is_last && chunk.contains(&b'=') {
+                return Err("unexpected base64 padding");
+            }
+            let a = val(chunk[0])?;
+            let b = val(chunk[1])?;
+            if pad2 {
+                if b & 0x0f != 0 {
+                    return Err("non-canonical base64 trailing bits");
+                }
+                out.push(((a << 2) | (b >> 4)) as u8);
+            } else if pad1 {
+                let c = val(chunk[2])?;
+                if c & 0x03 != 0 {
+                    return Err("non-canonical base64 trailing bits");
+                }
+                let triple = (a << 18) | (b << 12) | (c << 6);
+                out.push((triple >> 16) as u8);
+                out.push((triple >> 8) as u8);
+            } else {
+                let c = val(chunk[2])?;
+                let d = val(chunk[3])?;
+                let triple = (a << 18) | (b << 12) | (c << 6) | d;
+                out.push((triple >> 16) as u8);
+                out.push((triple >> 8) as u8);
+                out.push(triple as u8);
+            }
+        }
+        Ok(out)
+    }
 }
 
 mod base64_opt {
@@ -314,12 +632,12 @@ mod base64_opt {
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        v.as_ref().map(|b| STANDARD.encode(b)).serialize(s)
+        v.as_ref().map(|b| b64::encode(b)).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
         Option::<String>::deserialize(d)?
-            .map(|s| STANDARD.decode(s).map_err(serde::de::Error::custom))
+            .map(|s| b64::decode(&s).map_err(serde::de::Error::custom))
             .transpose()
     }
 }
@@ -329,18 +647,19 @@ mod base64_bytes {
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(v))
+        s.serialize_str(&b64::encode(v))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
-        STANDARD.decode(s).map_err(serde::de::Error::custom)
+        b64::decode(&s).map_err(serde::de::Error::custom)
     }
 }
 
 /// A request the host makes on the plugin's behalf ([`HostApi::http`]): the
 /// plugin has no network of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HttpRequest {
     pub method: HttpMethod,
     /// An `https` address on port 443 of a host the manifest declares.
@@ -349,16 +668,73 @@ pub struct HttpRequest {
     /// `Cookie`, `Host` and the like) are refused here: a credential comes
     /// only from `auth`.
     pub headers: Vec<(String, String)>,
-    /// At most 1 MiB; refused during a sync.
+    /// At most 1 MiB; refused during a sync unless `[[sync_post]]` permits it.
     #[serde(with = "base64_opt")]
     pub body: Option<Vec<u8>>,
     /// Which secret the host adds, by name. The plugin never sees its value.
     pub auth: Option<Auth>,
 }
 
+impl HttpRequest {
+    /// Builds an [`HttpRequest`] with empty headers, no body, and no auth.
+    pub fn new(method: HttpMethod, url: impl Into<String>) -> Self {
+        Self {
+            method,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            auth: None,
+        }
+    }
+
+    /// Builds a `GET` request.
+    pub fn get(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Get, url)
+    }
+
+    /// Builds a `HEAD` request.
+    pub fn head(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Head, url)
+    }
+
+    /// Builds a `POST` request.
+    pub fn post(url: impl Into<String>) -> Self {
+        Self::new(HttpMethod::Post, url)
+    }
+
+    /// Replaces [`HttpRequest::headers`].
+    #[must_use]
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Appends one header pair to [`HttpRequest::headers`].
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sets [`HttpRequest::body`].
+    #[must_use]
+    pub fn with_body(mut self, body: Option<Vec<u8>>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// Sets [`HttpRequest::auth`].
+    #[must_use]
+    pub fn with_auth(mut self, auth: Option<Auth>) -> Self {
+        self.auth = auth;
+        self
+    }
+}
+
 /// What came back for an [`HttpRequest`]. Redirects are not followed: a 3xx
 /// answer is returned as it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -368,6 +744,15 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    /// Builds an [`HttpResponse`].
+    pub fn new(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+        }
+    }
+
     /// The first header named `name`, ignoring case.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -381,6 +766,7 @@ impl HttpResponse {
 /// A status such as 404 or 500 is not an error: it is an [`HttpResponse`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HttpError {
     /// The host refused the request (an address the manifest does not
     /// declare, a header or method it does not allow, too many requests in
@@ -404,6 +790,7 @@ pub enum HttpError {
 /// How much a line a plugin logs ([`HostApi::log`]) matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LogLevel {
     Debug,
     Info,
@@ -422,6 +809,14 @@ pub trait HostApi {
     /// [`HttpError`] when the host refuses the request or no answer comes;
     /// see its variants.
     fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// Executes a batch of up to [`MAX_BATCH_REQUESTS`] requests, returning one
+    /// result per request in the input order. Default implementation runs each
+    /// request sequentially through [`HostApi::http`].
+    fn http_batch(&self, reqs: Vec<HttpRequest>) -> Vec<Result<HttpResponse, HttpError>> {
+        reqs.into_iter().map(|req| self.http(req)).collect()
+    }
+
     /// Writes one line to the daemon's log, under the plugin's name. The
     /// host cleans the text and caps how much one call may log; never log
     /// a secret.
@@ -532,6 +927,7 @@ pub const NO_ACTIONS: &str = "this plugin carries out no actions";
 /// One run of an action, as the plugin is asked to plan it and to read its
 /// answers (contract 2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ActionRequest {
     /// The action's id, as the manifest declares it.
     pub action: String,
@@ -541,17 +937,44 @@ pub struct ActionRequest {
     /// The record it is run on, as the daemon stores it; `None` for an
     /// action of scope `resource` or one of the plugin's own.
     pub target: Option<Item>,
-    /// The inputs a person gave, checked against the action's declarations
-    /// ([`ActionDecl::check_inputs`](crate::ActionDecl::check_inputs)): a
-    /// JSON object.
+    /// The inputs a person gave, checked against the action's declarations:
+    /// a JSON object.
     pub inputs: Value,
     /// The user's settings with the manifest's defaults filled in: a JSON
     /// object.
     pub settings: Value,
 }
 
+impl ActionRequest {
+    /// Builds an [`ActionRequest`] with `resource = None` and `target = None`.
+    pub fn new(action: impl Into<String>, inputs: Value, settings: Value) -> Self {
+        Self {
+            action: action.into(),
+            resource: None,
+            target: None,
+            inputs,
+            settings,
+        }
+    }
+
+    /// Sets [`ActionRequest::resource`].
+    #[must_use]
+    pub fn with_resource(mut self, resource: Option<String>) -> Self {
+        self.resource = resource;
+        self
+    }
+
+    /// Sets [`ActionRequest::target`].
+    #[must_use]
+    pub fn with_target(mut self, target: Option<Item>) -> Self {
+        self.target = target;
+        self
+    }
+}
+
 /// What one run of an action would send, and what a person approves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ActionPlan {
     /// One line saying what the run does; not blank, at most 4 KiB.
     pub summary: String,
@@ -576,6 +999,30 @@ pub struct ActionPlan {
 }
 
 impl ActionPlan {
+    /// Builds an [`ActionPlan`] with empty `details` and `source_version = None`.
+    pub fn new(summary: impl Into<String>, requests: Vec<HttpRequest>) -> Self {
+        Self {
+            summary: summary.into(),
+            details: Vec::new(),
+            requests,
+            source_version: None,
+        }
+    }
+
+    /// Sets [`ActionPlan::details`].
+    #[must_use]
+    pub fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// Sets [`ActionPlan::source_version`].
+    #[must_use]
+    pub fn with_source_version(mut self, source_version: Option<String>) -> Self {
+        self.source_version = source_version;
+        self
+    }
+
     /// Checks the plan against the contract's limits.
     ///
     /// # Errors
@@ -656,6 +1103,7 @@ impl ActionPlan {
 
 /// What came of a run, as the plugin reads the answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ActionOutcome {
     /// What a person is told, such as "Commented on octo-org/widgets#7".
     pub message: String,
@@ -667,7 +1115,66 @@ pub struct ActionOutcome {
     pub sync: Vec<String>,
 }
 
+fn push_pct_encoded(out: &mut String, s: &str, keep: impl Fn(u8) -> bool) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if keep(b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+}
+
+fn normalise_authority(scheme: &str, authority: &str) -> String {
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        if let Some((ip, suffix)) = after_bracket.split_once(']') {
+            let mut out = format!("[{}]", ip.to_ascii_lowercase());
+            if let Some(port) = suffix.strip_prefix(':') {
+                if !port.is_empty() && port != default_port {
+                    out.push(':');
+                    out.push_str(port);
+                }
+            }
+            return out;
+        }
+    }
+    match authority.split_once(':') {
+        Some((host, port)) if !port.is_empty() && port != default_port => {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+        Some((host, _)) => host.to_ascii_lowercase(),
+        None => authority.to_ascii_lowercase(),
+    }
+}
+
 impl ActionOutcome {
+    /// Builds an [`ActionOutcome`] with `url = None` and empty `sync`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            url: None,
+            sync: Vec::new(),
+        }
+    }
+
+    /// Sets [`ActionOutcome::url`].
+    #[must_use]
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.url = url;
+        self
+    }
+
+    /// Sets [`ActionOutcome::sync`].
+    #[must_use]
+    pub fn with_sync(mut self, sync: Vec<String>) -> Self {
+        self.sync = sync;
+        self
+    }
+
     /// `url` when it is an absolute http or https address by `Item.url`'s
     /// rule, with no user name or password, and at most 4 KiB. A user name
     /// makes an address read as one host and lead to another
@@ -675,18 +1182,50 @@ impl ActionOutcome {
     pub fn web_url(&self) -> Option<&str> {
         self.url.as_deref().filter(|url| {
             url.len() <= MAX_URL_BYTES
-                && is_web_url(url)
-                && url::Url::parse(url)
-                    .is_ok_and(|u| u.username().is_empty() && u.password().is_none())
+                && split_web_url(url).is_some_and(|(_, auth, _)| !auth.contains('@'))
         })
     }
 
-    /// [`Self::web_url`] as a URL parser writes it out: percent-encoded, so
-    /// that no hidden or direction-changing character is kept raw, and at
-    /// most 4 KiB written so. `None` when `web_url` gives none, or when the
-    /// written-out URL is longer.
+    /// [`Self::web_url`] in normalised, percent-encoded form so that no hidden
+    /// or direction-changing character is kept raw, and at most 4 KiB written
+    /// so. `None` when `web_url` gives none, or when the written-out URL is
+    /// longer.
     pub fn kept_url(&self) -> Option<String> {
-        let parsed = url::Url::parse(self.web_url()?).ok()?;
-        Some(String::from(parsed)).filter(|url| url.len() <= MAX_URL_BYTES)
+        let raw = self.web_url()?;
+        let (scheme, authority, rest) = split_web_url(raw)?;
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(scheme);
+        out.push_str("://");
+        out.push_str(&normalise_authority(scheme, authority));
+
+        let (path_and_query, fragment) = match rest.split_once('#') {
+            Some((pq, frag)) => (pq, Some(frag)),
+            None => (rest, None),
+        };
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
+        };
+        if path.is_empty() {
+            out.push('/');
+        } else {
+            push_pct_encoded(&mut out, path, |b| {
+                b.is_ascii_graphic()
+                    && !matches!(b, b'"' | b'#' | b'<' | b'>' | b'?' | b'`' | b'{' | b'}')
+            });
+        }
+        if let Some(q) = query {
+            out.push('?');
+            push_pct_encoded(&mut out, q, |b| {
+                b.is_ascii_graphic() && !matches!(b, b'"' | b'#' | b'<' | b'>')
+            });
+        }
+        if let Some(f) = fragment {
+            out.push('#');
+            push_pct_encoded(&mut out, f, |b| {
+                b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'`')
+            });
+        }
+        Some(out).filter(|url| url.len() <= MAX_URL_BYTES)
     }
 }

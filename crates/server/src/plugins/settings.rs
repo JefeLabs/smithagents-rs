@@ -11,7 +11,7 @@ use super::manager::clean_message;
 /// The settings a new plugin starts with: each declared default.
 pub(crate) fn defaults(manifest: &Manifest) -> Value {
     let defaults: Map<String, Value> = manifest
-        .settings
+        .settings()
         .iter()
         .filter_map(|s| Some((s.key.clone(), s.default.clone()?)))
         .collect();
@@ -29,7 +29,7 @@ pub(crate) fn effective(manifest: &Manifest, stored: &Value) -> Result<Value, St
 /// The declared settings, for the plugin's status.
 pub(crate) fn fields(manifest: &Manifest) -> Vec<SettingField> {
     manifest
-        .settings
+        .settings()
         .iter()
         .map(|s| SettingField {
             key: s.key.clone(),

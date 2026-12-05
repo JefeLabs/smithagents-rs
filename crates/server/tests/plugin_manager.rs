@@ -407,25 +407,15 @@ impl PluginRuntime for Scripted {
 
 fn items(range: Range<u32>) -> Vec<Item> {
     range
-        .map(|n| Item {
-            id: format!("item-{n}"),
-            title: format!("Item {n}"),
-            url: None,
-            updated_at: None,
-            version: None,
-            fields: json!({}),
-        })
+        .map(|n| Item::new(format!("item-{n}"), format!("Item {n}")))
         .collect()
 }
 
 fn page(upserts: Vec<Item>, next: Option<&str>, done: bool) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: vec![],
-        next_cursor: next.map(Into::into),
-        done,
-        snapshot_complete: done,
-    }
+    SyncPage::new(upserts)
+        .with_next_cursor(next.map(Into::into))
+        .with_done(done)
+        .with_snapshot_complete(done)
 }
 
 fn ok(p: SyncPage) -> Reply {
@@ -2335,14 +2325,7 @@ fn untyped_manifest() -> Manifest {
 }
 
 fn issue(id: &str, fields: serde_json::Value) -> Item {
-    Item {
-        id: id.into(),
-        title: format!("Issue {id}"),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, format!("Issue {id}")).with_fields(fields)
 }
 
 /// The four issues of the typed fixture's table, none with an `updated_at`.
@@ -2505,13 +2488,11 @@ async fn the_error_of_a_refused_page_is_cleaned_and_capped() {
     let env = env().await;
     // An id of almost 4 KiB, the most the contract allows, with a line
     // break, an escape sequence and a bidi override.
-    let bad = Item {
-        title: "Bad".into(),
-        ..issue(
-            &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
-            json!({"comments": "many"}),
-        )
-    };
+    let mut bad = issue(
+        &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
+        json!({"comments": "many"}),
+    );
+    bad.title = "Bad".into();
     let rt = Scripted::new(move |req| ok(typed_listing(&req, vec![bad.clone()])));
     let m = env
         .start(vec![builtin(typed_manifest(), rt.runtime())])
@@ -2536,17 +2517,15 @@ async fn a_refused_page_deletes_nothing_and_is_asked_for_again() {
         ok(match (req.resource.as_str(), req.cursor.as_deref()) {
             ("issue", None) => page(vec![issue("old", json!({}))], Some("1"), false),
             // It deletes `old`, and its second item's `created_at` is no time.
-            ("issue", Some("1")) => SyncPage {
-                deletes: vec!["old".into()],
-                ..page(
-                    vec![
-                        issue("good", json!({})),
-                        issue("bad", json!({"created_at": "yesterday"})),
-                    ],
-                    Some("2"),
-                    false,
-                )
-            },
+            ("issue", Some("1")) => page(
+                vec![
+                    issue("good", json!({})),
+                    issue("bad", json!({"created_at": "yesterday"})),
+                ],
+                Some("2"),
+                false,
+            )
+            .with_deletes(vec!["old".into()]),
             _ => page(vec![], None, true),
         })
     });
@@ -2777,14 +2756,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
 /// Repositories with the ids `ids`, which declare no fields.
 fn repositories(ids: &[&str]) -> Vec<Item> {
     ids.iter()
-        .map(|id| Item {
-            id: (*id).into(),
-            title: format!("Repository {id}"),
-            url: None,
-            updated_at: None,
-            version: None,
-            fields: json!({}),
-        })
+        .map(|id| Item::new(*id, format!("Repository {id}")))
         .collect()
 }
 
@@ -3529,7 +3501,7 @@ async fn an_installed_plugin_declaring_the_secrets_role_is_held_and_runs_nothing
         &[("items", 60)],
         &format!("{GH_COMMAND}{role}"),
     );
-    assert!(manifest.provides.secrets.is_some());
+    assert!(manifest.provides().secrets.is_some());
     let m = env
         .start_cfg(
             vec![installed(manifest, rt.runtime())],
@@ -5144,11 +5116,11 @@ async fn a_renewal_during_a_run_of_the_plugin_lets_its_call_end_and_runs_it_agai
 #[test]
 fn the_daemon_s_own_plugins_give_their_commands_no_secret() {
     for plugin in embedded_plugins() {
-        for command in &plugin.manifest.commands {
+        for command in plugin.manifest.commands() {
             assert!(
                 command.env.is_empty(),
                 "{} {}",
-                plugin.manifest.id,
+                plugin.manifest.id(),
                 command.name
             );
         }

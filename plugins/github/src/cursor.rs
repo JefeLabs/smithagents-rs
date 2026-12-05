@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use smithagents_plugin_protocol::PluginError;
+use smithagents_plugin_sdk::PluginError;
 
 use crate::http;
 

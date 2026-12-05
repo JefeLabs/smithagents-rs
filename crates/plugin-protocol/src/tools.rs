@@ -42,8 +42,7 @@ impl Placement {
 
 /// An icon, in one of two forms; a later build may know more. It is meant
 /// to be drawn as one shape in the theme's icon colour.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum IconDecl {
     /// A name from the app's catalog, in the catalog's own spelling (Lucide,
@@ -56,6 +55,58 @@ pub enum IconDecl {
     /// Whether the file exists, and what it holds, is checked when the
     /// plugin loads.
     File { file: String },
+}
+
+impl<'de> Deserialize<'de> for IconDecl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IconDecl;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an icon catalog name string or a table with `file`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<IconDecl, E> {
+                Ok(IconDecl::Name(v.to_owned()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<IconDecl, A::Error> {
+                let mut file: Option<String> = None;
+                let mut has_name = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "file" => {
+                            if file.is_some() {
+                                return Err(serde::de::Error::duplicate_field("file"));
+                            }
+                            file = Some(map.next_value()?);
+                        }
+                        "name" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            has_name = true;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if has_name {
+                    return Err(serde::de::Error::custom(
+                        "icon cannot specify both `file` and `name`",
+                    ));
+                }
+                let file = file.ok_or_else(|| serde::de::Error::missing_field("file"))?;
+                Ok(IconDecl::File { file })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 impl IconDecl {
@@ -71,7 +122,6 @@ impl IconDecl {
 /// An entry the plugin puts on the app's icon rail. After
 /// [`Manifest::parse`], it names exactly one of `view` and `resource`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ToolDecl {
     /// `^[a-z][a-z0-9-]{0,31}$` with no `--` and no trailing `-`, unique in
@@ -96,13 +146,9 @@ impl Manifest {
     /// `None`), then each tool's (with its id), in manifest order. A
     /// catalog name is not a file and is not listed.
     pub fn icon_files(&self) -> Vec<(Option<&str>, &str)> {
-        let own = self
-            .icon
-            .as_ref()
-            .and_then(IconDecl::file)
-            .map(|f| (None, f));
+        let own = self.icon().and_then(IconDecl::file).map(|f| (None, f));
         let tools = self
-            .tools
+            .tools()
             .iter()
             .filter_map(|t| Some((Some(t.id.as_str()), t.icon.as_ref()?.file()?)));
         own.into_iter().chain(tools).collect()
@@ -112,14 +158,14 @@ impl Manifest {
 /// Checks the plugin's icon and its tools. Runs once the views are checked,
 /// since a tool may name one.
 pub(crate) fn check_tools(m: &Manifest) -> Result<(), ManifestError> {
-    if let Some(icon) = &m.icon {
+    if let Some(icon) = m.icon() {
         check_icon(icon, None)?;
     }
-    if m.tools.len() > MAX_TOOLS {
+    if m.tools().len() > MAX_TOOLS {
         return Err(ManifestError::TooManyTools);
     }
     let mut seen = HashSet::new();
-    for t in &m.tools {
+    for t in m.tools() {
         if !is_tool_id(&t.id) {
             return Err(ManifestError::BadToolId(t.id.clone()));
         }
@@ -134,7 +180,7 @@ pub(crate) fn check_tools(m: &Manifest) -> Result<(), ManifestError> {
         }
         match (&t.view, &t.resource) {
             (Some(view), None) => {
-                if !m.views.iter().any(|v| &v.id == view) {
+                if !m.views().iter().any(|v| &v.id == view) {
                     return Err(ManifestError::UnknownView {
                         tool: t.id.clone(),
                         view: view.clone(),

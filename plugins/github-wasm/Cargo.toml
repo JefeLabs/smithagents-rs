@@ -14,5 +14,5 @@ crate-type = ["cdylib"]
 # Only the wasm32 build has content, so native workspace builds pull in
 # neither the guest bindings nor GitHub.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-smithagents-plugin-protocol = { path = "../../crates/plugin-protocol", features = ["wasm-guest"] }
+smithagents-plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm-guest"] }
 smithagents-plugin-github = { path = "../github" }

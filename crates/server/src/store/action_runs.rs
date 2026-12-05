@@ -710,7 +710,7 @@ mod tests {
     };
     use smithagents_core::ids::{ActionBatchId, ActionRunId};
     use smithagents_plugin_protocol::{
-        Auth, HttpMethod, HttpRequest, MAX_PLAN_BODY_BYTES, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS,
+        Auth, HttpRequest, MAX_PLAN_BODY_BYTES, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS,
         MAX_PLAN_HEADER_BYTES, MAX_PLAN_REQUESTS, MAX_PLAN_TEXT_BYTES, MAX_PLAN_URL_BYTES,
         MAX_SOURCE_VERSION_BYTES,
     };
@@ -748,20 +748,17 @@ mod tests {
     /// `POST` whose body is 3 bytes, the last of them not UTF-8, and shows
     /// it with its header, its credential and its body's text.
     fn record(plugin: &str, state: RunState, when: DateTime<Utc>) -> RunRecord {
-        let send = ActionPlan {
-            summary: "Add a note to Item item-1".into(),
-            details: vec!["3 bytes".into()],
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: "https://fixture.invalid/note?draft=1".into(),
-                headers: vec![("X-Fixture".into(), "note".into())],
-                body: Some(vec![b'h', b'i', 0xff]),
-                auth: Some(Auth::Bearer {
+        let send = ActionPlan::new(
+            "Add a note to Item item-1",
+            vec![HttpRequest::post("https://fixture.invalid/note?draft=1")
+                .with_headers(vec![("X-Fixture".into(), "note".into())])
+                .with_body(Some(vec![b'h', b'i', 0xff]))
+                .with_auth(Some(Auth::Bearer {
                     secret: "token".into(),
-                }),
-            }],
-            source_version: Some("2026-11-30T08:59:00Z".into()),
-        };
+                }))],
+        )
+        .with_details(vec!["3 bytes".into()])
+        .with_source_version(Some("2026-11-30T08:59:00Z".into()));
         let shown = RunPlan::Requests {
             summary: "Add a note to Item item-1".into(),
             details: vec!["3 bytes".into()],
@@ -1750,29 +1747,27 @@ mod tests {
             requests: vec![shown; MAX_PLAN_REQUESTS],
         });
         let base = "https://fixture.invalid/";
-        let request = HttpRequest {
-            method: HttpMethod::Post,
-            url: format!("{base}{}", "n".repeat(MAX_PLAN_URL_BYTES - base.len())),
-            headers: (0..MAX_PLAN_HEADERS)
+        let request = HttpRequest::post(format!(
+            "{base}{}",
+            "n".repeat(MAX_PLAN_URL_BYTES - base.len())
+        ))
+        .with_headers(
+            (0..MAX_PLAN_HEADERS)
                 .map(|n| {
                     let value = "v".repeat(MAX_PLAN_HEADER_BYTES / MAX_PLAN_HEADERS - 4);
                     (format!("X-{n:0>2}"), value)
                 })
                 .collect(),
-            body: None,
-            auth: Some(Auth::Bearer {
-                secret: "token".into(),
-            }),
-        };
+        )
+        .with_auth(Some(Auth::Bearer {
+            secret: "token".into(),
+        }));
         let mut requests = vec![request; MAX_PLAN_REQUESTS];
         requests[0].body = Some(vec![0xff; MAX_PLAN_BODY_BYTES]);
         r.plan = Some(PlanToSend::Requests {
-            plan: ActionPlan {
-                summary: "s".repeat(MAX_PLAN_TEXT_BYTES),
-                details: vec!["d".repeat(MAX_PLAN_TEXT_BYTES); MAX_PLAN_DETAILS],
-                requests,
-                source_version: Some("v".repeat(MAX_SOURCE_VERSION_BYTES)),
-            },
+            plan: ActionPlan::new("s".repeat(MAX_PLAN_TEXT_BYTES), requests)
+                .with_details(vec!["d".repeat(MAX_PLAN_TEXT_BYTES); MAX_PLAN_DETAILS])
+                .with_source_version(Some("v".repeat(MAX_SOURCE_VERSION_BYTES))),
         });
         r.run.plan_digest = Some(made_up_digest());
         r.run.outcome = Some(RunOutcome {

@@ -865,8 +865,8 @@ async fn github_on(store: Store) -> Github {
 
     let mut manifest =
         Manifest::parse(include_str!("../../../plugins/github/plugin.toml")).unwrap();
-    manifest.commands.clear();
-    manifest.secrets[0].from_command = None;
+    manifest.commands_mut_for_test().clear();
+    manifest.secrets_mut_for_test()[0].from_command = None;
     let plugin: Arc<dyn Plugin> = Arc::new(AtFake {
         base: fake.base.clone(),
     });
@@ -1301,14 +1301,7 @@ interval_secs = 300
 
 /// One stored record as the plugin wrote it before its ids were identities.
 fn old_item(id: &str, title: &str, fields: Value) -> Item {
-    Item {
-        id: id.into(),
-        title: title.into(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, title).with_fields(fields)
 }
 
 /// What a daemon of today holds for one configured repository: the plugin
@@ -1369,13 +1362,9 @@ async fn seed_an_older_daemons_records(store: &Store) {
         ),
     ];
     for (resource, item, cursor) in records {
-        let page = SyncPage {
-            upserts: vec![item],
-            deletes: vec![],
-            next_cursor: cursor.map(str::to_string),
-            done: true,
-            snapshot_complete: false,
-        };
+        let page = SyncPage::new(vec![item])
+            .with_next_cursor(cursor.map(str::to_string))
+            .with_done(true);
         store
             .apply_page(
                 "github",
@@ -2640,9 +2629,9 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
     assert_eq!(found.len(), 1);
     let d = &found[0];
     assert_eq!(d.origin(), Origin::Builtin);
-    assert_eq!(d.manifest().id.as_ref(), "github");
-    assert_eq!(d.manifest().host, HostMode::Wasm);
-    assert_eq!(d.manifest().contract, 2);
+    assert_eq!(d.manifest().id().as_ref(), "github");
+    assert_eq!(d.manifest().host(), HostMode::Wasm);
+    assert_eq!(d.manifest().contract(), 2);
 
     let engine = WasmEngine::new(None).unwrap();
     let PluginBackend::Code(rt) = load_backend(d, Some(&engine)).await.unwrap() else {
@@ -2662,11 +2651,7 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
     let sync_err = rt
         .sync(
             services.begin_call(CallPurpose::Sync),
-            SyncRequest {
-                resource: "repository".into(),
-                cursor: None,
-                settings: json!({}),
-            },
+            SyncRequest::new("repository", None, json!({})),
         )
         .await;
     assert!(
@@ -2680,13 +2665,8 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
         let plan_err = rt
             .plan_action(
                 services.begin_call(CallPurpose::Plan),
-                ActionRequest {
-                    action: action.into(),
-                    resource: Some("issue".into()),
-                    target: None,
-                    inputs: json!({}),
-                    settings: json!({ "repositories": [REPO] }),
-                },
+                ActionRequest::new(action, json!({}), json!({ "repositories": [REPO] }))
+                    .with_resource(Some("issue".into())),
             )
             .await;
         assert!(

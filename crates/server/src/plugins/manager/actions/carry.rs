@@ -363,6 +363,7 @@ impl Run<'_> {
                 Err(e @ (HttpError::Timeout | HttpError::Transport { .. })) => {
                     return self.end(RunState::Failed, got_no_answer(n, m, &e)).await
                 }
+                Err(e) => return self.end(RunState::Failed, got_no_answer(n, m, &e)).await,
             }
         }
 
@@ -372,13 +373,9 @@ impl Run<'_> {
         let completed = match &loaded.backend {
             PluginBackend::Code(rt) => {
                 let call = loaded.services.begin_call(CallPurpose::Complete);
-                let req = ActionRequest {
-                    action: decl.id.clone(),
-                    resource,
-                    target: target.as_ref().map(plan::item_of),
-                    inputs: self.record.inputs.clone(),
-                    settings,
-                };
+                let req = ActionRequest::new(decl.id.clone(), self.record.inputs.clone(), settings)
+                    .with_resource(resource)
+                    .with_target(target.as_ref().map(plan::item_of));
                 rt.complete_action(call, req, approved, responses).await
             }
             PluginBackend::Command | PluginBackend::ManifestOnly => Err(CallError::Contract {
@@ -492,7 +489,7 @@ impl Run<'_> {
             message: (!message.is_empty()).then_some(message),
             url: outcome.kept_url(),
         });
-        let declared = self.plugin.manifest.resources.len();
+        let declared = self.plugin.manifest.resources().len();
         let named: Vec<String> = outcome.sync.iter().take(declared).cloned().collect();
         self.finish(RunState::Done, None, &named).await;
     }

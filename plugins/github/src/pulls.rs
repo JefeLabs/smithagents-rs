@@ -1,7 +1,7 @@
 //! The `pull_request` resource: newest update first, stopping at the mark.
 
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
+use smithagents_plugin_sdk::{HostApi, Item, PluginError, SyncPage};
 
 use crate::cursor::{keep_newest, normalize_ts, Cursor};
 use crate::http::{refused_next, Next};
@@ -50,13 +50,15 @@ fn item(repo: &str, entry: &Value) -> Option<Item> {
     let n = entry.get("number")?.as_u64()?;
     let updated = opt_str(entry, "updated_at");
     let parent = identity(repo);
-    Some(Item {
-        id: format!("{parent}#{n}"),
-        title: truncate_title(opt_str(entry, "title").unwrap_or("(no title)")),
-        url: web_url(entry),
-        updated_at: updated.and_then(parse_time),
-        version: updated.map(str::to_string).filter(|v| v.len() <= 1024),
-        fields: fields([
+    Some(
+        Item::new(
+            format!("{parent}#{n}"),
+            truncate_title(opt_str(entry, "title").unwrap_or("(no title)")),
+        )
+        .with_url(web_url(entry))
+        .with_updated_at(updated.and_then(parse_time))
+        .with_version(updated.map(str::to_string).filter(|v| v.len() <= 1024))
+        .with_fields(fields([
             ("repository", Some(json!(parent))),
             ("number", Some(json!(n))),
             ("reference", Some(json!(format!("#{n}")))),
@@ -70,8 +72,8 @@ fn item(repo: &str, entry: &Value) -> Option<Item> {
             ("created_at", datetime(entry, "created_at")),
             ("closed_at", datetime(entry, "closed_at")),
             ("merged_at", datetime(entry, "merged_at")),
-        ]),
-    })
+        ])),
+    )
 }
 
 pub fn sync(
@@ -125,11 +127,7 @@ pub fn sync(
         Next::Refused => return Err(refused_next(&repo)),
         Next::None => cursor.finish_repo(&repo, repos.len(), newest),
     };
-    Ok(SyncPage {
-        upserts: upserts.items,
-        deletes: Vec::new(),
-        next_cursor: Some(cursor.encode()?),
-        done,
-        snapshot_complete: false,
-    })
+    Ok(SyncPage::new(upserts.items)
+        .with_next_cursor(Some(cursor.encode()?))
+        .with_done(done))
 }

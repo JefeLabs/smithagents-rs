@@ -189,13 +189,7 @@ impl PluginRuntime for Quiet {
 
     async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SyncPage {
-            upserts: vec![],
-            deletes: vec![],
-            next_cursor: None,
-            done: true,
-            snapshot_complete: false,
-        })
+        Ok(SyncPage::new(vec![]).with_done(true))
     }
 }
 
@@ -240,14 +234,14 @@ fn with_third_party() -> Vec<LoadedPlugin> {
 fn the_feedback_manifest_has_two_commands_and_no_resources() {
     let m = Manifest::parse(MANIFEST).unwrap();
 
-    assert_eq!(m.id.as_ref(), FEEDBACK_PLUGIN_ID);
+    assert_eq!(m.id().as_ref(), FEEDBACK_PLUGIN_ID);
     assert_eq!(FEEDBACK_PLUGIN_ID, "feedback");
-    assert_eq!(m.name, "Feedback");
-    assert_eq!(m.host, HostMode::InProcess);
-    assert_eq!(m.entry, None);
-    let names: Vec<&str> = m.commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(m.name(), "Feedback");
+    assert_eq!(m.host(), HostMode::InProcess);
+    assert_eq!(m.entry(), None);
+    let names: Vec<&str> = m.commands().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["gh", "agent-browser"]);
-    let (gh, browser) = (&m.commands[0], &m.commands[1]);
+    let (gh, browser) = (&m.commands()[0], &m.commands()[1]);
     assert_eq!(gh.label, "GitHub CLI");
     assert_eq!(gh.install_url.as_deref(), Some("https://cli.github.com/"));
     assert_eq!(gh.install, hints(&[("mise", "gh"), ("brew", "gh")]));
@@ -255,15 +249,15 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     assert_eq!(browser.install_url, None);
     assert_eq!(browser.install["mise"], "npm:agent-browser");
     assert_eq!(browser.install.len(), 1);
-    assert!(m.commands.iter().all(|c| c.min_version.is_none()));
-    assert!(m.resources.is_empty());
-    assert!(m.hosts.is_empty());
-    assert!(m.secrets.is_empty());
-    assert!(m.settings.is_empty());
+    assert!(m.commands().iter().all(|c| c.min_version.is_none()));
+    assert!(m.resources().is_empty());
+    assert!(m.hosts().is_empty());
+    assert!(m.secrets().is_empty());
+    assert!(m.settings().is_empty());
 
     // The daemon registers exactly this, as its first built-in plugin.
     let plugins = embedded_plugins();
-    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id.as_ref()).collect();
+    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
     assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
     assert_eq!(plugins[0].manifest, m);
     assert_eq!(plugins[0].origin, Origin::Builtin);
@@ -434,7 +428,10 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     let fake = FakeCommands::new(root.path(), true, true);
     // Nothing else, the embedded plugins come first.
     let ids = |plugins: &[LoadedPlugin]| -> Vec<String> {
-        plugins.iter().map(|p| p.manifest.id.to_string()).collect()
+        plugins
+            .iter()
+            .map(|p| p.manifest.id().to_string())
+            .collect()
     };
     assert_eq!(
         ids(&embedded_first(Vec::new())),

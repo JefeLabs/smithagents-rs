@@ -87,13 +87,7 @@ impl PluginRuntime for Counting {
                 message: "the service refused the token".into(),
             }));
         }
-        Ok(SyncPage {
-            upserts: vec![],
-            deletes: vec![],
-            next_cursor: None,
-            done: true,
-            snapshot_complete: false,
-        })
+        Ok(SyncPage::new(vec![]).with_done(true))
     }
 }
 

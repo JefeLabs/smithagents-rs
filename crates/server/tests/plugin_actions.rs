@@ -45,8 +45,8 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Item, LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpRequest, HttpResponse, Item,
+    LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::{router, ApiError, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -335,17 +335,12 @@ impl Counting {
             .as_ref()
             .map(|t| t.id.clone())
             .unwrap_or_default();
-        let one_post = |summary: String, details: Vec<String>, url: String| ActionPlan {
-            summary,
-            details,
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url,
-                headers: Vec::new(),
-                body: Some(b"n".to_vec()),
-                auth: None,
-            }],
-            source_version: None,
+        let one_post = |summary: String, details: Vec<String>, url: String| {
+            ActionPlan::new(
+                summary,
+                vec![HttpRequest::post(url).with_body(Some(b"n".to_vec()))],
+            )
+            .with_details(details)
         };
         match req.action.as_str() {
             "ordered" => {
@@ -399,18 +394,13 @@ impl Counting {
             "long-refusal" => Err(PluginError::Refused {
                 message: long_text(),
             }),
-            "long-denial" => Ok(ActionPlan {
-                summary: "Send a header no service takes".into(),
-                details: Vec::new(),
-                requests: vec![HttpRequest {
-                    method: HttpMethod::Post,
-                    url: req.settings["url"].as_str().unwrap_or_default().into(),
-                    headers: vec![("X bad ".repeat(4096 / 6), "v".into())],
-                    body: None,
-                    auth: None,
-                }],
-                source_version: None,
-            }),
+            "long-denial" => Ok(ActionPlan::new(
+                "Send a header no service takes",
+                vec![
+                    HttpRequest::post(req.settings["url"].as_str().unwrap_or_default())
+                        .with_headers(vec![("X bad ".repeat(4096 / 6), "v".into())]),
+                ],
+            )),
             _ => Fixture.plan_action(host, req),
         }
     }
@@ -430,20 +420,7 @@ impl Plugin for Counting {
             });
         }
         if req.resource == "notes" {
-            return Ok(SyncPage {
-                upserts: vec![Item {
-                    id: "note-1".into(),
-                    title: "t".repeat(300),
-                    url: None,
-                    updated_at: None,
-                    version: None,
-                    fields: json!({}),
-                }],
-                deletes: Vec::new(),
-                next_cursor: None,
-                done: true,
-                snapshot_complete: false,
-            });
+            return Ok(SyncPage::new(vec![Item::new("note-1", "t".repeat(300))]).with_done(true));
         }
         Fixture.sync(host, req)
     }
@@ -482,35 +459,25 @@ impl Plugin for Counting {
                 if last.is_some_and(|r| r.status >= 400) {
                     Err(PluginError::Refused { message })
                 } else {
-                    Ok(ActionOutcome {
-                        message,
-                        url: None,
-                        sync: Vec::new(),
-                    })
+                    Ok(ActionOutcome::new(message))
                 }
             }
             "slow-complete" => {
                 std::thread::sleep(Duration::from_millis(1000));
-                Ok(ActionOutcome {
-                    message: "late".into(),
-                    url: None,
-                    sync: Vec::new(),
-                })
+                Ok(ActionOutcome::new("late"))
             }
             // Its text is the kinds to sync, by commas, or the outcome's
             // address.
             "sync-note" | "linked-note" => {
                 let text = req.inputs["text"].as_str().unwrap_or_default();
                 let linked = req.action == "linked-note";
-                Ok(ActionOutcome {
-                    message: "noted".into(),
-                    url: linked.then(|| text.to_owned()),
-                    sync: if linked {
+                Ok(ActionOutcome::new("noted")
+                    .with_url(linked.then(|| text.to_owned()))
+                    .with_sync(if linked {
                         Vec::new()
                     } else {
                         text.split(',').map(str::to_owned).collect()
-                    },
-                })
+                    }))
             }
             // What the service echoed, from the body or the `x-echo` header
             // of the last answer, logged and put where `into` says.
@@ -524,11 +491,7 @@ impl Plugin for Counting {
                 let said = format!("said {echoed}");
                 host.log(LogLevel::Info, &said);
                 let outcome = |message: String, url: Option<String>| {
-                    Ok(ActionOutcome {
-                        message,
-                        url,
-                        sync: Vec::new(),
-                    })
+                    Ok(ActionOutcome::new(message).with_url(url))
                 };
                 match into.as_str() {
                     "url" => outcome(
@@ -3917,13 +3880,9 @@ impl Plugin for Efforts {
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(2));
         }
-        Ok(SyncPage {
-            upserts: self.records.lock().unwrap().clone(),
-            deletes: Vec::new(),
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::new(self.records.lock().unwrap().clone())
+            .with_done(true)
+            .with_snapshot_complete(true))
     }
 }
 
@@ -3934,14 +3893,7 @@ fn effort(id: &str, area: &str, task: Option<&str>, root: &str) -> Item {
     if let Some(task) = task {
         fields["task"] = json!(task);
     }
-    Item {
-        id: id.into(),
-        title: format!("Effort {id}"),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, format!("Effort {id}")).with_fields(fields)
 }
 
 /// A manager of the plugin `work`, with a scratch folder: `commands` (the
@@ -5856,18 +5808,10 @@ const LEFT_INPUT: &str = "zq-left-input";
 /// One `POST` of `n` to `url`, as a plan is sent.
 fn posting(url: &str) -> PlanToSend {
     PlanToSend::Requests {
-        plan: ActionPlan {
-            summary: "Note it".into(),
-            details: Vec::new(),
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: url.into(),
-                headers: Vec::new(),
-                body: Some(b"n".to_vec()),
-                auth: None,
-            }],
-            source_version: None,
-        },
+        plan: ActionPlan::new(
+            "Note it",
+            vec![HttpRequest::post(url).with_body(Some(b"n".to_vec()))],
+        ),
     }
 }
 
