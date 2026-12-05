@@ -3162,13 +3162,10 @@ async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
     ];
     let items: Vec<Item> = titles
         .iter()
-        .map(|(id, title)| Item {
-            id: (*id).into(),
-            title: (*title).into(),
-            url: None,
-            updated_at: Some(time(AT)),
-            version: Some("1".into()),
-            fields: json!({}),
+        .map(|(id, title)| {
+            Item::new(*id, *title)
+                .with_updated_at(Some(time(AT)))
+                .with_version(Some("1".into()))
         })
         .collect();
     apply(&fs, &m, "issue", items, &[]).await;
@@ -3255,17 +3252,20 @@ async fn fts5_triggers_stay_in_sync_across_updates_deletes_and_rollbacks() {
     let m = three_level_manifest();
 
     // Seed parent -> child -> grandchild + extra items.
-    let org = |id: &str, title: &str| Item {
-        title: title.into(),
-        ..fields_item(id, json!({}))
+    let org = |id: &str, title: &str| {
+        let mut it = fields_item(id, json!({}));
+        it.title = title.into();
+        it
     };
-    let repo_item = |id: &str, title: &str, org_id: &str| Item {
-        title: title.into(),
-        ..fields_item(id, json!({ "org": org_id }))
+    let repo_item = |id: &str, title: &str, org_id: &str| {
+        let mut it = fields_item(id, json!({ "org": org_id }));
+        it.title = title.into();
+        it
     };
-    let branch = |id: &str, title: &str, repo_id: &str| Item {
-        title: title.into(),
-        ..fields_item(id, json!({ "repository": repo_id }))
+    let branch = |id: &str, title: &str, repo_id: &str| {
+        let mut it = fields_item(id, json!({ "repository": repo_id }));
+        it.title = title.into();
+        it
     };
 
     fs.store
@@ -3498,14 +3498,9 @@ async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
                 } else {
                     format!("Routine background maintenance task #{idx}")
                 };
-                Item {
-                    id: format!("id-{idx:05}"),
-                    title,
-                    url: None,
-                    updated_at: Some(time(AT) + TimeDelta::seconds(idx as i64)),
-                    version: Some("1".into()),
-                    fields: json!({}),
-                }
+                Item::new(format!("id-{idx:05}"), title)
+                    .with_updated_at(Some(time(AT) + TimeDelta::seconds(idx as i64)))
+                    .with_version(Some("1".into()))
             })
             .collect();
         fs.store

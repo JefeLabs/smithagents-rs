@@ -929,20 +929,14 @@ pub(super) mod tests {
             let m = manifest.clone();
             writers.push(tokio::spawn(async move {
                 for step in 0..10usize {
-                    let page = SyncPage {
-                        upserts: vec![PluginItem {
-                            id: format!("w{w}-{step}"),
-                            title: format!("Item {w} {step}"),
-                            url: None,
-                            updated_at: Some(Utc::now()),
-                            version: Some("1".into()),
-                            fields: serde_json::json!({}),
-                        }],
-                        deletes: vec![],
-                        next_cursor: None,
-                        done: true,
-                        snapshot_complete: true,
-                    };
+                    let page = SyncPage::new(vec![PluginItem::new(
+                        format!("w{w}-{step}"),
+                        format!("Item {w} {step}"),
+                    )
+                    .with_updated_at(Some(Utc::now()))
+                    .with_version(Some("1".into()))])
+                    .with_done(true)
+                    .with_snapshot_complete(true);
                     s.apply_page("stress", "issue", "r1", &page, Utc::now(), None, false, &m)
                         .await
                         .unwrap();
