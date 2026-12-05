@@ -100,10 +100,11 @@
 //! `Masker::end_at_cut`) compare a value's lines and ends with the tail. Nothing here logs, and no error carries
 //! text.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::{Map, Value};
 use smithagents_plugin_host::Secret;
@@ -142,9 +143,194 @@ pub(crate) struct Masker {
     /// would put that value where another was printed, so its mark is
     /// `[secret]` in every form.
     values: Vec<(String, Secret)>,
-    /// Whether a value begins with this byte. Where the text's byte begins
-    /// none, no value starts.
-    starts: [bool; 256],
+    /// Leftmost-longest Aho-Corasick matcher over `values` in order.
+    values_ac: Option<AhoCorasick>,
+    /// Single-pass Aho-Corasick matcher over distinct `[NAME]` marks for logs.
+    log_marks_ac: Option<AhoCorasick>,
+    /// Prefix trie with failure links for O(1) amortized streaming hold-back.
+    prefix_trie: PrefixTrie,
+    /// Multiline secret lines (`>= MIN_MASKED_BYTES`) mapped to first index in `values`.
+    multiline_lines: HashMap<String, usize>,
+    /// Maximum byte length among `values`, or 0 when empty.
+    max_len: usize,
+}
+
+fn build_ac<'a, I>(patterns: I) -> Option<AhoCorasick>
+where
+    I: IntoIterator<Item = &'a str> + Clone,
+{
+    let mut iter = patterns.clone().into_iter();
+    iter.next()?;
+    AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .kind(Some(AhoCorasickKind::DFA))
+        .build(patterns.clone())
+        .or_else(|_| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(patterns)
+        })
+        .ok()
+}
+
+/// Compact Aho-Corasick prefix trie used to track proper prefixes of secrets
+/// during streaming (`TurnMasking::give_out`) and `read_more`.
+struct PrefixTrie {
+    root_next: [u32; 256],
+    children: Vec<Vec<(u8, u32)>>,
+    failure: Vec<u32>,
+    depth: Vec<u32>,
+    proper_prefix_pat: Vec<Option<u32>>,
+    longest_proper_prefix: Vec<u32>,
+    has_match: Vec<bool>,
+}
+
+impl Default for PrefixTrie {
+    fn default() -> Self {
+        Self {
+            root_next: [0; 256],
+            children: vec![Vec::new()],
+            failure: vec![0],
+            depth: vec![0],
+            proper_prefix_pat: vec![None],
+            longest_proper_prefix: vec![0],
+            has_match: vec![false],
+        }
+    }
+}
+
+impl PrefixTrie {
+    fn build(values: &[(String, Secret)]) -> Self {
+        let mut trie = Self::default();
+        for (pat_idx, (_, secret)) in values.iter().enumerate() {
+            let Ok(pat_u32) = u32::try_from(pat_idx) else {
+                continue;
+            };
+            trie.insert(matched(secret).as_bytes(), pat_u32);
+        }
+        trie.build_failure_links();
+        trie
+    }
+
+    fn insert(&mut self, bytes: &[u8], pat_idx: u32) {
+        let mut u = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let next = match find_child(&self.children[u], b) {
+                Some(child) => child as usize,
+                None => {
+                    let Ok(next_u32) = u32::try_from(self.children.len()) else {
+                        return;
+                    };
+                    let Ok(depth_u32) = u32::try_from(i + 1) else {
+                        return;
+                    };
+                    self.children.push(Vec::new());
+                    self.failure.push(0);
+                    self.depth.push(depth_u32);
+                    self.proper_prefix_pat.push(None);
+                    self.longest_proper_prefix.push(0);
+                    self.has_match.push(false);
+                    insert_child(&mut self.children[u], b, next_u32);
+                    next_u32 as usize
+                }
+            };
+            u = next;
+            if i + 1 < bytes.len() {
+                self.proper_prefix_pat[u].get_or_insert(pat_idx);
+            }
+        }
+        if !bytes.is_empty() {
+            self.has_match[u] = true;
+        }
+    }
+
+    fn build_failure_links(&mut self) {
+        let mut queue = VecDeque::new();
+        for &(b, child_u32) in &self.children[0] {
+            self.root_next[usize::from(b)] = child_u32;
+            let c = child_u32 as usize;
+            self.failure[c] = 0;
+            self.longest_proper_prefix[c] = if self.proper_prefix_pat[c].is_some() {
+                child_u32
+            } else {
+                0
+            };
+            queue.push_back(c);
+        }
+        while let Some(u) = queue.pop_front() {
+            let f_u = self.failure[u] as usize;
+            for idx in 0..self.children[u].len() {
+                let (b, child_u32) = self.children[u][idx];
+                let child = child_u32 as usize;
+                let mut f = f_u;
+                loop {
+                    if let Some(target) = find_child(&self.children[f], b) {
+                        self.failure[child] = target;
+                        break;
+                    }
+                    if f == 0 {
+                        self.failure[child] = 0;
+                        break;
+                    }
+                    f = self.failure[f] as usize;
+                }
+                let fc = self.failure[child] as usize;
+                if self.has_match[fc] {
+                    self.has_match[child] = true;
+                }
+                self.longest_proper_prefix[child] = if self.proper_prefix_pat[child].is_some() {
+                    child_u32
+                } else {
+                    self.longest_proper_prefix[fc]
+                };
+                queue.push_back(child);
+            }
+        }
+    }
+
+    fn step(&self, mut state: u32, b: u8) -> u32 {
+        while state != 0 {
+            if let Some(next) = find_child(&self.children[state as usize], b) {
+                return next;
+            }
+            state = self.failure[state as usize];
+        }
+        self.root_next[usize::from(b)]
+    }
+
+    fn earliest_wait(&self, bytes: &[u8], max_len: usize) -> Option<(usize, usize)> {
+        let tail_start = bytes.len().saturating_sub(max_len.saturating_sub(1));
+        let mut state = 0u32;
+        for &b in &bytes[tail_start..] {
+            state = self.step(state, b);
+        }
+        let lpp = self.longest_proper_prefix[state as usize] as usize;
+        if lpp == 0 {
+            return None;
+        }
+        let keep_len = self.depth[lpp] as usize;
+        let pat = self.proper_prefix_pat[lpp]? as usize;
+        Some((bytes.len() - keep_len, pat))
+    }
+}
+
+fn find_child(children: &[(u8, u32)], byte: u8) -> Option<u32> {
+    if children.len() <= 8 {
+        children
+            .iter()
+            .find(|&&(b, _)| b == byte)
+            .map(|&(_, next)| next)
+    } else {
+        children
+            .binary_search_by_key(&byte, |&(b, _)| b)
+            .ok()
+            .map(|idx| children[idx].1)
+    }
+}
+
+fn insert_child(children: &mut Vec<(u8, u32)>, byte: u8, next: u32) {
+    let pos = children.partition_point(|&(b, _)| b < byte);
+    children.insert(pos, (byte, next));
 }
 
 impl Masker {
@@ -161,13 +347,17 @@ impl Masker {
             let longer = matched(b_value).len().cmp(&matched(a_value).len());
             longer.then_with(|| a.cmp(b))
         });
-        let mut starts = [false; 256];
-        for (_, value) in &values {
-            if let Some(&first) = matched(value).as_bytes().first() {
-                starts[usize::from(first)] = true;
-            }
-        }
-        let mut masker = Masker { values, starts };
+        let max_len = values.first().map_or(0, |(_, value)| matched(value).len());
+        let values_ac = build_ac(values.iter().map(|(_, value)| matched(value)));
+        let prefix_trie = PrefixTrie::build(&values);
+        let mut masker = Masker {
+            values,
+            values_ac,
+            log_marks_ac: None,
+            prefix_trie,
+            multiline_lines: HashMap::new(),
+            max_len,
+        };
         let holds: Vec<bool> = masker
             .values
             .iter()
@@ -178,6 +368,28 @@ impl Masker {
                 HOLDS_A_VALUE.clone_into(name);
             }
         }
+        let mut multiline_lines = HashMap::new();
+        for (idx, (_, value)) in masker.values.iter().enumerate() {
+            for line in lines_of(matched(value)) {
+                if line.len() >= MIN_MASKED_BYTES {
+                    multiline_lines.entry(line.to_owned()).or_insert(idx);
+                }
+            }
+        }
+        masker.multiline_lines = multiline_lines;
+
+        let mut seen_marks = HashSet::new();
+        let mut marks = Vec::new();
+        for (name, _) in &masker.values {
+            if name != HOLDS_A_VALUE {
+                let mut mark = String::with_capacity(name.len() + 2);
+                Mask::Name.put(&mut mark, name);
+                if seen_marks.insert(mark.clone()) {
+                    marks.push(mark);
+                }
+            }
+        }
+        masker.log_marks_ac = build_ac(marks.iter().map(String::as_str));
         masker
     }
 
@@ -200,15 +412,19 @@ impl Masker {
     /// then each mark. A name that holds a value has the mark `[secret]`
     /// already.
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
-        let mut logged = self.masked(text, false, Mask::Log);
-        for (name, _) in &self.values {
-            let mut mark = String::new();
-            Mask::Name.put(&mut mark, name);
-            if mark != LOGGED_MASK && logged.contains(mark.as_str()) {
-                logged = logged.replace(mark.as_str(), LOGGED_MASK);
-            }
+        let logged = self.masked(text, false, Mask::Log);
+        let Some(ac) = &self.log_marks_ac else {
+            return logged;
+        };
+        if ac.find(&logged).is_none() {
+            return logged;
         }
-        logged
+        let mut out = String::with_capacity(logged.len());
+        ac.replace_all_with(&logged, &mut out, |_, _, dst| {
+            dst.push_str(LOGGED_MASK);
+            true
+        });
+        out
     }
 
     /// `text` masked as `mask` says. A tool's summary (`summary`) that ends
@@ -265,8 +481,77 @@ impl Masker {
         mask: Mask,
         masked: &mut String,
     ) -> (&'t str, Option<&str>) {
+        if more {
+            return self.read_more(text, mask, masked);
+        }
+        let Some(ac) = &self.values_ac else {
+            return self.read_slow(text, false, mask, masked);
+        };
+        let mut pos = 0usize;
+        for mat in ac.find_iter(text) {
+            masked.push_str(&text[pos..mat.start()]);
+            let name = &self.values[mat.pattern().as_usize()].0;
+            mask.put(masked, name);
+            pos = mat.end();
+        }
+        masked.push_str(&text[pos..]);
+        (&text[text.len()..], None)
+    }
+
+    fn read_more<'t>(
+        &self,
+        text: &'t str,
+        mask: Mask,
+        masked: &mut String,
+    ) -> (&'t str, Option<&str>) {
+        let Some(ac) = &self.values_ac else {
+            return self.read_slow(text, true, mask, masked);
+        };
+        let mut pos = 0usize;
+        let mut wait = self
+            .prefix_trie
+            .earliest_wait(text.as_bytes(), self.max_len);
+        while let Some(mat) = ac.find(&text[pos..]) {
+            let m_start = pos + mat.start();
+            let m_end = pos + mat.end();
+            if let Some((w, pat)) = wait {
+                if m_start >= w {
+                    masked.push_str(&text[pos..w]);
+                    return (&text[w..], Some(&self.values[pat].0));
+                }
+            }
+            masked.push_str(&text[pos..m_start]);
+            let name = &self.values[mat.pattern().as_usize()].0;
+            mask.put(masked, name);
+            pos = m_end;
+            if let Some((w, _)) = wait {
+                if pos > w {
+                    wait = self
+                        .prefix_trie
+                        .earliest_wait(&text.as_bytes()[pos..], self.max_len)
+                        .map(|(rel_w, pat)| (pos + rel_w, pat));
+                }
+            }
+        }
+        if let Some((w, pat)) = wait {
+            if pos <= w {
+                masked.push_str(&text[pos..w]);
+                return (&text[w..], Some(&self.values[pat].0));
+            }
+        }
+        masked.push_str(&text[pos..]);
+        (&text[text.len()..], None)
+    }
+
+    fn read_slow<'t>(
+        &self,
+        text: &'t str,
+        more: bool,
+        mask: Mask,
+        masked: &mut String,
+    ) -> (&'t str, Option<&str>) {
         let mut rest = text;
-        while let Some(next) = self.next(rest, more) {
+        while let Some(next) = self.next_slow(rest, more) {
             rest = match next {
                 Next::Value(name, after) => {
                     mask.put(masked, name);
@@ -290,14 +575,26 @@ impl Masker {
     /// value first), so nothing is ever masked by less than a whole value
     /// that starts there.
     fn read_tail(&self, tail: &str, cut: bool, mask: Mask, masked: &mut String) {
-        let mut rest = tail;
+        let mut pos = 0usize;
         let mut line_start = true;
         let mut at_cut = cut;
-        while let Some(next) = self.next(rest, false) {
-            let mut found = match next {
-                Next::Value(name, after) => Some((name, after)),
-                Next::Kept(..) | Next::Wait(_) => None,
-            };
+        while pos < tail.len() {
+            let rest = &tail[pos..];
+            let next_mat = self
+                .values_ac
+                .as_ref()
+                .and_then(|ac| ac.find(rest))
+                .map(|m| {
+                    (
+                        m.start(),
+                        m.end(),
+                        self.values[m.pattern().as_usize()].0.as_str(),
+                    )
+                });
+            let val_at_pos = next_mat
+                .filter(|(start, _, _)| *start == 0)
+                .map(|(_, end, name)| (name, &rest[end..]));
+            let mut found = val_at_pos;
             if line_start {
                 found = longer(found, self.line_at(rest));
             }
@@ -305,20 +602,36 @@ impl Masker {
                 found = longer(found, self.end_at_cut(rest));
                 at_cut = false;
             }
-            rest = match (found, next) {
-                (Some((name, after)), _) => {
+            if let Some((name, after)) = found {
+                mask.put(masked, name);
+                pos = tail.len() - after.len();
+                line_start = false;
+                continue;
+            }
+            let nl = rest.find('\n');
+            match (next_mat, nl) {
+                (Some((m_start, m_end, name)), Some(nl_pos)) if m_start < nl_pos => {
+                    masked.push_str(&rest[..m_start]);
                     mask.put(masked, name);
+                    pos += m_end;
                     line_start = false;
-                    after
                 }
-                (None, Next::Kept(c, after)) => {
-                    masked.push(c);
-                    line_start = c == '\n';
-                    after
+                (Some((m_start, m_end, name)), None) => {
+                    masked.push_str(&rest[..m_start]);
+                    mask.put(masked, name);
+                    pos += m_end;
+                    line_start = false;
                 }
-                // A value is `found`, and nothing waits with no more text.
-                (None, Next::Value(..) | Next::Wait(_)) => break,
-            };
+                (_, Some(nl_pos)) => {
+                    masked.push_str(&rest[..=nl_pos]);
+                    pos += nl_pos + 1;
+                    line_start = true;
+                }
+                (None, None) => {
+                    masked.push_str(rest);
+                    break;
+                }
+            }
         }
     }
 
@@ -331,11 +644,8 @@ impl Masker {
         if line.len() < MIN_MASKED_BYTES {
             return None;
         }
-        let (name, _) = self
-            .values
-            .iter()
-            .find(|(_, value)| lines_of(matched(value)).any(|own| own == line))?;
-        Some((name, rest.strip_prefix(line)?))
+        let &idx = self.multiline_lines.get(line)?;
+        Some((&self.values[idx].0, rest.strip_prefix(line)?))
     }
 
     /// At the start of a tail that was cut: the longest start of `rest`, of
@@ -437,25 +747,20 @@ impl Masker {
         }
     }
 
-    /// What starts at the beginning of `rest`: the longest value that does;
-    /// or, when more text may come after `rest` and `rest` is a proper start
-    /// of a value, nothing decided yet (a longer value outranks a shorter
-    /// one that is whole); else its first character, kept. `None` once
-    /// `rest` is empty.
-    ///
-    /// Where a value is compared with the text, beside the stderr tail's
-    /// rules.
-    fn next<'t>(&self, rest: &'t str, more: bool) -> Option<Next<'_, 't>> {
+    /// Fallback character-at-a-time scan used only if `AhoCorasick` could not
+    /// be built.
+    fn next_slow<'t>(&self, rest: &'t str, more: bool) -> Option<Next<'_, 't>> {
         let first = *rest.as_bytes().first()?;
-        if self.starts[usize::from(first)] {
-            for (name, value) in &self.values {
-                let value = matched(value);
-                if let Some(after) = rest.strip_prefix(value) {
-                    return Some(Next::Value(name, after));
-                }
-                if more && value.starts_with(rest) {
-                    return Some(Next::Wait(name));
-                }
+        for (name, value) in &self.values {
+            let value = matched(value);
+            if value.as_bytes().first().copied() != Some(first) {
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix(value) {
+                return Some(Next::Value(name, after));
+            }
+            if more && value.starts_with(rest) {
+                return Some(Next::Wait(name));
             }
         }
         let mut chars = rest.chars();
@@ -618,12 +923,16 @@ pub(crate) fn masked_events(
 /// A turn's events on their way through a [`Masker`].
 struct TurnMasking {
     masker: Arc<Masker>,
-    /// The assistant text not given out yet: from the first place where a
-    /// value may start once more text comes. A proper start of a value, so
-    /// shorter than the longest one.
+    /// Buffer holding the active held suffix `&self.held[self.held_start..]`.
     held: String,
+    /// Byte offset where the active proper prefix begins in `self.held`.
+    held_start: usize,
+    /// Incremental prefix-trie state after feeding `&self.held[self.held_start..]`.
+    prefix_state: u32,
+    /// Whether any complete secret ended inside `&self.held[self.held_start..]`.
+    has_match_in_held: bool,
     /// The events beside the text that came while text was held, each with
-    /// how many bytes of `held` came before it.
+    /// how many bytes of `&self.held[self.held_start..]` came before it.
     waiting: VecDeque<(usize, HarnessEvent)>,
     /// What can go out, in order.
     ready: VecDeque<HarnessEvent>,
@@ -634,9 +943,16 @@ impl TurnMasking {
         TurnMasking {
             masker,
             held: String::new(),
+            held_start: 0,
+            prefix_state: 0,
+            has_match_in_held: false,
             waiting: VecDeque::new(),
             ready: VecDeque::new(),
         }
+    }
+
+    fn held_len(&self) -> usize {
+        self.held.len() - self.held_start
     }
 
     /// Takes the stream's next event. Every kind is named, with no arm for
@@ -645,8 +961,12 @@ impl TurnMasking {
     fn take(&mut self, event: HarnessEvent) {
         match event {
             HarnessEvent::AssistantText { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                let scan_from = self.held.len();
                 self.held.push_str(&text);
-                self.give_out(true);
+                self.give_out_more(scan_from);
             }
             // What an agent wrote, masked whole; the text before it ends. The
             // summary may end with the mark of a cut, before which a part of
@@ -697,12 +1017,12 @@ impl TurnMasking {
 
     /// The stream ended: what is held goes out.
     fn end(&mut self) {
-        self.give_out(false);
+        self.give_out_end();
     }
 
     /// An event that ends the text goes out after all of what is held.
     fn ends_text(&mut self, event: HarnessEvent) {
-        self.give_out(false);
+        self.give_out_end();
         self.ready.push_back(event);
     }
 
@@ -710,52 +1030,216 @@ impl TurnMasking {
     /// it: now, or behind what is held. It waits only while text is held:
     /// until the next text, tool line or end.
     fn beside(&mut self, event: HarnessEvent) {
-        if self.held.is_empty() {
+        let len = self.held_len();
+        if len == 0 {
             self.ready.push_back(event);
         } else {
-            self.waiting.push_back((self.held.len(), event));
+            self.waiting.push_back((len, event));
         }
     }
 
-    /// Gives out the held text, masked, as far as it is decided: all of it
-    /// when no more text comes, else up to the first place a value may
-    /// start. Each waiting event goes out once the text before it has: one
-    /// that came inside a value, right after the value's mask.
-    fn give_out(&mut self, more: bool) {
-        let held = std::mem::take(&mut self.held);
-        let mut rest = held.as_str();
-        let mut text = String::new();
-        loop {
-            let decided = held.len() - rest.len();
-            while self
-                .waiting
-                .front()
-                .is_some_and(|(after, _)| *after <= decided)
-            {
-                put_text(&mut self.ready, &mut text);
-                if let Some((_, event)) = self.waiting.pop_front() {
-                    self.ready.push_back(event);
-                }
-            }
-            rest = match self.masker.next(rest, more) {
-                Some(Next::Value(name, after)) => {
-                    Mask::Name.put(&mut text, name);
-                    after
-                }
-                Some(Next::Kept(c, after)) => {
-                    text.push(c);
-                    after
-                }
-                Some(Next::Wait(_)) | None => break,
-            };
-        }
-        put_text(&mut self.ready, &mut text);
-        let decided = held.len() - rest.len();
+    fn advance_held_window(&mut self, decided: usize) {
         for (after, _) in &mut self.waiting {
             *after = after.saturating_sub(decided);
         }
-        self.held = rest.to_owned();
+        self.held_start += decided;
+        if self.held_start == self.held.len() {
+            self.held.clear();
+            self.held_start = 0;
+        } else if self.held_start >= 4096 && self.held_start * 2 >= self.held.len() {
+            self.held.drain(..self.held_start);
+            self.held_start = 0;
+        }
     }
+
+    /// Incrementally advances `prefix_state` over the newly appended bytes
+    /// starting at `scan_from` and emits decided text in O(1) amortized time
+    /// per byte.
+    fn give_out_more(&mut self, scan_from: usize) {
+        let trie = &self.masker.prefix_trie;
+        for &b in &self.held.as_bytes()[scan_from..] {
+            self.prefix_state = trie.step(self.prefix_state, b);
+            if trie.has_match[self.prefix_state as usize] {
+                self.has_match_in_held = true;
+            }
+        }
+        let active_len = self.held_len();
+        let lpp = trie.longest_proper_prefix[self.prefix_state as usize] as usize;
+        let new_keep = trie.depth[lpp] as usize;
+        let popped = active_len - new_keep;
+        if popped == 0 {
+            return;
+        }
+        if !self.has_match_in_held {
+            let active = &self.held[self.held_start..];
+            let mut cursor = 0usize;
+            let mut text = String::new();
+            emit_plain_with_waiting(
+                active,
+                &mut cursor,
+                popped,
+                &mut self.waiting,
+                &mut self.ready,
+                &mut text,
+            );
+            put_text(&mut self.ready, &mut text);
+            self.advance_held_window(popped);
+            return;
+        }
+        let decided = emit_slice(
+            &self.masker,
+            &self.held[self.held_start..],
+            true,
+            &mut self.waiting,
+            &mut self.ready,
+        );
+        self.advance_held_window(decided);
+        self.recompute_prefix_state();
+    }
+
+    fn give_out_end(&mut self) {
+        if self.held_len() > 0 {
+            let decided = emit_slice(
+                &self.masker,
+                &self.held[self.held_start..],
+                false,
+                &mut self.waiting,
+                &mut self.ready,
+            );
+            self.advance_held_window(decided);
+        }
+        while let Some((_, event)) = self.waiting.pop_front() {
+            self.ready.push_back(event);
+        }
+        self.held.clear();
+        self.held_start = 0;
+        self.prefix_state = 0;
+        self.has_match_in_held = false;
+    }
+
+    fn recompute_prefix_state(&mut self) {
+        let trie = &self.masker.prefix_trie;
+        let mut state = 0u32;
+        let mut has_match = false;
+        for &b in &self.held.as_bytes()[self.held_start..] {
+            state = trie.step(state, b);
+            if trie.has_match[state as usize] {
+                has_match = true;
+            }
+        }
+        self.prefix_state = state;
+        self.has_match_in_held = has_match;
+    }
+}
+
+fn emit_plain_with_waiting(
+    slice: &str,
+    cursor: &mut usize,
+    end: usize,
+    waiting: &mut VecDeque<(usize, HarnessEvent)>,
+    ready: &mut VecDeque<HarnessEvent>,
+    text_out: &mut String,
+) {
+    while let Some(&(after, _)) = waiting.front() {
+        if after > end {
+            break;
+        }
+        if after > *cursor {
+            text_out.push_str(&slice[*cursor..after]);
+            *cursor = after;
+        }
+        put_text(ready, text_out);
+        if let Some((_, event)) = waiting.pop_front() {
+            ready.push_back(event);
+        }
+    }
+    if *cursor < end {
+        text_out.push_str(&slice[*cursor..end]);
+        *cursor = end;
+    }
+}
+
+fn emit_slice(
+    masker: &Masker,
+    slice: &str,
+    more: bool,
+    waiting: &mut VecDeque<(usize, HarnessEvent)>,
+    ready: &mut VecDeque<HarnessEvent>,
+) -> usize {
+    let Some(ac) = &masker.values_ac else {
+        return emit_slice_slow(masker, slice, more, waiting, ready);
+    };
+    let mut wait = if more {
+        masker
+            .prefix_trie
+            .earliest_wait(slice.as_bytes(), masker.max_len)
+    } else {
+        None
+    };
+    let mut pos = 0usize;
+    let mut text = String::new();
+    while let Some(mat) = ac.find(&slice[pos..]) {
+        let m_start = pos + mat.start();
+        let m_end = pos + mat.end();
+        if let Some((w, _)) = wait {
+            if m_start >= w {
+                emit_plain_with_waiting(slice, &mut pos, w, waiting, ready, &mut text);
+                put_text(ready, &mut text);
+                return w;
+            }
+        }
+        emit_plain_with_waiting(slice, &mut pos, m_start, waiting, ready, &mut text);
+        Mask::Name.put(&mut text, &masker.values[mat.pattern().as_usize()].0);
+        pos = m_end;
+        if let Some((w, _)) = wait {
+            if pos > w {
+                wait = masker
+                    .prefix_trie
+                    .earliest_wait(&slice.as_bytes()[pos..], masker.max_len)
+                    .map(|(rel_w, pat)| (pos + rel_w, pat));
+            }
+        }
+    }
+    let stop = match wait {
+        Some((w, _)) if pos <= w => w,
+        _ => slice.len(),
+    };
+    emit_plain_with_waiting(slice, &mut pos, stop, waiting, ready, &mut text);
+    put_text(ready, &mut text);
+    stop
+}
+
+fn emit_slice_slow(
+    masker: &Masker,
+    slice: &str,
+    more: bool,
+    waiting: &mut VecDeque<(usize, HarnessEvent)>,
+    ready: &mut VecDeque<HarnessEvent>,
+) -> usize {
+    let mut rest = slice;
+    let mut text = String::new();
+    loop {
+        let decided = slice.len() - rest.len();
+        while waiting.front().is_some_and(|(after, _)| *after <= decided) {
+            put_text(ready, &mut text);
+            if let Some((_, event)) = waiting.pop_front() {
+                ready.push_back(event);
+            }
+        }
+        rest = match masker.next_slow(rest, more) {
+            Some(Next::Value(name, after)) => {
+                Mask::Name.put(&mut text, name);
+                after
+            }
+            Some(Next::Kept(c, after)) => {
+                text.push(c);
+                after
+            }
+            Some(Next::Wait(_)) | None => break,
+        };
+    }
+    put_text(ready, &mut text);
+    slice.len() - rest.len()
 }
 
 /// Puts `text` in `ready` as one assistant text, unless it is empty.
@@ -1963,6 +2447,78 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn sixty_four_secrets_one_mib_streamed_one_byte_at_a_time_is_fast() {
+        let mut pairs = Vec::with_capacity(64);
+        for i in 0..64 {
+            let name = format!("SECRET_{i:02}");
+            let value = if i % 4 == 0 {
+                format!("zzzzzzzzzzzz-5ecret-{i:02}-{}", "x".repeat(i % 16 + 4))
+            } else {
+                format!("tok_{i:02}_abcdef0123456789_{}", "y".repeat(i % 12))
+            };
+            pairs.push((name, value));
+        }
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        let env = env_of(&refs);
+        let masker = Arc::new(Masker::new(&env));
+
+        // Build 1 MiB mixing ordinary text, long near-miss prefixes, and all 64 secrets.
+        let mut whole = String::with_capacity(1 << 20);
+        let mut idx = 0usize;
+        while whole.len() < (1 << 20) {
+            whole.push_str("ordinary text chunk ");
+            whole.push_str("zzzzzzzzzzzz");
+            whole.push_str(" near miss ");
+            whole.push_str(&pairs[idx % pairs.len()].1);
+            whole.push('\n');
+            idx += 1;
+        }
+        whole.truncate(1 << 20);
+        while !whole.is_char_boundary(whole.len()) {
+            whole.pop();
+        }
+
+        let start = std::time::Instant::now();
+        let expected = masker.mask(&whole);
+        let mask_elapsed = start.elapsed();
+
+        let stream_start = std::time::Instant::now();
+        let pieces: Vec<HarnessEvent> = whole
+            .as_bytes()
+            .iter()
+            .map(|&b| text(std::str::from_utf8(&[b]).unwrap()))
+            .collect();
+        let out = block_on(
+            masked_events(stream::iter(pieces).boxed(), Arc::clone(&masker)).collect::<Vec<_>>(),
+        );
+        let stream_elapsed = stream_start.elapsed();
+
+        assert_eq!(texts(&out), expected);
+        for (_, value) in &pairs {
+            assert!(!expected.contains(value), "leaked secret in masked output");
+        }
+
+        // Log masking across 64 secrets in a single pass.
+        let log_elapsed = {
+            let t = std::time::Instant::now();
+            let logged = masker.mask_for_log(&expected);
+            assert!(!logged.contains("SECRET_"));
+            t.elapsed()
+        };
+
+        // Generous upper bound for unoptimized debug CI, while catching O(N^2) regressions.
+        assert!(
+            mask_elapsed < std::time::Duration::from_secs(2)
+                && stream_elapsed < std::time::Duration::from_secs(5)
+                && log_elapsed < std::time::Duration::from_secs(2),
+            "masker took too long: mask={mask_elapsed:?}, stream={stream_elapsed:?}, log={log_elapsed:?}"
+        );
     }
 
     /// Drops `value` one level at a time.
