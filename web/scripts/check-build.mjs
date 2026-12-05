@@ -18,6 +18,8 @@ const hash = createHash("sha256").update(boot[1], "utf8").digest("base64");
 const csp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(head)[1];
 assert.ok(csp.includes(`'sha256-${hash}'`), "CSP hash must equal sha256 of the bootstrap");
 assert.ok(csp.startsWith("default-src 'none'"), "CSP default-src");
+assert.ok(csp.includes("connect-src 'none'"), "CSP must enforce connect-src 'none'");
+assert.ok(!/connect-src[^;]*(127\.0\.0\.1:\*|localhost:\*)/.test(csp), "CSP must not allow wildcard loopback ports");
 assert.ok(!/unsafe-inline|unsafe-eval/.test(csp.replace("style-src-attr 'unsafe-inline'", "")), "CSP too loose");
 const firstSheet = head.search(/<link[^>]*stylesheet|<style/);
 assert.ok(firstSheet < 0 || firstScript < firstSheet, "bootstrap must precede first <link>/<style>");

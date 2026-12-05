@@ -107,9 +107,9 @@ describe("Chat", () => {
         }
         return sse(textStream("recovered"));
       }
-      if (url.includes("/v1/agents?")) {
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
         await pollGate;
-        return new Response(JSON.stringify([{ ...agent, state: "idle" }]), { status: 200 });
+        return new Response(JSON.stringify({ ...agent, state: "idle" }), { status: 200 });
       }
       return new Response("[]", { status: 200 });
     });
@@ -141,7 +141,9 @@ describe("Chat", () => {
   it("shows stream error chunks and re-enables the composer", async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") return sse([{ type: "start" }, { type: "error", errorText: "model exploded" }, { type: "finish" }]);
-      if (url.includes("/v1/agents?")) return new Response(JSON.stringify([{ ...agent, state: "idle" }]), { status: 200 });
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
+        return new Response(JSON.stringify({ ...agent, state: "idle" }), { status: 200 });
+      }
       return new Response("[]", { status: 200 });
     });
     mount([]);
@@ -160,21 +162,21 @@ describe("Chat", () => {
     const links = Array.from(container.querySelectorAll("a"));
     expect(links).toHaveLength(1);
     const a = links[0]!;
-    expect(a.getAttribute("href")).toBe("https://example.com");
+    expect(a.getAttribute("href")).toBe("https://example.com/");
     expect(a.getAttribute("rel")).toBe("noreferrer noopener");
     expect(a.getAttribute("target")).toBe("_blank");
     expect(container.textContent).toContain("bad");
     expect(container.querySelector('a[href^="javascript"]')).toBeNull();
     const notPrevented = fireEvent.click(a);
     expect(notPrevented).toBe(false);
-    expect(hook).toHaveBeenCalledWith("https://example.com");
+    expect(hook).toHaveBeenCalledWith("https://example.com/");
   });
 
   it("falls back to window.open when the host hook is absent", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const { container } = mount([{ id: "a", role: "assistant", parts: [{ type: "text", text: "[x](https://example.com)" }] }]);
     expect(fireEvent.click(container.querySelector("a")!)).toBe(false);
-    expect(open).toHaveBeenCalledWith("https://example.com", "_blank", "noopener,noreferrer");
+    expect(open).toHaveBeenCalledWith("https://example.com/", "_blank", "noopener,noreferrer");
   });
 });
 
@@ -205,9 +207,9 @@ describe("rejoin a working agent", () => {
       let polls = 0;
       fetchMock.mockImplementation(async (url: string) => {
         const j = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
-        if (url.includes("/v1/agents?")) {
+        if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
           polls++;
-          return j([{ ...agent, state: polls < 2 ? "working" : "idle" }]);
+          return j({ ...agent, state: polls < 2 ? "working" : "idle" });
         }
         return j([{ id: "n1", agent_id: "ag1", seq: 1, role: "assistant", text: "fresh reply", created_at: "" }]);
       });
@@ -256,7 +258,7 @@ describe("click policy", () => {
     expect(hook).not.toHaveBeenCalled();
     a.setAttribute("href", "https://example.com");
     expect(fireEvent(a, new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }))).toBe(false);
-    expect(hook).toHaveBeenCalledWith("https://example.com");
+    expect(hook).toHaveBeenCalledWith("https://example.com/");
   });
 });
 
@@ -276,7 +278,9 @@ describe("network failure on send", () => {
     let historyCalls = 0;
     fetchMock.mockImplementation(async (url: string) => {
       if (url.endsWith("/chat")) throw new TypeError("network down");
-      if (url.includes("/v1/agents?")) return new Response(JSON.stringify([{ ...agent, state: "idle" }]), { status: 200 });
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
+        return new Response(JSON.stringify({ ...agent, state: "idle" }), { status: 200 });
+      }
       historyCalls++;
       return new Response(
         JSON.stringify([{ id: "s1", agent_id: "ag1", seq: 1, role: "user", text: "stored msg", created_at: "" }]),
@@ -303,7 +307,9 @@ describe("resync after an abnormal end", () => {
     let running = true;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") return j({ error: "turn_in_progress", message: "busy" }, 409);
-      if (url.includes("/v1/agents?")) return j([{ ...agent, state: running ? "working" : "idle" }]);
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
+        return j({ ...agent, state: running ? "working" : "idle" });
+      }
       return j([row(1, "user", "other client"), row(2, "assistant", "other reply")]);
     });
     mount([]);
@@ -322,7 +328,7 @@ describe("resync after an abnormal end", () => {
   it("stream error chunk: error shown, then history reloaded", async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") return sse([{ type: "start" }, { type: "error", errorText: "model exploded" }, { type: "finish" }]);
-      if (url.includes("/v1/agents?")) return j([{ ...agent, state: "idle" }]);
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) return j({ ...agent, state: "idle" });
       return j([row(1, "user", "x"), row(2, "assistant", "full reply")]);
     });
     mount([]);
@@ -347,7 +353,7 @@ describe("resync after an abnormal end", () => {
         });
         return new Response(body, { status: 200, headers: { "content-type": "text/event-stream", "x-vercel-ai-ui-message-stream": "v1" } });
       }
-      if (url.includes("/v1/agents?")) return j([{ ...agent, state: "idle" }]);
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) return j({ ...agent, state: "idle" });
       return j([row(1, "user", "q"), row(2, "assistant", "settled")]);
     });
     mount([]);
@@ -360,7 +366,7 @@ describe("resync after an abnormal end", () => {
   it("a lost send restores the draft after the resync", async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === "POST") throw new TypeError("Load failed");
-      if (url.includes("/v1/agents?")) return j([{ ...agent, state: "idle" }]);
+      if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) return j({ ...agent, state: "idle" });
       return j([]);
     });
     mount([]);
@@ -402,10 +408,10 @@ describe("poll hardening", () => {
       const slow = new Promise<void>((r) => (release = r));
       let agentCalls = 0;
       fetchMock.mockImplementation(async (url: string) => {
-        if (url.includes("/v1/agents?")) {
+        if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) {
           agentCalls++;
           await slow;
-          return j([{ ...agent, state: "working" }]);
+          return j({ ...agent, state: "working" });
         }
         return j([]);
       });
@@ -448,7 +454,7 @@ describe("scroll-up", () => {
     try {
       fetchMock.mockImplementation(async (url: string) => {
         const j = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
-        if (url.includes("/v1/agents?")) return j([{ ...agent, state: "idle" }]);
+        if (url.includes("/v1/agents/ag1") && !url.includes("/messages")) return j({ ...agent, state: "idle" });
         return j([{ id: "n1", agent_id: "ag1", seq: 1, role: "assistant", text: "arrived late", created_at: "" }]);
       });
       const { container } = render(<Chat cfg={cfg} agent={{ ...agent, state: "working" }} initialMessages={[]} />);
@@ -484,5 +490,108 @@ describe("loadChatProps", () => {
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(HostConfigError);
     expect((err as Error).message).not.toContain("SECRET-TOKEN");
+  });
+});
+
+describe("desktop host-pushed events and incremental sync", () => {
+  it("retires 2s polling when pushEvents is true and applies __smithagentsOnEvent", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const requestedUrls: string[] = [];
+      fetchMock.mockImplementation(async (url: string) => {
+        requestedUrls.push(url);
+        return new Response(
+          JSON.stringify([
+            { id: "m6", agent_id: "ag1", seq: 6, role: "assistant", text: "delta reply", created_at: "" },
+          ]),
+          { status: 200 },
+        );
+      });
+      render(
+        <Chat
+          cfg={{ ...cfg, pushEvents: true }}
+          agent={{ ...agent, state: "working" }}
+          initialMessages={[{ id: "m5", role: "user", parts: [{ type: "text", text: "question" }] }]}
+          initialLastSeq={5}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(6500);
+      expect(requestedUrls).toEqual([]);
+
+      window.__smithagentsOnEvent?.({
+        type: "message_appended",
+        data: { id: "m6", agent_id: "ag1", seq: 6, role: "assistant", text: "pushed reply", created_at: "" },
+      });
+      await screen.findByText("pushed reply");
+
+      window.__smithagentsOnEvent?.({
+        type: "agent_updated",
+        data: { ...agent, state: "idle" },
+      });
+      await waitFor(() => expect((screen.getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(false));
+      expect(requestedUrls.some((u) => u.includes("/messages?after=6&limit=1000"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles agent_closed event and disables composer for terminal states", async () => {
+    render(<Chat cfg={{ ...cfg, pushEvents: true }} agent={agent} initialMessages={[]} />);
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    expect(box.disabled).toBe(false);
+
+    window.__smithagentsOnEvent?.({
+      type: "agent_closed",
+      data: { agent_id: "ag1" },
+    });
+    await screen.findByText("This agent is closed.");
+    expect(box.disabled).toBe(true);
+  });
+
+  it("renders status notes for waiting, blocked, done, and stopped", () => {
+    const { rerender } = render(<Chat cfg={cfg} agent={{ ...agent, state: "waiting" }} initialMessages={[]} />);
+    expect(screen.getByText("This agent is waiting for input.")).toBeTruthy();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(false);
+
+    rerender(<Chat cfg={cfg} agent={{ ...agent, state: "blocked" }} initialMessages={[]} />);
+    expect(screen.getByText("This agent is blocked.")).toBeTruthy();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(false);
+
+    rerender(<Chat cfg={cfg} agent={{ ...agent, state: "done" }} initialMessages={[]} />);
+    expect(screen.getByText("This agent finished its run.")).toBeTruthy();
+
+    rerender(<Chat cfg={cfg} agent={{ ...agent, state: "stopped" }} initialMessages={[]} />);
+    expect(screen.getByText("This agent has stopped.")).toBeTruthy();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).disabled).toBe(true);
+  });
+
+  it("uses bridge.openChatStream and bridge.openExternal without global fetch", async () => {
+    const openExternal = vi.fn();
+    const openChatStream = vi.fn().mockResolvedValue(sse(textStream("from bridge")));
+    const bridgeCfg = {
+      baseUrl: "",
+      token: "",
+      agentId: "ag1",
+      pushEvents: true,
+      bridge: {
+        request: vi.fn(),
+        openChatStream,
+        openExternal,
+      },
+    };
+    const { container } = render(
+      <Chat
+        cfg={bridgeCfg}
+        agent={agent}
+        initialMessages={[{ id: "a", role: "assistant", parts: [{ type: "text", text: "[x](https://example.com)" }] }]}
+      />,
+    );
+    fireEvent.click(container.querySelector("a")!);
+    expect(openExternal).toHaveBeenCalledWith("https://example.com/");
+
+    await userEvent.type(screen.getByRole("textbox"), "hello bridge{Enter}");
+    await screen.findByText("from bridge");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(openChatStream).toHaveBeenCalledWith("ag1", "hello bridge", expect.any(AbortSignal));
   });
 });
