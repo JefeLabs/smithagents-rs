@@ -240,8 +240,8 @@ impl SshRemote {
     }
 }
 
-fn nonce_word(nonce: &str) -> ShellWord {
-    ShellWord::new(nonce).expect("hex nonce is a shell word")
+fn nonce_word(nonce: &str) -> Result<ShellWord, RemoteError> {
+    ShellWord::new(nonce).map_err(|e| RemoteError::BadAnswer(format!("invalid framing nonce: {e}")))
 }
 
 fn extract_frame_str(stdout: &str, nonce: &str) -> Result<String, RemoteError> {
@@ -262,7 +262,7 @@ impl Remote for SshRemote {
             let home = ShellWord::from(&self.config.home);
             let out = self
                 .ssh
-                .run_stdin_script(&CHECK_SCRIPT, &[nonce_word(&nonce), home], CHECK_LIMIT)
+                .run_stdin_script(&CHECK_SCRIPT, &[nonce_word(&nonce)?, home], CHECK_LIMIT)
                 .await?;
             parse_check_framed(&out.stdout, &nonce)
         })
@@ -280,7 +280,7 @@ impl Remote for SshRemote {
                 .ssh
                 .run_stdin_script(
                     &START_SCRIPT,
-                    &[nonce_word(&nonce), home, listen],
+                    &[nonce_word(&nonce)?, home, listen],
                     START_LIMIT,
                 )
                 .await?;
@@ -315,7 +315,7 @@ impl Remote for SshRemote {
                 ShellWord::new(&bundle.files.len().to_string()).expect("a number is a shell word");
             let nonce = new_nonce();
             let args = [
-                nonce_word(&nonce),
+                nonce_word(&nonce)?,
                 ShellWord::from(&self.config.home),
                 line,
                 entries,
@@ -362,7 +362,7 @@ impl Remote for SshRemote {
                 .ssh
                 .run_stdin_script(
                     &ACTIVATE_SCRIPT,
-                    &[nonce_word(&nonce), home, listen, table],
+                    &[nonce_word(&nonce)?, home, listen, table],
                     ACTIVATE_LIMIT,
                 )
                 .await?;
@@ -378,7 +378,7 @@ impl Remote for SshRemote {
             let home = ShellWord::from(&self.config.home);
             let out = self
                 .ssh
-                .run_stdin_script(&STOP_SCRIPT, &[nonce_word(&nonce), home], STOP_LIMIT)
+                .run_stdin_script(&STOP_SCRIPT, &[nonce_word(&nonce)?, home], STOP_LIMIT)
                 .await?;
             let framed = extract_frame_str(&out.stdout, &nonce)?;
             parse_stop(&framed)
@@ -392,7 +392,7 @@ impl Remote for SshRemote {
             let home = ShellWord::from(&self.config.home);
             let out = self
                 .ssh
-                .run_stdin_script(&LOG_SCRIPT, &[nonce_word(&nonce), home], LOG_LIMIT)
+                .run_stdin_script(&LOG_SCRIPT, &[nonce_word(&nonce)?, home], LOG_LIMIT)
                 .await?;
             let framed = extract_frame_str(&out.stdout, &nonce)?;
             parse_log(&framed)
@@ -411,7 +411,7 @@ impl Remote for SshRemote {
                 .map_or_else(ShellWord::default, |https| ShellWord::from(https.port));
             let m_nonce = new_nonce();
             let m_args = [
-                nonce_word(&m_nonce),
+                nonce_word(&m_nonce)?,
                 ShellWord::from(&self.config.home),
                 port,
                 mount_table(),
@@ -427,7 +427,7 @@ impl Remote for SshRemote {
                 .map(|dir| ShellWord::new(dir).expect("a fixed folder is a shell word"));
             let t_nonce = new_nonce();
             let t_args = [
-                nonce_word(&t_nonce),
+                nonce_word(&t_nonce)?,
                 fixed[0].clone(),
                 fixed[1].clone(),
                 ShellWord::from(&self.config.home),
@@ -442,7 +442,7 @@ impl Remote for SshRemote {
                 .ssh
                 .run_stdin_script_on_own_connection(
                     &OWN_CONNECTION_SCRIPT,
-                    &[nonce_word(&o_nonce)],
+                    &[nonce_word(&o_nonce)?],
                     OWN_CONNECTION_LIMIT,
                 )
                 .await
