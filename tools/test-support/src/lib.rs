@@ -10,8 +10,8 @@
 //! the daemon, and not published. A unit test inside `crates/client/src`
 //! would see a second copy of the client's types. Each crate's
 //! `tests/common` re-exports what its tests use from here. The server's
-//! integration tests are a third user, of [`no_program_looked_up`] and
-//! [`no_mise_installed`] alone.
+//! integration tests are a third user, of [`daemon_bin`], [`warm`],
+//! [`no_program_looked_up`] and [`no_mise_installed`] alone.
 
 mod daemon;
 mod logs;
@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 pub use daemon::{
@@ -50,7 +50,8 @@ pub(crate) fn target_dir() -> PathBuf {
         .unwrap_or_else(|| root.join("target"))
 }
 
-/// Builds `smithagentsd` once per test process and returns its path.
+/// Builds `smithagentsd` once per test process, runs it once
+/// ([`warm_daemon`]), and returns its path.
 ///
 /// `CARGO_BIN_EXE_*` only exists for binaries of the package under test, and
 /// the daemon lives in `smithagents-server`, so the tests build it themselves.
@@ -93,8 +94,30 @@ pub fn daemon_bin() -> &'static Path {
             .join("debug")
             .join(format!("smithagentsd{}", std::env::consts::EXE_SUFFIX));
         assert!(bin.is_file(), "no daemon binary at {}", bin.display());
+        warm_daemon(&bin);
         bin
     })
+}
+
+/// Runs the daemon at `bin` once with `--version`, which prints its line
+/// and exits before it logs, takes a lock or makes a home, in this test
+/// process's own environment. macOS looks at a program the first time it
+/// runs, which took seconds while tests ran (up to 4.6 s), against the 5 s
+/// `ensure_daemon` gives a daemon's whole start (ten tests of
+/// `crates/client/tests/ensure.rs` once failed at once in a full check, each
+/// with an empty daemon log, and passed alone). Run here, untimed, that look
+/// is over before any test times a start.
+fn warm_daemon(bin: &Path) {
+    let out = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("could not run {}: {e}", bin.display()));
+    assert!(
+        out.status.success(),
+        "{} --version failed: {out:?}",
+        bin.display()
+    );
 }
 
 /// Why no test daemon may start, given `SMITHAGENTS_NO_MISE_INSTALL`'s value
@@ -173,11 +196,46 @@ pub fn claude_fixture() -> PathBuf {
     workspace_root().join("crates/server/tests/fixtures/claude_stream_hello.jsonl")
 }
 
-/// Writes an executable `sh` script, `body` after the shebang line.
+/// Writes an executable `sh` script, `body` after the shebang line and a
+/// line that ends it at once when `STAND_IN_WARM_UP` is set, and runs it
+/// once that way ([`warm`]), so a test that times its start times the start
+/// alone. Returns `path`.
 pub fn shell_script(path: &Path, body: &str) -> PathBuf {
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(path, stand_in_text(body))
+        .unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
+    chmod(path, 0o755);
+    warm(path);
     path.to_owned()
+}
+
+/// A script's whole text: `body` after the shebang line and a line that
+/// ends it at once when `STAND_IN_WARM_UP` is set ([`warm`]).
+pub(crate) fn stand_in_text(body: &str) -> String {
+    format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
+}
+
+/// Runs the script at `path` once, with `STAND_IN_WARM_UP` set and the
+/// environment cleared otherwise, so one [`shell_script`] wrote ends at its
+/// first line having done nothing; a copied test double must end there the
+/// same way (the server's `fake-gh` does). macOS looks at a program the first
+/// time it runs: a script just written took 0.15 s at the median and up to
+/// 2.5 s, and up to 4.6 s while tests ran, against a few milliseconds for
+/// its second run, and it looks again at a copy, which is a new file. That
+/// is near or over the 5 s a daemon's start or a command's check gets, so a
+/// program a test wrote or copied is run once here, where nothing is timed.
+/// Nothing a test's daemon or fake remote runs has the variable: the daemon
+/// passes its programs an allowed list, and `fake-ssh` clears its
+/// environment.
+pub fn warm(path: &Path) {
+    let warmed = Command::new(path)
+        .env_clear()
+        .env("STAND_IN_WARM_UP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap_or_else(|e| panic!("could not run {}: {e}", path.display()));
+    assert!(warmed.success(), "{}: {warmed:?}", path.display());
 }
 
 /// Sets the permission bits of `path` to `mode`.
