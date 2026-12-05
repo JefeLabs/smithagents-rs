@@ -22,8 +22,8 @@ use smithagents_plugin_protocol::{CommandDecl, MAX_PAGE_BYTES};
 
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
-    run_command, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
-    COMMAND_TIMEOUT,
+    run_command, run_mise_use, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
+    COMMAND_TIMEOUT, GH_ENV_ALLOWLIST, PROVIDER_ENV_ALLOWLIST,
 };
 
 /// Where mise's own installation is explained: the page `mise_missing`
@@ -244,11 +244,9 @@ pub enum CommandRunError {
     Timeout,
     /// It printed more than the host reads of it: 64 KiB, 256 KiB for
     /// an action's command ([`CommandFinder::run_action`]) or 5 MiB for a
-    /// page's ([`CommandFinder::run_page`]), of which nothing is kept. Its
-    /// sentence names 64 KiB, every other run's bound: the caller of
-    /// `run_action` or `run_page` words its own.
-    #[error("the command printed more than 64 KiB")]
-    TooMuchOutput,
+    /// page's ([`CommandFinder::run_page`]), of which nothing is kept.
+    #[error("the command printed more than {}", format_output_limit(*limit))]
+    TooMuchOutput { limit: u64 },
     /// `status` is its exit code; `None` when it was ended by a signal.
     #[error("the command failed ({})", exit_text(.status))]
     Failed { status: Option<i32> },
@@ -381,6 +379,8 @@ pub struct CommandFinder {
     overrides: BTreeMap<String, CommandOverride>,
     /// The commands found only through an override.
     never: BTreeSet<String>,
+    /// SmithAgents-private mise root (`<SMITHAGENTS_HOME>/mise`).
+    mise_home: Option<PathBuf>,
 }
 
 impl Default for CommandFinder {
@@ -436,7 +436,34 @@ impl CommandFinder {
             dirs: kept,
             overrides: BTreeMap::new(),
             never: BTreeSet::new(),
+            mise_home: None,
         }
+    }
+
+    /// Configures a SmithAgents-private mise root at `<home>/mise` and adds
+    /// `<home>/mise/data/shims` ahead of any user `shims` directory so `mise`
+    /// installs never touch `~/.config/mise` or `~/.local/share/mise`.
+    pub fn with_mise_home(mut self, home: PathBuf) -> CommandFinder {
+        if !home.is_absolute() {
+            return self;
+        }
+        let mise_root = home.join("mise");
+        let shims = mise_root.join("data").join("shims");
+        if !self.dirs.contains(&shims) {
+            let pos = self
+                .dirs
+                .iter()
+                .position(|dir| dir.file_name() == Some(std::ffi::OsStr::new("shims")))
+                .unwrap_or(self.dirs.len());
+            self.dirs.insert(pos, shims);
+        }
+        self.mise_home = Some(mise_root);
+        self
+    }
+
+    /// The configured SmithAgents-private mise root (`<home>/mise`), if any.
+    pub fn mise_home(&self) -> Option<&Path> {
+        self.mise_home.as_deref()
     }
 
     /// This finder, with `over` deciding what `command` is (replacing any
@@ -503,11 +530,17 @@ impl CommandFinder {
         if !CommandDecl::is_valid_name(name) {
             return None;
         }
-        self.dirs
-            .iter()
-            .filter(|dir| is_trusted_dir(dir))
-            .map(|dir| dir.join(name))
-            .find(|path| is_trusted_executable(path))
+        for dir in &self.dirs {
+            if is_trusted_dir(dir) {
+                let path = dir.join(name);
+                if is_trusted_executable(&path) {
+                    return Some(path);
+                }
+            } else {
+                warn_if_group_writable_dir(dir, name);
+            }
+        }
+        None
     }
 
     /// Whether the command is there and, when the declaration sets a
@@ -626,7 +659,9 @@ impl CommandFinder {
         // The program an `npm:` package installs runs on `node`, which
         // mise's shims supply once Node.js is in the global configuration.
         if self.node_needed(spec).await {
-            if let Err(failed) = mise_use(&program, NODE_SPEC, "node").await {
+            if let Err(failed) =
+                mise_use(&program, NODE_SPEC, "node", self.mise_home.as_deref()).await
+            {
                 let label = decl.label.clone();
                 let error = match failed {
                     UseFailed::Status(status) => InstallError::NodeFailed { label, status },
@@ -636,7 +671,7 @@ impl CommandFinder {
             }
             installed.push(InstallItem::node(NODE_SPEC));
         }
-        if let Err(failed) = mise_use(&program, spec, "command").await {
+        if let Err(failed) = mise_use(&program, spec, "command", self.mise_home.as_deref()).await {
             let error = match failed {
                 UseFailed::Status(status) => InstallError::Failed { status },
                 UseFailed::Timeout => InstallError::Timeout,
@@ -753,7 +788,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<Option<String>, CommandRunError> {
-        self.run_reading(name, run, secrets, FirstLine).await
+        self.run_reading(name, run, secrets, extra_allowlist_for(name), FirstLine)
+            .await
     }
 
     /// [`Self::run_with_secrets`] for its exit status alone: neither its
@@ -767,7 +803,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<(), CommandRunError> {
-        self.run_reading(name, run, secrets, Discard).await
+        self.run_reading(name, run, secrets, extra_allowlist_for(name), Discard)
+            .await
     }
 
     /// A secrets provider's command: as [`Self::run_with_secrets`], but its
@@ -789,7 +826,8 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ProviderAnswer, CommandRunError> {
-        self.run_reading(name, run, secrets, OneLine).await
+        self.run_reading(name, run, secrets, PROVIDER_ENV_ALLOWLIST, OneLine)
+            .await
     }
 
     /// `name` found and run in `run.cwd` with both layers, its output read
@@ -799,6 +837,7 @@ impl CommandFinder {
         name: &str,
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
+        extra_allowlist: &[&str],
         stdout: S,
     ) -> Result<S::Answer, CommandRunError> {
         let path = self.find(name).ok_or(CommandRunError::NotFound)?;
@@ -816,6 +855,7 @@ impl CommandFinder {
             cmd,
             secrets,
             run.env,
+            extra_allowlist,
             run.timeout,
             stdout,
             MiseInstalls::Never,
@@ -838,6 +878,7 @@ impl CommandFinder {
             command_at(&path, args),
             &[],
             &[],
+            PROVIDER_ENV_ALLOWLIST,
             COMMAND_TIMEOUT,
             FirstLine,
             MiseInstalls::Never,
@@ -862,7 +903,9 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ActionOutput, CommandRunError> {
-        let mut output = self.run_reading(name, run, secrets, WholeOutput).await?;
+        let mut output = self
+            .run_reading(name, run, secrets, extra_allowlist_for(name), WholeOutput)
+            .await?;
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
     }
@@ -879,9 +922,20 @@ impl CommandFinder {
         run: CommandRun<'_>,
         secrets: &[(String, Secret)],
     ) -> Result<ActionOutput, CommandRunError> {
-        let mut output = self.run_reading(name, run, secrets, WholePage).await?;
+        let mut output = self
+            .run_reading(name, run, secrets, extra_allowlist_for(name), WholePage)
+            .await?;
         output.stdout = crate::services::mask_secrets(&output.stdout, secrets);
         Ok(output)
+    }
+}
+
+/// Extra ambient environment variables permitted for built-in CLI commands
+/// beyond the universal OS/TLS/proxy/IPC baseline.
+fn extra_allowlist_for(name: &str) -> &'static [&'static str] {
+    match name {
+        "gh" => GH_ENV_ALLOWLIST,
+        _ => &[],
     }
 }
 
@@ -906,7 +960,20 @@ pub(crate) fn run_error(err: RunError, command: Option<&str>) -> CommandRunError
             CommandRunError::OutputLost
         }
         RunError::Timeout => CommandRunError::Timeout,
-        RunError::TooMuchOutput => CommandRunError::TooMuchOutput,
+        RunError::TooMuchOutput { limit } => CommandRunError::TooMuchOutput { limit },
+    }
+}
+
+/// Formats an output byte cap as `"64 KiB"`, `"256 KiB"`, `"5 MiB"`, or `<n> B`.
+fn format_output_limit(limit: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if limit >= MIB && limit.is_multiple_of(MIB) {
+        format!("{} MiB", limit / MIB)
+    } else if limit >= KIB && limit.is_multiple_of(KIB) {
+        format!("{} KiB", limit / KIB)
+    } else {
+        format!("{limit} B")
     }
 }
 
@@ -952,36 +1019,93 @@ enum UseFailed {
     Timeout,
 }
 
+const MAX_MISE_STDERR_LOG_CHARS: usize = 512;
+
+fn prepare_mise_dirs(root: &Path) -> std::io::Result<Vec<(&'static str, String)>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let subdirs = [
+        ("MISE_DATA_DIR", root.join("data")),
+        ("MISE_CONFIG_DIR", root.join("config")),
+        ("MISE_CACHE_DIR", root.join("cache")),
+        ("MISE_STATE_DIR", root.join("state")),
+    ];
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(root)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    let mut vars = Vec::with_capacity(subdirs.len() + 1);
+    for (var, dir) in &subdirs {
+        builder.create(dir)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        vars.push((*var, dir.to_string_lossy().into_owned()));
+    }
+    vars.push((
+        "MISE_GLOBAL_CONFIG_FILE",
+        root.join("config")
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    Ok(vars)
+}
+
+fn log_mise_use_stderr(step: &'static str, status: Option<i32>, tail: &[u8]) {
+    if tail.is_empty() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(tail);
+    let recent = match raw.char_indices().rev().nth(MAX_MISE_STDERR_LOG_CHARS) {
+        Some((idx, _)) => &raw[idx..],
+        None => &raw,
+    };
+    let sanitized = smithagents_plugin_protocol::text::line(recent, MAX_MISE_STDERR_LOG_CHARS);
+    if !sanitized.is_empty() {
+        tracing::warn!(step = %step, status = ?status, stderr = %sanitized, "mise use failed");
+    }
+}
+
 /// `<mise> use --global <spec>`, the one place an install runs it: from `/`,
-/// for at most 10 minutes, its output discarded, given no variable (an
-/// install is no check, so not [`CHECK_ENV`] either) and, alone of every
-/// program the host runs, not `MISE_NOT_FOUND_AUTO_INSTALL=false`
-/// ([`MiseInstalls::Asked`]): a person asked for this install, which must
-/// install. A start or a follow that failed is logged with `step` (`node`
-/// or `command`) and the error's kind; each caller says what the failure
-/// means.
-async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), UseFailed> {
+/// for at most 10 minutes, draining stdout (discarded) and a bounded stderr
+/// tail concurrently for sanitized failure diagnostics. When `mise_home` is
+/// configured, isolates mise into `<mise_home>/{data,config,cache,state}`
+/// (`0o700`) via `MISE_*` overrides rather than mutating `~/.config/mise`.
+async fn mise_use(
+    program: &Path,
+    spec: &str,
+    step: &'static str,
+    mise_home: Option<&Path>,
+) -> Result<(), UseFailed> {
     let args = ["use".to_string(), "--global".to_string(), spec.to_string()];
-    match run_command(
-        command_at(program, &args),
-        &[],
-        &[],
-        INSTALL_TIMEOUT,
-        Discard,
-        MiseInstalls::Asked,
-    )
-    .await
-    {
+    let owned = match mise_home {
+        Some(root) => match prepare_mise_dirs(root) {
+            Ok(vars) => vars,
+            Err(e) => {
+                tracing::warn!(step = %step, kind = ?e.kind(), "mise directories could not be created");
+                return Err(UseFailed::Status(None));
+            }
+        },
+        None => Vec::new(),
+    };
+    let own: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match run_mise_use(command_at(program, &args), &own, INSTALL_TIMEOUT).await {
         Ok(()) => Ok(()),
-        Err(RunError::Status(status)) => Err(UseFailed::Status(status.code())),
-        Err(RunError::Spawn(e) | RunError::Lost(e)) => {
+        Err((RunError::Status(status), tail)) => {
+            log_mise_use_stderr(step, status.code(), &tail);
+            Err(UseFailed::Status(status.code()))
+        }
+        Err((RunError::Spawn(e) | RunError::Lost(e), _)) => {
             // The kind only: the system's message may name paths.
             tracing::warn!(step = %step, kind = ?e.kind(), "mise could not be started or followed");
             Err(UseFailed::Status(None))
         }
-        Err(RunError::Timeout) => Err(UseFailed::Timeout),
-        // Its output is not read.
-        Err(RunError::TooMuchOutput) => Err(UseFailed::Status(None)),
+        Err((RunError::Timeout, _)) => Err(UseFailed::Timeout),
+        Err((RunError::TooMuchOutput { .. }, _)) => Err(UseFailed::Status(None)),
     }
 }
 
@@ -996,6 +1120,7 @@ async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
         command_at(path, &args),
         &[],
         &own,
+        &[],
         COMMAND_TIMEOUT,
         FirstLine,
         MiseInstalls::Never,
@@ -1027,11 +1152,20 @@ pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
 // Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
 // pass. Unix only: other platforms have no such permission bits here.
 
-/// A search directory to use: not world-writable, and group-writable only
-/// when root or the current user owns it.
+/// Maximum number of symlink hops resolved while validating directory ancestors
+/// or executable targets.
 #[cfg(unix)]
-fn dir_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
-    mode & 0o002 == 0 && (mode & 0o020 == 0 || owner == 0 || owner == me)
+const MAX_SYMLINK_HOPS: u8 = 16;
+
+/// A search directory to use: aligned strictly with [`exe_mode_ok`].
+/// Owned by root or the current user and not writable by group or others, or
+/// owned by the non-root current user in a private group (`group == my_group == me`).
+#[cfg(unix)]
+fn dir_mode_ok(mode: u32, owner: u32, group: u32, me: u32, my_group: u32) -> bool {
+    let plain = (owner == 0 || owner == me) && mode & 0o022 == 0;
+    let private_group =
+        me != 0 && owner == me && mode & 0o002 == 0 && group == my_group && my_group == me;
+    plain || private_group
 }
 
 /// An executable to run: owned by root or the current user, executable, and
@@ -1067,27 +1201,153 @@ fn effective_gid() -> u32 {
 }
 
 #[cfg(unix)]
-fn is_trusted_dir(dir: &Path) -> bool {
+fn sticky_root_ancestor_ok(
+    cur: &Path,
+    next: Option<&std::path::Component<'_>>,
+    owner: u32,
+    mode: u32,
+    me: u32,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(dir)
-        .is_ok_and(|meta| meta.is_dir() && dir_mode_ok(meta.mode(), meta.uid(), effective_uid()))
+    use std::path::Component;
+    if owner != 0 || mode & 0o1000 == 0 {
+        return false;
+    }
+    let Some(Component::Normal(child)) = next else {
+        return false;
+    };
+    std::fs::symlink_metadata(cur.join(child)).is_ok_and(|meta| meta.uid() == 0 || meta.uid() == me)
 }
+
+#[cfg(unix)]
+fn trusted_ancestors(path: &Path, me: u32, my_group: u32) -> bool {
+    trusted_ancestors_hops(path, me, my_group, MAX_SYMLINK_HOPS)
+}
+
+#[cfg(unix)]
+fn trusted_ancestors_hops(path: &Path, me: u32, my_group: u32, hops: u8) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return false;
+    }
+    let components: Vec<Component<'_>> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let is_root = idx == 0 && matches!(comp, Component::RootDir);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            if (meta.uid() != 0 && meta.uid() != me) || hops == 0 {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return false;
+            };
+            let mut next_path = if target.is_absolute() {
+                target
+            } else {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                parent.join(target)
+            };
+            for rest in &components[idx + 1..] {
+                next_path.push(rest.as_os_str());
+            }
+            return trusted_ancestors_hops(&next_path, me, my_group, hops - 1);
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+        if is_root {
+            continue;
+        }
+        let dir_ok = dir_mode_ok(meta.mode(), meta.uid(), meta.gid(), me, my_group)
+            || sticky_root_ancestor_ok(&cur, components.get(idx + 1), meta.uid(), meta.mode(), me);
+        if !dir_ok {
+            return false;
+        }
+    }
+    !cur.as_os_str().is_empty()
+}
+
+#[cfg(unix)]
+fn is_trusted_dir(dir: &Path) -> bool {
+    let (me, my_group) = (effective_uid(), effective_gid());
+    if !trusted_ancestors(dir, me, my_group) {
+        return false;
+    }
+    std::fs::canonicalize(dir).is_ok_and(|real| trusted_ancestors(&real, me, my_group))
+}
+
+#[cfg(unix)]
+fn warn_if_group_writable_dir(dir: &Path, name: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let (me, my_group) = (effective_uid(), effective_gid());
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let (mode, owner, group) = (meta.mode(), meta.uid(), meta.gid());
+    if mode & 0o002 == 0
+        && mode & 0o020 != 0
+        && (owner == 0 || owner == me)
+        && !dir_mode_ok(mode, owner, group, me, my_group)
+        && is_executable_file(&dir.join(name))
+    {
+        tracing::warn!(
+            command = %name,
+            dir = %dir.display(),
+            "found in a group-writable directory; tighten permissions with chmod g-w"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_group_writable_dir(_dir: &Path, _name: &str) {}
 
 #[cfg(unix)]
 fn is_trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    // Follows links: brew's and mise's commands are links; their targets are
-    // what runs.
-    std::fs::metadata(path).is_ok_and(|meta| {
-        meta.is_file()
-            && exe_mode_ok(
-                meta.mode(),
-                meta.uid(),
-                effective_uid(),
-                meta.gid(),
-                effective_gid(),
-            )
-    })
+    let (me, my_group) = (effective_uid(), effective_gid());
+    let mut cur = path.to_path_buf();
+    let mut hops = MAX_SYMLINK_HOPS;
+    loop {
+        if !cur.parent().is_some_and(is_trusted_dir) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            if (meta.uid() != 0 && meta.uid() != me) || hops == 0 {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return false;
+            };
+            cur = if target.is_absolute() {
+                target
+            } else {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                parent.join(target)
+            };
+            hops -= 1;
+            continue;
+        }
+        return meta.is_file() && exe_mode_ok(meta.mode(), meta.uid(), me, meta.gid(), my_group);
+    }
 }
 
 #[cfg(not(unix))]
@@ -1187,20 +1447,30 @@ mod tests {
     #[test]
     fn a_search_directory_others_could_fill_is_skipped() {
         let (me, other, root) = (501, 502, 0);
-        // Not writable by group or others: anyone's.
-        for owner in [me, other, root] {
-            assert!(dir_mode_ok(0o755, owner, me));
+        let (staff, private) = (20, me);
+        // Not group- or world-writable: only root or the current user.
+        for (group, mine) in [(staff, staff), (private, private), (staff, private)] {
+            assert!(dir_mode_ok(0o755, me, group, me, mine));
+            assert!(dir_mode_ok(0o755, root, group, me, mine));
+            assert!(dir_mode_ok(0o700, me, group, me, mine));
+            assert!(
+                !dir_mode_ok(0o755, other, group, me, mine),
+                "another user's 0755"
+            );
+            // World-writable, sticky or not: nobody's leaf directory.
+            for owner in [me, other, root] {
+                assert!(!dir_mode_ok(0o777, owner, group, me, mine));
+                assert!(!dir_mode_ok(0o1777, owner, group, me, mine));
+                assert!(!dir_mode_ok(0o757, owner, group, me, mine));
+            }
         }
-        // Group-writable: only root's or the current user's.
-        assert!(dir_mode_ok(0o775, me, me));
-        assert!(dir_mode_ok(0o775, root, me));
-        assert!(!dir_mode_ok(0o775, other, me));
-        // World-writable, sticky or not: nobody's.
-        for owner in [me, other, root] {
-            assert!(!dir_mode_ok(0o777, owner, me));
-            assert!(!dir_mode_ok(0o1777, owner, me));
-            assert!(!dir_mode_ok(0o757, owner, me));
-        }
+        // Group-writable: kept only when the user owns it and its group is their private group.
+        assert!(dir_mode_ok(0o775, me, private, me, private));
+        assert!(!dir_mode_ok(0o775, 0, 0, 0, 0), "root's 0775");
+        assert!(!dir_mode_ok(0o775, me, staff, me, staff), "shared group");
+        assert!(!dir_mode_ok(0o775, me, staff, me, private));
+        assert!(!dir_mode_ok(0o775, root, private, me, private));
+        assert!(!dir_mode_ok(0o775, other, private, me, private));
     }
 
     #[cfg(unix)]

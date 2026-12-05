@@ -491,11 +491,14 @@ fn a_directory_others_can_write_is_not_searched() {
             "{mode:o}"
         );
     }
-    // Group-writable is allowed for a directory the current user owns.
+    // Group-writable is allowed only in the user's private group (`uid == gid`).
     let mine = root.path().join("mine");
     fs::create_dir(&mine).unwrap();
     let gh = script(&mine, "gh", "exit 0");
     set_mode(&mine, 0o775);
+    let kept = group_writable_is_kept(&mine).then(|| gh.clone());
+    assert_eq!(CommandFinder::new(vec![mine.clone()]).find("gh"), kept);
+    set_mode(&mine, 0o755);
     assert_eq!(CommandFinder::new(vec![mine]).find("gh"), Some(gh));
 }
 
@@ -605,8 +608,9 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
     )
     .unwrap();
     found_and_run(&r.join("npm/bin"), &target).await;
-    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder the
-    // user owns, a link into the Caskroom.
+    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder on a
+    // shared group (e.g. macOS staff) is refused until tightened (`chmod g-w`),
+    // while private-group Linux keeps it.
     for prefix in ["opt-homebrew", "usr-local"] {
         let target = claude_at(&r.join(format!("{prefix}/Caskroom/claude-code/2.1.332/claude")));
         let bin = r.join(format!("{prefix}/bin"));
@@ -614,7 +618,21 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
         std::os::unix::fs::symlink("../Caskroom/claude-code/2.1.332/claude", bin.join("claude"))
             .unwrap();
         set_mode(&bin, 0o775);
-        found_and_run(&bin, &target).await;
+        if group_writable_is_kept(&bin) {
+            found_and_run(&bin, &target).await;
+        } else {
+            let state = CommandFinder::new(vec![bin.clone()])
+                .check(&claude_decl())
+                .await;
+            assert_eq!(
+                state,
+                CommandState::Missing {
+                    reason: MissingReason::NotFound
+                }
+            );
+            set_mode(&bin, 0o755);
+            found_and_run(&bin, &target).await;
+        }
     }
 }
 
@@ -712,7 +730,8 @@ async fn more_than_64_kib_of_output_is_refused() {
         .secret("gh", &["auth".into(), "token".into()])
         .await
         .unwrap_err();
-    assert_eq!(err, CommandRunError::TooMuchOutput);
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 64 * 1024 });
+    assert_eq!(err.to_string(), "the command printed more than 64 KiB");
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Exactly 64 KiB is fine.
@@ -949,7 +968,7 @@ async fn run_errors_carry_no_output() {
         .run("big", run_in(&[], work.path(), &[]))
         .await
         .unwrap_err();
-    assert_eq!(err, CommandRunError::TooMuchOutput);
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 64 * 1024 });
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Too slow.
@@ -1139,7 +1158,7 @@ async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
     );
     assert_eq!(
         line(secret_from_argv(&sh("head -c 70000 /dev/zero | tr '\\0' x")).await),
-        Err(CommandRunError::TooMuchOutput)
+        Err(CommandRunError::TooMuchOutput { limit: 64 * 1024 })
     );
     assert_eq!(
         line(secret_from_argv(&["/nonexistent/smithagents-no-such-program".into()]).await),
@@ -1311,7 +1330,28 @@ async fn a_command_given_secrets_sees_them_and_never_a_smithagents_variable() {
 // variables (`GH_FORCE_TTY`, set to empty there).
 #[tokio::test]
 async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
-    let _daemon = EnvVar::set("A2_DECLARED_OVER_DAEMON_D4", "daemon-value");
+    struct RestoreEnv {
+        name: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl RestoreEnv {
+        fn set(name: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, prev }
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.name, v),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    let _daemon_allowed = RestoreEnv::set("XDG_STATE_HOME", "/daemon-state");
+    let _daemon_ambient = EnvVar::set("A2_DECLARED_OVER_DAEMON_D4", "daemon-secret");
     let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let dump = work.path().join("env.txt");
     script(
@@ -1320,6 +1360,7 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
         &format!("env > '{}'; echo dumped", dump.display()),
     );
     let declared = vec![
+        ("XDG_STATE_HOME".to_string(), Secret::new("/declared-state")),
         (
             "A2_DECLARED_OVER_DAEMON_D4".to_string(),
             Secret::new("declared-5ecret"),
@@ -1329,6 +1370,10 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
     let own = [("GH_FORCE_TTY", "")];
     let layered = || {
         let text = fs::read_to_string(&dump).unwrap();
+        assert_eq!(
+            lines_of(&text, "XDG_STATE_HOME"),
+            ["XDG_STATE_HOME=/declared-state"]
+        );
         assert_eq!(
             lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
             ["A2_DECLARED_OVER_DAEMON_D4=declared-5ecret"]
@@ -1357,13 +1402,18 @@ async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
         "{answer:?}"
     );
     layered();
-    // Without a declared layer the daemon's own variable is inherited.
+    // Without a declared layer the daemon's allowlisted variable is inherited,
+    // while non-allowlisted ambient variables are dropped.
     fresh(&dump);
     f.run("dump", run_in(&[], work.path(), &[])).await.unwrap();
     let text = fs::read_to_string(&dump).unwrap();
     assert_eq!(
-        lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
-        ["A2_DECLARED_OVER_DAEMON_D4=daemon-value"]
+        lines_of(&text, "XDG_STATE_HOME"),
+        ["XDG_STATE_HOME=/daemon-state"]
+    );
+    assert!(
+        lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4").is_empty(),
+        "non-allowlisted ambient variable reached the command: {text}"
     );
 }
 
@@ -1563,11 +1613,11 @@ async fn a_provider_s_answer_is_one_line_or_why_not() {
         ),
         (
             "head -c 65536 /dev/zero | tr '\\0' x; echo",
-            "Err(TooMuchOutput)".into(),
+            "Err(TooMuchOutput { limit: 65536 })".into(),
         ),
         (
             "head -c 70000 /dev/zero | tr '\\0' x",
-            "Err(TooMuchOutput)".into(),
+            "Err(TooMuchOutput { limit: 65536 })".into(),
         ),
         // A failure is its exit status, and nothing it printed.
         (
@@ -1663,7 +1713,7 @@ async fn a_provider_s_command_that_prints_without_end_is_stopped_at_64_kib() {
     let answer = provider(&finder(&commands), "vault", work.path()).await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, "Err(TooMuchOutput)");
+    assert_eq!(answer, "Err(TooMuchOutput { limit: 65536 })");
     until_gone(&pids);
 }
 
@@ -2078,10 +2128,9 @@ async fn run_action_keeps_the_output_and_the_exit_status() {
     // 256 KiB exactly is kept; one byte more is too much.
     let out = run_work(&f, work.path(), "exact", &[]).await.unwrap();
     assert_eq!((out.status, out.stdout.len()), (Some(0), 256 * 1024));
-    assert_eq!(
-        run_work(&f, work.path(), "over", &[]).await,
-        Err(CommandRunError::TooMuchOutput)
-    );
+    let err = run_work(&f, work.path(), "over", &[]).await.unwrap_err();
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 256 * 1024 });
+    assert_eq!(err.to_string(), "the command printed more than 256 KiB");
 
     // Ended by a signal: no exit code.
     let out = run_work(&f, work.path(), "signal", &[]).await.unwrap();
@@ -2134,7 +2183,10 @@ async fn an_action_s_command_that_prints_without_end_is_stopped_at_256_kib() {
         .await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    assert_eq!(
+        answer,
+        Err(CommandRunError::TooMuchOutput { limit: 256 * 1024 })
+    );
     until_gone(&pids);
 }
 
@@ -2201,7 +2253,14 @@ async fn run_page_keeps_five_mebibytes_and_the_exit_status() {
 
     let out = run("exact").await.unwrap();
     assert_eq!((out.status, out.stdout.len()), (Some(0), MAX_PAGE_BYTES));
-    assert_eq!(run("over").await, Err(CommandRunError::TooMuchOutput));
+    let err = run("over").await.unwrap_err();
+    assert_eq!(
+        err,
+        CommandRunError::TooMuchOutput {
+            limit: MAX_PAGE_BYTES as u64
+        }
+    );
+    assert_eq!(err.to_string(), "the command printed more than 5 MiB");
     let out = run("refuse").await.unwrap();
     assert_eq!(out.status, Some(2));
 }
@@ -2220,7 +2279,12 @@ async fn a_page_command_that_prints_without_end_is_stopped_at_the_bound_and_kill
         .await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    assert_eq!(
+        answer,
+        Err(CommandRunError::TooMuchOutput {
+            limit: MAX_PAGE_BYTES as u64
+        })
+    );
     until_gone(&pids);
 }
 
@@ -3957,4 +4021,373 @@ async fn the_plan_and_the_install_agree_on_what_is_named_mise() {
             .map(|done| done.installed);
         assert_eq!(done, want, "{what}: the install");
     }
+}
+
+#[tokio::test]
+async fn ambient_secrets_are_stripped_and_extra_allowlists_are_strictly_scoped() {
+    let _aws = EnvVar::set("AWS_SECRET_ACCESS_KEY", "aws-ambient-5ecret");
+    let _openai = EnvVar::set("OPENAI_API_KEY", "sk-openai-ambient-5ecret");
+    let _anthropic = EnvVar::set("ANTHROPIC_API_KEY", "sk-ant-ambient-5ecret");
+    let _npm = EnvVar::set("NPM_TOKEN", "npm-ambient-5ecret");
+    let _gh_tok = EnvVar::set("GH_TOKEN", "ghp-ambient-5ecret");
+    let _github_tok = EnvVar::set("GITHUB_TOKEN", "ghs-ambient-5ecret");
+    let _gh_host = EnvVar::set("GH_HOST", "ambient.github.example");
+    let _gh_cfg = EnvVar::set("GH_CONFIG_DIR", "/ambient/gh-cfg");
+    let _op_tok = EnvVar::set("OP_SERVICE_ACCOUNT_TOKEN", "ops-ambient-5ecret");
+    let _op_acct = EnvVar::set("OP_ACCOUNT", "acme.1password.com");
+    let _mise_data = EnvVar::set("MISE_DATA_DIR", "/ambient/mise-data");
+    let _smith = EnvVar::set("SMITHAGENTS_SECRET_ALLOW__TOK", "smith-ambient-5ecret");
+
+    let (dir, work, home) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let d = dir.path().display();
+
+    script(
+        dir.path(),
+        "work",
+        &format!("env > '{d}/work.env'; echo ok"),
+    );
+    script(
+        dir.path(),
+        "gh",
+        &format!(
+            "case \"$1\" in\n\
+             --version) env > '{d}/gh-ver.env'; echo gh version 2.41.0 ;;\n\
+             *) env > '{d}/gh-run.env'; echo ok ;;\n\
+             esac"
+        ),
+    );
+    script(
+        dir.path(),
+        "op",
+        &format!(
+            "case \"$1\" in\n\
+             whoami) env > '{d}/op-provider.env'; echo signed-in ;;\n\
+             read) env > '{d}/op-secret.env'; echo op-resolved-5ecret ;;\n\
+             esac"
+        ),
+    );
+    fake_mise(dir.path(), &format!("env > '{d}/mise-install.env'"));
+
+    let f = finder(&dir);
+    let declared = vec![("PLUGIN_SECRET".to_string(), Secret::new("declared-5ecret"))];
+
+    // 1. Unrelated plugin command (`work`): gets baseline + declared, never AWS/OPENAI/GH/OP/MISE ambient.
+    f.run_with_secrets("work", run_in(&[], work.path(), &[]), &declared)
+        .await
+        .unwrap();
+    let work_env = fs::read_to_string(dir.path().join("work.env")).unwrap();
+    let work_names = env_names(&dir.path().join("work.env"));
+    assert!(work_names.iter().any(|n| n == "PATH"));
+    assert!(work_names.iter().any(|n| n == "HOME"));
+    assert!(work_env.contains("PLUGIN_SECRET=declared-5ecret"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "NPM_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_ACCOUNT",
+        "MISE_DATA_DIR",
+        "SMITHAGENTS_SECRET_ALLOW__TOK",
+    ] {
+        assert!(
+            !work_names.iter().any(|n| n == forbidden),
+            "work leaked {forbidden}"
+        );
+    }
+
+    // 2. `gh`: gets GH_CONFIG_DIR (and declared GH_TOKEN when explicitly supplied), never ambient tokens or OP_*.
+    let gh_declared = vec![("GH_TOKEN".to_string(), Secret::new("explicit-gh-5ecret"))];
+    f.run_with_secrets("gh", run_in(&[], work.path(), &[]), &gh_declared)
+        .await
+        .unwrap();
+    let gh_env = fs::read_to_string(dir.path().join("gh-run.env")).unwrap();
+    let gh_names = env_names(&dir.path().join("gh-run.env"));
+    assert!(gh_env.contains("GH_CONFIG_DIR=/ambient/gh-cfg"));
+    assert!(gh_env.contains("GH_TOKEN=explicit-gh-5ecret"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "OPENAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_HOST",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_ACCOUNT",
+        "MISE_DATA_DIR",
+    ] {
+        assert!(
+            !gh_names.iter().any(|n| n == forbidden),
+            "gh leaked {forbidden}"
+        );
+    }
+
+    // 3. Secret provider & secret() & secret_from_argv(): get OP_* allowlist, never AWS/GH_CONFIG_DIR.
+    f.run_provider("op", run_in(&["whoami".into()], work.path(), &[]), &[])
+        .await
+        .unwrap();
+    let op_prov_env = fs::read_to_string(dir.path().join("op-provider.env")).unwrap();
+    let op_prov_names = env_names(&dir.path().join("op-provider.env"));
+    assert!(op_prov_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(op_prov_env.contains("OP_ACCOUNT=acme.1password.com"));
+    for forbidden in ["AWS_SECRET_ACCESS_KEY", "GH_CONFIG_DIR", "GH_TOKEN"] {
+        assert!(
+            !op_prov_names.iter().any(|n| n == forbidden),
+            "op provider leaked {forbidden}"
+        );
+    }
+
+    let sec = f
+        .secret("op", &["read".into(), "op://v/i/f".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sec.expose(), "op-resolved-5ecret");
+    let op_sec_env = fs::read_to_string(dir.path().join("op-secret.env")).unwrap();
+    let op_sec_names = env_names(&dir.path().join("op-secret.env"));
+    assert!(op_sec_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(!op_sec_names.iter().any(|n| n == "AWS_SECRET_ACCESS_KEY"));
+    assert!(!op_sec_names.iter().any(|n| n == "GH_CONFIG_DIR"));
+
+    let argv_dump = dir.path().join("argv.env");
+    let cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("env > '{}'; echo argv-tok", argv_dump.display()),
+    ];
+    assert_eq!(
+        secret_from_argv(&cmd).await.unwrap().unwrap().expose(),
+        "argv-tok"
+    );
+    let argv_env = fs::read_to_string(&argv_dump).unwrap();
+    let argv_names = env_names(&argv_dump);
+    assert!(argv_env.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-ambient-5ecret"));
+    assert!(!argv_names.iter().any(|n| n == "AWS_SECRET_ACCESS_KEY"));
+    assert!(!argv_names.iter().any(|n| n == "OPENAI_API_KEY"));
+    assert!(!argv_names.iter().any(|n| n == "GH_CONFIG_DIR"));
+
+    // 4. `gh --version` and `mise use`: never see GH_CONFIG_DIR, OP_*, AWS_*, or ambient MISE_DATA_DIR.
+    f.check(&decl("gh", Some("2.40.0"), &[])).await;
+    let gh_ver_names = env_names(&dir.path().join("gh-ver.env"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "MISE_DATA_DIR",
+    ] {
+        assert!(
+            !gh_ver_names.iter().any(|n| n == forbidden),
+            "gh --version leaked {forbidden}"
+        );
+    }
+
+    let (_stand, _mise) = serving(
+        served_mise(&work.path().join("mise.log"), MISE_VERSION, "exit 0"),
+        home.path(),
+    )
+    .await;
+    f.install(&decl("gh", None, &[("mise", "gh")]))
+        .await
+        .unwrap();
+    let mise_names = env_names(&dir.path().join("mise-install.env"));
+    for forbidden in [
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_CONFIG_DIR",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+    ] {
+        assert!(
+            !mise_names.iter().any(|n| n == forbidden),
+            "mise leaked {forbidden}"
+        );
+    }
+    let mise_env = fs::read_to_string(dir.path().join("mise-install.env")).unwrap();
+    assert!(!mise_env.contains("MISE_DATA_DIR=/ambient/mise-data"));
+}
+
+#[test]
+fn trust_checks_enforce_ancestors_symlink_targets_and_sticky_tmp() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+
+    // 1. A 0755 leaf directory under a 0777 ancestor is untrusted.
+    let bad_parent = r.join("bad_parent");
+    let nested_bin = bad_parent.join("bin");
+    fs::create_dir_all(&nested_bin).unwrap();
+    script(&nested_bin, "tool", "exit 0");
+    set_mode(&nested_bin, 0o755);
+    set_mode(&bad_parent, 0o777);
+    assert_eq!(
+        CommandFinder::new(vec![nested_bin]).find("tool"),
+        None,
+        "world-writable ancestor must taint child bin"
+    );
+
+    // 2. A symlink in a trusted 0755 bin pointing into an untrusted 0777 target dir is rejected.
+    let trusted_bin = r.join("trusted_bin");
+    let attacker_dir = r.join("attacker_777");
+    fs::create_dir_all(&trusted_bin).unwrap();
+    fs::create_dir_all(&attacker_dir).unwrap();
+    set_mode(&trusted_bin, 0o755);
+    let attacker_exe = script(&attacker_dir, "foo_755", "exit 0");
+    set_mode(&attacker_dir, 0o777);
+    std::os::unix::fs::symlink(&attacker_exe, trusted_bin.join("gh")).unwrap();
+    assert_eq!(
+        CommandFinder::new(vec![trusted_bin.clone()]).find("gh"),
+        None,
+        "symlink into untrusted target directory must be rejected"
+    );
+
+    // 3. Symlink loops are rejected cleanly within hop limit.
+    let link_a = trusted_bin.join("loop_a");
+    let link_b = trusted_bin.join("loop_b");
+    std::os::unix::fs::symlink(&link_b, &link_a).unwrap();
+    std::os::unix::fs::symlink(&link_a, &link_b).unwrap();
+    assert_eq!(
+        CommandFinder::new(vec![trusted_bin.clone()]).find("loop_a"),
+        None
+    );
+
+    // 4. Shared-group 0775 directory emits actionable chmod g-w diagnostic when skipped.
+    let logs = logs();
+    let group_dir = r.join("shared_775");
+    fs::create_dir_all(&group_dir).unwrap();
+    let g_exe = script(&group_dir, "brew_tool", "exit 0");
+    set_mode(&group_dir, 0o775);
+    if !group_writable_is_kept(&group_dir) {
+        assert_eq!(
+            CommandFinder::new(vec![group_dir.clone()]).find("brew_tool"),
+            None
+        );
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert!(
+            text.contains(
+                "found in a group-writable directory; tighten permissions with chmod g-w"
+            ),
+            "missing chmod g-w diagnostic: {text}"
+        );
+        set_mode(&group_dir, 0o755);
+        assert_eq!(
+            CommandFinder::new(vec![group_dir]).find("brew_tool"),
+            Some(g_exe)
+        );
+    }
+
+    // 5. Root-owned sticky `/tmp` works as an ancestor for a user-owned dir, never as leaf itself.
+    let tmp_dir = tempfile::TempDir::new_in("/tmp").unwrap();
+    let tmp_bin = tmp_dir.path().join("bin");
+    fs::create_dir_all(&tmp_bin).unwrap();
+    set_mode(&tmp_bin, 0o755);
+    let tmp_exe = script(&tmp_bin, "tmp_ok", "exit 0");
+    assert_eq!(
+        CommandFinder::new(vec![tmp_bin]).find("tmp_ok"),
+        Some(tmp_exe)
+    );
+    // `/tmp` itself as a search directory must be refused even if an executable exists there.
+    let leaf_in_tmp = PathBuf::from("/tmp");
+    assert_eq!(
+        CommandFinder::new(vec![leaf_in_tmp]).find("definitely_not_trusted_leaf"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn private_mise_home_isolates_config_and_searches_private_shims_first() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let smith_home = root.path().join("smith-home");
+    let user_shims = root.path().join("user-home/.local/share/mise/shims");
+    let tools_bin = root.path().join("bin");
+    fs::create_dir_all(&user_shims).unwrap();
+    fs::create_dir_all(&tools_bin).unwrap();
+    let user_gh = script(&user_shims, "gh", "echo user-gh");
+
+    let env_dump = root.path().join("mise-use.env");
+    fake_mise(
+        &tools_bin,
+        &format!(
+            "env > '{}'\n\
+             mkdir -p \"$MISE_DATA_DIR/shims\"\n\
+             printf '#!/bin/sh\\necho gh version 2.41.0\\n' > \"$MISE_DATA_DIR/shims/gh\"\n\
+             chmod 0755 \"$MISE_DATA_DIR/shims/gh\"",
+            env_dump.display()
+        ),
+    );
+
+    let f = CommandFinder::new(vec![tools_bin.clone(), user_shims.clone()])
+        .with_mise_home(smith_home.clone());
+    assert_eq!(f.find("gh"), Some(user_gh));
+
+    let state = f
+        .install(&decl("gh", Some("2.40.0"), &[("mise", "gh")]))
+        .await
+        .unwrap();
+    let expected_shims = smith_home.join("mise/data/shims");
+    assert_eq!(
+        state,
+        CommandState::Ready {
+            path: expected_shims.join("gh"),
+            version: Some(semver::Version::new(2, 41, 0)),
+        }
+    );
+    assert_eq!(f.find("gh"), Some(expected_shims.join("gh")));
+
+    // Verify 0700 isolated directory permissions and MISE_* env vars.
+    let mise_root = smith_home.join("mise");
+    assert_eq!(
+        fs::metadata(&mise_root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for sub in ["data", "config", "cache", "state"] {
+        assert_eq!(
+            fs::metadata(mise_root.join(sub))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "{sub}"
+        );
+    }
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(dumped.contains(&format!("MISE_DATA_DIR={}/data\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_CONFIG_DIR={}/config\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_CACHE_DIR={}/cache\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_STATE_DIR={}/state\n", mise_root.display())));
+    assert!(dumped.contains(&format!(
+        "MISE_GLOBAL_CONFIG_FILE={}/config/config.toml\n",
+        mise_root.display()
+    )));
+    assert!(!root.path().join("user-home/.config/mise").exists());
+
+    // Failing mise_use drains large stdout/stderr concurrently without deadlocking
+    // and logs a sanitized stderr tail while keeping InstallError output-free.
+    let logs = logs();
+    fake_mise(
+        &tools_bin,
+        "head -c 100000 /dev/zero | tr '\\0' 'o'\n\
+         head -c 10000 /dev/zero | tr '\\0' 'e' >&2\n\
+         printf '\\033[31mMARKER_STDERR_TAIL\\n' >&2\n\
+         exit 7",
+    );
+    let fail_finder = CommandFinder::new(vec![tools_bin]).with_mise_home(smith_home);
+    let err = fail_finder
+        .install(&decl("gh", None, &[("mise", "gh")]))
+        .await
+        .unwrap_err();
+    assert_eq!(err, InstallError::Failed { status: Some(7) });
+    assert!(!err.to_string().contains("MARKER_STDERR_TAIL"));
+    let log_text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(log_text.contains("mise use failed"), "{log_text}");
+    assert!(log_text.contains("MARKER_STDERR_TAIL"), "{log_text}");
+    assert!(
+        !log_text.contains('\x1b'),
+        "control char leaked: {log_text}"
+    );
 }

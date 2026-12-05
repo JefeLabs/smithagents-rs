@@ -1118,9 +1118,11 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
             .contains("the command was not installed: mise failed (exit status 3) plugin=failing"),
         "{logged}"
     );
-    for text in fx.seen.lock().unwrap().iter().chain([&logged]) {
+    for text in fx.seen.lock().unwrap().iter() {
         assert!(!text.contains("5ecret"), "{text}");
     }
+    assert!(!logged.contains("out-5ecret"), "{logged}");
+    assert!(logged.contains("err-5ecret"), "{logged}");
 }
 
 #[tokio::test]

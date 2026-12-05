@@ -369,7 +369,7 @@ impl StdError for AddressRefused {}
 /// The resolver reqwest connects through: it drops every non-public address,
 /// so the addresses checked are the addresses used. IP literals never reach a
 /// resolver; [`check_url`] refuses them first.
-struct PublicOnly;
+pub(crate) struct PublicOnly;
 
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {

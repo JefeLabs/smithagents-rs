@@ -414,7 +414,7 @@ fn a_command_that_failed_is_a_bad_gateway_with_its_own_sentence() {
         T::NotStarted,
         T::OutputLost,
         T::Timeout,
-        T::TooMuchOutput,
+        T::TooMuchOutput { limit: 64 * 1024 },
         T::Failed { status: Some(1) },
         T::Failed { status: None },
     ] {

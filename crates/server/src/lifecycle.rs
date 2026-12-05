@@ -212,16 +212,14 @@ pub fn write_panic_line(
     out.write_all(line.as_bytes())
 }
 
-/// Extracts a string message from a caught panic payload, falling back to a
-/// fixed placeholder for non-string payloads.
-pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s
-    } else {
-        "non-string panic payload"
-    }
+/// Extracts a static string message from a caught panic payload, replacing
+/// formatted `String` payloads and non-string payloads with
+/// [`PANIC_MESSAGE_WITHHELD`] because a dynamic panic can carry secrets.
+pub(crate) fn panic_detail(payload: &(dyn Any + Send)) -> &'static str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or(PANIC_MESSAGE_WITHHELD)
 }
 
 /// Formats a caught panic payload for turn failure records.
@@ -231,11 +229,7 @@ pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
 /// are replaced with [`PANIC_MESSAGE_WITHHELD`] because a panic can carry
 /// secrets outside a turn's masker.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    let detail = payload
-        .downcast_ref::<&'static str>()
-        .copied()
-        .unwrap_or(PANIC_MESSAGE_WITHHELD);
-    format!("panic: {detail}")
+    format!("panic: {}", panic_detail(payload))
 }
 
 #[cfg(test)]

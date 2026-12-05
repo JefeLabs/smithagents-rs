@@ -621,6 +621,7 @@ async fn start_plugins(
     // Of the same plugins, with the manager's own finder, so the two agree
     // on what a plugin declares and whether its command is installed. It
     // reads and runs nothing until a secret is asked for.
+    let commands = commands.with_mise_home(paths.home.clone());
     let cfg = ManagerConfig {
         commands,
         home: Some(paths.home.clone()),

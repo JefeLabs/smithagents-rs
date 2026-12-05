@@ -1215,6 +1215,40 @@ async fn a_plugin_that_panics_does_not_stop_the_others_schedule() {
     m.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_plugin_that_panics_with_a_formatted_string_withholds_the_message() {
+    let env = env().await;
+    let panicky = Scripted::new(|_| {
+        Box::pin(async {
+            let secret = "sk-formatted-panic-secret-1234";
+            panic!("secret leaked in panic: {secret}");
+        })
+    });
+    let m = env
+        .start(vec![builtin(
+            manifest("panicky-dynamic", &[("items", 60)], ""),
+            panicky.runtime(),
+        )])
+        .await;
+
+    until_status(
+        &m,
+        "panicky-dynamic",
+        "the withheld panic is recorded",
+        |s| {
+            let r = resource(s, "items");
+            !r.syncing && r.last_error.is_some()
+        },
+    )
+    .await;
+
+    let s = status(&m, "panicky-dynamic").await;
+    let err = resource(&s, "items").last_error.as_deref().unwrap();
+    assert_eq!(err, "the sync panicked: (message withheld)");
+    assert!(!err.contains("sk-formatted-panic-secret-1234"));
+    m.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Start: configuration, upgrades and restarts
 
