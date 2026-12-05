@@ -1139,18 +1139,18 @@ pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
 }
 
 // What the daemon runs must not be something another user could have put
-// there: a search directory others can write (or a group can, unless the
-// current user or root owns it) is skipped, and an executable must belong to
-// the current user or root and be writable by neither its group nor others.
-// One case more: a file its group can write is kept when the current user,
-// who is not root, owns it and that group is a group whose id is the user's
-// id (taken as the user's private group, as a Linux with private groups
-// gives), where an npm that ran under a umask of 002 leaves its programs so.
-// Only the id is compared, never who is in the group. A group with another
-// id, such as macOS's `staff`, which every account of the machine is in,
-// never counts.
-// Homebrew's `/opt/homebrew/bin` (the user's) and `/usr/local/bin` (root's)
-// pass. Unix only: other platforms have no such permission bits here.
+// there: a search directory, and every directory on its way from `/`, must
+// belong to the current user or root and be writable by neither its group
+// nor others, and so must an executable. One case more, for both: one its
+// group can write is kept when the current user, who is not root, owns it
+// and that group is a group whose id is the user's id (taken as the user's
+// private group, as a Linux with private groups gives), where an npm that
+// ran under a umask of 002 leaves its programs so. Only the id is compared,
+// never who is in the group. A group with another id, such as macOS's
+// `staff` or `admin`, never counts: Homebrew's `/opt/homebrew/bin` and
+// `/usr/local/bin`, `0775` in the group `admin`, are skipped until tightened
+// with `chmod g-w`, and the log says so ([`warn_if_group_writable_dir`]).
+// Unix only: other platforms have no such permission bits here.
 
 /// Maximum number of symlink hops resolved while validating directory ancestors
 /// or executable targets.
