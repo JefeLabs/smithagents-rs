@@ -3199,9 +3199,11 @@ async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
                 o.synced_at, p.sort_value \
          FROM ( \
              SELECT i.item_id AS item_id, i.source_updated_at AS sort_value \
-             FROM resource_items i \
-             WHERE i.plugin_id = 'p' AND i.resource = 'issue' \
-               AND i.rowid IN (SELECT rowid FROM resource_items_fts WHERE resource_items_fts MATCH '\"parser\"') \
+             FROM resource_items_fts fts \
+             CROSS JOIN resource_items i \
+             WHERE fts.resource_items_fts MATCH '\"parser\"' \
+               AND i.rowid = fts.rowid \
+               AND i.plugin_id = 'p' AND i.resource = 'issue' \
                AND i.title LIKE '%parser%' ESCAPE '\\' \
              ORDER BY i.source_updated_at DESC NULLS LAST, i.item_id LIMIT 51 \
          ) p \
@@ -3218,6 +3220,12 @@ async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
         plan.iter()
             .any(|d| d.contains("resource_items_fts") && d.contains("VIRTUAL TABLE INDEX")),
         "expected FTS5 virtual table index in query plan: {plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|d| d.contains("SCAN i") || d.contains("SEARCH i USING INDEX resource_items_list")),
+        "unexpected full scan of resource_items: {plan:?}"
     );
     conn.close().await.unwrap();
 
@@ -3534,7 +3542,47 @@ async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
 
     assert_eq!(fs.store.count_items("p", "r").await.unwrap(), 20_000);
 
-    // Warm reader page cache with one query, then measure search latency.
+    {
+        use sqlx::Row;
+        let mut conn = fs.connect().await;
+        let plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN \
+             SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
+                    o.synced_at, p.sort_value \
+             FROM ( \
+                 SELECT i.item_id AS item_id, i.source_updated_at AS sort_value \
+                 FROM resource_items_fts fts \
+                 CROSS JOIN resource_items i \
+                 WHERE fts.resource_items_fts MATCH '\"needle-xyz\"' \
+                   AND i.rowid = fts.rowid \
+                   AND i.plugin_id = 'p' AND i.resource = 'r' \
+                   AND i.title LIKE '%needle-xyz%' ESCAPE '\\' \
+                 ORDER BY i.source_updated_at DESC NULLS LAST, i.item_id LIMIT 51 \
+             ) p \
+             JOIN resource_items o ON o.plugin_id = 'p' AND o.resource = 'r' AND o.item_id = p.item_id \
+             ORDER BY p.sort_value DESC NULLS LAST, p.item_id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get::<String, _>("detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("fts") && d.contains("VIRTUAL TABLE INDEX")),
+            "expected FTS5 virtual table index in 20k plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.contains("resource_items_list") || d.contains("SCAN i")),
+            "unexpected scan of resource_items in 20k plan: {plan:?}"
+        );
+        conn.close().await.unwrap();
+    }
+
+    // Warm reader page cache, then measure search latency.
     let query = ItemsQuery {
         limit: 50,
         after: None,
@@ -3543,12 +3591,14 @@ async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
         filter: None,
         parent: None,
     };
-    let warmup = fs
-        .store
-        .list_items("p", &decl, &query, time(AT))
-        .await
-        .unwrap();
-    assert_eq!(warmup.items.len(), 5);
+    for _ in 0..4 {
+        let warmup = fs
+            .store
+            .list_items("p", &decl, &query, time(AT))
+            .await
+            .unwrap();
+        assert_eq!(warmup.items.len(), 5);
+    }
 
     let started = Instant::now();
     let res = fs

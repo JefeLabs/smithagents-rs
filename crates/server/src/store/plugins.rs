@@ -1288,12 +1288,21 @@ impl Store {
         };
         let compared = by.compared();
 
+        let use_fts = q.is_some_and(|s| s.chars().count() >= 3 && !s.contains('\0'));
+
         let mut sql = QueryBuilder::<Sqlite>::new(
             "SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
              o.synced_at, p.sort_value FROM (SELECT i.item_id AS item_id, ",
         );
-        sql.push(by.column())
-            .push(" AS sort_value FROM resource_items i");
+        sql.push(by.column());
+        if use_fts {
+            sql.push(
+                " AS sort_value FROM resource_items_fts fts \
+                 CROSS JOIN resource_items i",
+            );
+        } else {
+            sql.push(" AS sort_value FROM resource_items i");
+        }
         if let Some(field) = by.field() {
             // A sortable field is never `tags`, so it has one value row at
             // most, at position 0.
@@ -1304,19 +1313,17 @@ impl Store {
             )
             .push_bind(field);
         }
-        sql.push(" WHERE i.plugin_id = ")
+        sql.push(" WHERE ");
+        if let Some(q_str) = q.filter(|_| use_fts) {
+            sql.push("fts.resource_items_fts MATCH ")
+                .push_bind(fts5_literal_phrase(q_str))
+                .push(" AND i.rowid = fts.rowid AND ");
+        }
+        sql.push("i.plugin_id = ")
             .push_bind(id)
             .push(" AND i.resource = ")
             .push_bind(decl.kind.as_str());
         if let Some(q) = q {
-            if q.chars().count() >= 3 && !q.contains('\0') {
-                sql.push(
-                    " AND i.rowid IN (SELECT rowid FROM resource_items_fts \
-                     WHERE resource_items_fts MATCH ",
-                )
-                .push_bind(fts5_literal_phrase(q))
-                .push(")");
-            }
             sql.push(" AND i.title LIKE ")
                 .push_bind(like_pattern(q))
                 .push(" ESCAPE '\\'");
