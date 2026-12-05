@@ -47,11 +47,17 @@ pub(crate) fn denied(reason: impl Into<String>) -> HttpError {
 }
 
 /// One plugin's client builder: no redirects, no proxy, no cookie store,
-/// every name resolved through [`PublicOnly`], and HTTP/2 pooling/keepalive.
+/// no automatic decompression (so `Accept-Encoding: identity` and `unencoded()`
+/// response masking survive Cargo feature unification), every name resolved
+/// through [`PublicOnly`], and HTTP/2 pooling/keepalive.
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .no_gzip()
+        .no_zstd()
+        .no_brotli()
+        .no_deflate()
         .dns_resolver(PublicOnly)
         .user_agent(USER_AGENT)
         .http2_adaptive_window(true)

@@ -585,6 +585,12 @@ impl MiseInstaller {
                 }
             }))
             .no_proxy()
+            // Keep release downloads raw-bytes/identity even when other
+            // workspace crates enable reqwest decompression features.
+            .no_gzip()
+            .no_zstd()
+            .no_brotli()
+            .no_deflate()
             .user_agent(USER_AGENT)
             .build()
             .map_err(|_| failed())?;
