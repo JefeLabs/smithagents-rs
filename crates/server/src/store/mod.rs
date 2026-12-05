@@ -1,0 +1,648 @@
+//! SQLite persistence for repos, agents, chat messages, intents, settings, plugin data, the
+//! usage runs reported, the plan's windows and plugin action runs.
+
+mod action_runs;
+mod agents;
+mod feedback;
+mod intents;
+mod limits;
+mod messages;
+mod plugins;
+mod repos;
+mod settings;
+
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use sqlx::{Row, SqlitePool};
+
+pub use action_runs::{PlanToSend, RunRecord};
+pub use feedback::Submission;
+pub use limits::{RunKind, RunUsageRow};
+pub use plugins::{Applied, ItemsQuery, PluginConfig, SyncState};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("a repo with this path already exists")]
+    DuplicateRepoPath,
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("malformed items cursor")]
+    BadCursor,
+    /// A listing asked for a sort, filter or parent that the resource's
+    /// declaration does not allow. A caller checks a request against the
+    /// manifest before it gets here.
+    #[error("the resource's fields do not allow this listing: {0}")]
+    BadQuery(&'static str),
+    #[error("corrupt stored value: {0}")]
+    Corrupt(String),
+    #[error("database file: {0}")]
+    Io(#[from] std::io::Error),
+    /// An action run with a member over the bound the plan gives what is
+    /// stored about a run, named; nothing of it was written.
+    #[error("an action run's {0} is over its bound, so it is not stored")]
+    OverBound(&'static str),
+}
+
+pub(super) fn corrupt(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Corrupt(e.to_string())
+}
+
+/// Creates the database file with mode 0600 if it does not exist, and sets
+/// 0600 on it and on its `-wal` and `-shm` files where they exist.
+#[cfg(unix)]
+fn restrict_db_files(db: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // An empty file is a valid, empty SQLite database.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(db)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_db_files(_db: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub(super) fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+pub(super) fn parse_ts(s: &str) -> Result<DateTime<Utc>, StoreError> {
+    Ok(DateTime::parse_from_rfc3339(s)
+        .map_err(corrupt)?
+        .with_timezone(&Utc))
+}
+
+pub(super) fn opt_ts(r: &SqliteRow, col: &str) -> Result<Option<DateTime<Utc>>, StoreError> {
+    r.try_get::<Option<String>, _>(col)?
+        .as_deref()
+        .map(parse_ts)
+        .transpose()
+}
+
+pub(super) fn enum_to_str<T: serde::Serialize>(v: &T) -> Result<String, StoreError> {
+    match serde_json::to_value(v).map_err(corrupt)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(corrupt(format!("expected string, got {other}"))),
+    }
+}
+
+pub(super) fn enum_from_str<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, StoreError> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned())).map_err(corrupt)
+}
+
+pub(super) fn parse_id<T: FromStr>(s: &str) -> Result<T, StoreError>
+where
+    T::Err: std::fmt::Display,
+{
+    s.parse().map_err(corrupt)
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+    unreadable_origins: intents::UnreadableOrigins,
+    unreadable_runs: action_runs::UnreadableRuns,
+    usage_generation: Arc<AtomicU64>,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database file and runs migrations.
+    ///
+    /// The database and its `-wal`/`-shm` files hold chat transcripts, so they
+    /// are owner-only (0600): a new database file is created that way before
+    /// SQLite opens it (SQLite gives the `-wal` and `-shm` files the mode of
+    /// the database), and existing files are tightened.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] if database file permissions cannot be
+    /// restricted, [`StoreError::Sqlx`] if opening the pool fails, or
+    /// [`StoreError::Migrate`] if running migrations fails.
+    pub async fn open(path: &Path) -> Result<Store, StoreError> {
+        restrict_db_files(path)?;
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await?;
+        let store = Self::migrated(pool).await?;
+        // The -wal and -shm files exist now; tighten any left by an older build.
+        restrict_db_files(path)?;
+        Ok(store)
+    }
+
+    /// Opens a private in-memory database (single connection, so it is not shared).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Migrate`] if opening or
+    /// migrating the database fails.
+    pub async fn open_in_memory() -> Result<Store, StoreError> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        Self::migrated(pool).await
+    }
+
+    async fn migrated(pool: SqlitePool) -> Result<Store, StoreError> {
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Store {
+            pool,
+            unreadable_origins: intents::UnreadableOrigins::default(),
+            unreadable_runs: action_runs::UnreadableRuns::default(),
+            usage_generation: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Monotonically increasing counter bumped whenever `run_usage` rows are
+    /// inserted or pruned through this `Store`.
+    pub fn usage_generation(&self) -> u64 {
+        self.usage_generation.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::intents::{origin_json, version_from_row};
+    use super::repos::source_control_json;
+    use super::*;
+    use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+    use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+    use smithagents_core::intent::{
+        AgentDefaults, Answer, Content, Intent, IntentKind, IntentState, IntentVersion, Item,
+        ItemStatus, Phase, Question, QuestionOption, Seed, SeedSource, VersionAuthor,
+    };
+    use smithagents_core::limits::{Limits, TurnUsage};
+    use smithagents_core::palette::palette;
+
+    pub(super) fn git(default_branch: &str) -> SourceControl {
+        SourceControl::Git {
+            default_branch: default_branch.into(),
+        }
+    }
+
+    pub(super) fn repo(path: &str) -> Repo {
+        Repo {
+            id: RepoId::new(),
+            path: path.into(),
+            source_control: Some(git("main")),
+            created_at: Utc::now(),
+        }
+    }
+
+    pub(super) fn agent(repo_id: RepoId, name: &str) -> Agent {
+        Agent {
+            id: AgentId::new(),
+            name: name.into(),
+            color: palette()[0],
+            repo_id,
+            worktree_path: format!("/tmp/wt/{name}").into(),
+            branch: Some(format!("agent/{name}")),
+            harness_session_id: Some("sess".into()),
+            state: AgentState::Working,
+            created_at: Utc::now(),
+            closed_at: None,
+            intent_id: None,
+            program: AgentProgram::ClaudeCode,
+        }
+    }
+
+    pub(super) async fn seeded(store: &Store, names: &[&str]) -> Vec<Agent> {
+        let r = repo("/repos/a");
+        store.insert_repo(&r).await.unwrap();
+        let mut out = Vec::new();
+        for n in names {
+            let a = agent(r.id, n);
+            store.insert_agent(&a).await.unwrap();
+            out.push(a);
+        }
+        out
+    }
+
+    pub(super) fn content(title: &str) -> Content {
+        Content {
+            title: title.into(),
+            kind: IntentKind::Bug,
+            current_behavior: "broken".into(),
+            questions: vec![Question {
+                id: QuestionId::new(),
+                text: "which?".into(),
+                options: vec![QuestionOption {
+                    id: "a".into(),
+                    label: "A".into(),
+                }],
+                answer: Answer::Option {
+                    option_id: "a".into(),
+                },
+            }],
+            preconditions: vec![],
+            criteria: vec![Item {
+                id: ItemId::new(),
+                text: "works".into(),
+                status: ItemStatus::Accepted,
+                edited: true,
+                intent_ref: None,
+                fixed: false,
+            }],
+            stories: vec![],
+            depends_on: vec![],
+        }
+    }
+
+    pub(super) fn intent(repo_id: RepoId, slug: &str) -> Intent {
+        let now = Utc::now();
+        Intent {
+            id: IntentId::new(),
+            repo_id,
+            slug: slug.into(),
+            state: IntentState::Draft,
+            phase: Phase::Polishing { pass: 1 },
+            seed: Seed {
+                kind: None,
+                source: SeedSource::Text,
+                text: "seed".into(),
+            },
+            content: content(slug),
+            agent_id: None,
+            created_at: now,
+            updated_at: now,
+            queued_at: None,
+            sent_at: None,
+            resolved_at: None,
+            last_start_error: Some("boom".into()),
+            base_branch: None,
+            origin: None,
+            program: None,
+        }
+    }
+
+    pub(super) fn version(i: &Intent, v: u32) -> IntentVersion {
+        IntentVersion {
+            intent_id: i.id,
+            version: v,
+            author: VersionAuthor::Seed,
+            content: i.content.clone(),
+            at: Utc::now(),
+        }
+    }
+
+    pub(super) async fn store_with_repo() -> (Store, Repo) {
+        let store = Store::open_in_memory().await.unwrap();
+        let r = repo("/repos/i");
+        store.insert_repo(&r).await.unwrap();
+        (store, r)
+    }
+
+    pub(super) fn t(s: &str) -> DateTime<Utc> {
+        parse_ts(s).unwrap()
+    }
+
+    pub(super) fn usage(input: u64, output: u64, cw: u64, cr: u64, cost: Option<f64>) -> TurnUsage {
+        TurnUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_tokens: cw,
+            cache_read_tokens: cr,
+            cost_usd: cost,
+        }
+    }
+
+    #[tokio::test]
+    async fn state_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sa.db");
+        let r = repo("/repos/a");
+        let a = agent(r.id, "Earth");
+        {
+            let store = Store::open(&db).await.unwrap();
+            store.insert_repo(&r).await.unwrap();
+            store.insert_agent(&a).await.unwrap();
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap(), Some(a));
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r.clone()));
+        assert_eq!(store.repo_by_path(&r.path).await.unwrap(), Some(r.clone()));
+        assert_eq!(store.list_repos().await.unwrap(), vec![r]);
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `<db>-wal` or `<db>-shm`.
+    #[cfg(unix)]
+    fn sidecar(db: &Path, suffix: &str) -> std::path::PathBuf {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        name.into()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn database_files_are_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sa.db");
+        let store = Store::open(&db).await.unwrap();
+        store.insert_repo(&repo("/repos/a")).await.unwrap();
+        assert_eq!(mode(&db), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let file = sidecar(&db, suffix);
+            assert!(file.exists(), "no {}", file.display());
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_tightens_existing_database_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sa.db");
+        {
+            let store = Store::open(&db).await.unwrap();
+            store.insert_repo(&repo("/repos/a")).await.unwrap();
+        }
+        // As left by an earlier build, readable by everyone.
+        for file in [db.clone(), sidecar(&db, "-wal"), sidecar(&db, "-shm")] {
+            if file.exists() {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let store = Store::open(&db).await.unwrap();
+        store.insert_repo(&repo("/repos/b")).await.unwrap();
+        for file in [db.clone(), sidecar(&db, "-wal"), sidecar(&db, "-shm")] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn database_from_0001_migrates_without_touching_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        let r = repo("/repos/old");
+        let a = agent(r.id, "Old");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version == 1)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO repos (id, path, default_branch, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(r.id.to_string())
+            .bind("/repos/old")
+            .bind("main")
+            .bind(ts(r.created_at))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
+                 harness_session_id, state, created_at, closed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(serde_json::to_string(&a.color).unwrap())
+            .bind(r.id.to_string())
+            .bind(a.worktree_path.to_string_lossy().into_owned())
+            .bind(a.branch.as_deref())
+            .bind(a.harness_session_id.as_deref())
+            .bind(enum_to_str(&a.state).unwrap())
+            .bind(ts(a.created_at))
+            .bind(None::<String>)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        let got = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(got, a);
+        assert_eq!(got.intent_id, None);
+        assert_eq!(store.agent_system_prompt_append(a.id).await.unwrap(), None);
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
+        let _ = version_from_row;
+    }
+
+    /// A repository's row as a build before migration 0010 wrote it.
+    async fn insert_repo_as_before(pool: &SqlitePool, r: &Repo) {
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(r.id.to_string())
+            .bind(r.path.to_string_lossy().into_owned())
+            .bind(source_control_json(r.source_control.as_ref()).unwrap())
+            .bind(ts(r.created_at))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// An agent's row as a build before migration 0010 wrote it: no `program`.
+    async fn insert_agent_as_before(pool: &SqlitePool, a: &Agent) {
+        sqlx::query(
+            "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
+             harness_session_id, state, created_at, closed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(a.id.to_string())
+        .bind(&a.name)
+        .bind(serde_json::to_string(&a.color).unwrap())
+        .bind(a.repo_id.to_string())
+        .bind(a.worktree_path.to_string_lossy().into_owned())
+        .bind(a.branch.as_deref())
+        .bind(a.harness_session_id.as_deref())
+        .bind(enum_to_str(&a.state).unwrap())
+        .bind(ts(a.created_at))
+        .bind(None::<String>)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An intent's row as a build before migration 0010 wrote it: no `program`.
+    async fn insert_intent_as_before(pool: &SqlitePool, intent: &Intent) {
+        sqlx::query(
+            "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+             content_json, agent_id, created_at, updated_at, queued_at, sent_at, \
+             resolved_at, last_start_error, base_branch, origin_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(intent.id.to_string())
+        .bind(intent.repo_id.to_string())
+        .bind(&intent.slug)
+        .bind(enum_to_str(&intent.state).unwrap())
+        .bind(serde_json::to_string(&intent.phase).unwrap())
+        .bind(serde_json::to_string(&intent.seed).unwrap())
+        .bind(serde_json::to_string(&intent.content).unwrap())
+        .bind(intent.agent_id.map(|a| a.to_string()))
+        .bind(ts(intent.created_at))
+        .bind(ts(intent.updated_at))
+        .bind(intent.queued_at.map(ts))
+        .bind(intent.sent_at.map(ts))
+        .bind(intent.resolved_at.map(ts))
+        .bind(intent.last_start_error.as_deref())
+        .bind(intent.base_branch.as_deref())
+        .bind(origin_json(intent).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn agents_and_intents_made_before_0010_are_claude_code_s_and_the_default_program_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0010.db");
+        let r = repo("/repos/before");
+        let a = agent(r.id, "Before");
+        let i = intent(r.id, "before");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &a).await;
+            insert_intent_as_before(&pool, &i).await;
+            // The filter held: this migration's column is not there yet.
+            assert!(sqlx::query("SELECT program FROM agents")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(
+            store.get_agent(a.id).await.unwrap().unwrap().program,
+            AgentProgram::ClaudeCode
+        );
+        assert_eq!(store.get_intent(i.id).await.unwrap().unwrap().program, None);
+        // A new agent of another program, and an intent that names one, read back.
+        let mut codex = agent(r.id, "Codex agent");
+        codex.program = AgentProgram::Codex;
+        store.insert_agent(&codex).await.unwrap();
+        assert_eq!(
+            store.get_agent(codex.id).await.unwrap().unwrap().program,
+            AgentProgram::Codex
+        );
+        let mut named = store.get_intent(i.id).await.unwrap().unwrap();
+        named.program = Some(AgentProgram::Agy);
+        store.save_intent(&named).await.unwrap();
+        assert_eq!(
+            store.get_intent(i.id).await.unwrap().unwrap().program,
+            Some(AgentProgram::Agy)
+        );
+        // A save with no program clears it: back to the default program.
+        named.program = None;
+        store.save_intent(&named).await.unwrap();
+        assert_eq!(store.get_intent(i.id).await.unwrap().unwrap().program, None);
+        // An intent that names a program when it is made reads back too.
+        let mut made = intent(r.id, "made-for-codex");
+        made.program = Some(AgentProgram::Codex);
+        store
+            .insert_intent(&made, &version(&made, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_intent(made.id).await.unwrap().unwrap().program,
+            Some(AgentProgram::Codex)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0007_gains_empty_usage_and_keeps_its_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 7)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            sqlx::query("INSERT INTO settings (key, value_json) VALUES (?, ?)")
+                .bind("agent_defaults")
+                .bind(r#"{"queue_limit":3}"#)
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        let d: AgentDefaults = store.get_setting("agent_defaults").await.unwrap().unwrap();
+        assert_eq!(
+            d,
+            AgentDefaults {
+                queue_limit: Some(3),
+                limits: Limits::default(),
+                ..AgentDefaults::default()
+            }
+        );
+        let (t0, t1) = (t("2026-11-28T00:00:00Z"), t("2026-11-29T00:00:00Z"));
+        assert_eq!(store.usage_between(t0, t1).await.unwrap().runs, 0);
+        assert!(store.plan_windows().await.unwrap().is_empty());
+        assert!(store.run_usage_rows().await.unwrap().is_empty());
+    }
+}

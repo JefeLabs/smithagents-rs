@@ -1,0 +1,449 @@
+//! Agent persistence, keyset pagination, and open-agent checks.
+
+use chrono::{DateTime, Utc};
+use smithagents_core::agent::{Agent, AgentState};
+use smithagents_core::ids::{AgentId, RepoId};
+use sqlx::sqlite::SqliteRow;
+use sqlx::Row;
+
+use super::{corrupt, enum_from_str, enum_to_str, parse_id, parse_ts, ts, Store, StoreError};
+
+/// `agents.branch` is `NOT NULL`: an agent that works in place is stored
+/// with the empty string, which is never a branch name.
+fn branch_column(branch: Option<&str>) -> &str {
+    branch.unwrap_or("")
+}
+
+fn branch_from_column(stored: String) -> Option<String> {
+    Some(stored).filter(|b| !b.is_empty())
+}
+
+fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
+    Ok(Agent {
+        id: parse_id(r.try_get("id")?)?,
+        name: r.try_get("name")?,
+        color: serde_json::from_str(r.try_get("color_json")?).map_err(corrupt)?,
+        repo_id: parse_id(r.try_get("repo_id")?)?,
+        worktree_path: r.try_get::<String, _>("worktree_path")?.into(),
+        branch: branch_from_column(r.try_get("branch")?),
+        harness_session_id: r.try_get("harness_session_id")?,
+        state: enum_from_str(r.try_get("state")?)?,
+        created_at: parse_ts(r.try_get("created_at")?)?,
+        closed_at: r
+            .try_get::<Option<String>, _>("closed_at")?
+            .as_deref()
+            .map(parse_ts)
+            .transpose()?,
+        intent_id: r
+            .try_get::<Option<String>, _>("intent_id")?
+            .as_deref()
+            .map(parse_id)
+            .transpose()?,
+        program: enum_from_str(r.try_get("program")?)?,
+    })
+}
+
+impl Store {
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn insert_agent(&self, agent: &Agent) -> Result<(), StoreError> {
+        self.insert_agent_with_append(agent, None).await
+    }
+
+    /// Inserts the agent row together with its system prompt append, atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn insert_agent_with_append(
+        &self,
+        agent: &Agent,
+        system_prompt_append: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
+             harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append, \
+             program) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(agent.id.to_string())
+        .bind(&agent.name)
+        .bind(serde_json::to_string(&agent.color).map_err(corrupt)?)
+        .bind(agent.repo_id.to_string())
+        .bind(agent.worktree_path.to_string_lossy().into_owned())
+        .bind(branch_column(agent.branch.as_deref()))
+        .bind(agent.harness_session_id.as_deref())
+        .bind(enum_to_str(&agent.state)?)
+        .bind(ts(agent.created_at))
+        .bind(agent.closed_at.map(ts))
+        .bind(agent.intent_id.map(|i| i.to_string()))
+        .bind(system_prompt_append)
+        .bind(enum_to_str(&agent.program)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn get_agent(&self, id: AgentId) -> Result<Option<Agent>, StoreError> {
+        let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref().map(agent_from_row).transpose()
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn list_agents(&self, include_closed: bool) -> Result<Vec<Agent>, StoreError> {
+        let sql = if include_closed {
+            "SELECT * FROM agents ORDER BY created_at, id"
+        } else {
+            "SELECT * FROM agents WHERE closed_at IS NULL ORDER BY created_at, id"
+        };
+        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
+        rows.iter().map(agent_from_row).collect()
+    }
+
+    /// Keyset-paginated listing of agents ordered by `(created_at, id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn list_agents_page(
+        &self,
+        include_closed: bool,
+        after: Option<(DateTime<Utc>, AgentId)>,
+        limit: u32,
+    ) -> Result<Vec<Agent>, StoreError> {
+        let rows =
+            match (include_closed, after) {
+                (true, None) => {
+                    sqlx::query("SELECT * FROM agents ORDER BY created_at, id LIMIT ?")
+                        .bind(i64::from(limit))
+                        .fetch_all(&self.pool)
+                        .await?
+                }
+                (false, None) => sqlx::query(
+                    "SELECT * FROM agents WHERE closed_at IS NULL ORDER BY created_at, id LIMIT ?",
+                )
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await?,
+                (true, Some((created_at, id))) => {
+                    sqlx::query(
+                        "SELECT * FROM agents WHERE (created_at, id) > (?, ?) \
+                     ORDER BY created_at, id LIMIT ?",
+                    )
+                    .bind(ts(created_at))
+                    .bind(id.to_string())
+                    .bind(i64::from(limit))
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+                (false, Some((created_at, id))) => sqlx::query(
+                    "SELECT * FROM agents WHERE closed_at IS NULL AND (created_at, id) > (?, ?) \
+                     ORDER BY created_at, id LIMIT ?",
+                )
+                .bind(ts(created_at))
+                .bind(id.to_string())
+                .bind(i64::from(limit))
+                .fetch_all(&self.pool)
+                .await?,
+            };
+        rows.iter().map(agent_from_row).collect()
+    }
+
+    /// Returns whether any open (`closed_at IS NULL`) agent exists in `repo_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
+    pub async fn has_open_agent_in_repo(&self, repo_id: RepoId) -> Result<bool, StoreError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE repo_id = ? AND closed_at IS NULL)",
+        )
+        .bind(repo_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists != 0)
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn update_agent_state(
+        &self,
+        id: AgentId,
+        state: AgentState,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET state = ? WHERE id = ?")
+            .bind(enum_to_str(&state)?)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn set_harness_session(&self, id: AgentId, session: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET harness_session_id = ? WHERE id = ?")
+            .bind(session)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Marks every agent stored as `Working` or `Quiet` as `Dead` and returns
+    /// how many changed. Run at daemon startup: such a turn belonged to a
+    /// previous process and died with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn mark_stale_running_agents_dead(&self) -> Result<u64, StoreError> {
+        let res = sqlx::query("UPDATE agents SET state = ? WHERE state IN ('working', 'quiet')")
+            .bind(enum_to_str(&AgentState::Dead)?)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Marks the agent closed at `at`. Closing an already-closed agent is a
+    /// no-op (the original `closed_at` is kept); an unknown id is also a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn close_agent(&self, id: AgentId, at: DateTime<Utc>) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET closed_at = ? WHERE id = ? AND closed_at IS NULL")
+            .bind(ts(at))
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn set_agent_system_prompt_append(
+        &self,
+        id: AgentId,
+        text: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET system_prompt_append = ? WHERE id = ?")
+            .bind(text)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn agent_system_prompt_append(
+        &self,
+        id: AgentId,
+    ) -> Result<Option<String>, StoreError> {
+        let v: Option<Option<String>> =
+            sqlx::query_scalar("SELECT system_prompt_append FROM agents WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(v.flatten())
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// For a test of what a failed insert leaves behind: while `refused`,
+    /// the database turns every new agent row down, as it would with a full
+    /// disk.
+    pub(crate) async fn refuse_new_agents(&self, refused: bool) {
+        let sql = if refused {
+            "CREATE TRIGGER refuse_new_agents BEFORE INSERT ON agents \
+             BEGIN SELECT RAISE(ABORT, 'refused for a test'); END"
+        } else {
+            "DROP TRIGGER refuse_new_agents"
+        };
+        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use smithagents_core::agent::{Agent, AgentState, Repo};
+    use smithagents_core::ids::AgentId;
+
+    use super::super::tests::{agent, git, intent, repo, seeded, store_with_repo, version};
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_updates_round_trip() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0);
+        store
+            .update_agent_state(a.id, AgentState::Blocked)
+            .await
+            .unwrap();
+        store
+            .set_harness_session(a.id, "new-session")
+            .await
+            .unwrap();
+        let got = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(got.state, AgentState::Blocked);
+        assert_eq!(got.harness_session_id.as_deref(), Some("new-session"));
+        assert!(store.get_agent(AgentId::new()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn closed_agents_hidden_unless_requested() {
+        let store = Store::open_in_memory().await.unwrap();
+        let agents = seeded(&store, &["Earth", "Mars"]).await;
+        let first_close = Utc::now();
+        store.close_agent(agents[0].id, first_close).await.unwrap();
+        // Closing again keeps the original timestamp and does not error.
+        store.close_agent(agents[0].id, Utc::now()).await.unwrap();
+
+        let open = store.list_agents(false).await.unwrap();
+        assert_eq!(
+            open.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![agents[1].id]
+        );
+        let all = store.list_agents(true).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let closed = store.get_agent(agents[0].id).await.unwrap().unwrap();
+        assert_eq!(closed.closed_at, Some(first_close));
+    }
+
+    #[tokio::test]
+    async fn stale_running_agents_are_marked_dead() {
+        let store = Store::open_in_memory().await.unwrap();
+        let agents = seeded(&store, &["Mercury", "Venus", "Earth", "Mars", "Jupiter"]).await;
+        let states = [
+            AgentState::Idle,
+            AgentState::Working,
+            AgentState::Quiet,
+            AgentState::Done,
+            AgentState::Blocked,
+        ];
+        for (a, s) in agents.iter().zip(states) {
+            store.update_agent_state(a.id, s).await.unwrap();
+        }
+        // A closed agent left Quiet is stale too.
+        store.close_agent(agents[2].id, Utc::now()).await.unwrap();
+
+        assert_eq!(store.mark_stale_running_agents_dead().await.unwrap(), 2);
+        let mut after = Vec::new();
+        for a in &agents {
+            after.push(store.get_agent(a.id).await.unwrap().unwrap().state);
+        }
+        assert_eq!(
+            after,
+            [
+                AgentState::Idle,
+                AgentState::Dead,
+                AgentState::Dead,
+                AgentState::Done,
+                AgentState::Blocked,
+            ]
+        );
+        assert_eq!(store.mark_stale_running_agents_dead().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_intent_id_and_prompt_append_round_trip() {
+        let (store, r) = store_with_repo().await;
+        let i = intent(r.id, "one");
+        store.insert_intent(&i, &version(&i, 1)).await.unwrap();
+        let mut a = agent(r.id, "Earth");
+        a.intent_id = Some(i.id);
+        store.insert_agent(&a).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap(), Some(a.clone()));
+        assert_eq!(
+            store.list_agents(true).await.unwrap()[0].intent_id,
+            Some(i.id)
+        );
+        assert_eq!(store.agent_system_prompt_append(a.id).await.unwrap(), None);
+        store
+            .set_agent_system_prompt_append(a.id, "be nice")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .agent_system_prompt_append(a.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("be nice")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_repository_and_its_agent_round_trip() {
+        let store = Store::open_in_memory().await.unwrap();
+        let r = Repo {
+            source_control: None,
+            ..repo("/repos/plain")
+        };
+        let id = r.id;
+        store.insert_repo(&r).await.unwrap();
+        let a = Agent {
+            worktree_path: r.path.clone(),
+            branch: None,
+            ..agent(id, "Earth")
+        };
+        let agent_id = a.id;
+        store.insert_agent(&a).await.unwrap();
+
+        assert_eq!(
+            store.get_repo(id).await.unwrap().unwrap().source_control,
+            None
+        );
+        assert_eq!(
+            store.get_agent(agent_id).await.unwrap().unwrap().branch,
+            None
+        );
+        assert_eq!(store.get_agent(agent_id).await.unwrap(), Some(a));
+
+        store
+            .set_repo_source_control(id, Some(&git("main")))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_repo(id).await.unwrap().unwrap().default_branch(),
+            Some("main")
+        );
+        store.set_repo_source_control(id, None).await.unwrap();
+        assert!(store.get_repo(id).await.unwrap().unwrap().is_plain());
+    }
+
+    #[tokio::test]
+    async fn has_open_agent_in_repo_tracks_open_and_closed_agents() {
+        let store = Store::open_in_memory().await.unwrap();
+        let r1 = repo("/repos/r1");
+        let r2 = repo("/repos/r2");
+        store.insert_repo(&r1).await.unwrap();
+        store.insert_repo(&r2).await.unwrap();
+        assert!(!store.has_open_agent_in_repo(r1.id).await.unwrap());
+        assert!(!store.has_open_agent_in_repo(r2.id).await.unwrap());
+
+        let a1 = agent(r1.id, "Mercury");
+        store.insert_agent(&a1).await.unwrap();
+        assert!(store.has_open_agent_in_repo(r1.id).await.unwrap());
+        assert!(!store.has_open_agent_in_repo(r2.id).await.unwrap());
+
+        store.close_agent(a1.id, Utc::now()).await.unwrap();
+        assert!(!store.has_open_agent_in_repo(r1.id).await.unwrap());
+    }
+}
