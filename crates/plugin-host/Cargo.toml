@@ -16,7 +16,7 @@ base64.workspace = true
 chrono.workspace = true
 # Plugins reach public HTTPS APIs, so this crate adds a rustls backend; the
 # workspace entry stays TLS-free for the loopback-only client.
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls", "http2"] }
 semver.workspace = true
 rand.workspace = true
 roxmltree.workspace = true
@@ -42,6 +42,12 @@ smithagents-plugin-protocol = { path = "../plugin-protocol", features = ["test-u
 smithagents-plugins-tool = { path = "../../tools/plugins" }
 axum.workspace = true
 tempfile.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http2"] }
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
 wasm-encoder.workspace = true

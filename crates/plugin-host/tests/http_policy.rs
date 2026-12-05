@@ -222,25 +222,30 @@ async fn basic_auth_arrives_as_an_authorization_header() {
 }
 
 #[tokio::test]
-async fn header_auth_arrives_in_the_named_header_and_replaces_the_plugins_value() {
+async fn header_auth_arrives_in_the_named_header_and_refuses_collision() {
     let server = TestServer::start().await;
     let call = sync_call(loopback());
 
-    let mut req = with_auth(
-        &server.url("/echo"),
-        Auth::Header {
-            name: "X-Api-Key".into(),
-            secret: "api-key".into(),
-        },
-    );
-    req.headers
-        .push(("x-api-key".into(), "plugin-chosen".into()));
-    ok(call.http(req).await);
+    let auth = || Auth::Header {
+        name: "X-Api-Key".into(),
+        secret: "api-key".into(),
+    };
+    ok(call.http(with_auth(&server.url("/echo"), auth())).await);
 
     let headers = server.last_headers();
     let values: Vec<_> = headers.get_all("x-api-key").iter().collect();
     assert_eq!(values, [API_KEY]);
     assert!(headers.get("authorization").is_none());
+
+    let mut colliding = with_auth(&server.url("/echo"), auth());
+    colliding
+        .headers
+        .push(("x-api-key".into(), "plugin-chosen".into()));
+    denied(
+        call.http(colliding).await,
+        "a request may not set the x-api-key header that its credential fills",
+    );
+    assert_eq!(server.paths().len(), 1);
 }
 
 #[tokio::test]

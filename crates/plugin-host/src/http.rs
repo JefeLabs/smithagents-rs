@@ -46,15 +46,25 @@ pub(crate) fn denied(reason: impl Into<String>) -> HttpError {
     }
 }
 
-/// One plugin's client: no redirects, no proxy, no cookie store, and every
-/// name resolved through [`PublicOnly`].
-pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
+/// One plugin's client builder: no redirects, no proxy, no cookie store,
+/// every name resolved through [`PublicOnly`], and HTTP/2 pooling/keepalive.
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(PublicOnly)
         .user_agent(USER_AGENT)
-        .build()
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(false)
+        .pool_idle_timeout(Some(Duration::from_secs(60)))
+}
+
+/// One plugin's client: no redirects, no proxy, no cookie store, and every
+/// name resolved through [`PublicOnly`].
+pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
+    client_builder().build()
 }
 
 /// Whether a URL parser reads `host` as an IP address (or cannot read it as a
@@ -185,9 +195,9 @@ fn dashed(name: &HeaderName) -> String {
     name.as_str().replace('_', "-")
 }
 
-/// `Accept-Encoding`, in either spelling ([`dashed`]): the daemon's send
-/// sets it itself (`identity`), so that an answer comes back as its masks
-/// can read it.
+/// `Accept-Encoding`, in either spelling ([`dashed`]): the host always sets
+/// it itself (`identity`), so that every answer comes back unencoded and its
+/// masks can read it.
 fn accept_encoding(name: &HeaderName) -> bool {
     dashed(name) == "accept-encoding"
 }
@@ -195,13 +205,10 @@ fn accept_encoding(name: &HeaderName) -> bool {
 /// The headers no request checked by `rules` may carry, as a plugin's
 /// header or as the one `auth` fills: a method override in every call,
 /// since it would make the method checked or shown not the one done; in
-/// the daemon's send, a path override too; and in every request of an
-/// action ([`Rules::of_an_action`]: the send, and a plan's and a
-/// completion's own reads), an `Accept-Encoding`, which the host sets.
+/// the daemon's send, a path override too; and in every request, an
+/// `Accept-Encoding`, which the host sets.
 fn overrides(name: &HeaderName, rules: Rules) -> bool {
-    method_override(name)
-        || (rules == Rules::Send && path_override(name))
-        || (rules.of_an_action() && accept_encoding(name))
+    method_override(name) || (rules == Rules::Send && path_override(name)) || accept_encoding(name)
 }
 
 /// Headers a plugin may not set itself: credentials (`Authorization`,

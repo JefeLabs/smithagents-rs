@@ -316,10 +316,7 @@ impl HostServices {
         }
         if let Some(auth) = &req.auth {
             let fills = self.check_auth(auth, target.host.as_deref(), rules)?;
-            // The host's header would replace the request's own of that
-            // name, so what a plan shows would not be what is sent. A
-            // sync's request is left as contract 1 had it.
-            if rules.of_an_action() && headers.contains_key(&fills) {
+            if headers.contains_key(&fills) {
                 return Err(denied(format!(
                     "a request may not set the {fills} header that its credential fills"
                 )));
@@ -611,11 +608,7 @@ impl Call {
             headers.insert(name, value);
             masks = added;
         }
-        if self.rules.of_an_action() {
-            // An answer the masks can read: a request of an action may not ask
-            // for another encoding (its rules refuse its own `Accept-Encoding`).
-            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        }
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let answer = tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel_rx) => {
@@ -625,13 +618,14 @@ impl Call {
             }
             res = http::send(&services.client, policy, method, target.url, headers, body) => res?,
         };
-        if !self.rules.of_an_action() {
-            return Ok(answer);
+        if req.auth.is_some() || self.rules.of_an_action() {
+            Ok(within_read_bound(
+                masks.applied(unencoded(answer)),
+                policy.max_response_bytes,
+            ))
+        } else {
+            Ok(within_read_bound(answer, policy.max_response_bytes))
         }
-        Ok(within_read_bound(
-            masks.applied(unencoded(answer)),
-            policy.max_response_bytes,
-        ))
     }
 }
 
@@ -1004,5 +998,125 @@ mod tests {
         assert_eq!(log_text("aé", 2), "a");
         // `\n` escapes to two bytes: three fit in 7, and no escape is split.
         assert_eq!(log_text("\n\n\n\n", 7), "\\n\\n\\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http2_multiplexes_concurrent_requests_over_one_tls_connection() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+
+        use http_body_util::Full;
+        use hyper::body::Bytes;
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use smithagents_plugin_protocol::Manifest;
+        use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
+        use tokio_rustls::TlsAcceptor;
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["h2.example".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp_conns = Arc::new(AtomicUsize::new(0));
+        let tcp_conns_srv = Arc::clone(&tcp_conns);
+        let barrier = Arc::new(Barrier::new(4));
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                tcp_conns_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let barrier = Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let barrier = Arc::clone(&barrier);
+                        async move {
+                            assert_eq!(req.version(), hyper::Version::HTTP_2);
+                            if req.uri().path().starts_with("/ping/") {
+                                barrier.wait().await;
+                            }
+                            Ok::<_, Infallible>(hyper::Response::new(Full::new(
+                                Bytes::from_static(b"h2-ok"),
+                            )))
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+                });
+            }
+        });
+
+        let manifest = Manifest::parse(
+            "id = \"h2-plug\"\nname = \"H2\"\nversion = \"0.1.0\"\ncontract = 2\n\
+             host = \"in-process\"\nhosts = [\"h2.example\"]\n",
+        )
+        .unwrap();
+        let reqwest_cert = reqwest::Certificate::from_der(cert_der.as_ref()).unwrap();
+        let client = http::client_builder()
+            .add_root_certificate(reqwest_cert)
+            .resolve_to_addrs("h2.example", &[addr])
+            .build()
+            .unwrap();
+        let mut services = HostServices::new(
+            &manifest,
+            Arc::new(crate::StaticSecrets(HashMap::new())),
+            HttpPolicy::default(),
+        )
+        .unwrap();
+        services.client = client;
+        let call = Arc::new(services).begin_call(CallPurpose::Sync);
+
+        // First request establishes and advertises the ALPN h2 connection in the pool.
+        let warmup = call
+            .http(HttpRequest::get("https://h2.example/warmup"))
+            .await
+            .unwrap();
+        assert_eq!(warmup.status, 200);
+        assert_eq!(warmup.body, b"h2-ok");
+
+        // All 4 concurrent requests multiplex across that single TCP connection.
+        let mut futs = Vec::new();
+        for i in 0..4 {
+            let call = call.clone();
+            futs.push(tokio::spawn(async move {
+                call.http(HttpRequest::get(format!("https://h2.example/ping/{i}")))
+                    .await
+            }));
+        }
+        for fut in futs {
+            let resp = fut.await.unwrap().unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"h2-ok");
+        }
+        assert_eq!(
+            tcp_conns.load(Ordering::SeqCst),
+            1,
+            "expected all 4 concurrent HTTP/2 streams on 1 TCP connection"
+        );
+        server_task.abort();
     }
 }
