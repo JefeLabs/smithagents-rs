@@ -196,6 +196,90 @@ pub struct RepoMatch {
     pub branch_exists: bool,
 }
 
+/// Body of `POST /v1/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddRepoRequest {
+    pub path: PathBuf,
+    /// Absent or `null`: `none`, a plain folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_control: Option<AddSourceControl>,
+}
+
+/// What `PATCH /v1/repos/{id}` switches a repository to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchSourceControl {
+    None,
+    Git,
+}
+
+/// Body of `PATCH /v1/repos/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSourceControlRequest {
+    pub source_control: SwitchSourceControl,
+}
+
+/// Body of `POST /v1/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentRequest {
+    pub repo_id: RepoId,
+    /// The local branch the agent's new branch is cut from; absent or
+    /// `null`: the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The agent program the agent runs as; absent or `null`: the runtime's
+    /// default program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<AgentProgram>,
+}
+
+/// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageRequest {
+    pub text: String,
+}
+
+/// Query parameters for `GET /v1/repos/match`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMatchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Query parameters for `GET /v1/agents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentsQuery {
+    #[serde(default)]
+    pub include_closed: bool,
+}
+
+/// Default limit for `GET /v1/agents/{id}/messages`.
+pub const DEFAULT_MESSAGE_PAGE_LIMIT: u32 = 200;
+
+fn default_message_page_limit() -> u32 {
+    DEFAULT_MESSAGE_PAGE_LIMIT
+}
+
+/// Query parameters for `GET /v1/agents/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMessagesQuery {
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default = "default_message_page_limit")]
+    pub limit: u32,
+}
+
+impl Default for ListMessagesQuery {
+    fn default() -> Self {
+        Self {
+            after: 0,
+            limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

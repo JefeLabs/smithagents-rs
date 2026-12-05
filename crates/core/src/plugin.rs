@@ -449,6 +449,48 @@ pub struct ItemsPage {
     pub next: Option<String>,
 }
 
+/// What `Client::plugin_items` asks of a listing; each part is optional.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginItemsParams {
+    /// Items a page: 1 to 200, 50 when absent.
+    pub limit: Option<u32>,
+    /// The `next` of the previous page of the same query.
+    pub after: Option<String>,
+    /// Text the title holds, ignoring case.
+    pub q: Option<String>,
+    /// `field` (ascending), `field:asc` or `field:desc`, where `field` is
+    /// `title`, `updated_at` or a sortable field. Newest first when absent.
+    pub sort: Option<String>,
+    /// An object of field key to condition, in the filter grammar.
+    pub filter: Option<serde_json::Value>,
+    /// A record id: only the records whose parent it is.
+    pub parent: Option<String>,
+}
+
+/// Query parameters for `GET /v1/plugins/{id}/resources/{kind}/items`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// A JSON object, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// Query parameters for `GET /v1/plugins/{id}/resources/{kind}/values`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValuesQuery {
+    pub field: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

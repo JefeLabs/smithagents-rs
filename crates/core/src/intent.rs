@@ -342,6 +342,37 @@ pub struct IntentFilter {
     pub repo_id: Option<RepoId>,
 }
 
+/// Query parameters for `GET /v1/intents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListIntentsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+}
+
+/// Body of `POST /v1/intents/{id}/items/{iid}/edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditItemRequest {
+    pub text: String,
+}
+
+/// Body of `PUT /v1/intents/{id}/program`: the member must be present, a
+/// program word or `null` (the runtime's default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetIntentProgramRequest {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub program: Option<AgentProgram>,
+}
+
+/// Body of `POST /v1/intents/{id}/pull-request` and
+/// `POST /v1/intents/{id}/implementation`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaActionRequest {
+    #[serde(default)]
+    pub public_acknowledged: bool,
+}
+
 /// What to seed a new intent from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
