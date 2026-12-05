@@ -1,3 +1,6 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
 # stabby (72.1.16) keeps the vtables of its dyn types in a process-wide
 # registry that two threads must not use at once (it can free memory another
 # thread is still reading): see `one_conversion_at_a_time` in

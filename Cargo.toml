@@ -11,6 +11,14 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+cast_possible_wrap = "warn"
+missing_errors_doc = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
 [workspace.dependencies]
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
