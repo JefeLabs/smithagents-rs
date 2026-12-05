@@ -258,7 +258,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
 /// binary payloads (`image/png`, `image/jpeg`, `image/webp`, `image/gif`,
 /// `application/octet-stream`, etc.). Compresses `application/json`, `text/*`
 /// (except `text/event-stream`), and `image/svg+xml`.
-pub(super) fn compression_layer() -> CompressionLayer<impl Predicate + Clone> {
+pub(super) fn compression_layer() -> CompressionLayer<impl Predicate> {
     let predicate = SizeAbove::new(COMPRESSION_MIN_BYTES)
         .and(NotForContentType::GRPC)
         .and(NotForContentType::IMAGES)
