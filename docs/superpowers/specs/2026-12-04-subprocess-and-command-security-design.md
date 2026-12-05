@@ -1,6 +1,6 @@
 # Area 3: Subprocess Hygiene, Command Runner & Secret Isolation (Design)
 
-Status: partially implemented — Phase A (server: harness caps, O(N) masker, panic hygiene) 2026-12-05, remed/area-3; Phase B (plugin-host) pending Area 2.
+Status: implemented — Phases A+B (2026-12-05, remed/area-3).
 Audit area: **Area 3 (P1 — High)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).
 
