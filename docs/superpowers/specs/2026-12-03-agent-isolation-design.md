@@ -111,14 +111,16 @@ container, and its work leaves it as a pushed branch for a pull request.
   `/usr/local/bin` and `~/.local/bin`, and keeps a file only when every
   folder on the way to it, and on the way to where its links lead, passes
   the folder rule (`is_trusted_dir`, `is_trusted_executable`): owned by root
-  or the daemon's user and writable by neither its group nor others (one
-  narrow case: the user's private group). A folder its group can write is
-  passed over, with a log line that says `chmod g-w`. On a Mac,
-  `/opt/homebrew/bin`, `/usr/local/bin`, Homebrew's `Cellar` and
-  `/Applications` are `0775`, group `admin` (`/Applications` as macOS ships
-  it, owned by root), so each is passed over. A flag's file (`--claude-bin`)
-  is an override: any regular executable file, links followed, whoever owns
-  it, since the person who started the daemon chose it.
+  or the daemon's user and writable by neither its group nor others, with
+  two narrow cases: the user's private group, and, on macOS only, a folder
+  writable by the group `admin` or `wheel`, whose members can act as root
+  already (`is_admin_group`; decision 130, `fix/folder-rule`). So on a Mac
+  `/opt/homebrew/bin`, `/usr/local/bin`, Homebrew's `Cellar` and `Caskroom`,
+  and `/Applications` (all `0775` in `admin`) pass; a folder writable by
+  `staff` or by others is still passed over, and files are as strict as the
+  cleanup made them. A flag's file (`--claude-bin`) is an override: any
+  regular executable file, links followed, whoever owns it, since the person
+  who started the daemon chose it.
 - **The guard.** `.cargo/config.toml` sets `SMITHAGENTS_NO_PROGRAM_LOOKUP=1`
   (and `SMITHAGENTS_NO_MISE_INSTALL=1`) for everything cargo runs; a program
   is found only by its flag (`--claude-bin`, `--agy-bin`, `--codex-bin`,
@@ -295,9 +297,6 @@ pub struct ContainerSettings {
     pub image: Option<String>,
     #[serde(default = "4096")] pub memory_mb: u32,   // 512 to 65536
     #[serde(default = "2.0")]  pub cpus: f32,        // 0.5 to 64, in steps of 0.5
-    /// Docker's program as the owner set it; `None`: looked up (see "The
-    /// container engine"). Added after the cleanup.
-    #[serde(default)]          pub engine_file: Option<PathBuf>,
 }
 ```
 
@@ -313,8 +312,7 @@ On the wire (`GET /v1/settings/agent-defaults`; a stored record without
 { "queue_limit": null, "limits": { "...": "as built" }, "program": "claude_code",
   "programs": { "...": "as built" },
   "isolation": { "default": "worktree",
-                 "container": { "image": null, "memory_mb": 4096, "cpus": 2.0,
-                                "engine_file": null } } }
+                 "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } } }
 ```
 
 The `PUT` body, `AgentDefaultsRequest`, gains `isolation` as decision 119
@@ -322,12 +320,10 @@ gave it `program` and `programs`: optional, absent keeps what is stored (an
 app from before this part saves its queue limit without resetting the
 isolation), present replaces it whole, never `null`. A `PUT` refuses (400
 `invalid_isolation_settings`, "The container settings are not valid: memory
-is 512 to 65536 MB, CPUs 0.5 to 64, an image is a name like `name:tag`, and
-Docker's program is a full path.") a memory or CPU outside its range, an
-image reference that is longer than 255 bytes, starts with `-`, or holds a
-character outside `A-Z a-z 0-9 . _ / : @ -`, and an `engine_file` that is
-not absolute or is longer than 1024 bytes (whether a file is there is the
-check's to say, not the `PUT`'s). The default `container` is **accepted
+is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a name like
+`name:tag`.") a memory or CPU outside its range and an image reference that
+is longer than 255 bytes, starts with `-`, or holds a character outside
+`A-Z a-z 0-9 . _ / : @ -`. The default `container` is **accepted
 when set**, whatever the engine says: it is a setting, and each agent made
 then is checked (`container_unavailable` says why).
 
@@ -396,52 +392,38 @@ The daemon drives the **`docker` command line** only [my call]. Which file,
 first match wins:
 
 1. the flag `--docker-bin PATH` (`crates/smithagentsd/src/main.rs`, and in
-   `remote_ops.rs`'s `WRAPPER_FLAGS`), an override as `--claude-bin` is;
-2. the setting `isolation.container.engine_file`, also an override (any
-   regular executable file, links followed, whoever owns it: the owner
-   chose it, after the check showed why the lookup passed it over);
-3. the lookup: a `CommandFinder::new` of the daemon's `PATH` folders,
-   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` (no mise shims
-   folder: mise does not install Docker), under the folder rule every
+   `remote_ops.rs`'s `WRAPPER_FLAGS`), an override as `--claude-bin` is: for
+   tests, and for an install the lookup does not reach;
+2. the lookup: a `CommandFinder::new` of the daemon's `PATH` folders,
+   `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` and
+   `~/.docker/bin` (where Docker Desktop's per-user install, chosen in its
+   own settings, links `docker` in place of `/usr/local/bin`), with no mise
+   shims folder (mise does not install Docker), under the folder rule every
    command meets.
 
-Nothing is run through a shell. *Changed after the cleanup:* the setting is
-new, and so is the state `passed_over`. On a Mac with Docker Desktop the
-lookup never finds `docker`: Docker Desktop links it into `/usr/local/bin`
-(and `~/.docker/bin`), both links lead into `/Applications/Docker.app`, and
-`/Applications` is `0775`, owned by root, group `admin`, as macOS ships it.
-`chmod g-w /usr/local/bin` does not change that, and SmithAgents never asks
-anyone to change `/Applications`. A daemon the app starts is given no flag
-(`SpawnOptions.args` is empty), and so is one a remote runtime's
-`smithagentsd start` starts, so the flag alone would leave the Mac, the main
-platform, without containers; the setting reaches every daemon through the
-API it already has.
+Nothing is run through a shell. On Linux, `/usr/bin/docker` is found. On a
+Mac, Docker Desktop's link in `/usr/local/bin` or `~/.docker/bin` leads into
+`/Applications/Docker.app`, which the folder rule accepts since decision
+130 (`/Applications` is `0775` in `admin`). A `docker` anywhere else is
+reached only through the daemon's `PATH`, or by a daemon started by hand
+with `--docker-bin`: the app and a remote runtime's `smithagentsd start`
+give their daemons no flag.
 
 | State | When | Sentence a person reads |
 |---|---|---|
 | `ready` | `docker version --format '{{.Server.Version}}'` printed a version of 20.10 or later | none |
-| `not_installed` | no `docker` file in any lookup folder | `Docker is not installed. SmithAgents does not install it: get it from docker.com or your system's package manager, then press Check.` |
-| `passed_over` | a `docker` is in a lookup folder, but a folder on the way to it, or to where its link leads, fails the folder rule | `Docker was found at FILE, but SmithAgents does not run it from there: FOLDER, on the way to it, can be changed by other accounts of this computer (its group can write it). Press Use this file to run it anyway, or start the daemon with --docker-bin FILE.` |
-| `file_unusable` | the flag's or the setting's file is not a regular executable file | `The Docker program given (FILE) is not a file that can be run. Give another in Settings, or clear it to look Docker up.` (with `--docker-bin`: `... Start the daemon with another --docker-bin.`) |
+| `not_installed` | no `docker` the lookup keeps, and no flag | `Docker is not installed. SmithAgents does not install it: get it from docker.com or your system's package manager, then press Check.` |
+| `file_unusable` | the flag's file is not a regular executable file (as the programs' `MissingWhy::FlagFile`) | `The Docker program --docker-bin gives (FILE) is not a file that can be run. Start the daemon with another --docker-bin.` |
 | `not_running` | the command exists; it could not reach an engine | `Docker is installed but not running. Start it, then press Check.` |
 | `too_old` | a server older than 20.10 | `Docker 19.3.0 is older than SmithAgents needs (20.10 or later).` |
 | `guarded` | the guard is on and no flag | `Containers do not run here: this daemon was started with SMITHAGENTS_NO_ENGINE_LOOKUP=1 and no --docker-bin (the repository sets that variable for everything cargo runs). Start it with SMITHAGENTS_NO_ENGINE_LOOKUP=0 to use containers.` |
 
-- **Passed over** is told by a new `CommandFinder::passed_over(name) ->
-  Option<PassedOver>` in the plugin host (`PassedOver { file, folder }`):
-  asked only when the lookup found nothing, it gives the first `<dir>/docker`
-  that is an executable file (links followed) and the first folder the rule
-  refused on the way to it. The rule itself does not change. The sentence
-  may name a path, since the person reads it about their own computer; the
-  daemon's log takes the state's name only.
 - **The guard** is the environment variable `SMITHAGENTS_NO_ENGINE_LOOKUP`,
   exactly `1` guards, set to `1` in `.cargo/config.toml` beside the program
   guard, with the same daemon log line once at start, naming no path, and
   the same canary tests in `crates/smithagentsd/tests/daemon_process.rs` (a
   `docker` on `PATH` that writes a file; the file never appears while cargo
-  runs the tests). Under the guard only `--docker-bin` counts: the setting
-  is not used and the state is `guarded`, so no stored path reaches a real
-  engine under cargo.
+  runs the tests). Under the guard only `--docker-bin` counts.
 - The check runs when a person presses Check, and before the first container
   of a daemon's run; its answer is kept for 60 seconds as a program's is
   (`USABLE_FOR`), and refused on an answer younger than 10 seconds
@@ -454,14 +436,13 @@ API it already has.
 
 ```json
 "container_engine": { "state": "ready", "version": "27.3.1", "sentence": null,
-  "file": "/path/to/docker", "from": "setting",
+  "path": "/path/to/docker",
   "image": { "name": "smithagents-agent:1", "state": "present", "sentence": null } }
 ```
 
   `image.state` is `present`, `missing`, `building` or `failed` (see "The
-  image"). `file` is the file used, or, for `passed_over`, the one found
-  and passed over (what **Use this file** saves), else `null`; `from` is
-  `flag`, `setting`, `lookup` or `null` (added after the cleanup). Without a
+  image"). `path` is the file used (the flag's or the lookup's), as a
+  program's status has one, else `null`. Without a
   container agent and with the default not `container` the field is still
   there, with state `unknown` and no `version`: reading the status runs
   nothing. The member is `#[serde(default)]` in `ProgramsStatus`, so an app
@@ -538,9 +519,9 @@ refuses only as `TurnedOff` and `Unsupported` do (with their sentences); a
 `Missing` or `TooOld` file on the computer does not refuse a container
 agent, at creation or at a turn, since the program that runs is the
 image's. *Changed after the cleanup:* the design had a container turn take
-the host's check as every turn does; the cleanup's folder rule now passes
-over a `claude` in Homebrew's folders, which would refuse container agents
-for a file they never run.
+the host's check as every turn does; but whether this computer's `claude`
+is missing, too old or in a folder the rule passes over says nothing about
+the image's, so it must not refuse a container agent.
 
 ### The sign-in and the secrets of a container agent
 
@@ -820,12 +801,6 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
   - Beside it, one line from the engine's status, with its mark: the state's
     sentence above, or `Docker 27.3.1 is ready.`, and a **Check** button
     (`POST /v1/programs/check`, the client's `check_programs()`).
-  - **Docker's program** row (added after the cleanup): empty, with the help
-    `Empty: SmithAgents looks Docker up. On a Mac, Docker Desktop's docker
-    is passed over (it lives under /Applications); give its path here.`, or
-    the path set. On `passed_over` the line offers **Use this file**, which
-    saves the found file as `engine_file` and checks again; **Clear** empties
-    it.
   - **Image** row: `smithagents-agent:1 is built.` / `smithagents-agent:1 is
     not built yet.` with **Build image**; the confirmation `Build the agent
     image? It downloads about a gigabyte and takes a few minutes. Nothing is
@@ -885,13 +860,10 @@ delivering does and the compare page, the limits (CPU and memory floors on
 Docker Desktop), that `[container_git]` needs this part's daemon (an older
 one refuses the file), and "Real runs needed". On finding Docker it says, in
 these words: `On Linux, docker in /usr/bin is found. On a Mac, Docker
-Desktop's docker is never found by the lookup: its links in /usr/local/bin
-and ~/.docker/bin lead into /Applications, which every administrator of the
-Mac can change, and SmithAgents does not run a program from such a folder.
-Press Use this file in Settings, or give its path there, or start the daemon
-with --docker-bin /usr/local/bin/docker. Where the check names a folder of
-your own that its group can write, chmod g-w on that folder lets the lookup
-find docker there; do not change /Applications.` `docs/limits.md` and
+Desktop's docker is found where it links it, in /usr/local/bin or
+~/.docker/bin. A docker anywhere else is found only on the daemon's PATH, or
+when the daemon is started by hand with --docker-bin and its path.`
+`docs/limits.md` and
 `docs/workspaces.md` get one paragraph each; `docs/agent-programs.md` gets
 "Claude Code alone runs in a container".
 
@@ -912,12 +884,6 @@ find docker there; do not change /Applications.` `docs/limits.md` and
 - Logs and messages: the daemon logs agent ids, state names and exit
   statuses; never an argument value, an environment value, the home path or a
   remote's user information. Failure tails go through the masker first.
-- Docker's program set in Settings (`engine_file`) is a file the daemon runs
-  that the folder rule did not choose. Only the token's holder can set it,
-  and that holder can already run any program as the owner (an agent's
-  turn), so it gives nothing new; Settings shows the path, the check says
-  why the lookup passed it over before **Use this file** is offered, and
-  under cargo's guard the setting is not used.
 
 ## How it is tested (no engine, no program, no network)
 
@@ -944,12 +910,10 @@ find docker there; do not change /Applications.` `docs/limits.md` and
   mise variables; the collision rule; a refusal per code in "Creating it",
   in that order; the failure sentence per exit status; the sweep's filter
   holds the label and runs only with a container agent. Added after the
-  cleanup: which file is Docker's (flag, then setting, then lookup; under the
-  guard the flag only), as a function of those inputs that runs nothing;
-  `CommandFinder::passed_over` in `crates/plugin-host/tests/commands.rs`,
-  with a temporary folder made `0775` (group-writable) holding an executable
-  `docker`, and one whose link leads into such a folder, as that file's
-  folder-rule tests do; the engine's environment holds the allowed names
+  cleanup: which file is Docker's (the flag, else the lookup; under the
+  guard the flag only), as a function of those inputs that runs nothing; a
+  flag's file that cannot run is `file_unusable`; the engine's environment
+  holds the allowed names
   only (an ambient `DOCKER_PASSWORD` and `AWS_SECRET_ACCESS_KEY` never reach
   it); a container agent's program check passes with the computer's
   `claude` missing and refuses when its provider is turned off.
@@ -970,8 +934,7 @@ find docker there; do not change /Applications.` `docs/limits.md` and
   answer and every stored message do not hold it, with the masker on.
 - **The guard** (`crates/smithagentsd/tests/daemon_process.rs`, beside the
   program guard's): `SMITHAGENTS_NO_ENGINE_LOOKUP=1` under cargo; tests of
-  the daemon that start one without `--docker-bin` find `guarded`, also with
-  `engine_file` set; a canary
+  the daemon that start one without `--docker-bin` find `guarded`; a canary
   test puts a `docker` that writes a file first on `PATH` and asserts it is
   never run; a daemon with no container agent never calls the fake engine
   at start (the recorded log is empty). Never prove the tripwire by removing
@@ -988,19 +951,16 @@ image's folder at its mount point, owner included).
 - **Vocabulary:** every new sentence of the daemon is in its source, which
   `crates/server/tests/vocabulary.rs` reads for the word Workspace; the
   guide's words are a review's to check.
-- **The app:** view-model tests for the Settings group (the Docker's program
-  row and Use this file among them), the picker's entries, the marks, the
-  Deliver and close texts, with no window.
+- **The app:** view-model tests for the Settings group, the picker's
+  entries, the marks, the Deliver and close texts, with no window.
 - **Wire:** `tools/contractgen`'s check and `crates/core/tests/wire_schema.rs`
   (the hash and the golden agents) pass with the new members.
 
 ### Real runs needed (each is the owner's to allow)
 
 1. `docker version` against this computer's engine, to see the state and the
-   version line. Free, changes nothing. On this Mac the daemon reaches
-   Docker Desktop's `docker` only through the setting or `--docker-bin`;
-   before that, the check's `passed_over` line is read once (it runs no
-   program: it reads folder modes).
+   version line, with Docker Desktop's `docker` found by the lookup through
+   `/usr/local/bin`. Free, changes nothing.
 2. Build the image (network, minutes, about a gigabyte), then `docker run
    --rm smithagents-agent:1 claude --version` and `git --version`.
 3. One small turn of Claude Code in a container with a token made by
@@ -1019,7 +979,7 @@ image's folder at its mount point, owner included).
 
 - `PROTOCOL`: `main`'s number plus one when this part's first plan merges
   (other plans may take 10 first). `Agent` gains `isolation` and `delivery`;
-  `AgentDefaults` gains `isolation` (with `engine_file`);
+  `AgentDefaults` gains `isolation`;
   `ProgramsStatus` (`GET /v1/programs`) gains `container_engine`; the new
   routes are `POST /v1/agents/{id}/deliver` and `POST
   /v1/container-image/build`; `POST /v1/agents` (`CreateAgentRequest`,
@@ -1054,17 +1014,21 @@ image's folder at its mount point, owner included).
 
 Checked against `main` at `b426656`. What changed in this design, and why:
 
-- Docker's program can also be set in Settings (`engine_file`), with a new
-  check state `passed_over` and **Use this file**: the cleanup's folder rule
-  never finds Docker Desktop's `docker` on a Mac (its link leads into
-  `/Applications`, `0775` root:admin), and no daemon the app or a remote
-  start makes is given `--docker-bin`.
+- Docker is found by the lookup under the folder rule as decision 130
+  leaves it (on macOS a folder writable by `admin` or `wheel` passes, so
+  Docker Desktop's link in `/usr/local/bin` or `~/.docker/bin`, which leads
+  into `/Applications`, is found); `~/.docker/bin` is a named lookup
+  folder; `--docker-bin` is for tests and unusual installs, and its file
+  that cannot run is `file_unusable`. A first refresh added a Settings path
+  and a `passed_over` state for a rule that refused `/Applications`; both
+  went when decision 130 changed the rule.
 - The engine's environment is an exact list (`ENGINE_ENV_ALLOWLIST`, with
   the plugin host's platform list), not prefixes, as Area 3's lists are; the
   collision rule follows that list.
 - A container agent's program check takes the program's binding, not the
-  computer's file: the folder rule now passes over a Homebrew `claude`,
-  which a container agent never runs.
+  computer's file: the image's `claude` is what runs, so the computer's
+  being missing, too old or passed over by the folder rule says nothing
+  about it.
 - `isolation` in the defaults' `PUT` is optional and kept when absent
   (`AgentDefaultsRequest`, decision 119), so an older app keeps it.
 - Migration `0013` became `0015` (decision 127), in the state database.
@@ -1093,16 +1057,16 @@ rules.md lists (no `.unwrap()` or `.expect()` outside tests, `# Errors` on a
 public function returning a `Result`, no function over about 100 lines) and
 never raises the gate's counted warnings.
 
-1. **The record and the engine** (about 10 tasks). `Isolation`,
-   `IsolationSettings` (with `engine_file`), the agent's `isolation` and
-   `delivery` fields, the migration, the protocol number, `tools/contractgen`
-   and the golden agents, agent defaults and their validation (the optional
-   `isolation` of `AgentDefaultsRequest`); `--docker-bin` (and its place in
-   `WRAPPER_FLAGS`), the setting, the lookup, `CommandFinder::passed_over`
-   in the plugin host, `ENGINE_ENV_ALLOWLIST`, the guard,
+1. **The record and the engine** (about 9 tasks). `Isolation`,
+   `IsolationSettings`, the agent's `isolation` and `delivery` fields, the
+   migration, the protocol number, `tools/contractgen` and the golden
+   agents, agent defaults and their validation (the optional `isolation` of
+   `AgentDefaultsRequest`); `--docker-bin` (and its place in
+   `WRAPPER_FLAGS`), the lookup, `ENGINE_ENV_ALLOWLIST`, the guard,
    `.cargo/config.toml`, the check and its states, `container_engine` in the
    programs status; `fake-docker` and its tests; the daemon's log line.
-   Needs nothing not built.
+   Needs decision 130's folder rule (`fix/folder-rule`) merged into `main`,
+   so the lookup finds Docker Desktop's `docker` on a Mac.
 2. **The container agent in the daemon** (about 12 tasks). The argument
    builders and the `TurnPlace` seam; `ProgramService::binding` and the
    program check of a container agent; the empty-snapshot environment, the
@@ -1112,10 +1076,10 @@ never raises the gate's counted warnings.
    `[container_git]` in A1's secrets code; Deliver; the brief's place; intents
    and the exception for branches. Needs A1's agent environment (built) and,
    for a sharper sign-in sentence only, A2's assignment (not needed).
-3. **The image, the app and the guides** (about 10 tasks). The Dockerfile
+3. **The image, the app and the guides** (about 9 tasks). The Dockerfile
    text and `POST /v1/container-image/build`; the app's read of the programs
-   status (unless E1's sixth plan has merged it); Settings' Isolation group
-   with Docker's program and Use this file; New agent's picker entries; the
+   status (unless E1's sixth plan has merged it); Settings' Isolation group;
+   New agent's picker entries; the
    marks; Deliver and close texts; the New Workspace form's row and its
    first-connect push; `docs/isolation.md` and the other guides; the rebuilt
    acceptance list. Needs plan 2.
@@ -1175,25 +1139,26 @@ sixth plan's program rows, when merged, come before the Isolation group.
 10. **Claude Code only** in a container for now; agy (keyring) and Codex
     (parked) are refused with a sentence. *Changed after the cleanup:* a
     container agent's program check asks for the program's binding only
-    (`ProgramService::binding`), not for a `claude` on the computer, which
-    the cleanup's folder rule may now pass over and which a container agent
-    never runs. Cost if wrong: a container agent is made where the computer
-    has no usable `claude`, which is harmless, since the image's runs.
-11. **The engine is the `docker` command**, given by `--docker-bin`, by
-    Docker's program in Settings (`engine_file`), or found by the lookup
-    under the folder rule every command meets; the daemon never installs it;
-    the guard is `SMITHAGENTS_NO_ENGINE_LOOKUP`, under which only the flag
-    counts. *Changed after the cleanup:* the setting and the state
-    `passed_over` are new. The cleanup's rule refuses a folder its group can
-    write, and Docker Desktop's link leads into `/Applications` (`0775`,
-    root:admin, as macOS ships it), so the lookup never finds it on a Mac,
-    even after `chmod g-w /usr/local/bin`; neither the app's daemon nor a
-    remote start is given a flag. Cost if wrong: one setting, one state and
-    one button; the other way is an app-side `docker_bin` key passed as
-    `--docker-bin` when the app starts a local daemon (no remote runtime,
-    and only at the daemon's next start), or the coordinator ruling that the
-    `admin` group, whose members can become root, may write a folder the
-    rule accepts.
+    (`ProgramService::binding`), not for a `claude` on the computer: the
+    image's `claude` is what runs, so whether the computer's is missing, too
+    old or passed over by the folder rule says nothing about it. Cost if
+    wrong: a container agent is made where the computer has no usable
+    `claude`, which is harmless, since the image's runs. (Accepted by the
+    coordinator, 2026-12-05.)
+11. **The engine is the `docker` command**, found by the lookup (the
+    daemon's `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`
+    and `~/.docker/bin`) under the folder rule every command meets, or given
+    by `--docker-bin` for tests and unusual installs; the daemon never
+    installs it; the guard is `SMITHAGENTS_NO_ENGINE_LOOKUP`, under which
+    only the flag counts. *Changed after the cleanup:* the rule is the one
+    decision 130 leaves (`fix/folder-rule`: on macOS a folder writable by
+    `admin` or `wheel` passes), so Docker Desktop's link in `/usr/local/bin`
+    or `~/.docker/bin`, which leads into `/Applications`, is found with no
+    setting; `~/.docker/bin` is named as a lookup folder (Docker Desktop's
+    per-user install); a flag whose file cannot run is `file_unusable`. Cost
+    if wrong: a `docker` outside those folders and the daemon's `PATH` needs
+    a daemon started by hand with `--docker-bin`, as the app and a remote
+    start give no flag.
 12. **The image is built only when asked**, from a Dockerfile in the daemon,
     with mise (checked by checksum); or the owner names an image. The daemon
     never pulls one.
