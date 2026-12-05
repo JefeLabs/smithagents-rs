@@ -1670,10 +1670,8 @@ fn add_runtime_of(
 ) -> Result<RuntimeId, String> {
     let name = name.map(str::to_owned);
     let result = cx
-        .update_window(window.into(), |_, window, cx| {
-            root.update(cx, |root, cx| {
-                root.add_runtime(workspace, name, place, window, cx)
-            })
+        .update_window(window.into(), |_, _, cx| {
+            root.update(cx, |root, cx| root.add_runtime(workspace, name, place, cx))
         })
         .unwrap();
     cx.run_until_parked();

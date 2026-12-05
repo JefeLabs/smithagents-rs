@@ -54,7 +54,8 @@ use smithagents_app::workspace_vm::{
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, PlaceRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
-    SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, MAX_RUNTIMES,
+    WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -3196,6 +3197,11 @@ fn a_workspaces_menu_adds_a_runtime_until_it_has_sixteen() {
         (false, Some("A Workspace has at most 16 runtimes."))
     );
     assert_eq!(MAX_RUNTIMES_TEXT, "A Workspace has at most 16 runtimes.");
+    // The text and the limit are one number.
+    assert_eq!(
+        MAX_RUNTIMES_TEXT,
+        format!("A Workspace has at most {MAX_RUNTIMES} runtimes.")
+    );
     assert_eq!(
         (
             rows[0].has_this_computer,

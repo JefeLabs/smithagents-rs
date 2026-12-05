@@ -681,7 +681,7 @@ impl AppRoot {
                     });
                     return;
                 }
-                match self.add_runtime(workspace, name.clone(), place.clone(), window, cx) {
+                match self.add_runtime(workspace, name.clone(), place.clone(), cx) {
                     Ok(added) => {
                         self.page.update(cx, |page, cx| page.close_form(cx));
                         // A runtime on another machine: Install's question
@@ -1038,7 +1038,6 @@ impl AppRoot {
         workspace: &WorkspaceId,
         name: Option<String>,
         place: Place,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<RuntimeId, String> {
         if self.store.is_read_only() {

@@ -685,12 +685,24 @@ impl fmt::Debug for Workspace {
 /// The Workspaces the app knows, in order. It always holds `local`, whose
 /// first runtime is this computer; a Workspace's id is unique in the list,
 /// and so is a runtime's; `last_opened` names a Workspace or is `None`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WorkspaceList {
     last_opened: Option<WorkspaceId>,
     workspaces: Vec<Workspace>,
     /// What the file held that this version does not know.
     unknown: Unknown,
+}
+
+/// The Workspaces as their own `Debug` says them, and what is kept of the
+/// file by counts and ids: never a value the file held.
+impl fmt::Debug for WorkspaceList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceList")
+            .field("last_opened", &self.last_opened)
+            .field("workspaces", &self.workspaces)
+            .field("unknown", &self.unknown)
+            .finish()
+    }
 }
 
 /// The keys a file held that this version does not know, to be written back
@@ -700,21 +712,47 @@ pub struct WorkspaceList {
 /// such a key; an entry's also when its `runtime` holds one or is kept, so
 /// that the entry keeps its keys' order. A runtime this version cannot use
 /// is kept whole instead ([`RuntimeEntry::Kept`]).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Unknown {
     file: Option<Layout>,
     entries: HashMap<WorkspaceId, Layout>,
     runtimes: HashMap<RuntimeId, Layout>,
 }
 
+/// Which layouts are kept, by id, and each one's counts; never a value.
+impl fmt::Debug for Unknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let mut runtimes: Vec<_> = self.runtimes.iter().collect();
+        runtimes.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        f.debug_struct("Unknown")
+            .field("file", &self.file)
+            .field("entries", &entries)
+            .field("runtimes", &runtimes)
+            .finish()
+    }
+}
+
 /// An object as read: its keys in their order, those this version read as
 /// its own (`own`) with `null` to mark their places, the others with their
 /// values. A `null` alone does not say which: the built-in Workspace's
 /// `"id": null` inside its `runtime` is a key this version does not know.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Layout {
     object: Map<String, Value>,
     own: Vec<&'static str>,
+}
+
+/// How many keys it holds and which are this version's own, never a key or
+/// a value the file held.
+impl fmt::Debug for Layout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layout")
+            .field("keys", &self.object.len())
+            .field("own", &self.own)
+            .finish()
+    }
 }
 
 impl WorkspaceList {
@@ -798,7 +836,8 @@ impl WorkspaceList {
 
     /// A usable runtime `runtime` of Workspace `workspace` gets `name` and
     /// `place`, never from one kind of place to the other; false, and
-    /// nothing changes, otherwise.
+    /// nothing changes, otherwise. It does not check the place rules
+    /// (`place_refused`): its callers check them first.
     pub fn update_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -1130,11 +1169,22 @@ fn owner_only_folder(path: &Path) -> Result<bool, (PathBuf, io::Error)> {
 }
 
 /// What [`WorkspacesStore::load`] found.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LoadedList {
     pub list: WorkspaceList,
     /// For the status bar, when the file could not be read.
     pub notice: Option<String>,
+}
+
+/// The list as its own `Debug` says it, and whether there is a notice: the
+/// notice can hold an error's text.
+impl fmt::Debug for LoadedList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedList")
+            .field("list", &self.list)
+            .field("notice", &self.notice.is_some())
+            .finish()
+    }
 }
 
 /// Loads and saves the [`WorkspaceList`] in an app home.

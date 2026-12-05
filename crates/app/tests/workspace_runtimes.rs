@@ -1041,8 +1041,8 @@ fn a_kept_runtime_is_found_by_its_place_only_while_it_still_holds_what_it_held()
 }
 
 #[test]
-fn adding_a_runtime_writes_its_list_over_a_more_runtimes_that_was_not_a_list() {
-    for value in [json!([]), json!(null), json!({"a": 1}), json!("x")] {
+fn adding_a_runtime_writes_its_list_over_an_empty_or_null_more_runtimes() {
+    for value in [json!([]), json!(null)] {
         let entry = json!({"id": A, "name": "Studio", "more_runtimes": value,
                            "runtime": {"kind": "local"}});
         let mut list = load(file(vec![local(), entry]));
@@ -1071,6 +1071,28 @@ fn adding_a_runtime_writes_its_list_over_a_more_runtimes_that_was_not_a_list() {
 }
 
 #[test]
+fn adding_a_runtime_is_refused_over_a_more_runtimes_this_version_cannot_read() {
+    for value in [json!({"a": 1}), json!("x"), json!(7)] {
+        let entry = json!({"id": A, "name": "Studio", "more_runtimes": value,
+                           "runtime": {"kind": "local"}});
+        let mut list = load(file(vec![local(), entry]));
+        assert_eq!(
+            list.add_runtime(&id(A), None, Place::Ssh(build_example())),
+            Err(AddRefused::MoreRuntimesUnreadable),
+            "{value}"
+        );
+        assert_eq!(list.get(&id(A)).unwrap().runtimes().len(), 1, "{value}");
+        let studio = &saved(&list)["workspaces"][1];
+        assert_eq!(
+            keys(studio),
+            ["id", "name", "more_runtimes", "runtime"],
+            "{value}"
+        );
+        assert_eq!(studio["more_runtimes"], value, "kept as read");
+    }
+}
+
+#[test]
 fn a_workspace_prints_its_id_and_never_its_name() {
     let list = load(file(vec![
         local(),
@@ -1082,4 +1104,34 @@ fn a_workspace_prints_its_id_and_never_its_name() {
         printed.contains(A) && !printed.contains("logged"),
         "{printed}"
     );
+}
+
+#[test]
+fn a_list_prints_counts_ids_and_kinds_never_what_the_file_held() {
+    let mut value = file(vec![
+        local(),
+        json!({"id": A, "name": "printed workspace name", "printed_entry_key": "printed entry value",
+          "runtime": {"kind": "local", "printed_runtime_key": "printed runtime value"},
+          "more_runtimes": [{"id": R1, "kind": "printed-kind", "name": "printed kept name",
+                             "printed_kept_key": "printed kept value"}]}),
+    ]);
+    value["printed_file_key"] = json!("printed file value");
+    let list = load(value);
+    for printed in [format!("{list:?}"), format!("{list:#?}")] {
+        assert!(!printed.contains("printed"), "{printed}");
+        assert!(printed.contains(A) && printed.contains(R1), "{printed}");
+        assert!(printed.contains("NewerKind"), "{printed}");
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(WORKSPACES_FILE), "{ not json").unwrap();
+    let loaded = WorkspacesStore::new(home.path()).load();
+    let notice = loaded
+        .notice
+        .clone()
+        .expect("a notice for a file it cannot read");
+    for printed in [format!("{loaded:?}"), format!("{loaded:#?}")] {
+        assert!(!printed.contains(&notice), "{printed}");
+        assert!(printed.contains("notice: true"), "{printed}");
+    }
 }
