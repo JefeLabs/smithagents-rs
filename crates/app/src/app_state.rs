@@ -36,6 +36,15 @@ use crate::view_models::SettingsSection;
 use crate::views::rail::RailEntry;
 use crate::workspaces::{RuntimeId, WorkspaceId};
 
+/// The file's name in a Workspace's folder.
+///
+/// Every write to it through the persistence worker is an update
+/// ([`crate::persistence::FileUpdate`], made from what the file holds when
+/// its turn comes), never whole bytes: bytes made earlier would overwrite
+/// what the updates queued before them write (`shown_runtime`, another
+/// shell's value), whether the worker ran those updates first or dropped
+/// them. Its two writers, a shell's state ([`AppStateKey`]) and the runtime
+/// shown, queue updates only; `tests/runtimes_through_the_worker.rs` pins it.
 pub const APP_STATE_FILE_NAME: &str = "app-state.json";
 const FILE_NAME: &str = APP_STATE_FILE_NAME;
 

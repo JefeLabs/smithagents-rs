@@ -26,7 +26,7 @@ use gpui_kit::base::Root;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
-use smithagents_app::persistence::PersistenceWorker;
+use smithagents_app::persistence::{PersistenceWorker, QueuedFile};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     runtime_row_id, workspace_menu_id, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
@@ -390,6 +390,22 @@ fn the_runtime_shown_and_the_shells_state_are_both_kept(cx: &mut TestAppContext)
         state.set_right_entry(RailEntry::Intents, cx);
         state.set_bottom_tool("github:issues".to_owned(), cx);
     });
+    // Each of the file's writers queued an update, never whole bytes, which
+    // would stand over the updates queued before them.
+    let queued: Vec<QueuedFile> = worker
+        .queued()
+        .into_iter()
+        .filter(|queued| queued.file_name == "app-state.json")
+        .collect();
+    assert_eq!(
+        queued,
+        [QueuedFile {
+            file_name: "app-state.json".to_owned(),
+            bytes: false,
+            updates: 3,
+        }],
+        "the runtime shown, then the two values"
+    );
     settle(cx, window, &worker);
 
     let file = read_json(&workspace_folder(&home, &studio()).join("app-state.json"));
