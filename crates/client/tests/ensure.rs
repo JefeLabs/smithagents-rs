@@ -9,9 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use fs2::FileExt;
 use futures::{SinkExt, Stream, StreamExt};
+use hmac::{Hmac, Mac};
 use serde_json::json;
-use smithagents_client::{ensure_daemon, Client, ClientError, EnsureError, Health, SpawnOptions};
+use sha2::Sha256;
+use smithagents_client::{
+    ensure_daemon, Client, ClientError, EnsureError, EventStreamError, Health, SpawnOptions,
+};
 use smithagents_core::agent::{AddSourceControl, AgentState, ChatMessage, Role};
 use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, HostInfo};
 use smithagents_core::event::{Event, EventKind};
@@ -80,8 +85,14 @@ fn closed_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-async fn next_event(stream: &mut (impl Stream<Item = Event> + Unpin)) -> Option<Event> {
-    within("the next event", stream.next()).await
+async fn next_event(
+    stream: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
+) -> Option<Event> {
+    match within("the next event", stream.next()).await {
+        Some(Ok(event)) => Some(event),
+        Some(Err(err)) => panic!("unexpected event stream error: {err}"),
+        None => None,
+    }
 }
 
 // ------------------------------------------------------------ ensure_daemon
@@ -278,13 +289,19 @@ fn script_starts_line(file: &std::path::Path) -> String {
 
 #[tokio::test]
 async fn ensure_deletes_only_a_stale_lockfile() {
-    // A daemon binary that fails at once leaves the lockfile as ensure left it.
+    // `ensure` never unlinks `daemon.json` directly: instance ownership is
+    // determined by `<home>/run/daemon.lock` (owned by `smithagentsd`). A
+    // stale `daemon.json` without an active lock is ignored and not probed.
     let home = TestHome::new();
     bounded(async {
         let failing = shell_script(&home.scratch().join("failing-daemon"), "exit 1");
+        let (stale_port, heads) = impostor(json!({
+            "version": VERSION, "pid": DEAD_PID, "running_agents": 0, "ws_clients": 0,
+        }))
+        .await;
         let stale = DaemonInfo {
             pid: DEAD_PID,
-            port: closed_port(),
+            port: stale_port,
             token: "stale".into(),
             version: VERSION.into(),
             tls: None,
@@ -297,8 +314,6 @@ async fn ensure_deletes_only_a_stale_lockfile() {
         )
         .await
         .expect_err("the daemon binary fails");
-        // A start that fails outright is reported at once, not as a timeout,
-        // with the program that exited and where its output went.
         let log = home.path().join("run").join("daemon.log");
         assert!(
             matches!(
@@ -316,13 +331,12 @@ async fn ensure_deletes_only_a_stale_lockfile() {
                 log.display()
             )
         );
-        assert_eq!(
-            read_lockfile(home.path()).unwrap(),
-            None,
-            "stale lockfile kept"
-        );
+        // Never probed and never mutated `daemon.json`; `ensure` does not create `daemon.lock`.
+        assert!(heads.lock().unwrap().is_empty());
+        assert_eq!(read_lockfile(home.path()).unwrap(), Some(stale.clone()));
+        assert!(!home.path().join("run").join("daemon.lock").exists());
 
-        // A live pid may be a daemon on its way out, or a reused pid: kept.
+        // Even with a live pid in `daemon.json`, without `daemon.lock` held it is ignored.
         let alive = DaemonInfo {
             pid: std::process::id(),
             ..stale
@@ -334,8 +348,8 @@ async fn ensure_deletes_only_a_stale_lockfile() {
         )
         .await
         .expect_err("the daemon binary fails");
+        assert!(heads.lock().unwrap().is_empty());
         assert_eq!(read_lockfile(home.path()).unwrap(), Some(alive));
-        // The instance lock file belongs to the daemon alone.
         assert!(!home.path().join("run").join("daemon.lock").exists());
     })
     .await;
@@ -365,11 +379,20 @@ async fn ensure_creates_the_home_owner_only() {
 
 #[tokio::test]
 async fn a_lockfile_that_cannot_be_read_is_named() {
-    // A folder where the lockfile belongs: reading it fails for every user.
+    // An actively locked `daemon.lock` with a directory where `daemon.json`
+    // belongs: reading `daemon.json` fails and names `daemon.json`.
     let home = TestHome::new();
     bounded(async {
         let lockfile = lockfile_path(home.path());
         std::fs::create_dir_all(&lockfile).unwrap();
+        let instance_lock = home.path().join("run").join("daemon.lock");
+        let lock_guard = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&instance_lock)
+            .unwrap();
+        lock_guard.lock_exclusive().unwrap();
 
         let err = within(
             "ensure_daemon",
@@ -392,6 +415,7 @@ async fn a_lockfile_that_cannot_be_read_is_named() {
             "{text}"
         );
         assert!(!home.path().join("run").join("daemon.log").exists());
+        drop(lock_guard);
     })
     .await;
 }
@@ -506,14 +530,24 @@ async fn a_lost_start_outwaits_a_winner_that_is_slow_to_publish_its_lockfile() {
         );
         let from = lockfile_path(winner_home.path());
         let to = lockfile_path(home.path());
+        let lock_path = home.path().join("run").join("daemon.lock");
         let publish = tokio::spawn({
             let to = to.clone();
+            let lock_path = lock_path.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(3500)).await;
+                let lock_guard = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&lock_path)
+                    .unwrap();
+                lock_guard.lock_exclusive().unwrap();
                 // Whole, then renamed into place, as the daemon writes it.
                 let whole = to.with_extension("json.tmp");
                 std::fs::copy(&from, &whole).unwrap();
                 std::fs::rename(&whole, &to).unwrap();
+                lock_guard
             }
         });
 
@@ -523,11 +557,12 @@ async fn a_lost_start_outwaits_a_winner_that_is_slow_to_publish_its_lockfile() {
         )
         .await
         .unwrap_or_else(|e| panic!("ensure_daemon failed: {e}; log:\n{}", home.log()));
-        publish.await.unwrap();
+        let lock_guard = publish.await.unwrap();
         assert_eq!(client.health().await.unwrap().pid, winner);
         assert!(starts(&started) >= 2, "{} starts", starts(&started));
-        // The copy goes before `home` is dropped, which would otherwise stop
-        // the daemon it names and wait for a lockfile nobody removes.
+        // The copy and lock guard go before `home` is dropped, which would
+        // otherwise stop the daemon it names and wait for a lockfile nobody removes.
+        drop(lock_guard);
         std::fs::remove_file(&to).unwrap();
     })
     .await;
@@ -578,9 +613,9 @@ async fn ensure_gives_up_at_its_deadline_when_every_start_loses() {
 
 #[tokio::test]
 async fn ensure_keeps_waiting_while_the_lock_holder_has_a_lockfile() {
-    // Losing the instance lock while a lockfile exists is the normal path for
-    // concurrent callers: no new start, just wait for that daemon to answer
-    // (this one never does).
+    // Losing the instance lock while `daemon.lock` and a lockfile exist is the
+    // normal path for concurrent callers: no new start, just wait for that
+    // daemon to answer (this one never does).
     let home = TestHome::new();
     bounded(async {
         write_lockfile(
@@ -593,6 +628,14 @@ async fn ensure_keeps_waiting_while_the_lock_holder_has_a_lockfile() {
                 tls: None,
             },
         );
+        let lock_path = home.path().join("run").join("daemon.lock");
+        let lock_guard = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock_guard.lock_exclusive().unwrap();
         let started = home.scratch().join("starts");
         let script = shell_script(
             &home.scratch().join("daemon"),
@@ -613,6 +656,7 @@ async fn ensure_keeps_waiting_while_the_lock_holder_has_a_lockfile() {
             "{:?}",
             began.elapsed()
         );
+        drop(lock_guard);
     })
     .await;
 }
@@ -674,15 +718,74 @@ async fn ensure_never_sends_the_token_to_a_dead_daemons_port() {
     .await;
 }
 
+/// A locked fake daemon holding `<home>/run/daemon.lock` that verifies
+/// `/v1/identify` with `HMAC-SHA256(token, nonce)` and answers `/v1/health`
+/// with `health`.
+async fn locked_impostor(
+    home: &TestHome,
+    health: serde_json::Value,
+    identify_pid: u32,
+    token: &str,
+) -> (u16, Arc<Mutex<Vec<String>>>, std::fs::File) {
+    let lock_path = home.path().join("run").join("daemon.lock");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let lock_guard = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_guard.lock_exclusive().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heads);
+    let token = token.to_owned();
+    let health_body = health.to_string();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let Some(head) = read_head(&mut socket).await else {
+                continue;
+            };
+            seen.lock().unwrap().push(head.clone());
+            let first_line = head.lines().next().unwrap_or("");
+            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+            let answer = if let Some(nonce) = target.strip_prefix("/v1/identify?nonce=") {
+                let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+                mac.update(nonce.as_bytes());
+                let hex: String = mac
+                    .finalize()
+                    .into_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let body = json!({ "pid": identify_pid, "hmac": hex }).to_string();
+                response("200 OK", "application/json", &body)
+            } else {
+                response("200 OK", "application/json", &health_body)
+            };
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (port, heads, lock_guard)
+}
+
 #[tokio::test]
 async fn ensure_rejects_a_daemon_reporting_another_pid() {
-    // The lockfile's pid is alive (here: this test process), but what answers
-    // on its port reports another pid: it is not the daemon that wrote it.
+    // The lockfile's pid is alive (here: this test process) and proves the
+    // token on `/v1/identify`, but `/v1/health` reports another pid: rejected.
     let home = TestHome::new();
     bounded(async {
-        let (port, heads) = impostor(json!({
-            "version": VERSION, "pid": 1, "running_agents": 0, "ws_clients": 0,
-        }))
+        let (port, heads, lock_guard) = locked_impostor(
+            &home,
+            json!({
+                "version": VERSION, "pid": 1, "running_agents": 0, "ws_clients": 0,
+            }),
+            std::process::id(),
+            "token",
+        )
         .await;
         write_lockfile(
             &home,
@@ -695,12 +798,35 @@ async fn ensure_rejects_a_daemon_reporting_another_pid() {
             },
         );
 
+        // Release `daemon.lock` as soon as `/v1/health` has been probed so the
+        // spawned real daemon can acquire `daemon.lock` without exiting 3.
+        let heads_watch = Arc::clone(&heads);
+        tokio::spawn(async move {
+            let guard = lock_guard;
+            loop {
+                let probed_health = heads_watch
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.contains(" /v1/health "));
+                if probed_health {
+                    drop(guard);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
         let health = ensure(&home).await.health().await.unwrap();
         assert_ne!(health.pid, 1, "the impostor was accepted");
         assert_ne!(health.pid, std::process::id());
         assert_eq!(read_lockfile(home.path()).unwrap().unwrap().pid, health.pid);
-        // It was asked, so the pid check (not the liveness check) rejected it.
-        assert!(!heads.lock().unwrap().is_empty());
+        // Both `/v1/identify` and `/v1/health` were probed, and `/v1/health`'s pid mismatch rejected it.
+        assert!(heads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.contains("/v1/health")));
     })
     .await;
 }
@@ -719,7 +845,8 @@ async fn a_daemon_of_the_same_version_speaking_another_protocol_is_a_mismatch() 
             if let Some(protocol) = answered {
                 health["protocol"] = json!(protocol);
             }
-            let (port, _heads) = impostor(health).await;
+            let (port, _heads, _lock_guard) =
+                locked_impostor(&home, health, std::process::id(), "token").await;
             write_lockfile(
                 &home,
                 &DaemonInfo {
@@ -770,9 +897,14 @@ async fn version_mismatch_is_reported_for_a_health_answer_without_newer_fields()
     // `latest_seq`; it must still be recognized, as a version mismatch.
     let home = TestHome::new();
     bounded(async {
-        let (port, _heads) = impostor(json!({
-            "version": "0.0.1-old", "pid": std::process::id(), "running_agents": 0, "ws_clients": 0,
-        }))
+        let (port, _heads, _lock_guard) = locked_impostor(
+            &home,
+            json!({
+                "version": "0.0.1-old", "pid": std::process::id(), "running_agents": 0, "ws_clients": 0,
+            }),
+            std::process::id(),
+            "token",
+        )
         .await;
         write_lockfile(
             &home,
@@ -813,10 +945,15 @@ async fn a_version_that_is_not_one_is_an_unknown_version() {
     ] {
         let home = TestHome::new();
         bounded(async {
-            let (port, heads) = impostor(json!({
-                "version": version, "pid": std::process::id(), "running_agents": 0,
-                "ws_clients": 0,
-            }))
+            let (port, heads, _lock_guard) = locked_impostor(
+                &home,
+                json!({
+                    "version": version, "pid": std::process::id(), "running_agents": 0,
+                    "ws_clients": 0,
+                }),
+                std::process::id(),
+                "token",
+            )
             .await;
             write_lockfile(
                 &home,
@@ -844,8 +981,8 @@ async fn a_version_that_is_not_one_is_an_unknown_version() {
             for part in version.split('\n') {
                 assert!(!shown.contains(part), "the version is in the error");
             }
-            // Asked once: nothing was started in its place.
-            assert_eq!(heads.lock().unwrap().len(), 1);
+            // Asked once (`/v1/identify` + `/v1/health`): nothing was started in its place.
+            assert_eq!(heads.lock().unwrap().len(), 2);
         })
         .await;
     }
@@ -1307,7 +1444,11 @@ async fn lagged_close_ends_the_event_stream() {
             .await
             .unwrap();
         assert_eq!(next_event(&mut stream).await, Some(event));
-        assert_eq!(next_event(&mut stream).await, None);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(EventStreamError::Lagged))
+        ));
+        assert!(stream.next().await.is_none());
     })
     .await;
 }
@@ -1323,7 +1464,11 @@ async fn malformed_event_ends_the_event_stream() {
         let mut stream = within("events", Client::new(&info).events(Some(5)))
             .await
             .unwrap();
-        assert_eq!(next_event(&mut stream).await, None);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(EventStreamError::Decode(_)))
+        ));
+        assert!(stream.next().await.is_none());
     })
     .await;
 }
@@ -1361,7 +1506,218 @@ async fn event_of_a_known_type_with_bad_data_ends_the_event_stream() {
         let mut stream = within("events", Client::new(&info).events(None))
             .await
             .unwrap();
-        assert_eq!(next_event(&mut stream).await, None);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(EventStreamError::Decode(_)))
+        ));
+        assert!(stream.next().await.is_none());
     })
     .await;
+}
+
+#[tokio::test]
+async fn concurrent_ensure_daemon_with_stale_lockfile_produces_zero_start_timeouts() {
+    let home = TestHome::new();
+    bounded(async {
+        write_lockfile(
+            &home,
+            &DaemonInfo {
+                pid: DEAD_PID,
+                port: closed_port(),
+                token: "stale".into(),
+                version: VERSION.into(),
+                tls: None,
+            },
+        );
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let path = home.path().to_path_buf();
+                tokio::spawn(async move { ensure_daemon(&path, daemon_bin(), VERSION).await })
+            })
+            .collect();
+        let mut pids = HashSet::new();
+        for task in tasks {
+            let client = task
+                .await
+                .unwrap()
+                .expect("zero StartTimeout on concurrent ensure");
+            let health = client.health().await.unwrap();
+            pids.insert(health.pid);
+        }
+        assert_eq!(pids.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn impostor_without_valid_identify_hmac_receives_no_bearer_token() {
+    let home = TestHome::new();
+    bounded(async {
+        let token = "secret-bearer-token";
+        // Bad HMAC on /v1/identify while daemon.lock is held.
+        let lock_path = home.path().join("run").join("daemon.lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock_guard = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock_guard.lock_exclusive().unwrap();
+
+        let (port, heads) = impostor(json!({
+            "pid": std::process::id(),
+            "hmac": "0".repeat(64),
+        }))
+        .await;
+        write_lockfile(
+            &home,
+            &DaemonInfo {
+                pid: std::process::id(),
+                port,
+                token: token.into(),
+                version: VERSION.into(),
+                tls: None,
+            },
+        );
+
+        let heads_watch = Arc::clone(&heads);
+        tokio::spawn(async move {
+            let guard = lock_guard;
+            loop {
+                if !heads_watch.lock().unwrap().is_empty() {
+                    drop(guard);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let health = ensure(&home).await.health().await.unwrap();
+        assert_ne!(health.pid, std::process::id());
+        let recorded = heads.lock().unwrap();
+        assert!(!recorded.is_empty(), "expected /v1/identify probe");
+        assert!(
+            recorded.iter().all(|h| {
+                h.contains("/v1/identify?")
+                    && !h.to_ascii_lowercase().contains("\r\nauthorization:")
+                    && !h.contains(token)
+            }),
+            "impostor saw bearer token or non-identify request: {recorded:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn daemon_log_rotates_to_dot_1_when_exceeding_10_mib() {
+    let home = TestHome::new();
+    bounded(async {
+        let log_dir = home.path().join("run");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("daemon.log");
+        let rotated_path = log_dir.join("daemon.log.1");
+        let oversized = vec![b'a'; 10 * 1024 * 1024 + 64];
+        std::fs::write(&log_path, &oversized).unwrap();
+
+        let _client = ensure(&home).await;
+        assert!(rotated_path.exists(), "expected daemon.log.1 rotation");
+        assert_eq!(
+            std::fs::metadata(&rotated_path).unwrap().len(),
+            oversized.len() as u64
+        );
+        assert!(std::fs::metadata(&log_path).unwrap().len() < oversized.len() as u64);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_with_timeouts_aborts_slow_endpoint_with_timeout_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = read_head(&mut tcp).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    let client = Client::new(&stub_info(port))
+        .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    let err = client.health().await.unwrap_err();
+    assert!(err.is_timeout(), "expected Timeout error, got {err:?}");
+}
+
+#[tokio::test]
+async fn client_messages_pagination_fetches_multiple_pages_and_caps_at_max_pages() {
+    use smithagents_client::{MAX_MESSAGE_PAGES, MESSAGE_PAGE};
+
+    fn make_msg(agent_id: AgentId, seq: u64) -> ChatMessage {
+        ChatMessage {
+            id: MessageId::new(),
+            agent_id,
+            seq,
+            role: Role::Assistant,
+            text: format!("m{seq}"),
+            created_at: Utc::now(),
+        }
+    }
+
+    // 1. Multi-page fetch (1000 + 1000 + 5 = 2005 messages) + single messages_page.
+    let agent_id = AgentId::new();
+    let mut responses = Vec::new();
+    for page in 0..2u64 {
+        let base = page * (MESSAGE_PAGE as u64);
+        let msgs: Vec<ChatMessage> = (1..=(MESSAGE_PAGE as u64))
+            .map(|i| make_msg(agent_id, base + i))
+            .collect();
+        responses.push(response(
+            "200 OK",
+            "application/json",
+            &serde_json::to_string(&msgs).unwrap(),
+        ));
+    }
+    let tail: Vec<ChatMessage> = (1..=5).map(|i| make_msg(agent_id, 2000 + i)).collect();
+    responses.push(response(
+        "200 OK",
+        "application/json",
+        &serde_json::to_string(&tail).unwrap(),
+    ));
+    let single_page: Vec<ChatMessage> = (1..=3).map(|i| make_msg(agent_id, i)).collect();
+    responses.push(response(
+        "200 OK",
+        "application/json",
+        &serde_json::to_string(&single_page).unwrap(),
+    ));
+
+    let (info, _served) = http_stub(responses).await;
+    let client = Client::new(&info);
+    let all = client.messages(agent_id, 0).await.unwrap();
+    assert_eq!(all.len(), 2005);
+    assert_eq!(all.first().unwrap().seq, 1);
+    assert_eq!(all.last().unwrap().seq, 2005);
+    let one = client.messages_page(agent_id, 0, 3).await.unwrap();
+    assert_eq!(one.len(), 3);
+
+    // 2. Exceeding MAX_MESSAGE_PAGES returns ResponseTooLarge.
+    let mut cap_responses = Vec::with_capacity(MAX_MESSAGE_PAGES);
+    for page in 0..MAX_MESSAGE_PAGES {
+        let base = (page * MESSAGE_PAGE) as u64;
+        let msgs: Vec<ChatMessage> = (1..=(MESSAGE_PAGE as u64))
+            .map(|i| make_msg(agent_id, base + i))
+            .collect();
+        cap_responses.push(response(
+            "200 OK",
+            "application/json",
+            &serde_json::to_string(&msgs).unwrap(),
+        ));
+    }
+    let (info_cap, _served_cap) = http_stub(cap_responses).await;
+    let err = Client::new(&info_cap)
+        .messages(agent_id, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::ResponseTooLarge { .. }),
+        "expected ResponseTooLarge at MAX_MESSAGE_PAGES cap, got {err:?}"
+    );
 }

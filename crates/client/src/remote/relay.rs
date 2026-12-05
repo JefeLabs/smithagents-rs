@@ -1,49 +1,51 @@
-//! The relay: a listener on this computer's loopback that carries the app's
-//! connections to a remote daemon.
+//! The relay: a local listener that carries the app's connections to a remote
+//! daemon over pinned TLS or an SSH port-forward.
 //!
-//! It copies bytes and nothing else: it reads no request, logs no byte it
-//! copies, and passes an events socket's frames (the daemon's pings and the
-//! client's answers among them) both ways as they come.
-//!
-//! Every connection it carries ends when either side ends, so what it holds
-//! always comes back: when the upstream ends (the daemon answered and
-//! closed, or the connection failed), what it sent is passed on and the
-//! local side is closed, whatever the local peer does; when the local side
-//! ends, the upstream is closed. A remote that vanished is noticed by the
-//! pinned connection's TCP keepalive (see [`connect_pinned`]); over a
-//! port-forward, by `ssh`'s own keepalive, which ends the forward.
-//!
-//! A port-forward's local end is a Unix-domain socket in a private folder
-//! (see [`super::Ssh::forward`]), never a loopback port another program
-//! could take first, and a connection to it is carried only when what
-//! accepted runs as this user. That path is Unix only.
+//! Native Rust `Client` instances connect over a `0600` Unix-domain socket
+//! inside a `0700` private directory whose peer UID is verified via
+//! `peer_cred()`. A loopback TCP listener (`127.0.0.1:0`) is kept for interim
+//! WebViews and non-Unix platforms, fronted by an HTTP-head peek gate that
+//! verifies `Authorization: Bearer <token>` (or answers CORS `OPTIONS`
+//! locally) before acquiring a turn or dialing upstream.
 
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
-use smithagents_core::daemon::Fingerprint;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use rustls::ClientConfig;
+use smithagents_core::daemon::{DaemonToken, Fingerprint};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio_rustls::client::TlsStream;
 
-use super::pin::{connect_pinned, CONNECT_LIMIT};
+use super::pin::{connect_pinned_with, pinned_client_config, CONNECT_LIMIT};
 #[cfg(unix)]
-use super::ssh::accepted_by;
+use super::ssh::{accepted_by, this_user as ssh_this_user};
 
-/// How long closing the upstream after the local side ended may take: a
-/// TLS close is one small record, and a peer that cannot take it in this
-/// time is not waited for.
+/// How long closing the upstream after the local side ended may take.
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
+/// How long an upstream response may keep draining after the local side half-closes
+/// its write side (aligned with `READ_TIMEOUT`).
+const UPSTREAM_DRAIN_LIMIT: Duration = Duration::from_secs(30);
+/// TTL for a warm pre-verified TLS stream handed from `Connector::open_path`.
+const WARM_TLS_TTL: Duration = Duration::from_secs(5);
+/// Maximum HTTP head peeked by the loopback TCP auth gate.
+const HEAD_PEEK_LIMIT: usize = 16 * 1024;
+/// Maximum time waited for a complete HTTP request head on TCP accept.
+const HEAD_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where the relay carries a connection.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Upstream {
-    /// The daemon's HTTPS listener, through [`connect_pinned`].
+    /// The daemon's HTTPS listener, through pinned TLS 1.3.
     Tls {
         host: String,
         port: u16,
@@ -54,28 +56,12 @@ pub enum Upstream {
     Plain { socket: PathBuf },
 }
 
-/// The limits a [`Relay`] keeps. [`Relay::start`] uses the default: 128
-/// connections held in all, 16 carried to an HTTPS upstream, 64 waiting, a
-/// turn within 10 s.
+/// The limits a [`Relay`] keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayLimits {
-    /// Connections the relay holds at once, whatever their upstream: those
-    /// it carries, a port-forward's included, and those waiting for a turn.
-    /// One more is closed as soon as it is accepted, nothing read from it.
-    /// Each holds file descriptors of this process, which any local process
-    /// could otherwise use up.
     pub held: usize,
-    /// Connections carried at once to one [`Upstream::Tls`], its handshake
-    /// included; one more waits its turn. Each counts against this
-    /// computer's address at the daemon's HTTPS listener, which lets one
-    /// address hold 32, so the default leaves the other half to whatever
-    /// else on this computer reaches that daemon. A port-forward has no
-    /// such count (see [`Relay`]).
     pub tls_carried: usize,
-    /// Connections waiting for a turn at once; one more is closed as soon as
-    /// it is accepted.
     pub waiting: usize,
-    /// How long a connection waits for its turn; then it is closed.
     pub turn: Duration,
 }
 
@@ -90,22 +76,48 @@ impl Default for RelayLimits {
     }
 }
 
-/// An upstream as it was set, with the turns of its own connections: a
-/// [`Upstream::Tls`] has [`RelayLimits::tls_carried`] of them, a
-/// [`Upstream::Plain`] none (it is not counted).
+/// An upstream route with its own semaphore, cancellation channel, cached TLS
+/// `ClientConfig`, and optional one-shot warm TLS probe stream.
 #[derive(Clone)]
 struct Route {
     upstream: Upstream,
     turns: Option<Arc<Semaphore>>,
+    tls_config: Option<Arc<ClientConfig>>,
+    warm: Arc<Mutex<Option<(TlsStream<TcpStream>, Instant)>>>,
+    cancel: watch::Sender<bool>,
 }
 
 impl Route {
-    fn new(upstream: Upstream, limits: &RelayLimits) -> Self {
+    fn new(
+        upstream: Upstream,
+        limits: &RelayLimits,
+        tls_config: Option<Arc<ClientConfig>>,
+        warm_probe: Option<TlsStream<TcpStream>>,
+    ) -> Self {
         let turns = match upstream {
             Upstream::Tls { .. } => Some(Arc::new(Semaphore::new(limits.tls_carried))),
             Upstream::Plain { .. } => None,
         };
-        Self { upstream, turns }
+        let tls_config = match (&upstream, tls_config) {
+            (Upstream::Tls { .. }, Some(cfg)) => Some(cfg),
+            (Upstream::Tls { fingerprint, .. }, None) => pinned_client_config(fingerprint).ok(),
+            (Upstream::Plain { .. }, _) => None,
+        };
+        let warm = Arc::new(Mutex::new(warm_probe.map(|s| (s, Instant::now()))));
+        let (cancel, _) = watch::channel(false);
+        Self {
+            upstream,
+            turns,
+            tls_config,
+            warm,
+            cancel,
+        }
+    }
+
+    fn take_warm(&self) -> Option<TlsStream<TcpStream>> {
+        let mut guard = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stream, at) = guard.take()?;
+        (at.elapsed() < WARM_TLS_TTL).then_some(stream)
     }
 }
 
@@ -114,52 +126,129 @@ struct Shared {
     limits: RelayLimits,
     /// Where the next accepted connection is carried.
     route: Mutex<Option<Route>>,
-    /// The user a port-forward's socket must be accepted by: this
-    /// process's.
+    /// Bearer token required by the loopback TCP auth gate.
+    token: Mutex<Option<DaemonToken>>,
+    /// This process's effective user id.
     user: u32,
 }
 
 impl Shared {
-    /// Nothing panics while holding the route but a clone or an assignment.
     fn route(&self) -> MutexGuard<'_, Option<Route>> {
         self.route.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn token(&self) -> Option<DaemonToken> {
+        self.token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
-/// A listener on 127.0.0.1 (a port the system picks) that carries each
-/// connection it accepts to the upstream set when it was accepted; with
-/// none, it is closed. Bytes are copied only after the upstream connection
-/// (and, for TLS, the pinned handshake) is up. Dropping it closes the
-/// listener and every connection it carries.
-///
-/// An HTTPS upstream carries at most [`RelayLimits::tls_carried`]
-/// connections at once; one beyond waits, unread, for its turn, at most
-/// [`RelayLimits::turn`], and at most [`RelayLimits::waiting`] connections
-/// wait (one more is closed at accept). Each [`Relay::set_upstream`] starts
-/// a count of its own: connections still carried to the upstream before do
-/// not count against the new one. A port-forward's connections are carried
-/// at once, with no turn. Over all of these, the relay holds at most
-/// [`RelayLimits::held`] connections at once, whatever their upstream: one
-/// more is closed at accept.
+#[cfg(unix)]
+struct RelaySocketDir {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+#[cfg(unix)]
+impl RelaySocketDir {
+    fn create() -> io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let candidates = [std::env::temp_dir(), PathBuf::from("/tmp")];
+        let euid = rustix::process::geteuid().as_raw();
+        for place in &candidates {
+            let Ok(meta) = std::fs::metadata(place) else {
+                continue;
+            };
+            let mode = meta.permissions().mode();
+            if !meta.is_dir()
+                || (meta.uid() != euid && meta.uid() != 0)
+                || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+            {
+                continue;
+            }
+            for _ in 0..8 {
+                let dir = place.join(fresh_dir_name());
+                let socket = dir.join("relay.sock");
+                if socket.to_str().is_none_or(|s| s.len() > 100) {
+                    break;
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        let ok = std::fs::symlink_metadata(&dir).is_ok_and(|m| {
+                            m.file_type().is_dir()
+                                && m.uid() == euid
+                                && m.permissions().mode() & 0o077 == 0
+                        });
+                        if ok {
+                            return Ok(Self { dir, socket });
+                        }
+                        let _ = std::fs::remove_dir(&dir);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        Err(io::Error::other(
+            "a private folder for the relay socket could not be made",
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RelaySocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn fresh_dir_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("sa-relay-{:016x}", hasher.finish())
+}
+
+/// Local relay carrying connections from native `Client` (over `0600` UDS) and
+/// WebViews (over auth-gated loopback TCP) to a remote daemon.
 pub struct Relay {
     port: u16,
+    socket_path: Option<PathBuf>,
+    #[cfg(unix)]
+    _socket_dir: Option<RelaySocketDir>,
     shared: Arc<Shared>,
-    /// The accept loop. It owns the listener and the set of the connections'
-    /// tasks, so dropping this set ends all of them.
-    _tasks: JoinSet<()>,
+    stop: watch::Sender<bool>,
+    tasks: JoinSet<()>,
+    #[doc(hidden)]
+    inject_accept_err: mpsc::UnboundedSender<io::Error>,
 }
 
 impl fmt::Debug for Relay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Its upstream holds a fingerprint: only the port is shown.
         f.debug_struct("Relay")
             .field("port", &self.port)
             .finish_non_exhaustive()
     }
 }
 
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.set_token(None);
+        self.set_upstream(None);
+    }
+}
+
 impl Relay {
-    /// Opens the listener, with no upstream yet and the default limits.
+    /// Opens the listeners, with no upstream yet and the default limits.
     pub async fn start() -> io::Result<Relay> {
         Self::start_with(RelayLimits::default()).await
     }
@@ -169,21 +258,48 @@ impl Relay {
         Self::start_for(limits, this_user()).await
     }
 
-    /// [`Relay::start_with`], taking a port-forward's socket for `user`'s.
     async fn start_for(limits: RelayLimits, user: u32) -> io::Result<Relay> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let port = listener.local_addr()?.port();
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = tcp_listener.local_addr()?.port();
+
+        #[cfg(unix)]
+        let (socket_dir, unix_listener, socket_path) = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = RelaySocketDir::create()?;
+            let listener = tokio::net::UnixListener::bind(&dir.socket)?;
+            std::fs::set_permissions(&dir.socket, std::fs::Permissions::from_mode(0o600))?;
+            let path = dir.socket.clone();
+            (Some(dir), Some(listener), Some(path))
+        };
+        #[cfg(not(unix))]
+        let (unix_listener, socket_path): (Option<()>, Option<PathBuf>) = (None, None);
+
         let shared = Arc::new(Shared {
             limits,
             route: Mutex::new(None),
+            token: Mutex::new(None),
             user,
         });
+        let (stop, stop_rx) = watch::channel(false);
+        let (err_tx, err_rx) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
-        tasks.spawn(accept(listener, Arc::clone(&shared)));
+        tasks.spawn(accept(
+            tcp_listener,
+            unix_listener,
+            Arc::clone(&shared),
+            stop_rx,
+            err_rx,
+        ));
         Ok(Relay {
             port,
+            socket_path,
+            #[cfg(unix)]
+            _socket_dir: socket_dir,
             shared,
-            _tasks: tasks,
+            stop,
+            tasks,
+            inject_accept_err: err_tx,
         })
     }
 
@@ -191,127 +307,557 @@ impl Relay {
         self.port
     }
 
-    /// Where connections accepted from now on are carried, with a count of
-    /// turns of its own; `None` closes them. Connections already accepted
-    /// keep theirs.
+    /// Path to the `0600` Unix-domain socket (Unix only).
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
+    }
+
+    /// Sets the expected bearer token for the loopback TCP auth gate.
+    pub fn set_token(&self, token: Option<DaemonToken>) {
+        *self
+            .shared
+            .token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    /// Sets the active upstream route, cancelling any superseded route's in-flight
+    /// tunnels so permits are released immediately.
     pub fn set_upstream(&self, upstream: Option<Upstream>) {
-        let route = upstream.map(|upstream| Route::new(upstream, &self.shared.limits));
-        *self.shared.route() = route;
+        let route = upstream.map(|u| Route::new(u, &self.shared.limits, None, None));
+        self.swap_route(route);
+    }
+
+    /// Sets an `Upstream::Tls` route with a pre-built `ClientConfig` and a
+    /// verified warm `TlsStream` from `Connector::open_path`.
+    pub(super) fn set_tls_upstream_with_probe(
+        &self,
+        upstream: Upstream,
+        config: Arc<ClientConfig>,
+        probe: TlsStream<TcpStream>,
+    ) {
+        let route = Route::new(upstream, &self.shared.limits, Some(config), Some(probe));
+        self.swap_route(Some(route));
+    }
+
+    fn swap_route(&self, next: Option<Route>) {
+        let prev = {
+            let mut guard = self.shared.route();
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(old) = prev {
+            let _ = old.cancel.send(true);
+        }
+    }
+
+    /// Stops accepting, cancels active routes, drains in-flight tasks up to
+    /// `drain`, and aborts stragglers before releasing the socket directory.
+    pub async fn shutdown(mut self, drain: Duration) {
+        let _ = self.stop.send(true);
+        self.set_token(None);
+        self.set_upstream(None);
+        let mut tasks = std::mem::take(&mut self.tasks);
+        let _ =
+            tokio::time::timeout(drain, async { while tasks.join_next().await.is_some() {} }).await;
+        tasks.shutdown().await;
+    }
+
+    /// Test helper: injects a simulated accept error (e.g. `EMFILE`) into the accept loop.
+    #[doc(hidden)]
+    pub fn test_inject_accept_error(&self, err: io::Error) {
+        let _ = self.inject_accept_err.send(err);
     }
 }
 
-/// Accepts connections until dropped, each carried in a task of its own.
-async fn accept(listener: TcpListener, shared: Arc<Shared>) {
-    let limits = shared.limits;
-    let held = Arc::new(Semaphore::new(limits.held));
-    let waiting = Arc::new(Semaphore::new(limits.waiting));
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            // Finished connections are let go of as they end.
-            Some(_) = connections.join_next() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((local, _)) => {
-                    let route = shared.route().clone();
-                    // With no upstream, no place left in the relay, or no
-                    // turn and no place to wait for one, `local` is
-                    // dropped: closed.
-                    if let (Some(route), Ok(place)) = (route, Arc::clone(&held).try_acquire_owned()) {
-                        admit(&mut connections, local, route, &waiting, &shared, place);
+/// Local stream accepted from either loopback TCP or the private UDS.
+enum LocalStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+enum LocalReadHalf {
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedReadHalf),
+}
+
+enum LocalWriteHalf {
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedWriteHalf),
+}
+
+impl AsyncRead for LocalReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            LocalReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            LocalReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for LocalWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            LocalWriteHalf::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            LocalWriteHalf::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            LocalWriteHalf::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            LocalWriteHalf::Unix(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            LocalWriteHalf::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            LocalWriteHalf::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl LocalStream {
+    fn set_nodelay(&self) {
+        if let LocalStream::Tcp(tcp) = self {
+            let _ = tcp.set_nodelay(true);
+        }
+    }
+
+    fn into_split(self) -> (LocalReadHalf, LocalWriteHalf) {
+        match self {
+            LocalStream::Tcp(tcp) => {
+                let (r, w) = tcp.into_split();
+                (LocalReadHalf::Tcp(r), LocalWriteHalf::Tcp(w))
+            }
+            #[cfg(unix)]
+            LocalStream::Unix(unix) => {
+                let (r, w) = unix.into_split();
+                (LocalReadHalf::Unix(r), LocalWriteHalf::Unix(w))
+            }
+        }
+    }
+
+    /// Resolves once the local peer has disconnected (EOF/RST/error) without
+    /// consuming any buffered request bytes.
+    async fn disconnected(&self) {
+        match self {
+            LocalStream::Tcp(tcp) => {
+                let Ok(ready) = tcp.ready(Interest::READABLE | Interest::ERROR).await else {
+                    return;
+                };
+                if ready.is_error() {
+                    return;
+                }
+                let mut byte = [0u8; 1];
+                match tcp.peek(&mut byte).await {
+                    Ok(0) | Err(_) => {}
+                    Ok(_) => {
+                        // Request bytes are already buffered; wait for RST/error without
+                        // aborting a legitimate half-closed client awaiting its response.
+                        let _ = tcp.ready(Interest::ERROR).await;
                     }
                 }
-                Err(e) => accept_failed(e).await,
+            }
+            #[cfg(unix)]
+            LocalStream::Unix(unix) => loop {
+                // `try_write(&[])` checks whether the peer closed its read end
+                // (`BrokenPipe`) without aborting a legitimate `shutdown(Write)`
+                // half-close where the peer still awaits a response.
+                match unix.try_write(b"") {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => return,
+                }
+                tokio::select! {
+                    _ = unix.ready(Interest::ERROR) => return,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
             },
         }
     }
 }
 
-/// Carries `local` at once when its route has a turn free or counts none;
-/// else lets it wait for one when there is a place to wait; else drops it.
-/// `held`, its place in the relay, goes with it.
-fn admit(
-    connections: &mut JoinSet<()>,
-    local: TcpStream,
-    Route { upstream, turns }: Route,
-    waiting: &Arc<Semaphore>,
-    shared: &Shared,
-    held: OwnedSemaphorePermit,
-) {
-    let (turn_limit, user) = (shared.limits.turn, shared.user);
-    let Some(turns) = turns else {
-        connections.spawn(carry(local, upstream, None, user, held));
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
         return;
-    };
-    if let Ok(turn) = Arc::clone(&turns).try_acquire_owned() {
-        connections.spawn(carry(local, upstream, Some(turn), user, held));
-    } else if let Ok(place) = Arc::clone(waiting).try_acquire_owned() {
-        connections.spawn(async move {
-            let turn = tokio::time::timeout(turn_limit, turns.acquire_owned()).await;
-            drop(place);
-            // No turn in time: `local` is dropped, closed.
-            if let Ok(Ok(turn)) = turn {
-                carry(local, upstream, Some(turn), user, held).await;
-            }
-        });
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
     }
 }
 
-/// As the daemon's listeners do: a connection that went away before it was
-/// accepted is nothing; any other failure (no file descriptor left, for
-/// one) is logged and the next accept waits a second.
-async fn accept_failed(e: io::Error) {
-    if matches!(
+/// Accepts connections until stopped, reaping finished connection tasks even
+/// during `EMFILE` accept backoff.
+async fn accept(
+    tcp_listener: TcpListener,
+    #[cfg(unix)] unix_listener: Option<tokio::net::UnixListener>,
+    #[cfg(not(unix))] _unix_listener: Option<()>,
+    shared: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+    mut inject_err: mpsc::UnboundedReceiver<io::Error>,
+) {
+    let limits = shared.limits;
+    let held = Arc::new(Semaphore::new(limits.held));
+    let waiting = Arc::new(Semaphore::new(limits.waiting));
+    let mut connections = JoinSet::new();
+    let mut backoff: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+    loop {
+        tokio::select! {
+            () = wait_cancelled(&mut stop) => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            () = async {
+                if let Some(sleep) = backoff.as_mut() {
+                    sleep.as_mut().await;
+                }
+            }, if backoff.is_some() => {
+                backoff = None;
+            }
+            Some(err) = inject_err.recv(), if backoff.is_none() => {
+                if should_backoff(&err) {
+                    tracing::error!("the relay could not accept a connection: {err}");
+                    backoff = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
+                }
+            }
+            accepted = tcp_listener.accept(), if backoff.is_none() => match accepted {
+                Ok((local, _)) => {
+                    let route = shared.route().clone();
+                    if let (Some(route), Ok(place)) = (route, Arc::clone(&held).try_acquire_owned()) {
+                        let waiting = Arc::clone(&waiting);
+                        let shared = Arc::clone(&shared);
+                        connections.spawn(async move {
+                            admit_tcp(local, route, waiting, shared, place).await;
+                        });
+                    }
+                }
+                Err(e) => {
+                    if should_backoff(&e) {
+                        tracing::error!("the relay could not accept a TCP connection: {e}");
+                        backoff = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
+                    }
+                }
+            },
+            accepted = accept_unix(&unix_listener), if backoff.is_none() && unix_listener.is_some() => match accepted {
+                Ok(local) => {
+                    #[cfg(unix)]
+                    if !accepted_by(&local, shared.user) {
+                        continue;
+                    }
+                    let route = shared.route().clone();
+                    if let (Some(route), Ok(place)) = (route, Arc::clone(&held).try_acquire_owned()) {
+                        #[cfg(unix)]
+                        admit(&mut connections, LocalStream::Unix(local), route, &waiting, &shared, place);
+                    }
+                }
+                Err(e) => {
+                    if should_backoff(&e) {
+                        tracing::error!("the relay could not accept a UDS connection: {e}");
+                        backoff = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
+                    }
+                }
+            }
+        }
+    }
+    connections.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn accept_unix(
+    listener: &Option<tokio::net::UnixListener>,
+) -> io::Result<tokio::net::UnixStream> {
+    match listener {
+        Some(l) => l.accept().await.map(|(s, _)| s),
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn accept_unix(_listener: &Option<()>) -> io::Result<TcpStream> {
+    std::future::pending().await
+}
+
+fn should_backoff(e: &io::Error) -> bool {
+    !matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionReset
-    ) {
-        return;
-    }
-    tracing::error!("the relay could not accept a connection: {e}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    )
 }
 
-/// Opens the upstream connection, then copies both ways until either side
-/// ends. When the upstream cannot be reached, or a port-forward's socket is
-/// accepted by a process of another user than `user`, `local` is closed
-/// with nothing read from it and nothing written upstream. The turn, if
-/// any, and the connection's place in the relay are held until then and
-/// given back whatever happened.
+/// Peeks the HTTP request head on a loopback TCP connection before acquiring
+/// any upstream `turn` permit or dialing upstream.
+async fn admit_tcp(
+    mut local: TcpStream,
+    route: Route,
+    waiting: Arc<Semaphore>,
+    shared: Arc<Shared>,
+    held: OwnedSemaphorePermit,
+) {
+    let mut cancel = route.cancel.subscribe();
+    let head = tokio::select! {
+        res = peek_http_head(&mut local) => res,
+        () = wait_cancelled(&mut cancel) => return,
+    };
+    let Some(head) = head else {
+        return;
+    };
+    match classify_tcp_head(&head, shared.token().as_ref()) {
+        TcpGate::CorsPreflight => {
+            let reply = b"HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\n\
+                access-control-allow-methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+                access-control-allow-headers: authorization, content-type\r\n\
+                access-control-max-age: 600\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+            let _ = local.write_all(reply).await;
+            let _ = local.shutdown().await;
+        }
+        TcpGate::Authorized => {
+            admit_stream(
+                LocalStream::Tcp(local),
+                route,
+                &waiting,
+                shared.limits.turn,
+                shared.user,
+                held,
+            )
+            .await;
+        }
+        TcpGate::Unauthorized => {
+            let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                Content-Length: 64\r\nConnection: close\r\n\r\n\
+                {\"error\":\"unauthorized\",\"message\":\"missing or invalid bearer token\"}";
+            let _ = local.write_all(reply).await;
+            let _ = local.shutdown().await;
+        }
+    }
+}
+
+enum TcpGate {
+    CorsPreflight,
+    Authorized,
+    Unauthorized,
+}
+
+async fn peek_http_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; HEAD_PEEK_LIMIT];
+    let deadline = tokio::time::Instant::now() + HEAD_PEEK_TIMEOUT;
+    let mut last_len = 0usize;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        match tokio::time::timeout(deadline - now, stream.peek(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => return None,
+            Ok(Ok(n)) => {
+                if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Some(buf[..end + 4].to_vec());
+                }
+                if n == buf.len() {
+                    return None;
+                }
+                if n == last_len {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                last_len = n;
+            }
+            Ok(Err(_)) => return None,
+        }
+    }
+}
+
+fn classify_tcp_head(head: &[u8], expected: Option<&DaemonToken>) -> TcpGate {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return TcpGate::Unauthorized;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return TcpGate::Unauthorized;
+    };
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        return TcpGate::CorsPreflight;
+    }
+    let Some(expected) = expected else {
+        return TcpGate::Unauthorized;
+    };
+    let expected_bytes = expected.expose().as_bytes();
+    let mut header_token = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("authorization") {
+                if let Some(tok) = value.trim().strip_prefix("Bearer ") {
+                    header_token = Some(tok);
+                }
+                break;
+            }
+        }
+    }
+    let provided = match header_token {
+        Some(t) => Some(t.to_owned()),
+        None => extract_events_query_token(target),
+    };
+    if provided.is_some_and(|t| bool::from(t.as_bytes().ct_eq(expected_bytes))) {
+        TcpGate::Authorized
+    } else {
+        TcpGate::Unauthorized
+    }
+}
+
+fn extract_events_query_token(target: &str) -> Option<String> {
+    let (path, query) = target.split_once('?')?;
+    if path != "/v1/events" {
+        return None;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn admit(
+    connections: &mut JoinSet<()>,
+    local: LocalStream,
+    route: Route,
+    waiting: &Arc<Semaphore>,
+    shared: &Shared,
+    held: OwnedSemaphorePermit,
+) {
+    let waiting = Arc::clone(waiting);
+    let turn_limit = shared.limits.turn;
+    let user = shared.user;
+    connections.spawn(async move {
+        admit_stream(local, route, &waiting, turn_limit, user, held).await;
+    });
+}
+
+async fn admit_stream(
+    local: LocalStream,
+    route: Route,
+    waiting: &Arc<Semaphore>,
+    turn_limit: Duration,
+    user: u32,
+    held: OwnedSemaphorePermit,
+) {
+    let Some(turns) = route.turns.clone() else {
+        carry(local, route, None, user, held).await;
+        return;
+    };
+    if let Ok(turn) = Arc::clone(&turns).try_acquire_owned() {
+        carry(local, route, Some(turn), user, held).await;
+    } else if let Ok(place) = Arc::clone(waiting).try_acquire_owned() {
+        let mut cancel = route.cancel.subscribe();
+        let acquired = tokio::select! {
+            res = tokio::time::timeout(turn_limit, turns.acquire_owned()) => res,
+            () = local.disconnected() => {
+                drop(place);
+                return;
+            }
+            () = wait_cancelled(&mut cancel) => {
+                drop(place);
+                return;
+            }
+        };
+        drop(place);
+        if let Ok(Ok(turn)) = acquired {
+            carry(local, route, Some(turn), user, held).await;
+        }
+    }
+}
+
 async fn carry(
-    local: TcpStream,
-    to: Upstream,
+    local: LocalStream,
+    route: Route,
     _turn: Option<OwnedSemaphorePermit>,
     user: u32,
     _held: OwnedSemaphorePermit,
 ) {
-    let _ = local.set_nodelay(true);
-    match to {
+    local.set_nodelay();
+    let mut cancel = route.cancel.subscribe();
+    if *cancel.borrow() {
+        return;
+    }
+    match &route.upstream {
         Upstream::Tls {
             host,
             port,
             fingerprint,
-        } => match connect_pinned(&host, port, &fingerprint).await {
-            Ok(tls) => pipe(local, tls).await,
-            Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
-        },
-        // The system's reason names no path.
-        Upstream::Plain { socket } => match connect_plain(&socket, user).await {
-            Ok(plain) => pipe(local, plain).await,
-            Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
-        },
+        } => {
+            if let Some(warm) = route.take_warm() {
+                pipe(local, warm, cancel).await;
+                return;
+            }
+            let config = match &route.tls_config {
+                Some(cfg) => Arc::clone(cfg),
+                None => match pinned_client_config(fingerprint) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        tracing::debug!("the relay could not build TLS config: {e}");
+                        return;
+                    }
+                },
+            };
+            let connected = tokio::select! {
+                res = connect_pinned_with(host, *port, config) => res,
+                () = wait_cancelled(&mut cancel) => return,
+            };
+            match connected {
+                Ok(tls) => pipe(local, tls, cancel).await,
+                Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
+            }
+        }
+        Upstream::Plain { socket } => {
+            let connected = tokio::select! {
+                res = connect_plain(socket, user) => res,
+                () = wait_cancelled(&mut cancel) => return,
+            };
+            match connected {
+                Ok(plain) => pipe(local, plain, cancel).await,
+                Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
+            }
+        }
     }
 }
 
-/// Copies both ways until either side ends, then closes both. When the
-/// upstream ends (end of file or a failure), what it sent is flushed and
-/// the local side shut down, without waiting for the local peer; when the
-/// local side ends, the upstream is shut down (within [`CLOSE_LIMIT`]).
-async fn pipe(local: TcpStream, upstream: impl AsyncRead + AsyncWrite + Unpin) {
+/// Copies both ways:
+/// - Upstream EOF/error ends immediately (flushes & shuts down `to_local`).
+/// - Local half-close (`up` finishes first) shuts down `to_upstream` within
+///   `CLOSE_LIMIT`, then continues draining `down` up to `UPSTREAM_DRAIN_LIMIT`
+///   (30 s) or route cancellation so full HTTP responses / WS Close frames arrive.
+async fn pipe(
+    local: LocalStream,
+    upstream: impl AsyncRead + AsyncWrite + Unpin,
+    mut cancel: watch::Receiver<bool>,
+) {
     let (mut from_local, mut to_local) = local.into_split();
     let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
     let down = async {
-        // `copy` flushes what it wrote when its reader ends.
         let _ = tokio::io::copy(&mut from_upstream, &mut to_local).await;
         let _ = to_local.shutdown().await;
     };
@@ -319,15 +865,20 @@ async fn pipe(local: TcpStream, upstream: impl AsyncRead + AsyncWrite + Unpin) {
         let _ = tokio::io::copy(&mut from_local, &mut to_upstream).await;
         let _ = tokio::time::timeout(CLOSE_LIMIT, to_upstream.shutdown()).await;
     };
+    tokio::pin!(down);
+    tokio::pin!(up);
     tokio::select! {
-        () = down => {}
-        () = up => {}
+        () = &mut down => return,
+        () = &mut up => {}
+        () = wait_cancelled(&mut cancel) => return,
+    }
+    tokio::select! {
+        () = &mut down => {}
+        () = tokio::time::sleep(UPSTREAM_DRAIN_LIMIT) => {}
+        () = wait_cancelled(&mut cancel) => {}
     }
 }
 
-/// A connection to a port-forward's socket, within [`CONNECT_LIMIT`],
-/// accepted by a process of `user` (this process's): one of another user's
-/// is closed at once, nothing written on it.
 #[cfg(unix)]
 async fn connect_plain(socket: &Path, user: u32) -> io::Result<tokio::net::UnixStream> {
     let connect = tokio::net::UnixStream::connect(socket);
@@ -349,10 +900,9 @@ async fn connect_plain(socket: &Path, user: u32) -> io::Result<tokio::net::UnixS
     Ok(stream)
 }
 
-/// This process's user.
 #[cfg(unix)]
 fn this_user() -> u32 {
-    super::ssh::this_user()
+    ssh_this_user()
 }
 
 #[cfg(not(unix))]
@@ -360,7 +910,6 @@ fn this_user() -> u32 {
     0
 }
 
-/// A port-forward's socket is a Unix-domain one.
 #[cfg(not(unix))]
 async fn connect_plain(_socket: &Path, _user: u32) -> io::Result<TcpStream> {
     Err(io::Error::new(
@@ -380,8 +929,6 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(30);
 
-    /// A stand-in for a forward's socket, in a private scratch folder: it
-    /// accepts one connection and gives back all that came on it.
     fn stand_in() -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<Vec<u8>>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("forward");
@@ -395,14 +942,12 @@ mod tests {
         (dir, socket, received)
     }
 
-    /// What a relay for `user` does with a request carried to the stand-in,
-    /// the client's side then ended: what came back to the client, and what
-    /// the stand-in received.
     async fn through_a_relay_for(user: u32) -> (Vec<u8>, Vec<u8>) {
         let (_dir, socket, received) = stand_in();
         let relay = Relay::start_for(RelayLimits::default(), user)
             .await
             .unwrap();
+        relay.set_token(Some("s3cr3t-t0ken".into()));
         relay.set_upstream(Some(Upstream::Plain { socket }));
         let mut local = TcpStream::connect((Ipv4Addr::LOCALHOST, relay.port()))
             .await
@@ -423,9 +968,6 @@ mod tests {
         (back, received)
     }
 
-    /// A forward's socket accepted by a process of another user is not
-    /// this forward's `ssh`: the relay closes the client's connection and
-    /// writes nothing on the socket, the request and its token included.
     #[tokio::test]
     async fn a_socket_answered_by_another_user_is_sent_nothing() {
         let (back, received) = through_a_relay_for(this_user().wrapping_add(1)).await;
@@ -435,7 +977,6 @@ mod tests {
             "{} bytes reached the socket",
             received.len()
         );
-        // The same socket accepted by this user's own process is carried.
         let (_, received) = through_a_relay_for(this_user()).await;
         assert!(
             received.starts_with(b"GET /v1/health"),

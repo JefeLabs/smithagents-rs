@@ -81,11 +81,16 @@ fn short(answer: &Result<(Vec<u8>, String), ClientError>) -> String {
 }
 
 fn is_too_large(answer: &Result<(Vec<u8>, String), ClientError>) -> bool {
-    matches!(answer, Err(ClientError::Api { code, .. }) if code == "icon_too_large")
+    matches!(
+        answer,
+        Err(ClientError::ResponseTooLarge {
+            limit_bytes: MAX_ICON_BYTES
+        })
+    )
 }
 
 fn is_timeout(answer: &Result<(Vec<u8>, String), ClientError>) -> bool {
-    matches!(answer, Err(ClientError::Http(e)) if e.is_timeout())
+    matches!(answer, Err(ClientError::Timeout))
 }
 
 #[tokio::test]

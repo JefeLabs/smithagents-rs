@@ -125,7 +125,7 @@ pub async fn an_agent_answers(client: &Client, folder: &Path, fake: &FakeRemote)
         .unwrap();
     client.send_message(agent.id, "hi").await.unwrap();
     let ended = tokio::time::timeout(READY_PATIENCE, async {
-        while let Some(event) = events.next().await {
+        while let Some(Ok(event)) = events.next().await {
             if let EventKind::AgentUpdated(a) = event.kind {
                 if a.id == agent.id && matches!(a.state, AgentState::Done | AgentState::Dead) {
                     return a.state;

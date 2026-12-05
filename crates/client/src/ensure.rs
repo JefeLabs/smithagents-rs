@@ -1,37 +1,53 @@
 //! Find-or-start: connect to the daemon named by the lockfile, or start one.
 //!
 //! The daemon's instance lock (`run/daemon.lock`, which only the daemon ever
-//! touches) decides which process runs: starting a daemon is always safe,
-//! because a second one for the same home exits with code 3 before doing
-//! anything. So `ensure_daemon` starts one whenever the lockfile does not lead
-//! to a healthy daemon, and then waits for whichever daemon won to publish a
-//! healthy lockfile.
+//! locks exclusively) decides whether a daemon is live for this home: starting
+//! a daemon is always safe, because a second one for the same home exits with
+//! code 3 before doing anything. Before reading or trusting `run/daemon.json`,
+//! `ensure_daemon` probes `run/daemon.lock` (non-blocking exclusive lock
+//! attempt without creating the file), checks PID ownership/liveness, and
+//! verifies identity via `GET /v1/identify?nonce=<32-hex>` before ever sending
+//! `Authorization: Bearer <token>`.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, DaemonVersion};
+use hmac::{Hmac, Mac};
+use rand::rngs::SysRng;
+use rand::TryRng;
+use sha2::Sha256;
+use smithagents_core::daemon::{
+    lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, IdentifyResponse,
+};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
-use crate::api::Client;
+use crate::api::{at_most_bytes, Client};
 
 /// Lockfile polling interval while a daemon starts.
 const POLL: Duration = Duration::from_millis(50);
 /// How long one find-or-start waits for a healthy daemon, however many
 /// starts it takes (see [`Started::Retry`]).
 const START_DEADLINE: Duration = Duration::from_secs(5);
-/// A health check slower than this counts as no answer.
+/// A health or identity probe slower than this counts as no answer.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 /// After losing the instance lock, how long to wait for the winner's lockfile
 /// before starting over.
 const LOSER_SETTLE: Duration = Duration::from_secs(1);
 /// `smithagentsd` exit code when another daemon holds the instance lock.
 const EXIT_ALREADY_RUNNING: i32 = 3;
+/// Local `daemon.log` rotation threshold (10 MiB, matching remote `START_SCRIPT`).
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum size of a `/v1/identify` response body.
+const MAX_IDENTIFY_BYTES: usize = 64 * 1024;
+/// Random bytes for `/v1/identify?nonce=<32-hex>`.
+const NONCE_BYTES: usize = 16;
+
 /// What [`EnsureError::VersionMismatch`] names as the running version when
 /// the daemon's health says a version that is not one
 /// ([`DaemonVersion::is_version`]): it has a space, so no daemon's version
@@ -115,30 +131,6 @@ pub async fn ensure_daemon(
 }
 
 /// Returns a client for the daemon of `home`, starting one if none is running.
-///
-/// - A lockfile whose daemon answers with the lockfile's pid: its client, or
-///   [`EnsureError::VersionMismatch`] when it runs another version, or
-///   [`EnsureError::ProtocolMismatch`] when it is of this version but speaks
-///   another wire protocol.
-/// - A lockfile whose pid is dead is stale: it is deleted and its port is
-///   never sent the token. One whose pid is alive but whose port does not
-///   answer, or answers with another pid, is kept but not trusted (the pid may
-///   be a daemon that is shutting down, or a reused pid); the started daemon
-///   replaces it if it wins.
-/// - Start: `daemon_bin --home <home> <options.args>` in its own process group,
-///   stdin null, stdout and stderr appended to `<home>/run/daemon.log`. The
-///   lockfile is then polled every 50 ms until it names a daemon that
-///   answers. Concurrent callers all end up on the daemon that won the
-///   instance lock: the others exit with code 3 and their callers keep
-///   polling. When a loser exits and no lockfile appears within a second (the
-///   winner is shutting down, or still starting), the find-or-start is done
-///   again.
-/// - One deadline covers the whole call: 5 s after it began, whatever it is
-///   then waiting for, it gives up with [`EnsureError::StartTimeout`]. A
-///   daemon it started is left to finish starting, so a later call finds it.
-///
-/// The started daemon is never waited on after this returns and is not killed
-/// when the returned client or this future is dropped.
 pub async fn ensure_daemon_with(
     home: &Path,
     daemon_bin: &Path,
@@ -147,12 +139,23 @@ pub async fn ensure_daemon_with(
 ) -> Result<Client, EnsureError> {
     let deadline = Instant::now() + START_DEADLINE;
     let log = log_path(home);
+    let http = Client::build_http(Duration::from_secs(5));
     loop {
-        if let Some(client) = connect_existing(home, expected_version).await? {
+        if let Some(client) = connect_existing(home, expected_version, &http).await? {
             return Ok(client);
         }
-        let child = spawn_daemon(home, daemon_bin, options, &log)?;
-        match wait_until_ready(home, expected_version, child, daemon_bin, &log, deadline).await? {
+        let child = spawn_daemon(home, daemon_bin, options, &log).await?;
+        match wait_until_ready(
+            home,
+            expected_version,
+            child,
+            daemon_bin,
+            &log,
+            deadline,
+            &http,
+        )
+        .await?
+        {
             Started::Ready(client) => return Ok(client),
             Started::Retry if Instant::now() < deadline => {}
             Started::Retry => return Err(EnsureError::StartTimeout { log }),
@@ -160,23 +163,67 @@ pub async fn ensure_daemon_with(
     }
 }
 
-/// The daemon the lockfile names, if it answers. A lockfile whose pid is dead
-/// is stale: it is deleted, and its port is never contacted.
-async fn connect_existing(home: &Path, expected: &str) -> Result<Option<Client>, EnsureError> {
-    let Some(info) = lockfile(home)? else {
-        return Ok(None);
-    };
-    if !pid_alive(info.pid) {
-        remove_stale_lockfile(home, &info);
-        return Ok(None);
-    }
-    connect(&info, expected).await
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockProbe {
+    /// `daemon.lock` is absent or unlocked: no live daemon holds this home.
+    Free,
+    /// `daemon.lock` is held exclusively (`WouldBlock`): a live daemon owns this home.
+    Held,
 }
 
-/// The lockfile, or `None` when it is absent or unreadable as JSON (the daemon
-/// writes it atomically, so a corrupt one is garbage a new daemon overwrites).
-fn lockfile(home: &Path) -> Result<Option<DaemonInfo>, EnsureError> {
-    match read_lockfile(home) {
+fn instance_lock_path(home: &Path) -> PathBuf {
+    lockfile_path(home).with_file_name("daemon.lock")
+}
+
+/// Non-blocking probe of `<home>/run/daemon.lock` (opened without `O_CREAT`).
+fn probe_instance_lock_sync(home: &Path) -> Result<LockProbe, EnsureError> {
+    let path = instance_lock_path(home);
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LockProbe::Free),
+        Err(e) => return Err(io_error("could not probe", &path)(e)),
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(LockProbe::Free),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(LockProbe::Held)
+        }
+        Err(e) => Err(io_error("could not probe", &path)(e)),
+    }
+}
+
+async fn probe_instance_lock(home: &Path) -> Result<LockProbe, EnsureError> {
+    let home_owned = home.to_owned();
+    let lock_path = instance_lock_path(home);
+    tokio::task::spawn_blocking(move || probe_instance_lock_sync(&home_owned))
+        .await
+        .map_err(|e| io_error("could not probe", &lock_path)(io::Error::other(e)))?
+}
+
+/// The daemon the lockfile names, if `daemon.lock` is held and it passes
+/// process + challenge identity checks.
+async fn connect_existing(
+    home: &Path,
+    expected: &str,
+    http: &reqwest::Client,
+) -> Result<Option<Client>, EnsureError> {
+    if probe_instance_lock(home).await? == LockProbe::Free {
+        return Ok(None);
+    }
+    let Some(info) = lockfile_async(home).await? else {
+        return Ok(None);
+    };
+    connect(&info, expected, http).await
+}
+
+/// Reads the lockfile on a blocking thread; `None` when absent or unparseable JSON.
+async fn lockfile_async(home: &Path) -> Result<Option<DaemonInfo>, EnsureError> {
+    let home_owned = home.to_owned();
+    let path = lockfile_path(home);
+    let res = tokio::task::spawn_blocking(move || read_lockfile(&home_owned))
+        .await
+        .map_err(|e| io_error("could not read", &path)(io::Error::other(e)))?;
+    match res {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             tracing::debug!("ignoring an unparseable lockfile: {e}");
             Ok(None)
@@ -185,24 +232,21 @@ fn lockfile(home: &Path) -> Result<Option<DaemonInfo>, EnsureError> {
     }
 }
 
-/// A client for `info` if its daemon answers in time; an error if it answers
-/// with another version or another wire protocol.
-///
-/// The health request carries the token, so it is only sent while the
-/// lockfile's pid is alive: once that daemon is gone, any local process may
-/// hold its port. An answer from another pid is not the daemon that wrote the
-/// lockfile and is not trusted. (This narrows, but does not close, the window
-/// in which an impostor on a live daemon's port sees the token; a challenge
-/// on the health check would close it.)
-async fn connect(info: &DaemonInfo, expected: &str) -> Result<Option<Client>, EnsureError> {
-    if !pid_alive(info.pid) {
+/// Verifies process liveness, identity challenge (`/v1/identify`), and `/v1/health`.
+async fn connect(
+    info: &DaemonInfo,
+    expected: &str,
+    http: &reqwest::Client,
+) -> Result<Option<Client>, EnsureError> {
+    if !daemon_process_alive(info.pid).await {
         return Ok(None);
     }
-    let client = Client::new(info);
+    if !verify_identity(info, http).await {
+        return Ok(None);
+    }
+    let client = Client::with_http(info, http.clone());
     match client.health_within(HEALTH_TIMEOUT).await {
         Ok(health) if health.pid != info.pid => {
-            // Debug, not warn: it repeats on every poll until a new daemon
-            // replaces the lockfile.
             tracing::debug!(
                 lockfile_pid = info.pid,
                 answering_pid = health.pid,
@@ -211,7 +255,6 @@ async fn connect(info: &DaemonInfo, expected: &str) -> Result<Option<Client>, En
             );
             Ok(None)
         }
-        // Nothing of a version that is not one is shown or logged.
         Ok(health) if !DaemonVersion::is_version(&health.version) => {
             Err(EnsureError::VersionMismatch {
                 running: UNKNOWN_VERSION.to_owned(),
@@ -241,64 +284,165 @@ async fn connect(info: &DaemonInfo, expected: &str) -> Result<Option<Client>, En
     }
 }
 
-/// Deletes the lockfile if it still holds `stale`, so a lockfile written
-/// meanwhile by a newly started daemon is kept. (The gap between this check
-/// and the unlink is the one window in which a fresh lockfile could be lost;
-/// its daemon then stays unreachable and the next attempts report
-/// `StartTimeout` rather than start a second daemon.) Only `run/daemon.json`
-/// is ever deleted; the instance lock file is the daemon's alone.
-fn remove_stale_lockfile(home: &Path, stale: &DaemonInfo) {
-    match lockfile(home) {
-        Ok(Some(current)) if current == *stale => {}
-        _ => return,
+/// Queries `GET /v1/identify?nonce=<32-hex>` without sending any token and
+/// verifies `pid` + `HMAC-SHA256(token, nonce)` before `/v1/health` ever sends
+/// `Authorization: Bearer`.
+async fn verify_identity(info: &DaemonInfo, http: &reqwest::Client) -> bool {
+    let mut nonce_bytes = [0u8; NONCE_BYTES];
+    if let Err(e) = SysRng.try_fill_bytes(&mut nonce_bytes) {
+        tracing::debug!("could not generate identify nonce: {e}");
+        return false;
     }
-    match fs::remove_file(lockfile_path(home)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            // Not fatal: the started daemon overwrites it.
-            tracing::warn!("could not remove the stale lockfile: {e}");
-        }
-        _ => tracing::debug!(pid = stale.pid, "removed a stale lockfile"),
+    let mut nonce = String::with_capacity(NONCE_BYTES * 2);
+    for b in nonce_bytes {
+        let _ = write!(nonce, "{b:02x}");
     }
+    let url = format!("http://127.0.0.1:{}/v1/identify?nonce={nonce}", info.port);
+    let response =
+        match tokio::time::timeout(HEALTH_TIMEOUT, http.get(url).timeout(HEALTH_TIMEOUT).send())
+            .await
+        {
+            Ok(Ok(resp)) if resp.status().is_success() => resp,
+            Ok(Ok(resp)) => {
+                tracing::debug!(
+                    pid = info.pid,
+                    port = info.port,
+                    status = resp.status().as_u16(),
+                    "identify probe refused"
+                );
+                return false;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    pid = info.pid,
+                    port = info.port,
+                    "identify probe failed: {e}"
+                );
+                return false;
+            }
+            Err(_) => {
+                tracing::debug!(pid = info.pid, port = info.port, "identify probe timed out");
+                return false;
+            }
+        };
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_IDENTIFY_BYTES as u64)
+    {
+        return false;
+    }
+    let body = match tokio::time::timeout(
+        HEALTH_TIMEOUT,
+        at_most_bytes(MAX_IDENTIFY_BYTES, response.bytes_stream()),
+    )
+    .await
+    {
+        Ok(Ok(Some(bytes))) => bytes,
+        _ => return false,
+    };
+    let ident: IdentifyResponse = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if ident.pid != info.pid {
+        tracing::debug!(
+            lockfile_pid = info.pid,
+            answering_pid = ident.pid,
+            "identify returned another pid"
+        );
+        return false;
+    }
+    let Some(tag_bytes) = decode_hex_32(&ident.hmac) else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(info.token.expose().as_bytes()) else {
+        return false;
+    };
+    mac.update(nonce.as_bytes());
+    mac.verify_slice(&tag_bytes).is_ok()
 }
 
-/// Whether a process with this pid exists, via `kill(pid, 0)`. Only a
-/// definite "no such process" counts as dead, so a lockfile is never deleted
-/// on a guess.
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let byte_hex = hex.get(i * 2..i * 2 + 2)?;
+        *slot = u8::from_str_radix(byte_hex, 16).ok()?;
+    }
+    Some(out)
+}
+
+async fn daemon_process_alive(pid: u32) -> bool {
+    tokio::task::spawn_blocking(move || pid_alive(pid) && platform_process_matches(pid))
+        .await
+        .unwrap_or(false)
+}
+
+/// Whether a process with this pid exists and belongs to the current user
+/// (`kill(pid, 0) == Ok(())`). `EPERM` means another user's process, which is
+/// never our daemon (`false`).
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    use rustix::io::Errno;
+pub fn pid_alive(pid: u32) -> bool {
     use rustix::process::{test_kill_process, Pid};
 
     // 0 or beyond pid_t is not a pid any daemon could have had.
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
     };
-    // EPERM means it exists but belongs to someone else.
-    !matches!(test_kill_process(pid), Err(Errno::SRCH))
+    check_kill_result(test_kill_process(pid))
 }
 
-/// Without a way to ask, assume the process exists: never delete the lockfile.
+#[cfg(unix)]
+fn check_kill_result(result: Result<(), rustix::io::Errno>) -> bool {
+    result.is_ok()
+}
+
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
+pub fn pid_alive(_pid: u32) -> bool {
     true
+}
+
+#[cfg(target_os = "linux")]
+fn platform_process_matches(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    let Ok(stat) = fs::read_to_string(&stat_path) else {
+        return false;
+    };
+    if parse_proc_stat_state(&stat) == Some('Z') {
+        return false;
+    }
+    let comm_path = format!("/proc/{pid}/comm");
+    let Ok(comm) = fs::read_to_string(&comm_path) else {
+        return false;
+    };
+    comm.trim_end_matches(['\n', '\r']) == "smithagentsd"
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_process_matches(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let rparen = stat.rfind(')')?;
+    stat[rparen + 1..].trim_start().chars().next()
 }
 
 fn log_path(home: &Path) -> PathBuf {
     lockfile_path(home).with_file_name("daemon.log")
 }
 
-/// Starts the daemon detached: its own process group (a terminal's ctrl-c to
-/// the caller's group does not reach it), stdin null, output to the log.
-///
-/// The returned `Child` does not kill the daemon when dropped, and tokio reaps
-/// it in the background once it exits, so no zombie is left behind.
-fn spawn_daemon(
+/// Starts the daemon detached: its own process group, stdin null, output to the log.
+async fn spawn_daemon(
     home: &Path,
     daemon_bin: &Path,
     options: &SpawnOptions,
     log: &Path,
 ) -> Result<Child, EnsureError> {
-    let out = open_log(log)?;
+    let out = open_log_async(log).await?;
     let err = out.try_clone().map_err(io_error("could not open", log))?;
     let mut cmd = Command::new(daemon_bin);
     cmd.arg("--home")
@@ -314,11 +458,23 @@ fn spawn_daemon(
     cmd.spawn().map_err(io_error("could not start", daemon_bin))
 }
 
-/// Opens the log for appending (0600), creating the home and `run/` (both
-/// 0700) if needed. The daemon tightens existing ones itself.
+async fn open_log_async(log: &Path) -> Result<File, EnsureError> {
+    let log_owned = log.to_owned();
+    tokio::task::spawn_blocking(move || open_log(&log_owned))
+        .await
+        .map_err(|e| io_error("could not open", log)(io::Error::other(e)))?
+}
+
+/// Opens the log for appending (0600), rotating `daemon.log` -> `daemon.log.1`
+/// when it exceeds 10 MiB, and creating the home and `run/` (both 0700) if needed.
 fn open_log(log: &Path) -> Result<File, EnsureError> {
     const CREATE: &str = "could not create";
-    let run = log.parent().expect("the log lives in run/");
+    let Some(run) = log.parent() else {
+        return Err(io_error("could not open", log)(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log path has no parent",
+        )));
+    };
     if let Some(home) = run.parent() {
         if let Some(parent) = home.parent() {
             fs::create_dir_all(parent).map_err(io_error(CREATE, parent))?;
@@ -326,6 +482,18 @@ fn open_log(log: &Path) -> Result<File, EnsureError> {
         create_private_dir(home).map_err(io_error(CREATE, home))?;
     }
     create_private_dir(run).map_err(io_error(CREATE, run))?;
+
+    if let Ok(meta) = fs::metadata(log) {
+        if meta.len() > MAX_LOG_BYTES {
+            let rotated = log.with_file_name("daemon.log.1");
+            match fs::rename(log, &rotated) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error("could not rotate", log)(e)),
+            }
+        }
+    }
+
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -346,15 +514,11 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 enum Started {
     Ready(Client),
-    /// The started daemon lost the instance lock to a daemon that has no
-    /// lockfile and published none since: it is shutting down, or still
-    /// starting. Starting over finds the lock free once it is gone, or the
-    /// lockfile once it is written; the caller does so until its deadline.
     Retry,
 }
 
-/// Polls the lockfile until it names a daemon that answers, until `child`
-/// fails, or until `deadline` (that of the whole find-or-start).
+/// Polls the lockfile until `daemon.lock` is held and the daemon answers,
+/// until `child` fails, or until `deadline`.
 async fn wait_until_ready(
     home: &Path,
     expected: &str,
@@ -362,13 +526,19 @@ async fn wait_until_ready(
     daemon_bin: &Path,
     log: &Path,
     deadline: Instant,
+    http: &reqwest::Client,
 ) -> Result<Started, EnsureError> {
     let mut lost = false;
     let mut absent_since: Option<Instant> = None;
     loop {
-        let current = lockfile(home)?;
+        let held = probe_instance_lock(home).await? == LockProbe::Held;
+        let current = if held {
+            lockfile_async(home).await?
+        } else {
+            None
+        };
         if let Some(info) = &current {
-            if let Some(client) = connect(info, expected).await? {
+            if let Some(client) = connect(info, expected, http).await? {
                 return Ok(Started::Ready(client));
             }
         }
@@ -384,7 +554,6 @@ async fn wait_until_ready(
                         log: log.to_owned(),
                     });
                 }
-                // Another daemon holds the instance lock: wait for its lockfile.
                 lost = true;
             }
         }
@@ -412,8 +581,6 @@ mod tests {
 
     #[test]
     fn a_folder_that_cannot_be_created_is_named() {
-        // A file where the home's parent belongs, so nothing below it can be
-        // made, whoever runs the test.
         let tmp = tempfile::tempdir().unwrap();
         let blocked = tmp.path().join("a-file");
         fs::write(&blocked, b"").unwrap();
@@ -430,5 +597,24 @@ mod tests {
             text.starts_with(&format!("could not create {}: ", blocked.display())),
             "{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eperm_on_kill_zero_is_not_alive() {
+        use rustix::io::Errno;
+        assert!(check_kill_result(Ok(())));
+        assert!(!check_kill_result(Err(Errno::PERM)));
+        assert!(!check_kill_result(Err(Errno::SRCH)));
+    }
+
+    #[test]
+    fn proc_stat_state_handles_spaces_and_parens_in_comm() {
+        assert_eq!(
+            parse_proc_stat_state("1234 (weird (comm) name) S 1 2 3"),
+            Some('S')
+        );
+        assert_eq!(parse_proc_stat_state("1234 (smithagentsd) Z 1"), Some('Z'));
+        assert_eq!(parse_proc_stat_state("malformed"), None);
     }
 }

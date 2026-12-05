@@ -298,7 +298,8 @@ impl Daemon {
         while all.last().map_or(0, |e| e.seq) < latest {
             let event = within("the next event", stream.next())
                 .await
-                .expect("the event stream stays open");
+                .expect("the event stream stays open")
+                .expect("unexpected event stream error");
             all.push(event);
         }
         for event in &all {
@@ -414,10 +415,12 @@ async fn a_client_reads_checks_sets_and_removes_a_pointer_and_the_daemon_logs_no
     // An id or a key names no other route: unencoded, `a/b` and `a?b` would.
     for odd in ["a/b", "..", ".", "a?b", ""] {
         let not_found = |what: &str, err: ClientError| {
-            assert!(
-                matches!(&err, ClientError::Api { status: 404, .. }),
-                "{what} {odd:?}: {err:?}"
-            );
+            let expected = if matches!(odd, "" | "." | "..") {
+                matches!(&err, ClientError::InvalidPathSegment)
+            } else {
+                matches!(&err, ClientError::Api { status: 404, .. })
+            };
+            assert!(expected, "{what} {odd:?}: {err:?}");
         };
         let err = client.remove_plugin_secret(odd, "token").await.unwrap_err();
         not_found("remove of plugin", err);
@@ -534,7 +537,7 @@ async fn a_client_sets_checks_and_removes_an_agent_variable() {
     for odd in ["..", ".", ""] {
         let err = client.remove_agent_variable(odd).await.unwrap_err();
         assert!(
-            matches!(&err, ClientError::Api { status: 404, .. }),
+            matches!(&err, ClientError::InvalidPathSegment),
             "{odd:?}: {err:?}"
         );
         let err = client
@@ -542,7 +545,7 @@ async fn a_client_sets_checks_and_removes_an_agent_variable() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, ClientError::Api { status: 404, .. }),
+            matches!(&err, ClientError::InvalidPathSegment),
             "{odd:?}: {err:?}"
         );
     }
