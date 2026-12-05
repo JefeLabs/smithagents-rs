@@ -1108,18 +1108,34 @@ fn a_workspace_prints_its_id_and_never_its_name() {
 
 #[test]
 fn a_list_prints_counts_ids_and_kinds_never_what_the_file_held() {
+    // A named runtime on another machine, whose destination is a marker.
+    let far = ssh(json!({"id": R2, "name": "printed ssh name",
+                         "destination": "printed-user@printed-host.example"}));
     let mut value = file(vec![
         local(),
         json!({"id": A, "name": "printed workspace name", "printed_entry_key": "printed entry value",
           "runtime": {"kind": "local", "printed_runtime_key": "printed runtime value"},
           "more_runtimes": [{"id": R1, "kind": "printed-kind", "name": "printed kept name",
-                             "printed_kept_key": "printed kept value"}]}),
+                             "printed_kept_key": "printed kept value"}, far]}),
     ]);
     value["printed_file_key"] = json!("printed file value");
     let list = load(value);
+    let studio = WorkspaceId::parse(A).unwrap_or_else(|| panic!("A is a Workspace id"));
+    let far = RuntimeId::parse(R2).unwrap_or_else(|| panic!("R2 is a runtime id"));
+    let read = list
+        .workspace(&studio)
+        .and_then(|workspace| workspace.find(&far))
+        .map(|runtime| &runtime.place);
+    assert!(
+        matches!(read, Some(Place::Ssh(_))),
+        "a runtime this version uses: {read:?}"
+    );
     for printed in [format!("{list:?}"), format!("{list:#?}")] {
         assert!(!printed.contains("printed"), "{printed}");
-        assert!(printed.contains(A) && printed.contains(R1), "{printed}");
+        assert!(
+            printed.contains(A) && printed.contains(R1) && printed.contains(R2),
+            "{printed}"
+        );
         assert!(printed.contains("NewerKind"), "{printed}");
     }
 
