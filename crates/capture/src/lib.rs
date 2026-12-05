@@ -18,13 +18,14 @@ pub struct Frame {
     pub height: f32,
 }
 
-/// The window to capture: the process that owns it, its frame, and its
-/// backing scale (pixels per point).
+/// The window to capture: the process that owns it, its frame, its
+/// backing scale (pixels per point), and its native window id when known.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowTarget {
     pub pid: u32,
     pub frame: Frame,
     pub scale: f32,
+    pub window_id: Option<u32>,
 }
 
 /// A captured picture: 4 bytes (RGBA) per pixel, rows top to bottom.
@@ -65,6 +66,7 @@ pub const WRONG_SIZE_CAPTURE: &str = "the capture has the wrong size";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
     pub pid: u32,
+    pub window_id: Option<u32>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -72,14 +74,47 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
-/// Index of the window to capture: same pid, not minimized, width and height each within
-/// SIZE_TOLERANCE_POINTS of the target's frame. Among those, the smallest |dw| + |dh| wins,
-/// then the one nearest the target's origin, then the earliest.
+/// Safely extracts a native window identifier from a [`HasWindowHandle`] when
+/// the platform handle exposes one without `unsafe` FFI (`Xlib`, `Xcb`, `Win32`).
+/// Returns `None` on macOS AppKit and Wayland.
+pub fn window_id_from_handle(handle: &dyn raw_window_handle::HasWindowHandle) -> Option<u32> {
+    let raw = handle.window_handle().ok()?.as_raw();
+    window_id_from_raw(raw)
+}
+
+/// Pure extraction from a [`raw_window_handle::RawWindowHandle`].
+pub fn window_id_from_raw(raw: raw_window_handle::RawWindowHandle) -> Option<u32> {
+    match raw {
+        raw_window_handle::RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        raw_window_handle::RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        raw_window_handle::RawWindowHandle::Win32(h) => u32::try_from(h.hwnd.get()).ok(),
+        _ => None,
+    }
+}
+
+/// Index of the window to capture: same pid, not minimized. When `target.window_id`
+/// is `Some(id)`, matches `window.window_id == Some(id)` first; when `target.window_id`
+/// is `None` (headless tests, Wayland, or macOS AppKit), matches width and height
+/// each within `SIZE_TOLERANCE_POINTS` of the target's frame. Among those, the
+/// smallest |dw| + |dh| wins, then the one nearest the target's origin, then the
+/// earliest.
 ///
 /// The position only orders windows that already match; it never excludes one: GPUI's
 /// origin on macOS is relative to the window's own screen, so on a second display it
 /// disagrees with the system's window list.
 pub fn pick_window(windows: &[WindowInfo], target: &WindowTarget) -> Option<usize> {
+    if let Some(target_id) = target.window_id {
+        if let Some(index) = windows.iter().position(|window| {
+            window.pid == target.pid && !window.minimized && window.window_id == Some(target_id)
+        }) {
+            return Some(index);
+        }
+        if windows.iter().any(|window| {
+            window.pid == target.pid && !window.minimized && window.window_id.is_some()
+        }) {
+            return None;
+        }
+    }
     windows
         .iter()
         .enumerate()
