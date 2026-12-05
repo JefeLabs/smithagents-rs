@@ -808,6 +808,10 @@ impl PluginManager {
             action_ids.push(id);
             prepared.push(prep);
         }
+        let commands = match (cfg.commands.mise_home(), &cfg.home) {
+            (None, Some(home)) => cfg.commands.with_mise_home(home.clone()),
+            _ => cfg.commands,
+        };
         let actions = actions::ActionsState::new(action_ids.iter(), cfg.home);
         let (active, _) = watch::channel(0);
         let mut built_extra = None;
@@ -834,7 +838,7 @@ impl PluginManager {
                 max_concurrent_per_plugin: cfg.max_concurrent_per_plugin.max(1),
                 wake: Arc::new(Notify::new()),
                 active,
-                commands: cfg.commands,
+                commands,
                 installing: AtomicBool::new(false),
                 next_token: AtomicU64::new(1),
                 stopping: AtomicBool::new(false),

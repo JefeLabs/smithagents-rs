@@ -730,7 +730,8 @@ async fn more_than_64_kib_of_output_is_refused() {
         .secret("gh", &["auth".into(), "token".into()])
         .await
         .unwrap_err();
-    assert_eq!(err, CommandRunError::TooMuchOutput);
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 64 * 1024 });
+    assert_eq!(err.to_string(), "the command printed more than 64 KiB");
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Exactly 64 KiB is fine.
@@ -967,7 +968,7 @@ async fn run_errors_carry_no_output() {
         .run("big", run_in(&[], work.path(), &[]))
         .await
         .unwrap_err();
-    assert_eq!(err, CommandRunError::TooMuchOutput);
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 64 * 1024 });
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Too slow.
@@ -1157,7 +1158,7 @@ async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
     );
     assert_eq!(
         line(secret_from_argv(&sh("head -c 70000 /dev/zero | tr '\\0' x")).await),
-        Err(CommandRunError::TooMuchOutput)
+        Err(CommandRunError::TooMuchOutput { limit: 64 * 1024 })
     );
     assert_eq!(
         line(secret_from_argv(&["/nonexistent/smithagents-no-such-program".into()]).await),
@@ -1612,11 +1613,11 @@ async fn a_provider_s_answer_is_one_line_or_why_not() {
         ),
         (
             "head -c 65536 /dev/zero | tr '\\0' x; echo",
-            "Err(TooMuchOutput)".into(),
+            "Err(TooMuchOutput { limit: 65536 })".into(),
         ),
         (
             "head -c 70000 /dev/zero | tr '\\0' x",
-            "Err(TooMuchOutput)".into(),
+            "Err(TooMuchOutput { limit: 65536 })".into(),
         ),
         // A failure is its exit status, and nothing it printed.
         (
@@ -1712,7 +1713,7 @@ async fn a_provider_s_command_that_prints_without_end_is_stopped_at_64_kib() {
     let answer = provider(&finder(&commands), "vault", work.path()).await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, "Err(TooMuchOutput)");
+    assert_eq!(answer, "Err(TooMuchOutput { limit: 65536 })");
     until_gone(&pids);
 }
 
@@ -2127,10 +2128,9 @@ async fn run_action_keeps_the_output_and_the_exit_status() {
     // 256 KiB exactly is kept; one byte more is too much.
     let out = run_work(&f, work.path(), "exact", &[]).await.unwrap();
     assert_eq!((out.status, out.stdout.len()), (Some(0), 256 * 1024));
-    assert_eq!(
-        run_work(&f, work.path(), "over", &[]).await,
-        Err(CommandRunError::TooMuchOutput)
-    );
+    let err = run_work(&f, work.path(), "over", &[]).await.unwrap_err();
+    assert_eq!(err, CommandRunError::TooMuchOutput { limit: 256 * 1024 });
+    assert_eq!(err.to_string(), "the command printed more than 256 KiB");
 
     // Ended by a signal: no exit code.
     let out = run_work(&f, work.path(), "signal", &[]).await.unwrap();
@@ -2183,7 +2183,10 @@ async fn an_action_s_command_that_prints_without_end_is_stopped_at_256_kib() {
         .await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    assert_eq!(
+        answer,
+        Err(CommandRunError::TooMuchOutput { limit: 256 * 1024 })
+    );
     until_gone(&pids);
 }
 
@@ -2250,7 +2253,14 @@ async fn run_page_keeps_five_mebibytes_and_the_exit_status() {
 
     let out = run("exact").await.unwrap();
     assert_eq!((out.status, out.stdout.len()), (Some(0), MAX_PAGE_BYTES));
-    assert_eq!(run("over").await, Err(CommandRunError::TooMuchOutput));
+    let err = run("over").await.unwrap_err();
+    assert_eq!(
+        err,
+        CommandRunError::TooMuchOutput {
+            limit: MAX_PAGE_BYTES as u64
+        }
+    );
+    assert_eq!(err.to_string(), "the command printed more than 5 MiB");
     let out = run("refuse").await.unwrap();
     assert_eq!(out.status, Some(2));
 }
@@ -2269,7 +2279,12 @@ async fn a_page_command_that_prints_without_end_is_stopped_at_the_bound_and_kill
         .await;
     let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
     let _stop = StopOnFailure(pids.clone());
-    assert_eq!(answer, Err(CommandRunError::TooMuchOutput));
+    assert_eq!(
+        answer,
+        Err(CommandRunError::TooMuchOutput {
+            limit: MAX_PAGE_BYTES as u64
+        })
+    );
     until_gone(&pids);
 }
 
@@ -4278,5 +4293,101 @@ fn trust_checks_enforce_ancestors_symlink_targets_and_sticky_tmp() {
     assert_eq!(
         CommandFinder::new(vec![leaf_in_tmp]).find("definitely_not_trusted_leaf"),
         None
+    );
+}
+
+#[tokio::test]
+async fn private_mise_home_isolates_config_and_searches_private_shims_first() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let smith_home = root.path().join("smith-home");
+    let user_shims = root.path().join("user-home/.local/share/mise/shims");
+    let tools_bin = root.path().join("bin");
+    fs::create_dir_all(&user_shims).unwrap();
+    fs::create_dir_all(&tools_bin).unwrap();
+    let user_gh = script(&user_shims, "gh", "echo user-gh");
+
+    let env_dump = root.path().join("mise-use.env");
+    fake_mise(
+        &tools_bin,
+        &format!(
+            "env > '{}'\n\
+             mkdir -p \"$MISE_DATA_DIR/shims\"\n\
+             printf '#!/bin/sh\\necho gh version 2.41.0\\n' > \"$MISE_DATA_DIR/shims/gh\"\n\
+             chmod 0755 \"$MISE_DATA_DIR/shims/gh\"",
+            env_dump.display()
+        ),
+    );
+
+    let f = CommandFinder::new(vec![tools_bin.clone(), user_shims.clone()])
+        .with_mise_home(smith_home.clone());
+    assert_eq!(f.find("gh"), Some(user_gh));
+
+    let state = f
+        .install(&decl("gh", Some("2.40.0"), &[("mise", "gh")]))
+        .await
+        .unwrap();
+    let expected_shims = smith_home.join("mise/data/shims");
+    assert_eq!(
+        state,
+        CommandState::Ready {
+            path: expected_shims.join("gh"),
+            version: Some(semver::Version::new(2, 41, 0)),
+        }
+    );
+    assert_eq!(f.find("gh"), Some(expected_shims.join("gh")));
+
+    // Verify 0700 isolated directory permissions and MISE_* env vars.
+    let mise_root = smith_home.join("mise");
+    assert_eq!(
+        fs::metadata(&mise_root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for sub in ["data", "config", "cache", "state"] {
+        assert_eq!(
+            fs::metadata(mise_root.join(sub))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "{sub}"
+        );
+    }
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(dumped.contains(&format!("MISE_DATA_DIR={}/data\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_CONFIG_DIR={}/config\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_CACHE_DIR={}/cache\n", mise_root.display())));
+    assert!(dumped.contains(&format!("MISE_STATE_DIR={}/state\n", mise_root.display())));
+    assert!(dumped.contains(&format!(
+        "MISE_GLOBAL_CONFIG_FILE={}/config/config.toml\n",
+        mise_root.display()
+    )));
+    assert!(!root.path().join("user-home/.config/mise").exists());
+
+    // Failing mise_use drains large stdout/stderr concurrently without deadlocking
+    // and logs a sanitized stderr tail while keeping InstallError output-free.
+    let logs = logs();
+    fake_mise(
+        &tools_bin,
+        "head -c 100000 /dev/zero | tr '\\0' 'o'\n\
+         head -c 10000 /dev/zero | tr '\\0' 'e' >&2\n\
+         printf '\\033[31mMARKER_STDERR_TAIL\\n' >&2\n\
+         exit 7",
+    );
+    let fail_finder = CommandFinder::new(vec![tools_bin]).with_mise_home(smith_home);
+    let err = fail_finder
+        .install(&decl("gh", None, &[("mise", "gh")]))
+        .await
+        .unwrap_err();
+    assert_eq!(err, InstallError::Failed { status: Some(7) });
+    assert!(!err.to_string().contains("MARKER_STDERR_TAIL"));
+    let log_text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(log_text.contains("mise use failed"), "{log_text}");
+    assert!(log_text.contains("MARKER_STDERR_TAIL"), "{log_text}");
+    assert!(
+        !log_text.contains('\x1b'),
+        "control char leaked: {log_text}"
     );
 }

@@ -22,7 +22,7 @@ use smithagents_plugin_protocol::{CommandDecl, MAX_PAGE_BYTES};
 
 use crate::mise::{MiseInstallError, MiseInstaller, WriteReason, MISE_PLACE, MISE_VERSION};
 use crate::secrets::{
-    run_command, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
+    run_command, run_mise_use, Discard, FirstLine, MiseInstalls, OneLine, RunError, Secret, Stdout,
     COMMAND_TIMEOUT, GH_ENV_ALLOWLIST, PROVIDER_ENV_ALLOWLIST,
 };
 
@@ -244,11 +244,9 @@ pub enum CommandRunError {
     Timeout,
     /// It printed more than the host reads of it: 64 KiB, 256 KiB for
     /// an action's command ([`CommandFinder::run_action`]) or 5 MiB for a
-    /// page's ([`CommandFinder::run_page`]), of which nothing is kept. Its
-    /// sentence names 64 KiB, every other run's bound: the caller of
-    /// `run_action` or `run_page` words its own.
-    #[error("the command printed more than 64 KiB")]
-    TooMuchOutput,
+    /// page's ([`CommandFinder::run_page`]), of which nothing is kept.
+    #[error("the command printed more than {}", format_output_limit(*limit))]
+    TooMuchOutput { limit: u64 },
     /// `status` is its exit code; `None` when it was ended by a signal.
     #[error("the command failed ({})", exit_text(.status))]
     Failed { status: Option<i32> },
@@ -381,6 +379,8 @@ pub struct CommandFinder {
     overrides: BTreeMap<String, CommandOverride>,
     /// The commands found only through an override.
     never: BTreeSet<String>,
+    /// SmithAgents-private mise root (`<SMITHAGENTS_HOME>/mise`).
+    mise_home: Option<PathBuf>,
 }
 
 impl Default for CommandFinder {
@@ -436,7 +436,34 @@ impl CommandFinder {
             dirs: kept,
             overrides: BTreeMap::new(),
             never: BTreeSet::new(),
+            mise_home: None,
         }
+    }
+
+    /// Configures a SmithAgents-private mise root at `<home>/mise` and adds
+    /// `<home>/mise/data/shims` ahead of any user `shims` directory so `mise`
+    /// installs never touch `~/.config/mise` or `~/.local/share/mise`.
+    pub fn with_mise_home(mut self, home: PathBuf) -> CommandFinder {
+        if !home.is_absolute() {
+            return self;
+        }
+        let mise_root = home.join("mise");
+        let shims = mise_root.join("data").join("shims");
+        if !self.dirs.contains(&shims) {
+            let pos = self
+                .dirs
+                .iter()
+                .position(|dir| dir.file_name() == Some(std::ffi::OsStr::new("shims")))
+                .unwrap_or(self.dirs.len());
+            self.dirs.insert(pos, shims);
+        }
+        self.mise_home = Some(mise_root);
+        self
+    }
+
+    /// The configured SmithAgents-private mise root (`<home>/mise`), if any.
+    pub fn mise_home(&self) -> Option<&Path> {
+        self.mise_home.as_deref()
     }
 
     /// This finder, with `over` deciding what `command` is (replacing any
@@ -632,7 +659,9 @@ impl CommandFinder {
         // The program an `npm:` package installs runs on `node`, which
         // mise's shims supply once Node.js is in the global configuration.
         if self.node_needed(spec).await {
-            if let Err(failed) = mise_use(&program, NODE_SPEC, "node").await {
+            if let Err(failed) =
+                mise_use(&program, NODE_SPEC, "node", self.mise_home.as_deref()).await
+            {
                 let label = decl.label.clone();
                 let error = match failed {
                     UseFailed::Status(status) => InstallError::NodeFailed { label, status },
@@ -642,7 +671,7 @@ impl CommandFinder {
             }
             installed.push(InstallItem::node(NODE_SPEC));
         }
-        if let Err(failed) = mise_use(&program, spec, "command").await {
+        if let Err(failed) = mise_use(&program, spec, "command", self.mise_home.as_deref()).await {
             let error = match failed {
                 UseFailed::Status(status) => InstallError::Failed { status },
                 UseFailed::Timeout => InstallError::Timeout,
@@ -931,7 +960,20 @@ pub(crate) fn run_error(err: RunError, command: Option<&str>) -> CommandRunError
             CommandRunError::OutputLost
         }
         RunError::Timeout => CommandRunError::Timeout,
-        RunError::TooMuchOutput => CommandRunError::TooMuchOutput,
+        RunError::TooMuchOutput { limit } => CommandRunError::TooMuchOutput { limit },
+    }
+}
+
+/// Formats an output byte cap as `"64 KiB"`, `"256 KiB"`, `"5 MiB"`, or `<n> B`.
+fn format_output_limit(limit: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if limit >= MIB && limit.is_multiple_of(MIB) {
+        format!("{} MiB", limit / MIB)
+    } else if limit >= KIB && limit.is_multiple_of(KIB) {
+        format!("{} KiB", limit / KIB)
+    } else {
+        format!("{limit} B")
     }
 }
 
@@ -977,37 +1019,93 @@ enum UseFailed {
     Timeout,
 }
 
+const MAX_MISE_STDERR_LOG_CHARS: usize = 512;
+
+fn prepare_mise_dirs(root: &Path) -> std::io::Result<Vec<(&'static str, String)>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let subdirs = [
+        ("MISE_DATA_DIR", root.join("data")),
+        ("MISE_CONFIG_DIR", root.join("config")),
+        ("MISE_CACHE_DIR", root.join("cache")),
+        ("MISE_STATE_DIR", root.join("state")),
+    ];
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(root)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    let mut vars = Vec::with_capacity(subdirs.len() + 1);
+    for (var, dir) in &subdirs {
+        builder.create(dir)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        vars.push((*var, dir.to_string_lossy().into_owned()));
+    }
+    vars.push((
+        "MISE_GLOBAL_CONFIG_FILE",
+        root.join("config")
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    Ok(vars)
+}
+
+fn log_mise_use_stderr(step: &'static str, status: Option<i32>, tail: &[u8]) {
+    if tail.is_empty() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(tail);
+    let recent = match raw.char_indices().rev().nth(MAX_MISE_STDERR_LOG_CHARS) {
+        Some((idx, _)) => &raw[idx..],
+        None => &raw,
+    };
+    let sanitized = smithagents_plugin_protocol::text::line(recent, MAX_MISE_STDERR_LOG_CHARS);
+    if !sanitized.is_empty() {
+        tracing::warn!(step = %step, status = ?status, stderr = %sanitized, "mise use failed");
+    }
+}
+
 /// `<mise> use --global <spec>`, the one place an install runs it: from `/`,
-/// for at most 10 minutes, its output discarded, given no variable (an
-/// install is no check, so not [`CHECK_ENV`] either) and, alone of every
-/// program the host runs, not `MISE_NOT_FOUND_AUTO_INSTALL=false`
-/// ([`MiseInstalls::Asked`]): a person asked for this install, which must
-/// install. A start or a follow that failed is logged with `step` (`node`
-/// or `command`) and the error's kind; each caller says what the failure
-/// means.
-async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), UseFailed> {
+/// for at most 10 minutes, draining stdout (discarded) and a bounded stderr
+/// tail concurrently for sanitized failure diagnostics. When `mise_home` is
+/// configured, isolates mise into `<mise_home>/{data,config,cache,state}`
+/// (`0o700`) via `MISE_*` overrides rather than mutating `~/.config/mise`.
+async fn mise_use(
+    program: &Path,
+    spec: &str,
+    step: &'static str,
+    mise_home: Option<&Path>,
+) -> Result<(), UseFailed> {
     let args = ["use".to_string(), "--global".to_string(), spec.to_string()];
-    match run_command(
-        command_at(program, &args),
-        &[],
-        &[],
-        &[],
-        INSTALL_TIMEOUT,
-        Discard,
-        MiseInstalls::Asked,
-    )
-    .await
-    {
+    let owned = match mise_home {
+        Some(root) => match prepare_mise_dirs(root) {
+            Ok(vars) => vars,
+            Err(e) => {
+                tracing::warn!(step = %step, kind = ?e.kind(), "mise directories could not be created");
+                return Err(UseFailed::Status(None));
+            }
+        },
+        None => Vec::new(),
+    };
+    let own: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match run_mise_use(command_at(program, &args), &own, INSTALL_TIMEOUT).await {
         Ok(()) => Ok(()),
-        Err(RunError::Status(status)) => Err(UseFailed::Status(status.code())),
-        Err(RunError::Spawn(e) | RunError::Lost(e)) => {
+        Err((RunError::Status(status), tail)) => {
+            log_mise_use_stderr(step, status.code(), &tail);
+            Err(UseFailed::Status(status.code()))
+        }
+        Err((RunError::Spawn(e) | RunError::Lost(e), _)) => {
             // The kind only: the system's message may name paths.
             tracing::warn!(step = %step, kind = ?e.kind(), "mise could not be started or followed");
             Err(UseFailed::Status(None))
         }
-        Err(RunError::Timeout) => Err(UseFailed::Timeout),
-        // Its output is not read.
-        Err(RunError::TooMuchOutput) => Err(UseFailed::Status(None)),
+        Err((RunError::Timeout, _)) => Err(UseFailed::Timeout),
+        Err((RunError::TooMuchOutput { .. }, _)) => Err(UseFailed::Status(None)),
     }
 }
 

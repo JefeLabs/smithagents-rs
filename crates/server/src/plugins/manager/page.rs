@@ -121,16 +121,10 @@ fn run_failure(plugin: &Managed, e: &CommandRunError) -> CommandFailure {
         CommandRunError::NotStarted => "the command could not be started",
         CommandRunError::OutputLost => "the command's answer was lost",
         CommandRunError::Timeout => "the command did not finish in time",
-        CommandRunError::TooMuchOutput => "the command printed more than 5 MiB",
+        CommandRunError::TooMuchOutput { .. } => "the command printed more than 5 MiB",
         CommandRunError::Failed { .. } => "the command failed",
     };
-    let shown = match e {
-        // The host's sentence for this error says 64 KiB, a bound of the
-        // other runs; a page's is 5 MiB.
-        CommandRunError::TooMuchOutput => "the command printed more than 5 MiB".to_owned(),
-        e => e.to_string(),
-    };
-    failure(&shown, reason)
+    failure(&e.to_string(), reason)
 }
 
 /// `page` with each of `secrets` masked in every string of it: ids, titles,

@@ -247,7 +247,9 @@ pub(crate) enum RunError {
     Lost(std::io::Error),
     Timeout,
     /// It printed more than its mode reads ([`Stdout::MAX_BYTES`]).
-    TooMuchOutput,
+    TooMuchOutput {
+        limit: u64,
+    },
     Status(ExitStatus),
 }
 
@@ -322,7 +324,9 @@ pub(crate) async fn run_command<S: Stdout>(
                 .await
                 .map_err(RunError::Lost)?;
             if out.len() as u64 > S::MAX_BYTES {
-                return Err(RunError::TooMuchOutput);
+                return Err(RunError::TooMuchOutput {
+                    limit: S::MAX_BYTES,
+                });
             }
         }
         let status = child.wait().await.map_err(RunError::Lost)?;
@@ -342,6 +346,100 @@ pub(crate) async fn run_command<S: Stdout>(
     // Reaped: what it left in its group is no longer this run's to stop.
     unreaped.0 = None;
     S::ended(status, out)
+}
+
+/// Maximum bytes of stderr captured from `mise use` for failure diagnostics.
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+async fn drain_stdout(mut pipe: tokio::process::ChildStdout) -> std::io::Result<()> {
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
+async fn read_stderr_tail(
+    mut pipe: tokio::process::ChildStderr,
+    cap: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 4096];
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if chunk.len() >= cap {
+            tail.clear();
+            tail.extend_from_slice(&chunk[chunk.len() - cap..]);
+        } else {
+            let overflow = (tail.len() + chunk.len()).saturating_sub(cap);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(chunk);
+        }
+    }
+    Ok(tail)
+}
+
+/// Runs `mise use` draining stdout (discarded) and a bounded stderr tail
+/// (`MAX_STDERR_BYTES`) concurrently to avoid pipe deadlocks.
+pub(crate) async fn run_mise_use(
+    mut cmd: tokio::process::Command,
+    own: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(), (RunError, Vec<u8>)> {
+    set_command_env(&mut cmd, &[], own, &[], MiseInstalls::Asked);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| (RunError::Spawn(e), Vec::new()))?;
+    drop(cmd);
+    let group = child.id();
+    let mut unreaped = KillGroupOnDrop(group);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let out_fut = async {
+            if let Some(pipe) = stdout {
+                drain_stdout(pipe).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let err_fut = async {
+            match stderr {
+                Some(pipe) => read_stderr_tail(pipe, MAX_STDERR_BYTES).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let ((), tail) =
+            tokio::try_join!(out_fut, err_fut).map_err(|e| (RunError::Lost(e), Vec::new()))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| (RunError::Lost(e), tail.clone()))?;
+        Ok((status, tail))
+    };
+    let (status, tail) = match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(err)) => {
+            kill_group(group);
+            return Err(err);
+        }
+        Err(_) => {
+            kill_group(group);
+            return Err((RunError::Timeout, Vec::new()));
+        }
+    };
+    unreaped.0 = None;
+    if status.success() {
+        Ok(())
+    } else {
+        Err((RunError::Status(status), tail))
+    }
 }
 
 /// Kills the process group led by the process it names as it drops, unless

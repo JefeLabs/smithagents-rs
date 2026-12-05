@@ -232,6 +232,8 @@ pub struct MiseInstaller {
     home: Option<PathBuf>,
     /// Whether its install logs `MISE_INSTALL_STARTED`: true for `published` only.
     announce: bool,
+    /// Whether HTTP redirects to `base`'s own origin are permitted (test loopback only).
+    allow_http: bool,
 }
 
 impl Default for MiseInstaller {
@@ -267,6 +269,7 @@ impl MiseInstaller {
             releases: Vec::new(),
             home: None,
             announce: false,
+            allow_http: false,
         }
     }
 
@@ -279,6 +282,7 @@ impl MiseInstaller {
             releases: MISE_RELEASES.to_vec(),
             home,
             announce: true,
+            allow_http: false,
         }
     }
 
@@ -290,6 +294,7 @@ impl MiseInstaller {
             releases,
             home: Some(home),
             announce: false,
+            allow_http: true,
         }
     }
 
@@ -461,7 +466,8 @@ impl MiseInstaller {
         let (file, mut part) = PartFile::create(&folder)
             .await
             .map_err(|e| Failure::io(&e, "write"))?;
-        self.fetch(file, release).await?;
+        let (size, digest) = self.fetch(file, release).await?;
+        part.set_verified(size, digest);
 
         // The name, given only to the file that was verified: a link never
         // replaces anything, so a mise that appeared meanwhile is left as it
@@ -542,10 +548,15 @@ impl MiseInstaller {
     /// to whatever its name holds). `file` is closed when this returns,
     /// whatever the answer: Linux refuses to run a file still open for
     /// writing.
-    async fn fetch(&self, mut file: tokio::fs::File, release: &MiseRelease) -> Result<(), Failure> {
-        let sha256 = tokio::time::timeout(DOWNLOAD_TIMEOUT, self.download(&mut file, release))
-            .await
-            .map_err(|_| Failure::new(MiseInstallError::TimedOut, "download"))??;
+    async fn fetch(
+        &self,
+        mut file: tokio::fs::File,
+        release: &MiseRelease,
+    ) -> Result<(u64, [u8; 32]), Failure> {
+        let (size, digest, sha256) =
+            tokio::time::timeout(DOWNLOAD_TIMEOUT, self.download(&mut file, release))
+                .await
+                .map_err(|_| Failure::new(MiseInstallError::TimedOut, "download"))??;
         if sha256 != release.sha256 {
             return Err(Failure::new(MiseInstallError::Checksum, "checksum"));
         }
@@ -557,28 +568,29 @@ impl MiseInstaller {
                 .map_err(|e| Failure::io(&e, "write"))?;
         }
         drop(file);
-        Ok(())
+        Ok((size, digest))
     }
 
     /// `GET <url>` with no credential, no cookie and no proxy, its redirects
     /// followed as [`follows`] says; the body copied into `file` (at most
-    /// the release's size) and synced. Answers the body's SHA-256.
+    /// the release's size) and synced. Answers the body's size, digest, and hex SHA-256.
     async fn download(
         &self,
         file: &mut tokio::fs::File,
         release: &MiseRelease,
-    ) -> Result<String, Failure> {
+    ) -> Result<(u64, [u8; 32], String), Failure> {
         // A request's error holds the address: it is never logged.
         let failed = || Failure::new(MiseInstallError::Connection, "download");
         let (Some(base), Some(url)) = (self.base.as_deref(), self.url()) else {
             return Err(failed());
         };
         let base = Url::parse(base).map_err(|_| failed())?;
-        let client = reqwest::Client::builder()
+        let allow_http = self.allow_http;
+        let mut builder = reqwest::Client::builder()
             .redirect(Policy::custom(move |attempt| {
                 // `previous` holds the first address, then each one followed.
                 let followed = attempt.previous().len().saturating_sub(1);
-                if follows(&base, attempt.url(), followed) {
+                if follows(&base, attempt.url(), followed, allow_http) {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -591,9 +603,11 @@ impl MiseInstaller {
             .no_zstd()
             .no_brotli()
             .no_deflate()
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|_| failed())?;
+            .user_agent(USER_AGENT);
+        if !allow_http {
+            builder = builder.dns_resolver(std::sync::Arc::new(crate::http::PublicOnly));
+        }
+        let client = builder.build().map_err(|_| failed())?;
         let mut response = client.get(url).send().await.map_err(|_| failed())?;
         let status = response.status();
         if !status.is_success() {
@@ -608,11 +622,11 @@ impl MiseInstaller {
         {
             return Err(Failure::new(MiseInstallError::TooLarge, "download"));
         }
-        let sha256 = copy_checked(&mut response, file, release.size).await?;
+        let (size, digest, sha256) = copy_checked(&mut response, file, release.size).await?;
         file.sync_all()
             .await
             .map_err(|e| Failure::io(&e, "write"))?;
-        Ok(sha256)
+        Ok((size, digest, sha256))
     }
 }
 
@@ -646,11 +660,32 @@ impl Failure {
     }
 }
 
+/// Whether `host` is an allowed GitHub release CDN domain (`github.com` or
+/// `*.githubusercontent.com`).
+fn allowed_release_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    !crate::http::is_ip_host(host)
+        && (host.eq_ignore_ascii_case("github.com")
+            || (host.len() > ".githubusercontent.com".len()
+                && host.as_bytes()[host.len() - ".githubusercontent.com".len()..]
+                    .eq_ignore_ascii_case(b".githubusercontent.com")))
+}
+
 /// Whether the download follows a redirect to `to` after `followed` others:
-/// at most 10, each to an `https` address or to the base's own origin (so a
-/// test's loopback stand-in may send it to itself).
-fn follows(base: &Url, to: &Url, followed: usize) -> bool {
-    followed < MAX_REDIRECTS && (to.scheme() == "https" || to.origin() == base.origin())
+/// at most 10; in production (`!allow_http`), strictly HTTPS:443 with no
+/// userinfo on `github.com` or `*.githubusercontent.com`.
+fn follows(base: &Url, to: &Url, followed: usize, allow_http: bool) -> bool {
+    if followed >= MAX_REDIRECTS {
+        return false;
+    }
+    if allow_http && to.origin() == base.origin() {
+        return true;
+    }
+    to.scheme() == "https"
+        && to.port_or_known_default() == Some(443)
+        && to.username().is_empty()
+        && to.password().is_none()
+        && to.host_str().is_some_and(allowed_release_host)
 }
 
 /// What a person is told of an I/O error.
@@ -797,13 +832,69 @@ fn check_folder(folder: &Path, which: MiseFolder) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A file as the system knows it, whatever its name: its device and inode.
+/// Size + SHA-256 identity used for non-Unix `Placed` verification and
+/// tested directly across all platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(unix, allow(dead_code))]
+struct DigestPlaced {
+    size: u64,
+    sha256: [u8; 32],
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+impl DigestPlaced {
+    const EMPTY: Self = Self {
+        size: 0,
+        // SHA-256("")
+        sha256: [
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ],
+    };
+
+    fn is_at(&self, path: &Path) -> bool {
+        use std::io::Read;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != self.size {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        let mut total = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if total > self.size {
+                        return false;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Err(_) => return false,
+            }
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        total == self.size && digest == self.sha256
+    }
+}
+
+/// A file as the system knows it, whatever its name: its device and inode on
+/// Unix, or its verified size + SHA-256 digest on non-Unix platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Placed {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(not(unix))]
+    digest: DigestPlaced,
 }
 
 impl Placed {
@@ -817,14 +908,21 @@ impl Placed {
     }
 
     #[cfg(not(unix))]
-    fn of(_: &std::fs::Metadata) -> Placed {
-        Placed {}
+    fn empty() -> Placed {
+        Placed {
+            digest: DigestPlaced::EMPTY,
+        }
     }
 
-    /// Whether the name `path` itself (a link is not followed) is this file.
+    #[cfg(unix)]
     fn is_at(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path)
             .is_ok_and(|meta| meta.is_file() && Placed::of(&meta) == *self)
+    }
+
+    #[cfg(not(unix))]
+    fn is_at(&self, path: &Path) -> bool {
+        self.digest.is_at(path)
     }
 }
 
@@ -856,13 +954,31 @@ impl PartFile {
         // Should the handle's own metadata fail, there is nothing to compare
         // a name with, so the (empty) `.part` is left rather than removed by
         // name.
+        #[cfg(unix)]
         let id = Placed::of(&file.metadata().await?);
+        #[cfg(not(unix))]
+        let id = {
+            let _ = &file;
+            Placed::empty()
+        };
         let part = PartFile {
             path,
             id,
             placed: false,
         };
         Ok((file, part))
+    }
+
+    /// Updates non-Unix identity with the verified download size and SHA-256.
+    fn set_verified(&mut self, size: u64, sha256: [u8; 32]) {
+        #[cfg(unix)]
+        let _ = (size, sha256);
+        #[cfg(not(unix))]
+        {
+            self.id = Placed {
+                digest: DigestPlaced { size, sha256 },
+            };
+        }
     }
 
     /// The file has its name `mise`: the guard removes nothing any more.
@@ -907,7 +1023,7 @@ async fn copy_checked(
     body: &mut impl Chunks,
     out: &mut (impl AsyncWrite + Unpin),
     size: u64,
-) -> Result<String, Failure> {
+) -> Result<(u64, [u8; 32], String), Failure> {
     let mut sha256 = Sha256::new();
     let mut copied: u64 = 0;
     while let Some(chunk) = body.next_chunk().await? {
@@ -922,7 +1038,8 @@ async fn copy_checked(
         sha256.update(chunk);
     }
     out.flush().await.map_err(|e| Failure::io(&e, "write"))?;
-    Ok(hex(&sha256.finalize()))
+    let digest: [u8; 32] = sha256.finalize().into();
+    Ok((copied, digest, hex(&digest)))
 }
 
 /// Lowercase hex.
@@ -1003,7 +1120,7 @@ where
             Ok(())
         }
         Err(RunError::Spawn(e) | RunError::Lost(e)) => Err(Unrun::Failed(Some(e.kind()))),
-        Ok(_) | Err(RunError::Timeout | RunError::TooMuchOutput | RunError::Status(_)) => {
+        Ok(_) | Err(RunError::Timeout | RunError::TooMuchOutput { .. } | RunError::Status(_)) => {
             Err(Unrun::Failed(None))
         }
     }
@@ -1173,30 +1290,92 @@ mod tests {
         assert!(follows(
             &github,
             &url("https://release-assets.githubusercontent.com/x?sig=1"),
-            0
+            0,
+            false
         ));
         assert!(follows(
             &github,
-            &url("https://release-assets.githubusercontent.com/x"),
-            9
+            &url("https://objects.githubusercontent.com/x"),
+            0,
+            false
+        ));
+        assert!(follows(
+            &github,
+            &url("https://github.com/jdx/mise/releases/download/x"),
+            9,
+            false
         ));
         assert!(
             !follows(
                 &github,
                 &url("https://release-assets.githubusercontent.com/x"),
-                10
+                10,
+                false
             ),
             "the eleventh"
         );
-        assert!(!follows(
-            &github,
-            &url("http://release-assets.githubusercontent.com/x"),
-            0
-        ));
+        // Production rejects http://, non-443 ports, userinfo, IP hosts, and non-GitHub hosts.
+        for bad in [
+            "http://release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com:8443/x",
+            "https://user@release-assets.githubusercontent.com/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/x",
+            "https://evil.example.com/mise",
+            "https://attacker-githubusercontent.com/mise",
+        ] {
+            assert!(!follows(&github, &url(bad), 0, false), "{bad}");
+        }
+        assert!(!MiseInstaller::published(None).allow_http);
+        assert!(!MiseInstaller::none().allow_http);
+
         let test = url("http://127.0.0.1:4321");
-        assert!(follows(&test, &url("http://127.0.0.1:4321/moved"), 0));
-        assert!(!follows(&test, &url("http://127.0.0.1:4322/moved"), 0));
-        assert!(!follows(&test, &url("http://localhost:4321/moved"), 0));
+        assert!(follows(&test, &url("http://127.0.0.1:4321/moved"), 0, true));
+        assert!(!follows(
+            &test,
+            &url("http://127.0.0.1:4322/moved"),
+            0,
+            true
+        ));
+        assert!(!follows(
+            &test,
+            &url("http://localhost:4321/moved"),
+            0,
+            true
+        ));
+    }
+
+    #[test]
+    fn non_unix_digest_placed_rejects_swapped_truncated_and_symlink_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mise.exe");
+        let bytes = b"#!/bin/sh\necho mise\n";
+        std::fs::write(&path, bytes).unwrap();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let placed = DigestPlaced {
+            size: bytes.len() as u64,
+            sha256: digest,
+        };
+        assert!(placed.is_at(&path));
+
+        // Altered content of same size fails SHA-256.
+        let altered = b"#!/bin/sh\necho evil\n";
+        std::fs::write(&path, altered).unwrap();
+        assert!(!placed.is_at(&path));
+
+        // Truncated file fails size check.
+        std::fs::write(&path, &bytes[..4]).unwrap();
+        assert!(!placed.is_at(&path));
+
+        // Symlink fails regular-file check.
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real");
+            let link = dir.path().join("link");
+            std::fs::write(&real, bytes).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(!placed.is_at(&link));
+        }
     }
 
     #[test]
@@ -1423,7 +1602,7 @@ mod tests {
         for other in [
             RunError::Spawn(Error::from(K::NotFound)),
             RunError::Timeout,
-            RunError::TooMuchOutput,
+            RunError::TooMuchOutput { limit: 64 * 1024 },
         ] {
             assert!(!proof_retries(&other), "{other:?}");
         }

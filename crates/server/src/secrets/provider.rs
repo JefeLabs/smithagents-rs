@@ -282,7 +282,7 @@ fn answered(
     match answer {
         Ok(ProviderAnswer::Value(secret)) => Outcome::Value(secret),
         Ok(ProviderAnswer::Nothing) => nothing_at(name),
-        Ok(ProviderAnswer::MoreThanOneLine) | Err(CommandRunError::TooMuchOutput) => {
+        Ok(ProviderAnswer::MoreThanOneLine) | Err(CommandRunError::TooMuchOutput { .. }) => {
             failed(format!("{name} printed more than one line"), LOG_TWO_LINES)
         }
         Ok(ProviderAnswer::NotText) => failed(
