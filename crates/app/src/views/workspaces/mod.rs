@@ -107,7 +107,7 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
@@ -1149,15 +1149,16 @@ fn workspace_menu_button(
 ) -> impl IntoElement {
     let page = cx.entity().downgrade();
     let row = row.clone();
-    Button::new(workspace_menu_id(&row.id))
-        .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
-        .ghost()
-        .small()
-        .accessibility_label(workspace_menu_label(&row.name))
-        // At the card's right end: the menu opens to the left.
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            workspace_menu_items(menu, &row, &page)
-        })
+    // At the card's right end: the menu opens to the left.
+    crate::views::overlay::dropdown_menu_with_anchor(
+        Button::new(workspace_menu_id(&row.id))
+            .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
+            .ghost()
+            .small()
+            .accessibility_label(workspace_menu_label(&row.name)),
+        Anchor::TopRight,
+        move |menu, _, _| workspace_menu_items(menu, &row, &page),
+    )
 }
 
 /// `row`'s Workspace's menu: the line that says why its items are
@@ -1240,15 +1241,16 @@ fn runtime_menu_button(
     let page = cx.entity().downgrade();
     let (workspace, runtime) = (row.id.clone(), runtime.clone());
     let busy = busy.clone();
-    Button::new(runtime_menu_id(&workspace, &runtime.key))
-        .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
-        .ghost()
-        .small()
-        .accessibility_label(runtime_menu_label(&runtime.shown, &row.name))
-        // At the row's right end: the menu opens to the left.
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            runtime_menu_items(menu, &workspace, &runtime, &busy, &page)
-        })
+    // At the row's right end: the menu opens to the left.
+    crate::views::overlay::dropdown_menu_with_anchor(
+        Button::new(runtime_menu_id(&workspace, &runtime.key))
+            .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
+            .ghost()
+            .small()
+            .accessibility_label(runtime_menu_label(&runtime.shown, &row.name)),
+        Anchor::TopRight,
+        move |menu, _, _| runtime_menu_items(menu, &workspace, &runtime, &busy, &page),
+    )
 }
 
 /// `runtime`'s menu: the line that says why its item is disabled, when it

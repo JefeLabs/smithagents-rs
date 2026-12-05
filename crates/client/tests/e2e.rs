@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::Value;
-use smithagents_client::{Client, SpawnOptions};
+use smithagents_client::{Client, EventStreamError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
@@ -221,11 +221,12 @@ async fn new_agent(client: &Client, dir: &Path) -> Agent {
 /// Consumes `events` until one reports agent `id` in a state `wanted`
 /// accepts, and returns the agent as of that event.
 async fn next_state(
-    events: &mut (impl Stream<Item = Event> + Unpin),
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
     id: AgentId,
     wanted: impl Fn(AgentState) -> bool,
 ) -> Agent {
-    while let Some(event) = events.next().await {
+    while let Some(item) = events.next().await {
+        let event = item.expect("event stream failed");
         match event.kind {
             EventKind::AgentUpdated(agent) if agent.id == id && wanted(agent.state) => {
                 return agent
@@ -237,7 +238,10 @@ async fn next_state(
 }
 
 /// Consumes `events` until agent `id` ends its turn, `Done` or `Dead`.
-async fn turn_end(events: &mut (impl Stream<Item = Event> + Unpin), id: AgentId) -> Agent {
+async fn turn_end(
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
+    id: AgentId,
+) -> Agent {
     next_state(events, id, |state| {
         matches!(state, AgentState::Done | AgentState::Dead)
     })
@@ -396,15 +400,39 @@ async fn tool_using_turn_is_saved_in_the_order_it_happened() {
         let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
         let agent = new_agent(&client, &home.scratch().join("repo")).await;
 
+        let info = read_lockfile(home.path()).unwrap().unwrap();
         let mut events = client.events(None).await.unwrap();
-        client.send_message(agent.id, "hello").await.unwrap();
-        // Collect the live deltas on the way to the end of the turn.
+        let sse = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/v1/agents/{}/chat",
+                info.port, agent.id
+            ))
+            .bearer_auth(info.token.expose())
+            .json(&serde_json::json!({ "text": "hello" }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
         let mut deltas = String::new();
+        for block in sse.split("\n\n") {
+            if let Some(data) = block.strip_prefix("data: ") {
+                if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                    if chunk["type"] == "text-delta" {
+                        if let Some(d) = chunk["delta"].as_str() {
+                            deltas.push_str(d);
+                        }
+                    }
+                }
+            }
+        }
+        // Events WebSocket carries lifecycle updates without TurnDelta.
         let end = within("the turn", async {
-            while let Some(event) = events.next().await {
+            while let Some(Ok(event)) = events.next().await {
                 match event.kind {
-                    EventKind::TurnDelta { agent_id, text } if agent_id == agent.id => {
-                        deltas.push_str(&text);
+                    EventKind::TurnDelta { .. } => {
+                        panic!("TurnDelta must not be published on /v1/events");
                     }
                     EventKind::AgentUpdated(a)
                         if a.id == agent.id

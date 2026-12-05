@@ -8,33 +8,24 @@
 //! behaviour a host or the daemon must handle in an action's two calls.
 
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Item, Plugin, PluginError, SyncPage, SyncRequest,
+use smithagents_plugin_sdk::{
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HeaderAuth, HostApi, HttpMethod, HttpRequest,
+    HttpResponse, Item, LogLevel, Plugin, PluginError, SyncPage, SyncRequest,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Fixture;
 
 fn item(id: String) -> Item {
-    Item {
-        title: format!("Item {id}"),
-        id,
-        url: None,
-        updated_at: None,
-        version: None,
-        fields: json!({}),
-    }
+    let title = format!("Item {id}");
+    Item::new(id, title)
 }
 
 fn page(upserts: Vec<Item>, next_cursor: Option<String>, done: bool) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: Vec::new(),
-        next_cursor,
-        done,
-        snapshot_complete: done,
-    }
+    SyncPage::new(upserts)
+        .with_next_cursor(next_cursor)
+        .with_done(done)
+        .with_snapshot_complete(done)
 }
 
 fn empty_done() -> SyncPage {
@@ -51,10 +42,9 @@ fn items(cursor: Option<&str>) -> SyncPage {
         Some("1") => (3, "2", false),
         Some("2") => (5, "3", true),
         Some("3") => {
-            return SyncPage {
-                snapshot_complete: false,
-                ..page(Vec::new(), Some("3".into()), true)
-            }
+            return SyncPage::new(Vec::new())
+                .with_next_cursor(Some("3".into()))
+                .with_done(true)
         }
         Some(_) => return empty_done(),
     };
@@ -92,15 +82,11 @@ fn fetch(
     settings: &Value,
 ) -> Result<SyncPage, PluginError> {
     let resp = host
-        .http(HttpRequest {
-            method,
-            url: setting_url(settings)?,
-            headers: Vec::new(),
-            body: None,
-            auth: Some(Auth::Bearer {
+        .http(
+            HttpRequest::new(method, setting_url(settings)?).with_auth(Some(Auth::Bearer {
                 secret: "token".into(),
-            }),
-        })
+            })),
+        )
         .map_err(|e| PluginError::Http {
             message: e.to_string(),
         })?;
@@ -113,6 +99,10 @@ fn fetch(
 }
 
 impl Plugin for Fixture {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         match req.resource.as_str() {
             "items" => Ok(items(req.cursor.as_deref())),
@@ -158,6 +148,50 @@ impl Plugin for Fixture {
                     held.push(block);
                 }
             }
+            "hostcall-bomb" => {
+                let msg = "x".repeat(9 * 1024 * 1024);
+                host.log(LogLevel::Info, &msg);
+                Ok(empty_done())
+            }
+            "batch" => {
+                let url = setting_url(&req.settings)?;
+                let reqs = (0..3)
+                    .map(|i| {
+                        HttpRequest::get(format!("{url}/{i}")).with_auth(Some(Auth::Headers {
+                            headers: vec![HeaderAuth::new("X-Fixture-Auth", "token")],
+                        }))
+                    })
+                    .collect();
+                let statuses: Vec<u16> = host
+                    .http_batch(reqs)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|r| r.status).map_err(|e| PluginError::Http {
+                            message: e.to_string(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut it = item("batch-1".into());
+                it.fields = json!({ "statuses": statuses });
+                Ok(page(vec![it], None, true))
+            }
+            "sigv4" => {
+                let url = setting_url(&req.settings)?;
+                let resp = host
+                    .http(HttpRequest::get(url).with_auth(Some(Auth::AwsSigV4 {
+                        access_key_secret: "token".into(),
+                        secret_key_secret: "token".into(),
+                        session_token_secret: None,
+                        region: "us-east-1".into(),
+                        service: "sts".into(),
+                    })))
+                    .map_err(|e| PluginError::Http {
+                        message: e.to_string(),
+                    })?;
+                let mut it = item("sigv4-1".into());
+                it.fields = json!({ "status": resp.status });
+                Ok(page(vec![it], None, true))
+            }
             other => Err(PluginError::Other {
                 message: format!("unknown resource {other:?}"),
             }),
@@ -196,27 +230,24 @@ impl Plugin for Fixture {
             "loud" => {
                 let mut body = "a\u{200b}b".as_bytes().to_vec();
                 body.extend_from_slice(&[b'x'; 9 * 1024]);
-                Ok(ActionPlan {
-                    summary: "Add\u{202e} a note\nnow".into(),
-                    details: vec!["zero\u{200b}width".into()],
-                    requests: vec![request(
+                Ok(ActionPlan::new(
+                    "Add\u{202e} a note\nnow",
+                    vec![request(
                         HttpMethod::Post,
                         url()?,
                         vec![("X-Fixture".into(), "a\tb".into())],
                         Some(body),
                     )],
-                    source_version: None,
-                })
+                )
+                .with_details(vec!["zero\u{200b}width".into()]))
             }
             "refuse" => Err(refused()),
             // A plan only `ActionPlan::validate` refuses: its counts are
             // in bounds, its summary is blank.
-            "blank-summary" => Ok(ActionPlan {
-                summary: " \u{200b} ".into(),
-                details: Vec::new(),
-                requests: vec![request(HttpMethod::Get, url()?, Vec::new(), None)],
-                source_version: None,
-            }),
+            "blank-summary" => Ok(ActionPlan::new(
+                " \u{200b} ",
+                vec![request(HttpMethod::Get, url()?, Vec::new(), None)],
+            )),
             "write-in-plan" => {
                 let answer = host.http(request(HttpMethod::Post, url()?, Vec::new(), None));
                 Err(PluginError::Other {
@@ -228,14 +259,12 @@ impl Plugin for Fixture {
                     },
                 })
             }
-            "too-many" => Ok(ActionPlan {
-                summary: "Read eleven times".into(),
-                details: Vec::new(),
-                requests: (0..11)
+            "too-many" => Ok(ActionPlan::new(
+                "Read eleven times",
+                (0..11)
                     .map(|_| Ok(request(HttpMethod::Get, url()?, Vec::new(), None)))
                     .collect::<Result<_, PluginError>>()?,
-                source_version: None,
-            }),
+            )),
             "panic" => panic!("fixture panic in a plan"),
             other => Err(PluginError::Other {
                 message: format!("unknown action {other:?}"),
@@ -255,20 +284,12 @@ impl Plugin for Fixture {
                 let last = responses
                     .last()
                     .map_or_else(|| "none".to_string(), |r| r.status.to_string());
-                Ok(ActionOutcome {
-                    message: format!("noted ({last})"),
-                    url: None,
-                    sync: vec!["items".into()],
-                })
+                Ok(ActionOutcome::new(format!("noted ({last})")).with_sync(vec!["items".into()]))
             }
             "loud" => {
                 let unit = "x\u{1b}[31m";
                 let message = unit.repeat(LOUD_MESSAGE_BYTES.div_ceil(unit.len()));
-                Ok(ActionOutcome {
-                    message: message[..LOUD_MESSAGE_BYTES].to_string(),
-                    url: None,
-                    sync: Vec::new(),
-                })
+                Ok(ActionOutcome::new(&message[..LOUD_MESSAGE_BYTES]))
             }
             "conflict" => Err(PluginError::Conflict {
                 message: "the fixture saw a conflict".into(),
@@ -297,15 +318,12 @@ fn request(
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
 ) -> HttpRequest {
-    HttpRequest {
-        method,
-        url,
-        headers,
-        body,
-        auth: Some(Auth::Bearer {
+    HttpRequest::new(method, url)
+        .with_headers(headers)
+        .with_body(body)
+        .with_auth(Some(Auth::Bearer {
             secret: "token".into(),
-        }),
-    }
+        }))
 }
 
 /// A `POST` of the `text` input to each of `urls`, as `note` plans it.
@@ -327,11 +345,9 @@ fn note_plan(
         ("Content-Type".to_string(), "text/plain".to_string()),
         ("X-Fixture".to_string(), "note".to_string()),
     ];
-    Ok(ActionPlan {
+    Ok(ActionPlan::new(
         summary,
-        details: vec![format!("{} bytes", text.len())],
-        requests: urls
-            .into_iter()
+        urls.into_iter()
             .map(|url| {
                 request(
                     HttpMethod::Post,
@@ -341,6 +357,7 @@ fn note_plan(
                 )
             })
             .collect(),
-        source_version,
-    })
+    )
+    .with_details(vec![format!("{} bytes", text.len())])
+    .with_source_version(source_version))
 }

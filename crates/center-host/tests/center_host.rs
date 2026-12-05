@@ -41,9 +41,11 @@ fn page_validator_accepts(base: &str) -> bool {
 }
 
 fn base_url_of(boot: &PageBoot) -> String {
-    let marker = "window.__SMITH_HOST__=";
+    let marker = r#"Object.defineProperty(window,"__SMITH_HOST__",{value:"#;
     let i = boot.host_script().find(marker).unwrap() + marker.len();
-    let json = boot.host_script()[i..].trim_end_matches(';');
+    let rest = &boot.host_script()[i..];
+    let end = rest.find(",configurable:true").unwrap();
+    let json = &rest[..end];
     let v: serde_json::Value = serde_json::from_str(json).unwrap();
     v["baseUrl"].as_str().unwrap().to_string()
 }
@@ -53,12 +55,29 @@ fn boot_contains_theme_json_and_keeps_token_out_of_url() {
     let t = theme();
     let b = page_boot(&spec("a1"), 4000, "sekrit-token", &t, ORIGIN).unwrap();
     assert_eq!(b.page_url(), "smithagents://app/index.html");
+    assert_eq!(b.daemon_port(), 4000);
+    assert_eq!(b.agent_id(), "a1");
+    assert_eq!(b.token().expose(), "sekrit-token");
     assert!(!b.page_url().contains("sekrit-token"));
     assert!(b.host_script().contains("sekrit-token"));
+    assert!(!b.ipc_host_script().contains("sekrit-token"));
+    assert!(!b.ipc_host_script().contains("__SMITH_HOST__"));
     let theme_json = serde_json::to_string(&t).unwrap();
     assert!(b.host_script().starts_with(&format!(
-        "window.__SMITH_THEME__={theme_json};window.__SMITH_HOST__="
+        r#"window.__SMITH_THEME__={theme_json};Object.defineProperty(window,"__SMITH_HOST__","#
     )));
+    assert_eq!(
+        b.ipc_host_script(),
+        format!("window.__SMITH_THEME__={theme_json};")
+    );
+    let csp_ipc = b.content_security_policy("abc", true);
+    assert!(csp_ipc.contains("connect-src 'none'"), "{csp_ipc}");
+    let csp_http = b.content_security_policy("abc", false);
+    assert!(
+        csp_http.contains("connect-src http://127.0.0.1:4000"),
+        "{csp_http}"
+    );
+    assert!(!csp_http.contains('*'), "{csp_http}");
     let dev = page_boot(&spec("a1"), 4000, "t", &t, "http://localhost:5173/").unwrap();
     assert_eq!(dev.page_url(), "http://localhost:5173/index.html");
 }
@@ -97,7 +116,10 @@ fn eval_in_node(script: &str) -> serde_json::Value {
     std::fs::write(&path, script).unwrap();
     let runner = r#"const fs=require("fs");const window={};
 new Function("window",fs.readFileSync(process.argv[1],"utf8"))(window);
-process.stdout.write(JSON.stringify({host:window.__SMITH_HOST__,theme:window.__SMITH_THEME__}));"#;
+const keys = Object.keys(window);
+const host = window.__SMITH_HOST__;
+const deleted = delete window.__SMITH_HOST__;
+process.stdout.write(JSON.stringify({host,theme:window.__SMITH_THEME__,enumerableHost:keys.includes("__SMITH_HOST__"),deleted,afterDelete:window.__SMITH_HOST__}));"#;
     let out = Command::new("node")
         .arg("-e")
         .arg(runner)
@@ -132,6 +154,10 @@ fn hostile_values_round_trip_through_javascript() {
         assert_eq!(v["host"]["agentId"], agent);
         assert_eq!(v["host"]["token"], token.as_str());
         assert_eq!(v["host"]["baseUrl"], "http://127.0.0.1:4000");
+        assert_eq!(v["host"]["pushEvents"], true);
+        assert_eq!(v["enumerableHost"], false);
+        assert_eq!(v["deleted"], true);
+        assert!(v["afterDelete"].is_null());
         assert_eq!(v["theme"]["font"], agent);
         assert_eq!(v["theme"]["text_scale"], 1.25);
     }
@@ -208,6 +234,8 @@ fn external_targets() {
         "smithagents://app/index.html",
         "https://user:pw@example.com/",
         "https://user@example.com/",
+        "https://:pw@example.com/",
+        "http://",
         "mailto:a@b.c",
         "relative/path",
         "",
@@ -436,5 +464,36 @@ impl CenterTabHost for Minimal {
 #[test]
 fn shutdown_has_a_default_that_does_nothing() {
     let mut host: Box<dyn CenterTabHost> = Box::new(Minimal);
+    assert!(!host.supports_native_hide());
+    host.set_hidden(true);
+    let event = TabEvent::AgentClosed {
+        agent_id: smithagents_core::ids::AgentId::new(),
+    };
+    host.push_event(TabId(1), &event);
     host.shutdown();
+}
+
+#[test]
+fn event_push_script_evaluates_with_and_without_hook() {
+    let event = TabEvent::AgentClosed {
+        agent_id: smithagents_core::ids::AgentId::new(),
+    };
+    let js = event_push_script(&event);
+    assert!(!js.contains("</script"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ev.js");
+    std::fs::write(&path, &js).unwrap();
+    let runner = r#"const fs=require("fs");const code=fs.readFileSync(process.argv[1],"utf8");
+const a={};new Function("window",code)(a);
+const b={__smithagentsOnEvent(x){b.got=x;}};new Function("window",code)(b);
+process.stdout.write(JSON.stringify({got:b.got}));"#;
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(runner)
+        .arg(&path)
+        .output()
+        .expect("node must be installed to run this test");
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["got"]["type"], "agent_closed");
 }

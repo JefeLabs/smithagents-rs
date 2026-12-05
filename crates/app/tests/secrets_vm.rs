@@ -877,17 +877,13 @@ fn a_refusal_shows_the_daemon_s_own_sentence_on_one_clean_line() {
     );
     // A transport failure is the shell's sentence: none of its detail (the
     // request's address can hold a variable's name).
-    let http = reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("an invalid URL is a reqwest error");
     assert_eq!(
-        secret_error_text(&LinkError::Client(ClientError::Http(http))),
+        secret_error_text(&LinkError::Client(ClientError::Transport(
+            "http://127.0.0.1:1/v1/secrets/agent-env/SECRET".to_owned()
+        ))),
         "Could not reach the daemon"
     );
-    let ws = LinkError::Client(ClientError::Ws(
-        tokio_tungstenite::tungstenite::Error::ConnectionClosed,
-    ));
+    let ws = LinkError::Client(ClientError::WebSocket("connection closed".to_owned()));
     assert_eq!(secret_error_text(&ws), "Could not reach the daemon");
     let file = LinkError::Client(ClientError::File {
         path: "/path/to/file".into(),

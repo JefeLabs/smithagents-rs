@@ -33,7 +33,8 @@ use crate::view_models::SettingsSection;
 use crate::views::rail::RailEntry;
 use crate::workspaces::{RuntimeId, WorkspaceId};
 
-const FILE_NAME: &str = "app-state.json";
+pub const APP_STATE_FILE_NAME: &str = "app-state.json";
+const FILE_NAME: &str = APP_STATE_FILE_NAME;
 
 /// The key of the runtime remembered last.
 const SHOWN_RUNTIME_KEY: &str = "shown_runtime";
@@ -152,6 +153,10 @@ impl AppStateStore {
         }
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn path(&self) -> PathBuf {
         self.home.join(FILE_NAME)
     }
@@ -261,21 +266,41 @@ impl AppStateStore {
     /// Sets `shown_runtime` to `runtime`'s id and nothing else of the file. A
     /// file that is missing, empty or not a JSON object is written anew, with
     /// that key alone.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence) or written.
     pub fn set_shown_runtime(&self, runtime: &RuntimeId) -> io::Result<()> {
+        let json = self.shown_runtime_bytes(runtime)?;
+        crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
+    }
+
+    /// What [`AppStateStore::set_shown_runtime`] writes, made from what the
+    /// file holds now: for a write made later, off the UI thread, by a
+    /// closure that calls this when its turn comes.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence).
+    pub fn shown_runtime_bytes(&self, runtime: &RuntimeId) -> io::Result<Vec<u8>> {
         let mut file = self.read_object()?;
         set_key(
             &mut file,
             SHOWN_RUNTIME_KEY,
             Value::String(runtime.as_str().to_owned()),
         );
-        self.write_object(file)
+        serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)
     }
 
-    /// Writes the state atomically, mode 0600 (see
-    /// [`crate::atomic_file::write_private`]), over what the file holds, key
-    /// by key: the keys this version does not know, and `shown_runtime`, keep
-    /// their places and values.
-    pub fn save(&self, state: &AppState) -> io::Result<()> {
+    /// What [`AppStateStore::save`] writes, made from what the file holds
+    /// now: the state over the file's object, key by key. For a write made
+    /// later, off the UI thread, call it when that write's turn comes, so
+    /// that what another write left in the file is kept.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence).
+    pub fn save_bytes(&self, state: &AppState) -> io::Result<Vec<u8>> {
         let mut file = self.read_object()?;
         let last_repo_id = serde_json::to_value(state.last_repo_id).map_err(io::Error::other)?;
         let sections: Vec<&str> = state
@@ -302,7 +327,20 @@ impl AppStateStore {
                 set_key(own, "bottom_tool", bottom_tool);
             }
         }
-        self.write_object(file)
+        serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)
+    }
+
+    /// Writes the state atomically, mode 0600 (see
+    /// [`crate::atomic_file::write_private`]), over what the file holds, key
+    /// by key: the keys this version does not know, and `shown_runtime`, keep
+    /// their places and values.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence) or written.
+    pub fn save(&self, state: &AppState) -> io::Result<()> {
+        let json = self.save_bytes(state)?;
+        crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
     }
 
     /// The file's top-level object, or an empty one when the file is missing,
@@ -323,10 +361,5 @@ impl AppStateStore {
             Ok(Value::Object(object)) => Ok(object),
             _ => Ok(Map::new()),
         }
-    }
-
-    fn write_object(&self, file: Map<String, Value>) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)?;
-        crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
     }
 }

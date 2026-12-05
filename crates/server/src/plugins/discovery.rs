@@ -1,15 +1,13 @@
 //! Plugin discovery: which directories hold a plugin that may load, and how
-//! it is loaded. Native (dylib) plugins are kept to the built-in directory
-//! twice: here, by their origin and by the checks below, and by the loader
-//! crate, which opens no library outside the folder beside the executable.
+//! it is loaded.
 //!
 //! Trust model (Unix; other platforms have no permission bits to check and
 //! skip these checks). The anchor is the directory holding the daemon
 //! executable: whoever can write there can replace the daemon itself, so the
 //! checks start at the built-in plugins directory and go down, never to its
 //! ancestors. Everything that decides what code runs (the plugin directory,
-//! `plugin.toml`, the entry file, and for built-in plugins also the built-in
-//! root and the directories a symlinked entry passes through) must be owned
+//! `plugin.toml`, the entry file, the directories a symlinked entry passes
+//! through, and for built-in plugins also the built-in root) must be owned
 //! by the current user or root and not writable by group or others.
 //!
 //! Icon files are read as well, through the plugin directory only, and
@@ -24,21 +22,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use smithagents_plugin_host::{
-    check_svg, icon_version, DylibRuntime, IconError, LoadError, PluginRuntime, WasmEngine,
-    WasmLimits, WasmRuntime, MAX_ICON_BYTES,
+    check_svg, icon_version, IconError, LoadError, WasmEngine, WasmLimits, WasmRuntime,
+    MAX_ICON_BYTES,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError};
 
 use super::agents::INSTALLED_AGENT_PROVIDER;
 use super::clean_message;
-use super::command_host::CommandHost;
 use super::embedded::embedded_ids;
+use super::PluginBackend;
 
-/// The longest a single call into a loaded plugin may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Larger manifests are refused.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// Discovery's reason for an installed plugin one of whose actions is bound
@@ -51,9 +46,9 @@ const INSTALLED_COMMAND_HOST: &str = "an installed plugin cannot be fulfilled by
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// Shipped beside the daemon; may be native.
+    /// Shipped beside the daemon.
     Builtin,
-    /// Placed by the user; never native.
+    /// Placed by the user.
     Installed,
 }
 
@@ -115,7 +110,7 @@ impl Discovered {
     }
 
     /// The canonical path of the entry file that `discover` checked and
-    /// `load_runtime` loads; for a command plugin, which has no entry file,
+    /// `load_backend` loads; for a command plugin, which has no entry file,
     /// it is the manifest.
     pub fn entry_path(&self) -> &Path {
         &self.entry_path
@@ -136,7 +131,7 @@ impl Discovered {
         self.manifest
     }
 
-    /// A copy claiming another origin, to test that `load_runtime` does not
+    /// A copy claiming another origin, to test that `load_backend` does not
     /// trust the field. Never use outside tests.
     #[cfg(feature = "test-util")]
     pub fn forged_origin_for_test(&self, origin: Origin) -> Discovered {
@@ -156,10 +151,11 @@ pub struct Rejected {
 }
 
 /// `<directory of the running executable>/plugins`, with the executable's
-/// symlinks resolved so the directory is the real one: the folder the
-/// loader opens native plugins from, and no other.
+/// symlinks resolved so the directory is the real one.
 pub fn builtin_plugins_dir() -> Option<PathBuf> {
-    smithagents_plugin_host::builtin_plugins_dir()
+    let exe = std::env::current_exe().ok()?;
+    let real = fs::canonicalize(exe).ok()?;
+    Some(real.parent()?.join("plugins"))
 }
 
 #[derive(Default)]
@@ -208,7 +204,7 @@ pub fn discover(builtin: Option<&Path>, installed: &Path) -> (Vec<Discovered>, V
     }
     result
         .found
-        .sort_by(|a, b| a.manifest.id.as_ref().cmp(b.manifest.id.as_ref()));
+        .sort_by(|a, b| a.manifest.id().as_ref().cmp(b.manifest.id().as_ref()));
     result.rejected.sort_by(|a, b| a.dir.cmp(&b.dir));
     (result.found, result.rejected)
 }
@@ -306,36 +302,33 @@ fn check_dir(
     let manifest = read_manifest(&dir.join("plugin.toml"))?;
 
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if dir_name != manifest.id.as_ref() {
+    if dir_name != manifest.id().as_ref() {
         return Err(format!(
             "the directory name does not match the plugin id {}",
-            manifest.id
+            manifest.id()
         ));
     }
     // For a built-in directory, the ids compiled into the daemon; for an
     // installed one, those and every built-in directory's name.
-    if reserved.iter().any(|n| n == manifest.id.as_ref()) {
+    if reserved.iter().any(|n| n == manifest.id().as_ref()) {
         return Err("a built-in plugin has this id".into());
     }
-    match manifest.host {
-        HostMode::Dylib if origin == Origin::Installed => {
-            return Err("native plugins can only be built in".into());
-        }
+    match manifest.host() {
         HostMode::Command if origin == Origin::Installed => {
             return Err(INSTALLED_COMMAND_HOST.into());
         }
-        HostMode::Process | HostMode::InProcess => {
-            return Err(format!("host mode {} is not supported yet", manifest.host));
+        HostMode::Wasm | HostMode::Command => {}
+        mode => {
+            return Err(format!("host mode {mode} is not supported yet"));
         }
-        _ => {}
     }
-    if origin == Origin::Installed && manifest.provides.agent.is_some() {
+    if origin == Origin::Installed && manifest.provides().agent.is_some() {
         return Err(INSTALLED_AGENT_PROVIDER.into());
     }
-    if origin == Origin::Installed && manifest.actions.iter().any(|a| a.command.is_some()) {
+    if origin == Origin::Installed && manifest.actions().iter().any(|a| a.command.is_some()) {
         return Err(INSTALLED_COMMAND_ACTION.into());
     }
-    let (entry_path, entry_id) = entry_of(dir, &manifest, origin)?;
+    let (entry_path, entry_id) = entry_of(dir, &manifest)?;
     let (icons, notes) = load_icons(dir, &manifest);
     Ok(Discovered {
         manifest,
@@ -411,9 +404,9 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
 /// host is `command` (it has no code) the manifest file itself, whose
 /// canonical path and file id are then the entry's. One function for both, so
 /// that discovery and the re-check cannot disagree.
-fn entry_of(dir: &Path, manifest: &Manifest, origin: Origin) -> Result<(PathBuf, FileId), String> {
-    if manifest.host != HostMode::Command {
-        return check_entry(dir, manifest, origin);
+fn entry_of(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, FileId), String> {
+    if manifest.host() != HostMode::Command {
+        return check_entry(dir, manifest);
     }
     let unreadable = || "plugin.toml cannot be read".to_string();
     let real = fs::canonicalize(dir.join("plugin.toml")).map_err(|_| unreadable())?;
@@ -426,14 +419,9 @@ fn entry_of(dir: &Path, manifest: &Manifest, origin: Origin) -> Result<(PathBuf,
 }
 
 /// Resolves the entry file and checks it. Returns its canonical path.
-fn check_entry(
-    dir: &Path,
-    manifest: &Manifest,
-    origin: Origin,
-) -> Result<(PathBuf, FileId), String> {
+fn check_entry(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, FileId), String> {
     let name = manifest
-        .entry
-        .as_deref()
+        .entry()
         .ok_or_else(|| "the manifest names no entry file".to_string())?;
     let entry = dir.join(name);
     let missing = || "the entry file does not exist".to_string();
@@ -450,15 +438,13 @@ fn check_entry(
         return Err("the entry file is not a regular file".into());
     }
     trust(&meta, "the entry file")?;
-    if origin == Origin::Builtin {
-        // Native code: every directory the symlinks pass through counts too.
-        let mut current = real_entry.parent();
-        while let Some(parent) = current.filter(|p| *p != real_dir) {
-            let meta = fs::metadata(parent)
-                .map_err(|_| "the plugin directory cannot be read".to_string())?;
-            trust(&meta, "a directory holding the entry file")?;
-            current = parent.parent();
-        }
+    // Every intermediate directory between the entry file and the plugin directory must be trusted.
+    let mut current = real_entry.parent();
+    while let Some(parent) = current.filter(|p| *p != real_dir) {
+        let meta =
+            fs::metadata(parent).map_err(|_| "the plugin directory cannot be read".to_string())?;
+        trust(&meta, "a directory holding the entry file")?;
+        current = parent.parent();
     }
     Ok((real_entry, file_id(&meta)))
 }
@@ -643,47 +629,41 @@ fn trust(meta: &fs::Metadata, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds the runtime for a discovered plugin. Refuses a native plugin that
-/// is not built in, and re-checks the directory and entry file it is about
-/// to load, since time has passed since `discover`. Without an `engine` only
-/// native plugins can load.
+/// Builds the backend for a discovered plugin. Refuses a `command` plugin that
+/// is not built in, and re-checks the directory and entry file it is about to
+/// load, since time has passed since `discover`. Without an `engine`, WASM
+/// plugins fail to load.
 /// A WebAssembly plugin is bound to the world its manifest's `contract`
 /// names: from contract 2 on, it plans actions too.
-pub async fn load_runtime(
+pub async fn load_backend(
     d: &Discovered,
     engine: Option<&WasmEngine>,
-) -> Result<Arc<dyn PluginRuntime>, LoadError> {
-    if d.manifest.host == HostMode::Dylib && d.origin != Origin::Builtin {
-        return Err(LoadError::Refused {
-            message: "native plugins can only be built in".into(),
-        });
-    }
+) -> Result<PluginBackend, LoadError> {
     // The same reason as discovery's, whatever origin a copy claims.
-    if d.manifest.host == HostMode::Command && d.origin != Origin::Builtin {
+    if d.manifest.host() == HostMode::Command && d.origin != Origin::Builtin {
         return Err(LoadError::Refused {
             message: INSTALLED_COMMAND_HOST.into(),
         });
     }
     recheck(d).map_err(|message| LoadError::Refused { message })?;
-    match d.manifest.host {
+    match d.manifest.host() {
         // No code: the manager runs the plugin's commands itself.
-        HostMode::Command => Ok(CommandHost::runtime()),
-        HostMode::Dylib => Ok(Arc::new(DylibRuntime::load(&d.entry_path, CALL_TIMEOUT)?)),
+        HostMode::Command => Ok(PluginBackend::Command),
         HostMode::Wasm => {
             let engine = engine.ok_or_else(|| LoadError::Refused {
                 message: "the WebAssembly engine could not start".into(),
             })?;
-            if d.manifest.contract >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
-                return Ok(Arc::new(
+            if d.manifest.contract() >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
+                return Ok(PluginBackend::Code(Arc::new(
                     WasmRuntime::load_with_actions(engine, &d.entry_path, WasmLimits::default())
                         .await?,
-                ));
+                )));
             }
-            Ok(Arc::new(
+            Ok(PluginBackend::Code(Arc::new(
                 WasmRuntime::load(engine, &d.entry_path, WasmLimits::default()).await?,
-            ))
+            )))
         }
-        mode @ (HostMode::Process | HostMode::InProcess) => Err(LoadError::Refused {
+        mode => Err(LoadError::Refused {
             message: format!("host mode {mode} is not supported yet"),
         }),
     }
@@ -697,7 +677,7 @@ fn recheck(d: &Discovered) -> Result<(), String> {
         return Err(changed());
     }
     trust(&meta, "the plugin directory")?;
-    let (path, id) = entry_of(&d.dir, &d.manifest, d.origin)?;
+    let (path, id) = entry_of(&d.dir, &d.manifest)?;
     if path != d.entry_path || id != d.entry_id {
         return Err(changed());
     }

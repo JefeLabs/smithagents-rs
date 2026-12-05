@@ -23,9 +23,8 @@ use super::{
     notify_link_error, notify_unreachable, AgentsPane, CANCEL_CLOSE_ID, CLOSE_AGENT_LABEL,
     CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID, CONFIRM_CLOSE_ID,
 };
-use crate::link::LinkError;
 use crate::view_models::{StatusMessage, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
-use crate::views::answered;
+use crate::views::command_slot::CommandOutcome;
 
 const FAILED: &str = "Could not close the agent";
 /// What the confirmation says of an agent with a worktree.
@@ -44,61 +43,61 @@ impl AgentsPane {
             tracing::debug!(agent = %id, "a close is already in flight");
             return;
         }
-        let (close, timeout, name) = {
-            let state = self.state.read(cx);
+        let (close, timeout) = {
+            let conn = self.services.connection.read(cx);
             (
-                state
-                    .agent_commands()
+                conn.agent_commands()
                     .map(|commands| commands.close_agent(id)),
-                state.command_timeout(),
-                state
-                    .model()
-                    .agents()
-                    .iter()
-                    .find(|agent| agent.id == id)
-                    .map(|agent| agent.name.clone()),
+                conn.command_timeout(),
             )
         };
+        let name = self
+            .services
+            .agents
+            .read(cx)
+            .agent(id)
+            .map(|agent| agent.name.clone());
         let Some(close) = close else {
             notify_unreachable(FAILED, NOT_CONNECTED_TEXT, window, cx);
             return;
         };
         tracing::debug!(agent = %id, "closing an agent");
-        let timer = cx.background_executor().timer(timeout);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(close, timer).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_close(id, name, answer, window, cx)
-            });
-        });
-        self.closing.insert(id, task);
+        self.closing.spawn_in(
+            |this| &mut this.closing,
+            id,
+            timeout,
+            close,
+            window,
+            cx,
+            move |this, id, outcome, window, cx| {
+                this.finish_close(id, name, outcome, window, cx);
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time.
     fn finish_close(
         &mut self,
         id: AgentId,
         name: Option<String>,
-        answer: Option<Result<(), LinkError>>,
+        outcome: CommandOutcome<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.closing.remove(&id);
-        match answer {
-            Some(Ok(())) => {
+        match outcome {
+            CommandOutcome::Answered(()) => {
                 let text = name.map_or_else(
                     || "Agent closed".to_owned(),
                     |name| format!("Agent {name} closed"),
                 );
-                self.state.update(cx, |state, cx| {
-                    state.set_status(StatusMessage::info(text), cx)
+                self.services.chrome.update(cx, |chrome, cx| {
+                    chrome.set_status(StatusMessage::info(text), false, cx);
                 });
             }
-            Some(Err(e)) => {
+            CommandOutcome::Error(e) => {
                 tracing::warn!(agent = %id, error = %e.logged(), "cannot close an agent");
-                notify_link_error(&self.state, FAILED, &e, window, cx);
+                notify_link_error(&self.services.chrome, FAILED, &e, window, cx);
             }
-            None => {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!("the daemon did not answer the close of agent {id} in time");
                 notify_unreachable(FAILED, DAEMON_SILENT_TEXT, window, cx);
             }
@@ -108,9 +107,9 @@ impl AgentsPane {
     /// Whether agent `id` works in place in a plain folder, as the model has
     /// it.
     pub(super) fn works_in_place(&self, id: AgentId, cx: &App) -> bool {
-        self.state
+        self.services
+            .agents
             .read(cx)
-            .model()
             .agent(id)
             .is_some_and(Agent::works_in_place)
     }
@@ -124,7 +123,8 @@ impl AgentsPane {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let pane = cx.entity().downgrade();
         let in_place = self.works_in_place(id, cx);
-        move |menu, _, _| {
+        move |menu, window, cx| {
+            crate::views::overlay::occlude_popup_menu(window, cx);
             let (pane, name) = (pane.clone(), name.clone());
             menu.item(
                 PopupMenuItem::new(CLOSE_AGENT_LABEL)
@@ -163,7 +163,7 @@ pub(super) fn confirm_close(
     // The builder runs again whenever the dialog layer rebuilds; focus only
     // on the first run, so a rebuild never steals the focus back.
     let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
+    crate::views::overlay::open_alert_dialog(window, cx, move |alert, window, cx| {
         if first_build.replace(false) {
             cancel_focus.focus(window, cx);
         }

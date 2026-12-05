@@ -34,8 +34,6 @@ use crate::store::PlanToSend;
 const ARGS_OVER: &str = "the command's arguments are over 256 KiB together; nothing was run";
 /// A directory over [`MAX_COMMAND_CWD_BYTES`].
 const CWD_OVER: &str = "the command's directory is over 4096 bytes; nothing was run";
-/// More output than the host reads of an action's command.
-const TOO_MUCH_OUTPUT: &str = "the command printed more than 256 KiB";
 
 /// The plan of one run of an action bound to `binding`, on `target` (none
 /// for an action that applies to no record) with the checked `inputs`; the
@@ -140,7 +138,7 @@ pub(super) async fn prepare<'a>(
     if let Some(missing) = missing.into_iter().find(|m| m.name == decl.name) {
         return Err(clean_message(&commands::setup_message(&[missing])));
     }
-    match inner.secrets.command_env(&plugin.manifest.id, decl).await {
+    match inner.secrets.command_env(plugin.manifest.id(), decl).await {
         Ok(secrets) => Ok((decl, secrets)),
         Err((key, Unresolved(_))) => Err(clean_message(&format!(
             "the command's secret {key} did not resolve"
@@ -179,10 +177,6 @@ pub(super) async fn run(
     };
     match inner.commands.run_action(&decl.name, run, secrets).await {
         Ok(output) => judged(binding, &output, secrets),
-        Err(CommandRunError::TooMuchOutput) => Ended::Failed {
-            error: TOO_MUCH_OUTPUT.to_owned(),
-            started: true,
-        },
         Err(e) => Ended::Failed {
             started: !matches!(e, CommandRunError::NotFound | CommandRunError::NotStarted),
             error: clean_message(&e.to_string()),

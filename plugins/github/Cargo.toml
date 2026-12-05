@@ -14,8 +14,10 @@ name = "smithagents_plugin_github"
 # Pure logic over the plugin contract: nothing platform-specific, so the same
 # source builds natively and for wasm32-wasip2.
 [dependencies]
-smithagents-plugin-protocol = { path = "../../crates/plugin-protocol" }
+smithagents-plugin-sdk = { path = "../../crates/plugin-sdk" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-url.workspace = true
+
+[dev-dependencies]
+smithagents-plugin-protocol = { path = "../../crates/plugin-protocol" }

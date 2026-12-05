@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,11 +54,35 @@ const MAX_ROWS_READ: usize = 5 * MAX_LIMIT as usize;
 const MAX_WARNED_RUNS: usize = 4 * MAX_ROWS_READ;
 
 /// The ids of the runs whose record could not be read and was warned
-/// about, so that each is warned about once while the daemon runs rather
-/// than at every listing. It holds at most [`MAX_WARNED_RUNS`]: past that,
-/// a run it does not hold is warned about at each read, so none goes
-/// unreported.
-static WARNED_RUNS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// about, shared by a store's clones, so each is warned about once while
+/// the store is open rather than at every listing. It holds at most
+/// [`MAX_WARNED_RUNS`]: past that, a run it does not hold is warned about
+/// at each read, so none goes unreported.
+#[derive(Clone, Default)]
+pub(super) struct UnreadableRuns(Arc<Mutex<BTreeSet<String>>>);
+
+impl UnreadableRuns {
+    /// Whether to warn about the run `id` now: at its first unreadable read,
+    /// and at every one while the set is full and does not hold it.
+    fn first_sight(&self, id: &str) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.contains(id) {
+            return false;
+        }
+        if seen.len() < MAX_WARNED_RUNS {
+            seen.insert(id.to_owned());
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+}
 
 /// A run as the store keeps it: what the API shows (its `inputs` None), the
 /// inputs, and what is sent.
@@ -113,7 +137,7 @@ impl Store {
             .iter()
             .map(Columns::of)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO action_runs (id, batch_id, plugin_id, action, resource, target, \
@@ -152,7 +176,7 @@ impl Store {
     /// stored run is left as it was.
     pub async fn save_action_run(&self, run: &RunRecord) -> Result<(), StoreError> {
         let row = Columns::of(run)?;
-        update(&self.pool, row).await
+        update(self.state.writer(), row).await
     }
 
     /// Replaces the stored runs, all of them or none: one transaction, each
@@ -167,7 +191,7 @@ impl Store {
             .iter()
             .map(Columns::of)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         for row in rows {
             // On an error the transaction is rolled back as it drops.
             update(&mut *tx, row).await?;
@@ -178,12 +202,18 @@ impl Store {
 
     /// The run stored as `id`; `None` when there is none, or when its
     /// record cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
     pub async fn action_run(&self, id: ActionRunId) -> Result<Option<RunRecord>, StoreError> {
         let row = sqlx::query("SELECT id, run_json FROM action_runs WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
-        Ok(row.as_ref().and_then(record_of))
+        Ok(row
+            .as_ref()
+            .and_then(|r| record_of(r, &self.unreadable_runs)))
     }
 
     /// Newest proposal first, ties by id descending; `filter.limit`
@@ -208,14 +238,14 @@ impl Store {
             Some(id) => {
                 let row = sqlx::query("SELECT proposed_at, id FROM action_runs WHERE id = ?")
                     .bind(id.to_string())
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.state.reader())
                     .await?;
                 let Some(row) = row else {
                     return Ok(None);
                 };
                 // A run whose place cannot be read has no runs listed after
                 // it.
-                let Some(place) = place_of(&row) else {
+                let Some(place) = place_of(&row, &self.unreadable_runs) else {
                     return Ok(Some(Vec::new()));
                 };
                 Some(place)
@@ -232,18 +262,19 @@ impl Store {
             }
             let rows = listing(filter, after.as_ref(), wanted)
                 .build()
-                .fetch_all(&self.pool)
+                .persistent(false)
+                .fetch_all(self.state.reader())
                 .await?;
             read += rows.len();
             for row in &rows {
                 // On from the last row read, whether its record could be
                 // read or not; a row whose place cannot be read ends the
                 // page with what was kept.
-                let Some(place) = place_of(row) else {
+                let Some(place) = place_of(row, &self.unreadable_runs) else {
                     return Ok(Some(kept));
                 };
                 after = Some(place);
-                kept.extend(record_of(row));
+                kept.extend(record_of(row, &self.unreadable_runs));
             }
             if rows.len() < wanted {
                 break;
@@ -262,11 +293,11 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, run_json FROM action_runs WHERE open = 1 ORDER BY proposed_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows
             .iter()
-            .filter_map(record_of)
+            .filter_map(|r| record_of(r, &self.unreadable_runs))
             .filter(|r| r.run.is_open())
             .collect())
     }
@@ -285,7 +316,7 @@ impl Store {
              AND awaits_decision = 1 ORDER BY proposed_at, id",
         )
         .bind(ts(by))
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows.iter().filter_map(id_of).collect())
     }
@@ -301,7 +332,7 @@ impl Store {
         )
         .bind(RunState::Running.name())
         .bind(RunState::Proposed.name())
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         Ok(rows.iter().filter_map(id_of).collect())
     }
@@ -349,11 +380,11 @@ where
 /// `None` when either cannot be read as text (edited by hand), so that
 /// the row is unreadable like any other: warned about once, by its id as
 /// [`record_of`] reads it (empty when that cannot be read either).
-fn place_of(row: &SqliteRow) -> Option<(String, String)> {
+fn place_of(row: &SqliteRow, warned: &UnreadableRuns) -> Option<(String, String)> {
     match (row.try_get("proposed_at"), row.try_get("id")) {
         (Ok(proposed_at), Ok(id)) => Some((proposed_at, id)),
         _ => {
-            warn_unreadable(&row.try_get::<String, _>("id").unwrap_or_default());
+            warn_unreadable(&row.try_get::<String, _>("id").unwrap_or_default(), warned);
             None
         }
     }
@@ -493,8 +524,8 @@ fn as_kept(record: &RunRecord) -> Cow<'_, RunRecord> {
 /// so a run that could never be changed or ended), so that one such row
 /// neither fails a listing nor stops the daemon's start, and is never read
 /// as another run. The warning names the run by its id, never by what the row holds,
-/// once while the daemon runs ([`WARNED_RUNS`]).
-fn record_of(row: &SqliteRow) -> Option<RunRecord> {
+/// once while the store is open ([`UnreadableRuns`]).
+fn record_of(row: &SqliteRow, warned: &UnreadableRuns) -> Option<RunRecord> {
     let id = row.try_get::<String, _>("id").unwrap_or_default();
     let record = row
         .try_get::<String, _>("run_json")
@@ -502,30 +533,17 @@ fn record_of(row: &SqliteRow) -> Option<RunRecord> {
         .and_then(|json| serde_json::from_str::<RunRecord>(&json).ok())
         .filter(|record| record.run.id.to_string() == id && over_bound(record).is_none());
     if record.is_none() {
-        warn_unreadable(&id);
+        warn_unreadable(&id, warned);
     }
     record
 }
 
 /// Warns that the run `id`'s row cannot be read and is left out, naming
-/// it by its id only, once while the daemon runs ([`first_sight`]).
-fn warn_unreadable(id: &str) {
-    if first_sight(id) {
+/// it by its id only, once while the store is open ([`UnreadableRuns::first_sight`]).
+fn warn_unreadable(id: &str, warned: &UnreadableRuns) {
+    if warned.first_sight(id) {
         tracing::warn!(run_id = ?id, "the stored record of an action run cannot be read, so it is left out");
     }
-}
-
-/// Whether to warn about the run `id` now: at its first unreadable read,
-/// and at every one while [`WARNED_RUNS`] is full and does not hold it.
-fn first_sight(id: &str) -> bool {
-    let mut seen = WARNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
-    if seen.contains(id) {
-        return false;
-    }
-    if seen.len() < MAX_WARNED_RUNS {
-        seen.insert(id.to_owned());
-    }
-    true
 }
 
 /// Whether `text` has more than `max` characters, read no further than
@@ -692,7 +710,7 @@ mod tests {
     };
     use smithagents_core::ids::{ActionBatchId, ActionRunId};
     use smithagents_plugin_protocol::{
-        Auth, HttpMethod, HttpRequest, MAX_PLAN_BODY_BYTES, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS,
+        Auth, HttpRequest, MAX_PLAN_BODY_BYTES, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS,
         MAX_PLAN_HEADER_BYTES, MAX_PLAN_REQUESTS, MAX_PLAN_TEXT_BYTES, MAX_PLAN_URL_BYTES,
         MAX_SOURCE_VERSION_BYTES,
     };
@@ -730,20 +748,17 @@ mod tests {
     /// `POST` whose body is 3 bytes, the last of them not UTF-8, and shows
     /// it with its header, its credential and its body's text.
     fn record(plugin: &str, state: RunState, when: DateTime<Utc>) -> RunRecord {
-        let send = ActionPlan {
-            summary: "Add a note to Item item-1".into(),
-            details: vec!["3 bytes".into()],
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: "https://fixture.invalid/note?draft=1".into(),
-                headers: vec![("X-Fixture".into(), "note".into())],
-                body: Some(vec![b'h', b'i', 0xff]),
-                auth: Some(Auth::Bearer {
+        let send = ActionPlan::new(
+            "Add a note to Item item-1",
+            vec![HttpRequest::post("https://fixture.invalid/note?draft=1")
+                .with_headers(vec![("X-Fixture".into(), "note".into())])
+                .with_body(Some(vec![b'h', b'i', 0xff]))
+                .with_auth(Some(Auth::Bearer {
                     secret: "token".into(),
-                }),
-            }],
-            source_version: Some("2026-11-30T08:59:00Z".into()),
-        };
+                }))],
+        )
+        .with_details(vec!["3 bytes".into()])
+        .with_source_version(Some("2026-11-30T08:59:00Z".into()));
         let shown = RunPlan::Requests {
             summary: "Add a note to Item item-1".into(),
             details: vec!["3 bytes".into()],
@@ -832,7 +847,7 @@ mod tests {
             "SELECT state, awaits_decision, open, target FROM action_runs WHERE id = ?",
         )
         .bind(id.to_string())
-        .fetch_one(&store.pool)
+        .fetch_one(store.state.reader())
         .await
         .unwrap();
         (
@@ -1376,7 +1391,7 @@ mod tests {
         assert!(!runs[4].run.is_open());
         sqlx::query("UPDATE action_runs SET open = 1 WHERE id = ?")
             .bind(runs[4].run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(
@@ -1415,12 +1430,9 @@ mod tests {
 
     /// Whether the store holds the run `id` as warned about: a later
     /// unreadable read of it does not warn again.
-    fn warned_about(id: ActionRunId) -> bool {
-        let held = WARNED_RUNS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&id.to_string());
-        held && !first_sight(&id.to_string())
+    fn warned_about(store: &Store, id: ActionRunId) -> bool {
+        let key = id.to_string();
+        store.unreadable_runs.contains(&key) && !store.unreadable_runs.first_sight(&key)
     }
 
     /// Inserts by hand an open row of plugin `fixture` for `id`, proposed
@@ -1437,7 +1449,7 @@ mod tests {
         .bind(ts(when))
         .bind(ts(when))
         .bind(run_json)
-        .execute(&store.pool)
+        .execute(store.state.writer())
         .await
         .unwrap();
     }
@@ -1463,7 +1475,7 @@ mod tests {
         ] {
             row_by_hand(&store, id, at(2), run_json).await;
             // Not read yet, so not warned about.
-            assert!(!warned_about(id));
+            assert!(!warned_about(&store, id));
         }
 
         let captured = Captured::default();
@@ -1479,7 +1491,7 @@ mod tests {
             // After the first round each is held as warned about, so the
             // reads of the later rounds warn of none again.
             for id in [cut_short, not_a_record, elsewhere] {
-                assert_eq!(warned_about(id), round > 0, "round {round}");
+                assert_eq!(warned_about(&store, id), round > 0, "round {round}");
             }
             assert_eq!(list(&store, RunFilter::default()).await, [good.run.id]);
             assert_eq!(ids(&store.open_action_runs().await.unwrap()), [good.run.id]);
@@ -1510,7 +1522,7 @@ mod tests {
         // however often it is read.
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         for id in [cut_short, not_a_record, elsewhere] {
-            assert!(warned_about(id));
+            assert!(warned_about(&store, id));
             let warnings = logs
                 .lines()
                 .filter(|l| {
@@ -1624,12 +1636,12 @@ mod tests {
         .bind(ts(at(3)))
         .bind(ts(at(3)))
         .bind(serde_json::to_string(&hidden).unwrap())
-        .execute(&store.pool)
+        .execute(store.state.writer())
         .await
         .unwrap();
         let kind: String = sqlx::query("SELECT typeof(id) FROM action_runs WHERE proposed_at = ?")
             .bind(ts(at(3)))
-            .fetch_one(&store.pool)
+            .fetch_one(store.state.reader())
             .await
             .unwrap()
             .get(0);
@@ -1661,7 +1673,7 @@ mod tests {
         sqlx::query("UPDATE action_runs SET proposed_at = ? WHERE id = ?")
             .bind(ts(at(4)).into_bytes())
             .bind(late.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         let captured = Captured::default();
@@ -1676,7 +1688,7 @@ mod tests {
         for _ in 0..2 {
             assert!(list(&store, RunFilter::default()).await.is_empty());
         }
-        assert!(warned_about(late.run.id));
+        assert!(warned_about(&store, late.run.id));
         let latest = RunFilter {
             before: Some(late.run.id),
             ..Default::default()
@@ -1735,29 +1747,27 @@ mod tests {
             requests: vec![shown; MAX_PLAN_REQUESTS],
         });
         let base = "https://fixture.invalid/";
-        let request = HttpRequest {
-            method: HttpMethod::Post,
-            url: format!("{base}{}", "n".repeat(MAX_PLAN_URL_BYTES - base.len())),
-            headers: (0..MAX_PLAN_HEADERS)
+        let request = HttpRequest::post(format!(
+            "{base}{}",
+            "n".repeat(MAX_PLAN_URL_BYTES - base.len())
+        ))
+        .with_headers(
+            (0..MAX_PLAN_HEADERS)
                 .map(|n| {
                     let value = "v".repeat(MAX_PLAN_HEADER_BYTES / MAX_PLAN_HEADERS - 4);
                     (format!("X-{n:0>2}"), value)
                 })
                 .collect(),
-            body: None,
-            auth: Some(Auth::Bearer {
-                secret: "token".into(),
-            }),
-        };
+        )
+        .with_auth(Some(Auth::Bearer {
+            secret: "token".into(),
+        }));
         let mut requests = vec![request; MAX_PLAN_REQUESTS];
         requests[0].body = Some(vec![0xff; MAX_PLAN_BODY_BYTES]);
         r.plan = Some(PlanToSend::Requests {
-            plan: ActionPlan {
-                summary: "s".repeat(MAX_PLAN_TEXT_BYTES),
-                details: vec!["d".repeat(MAX_PLAN_TEXT_BYTES); MAX_PLAN_DETAILS],
-                requests,
-                source_version: Some("v".repeat(MAX_SOURCE_VERSION_BYTES)),
-            },
+            plan: ActionPlan::new("s".repeat(MAX_PLAN_TEXT_BYTES), requests)
+                .with_details(vec!["d".repeat(MAX_PLAN_TEXT_BYTES); MAX_PLAN_DETAILS])
+                .with_source_version(Some("v".repeat(MAX_SOURCE_VERSION_BYTES))),
         });
         r.run.plan_digest = Some(made_up_digest());
         r.run.outcome = Some(RunOutcome {
@@ -1981,7 +1991,7 @@ mod tests {
     ) -> Vec<String> {
         listing_as("EXPLAIN QUERY PLAN SELECT", filter, after, 50)
             .build()
-            .fetch_all(&store.pool)
+            .fetch_all(store.state.reader())
             .await
             .unwrap()
             .iter()
@@ -2073,7 +2083,7 @@ mod tests {
         ] {
             let steps: Vec<String> =
                 sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                    .fetch_all(&store.pool)
+                    .fetch_all(store.state.reader())
                     .await
                     .unwrap()
                     .iter()
@@ -2176,7 +2186,7 @@ mod tests {
         // A row whose id is no id is left out, as an unreadable row is.
         sqlx::query("UPDATE action_runs SET id = 'not-an-id' WHERE id = ?")
             .bind(old.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(
@@ -2203,7 +2213,7 @@ mod tests {
         sqlx::query("UPDATE action_runs SET run_json = ? WHERE id = ?")
             .bind(serde_json::to_string(&past).unwrap())
             .bind(over.run.id.to_string())
-            .execute(&store.pool)
+            .execute(store.state.writer())
             .await
             .unwrap();
         assert_eq!(store.action_run(over.run.id).await.unwrap(), None);

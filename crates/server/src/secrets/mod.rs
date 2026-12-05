@@ -59,7 +59,6 @@ use smithagents_plugin_host::{
     CommandFinder, Secret, SecretError, SecretSource, Unresolved, NOTHING_CONFIGURED,
 };
 use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
-use tokio::sync::watch;
 
 /// What the daemon's log gives for an agent environment that could not be
 /// put together: a class that names no variable.
@@ -148,13 +147,13 @@ struct Inner {
     plugins: BTreeMap<String, Plugin>,
     /// Finds a provider's command, as `memory` finds a plugin's own.
     finder: CommandFinder,
-    /// The manager's view, once the daemon has given it
-    /// ([`SecretsService::connect`]).
-    view: watch::Sender<Option<PluginsView>>,
-    /// The file as it was last read. Its lock is held only to read the file
-    /// again (which never blocks: see [`SecretsFile::refresh`]) and to look
-    /// at what was read, never across an `.await`.
-    file: Mutex<SecretsFile>,
+    /// The manager's view, wired atomically at startup (`None` in standalone tests).
+    view: Option<PluginsView>,
+    /// The file as it was last read. Serialized by an async mutex and refreshed
+    /// on Tokio's blocking pool so workers never perform blocking file I/O.
+    file: Arc<tokio::sync::Mutex<SecretsFile>>,
+    /// Cached snapshot of `file.current()` for sync [`SecretSource::forget`].
+    last_read: Mutex<FileRead>,
     /// What commands answered, per source.
     memory: Memory,
     /// What the last resolution of each consumer found. Never held across an
@@ -286,10 +285,11 @@ impl SecretsService {
         plugins: &[LoadedPlugin],
         finder: CommandFinder,
         bus: EventBus,
+        view: Option<PluginsView>,
     ) -> SecretsService {
         let mut kept = BTreeMap::new();
         for loaded in plugins {
-            kept.entry(loaded.manifest.id.to_string())
+            kept.entry(loaded.manifest.id().to_string())
                 .or_insert_with(|| Plugin::new(loaded));
         }
         SecretsService {
@@ -298,8 +298,11 @@ impl SecretsService {
                 home: paths.home.clone(),
                 plugins: kept,
                 finder: finder.clone(),
-                view: watch::Sender::new(None),
-                file: Mutex::new(SecretsFile::new(paths.secrets_path())),
+                view,
+                file: Arc::new(tokio::sync::Mutex::new(SecretsFile::new(
+                    paths.secrets_path(),
+                ))),
+                last_read: Mutex::new(FileRead::Missing),
                 memory: Memory::new(finder),
                 found: Mutex::default(),
                 env_unusable: Mutex::default(),
@@ -312,18 +315,9 @@ impl SecretsService {
         }
     }
 
-    /// Given once, right after the manager starts: the service asks the
-    /// manager through this view only, and never keeps it alive. Until then
-    /// a provider's resolution waits, for at most 10 s on tokio's clock,
-    /// and is then answered as its provider being turned off; the overview
-    /// shows every provider as turned off.
-    pub fn connect(&self, plugins: PluginsView) {
-        self.inner.view.send_replace(Some(plugins));
-    }
-
     /// Runs nothing (it reads the file when it has changed).
     pub async fn overview(&self) -> SecretsOverview {
-        self.inner.overview()
+        self.inner.overview().await
     }
 
     /// Drops what is remembered for the scope, resolves it now, four at a time,
@@ -348,7 +342,7 @@ impl SecretsService {
     /// environment drops what their sources answered, and is merged with
     /// nothing.
     pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
-        let inner = &*self.inner;
+        let inner = &self.inner;
         let plugins: Vec<&Plugin> = match &scope {
             CheckScope::All => inner.plugins.values().collect(),
             CheckScope::Plugin(id) => {
@@ -361,7 +355,7 @@ impl SecretsService {
         match &scope {
             CheckScope::All => {
                 if inner.checks_begun.load(Ordering::SeqCst) != asked {
-                    return Ok(inner.overview());
+                    return Ok(inner.overview().await);
                 }
                 inner.checks_begun.fetch_add(1, Ordering::SeqCst);
                 inner.memory.drop_all();
@@ -371,7 +365,7 @@ impl SecretsService {
             CheckScope::AgentEnv => {}
         }
         let variables = match &scope {
-            CheckScope::All | CheckScope::AgentEnv => inner.variables().unwrap_or_default(),
+            CheckScope::All | CheckScope::AgentEnv => inner.variables().await.unwrap_or_default(),
             CheckScope::Plugin(_) => Vec::new(),
         };
         if scope == CheckScope::AgentEnv {
@@ -414,7 +408,7 @@ impl SecretsService {
             .filter(|(plugin, all)| *all && !plugin.secrets.is_empty())
             .map(|(plugin, _)| &plugin.id);
         inner.renew(resolving).await;
-        Ok(inner.overview())
+        Ok(inner.overview().await)
     }
 
     /// Writes the entry, resolves it once, answers its status. A provider
@@ -493,7 +487,7 @@ impl SecretsService {
         // What was written is resolved, also when the owner has changed the
         // file by hand since: the overview shows it only while the entry
         // still points there.
-        let ticket = self.inner.with_file(|_| self.inner.ticket());
+        let ticket = self.inner.with_file(|_| self.inner.ticket()).await;
         let variable = Variable {
             name: name.to_owned(),
             source,
@@ -585,10 +579,10 @@ impl Plugin {
             Origin::Installed => false,
         };
         Plugin {
-            id: manifest.id.clone(),
-            name: manifest.name.clone(),
+            id: manifest.id().clone(),
+            name: manifest.name().to_owned(),
             secrets: manifest
-                .secrets
+                .secrets()
                 .iter()
                 .map(|decl| Declared {
                     key: decl.key.clone(),
@@ -612,7 +606,7 @@ impl Plugin {
 fn own_command(manifest: &Manifest, decl: &SecretDecl) -> Option<Source> {
     let source = decl.from_command.as_ref()?;
     let command = manifest
-        .commands
+        .commands()
         .iter()
         .find(|c| c.name == source.command)?;
     Some(Source::PluginCommand {
@@ -662,33 +656,57 @@ impl Inner {
     }
 
     /// `f` of the file as it is now. A file that changed since the last read
-    /// is read again, and every memory dropped before the lock is let go, so
-    /// no entry of the new file is followed to an answer remembered under
-    /// the old one; the change is then published.
-    fn with_file<T>(&self, f: impl FnOnce(&SecretsFile) -> T) -> T {
-        let (changed, out) = {
-            let mut file = lock(&self.file);
-            let changed = file.refresh();
-            if changed {
-                self.memory.drop_all();
+    /// is read again on Tokio's blocking pool, and every memory dropped before
+    /// the lock is let go, so no entry of the new file is followed to an answer
+    /// remembered under the old one; the change is then published.
+    async fn with_file<T>(&self, f: impl FnOnce(&SecretsFile) -> T) -> T {
+        let guard = self.file.clone().lock_owned().await;
+        let (guard, changed) = match tokio::task::spawn_blocking(move || {
+            let mut guard = guard;
+            let changed = guard.refresh();
+            (guard, changed)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!(panicked = e.is_panic(), "secrets file refresh failed");
+                (self.file.clone().lock_owned().await, false)
             }
-            (changed, f(&file))
         };
+        if changed {
+            self.memory.drop_all();
+        }
+        *lock(&self.last_read) = guard.current().clone();
+        let out = f(&guard);
+        drop(guard);
         if changed {
             self.publish();
         }
         out
     }
 
-    /// After the service wrote the file: it is read again, every memory is
-    /// dropped and the write is published, also when the write was the
-    /// first sight of the file.
-    fn written(&self) {
+    /// After the service wrote the file: it is read again on Tokio's blocking
+    /// pool, every memory is dropped and the write is published, also when the
+    /// write was the first sight of the file.
+    async fn written(&self) {
+        let guard = self.file.clone().lock_owned().await;
+        let guard = match tokio::task::spawn_blocking(move || {
+            let mut guard = guard;
+            guard.refresh();
+            guard
+        })
+        .await
         {
-            let mut file = lock(&self.file);
-            file.refresh();
-            self.memory.drop_all();
-        }
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::error!(panicked = e.is_panic(), "secrets file refresh failed");
+                self.file.clone().lock_owned().await
+            }
+        };
+        self.memory.drop_all();
+        *lock(&self.last_read) = guard.current().clone();
+        drop(guard);
         self.publish();
     }
 
@@ -711,8 +729,9 @@ impl Inner {
         plugin: &Plugin,
         decl: &Declared,
     ) -> (SecretStatus, Result<Secret, Unresolved>) {
-        let (ticket, plan) =
-            self.with_file(|file| (self.ticket(), plan(file.current(), plugin, decl)));
+        let (ticket, plan) = self
+            .with_file(|file| (self.ticket(), plan(file.current(), plugin, decl)))
+            .await;
         let settled = self.settle(ticket, plan, plugin.provider.is_some()).await;
         let found = &settled.found;
         let status = decl.status(origin_of(found.source.as_ref()), Some(found));
@@ -832,7 +851,7 @@ impl Inner {
 
     /// The variables of `[agent_env]` in the file as it is now, by name, each
     /// with the ticket of its resolution; or why the file cannot be used.
-    fn variables(&self) -> Result<Vec<Variable>, Unusable> {
+    async fn variables(&self) -> Result<Vec<Variable>, Unusable> {
         self.with_file(|file| match file.current() {
             FileRead::Missing => Ok(Vec::new()),
             FileRead::Unusable(unusable) => Err(unusable.clone()),
@@ -844,6 +863,7 @@ impl Inner {
                 })
                 .collect()),
         })
+        .await
     }
 
     /// Every variable of `[agent_env]`, resolved four at a time, or the
@@ -853,7 +873,7 @@ impl Inner {
         self: &Arc<Self>,
         skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
     ) -> Result<AgentEnv, String> {
-        let variables = self.variables();
+        let variables = self.variables().await;
         self.env_by_the_file(variables.as_ref().err());
         let mut variables =
             variables.map_err(|unusable| agent_env::file_unusable(unusable.sentence()))?;
@@ -934,9 +954,11 @@ impl Inner {
         let Some((known, _)) = self.provider(provider) else {
             return provider::unknown(provider);
         };
-        // Before `connect`, the resolution below waits for it.
-        let view = self.view.borrow().clone();
-        if view.is_some_and(|view| !view.commands_usable(provider.as_ref())) {
+        if !self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.commands_usable(provider.as_ref()))
+        {
             return provider::turned_off(&known.name);
         }
         let svc = SecretsService {
@@ -1003,7 +1025,7 @@ impl Inner {
             .into_iter()
             .flat_map(|known| known.secrets.iter().filter_map(|decl| decl.command.clone()))
             .collect();
-        if let FileRead::Read(entries) = lock(&self.file).current() {
+        if let FileRead::Read(entries) = &*lock(&self.last_read) {
             sources.extend(
                 entries
                     .iter()
@@ -1027,7 +1049,7 @@ impl Inner {
     /// leaves any other as it is. Nothing before `connect`. The caller holds
     /// none of the service's locks.
     async fn renew(&self, plugins: impl Iterator<Item = &PluginId>) {
-        let Some(view) = self.view.borrow().clone() else {
+        let Some(view) = self.view.as_ref() else {
             return;
         };
         for plugin in plugins {
@@ -1035,46 +1057,59 @@ impl Inner {
         }
     }
 
-    fn overview(&self) -> SecretsOverview {
-        let (file, unusable, sources, variables, unused) = self.with_file(|file| {
-            let read = file.current();
-            // The file's sentence while it cannot be used.
-            let unusable = match read {
-                FileRead::Unusable(unusable) => Some(unusable.sentence().to_owned()),
-                FileRead::Missing | FileRead::Read(_) => None,
-            };
-            let sources: Vec<Vec<Option<Source>>> = self
+    async fn overview(self: &Arc<Self>) -> SecretsOverview {
+        let (file, unusable, sources, variables, unused) = self
+            .with_file(|file| {
+                let read = file.current();
+                // The file's sentence while it cannot be used.
+                let unusable = match read {
+                    FileRead::Unusable(unusable) => Some(unusable.sentence().to_owned()),
+                    FileRead::Missing | FileRead::Read(_) => None,
+                };
+                let sources: Vec<Vec<Option<Source>>> = self
+                    .plugins
+                    .values()
+                    .map(|plugin| {
+                        plugin
+                            .secrets
+                            .iter()
+                            .map(|decl| source_now(read, plugin, decl))
+                            .collect()
+                    })
+                    .collect();
+                // By name: the entries are sorted by table, then key.
+                let variables: Vec<(String, Source)> = match read {
+                    FileRead::Read(entries) => agent_env_entries(entries)
+                        .map(|(name, pointer)| (name.to_owned(), Source::File(pointer.clone())))
+                        .collect(),
+                    FileRead::Missing | FileRead::Unusable(_) => Vec::new(),
+                };
+                (
+                    file.status(),
+                    unusable,
+                    sources,
+                    variables,
+                    self.unused(read),
+                )
+            })
+            .await;
+        // Asks the manager and probes PATH on Tokio's blocking pool, holding
+        // none of the service's locks.
+        let shared = Arc::clone(self);
+        let providers = tokio::task::spawn_blocking(move || {
+            shared
                 .plugins
                 .values()
-                .map(|plugin| {
-                    plugin
-                        .secrets
-                        .iter()
-                        .map(|decl| source_now(read, plugin, decl))
-                        .collect()
+                .filter_map(|plugin| {
+                    Some(provider::info(&shared, plugin, plugin.provider.as_ref()?))
                 })
-                .collect();
-            // By name: the entries are sorted by table, then key.
-            let variables: Vec<(String, Source)> = match read {
-                FileRead::Read(entries) => agent_env_entries(entries)
-                    .map(|(name, pointer)| (name.to_owned(), Source::File(pointer.clone())))
-                    .collect(),
-                FileRead::Missing | FileRead::Unusable(_) => Vec::new(),
-            };
-            (
-                file.status(),
-                unusable,
-                sources,
-                variables,
-                self.unused(read),
-            )
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(panicked = e.is_panic(), "secrets provider overview failed");
+            Vec::new()
         });
-        // Asks the manager, holding none of the service's locks.
-        let providers = self
-            .plugins
-            .values()
-            .filter_map(|plugin| Some(provider::info(self, plugin, plugin.provider.as_ref()?)))
-            .collect();
         let found = lock(&self.found);
         let plugins = self
             .plugins
@@ -1165,7 +1200,7 @@ impl Inner {
         allowed: impl FnOnce(&FileRead) -> Result<(), SecretsError>,
     ) -> Result<bool, SecretsError> {
         let turn = self.writing.clone().lock_owned().await;
-        self.with_file(|file| allowed(file.current()))?;
+        self.with_file(|file| allowed(file.current())).await?;
         let (path, table, key) = (self.path.clone(), table.to_owned(), key.to_owned());
         let written = tokio::task::spawn_blocking(move || {
             // Held until the write ends, also when its caller stops waiting.
@@ -1186,7 +1221,7 @@ impl Inner {
         .await;
         match written {
             Ok(Ok(true)) => {
-                self.written();
+                self.written().await;
                 Ok(true)
             }
             Ok(Ok(false)) => Ok(false),
@@ -1366,5 +1401,39 @@ mod tests {
              this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a \
              provider."
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn secrets_file_refresh_runs_off_current_thread_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: tmp.path().to_path_buf(),
+        };
+        paths.ensure_dirs().unwrap();
+        std::fs::write(
+            paths.secrets_path(),
+            "[agent_env]\nDEMO = { env = \"PATH\" }\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(paths.secrets_path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let svc = SecretsService::new(
+            &paths,
+            &[],
+            CommandFinder::default(),
+            EventBus::new(16),
+            None,
+        );
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            true
+        });
+        let overview = svc.overview().await;
+        assert!(ticker.await.unwrap());
+        assert_eq!(overview.agent_env.len(), 1);
     }
 }

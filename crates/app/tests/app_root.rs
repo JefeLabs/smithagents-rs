@@ -326,8 +326,10 @@ fn kinds(calls: Vec<HostCall>) -> Vec<String> {
             HostCall::Open { spec, .. } => format!("open {} {}", spec.id.0, spec.title),
             HostCall::Close(id) => format!("close {}", id.0),
             HostCall::Show(id) => format!("show {}", id.0),
+            HostCall::SetHidden(hidden) => format!("hidden {hidden}"),
             HostCall::SetBounds(_) => "bounds".to_owned(),
             HostCall::PushTheme(_) => "theme".to_owned(),
+            HostCall::PushEvent { id, .. } => format!("event {}", id.0),
             HostCall::OpenExternal(url) => format!("external {}", url.as_str()),
             HostCall::Shutdown => "shutdown".to_owned(),
         })
@@ -1299,9 +1301,17 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
         },
     );
     frame(cx, window);
+    assert!(
+        !root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "webview starts unoccluded"
+    );
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, OPEN_DELAY);
     assert!(popover(cx, window).is_some(), "the popover shows");
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover occludes the webview"
+    );
 
     let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
     capture_now(cx, window, &feedback, &setup);
@@ -1310,6 +1320,10 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
         root.read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some())
     };
     assert!(annotating(cx), "the annotator is open");
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "annotator keeps webview occluded"
+    );
     assert_eq!(
         popover(cx, window),
         None,
@@ -1324,6 +1338,36 @@ fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestA
     assert!(
         popover(cx, window).is_some(),
         "the popover did not come back"
+    );
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover still keeps webview occluded after annotator closes"
+    );
+
+    // Opening the Workspaces page while popover is still open stacks another
+    // occlusion guard, and closing the page leaves webview hidden until
+    // everything closes.
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page(window, cx))
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(root.read_with(cx, |root, _| root.engine().is_hidden()));
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.hide_page(window, cx))
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(
+        root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "popover still keeps webview occluded after page closes"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None);
+    assert!(
+        !root.read_with(cx, |root, _| root.engine().is_hidden()),
+        "once page and popover are both closed, webview unhides"
     );
 }
 
@@ -5751,24 +5795,37 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     assert_eq!(alive(&remotes), 1);
 
     // Away to the other Workspace, whose runtime is on that machine: the old
-    // shell's link, its relay and its thread went before the next shell was
-    // asked for.
+    // shell's link teardown detaches off the UI thread while the new shell
+    // opens cleanly, and finishes dropping the old remote + relay port in the
+    // background.
     open_workspace(cx, window, &root, &near);
     assert_eq!(open_id(cx, &root), near);
-    assert_eq!(
-        at_each_build.borrow()[1],
-        (0, Some(true)),
-        "the first link and its relay's port were gone before the next shell"
+    assert_eq!(at_each_build.borrow()[0], (0, None));
+    assert!(
+        at_each_build.borrow()[1].0 <= 1,
+        "at most the stopped link's background teardown remained: {:?}",
+        *at_each_build.borrow()
     );
+    until(cx, "only one link exists and first relay closes", &|_| {
+        alive(&remotes) == 1 && std::net::TcpListener::bind(("127.0.0.1", relay)).is_ok()
+    });
     assert_eq!(alive(&remotes), 1, "one link exists");
 
-    // Opened again: the same, and only its new link is alive.
+    // Opened again: teardown runs off the UI thread, so at_each_build[2].0 is
+    // at most 1 when ShellFactory runs and drops back to 1 (the new link only)
+    // once the background join completes.
     open_workspace(cx, window, &root, &far());
-    assert_eq!(
-        *at_each_build.borrow(),
-        [(0, None), (0, Some(true)), (0, Some(true))]
+    let at = at_each_build.borrow();
+    assert_eq!(at.len(), 3);
+    assert!(
+        at[2].0 <= 1,
+        "at most the previous link's background teardown remained: {:?}",
+        *at
     );
+    assert_eq!(at[2].1, Some(true), "the first relay's port is free");
+    drop(at);
     assert_eq!(remotes.borrow().len(), 3, "a new link was built");
+    until(cx, "the old link to drop", &|_| alive(&remotes) == 1);
     assert_eq!(alive(&remotes), 1, "one link exists");
     assert!(remotes.borrow()[2].upgrade().is_some(), "it is the new one");
     assert!(!shell_state(cx, &root).read_with(cx, |state, _| state.link().unwrap().is_finished()));

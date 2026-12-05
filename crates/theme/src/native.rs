@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::color::{Oklch, Srgb};
+use crate::color::{Oklch, OutOfGamut, Srgb};
 use crate::tokens::{Appearance, ThemeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +18,7 @@ pub struct NativeTheme {
 
 impl NativeTheme {
     /// The agent color for `hue` (degrees) at this theme's lightness/chroma.
-    /// Falls back to a neutral gray of the same lightness if the combination
+    /// Falls back to a neutral gray of clamped lightness if the combination
     /// is outside the sRGB gamut (a validated set never is).
     pub fn agent_color(&self, hue: f64) -> Srgb {
         Oklch {
@@ -28,33 +28,32 @@ impl NativeTheme {
         }
         .to_srgb()
         .unwrap_or_else(|_| {
-            Oklch {
-                l: self.agent_l,
-                c: 0.0,
-                h: 0.0,
-            }
-            .to_srgb()
-            .expect("achromatic colors are in gamut")
+            let l = if self.agent_l.is_finite() {
+                self.agent_l.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            Oklch { l, c: 0.0, h: 0.0 }.to_srgb().unwrap_or(Srgb {
+                r: 128,
+                g: 128,
+                b: 128,
+            })
         })
     }
 }
 
 impl ThemeSet {
-    /// Converts theme `id` to sRGB. Requires a validated set; panics if a
-    /// token is out of gamut. Returns `None` for an unknown id.
-    pub fn native(&self, id: &str) -> Option<NativeTheme> {
-        let theme = self.theme(id)?;
-        let colors = theme
-            .colors
-            .iter()
-            .map(|(name, c)| {
-                let rgb = c
-                    .to_srgb()
-                    .unwrap_or_else(|e| panic!("theme {id} token {name}: {e}"));
-                (name.clone(), rgb)
-            })
-            .collect();
-        Some(NativeTheme {
+    /// Converts theme `id` to sRGB. Returns `Ok(None)` for an unknown id, or
+    /// `Err(OutOfGamut)` if a token is outside the sRGB gamut.
+    pub fn native(&self, id: &str) -> Result<Option<NativeTheme>, OutOfGamut> {
+        let Some(theme) = self.theme(id) else {
+            return Ok(None);
+        };
+        let mut colors = BTreeMap::new();
+        for (name, c) in &theme.colors {
+            colors.insert(name.clone(), c.to_srgb()?);
+        }
+        Ok(Some(NativeTheme {
             id: theme.id.clone(),
             name: theme.name.clone(),
             appearance: theme.appearance,
@@ -62,6 +61,6 @@ impl ThemeSet {
             radius_px: self.base.radius_px,
             agent_l: theme.agent.l,
             agent_c: theme.agent.c,
-        })
+        }))
     }
 }

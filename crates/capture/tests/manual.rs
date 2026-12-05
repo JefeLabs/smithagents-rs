@@ -33,6 +33,7 @@ fn real_capture_of_a_running_app_window() {
             height,
         },
         scale: 1.0,
+        window_id: None,
     };
 
     let shot = XcapCapturer::new()

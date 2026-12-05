@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getHostConfig, HostConfigError } from "./host";
+import { getHostConfig, HostConfigError, type SmithBridge } from "./host";
 
 const good = { baseUrl: "http://127.0.0.1:4545", token: "s3cr3t-value", agentId: "a-1" };
 
@@ -9,14 +9,40 @@ function setHost(v: unknown) {
 
 afterEach(() => {
   delete (window as unknown as { __SMITH_HOST__?: unknown }).__SMITH_HOST__;
+  delete (window as unknown as { __SMITH_BRIDGE__?: unknown }).__SMITH_BRIDGE__;
+  delete (window as unknown as { __SMITH_AGENT_ID__?: unknown }).__SMITH_AGENT_ID__;
   vi.unstubAllEnvs();
   window.history.replaceState(null, "", "/");
 });
 
 describe("getHostConfig", () => {
-  it("reads the injected object", () => {
+  it("reads the injected object once and deletes __SMITH_HOST__", () => {
     setHost(good);
     expect(getHostConfig()).toEqual(good);
+    expect((window as unknown as { __SMITH_HOST__?: unknown }).__SMITH_HOST__).toBeUndefined();
+    expect(() => getHostConfig()).toThrow(HostConfigError);
+  });
+
+  it("preserves pushEvents: true when injected", () => {
+    setHost({ ...good, pushEvents: true });
+    expect(getHostConfig()).toEqual({ ...good, pushEvents: true });
+  });
+
+  it("uses __SMITH_BRIDGE__ without requiring a bearer token in V8", () => {
+    const bridge: SmithBridge = {
+      request: vi.fn(),
+      openChatStream: vi.fn(),
+    };
+    (window as unknown as { __SMITH_BRIDGE__?: SmithBridge }).__SMITH_BRIDGE__ = bridge;
+    (window as unknown as { __SMITH_AGENT_ID__?: string }).__SMITH_AGENT_ID__ = "ag-bridge";
+    const cfg = getHostConfig();
+    expect(cfg).toEqual({
+      baseUrl: "",
+      token: "",
+      agentId: "ag-bridge",
+      pushEvents: true,
+      bridge,
+    });
   });
 
   it("accepts localhost", () => {

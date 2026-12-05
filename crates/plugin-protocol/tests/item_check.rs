@@ -22,14 +22,7 @@ fn untyped_resource() -> ResourceDecl {
 
 /// The item `i1` with these `fields`.
 fn item(fields: Value) -> Item {
-    Item {
-        id: "i1".into(),
-        title: "One".into(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new("i1", "One").with_fields(fields)
 }
 
 fn field_mut<'a>(r: &'a mut ResourceDecl, key: &str) -> &'a mut FieldDecl {

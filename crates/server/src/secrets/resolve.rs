@@ -432,7 +432,7 @@ fn file_command(answer: Result<Option<Secret>, CommandRunError>) -> Outcome {
         Ok(None) => Outcome::missing(SecretState::Empty, PRINTED_NOTHING),
         Err(CommandRunError::Failed { status }) => failed(command_failed(status)),
         Err(CommandRunError::Timeout) => failed(DID_NOT_FINISH.into()),
-        Err(CommandRunError::TooMuchOutput) => failed(PRINTED_TOO_MUCH.into()),
+        Err(CommandRunError::TooMuchOutput { .. }) => failed(PRINTED_TOO_MUCH.into()),
         // A command pointer is not looked for: the system starts it or not.
         Err(CommandRunError::NotFound | CommandRunError::NotStarted) => failed(NOT_STARTED.into()),
         Err(CommandRunError::OutputLost) => failed(ANSWER_LOST.into()),
@@ -457,7 +457,7 @@ fn plugin_command(
             Outcome::missing(SecretState::Unavailable, not_installed(label, command))
         }
         Err(CommandRunError::Timeout) => failed(did_not_answer(label)),
-        Err(CommandRunError::TooMuchOutput) => failed(printed_too_much(label)),
+        Err(CommandRunError::TooMuchOutput { .. }) => failed(printed_too_much(label)),
         Err(CommandRunError::NotStarted) => failed(could_not_start(label)),
         Err(CommandRunError::OutputLost) => failed(answer_lost(label)),
     }

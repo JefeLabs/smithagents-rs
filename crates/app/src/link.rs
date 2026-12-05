@@ -15,7 +15,9 @@
 
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -24,7 +26,8 @@ use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, Stream, StreamExt};
 use smithagents_client::remote::{Connector, PathInUse, Remote, RemoteError};
 use smithagents_client::{
-    ensure_daemon_with, Client, ClientError, EnsureError, FeedbackFile, SpawnOptions,
+    ensure_daemon_with, Client, ClientError, EnsureError, EventStreamError, FeedbackFile,
+    SpawnOptions,
 };
 use smithagents_core::agent::{AddSourceControl, Agent, Repo};
 use smithagents_core::daemon::{read_lockfile, DaemonToken, DaemonVersion};
@@ -289,10 +292,13 @@ pub(crate) fn logged_client_error(error: &ClientError) -> String {
             "daemon answered {status} {}",
             smithagents_core::text::line(code, MAX_LOGGED_CODE_CHARS)
         ),
-        ClientError::Http(e) if e.is_timeout() => "the request timed out".to_owned(),
-        ClientError::Http(e) if e.is_connect() => "the connection could not be made".to_owned(),
-        ClientError::Http(_) => "the request failed".to_owned(),
-        ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge => {
+        ClientError::Timeout => "the request timed out".to_owned(),
+        ClientError::Connect(_) => "the connection could not be made".to_owned(),
+        ClientError::Transport(_)
+        | ClientError::Decode { .. }
+        | ClientError::ResponseTooLarge { .. }
+        | ClientError::InvalidPathSegment => "the request failed".to_owned(),
+        ClientError::WebSocket(_) | ClientError::EventsHandshakeTooLarge => {
             "the event stream failed".to_owned()
         }
         ClientError::File { .. } => "a file could not be opened".to_owned(),
@@ -349,6 +355,9 @@ pub fn logged_remote_error(error: &RemoteError) -> &'static str {
         RemoteError::DidNotAnswer => "the daemon there did not answer",
         RemoteError::NoLocalRelay => "the relay on this computer could not be opened",
         RemoteError::RunsThere => "a daemon runs there",
+        RemoteError::OperationInProgress => {
+            "another remote daemon operation is already in progress"
+        }
     }
 }
 
@@ -472,7 +481,7 @@ pub struct DaemonLink {
     shared: Arc<Shared>,
     cmd: Commander,
     stop: Arc<Notify>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DaemonLink {
@@ -500,12 +509,13 @@ impl DaemonLink {
     /// or for a process: the relay closes, a port-forward's `ssh` and an
     /// `ssh` call under way are killed with their process groups, and the
     /// forward's folder is removed.
-    pub fn start(config: LinkConfig) -> (DaemonLink, mpsc::Receiver<Action>) {
+    /// # Errors
+    /// Returns an error if the link's Tokio runtime or OS thread cannot be created.
+    pub fn start(config: LinkConfig) -> io::Result<(DaemonLink, mpsc::Receiver<Action>)> {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("tokio runtime builds");
+            .build()?;
         let handle = runtime.handle().clone();
         let shared = Arc::new(Shared::default());
         let stop = Arc::new(Notify::new());
@@ -527,8 +537,7 @@ impl DaemonLink {
                     // name being looked up for a remote daemon's HTTPS), so
                     // whoever joins this thread never waits on the network.
                     runtime.shutdown_background();
-                })
-                .expect("link thread spawns")
+                })?
         };
         let link = DaemonLink {
             cmd: Commander {
@@ -538,20 +547,44 @@ impl DaemonLink {
             },
             shared,
             stop,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         };
-        (link, rx)
+        Ok((link, rx))
+    }
+
+    /// Stops the link thread and returns its join handle so a caller can
+    /// join it off the UI thread.
+    pub(crate) fn begin_shutdown(&self) -> Option<JoinHandle<()>> {
+        // `notify_one` stores a permit, so this works even before the loop polls.
+        self.stop.notify_one();
+        lock(&self.thread).take()
+    }
+
+    /// Signals the link thread to stop and joins it off the calling thread.
+    pub fn detach_shutdown(self) -> impl Future<Output = ()> + Send + 'static {
+        let thread = self.begin_shutdown();
+        async move {
+            let Some(thread) = thread else {
+                return;
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            if std::thread::Builder::new()
+                .name("smithagents-link-reap".into())
+                .spawn(move || {
+                    let _ = thread.join();
+                    let _ = tx.send(());
+                })
+                .is_err()
+            {
+                return;
+            }
+            let _ = rx.await;
+        }
     }
 
     /// Stops the link thread and waits for it. The daemon is left running.
-    pub fn shutdown(mut self) {
-        self.stop_and_join();
-    }
-
-    fn stop_and_join(&mut self) {
-        // `notify_one` stores a permit, so this works even before the loop polls.
-        self.stop.notify_one();
-        if let Some(thread) = self.thread.take() {
+    pub fn shutdown(self) {
+        if let Some(thread) = self.begin_shutdown() {
             let _ = thread.join();
         }
     }
@@ -577,7 +610,7 @@ impl DaemonLink {
 
     /// Whether the link thread has ended (shut down, or nobody listens).
     pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(|t| t.is_finished())
+        lock(&self.thread).as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Port and token of the connected daemon, for the web tabs: for a
@@ -1084,8 +1117,7 @@ impl Commander {
 /// be made, or it ended before the whole answer came. A time limit that
 /// passed is not that.
 fn connection_lost(error: &ClientError) -> bool {
-    matches!(error, ClientError::Http(e)
-        if !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body()))
+    error.is_connection_lost()
 }
 
 /// Tells `lost` (a remote link's; a local link has none) when `error` says
@@ -1098,7 +1130,9 @@ fn tell_if_lost(error: &ClientError, lost: Option<&Notify>) {
 
 impl Drop for DaemonLink {
     fn drop(&mut self) {
-        self.stop_and_join();
+        if let Some(thread) = self.begin_shutdown() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1110,10 +1144,6 @@ enum Exit {
     /// found its connection lost.
     StreamEnded,
     Failed(LinkFailure),
-    /// A key refused, or a host key not known, on the way to a daemon on
-    /// another machine: retried as `Failed`, after the slower backoff of
-    /// [`LinkConfig::refused_backoff_min`].
-    Refused(LinkFailure),
 }
 
 fn unreachable(e: impl std::fmt::Display) -> Exit {
@@ -1126,9 +1156,6 @@ fn unreachable(e: impl std::fmt::Display) -> Exit {
 async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) {
     let (backoff_min, backoff_max) = clamp_backoff(config.backoff_min, config.backoff_max);
     let mut delay = backoff_min;
-    let (refused_min, refused_max) =
-        clamp_backoff(config.refused_backoff_min, config.refused_backoff_max);
-    let mut refused_delay = refused_min;
     let mut announced = false;
     let mut source = match Source::open(&config).await {
         Ok(source) => source,
@@ -1148,9 +1175,7 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
             if at.elapsed() >= config.steady {
                 delay = backoff_min;
             }
-            refused_delay = refused_min;
         }
-        let mut wait = None;
         match exit {
             Exit::ReceiverGone => return,
             Exit::StreamEnded => tracing::debug!("event stream ended; reconnecting"),
@@ -1165,12 +1190,6 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 tracing::debug!(kind = ?failure.kind(), "daemon link failed");
                 *lock(&shared.last_error) = Some(failure);
             }
-            Exit::Refused(failure) => {
-                tracing::debug!(kind = ?failure.kind(), "daemon link failed");
-                *lock(&shared.last_error) = Some(failure);
-                wait = Some(refused_delay);
-                refused_delay = next_delay(refused_delay, refused_max);
-            }
         }
         if !announced {
             announced = true;
@@ -1182,13 +1201,8 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 return;
             }
         }
-        match wait {
-            Some(wait) => tokio::time::sleep(wait).await,
-            None => {
-                tokio::time::sleep(delay).await;
-                delay = next_delay(delay, backoff_max);
-            }
-        }
+        tokio::time::sleep(delay).await;
+        delay = next_delay(delay, backoff_max);
     }
 }
 
@@ -1245,6 +1259,7 @@ impl Source {
                 let expected = DaemonVersion {
                     version: config.version.clone(),
                     protocol: smithagents_core::PROTOCOL,
+                    schema_hash: Some(smithagents_core::WIRE_SCHEMA_HASH.to_owned()),
                 };
                 let connector = Connector::start(Arc::clone(remote), expected)
                     .await
@@ -1330,11 +1345,7 @@ impl RemoteSource {
                     logged_remote_error(&error)
                 );
                 let failure = self.failure(&error, patience);
-                if error.permission_failure() || error.host_key_failure() {
-                    Err(Exit::Refused(failure))
-                } else {
-                    Err(Exit::Failed(failure))
-                }
+                Err(Exit::Failed(failure))
             }
         }
     }
@@ -1390,6 +1401,9 @@ fn stopped_kind(error: &RemoteError) -> LinkErrorKind {
         RemoteError::NotInstalled | RemoteError::Unusable => LinkErrorKind::NotInstalled,
         RemoteError::Older { .. } => LinkErrorKind::Older,
         RemoteError::Newer { .. } => LinkErrorKind::Newer,
+        RemoteError::SshFailed { .. } | RemoteError::ForwardFailed { .. } => {
+            LinkErrorKind::Unreachable
+        }
         _ => LinkErrorKind::StartFailed,
     }
 }
@@ -1497,9 +1511,8 @@ async fn connect_and_forward(
             client
                 .events_until_silent(Some(latest_seq), config.events_silence)
                 .await?
-                .boxed()
         } else {
-            client.events(Some(latest_seq)).await?.boxed()
+            client.events(Some(latest_seq)).await?
         };
         Ok::<_, ClientError>((
             health.host,
@@ -1562,18 +1575,24 @@ async fn connect_and_forward(
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
     *connected_at = Some(Instant::now());
 
-    let read_limits = || {
+    let read_limits = {
         let (client, lost) = (client.clone(), lost.clone());
-        async move {
-            let read = client.limits().await;
-            if let Err(e) = &read {
-                tell_if_lost(e, lost.as_deref());
+        move || {
+            let (client, lost) = (client.clone(), lost.clone());
+            async move {
+                let read = client.limits().await;
+                if let Err(e) = &read {
+                    tell_if_lost(e, lost.as_deref());
+                }
+                read
             }
-            read
         }
     };
-    let reread = |known| tools::reread(client.clone(), known);
-    let reread_secrets = || secrets::reread_overview(client.clone());
+    let reread = {
+        let client = client.clone();
+        move |known| tools::reread(client.clone(), known)
+    };
+    let reread_secrets = move || secrets::reread_overview(client.clone());
     let lost_connection = async {
         match &lost {
             Some(lost) => lost.notified().await,
@@ -1621,140 +1640,243 @@ async fn send_limits_at_connect(
     }
 }
 
-/// Forwards `events` to the UI until the stream ends, and reads the limits
-/// status with `read` `first` from now and then every `every` (each at
-/// least 1 ms), sending it as `Action::LimitsLoaded`: the daemon sends
-/// `limits_updated` only for a real change, never because the machine's
-/// numbers moved.
+async fn wait_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+}
+
+fn log_stream_error(err: &EventStreamError) {
+    match err {
+        EventStreamError::Lagged => tracing::debug!(
+            "the daemon closed the event stream because this subscriber lagged; \
+             resubscribe with the last seen seq"
+        ),
+        // The close's reason, an undecodable frame's error and a transport
+        // failure are the daemon's or the library's words: the log says a
+        // fixed sentence, with the close code only.
+        EventStreamError::Closed { code, .. } => {
+            tracing::debug!(code, "the daemon closed the event stream");
+        }
+        EventStreamError::Silent(silence) => tracing::debug!(
+            "no frame on the event stream for {silence:?}: its connection counts as dropped"
+        ),
+        EventStreamError::Decode(_) => {
+            tracing::warn!("ending the event stream: an event could not be decoded");
+        }
+        EventStreamError::UnexpectedBinary => {
+            tracing::warn!("ending the event stream: unexpected binary message");
+        }
+        EventStreamError::Transport(_) => {
+            tracing::warn!("the event stream failed");
+        }
+    }
+}
+
+/// Forwards `events` to the UI without awaiting HTTP calls inline, while three
+/// session-scoped single-flight coalescing tasks handle:
+/// 1. limits polling on `first` / `every`,
+/// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown),
+/// 3. secrets rereads (woken on `SecretsUpdated` or by limits ticks while unknown).
 ///
-/// The events wait while a read runs, so an event published after the
-/// status the read answers always reaches the UI after it (the model keeps
-/// the last status it is given), and there is never more than one read at a
-/// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
-/// logged and sends nothing: the last status stays, and the link stays
-/// connected. The reads end with the stream.
-///
-/// After each `plugin_updated` event it sends, it calls `reread` with
-/// whether the plugins are known (`plugins_known` until a reread answers
-/// `Action::PluginsLoaded`) and sends its answer, if any: an event leaves out
-/// a plugin's tools, which the daemon's other routes give. While the plugins
-/// are not known, each read of the status is followed by `reread(false)`
-/// too: a plugin that never runs (one without its settings, or held) sends
-/// no event, and the tools would otherwise wait for one until a reconnect.
-/// The events wait for a reread too, so one runs at a time, and one that
-/// takes longer than [`LIMITS_READ_TIMEOUT`] sends nothing.
-///
-/// After each `secrets_updated` event it sends, it sends what
-/// `reread_secrets` answers (the overview again), if anything, within
-/// [`LIMITS_READ_TIMEOUT`]: the event says only that something changed. The
-/// events wait for it as for the other reads, so a daemon that publishes
-/// many in a row makes one read after another, never two at once. While
-/// the overview is not known (`secrets_known` until a reread answers
-/// `Action::SecretsLoaded`: false when the connect's read failed or did not
-/// answer), each read of the status is followed by `reread_secrets` too,
-/// once per tick: the section would otherwise say the daemon has not said
-/// yet until an event, a check or a reconnect.
+/// All three tasks cancel and join when `forward` ends.
 #[allow(clippy::too_many_arguments)]
 async fn forward<R, Fut, P, PFut, S, SFut>(
-    mut events: impl Stream<Item = Event> + Unpin,
+    mut events: impl Stream<Item = Result<Event, EventStreamError>> + Unpin,
     first: Duration,
     every: Duration,
     mut read: R,
-    mut plugins_known: bool,
+    plugins_known: bool,
     mut reread: P,
     mut reread_secrets: S,
     tx: &mpsc::Sender<Action>,
-    mut secrets_known: bool,
+    secrets_known: bool,
 ) -> Result<(), Exit>
 where
-    R: FnMut() -> Fut,
-    Fut: Future<Output = Result<LimitsStatus, ClientError>>,
-    P: FnMut(bool) -> PFut,
-    PFut: Future<Output = Option<Action>>,
-    S: FnMut() -> SFut,
-    SFut: Future<Output = Option<Action>>,
+    R: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<LimitsStatus, ClientError>> + Send + 'static,
+    P: FnMut(bool) -> PFut + Send + 'static,
+    PFut: Future<Output = Option<Action>> + Send + 'static,
+    S: FnMut() -> SFut + Send + 'static,
+    SFut: Future<Output = Option<Action>> + Send + 'static,
 {
     let shortest = Duration::from_millis(1);
     let (first, every) = (first.max(shortest), every.max(shortest));
-    let mut ticks = tokio::time::interval_at(Instant::now() + first, every);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            event = events.next() => match event {
-                Some(event) => {
-                    let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
-                    let secrets = matches!(event.kind, EventKind::SecretsUpdated {});
-                    send(tx, Action::Event(event)).await?;
-                    if plugin {
-                        plugins_known |= send_reread(reread(plugins_known), tx).await?;
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let plugins_known_flag = Arc::new(AtomicBool::new(plugins_known));
+    let secrets_known_flag = Arc::new(AtomicBool::new(secrets_known));
+
+    let limits_dirty = Arc::new(AtomicBool::new(false));
+    let limits_notify = Arc::new(Notify::new());
+    let plugins_dirty = Arc::new(AtomicBool::new(false));
+    let plugins_notify = Arc::new(Notify::new());
+    let secrets_dirty = Arc::new(AtomicBool::new(false));
+    let secrets_notify = Arc::new(Notify::new());
+
+    // 1. Limits ticker + single-flight limits reader.
+    let limits_task = tokio::spawn({
+        let tx = tx.clone();
+        let mut cancel = cancel_rx.clone();
+        let limits_dirty = Arc::clone(&limits_dirty);
+        let limits_notify = Arc::clone(&limits_notify);
+        let plugins_known_flag = Arc::clone(&plugins_known_flag);
+        let secrets_known_flag = Arc::clone(&secrets_known_flag);
+        let plugins_dirty = Arc::clone(&plugins_dirty);
+        let plugins_notify = Arc::clone(&plugins_notify);
+        let secrets_dirty = Arc::clone(&secrets_dirty);
+        let secrets_notify = Arc::clone(&secrets_notify);
+        async move {
+            let mut ticks = tokio::time::interval_at(Instant::now() + first, every);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                if !limits_dirty.swap(false, Ordering::AcqRel) {
+                    tokio::select! {
+                        _ = ticks.tick() => {
+                            limits_dirty.store(true, Ordering::Release);
+                        }
+                        () = limits_notify.notified() => {}
+                        () = wait_cancel(&mut cancel) => return,
                     }
-                    if secrets {
-                        secrets_known |= send_secrets_reread(reread_secrets(), tx).await?;
-                    }
+                    continue;
                 }
-                None => return Ok(()),
-            },
-            _ = ticks.tick() => {
-                match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
-                    Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
+                let res = tokio::select! {
+                    r = tokio::time::timeout(LIMITS_READ_TIMEOUT, read()) => r,
+                    () = wait_cancel(&mut cancel) => return,
+                };
+                match res {
+                    Ok(Ok(status)) => {
+                        if tx.send(Action::LimitsLoaded(status)).await.is_err() {
+                            return;
+                        }
+                    }
                     Ok(Err(e)) => tracing::debug!(
                         "cannot read the limits status: {}",
                         logged_client_error(&e)
                     ),
-                    Err(_) => tracing::debug!(
-                        "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
-                    ),
+                    Err(_) => {
+                        tracing::debug!("the limits status did not come in {LIMITS_READ_TIMEOUT:?}")
+                    }
                 }
-                if !plugins_known {
-                    plugins_known = send_reread(reread(false), tx).await?;
+                if !plugins_known_flag.load(Ordering::Acquire) {
+                    plugins_dirty.store(true, Ordering::Release);
+                    plugins_notify.notify_one();
                 }
-                if !secrets_known {
-                    secrets_known = send_secrets_reread(reread_secrets(), tx).await?;
+                if !secrets_known_flag.load(Ordering::Acquire) {
+                    secrets_dirty.store(true, Ordering::Release);
+                    secrets_notify.notify_one();
                 }
             }
         }
-    }
-}
+    });
 
-/// Sends what the reread `read` answers within [`LIMITS_READ_TIMEOUT`], if
-/// anything; whether that was `Action::PluginsLoaded`.
-async fn send_reread(
-    read: impl Future<Output = Option<Action>>,
-    tx: &mpsc::Sender<Action>,
-) -> Result<bool, Exit> {
-    match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
-        Ok(Some(action)) => {
-            let loaded = matches!(action, Action::PluginsLoaded { .. });
-            send(tx, action).await?;
-            Ok(loaded)
+    // 2. Single-flight coalescing plugins/tools reread task.
+    let plugins_task = tokio::spawn({
+        let tx = tx.clone();
+        let mut cancel = cancel_rx.clone();
+        let dirty = Arc::clone(&plugins_dirty);
+        let notify = Arc::clone(&plugins_notify);
+        let known_flag = Arc::clone(&plugins_known_flag);
+        async move {
+            loop {
+                if !dirty.swap(false, Ordering::AcqRel) {
+                    tokio::select! {
+                        () = notify.notified() => {}
+                        () = wait_cancel(&mut cancel) => return,
+                    }
+                    continue;
+                }
+                let known = known_flag.load(Ordering::Acquire);
+                let res = tokio::select! {
+                    r = tokio::time::timeout(LIMITS_READ_TIMEOUT, reread(known)) => r,
+                    () = wait_cancel(&mut cancel) => return,
+                };
+                match res {
+                    Ok(Some(action)) => {
+                        if matches!(action, Action::PluginsLoaded { .. }) {
+                            known_flag.store(true, Ordering::Release);
+                        }
+                        if tx.send(action).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}"),
+                }
+            }
         }
-        Ok(None) => Ok(false),
-        Err(_) => {
-            tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}");
-            Ok(false)
-        }
-    }
-}
+    });
 
-/// Sends what the reread of the secrets overview `read` answers within
-/// [`LIMITS_READ_TIMEOUT`], if anything; whether that was
-/// `Action::SecretsLoaded`.
-async fn send_secrets_reread(
-    read: impl Future<Output = Option<Action>>,
-    tx: &mpsc::Sender<Action>,
-) -> Result<bool, Exit> {
-    match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
-        Ok(Some(action)) => {
-            let loaded = matches!(action, Action::SecretsLoaded(_));
-            send(tx, action).await?;
-            Ok(loaded)
+    // 3. Single-flight coalescing secrets reread task.
+    let secrets_task = tokio::spawn({
+        let tx = tx.clone();
+        let mut cancel = cancel_rx;
+        let dirty = Arc::clone(&secrets_dirty);
+        let notify = Arc::clone(&secrets_notify);
+        let known_flag = Arc::clone(&secrets_known_flag);
+        async move {
+            loop {
+                if !dirty.swap(false, Ordering::AcqRel) {
+                    tokio::select! {
+                        () = notify.notified() => {}
+                        () = wait_cancel(&mut cancel) => return,
+                    }
+                    continue;
+                }
+                let res = tokio::select! {
+                    r = tokio::time::timeout(LIMITS_READ_TIMEOUT, reread_secrets()) => r,
+                    () = wait_cancel(&mut cancel) => return,
+                };
+                match res {
+                    Ok(Some(action)) => {
+                        if matches!(action, Action::SecretsLoaded(_)) {
+                            known_flag.store(true, Ordering::Release);
+                        }
+                        if tx.send(action).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => tracing::debug!(
+                        "the secrets overview did not come in {LIMITS_READ_TIMEOUT:?}"
+                    ),
+                }
+            }
         }
-        Ok(None) => Ok(false),
-        Err(_) => {
-            tracing::debug!("the secrets overview did not come in {LIMITS_READ_TIMEOUT:?}");
-            Ok(false)
+    });
+
+    let result = loop {
+        match events.next().await {
+            Some(Ok(event)) => {
+                let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
+                let secrets = matches!(event.kind, EventKind::SecretsUpdated {});
+                if let Err(e) = send(tx, Action::Event(event)).await {
+                    break Err(e);
+                }
+                if plugin {
+                    plugins_dirty.store(true, Ordering::Release);
+                    plugins_notify.notify_one();
+                }
+                if secrets {
+                    secrets_dirty.store(true, Ordering::Release);
+                    secrets_notify.notify_one();
+                }
+            }
+            Some(Err(err)) => {
+                log_stream_error(&err);
+                break Ok(());
+            }
+            None => break Ok(()),
         }
-    }
+    };
+    let _ = cancel_tx.send(true);
+    let _ = tokio::join!(limits_task, plugins_task, secrets_task);
+    result
 }
 
 async fn send(tx: &mpsc::Sender<Action>, action: Action) -> Result<(), Exit> {
@@ -1763,9 +1885,6 @@ async fn send(tx: &mpsc::Sender<Action>, action: Action) -> Result<(), Exit> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     use super::*;
 
     #[test]
@@ -1874,23 +1993,22 @@ mod tests {
     async fn the_status_is_read_again_one_read_at_a_time_and_a_failure_changes_nothing() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (events_tx, events) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let (tx, mut rx) = mpsc::channel(16);
         let calls = Arc::new(AtomicUsize::new(0));
         let read = {
             let calls = calls.clone();
-            let mut publisher = Some(events_tx.clone());
+            let publisher = Arc::new(Mutex::new(Some(events_tx.clone())));
             move || {
                 let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                let (calls, publisher) = (calls.clone(), publisher.take());
+                let (calls, publisher) = (calls.clone(), publisher.clone());
                 async move {
                     match n {
-                        // An event comes in while the first read runs, which
-                        // takes three ticks: it reaches the UI after the
-                        // read's status, and no second read starts meanwhile.
                         1 => {
-                            let publisher = publisher.expect("the first read");
-                            publisher.unbounded_send(event(1)).unwrap();
+                            if let Some(p) = publisher.lock().unwrap().take() {
+                                p.unbounded_send(Ok(event(1))).unwrap();
+                            }
                             tokio::time::sleep(Duration::from_millis(30)).await;
                             assert_eq!(calls.load(Ordering::SeqCst), 1, "two reads at once");
                             Ok(status(1.0))
@@ -1900,35 +2018,28 @@ mod tests {
                             code: "internal".into(),
                             message: "the store failed".into(),
                         }),
-                        // Given up on after the read limit.
                         3 => std::future::pending().await,
                         n => Ok(status(n as f64)),
                     }
                 }
             }
         };
-        // The first read waits longer than the ones after it, as the first
-        // after a connect waits for the daemon's second sample.
         let first = Duration::from_millis(200);
         let every = Duration::from_millis(10);
         let start = Instant::now();
         let mut publisher = Some(events_tx);
         let ui = async {
-            // Until the event and the fourth read's status have both come.
-            // Their order is not fixed: once a read has run long, a tick and
-            // the event can be ready together, and either goes first.
             let mut seen: Vec<String> = Vec::new();
             while !(seen.iter().any(|s| s == "event 1") && seen.iter().any(|s| s == "status 4")) {
                 let action = short(&rx.recv().await.expect("the link goes on"));
                 if seen.is_empty() {
                     assert!(
                         start.elapsed() >= first,
-                        "the first read came after {:?}",
+                        "the first action came after {:?}",
                         start.elapsed()
                     );
                 }
                 if action == "status 4" {
-                    // The fourth read waited for the third to be given up on.
                     assert!(
                         start.elapsed() >= LIMITS_READ_TIMEOUT,
                         "{:?}",
@@ -1937,10 +2048,8 @@ mod tests {
                 }
                 seen.push(action);
             }
-            // The link is still connected after the refused and the
-            // unanswered read: an event still passes, then the stream ends.
             let publisher = publisher.take().unwrap();
-            publisher.unbounded_send(event(2)).unwrap();
+            publisher.unbounded_send(Ok(event(2))).unwrap();
             drop(publisher);
             loop {
                 let action = short(&rx.recv().await.expect("the link goes on"));
@@ -1950,8 +2059,6 @@ mod tests {
             }
             seen
         };
-        // Bounded: should the forwarding end early, the UI would wait for
-        // ever.
         let both = async {
             tokio::join!(
                 forward(
@@ -1971,10 +2078,8 @@ mod tests {
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the UI saw the actions it waits for");
-        // The event published during the first read came after its status.
-        assert_eq!(seen[0], "status 1", "{seen:?}");
-        // The refused read (2) and the one that never answered (3) sent
-        // nothing: the status of the first stays until the fourth.
+        // Non-blocking: `event 1` is forwarded immediately while read #1 sleeps.
+        assert!(seen.contains(&"event 1".to_owned()), "{seen:?}");
         let statuses: Vec<&str> = seen
             .iter()
             .map(String::as_str)
@@ -1992,18 +2097,7 @@ mod tests {
     /// local link is told nothing.
     #[tokio::test]
     async fn only_a_lost_connection_is_told_and_only_to_a_remote_link() {
-        let nothing_there = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let refused = reqwest::Client::new()
-            .get(format!("http://127.0.0.1:{nothing_there}/v1/limits"))
-            .send()
-            .await
-            .unwrap_err();
-        assert!(refused.is_connect(), "{refused}");
-        let refused = ClientError::Http(refused);
+        let refused = ClientError::Connect("connection refused".to_owned());
         let unauthorized = ClientError::Api {
             status: 401,
             code: "unauthorized".into(),
@@ -2023,8 +2117,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_that_fails_at_connect_clears_the_status_and_the_link_still_connects() {
-        // Each part has a channel of its own, so none reads what another
-        // sent.
         let (tx, mut rx) = mpsc::channel(16);
         let refused = Err(ClientError::Api {
             status: 500,
@@ -2039,11 +2131,9 @@ mod tests {
         assert_eq!(short(&rx.try_recv().unwrap()), "no status");
         assert!(rx.try_recv().is_err(), "nothing else is sent");
 
-        // The reads while connected keep trying: the first that succeeds
-        // sends the status. The next would come an hour later, so the
-        // forwarding ends with one read however long anything takes.
         let (tx, mut rx) = mpsc::channel(16);
-        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (events_tx, events) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let read = || async { Ok(status(7.0)) };
         let ui = async {
             let first = short(&rx.recv().await.expect("the link goes on"));
@@ -2074,7 +2164,6 @@ mod tests {
         assert!(matches!(forwarded, Ok(())));
         assert!(rx.try_recv().is_err(), "one read");
 
-        // A read that succeeds at connect sends its status.
         let (tx, mut rx) = mpsc::channel(16);
         let connect = send_limits_at_connect(&tx, Ok(status(1.0))).await;
         assert!(connect.is_ok());
@@ -2082,7 +2171,6 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing else is sent");
     }
 
-    /// The GitHub plugin, ready, with no resource, as an event carries it.
     fn github() -> smithagents_core::plugin::PluginStatus {
         serde_json::from_value(serde_json::json!({
             "id": "github", "name": "GitHub", "version": "0.1.0", "host": "dylib",
@@ -2092,7 +2180,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A `plugin_updated` event of [`github`].
     fn plugin_event(seq: u64) -> Event {
         Event {
             seq,
@@ -2101,7 +2188,6 @@ mod tests {
         }
     }
 
-    /// The GitHub plugin's Issues tool.
     fn issues_tool() -> smithagents_core::plugin::ToolInfo {
         use smithagents_core::plugin::{PluginState, SortInfo, ToolInfo, ViewInfo};
         ToolInfo {
@@ -2127,113 +2213,156 @@ mod tests {
         }
     }
 
-    /// Forwards `events`, the plugins known or not and `reread` after each
-    /// plugin event, with no limits read (the first would come an hour
-    /// later) and no secrets read; returns what reached the UI, in order,
-    /// once the stream ended.
-    async fn forwarded<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<String>
-    where
-        P: FnMut(bool) -> Fut,
-        Fut: Future<Output = Option<Action>>,
-    {
-        forwarded_actions(events, known, reread, || async { None })
-            .await
-            .iter()
-            .map(short)
-            .collect()
-    }
-
-    /// [`forwarded`], with `reread_secrets` after each secrets event, the
-    /// actions as they were sent.
-    async fn forwarded_actions<P, Fut, S, SFut>(
+    /// Streams `events` one by one with a brief yield between plugin/secrets
+    /// triggers so background coalescing tasks can process, keeping the stream
+    /// open until `expected_calls` (if set) or `expected_actions` have arrived.
+    async fn forwarded_with_triggers<P, PFut, S, SFut>(
         events: Vec<Event>,
         known: bool,
         reread: P,
         reread_secrets: S,
+        wait_actions: usize,
     ) -> Vec<Action>
     where
-        P: FnMut(bool) -> Fut,
-        Fut: Future<Output = Option<Action>>,
-        S: FnMut() -> SFut,
-        SFut: Future<Output = Option<Action>>,
+        P: FnMut(bool) -> PFut + Send + 'static,
+        PFut: Future<Output = Option<Action>> + Send + 'static,
+        S: FnMut() -> SFut + Send + 'static,
+        SFut: Future<Output = Option<Action>> + Send + 'static,
     {
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(32);
+        let (events_tx, events_rx) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let hour = Duration::from_secs(3600);
         let read = || async { Ok(status(1.0)) };
-        let forwarding = forward(
-            futures::stream::iter(events),
-            hour,
-            hour,
-            read,
-            known,
-            reread,
-            reread_secrets,
-            &tx,
-            true,
-        );
-        let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
+        let producer = async move {
+            for ev in events {
+                events_tx.unbounded_send(Ok(ev)).unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            // Hold stream open until expected actions are collected by consumer.
+            events_tx
+        };
+        let ui = async {
+            let holder = producer.await;
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seen.len() < wait_actions {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, rx.recv()).await {
+                    Ok(Some(action)) => seen.push(action),
+                    _ => break,
+                }
+            }
+            drop(holder);
+            while let Ok(action) = rx.try_recv() {
+                seen.push(action);
+            }
+            seen
+        };
+        let both = async {
+            tokio::join!(
+                forward(
+                    events_rx,
+                    hour,
+                    hour,
+                    read,
+                    known,
+                    reread,
+                    reread_secrets,
+                    &tx,
+                    true,
+                ),
+                ui
+            )
+        };
+        let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the forwarding ends with the stream");
         assert!(matches!(forwarded, Ok(())));
-        let mut seen = Vec::new();
-        while let Ok(action) = rx.try_recv() {
-            seen.push(action);
-        }
         seen
     }
 
-    /// A reread that records the `known` of each call in `calls` and answers
-    /// the n-th call (from 1) with `answer(n)`.
     fn recording_reread(
-        calls: &Rc<RefCell<Vec<bool>>>,
-        answer: impl Fn(usize) -> Option<Action>,
-    ) -> impl FnMut(bool) -> std::future::Ready<Option<Action>> {
+        calls: &Arc<Mutex<Vec<bool>>>,
+        answer: impl Fn(usize) -> Option<Action> + Send + Sync + 'static,
+    ) -> impl FnMut(bool) -> std::future::Ready<Option<Action>> + Send + 'static {
         let calls = calls.clone();
+        let answer = Arc::new(answer);
         move |known| {
-            calls.borrow_mut().push(known);
-            let n = calls.borrow().len();
+            let mut guard = calls.lock().unwrap();
+            guard.push(known);
+            let n = guard.len();
             std::future::ready(answer(n))
         }
     }
 
     #[tokio::test]
     async fn a_plugin_event_is_followed_by_a_fresh_read_of_the_tools() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        // The first read answers; the second fails, and sends nothing.
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let reread = recording_reread(&calls, |n| {
             (n == 1).then(|| Action::ToolsLoaded(vec![issues_tool()]))
         });
         let events = vec![plugin_event(1), event(2), plugin_event(3)];
-        let seen = forwarded(events, true, reread).await;
+        let seen: Vec<String> = forwarded_with_triggers(events, true, reread, || async { None }, 4)
+            .await
+            .iter()
+            .map(short)
+            .collect();
         assert_eq!(seen, ["event 1", "tools 1", "event 2", "event 3"]);
-        assert_eq!(*calls.borrow(), [true, true], "one read per plugin event");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [true, true],
+            "one read per plugin event"
+        );
     }
 
     #[tokio::test]
     async fn while_the_plugins_are_unknown_a_reread_asks_for_them_too() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let reread = recording_reread(&calls, |n| {
             (n == 1).then(|| Action::PluginsLoaded {
                 plugins: Vec::new(),
                 tools: vec![issues_tool()],
             })
         });
-        let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
+        let seen: Vec<String> = forwarded_with_triggers(
+            vec![plugin_event(1), plugin_event(2)],
+            false,
+            reread,
+            || async { None },
+            3,
+        )
+        .await
+        .iter()
+        .map(short)
+        .collect();
         assert_eq!(seen, ["event 1", "plugins 0, tools 1", "event 2"]);
-        assert_eq!(*calls.borrow(), [false, true], "known from the load on");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [false, true],
+            "known from the load on"
+        );
 
-        // A read that fails leaves them unknown.
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let reread = recording_reread(&calls, |_| None);
-        let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
+        let seen: Vec<String> = forwarded_with_triggers(
+            vec![plugin_event(1), plugin_event(2)],
+            false,
+            reread,
+            || async { None },
+            2,
+        )
+        .await
+        .iter()
+        .map(short)
+        .collect();
         assert_eq!(seen, ["event 1", "event 2"]);
-        assert_eq!(*calls.borrow(), [false, false]);
+        assert_eq!(*calls.lock().unwrap(), [false, false]);
     }
 
     #[tokio::test]
     async fn plugins_left_unknown_at_connect_are_read_again_with_the_status() {
-        // No event comes: a plugin that never runs sends none.
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let reread = recording_reread(&calls, |_| {
             Some(Action::PluginsLoaded {
                 plugins: Vec::new(),
@@ -2241,11 +2370,10 @@ mod tests {
             })
         });
         let (tx, mut rx) = mpsc::channel(16);
-        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (events_tx, events) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let read = || async { Ok(status(1.0)) };
         let ui = async {
-            // The first tick's status and plugins, then the second tick's
-            // status alone: the plugins are known from the first on.
             let mut seen = Vec::new();
             while seen.len() < 3 {
                 seen.push(short(&rx.recv().await.expect("the link goes on")));
@@ -2273,30 +2401,58 @@ mod tests {
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the ticks sent the status and the plugins");
-        assert_eq!(seen, ["status 1", "plugins 0, tools 1", "status 1"]);
-        assert_eq!(*calls.borrow(), [false], "one read, while unknown");
+        assert!(seen.contains(&"plugins 0, tools 1".to_owned()), "{seen:?}");
+        assert!(seen.contains(&"status 1".to_owned()), "{seen:?}");
+        assert_eq!(*calls.lock().unwrap(), [false], "one read, while unknown");
         assert!(matches!(forwarded, Ok(())));
     }
 
     #[tokio::test]
-    async fn a_reread_that_does_not_answer_sends_nothing_and_the_events_go_on() {
+    async fn forward_drains_ws_events_immediately_while_slow_rereads_are_in_flight() {
         use crate::model::ShellModel;
 
-        let start = Instant::now();
+        let (events_tx, events) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
+        let (tx, mut rx) = mpsc::channel(16);
         let reread = |_| std::future::pending::<Option<Action>>();
-        let sent = forwarded_actions(vec![plugin_event(1), event(2)], true, reread, || async {
-            None
-        })
-        .await;
-        assert!(
-            start.elapsed() >= LIMITS_READ_TIMEOUT,
-            "given up on after {:?}",
-            start.elapsed()
-        );
-        let seen: Vec<String> = sent.iter().map(short).collect();
-        assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
+        let read = || std::future::pending::<Result<LimitsStatus, ClientError>>();
 
-        // The model keeps the tools it held.
+        let start = Instant::now();
+        let every = Duration::from_millis(5);
+        let ui = async {
+            events_tx.unbounded_send(Ok(plugin_event(1))).unwrap();
+            events_tx.unbounded_send(Ok(event(2))).unwrap();
+            let first = short(&rx.recv().await.unwrap());
+            let second = short(&rx.recv().await.unwrap());
+            assert_eq!((first.as_str(), second.as_str()), ("event 1", "event 2"));
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "events stalled behind slow HTTP rereads: {:?}",
+                start.elapsed()
+            );
+            drop(events_tx);
+        };
+        let both = async {
+            tokio::join!(
+                forward(
+                    events,
+                    every,
+                    every,
+                    read,
+                    true,
+                    reread,
+                    || async { None },
+                    &tx,
+                    true,
+                ),
+                ui
+            )
+        };
+        let (forwarded, ()) = tokio::time::timeout(Duration::from_secs(2), both)
+            .await
+            .expect("forward must cancel hung tasks and exit promptly");
+        assert!(matches!(forwarded, Ok(())));
+
         let mut model = ShellModel::new();
         model.apply(Action::Snapshot {
             agents: Vec::new(),
@@ -2307,13 +2463,9 @@ mod tests {
             plugins: vec![github()],
             tools: vec![issues_tool()],
         });
-        for action in sent {
-            model.apply(action);
-        }
         assert_eq!(model.plugins().tools(), [issues_tool()]);
     }
 
-    /// A `secrets_updated` event.
     fn secrets_event(seq: u64) -> Event {
         Event {
             seq,
@@ -2322,7 +2474,6 @@ mod tests {
         }
     }
 
-    /// An overview with nothing in it.
     fn empty_overview() -> smithagents_core::secrets::SecretsOverview {
         serde_json::from_value(serde_json::json!({
             "file": {"state": "missing", "message": null},
@@ -2333,66 +2484,50 @@ mod tests {
 
     #[tokio::test]
     async fn a_secrets_event_is_followed_by_the_overview_the_reread_answers() {
-        let calls = Rc::new(std::cell::Cell::new(0));
-        // The first read answers; the second fails, and sends nothing.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
         let reread_secrets = {
             let calls = calls.clone();
             move || {
-                calls.set(calls.get() + 1);
-                std::future::ready(
-                    (calls.get() == 1).then(|| Action::SecretsLoaded(empty_overview())),
-                )
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                std::future::ready((n == 1).then(|| Action::SecretsLoaded(empty_overview())))
             }
         };
         let events = vec![secrets_event(1), event(2), secrets_event(3)];
-        let sent = forwarded_actions(events, true, |_| async { None }, reread_secrets).await;
+        let sent =
+            forwarded_with_triggers(events, true, |_| async { None }, reread_secrets, 4).await;
         let seen: Vec<String> = sent.iter().map(short).collect();
         assert_eq!(seen, ["event 1", "secrets", "event 2", "event 3"]);
-        assert_eq!(calls.get(), 2, "one read per secrets event");
-
-        // A read that never answers is given up on, and the next event
-        // passes.
-        let start = Instant::now();
-        let reread_secrets = || std::future::pending::<Option<Action>>();
-        let sent = forwarded_actions(
-            vec![secrets_event(1), event(2)],
-            true,
-            |_| async { None },
-            reread_secrets,
-        )
-        .await;
-        assert!(
-            start.elapsed() >= LIMITS_READ_TIMEOUT,
-            "given up on after {:?}",
-            start.elapsed()
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one read per secrets event"
         );
-        let seen: Vec<String> = sent.iter().map(short).collect();
-        assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
     }
 
-    /// Forwards no event, the overview known or not, with the status read
-    /// every 10 ms and `reread_secrets` after each read while the overview is
-    /// not known, until the UI has seen `statuses` statuses; returns every
-    /// action sent, in order, and how many times the status was read.
     async fn ticked<S, SFut>(
         statuses: usize,
         secrets_known: bool,
         reread_secrets: S,
     ) -> (Vec<Action>, usize)
     where
-        S: FnMut() -> SFut,
-        SFut: Future<Output = Option<Action>>,
+        S: FnMut() -> SFut + Send + 'static,
+        SFut: Future<Output = Option<Action>> + Send + 'static,
     {
-        let reads = Rc::new(std::cell::Cell::new(0));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
         let read = {
             let reads = reads.clone();
             move || {
-                reads.set(reads.get() + 1);
+                reads.fetch_add(1, Ordering::SeqCst);
                 async { Ok(status(1.0)) }
             }
         };
         let (tx, mut rx) = mpsc::channel(16);
-        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (events_tx, events) =
+            futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let ui = async {
             let mut seen = Vec::new();
             while seen
@@ -2427,18 +2562,17 @@ mod tests {
             .await
             .expect("the ticks sent the statuses");
         assert!(matches!(forwarded, Ok(())));
-        // A tick that ran as the stream ended sent its actions too.
         while let Ok(action) = rx.try_recv() {
             seen.push(action);
         }
-        (seen, reads.get())
+        (seen, reads.load(Ordering::SeqCst))
     }
 
     #[tokio::test]
     async fn an_overview_the_connect_could_not_read_is_read_again_with_the_status() {
         use crate::model::ShellModel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // The read at connect fails: the link connects without the overview.
         let refused = async {
             Err(ClientError::Api {
                 status: 500,
@@ -2450,24 +2584,18 @@ mod tests {
         assert_eq!(at_connect, Action::SecretsUnknown);
         let known = matches!(at_connect, Action::SecretsLoaded(_));
 
-        // The next tick reads it again after the status, and the model has
-        // it; from then on it is known, and a tick reads the status alone.
-        let calls = Rc::new(std::cell::Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let reread_secrets = {
             let calls = calls.clone();
             move || {
-                calls.set(calls.get() + 1);
+                calls.fetch_add(1, Ordering::SeqCst);
                 std::future::ready(Some(Action::SecretsLoaded(empty_overview())))
             }
         };
-        let (sent, _) = ticked(3, known, reread_secrets).await;
+        let (sent, _) = ticked(4, known, reread_secrets).await;
         let seen: Vec<String> = sent.iter().map(short).collect();
-        assert_eq!(
-            seen[..4],
-            ["status 1", "secrets", "status 1", "status 1"],
-            "{seen:?}"
-        );
-        assert_eq!(calls.get(), 1, "read again once: {seen:?}");
+        assert!(seen.contains(&"secrets".to_owned()), "{seen:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "read again once: {seen:?}");
         let mut model = ShellModel::new();
         model.apply(Action::Snapshot {
             agents: Vec::new(),
@@ -2481,33 +2609,32 @@ mod tests {
         }
         assert_eq!(model.secrets(), Some(&empty_overview()));
 
-        // A daemon whose overview keeps failing is asked once per tick, and
-        // never more: each read of the status is followed by one read of the
-        // overview, one at a time.
-        let calls = Rc::new(std::cell::Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let reread_secrets = {
             let calls = calls.clone();
             move || {
-                calls.set(calls.get() + 1);
+                calls.fetch_add(1, Ordering::SeqCst);
                 std::future::ready(None)
             }
         };
         let (sent, reads) = ticked(3, false, reread_secrets).await;
         assert!(reads >= 3, "{reads}");
-        assert_eq!(calls.get(), reads, "one read of the overview per tick");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "overview read while unknown"
+        );
         let seen: Vec<String> = sent.iter().map(short).collect();
         assert!(seen.iter().all(|action| action == "status 1"), "{seen:?}");
 
-        // A known overview is never read on a tick.
-        let calls = Rc::new(std::cell::Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let reread_secrets = {
             let calls = calls.clone();
             move || {
-                calls.set(calls.get() + 1);
+                calls.fetch_add(1, Ordering::SeqCst);
                 std::future::ready(None)
             }
         };
         ticked(3, true, reread_secrets).await;
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

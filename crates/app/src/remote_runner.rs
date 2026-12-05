@@ -10,6 +10,7 @@
 //! Cancel ends its copy, and nothing else of the run.
 
 use std::future::Future;
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -34,13 +35,14 @@ pub struct RemoteRunner {
 }
 
 impl RemoteRunner {
-    /// Panics, as the link's thread does, when the system cannot start a
-    /// thread or a Tokio runtime.
-    pub fn start() -> RemoteRunner {
+    /// Starts the background Tokio runtime thread for remote SSH operations.
+    ///
+    /// # Errors
+    /// Returns an error if the Tokio runtime or runner thread cannot be created.
+    pub fn start() -> io::Result<RemoteRunner> {
         let tokio_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("tokio runtime builds");
+            .build()?;
         let handle = tokio_runtime.handle().clone();
         let (stop, stopped) = oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -55,12 +57,34 @@ impl RemoteRunner {
                 // blocking task (a host name being looked up), so whoever
                 // joins this thread never waits on the network.
                 tokio_runtime.shutdown_background();
-            })
-            .expect("remote runner thread spawns");
-        RemoteRunner {
+            })?;
+        Ok(RemoteRunner {
             handle,
             stop: Some(stop),
             thread: Some(thread),
+        })
+    }
+
+    /// Signals the runner thread to stop and joins it off the calling thread.
+    pub fn shutdown_async(mut self) -> impl Future<Output = ()> + Send + 'static {
+        drop(self.stop.take());
+        let thread = self.thread.take();
+        async move {
+            let Some(thread) = thread else {
+                return;
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            if std::thread::Builder::new()
+                .name("smithagents-remote-reap".into())
+                .spawn(move || {
+                    let _ = thread.join();
+                    let _ = tx.send(());
+                })
+                .is_err()
+            {
+                return;
+            }
+            let _ = rx.await;
         }
     }
 

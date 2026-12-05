@@ -37,5 +37,5 @@ world plugin {
 
 #[test]
 fn the_contract_1_world_is_unchanged() {
-    assert!(include_str!("../wit/plugin.wit").starts_with(CONTRACT_1));
+    assert!(include_str!("../../plugin-sdk/wit/plugin.wit").starts_with(CONTRACT_1));
 }

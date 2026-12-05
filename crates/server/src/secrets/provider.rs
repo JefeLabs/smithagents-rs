@@ -28,13 +28,7 @@ use smithagents_plugin_protocol::{CommandDecl, PluginId, SecretsCommand};
 
 use super::resolve::{Outcome, ENTRY_NO_PROVIDER};
 use super::{Inner, Plugin, SecretsService};
-use crate::plugins::{missing_command, LoadedPlugin, Origin, PluginsView};
-
-/// How long a provider's resolution waits for [`SecretsService::connect`]
-/// before it answers that its provider is turned off: the daemon connects
-/// right after the manager starts, and a daemon that failed between the two
-/// must not leave a resolution waiting for ever.
-pub(super) const CONNECT_WAIT: Duration = Duration::from_secs(10);
+use crate::plugins::{missing_command, LoadedPlugin, Origin};
 
 /// The sentence of a provider's own secret whose entry points at a
 /// provider: fixed, so the log gives it as it is. A provider's first
@@ -79,10 +73,10 @@ impl Provider {
             Origin::Installed => return None,
         }
         let manifest = &loaded.manifest;
-        let role = manifest.provides.secrets.as_ref()?;
+        let role = manifest.provides().secrets.as_ref()?;
         let binding = role.command.clone()?;
         let command = manifest
-            .commands
+            .commands()
             .iter()
             .find(|command| command.name == binding.name)?
             .clone();
@@ -126,7 +120,7 @@ pub(crate) async fn resolve_reference(
     let Some(args) = role.binding.args_for(reference) else {
         return not_started(name);
     };
-    let Some(view) = connected(inner).await else {
+    let Some(view) = inner.view.as_ref() else {
         return turned_off(name);
     };
     if !view.commands_usable(provider.as_ref()) {
@@ -168,11 +162,14 @@ pub(crate) async fn resolve_reference(
 }
 
 /// The provider as the overview lists it, from what runs nothing: turned
-/// off (also before [`SecretsService::connect`]), its command not found,
-/// or usable. Whether its own secrets resolve is not looked at.
+/// off, its command not found, or usable. Whether its own secrets resolve
+/// is not looked at.
 pub(super) fn info(inner: &Inner, plugin: &Plugin, role: &Provider) -> ProviderInfo {
-    let view = inner.view.borrow().clone();
-    let message = if !view.is_some_and(|view| view.commands_usable(plugin.id.as_ref())) {
+    let message = if !inner
+        .view
+        .as_ref()
+        .is_some_and(|view| view.commands_usable(plugin.id.as_ref()))
+    {
         Some(turned_off_sentence(&plugin.name))
     } else if inner.finder.find(&role.command.name).is_none() {
         not_installed(&plugin.name, role)
@@ -203,19 +200,6 @@ pub(super) fn unknown(provider: &PluginId) -> Outcome {
 /// A provider's own secret whose entry points at a provider.
 pub(super) fn own_secret() -> Outcome {
     Outcome::logged_as(SecretState::Failed, OWN_SECRET, OWN_SECRET)
-}
-
-/// The view the daemon connected, waiting for it for at most
-/// [`CONNECT_WAIT`] on tokio's clock; none when it did not come.
-async fn connected(inner: &Inner) -> Option<PluginsView> {
-    let mut given = inner.view.subscribe();
-    let waited = tokio::time::timeout(CONNECT_WAIT, given.wait_for(Option::is_some)).await;
-    match waited {
-        Ok(Ok(view)) => view.clone(),
-        // The wait ran out; the service holds the sender, so it is never
-        // closed while a resolution runs.
-        Ok(Err(_)) | Err(_) => None,
-    }
 }
 
 fn turned_off_sentence(name: &str) -> String {
@@ -298,7 +282,7 @@ fn answered(
     match answer {
         Ok(ProviderAnswer::Value(secret)) => Outcome::Value(secret),
         Ok(ProviderAnswer::Nothing) => nothing_at(name),
-        Ok(ProviderAnswer::MoreThanOneLine) | Err(CommandRunError::TooMuchOutput) => {
+        Ok(ProviderAnswer::MoreThanOneLine) | Err(CommandRunError::TooMuchOutput { .. }) => {
             failed(format!("{name} printed more than one line"), LOG_TWO_LINES)
         }
         Ok(ProviderAnswer::NotText) => failed(

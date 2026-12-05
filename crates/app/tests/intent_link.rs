@@ -186,7 +186,7 @@ async fn create_review_send_through_the_link() {
     let repo_dir = home.scratch().join("repo");
     init_repo(&repo_dir);
 
-    let (link, rx) = DaemonLink::start(config(&home, &polish));
+    let (link, rx) = DaemonLink::start(config(&home, &polish)).expect("daemon link started");
     let mut shell = Shell {
         rx,
         model: ShellModel::new(),

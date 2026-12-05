@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 xcap.workspace = true
+raw-window-handle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

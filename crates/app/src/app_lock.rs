@@ -11,9 +11,8 @@
 //!
 //! [`run`]: crate::run
 
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 /// The lock's file, in the app home. It holds nothing: only its lock counts.
@@ -111,16 +110,7 @@ impl AppLock {
 
 fn open_lock_file(app_home: &Path, path: &Path) -> io::Result<File> {
     if !app_home.is_dir() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(app_home)?;
+        crate::atomic_file::create_private_dir(app_home)?;
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+    crate::atomic_file::open_private_lock(path)
 }

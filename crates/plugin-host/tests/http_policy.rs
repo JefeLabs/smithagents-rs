@@ -74,8 +74,12 @@ hosts = ["fixture.invalid"]
 /// secret except `token` may also be sent there.
 fn manifest() -> Manifest {
     let mut m = Manifest::parse(MANIFEST).unwrap();
-    m.hosts.push("localhost".into());
-    for secret in m.secrets.iter_mut().filter(|s| s.key != "token") {
+    m.hosts_mut_for_test().push("localhost".into());
+    for secret in m
+        .secrets_mut_for_test()
+        .iter_mut()
+        .filter(|s| s.key != "token")
+    {
         secret.hosts.push("localhost".into());
     }
     m
@@ -113,13 +117,7 @@ fn sync_call(policy: HttpPolicy) -> CallHandle {
 }
 
 fn request(method: HttpMethod, url: &str) -> HttpRequest {
-    HttpRequest {
-        method,
-        url: url.to_string(),
-        headers: Vec::new(),
-        body: None,
-        auth: None,
-    }
+    HttpRequest::new(method, url)
 }
 
 fn get(url: &str) -> HttpRequest {
@@ -127,10 +125,7 @@ fn get(url: &str) -> HttpRequest {
 }
 
 fn with_auth(url: &str, auth: Auth) -> HttpRequest {
-    HttpRequest {
-        auth: Some(auth),
-        ..get(url)
-    }
+    get(url).with_auth(Some(auth))
 }
 
 fn assert_no_secret(text: &str) {
@@ -227,25 +222,30 @@ async fn basic_auth_arrives_as_an_authorization_header() {
 }
 
 #[tokio::test]
-async fn header_auth_arrives_in_the_named_header_and_replaces_the_plugins_value() {
+async fn header_auth_arrives_in_the_named_header_and_refuses_collision() {
     let server = TestServer::start().await;
     let call = sync_call(loopback());
 
-    let mut req = with_auth(
-        &server.url("/echo"),
-        Auth::Header {
-            name: "X-Api-Key".into(),
-            secret: "api-key".into(),
-        },
-    );
-    req.headers
-        .push(("x-api-key".into(), "plugin-chosen".into()));
-    ok(call.http(req).await);
+    let auth = || Auth::Header {
+        name: "X-Api-Key".into(),
+        secret: "api-key".into(),
+    };
+    ok(call.http(with_auth(&server.url("/echo"), auth())).await);
 
     let headers = server.last_headers();
     let values: Vec<_> = headers.get_all("x-api-key").iter().collect();
     assert_eq!(values, [API_KEY]);
     assert!(headers.get("authorization").is_none());
+
+    let mut colliding = with_auth(&server.url("/echo"), auth());
+    colliding
+        .headers
+        .push(("x-api-key".into(), "plugin-chosen".into()));
+    denied(
+        call.http(colliding).await,
+        "a request may not set the x-api-key header that its credential fills",
+    );
+    assert_eq!(server.paths().len(), 1);
 }
 
 #[tokio::test]
@@ -696,9 +696,9 @@ const CONFIG: &str = "cfg-5ecret-value-5";
 async fn a_secret_with_no_hosts_is_sent_nowhere_not_even_to_loopback() {
     let server = TestServer::start().await;
     let mut manifest = Manifest::parse(COMMAND_ONLY).unwrap();
-    assert!(manifest.secrets[0].hosts.is_empty());
+    assert!(manifest.secrets()[0].hosts.is_empty());
     // As in `manifest`: localhost reaches the policy's own checks.
-    manifest.hosts.push("localhost".into());
+    manifest.hosts_mut_for_test().push("localhost".into());
     let secrets = Arc::new(StaticSecrets(HashMap::from([(
         ("vault-plug".to_string(), "config".to_string()),
         CONFIG.to_string(),
@@ -742,7 +742,7 @@ fn a_manifest_host_the_url_parser_reads_as_an_ip_is_refused() {
     // `Manifest::parse` refuses this host; a manifest built in code can still
     // carry it, and a URL parser reads it as 127.0.0.1.
     let mut manifest = manifest();
-    manifest.hosts = vec!["0x7f.0x0.0x0.0x1".into()];
+    *manifest.hosts_mut_for_test() = vec!["0x7f.0x0.0x0.0x1".into()];
 
     let err = HostServices::new(&manifest, secrets_with(TOKEN), HttpPolicy::default())
         .expect_err("an IP-like host must be refused");
@@ -1055,20 +1055,23 @@ fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
     // `api.example.com` is declared, and `api-key` may be sent there;
     // `token` may not.
     let mut m = manifest();
-    m.hosts.push("api.example.com".into());
-    for secret in m.secrets.iter_mut().filter(|s| s.key == "api-key") {
+    m.hosts_mut_for_test().push("api.example.com".into());
+    for secret in m
+        .secrets_mut_for_test()
+        .iter_mut()
+        .filter(|s| s.key == "api-key")
+    {
         secret.hosts.push("api.example.com".into());
     }
     let asked = Arc::new(Counted::default());
     let services = HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap();
-    let post = |url: &str| HttpRequest {
-        method: HttpMethod::Post,
-        url: url.into(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: Some(b"{}".to_vec()),
-        auth: Some(Auth::Bearer {
-            secret: "api-key".into(),
-        }),
+    let post = |url: &str| {
+        HttpRequest::post(url)
+            .with_headers(vec![("Content-Type".into(), "application/json".into())])
+            .with_body(Some(b"{}".to_vec()))
+            .with_auth(Some(Auth::Bearer {
+                secret: "api-key".into(),
+            }))
     };
 
     let target = |host: &str, path: &str| PlannedTarget {
@@ -1164,10 +1167,10 @@ async fn what_the_proposal_refuses_the_send_refuses_too() {
     let port = server.port;
     // `nowhere` is declared with no host: a secret only a command is given.
     let mut m = manifest();
-    let mut nowhere = m.secrets[0].clone();
+    let mut nowhere = m.secrets()[0].clone();
     nowhere.key = "nowhere".into();
     nowhere.hosts.clear();
-    m.secrets.push(nowhere);
+    m.secrets_mut_for_test().push(nowhere);
     let asked = Arc::new(Counted::default());
     let services = Arc::new(HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap());
     let bearer = |secret: &str| {
@@ -1175,12 +1178,11 @@ async fn what_the_proposal_refuses_the_send_refuses_too() {
             secret: secret.into(),
         })
     };
-    let post = || HttpRequest {
-        method: HttpMethod::Post,
-        url: "https://fixture.invalid/x".into(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: Some(b"{}".to_vec()),
-        auth: bearer("api-key"),
+    let post = || {
+        HttpRequest::post("https://fixture.invalid/x")
+            .with_headers(vec![("Content-Type".into(), "application/json".into())])
+            .with_body(Some(b"{}".to_vec()))
+            .with_auth(bearer("api-key"))
     };
     assert!(services.check_request(&post()).is_ok());
 
@@ -1304,4 +1306,309 @@ fn a_call_handle_shows_its_purpose_alone() {
     let call = services(loopback()).begin_call(CallPurpose::Plan);
     let shown = format!("{call:?}");
     assert!(shown.contains("purpose: Plan,"), "{shown}");
+}
+
+#[tokio::test]
+async fn http_batch_runs_concurrently_respects_budget_and_preserves_order() {
+    use axum::{extract::State as AxumState, routing::get, Router};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Barrier;
+
+    #[derive(Clone)]
+    struct BatchState {
+        in_flight: Arc<AtomicUsize>,
+        max_seen: Arc<AtomicUsize>,
+        barrier: Arc<Barrier>,
+    }
+
+    let state = BatchState {
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_seen: Arc::new(AtomicUsize::new(0)),
+        barrier: Arc::new(Barrier::new(4)),
+    };
+    let app = Router::new()
+        .route(
+            "/item/{idx}",
+            get(
+                |axum::extract::Path(idx): axum::extract::Path<usize>,
+                 AxumState(st): AxumState<BatchState>| async move {
+                    let cur = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.max_seen.fetch_max(cur, Ordering::SeqCst);
+                    st.barrier.wait().await;
+                    st.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    format!("resp-{idx}")
+                },
+            ),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let svc = services(HttpPolicy {
+        allow_insecure_loopback: true,
+        max_requests_per_call: 6,
+        ..HttpPolicy::default()
+    });
+    let call = svc.begin_call(CallPurpose::Sync);
+
+    // 4 concurrent requests inside one http_batch call: barrier deadlocks unless >= 4 run concurrently.
+    let reqs = (0..4)
+        .map(|i| HttpRequest::get(format!("http://127.0.0.1:{port}/item/{i}")))
+        .collect();
+    let answers = tokio::time::timeout(Duration::from_secs(5), call.http_batch(reqs))
+        .await
+        .expect("http_batch should execute barrier requests concurrently");
+    assert_eq!(answers.len(), 4);
+    assert!(state.max_seen.load(Ordering::SeqCst) >= 4);
+    for (i, ans) in answers.into_iter().enumerate() {
+        let resp = ans.unwrap();
+        assert_eq!(String::from_utf8_lossy(&resp.body), format!("resp-{i}"));
+    }
+
+    // Budget had 6 requests and 4 were used: a batch of 3 gets 2 ok and 1 denied in order.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let app2 = Router::new().route("/{idx}", get(|| async { "ok" }));
+    tokio::spawn(async move { axum::serve(listener2, app2).await.unwrap() });
+    let next = (0..3)
+        .map(|i| HttpRequest::get(format!("http://127.0.0.1:{port2}/{i}")))
+        .collect();
+    let rest = call.http_batch(next).await;
+    assert_eq!(rest.len(), 3);
+    assert_eq!(rest.iter().filter(|r| r.is_ok()).count(), 2);
+    assert!(matches!(
+        rest.iter().find(|r| r.is_err()),
+        Some(Err(HttpError::Denied { reason })) if reason.contains("more than 6")
+    ));
+
+    // Over MAX_BATCH_REQUESTS is refused without hitting the server.
+    let too_many = (0..=smithagents_plugin_protocol::MAX_BATCH_REQUESTS)
+        .map(|i| HttpRequest::get(format!("http://127.0.0.1:{port2}/{i}")))
+        .collect();
+    let denied_all = call.http_batch(too_many).await;
+    assert_eq!(
+        denied_all.len(),
+        smithagents_plugin_protocol::MAX_BATCH_REQUESTS + 1
+    );
+    assert!(denied_all
+        .iter()
+        .all(|r| matches!(r, Err(HttpError::Denied { .. }))));
+
+    // Cancellation aborts an in-flight batch.
+    let cancel_call = svc.begin_call(CallPurpose::Sync);
+    cancel_call.cancel();
+    let cancelled = cancel_call
+        .http_batch(vec![HttpRequest::get(format!(
+            "http://127.0.0.1:{port2}/0"
+        ))])
+        .await;
+    assert!(matches!(
+        cancelled.as_slice(),
+        [Err(HttpError::Transport { .. })]
+    ));
+}
+
+#[tokio::test]
+async fn auth_headers_and_sigv4_inject_mask_and_reject_collisions() {
+    use axum::{extract::Request as AxumRequest, response::IntoResponse, Router};
+    use smithagents_plugin_protocol::HeaderAuth;
+
+    let app = Router::new().fallback(|req: AxumRequest| async move {
+        let h1 = req
+            .headers()
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let h2 = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let sec_tok = req
+            .headers()
+            .get("x-amz-security-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let sig = auth
+            .split("Signature=")
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        let body = format!(
+            "h1={h1} h2={h2} auth={auth} sig={sig} tok={sec_tok} ak={TOKEN} sk={API_KEY} st={PASSWORD}"
+        );
+        ([("x-echo-auth", auth), ("x-echo-key", h2)], body).into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let svc = services(loopback());
+    let call = svc.begin_call(CallPurpose::Sync);
+
+    // Auth::Headers injects multiple headers and masks all values.
+    let multi =
+        HttpRequest::get(format!("http://127.0.0.1:{port}/multi")).with_auth(Some(Auth::Headers {
+            headers: vec![
+                HeaderAuth::new("X-Tenant-Id", "token"),
+                HeaderAuth::new("X-Api-Key", "api-key"),
+            ],
+        }));
+    let resp = call.http(multi).await.unwrap();
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(!body.contains(TOKEN), "{body}");
+    assert!(!body.contains(API_KEY), "{body}");
+    assert!(body.contains("h1=[secret] h2=[secret]"), "{body}");
+    assert_eq!(resp.header("x-echo-key"), Some("[secret]"));
+
+    // Auth::Headers rejects >4 headers, duplicates, and header collisions.
+    let too_many =
+        HttpRequest::get(format!("http://127.0.0.1:{port}/x")).with_auth(Some(Auth::Headers {
+            headers: (0..5)
+                .map(|i| HeaderAuth::new(format!("X-H-{i}"), "token"))
+                .collect(),
+        }));
+    denied(call.http(too_many).await, "1 to 4");
+
+    let dupes =
+        HttpRequest::get(format!("http://127.0.0.1:{port}/x")).with_auth(Some(Auth::Headers {
+            headers: vec![
+                HeaderAuth::new("X-Dup", "token"),
+                HeaderAuth::new("x-dup", "api-key"),
+            ],
+        }));
+    denied(call.http(dupes).await, "duplicate auth header");
+
+    let collision = HttpRequest::get(format!("http://127.0.0.1:{port}/x"))
+        .with_headers(vec![("X-Tenant-Id".into(), "forged".into())])
+        .with_auth(Some(Auth::Headers {
+            headers: vec![HeaderAuth::new("x-tenant-id", "token")],
+        }));
+    denied(call.http(collision).await, "credential fills");
+
+    // Auth::AwsSigV4 signs request, sends x-amz-date & x-amz-security-token, and masks all credentials & signature.
+    let sigv4 =
+        HttpRequest::get(format!("http://127.0.0.1:{port}/aws")).with_auth(Some(Auth::AwsSigV4 {
+            access_key_secret: "token".into(),
+            secret_key_secret: "api-key".into(),
+            session_token_secret: Some("password".into()),
+            region: "us-east-1".into(),
+            service: "ce".into(),
+        }));
+    let resp = call.http(sigv4).await.unwrap();
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(!body.contains(TOKEN), "access key leaked: {body}");
+    assert!(!body.contains(API_KEY), "secret key leaked: {body}");
+    assert!(!body.contains(PASSWORD), "session token leaked: {body}");
+    assert!(!body.contains("Signature="), "raw Signature leaked: {body}");
+    assert!(body.contains("auth=[secret]"), "{body}");
+    assert_eq!(resp.header("x-echo-auth"), Some("[secret]"));
+
+    let sigv4_collide = HttpRequest::get(format!("http://127.0.0.1:{port}/aws"))
+        .with_headers(vec![("X-Amz-Date".into(), "20200101T000000Z".into())])
+        .with_auth(Some(Auth::AwsSigV4 {
+            access_key_secret: "token".into(),
+            secret_key_secret: "api-key".into(),
+            session_token_secret: None,
+            region: "us-east-1".into(),
+            service: "ce".into(),
+        }));
+    denied(call.http(sigv4_collide).await, "credential fills");
+}
+
+#[tokio::test]
+async fn sync_post_allows_declared_prefix_and_targets_but_blocks_traversal() {
+    let manifest_toml = r#"
+id = "sync-post-test"
+name = "SyncPost"
+version = "0.1.0"
+contract = 3
+host = "in-process"
+hosts = ["api.example.com"]
+
+[[sync_post]]
+host = "api.example.com"
+path_prefix = "/v1/query"
+allowed_targets = ["CE.GetCost"]
+"#;
+    let m = Manifest::parse(manifest_toml).unwrap();
+    let server = TestServer::start().await;
+    let svc = Arc::new(
+        HostServices::new(&m, Arc::new(StaticSecrets(HashMap::new())), loopback()).unwrap(),
+    );
+    let sync = svc.begin_call(CallPurpose::Sync);
+
+    // Allowed prefix + allowed X-Amz-Target + JSON body succeeds during Sync.
+    let ok_req = HttpRequest::post(server.url("/v1/query/items"))
+        .with_headers(vec![("X-Amz-Target".into(), "CE.GetCost".into())])
+        .with_body(Some(br#"{"q":1}"#.to_vec()));
+    let resp = sync.http(ok_req).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(server.requests(), 1);
+
+    // Segment boundary enforced (/v1/query-evil must fail).
+    denied(
+        sync.http(
+            HttpRequest::post(server.url("/v1/query-evil"))
+                .with_headers(vec![("X-Amz-Target".into(), "CE.GetCost".into())]),
+        )
+        .await,
+        "POST is not allowed",
+    );
+
+    // Traversal variants must be rejected before leaving host.
+    for bad_path in [
+        "/v1/query/../admin",
+        "/v1/query/%2e%2e/admin",
+        "/v1/query%2fadmin",
+        "/v1/query/%5cadmin",
+    ] {
+        denied(
+            sync.http(
+                HttpRequest::post(server.url(bad_path))
+                    .with_headers(vec![("X-Amz-Target".into(), "CE.GetCost".into())]),
+            )
+            .await,
+            "traversal",
+        );
+    }
+
+    // Wrong or missing X-Amz-Target is denied.
+    denied(
+        sync.http(
+            HttpRequest::post(server.url("/v1/query"))
+                .with_headers(vec![("X-Amz-Target".into(), "CE.DeleteAll".into())]),
+        )
+        .await,
+        "POST is not allowed",
+    );
+    denied(
+        sync.http(HttpRequest::post(server.url("/v1/query"))).await,
+        "POST is not allowed",
+    );
+
+    // [[sync_post]] never unlocks POST during Plan calls.
+    let plan = svc.begin_call(CallPurpose::Plan);
+    denied(
+        plan.http(
+            HttpRequest::post(server.url("/v1/query"))
+                .with_headers(vec![("X-Amz-Target".into(), "CE.GetCost".into())]),
+        )
+        .await,
+        "POST is not allowed while planning",
+    );
+
+    // Server saw ONLY the single allowed POST.
+    assert_eq!(server.requests(), 1);
 }

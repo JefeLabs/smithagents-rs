@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{check_words, default_timeout, is_unsafe, ArgError, CommandArg};
 use crate::manifest::{HostMode, Manifest, ManifestError};
-use crate::types::{ContractError, SyncPage};
+use smithagents_plugin_sdk::SyncPage;
 
 /// The placeholder for the cursor of the last page: one argument, only as a
 /// member of a group, since the first page has none.
@@ -26,7 +26,6 @@ pub const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 /// commands, which the daemon runs without a shell. Like every part of a
 /// manifest it can gain fields: outside this crate one is made by parsing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ResourceCommand {
     /// The `name` of one of the manifest's `[[commands]]`.
@@ -108,81 +107,74 @@ const PAGE_MEMBERS: [&str; 5] = [
 
 const ITEM_MEMBERS: [&str; 6] = ["id", "title", "url", "updated_at", "version", "fields"];
 
-/// The fixed sentence for a contract error; it never carries the error's
-/// own text, which names an id or a count.
-fn contract_sentence(error: &ContractError) -> &'static str {
-    match error {
-        ContractError::TooManyUpserts(_) => "the page has more than 500 upserts",
-        ContractError::TooManyDeletes(_) => "the page has more than 500 deletes",
-        ContractError::FieldsTooLarge(_) => "an item's fields are larger than 64 KiB",
-        ContractError::FieldsNotObject(_) => "an item's fields is not an object",
-        ContractError::TitleTooLong(_) => "an item's title is longer than 512 characters",
-        ContractError::UrlTooLong(_) => "an item's url is longer than 4 KiB",
-        ContractError::BadUrl(_) => "an item's url is not an absolute http or https URL with a host, without spaces or control characters",
-        ContractError::VersionTooLong(_) => "an item's version is longer than 4 KiB",
-        ContractError::DuplicateId(_) => "an id is repeated in the page",
-        ContractError::EmptyId => "an item has an empty id",
-        ContractError::IdTooLong => "an id is longer than 4 KiB",
-        ContractError::CursorTooLong => "the next_cursor is longer than 4 KiB",
-        _ => "a limit of the contract",
+/// Reads a command's standard output as one page, checking in this
+/// order: its size ([`MAX_PAGE_BYTES`]), blank, UTF-8, JSON, the five
+/// members and no other (`next_cursor` may be left out or `null`), the
+/// members' types, [`SyncPage::validate`], then [`is_usable_cursor`] for a
+/// `next_cursor` that is there.
+///
+/// # Errors
+///
+/// A [`PageError`] whose sentence quotes nothing the command printed.
+pub fn parse_command_page(stdout: &[u8]) -> Result<SyncPage, PageError> {
+    if stdout.len() > MAX_PAGE_BYTES {
+        return Err(PageError::TooLarge);
     }
+    if stdout.iter().all(u8::is_ascii_whitespace) {
+        return Err(PageError::Empty);
+    }
+    let text = std::str::from_utf8(stdout).map_err(|_| PageError::NotText)?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| PageError::NotJson {
+        line: e.line(),
+        column: e.column(),
+    })?;
+    let members = value.as_object().ok_or(PageError::Shape)?;
+    if members.keys().any(|k| !PAGE_MEMBERS.contains(&k.as_str()))
+        || PAGE_MEMBERS
+            .iter()
+            .any(|m| *m != "next_cursor" && !members.contains_key(*m))
+    {
+        return Err(PageError::Shape);
+    }
+    // A misspelt member of a record would be dropped without a word.
+    let records_known = members
+        .get("upserts")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(|upserts| {
+            upserts.iter().all(|u| {
+                u.as_object()
+                    .is_some_and(|o| o.keys().all(|k| ITEM_MEMBERS.contains(&k.as_str())))
+            })
+        });
+    if !records_known {
+        return Err(PageError::Shape);
+    }
+    let page: SyncPage = serde_json::from_value(value).map_err(|_| PageError::Shape)?;
+    page.validate()
+        .map_err(|e| PageError::Contract(e.fixed_sentence()))?;
+    if page
+        .next_cursor
+        .as_deref()
+        .is_some_and(|c| !is_usable_cursor(c))
+    {
+        return Err(PageError::Cursor);
+    }
+    Ok(page)
 }
 
-impl SyncPage {
-    /// Reads a command's standard output as one page, checking in this
-    /// order: its size ([`MAX_PAGE_BYTES`]), blank, UTF-8, JSON, the five
-    /// members and no other (`next_cursor` may be left out or `null`), the
-    /// members' types, [`SyncPage::validate`], then [`is_usable_cursor`] for a
-    /// `next_cursor` that is there.
+/// Extension methods on [`SyncPage`] for command-hosted plugins.
+pub trait SyncPageCommandExt {
+    /// Reads a command's standard output as one page; see [`parse_command_page`].
     ///
     /// # Errors
     ///
     /// A [`PageError`] whose sentence quotes nothing the command printed.
-    pub fn from_command_output(stdout: &[u8]) -> Result<SyncPage, PageError> {
-        if stdout.len() > MAX_PAGE_BYTES {
-            return Err(PageError::TooLarge);
-        }
-        if stdout.iter().all(u8::is_ascii_whitespace) {
-            return Err(PageError::Empty);
-        }
-        let text = std::str::from_utf8(stdout).map_err(|_| PageError::NotText)?;
-        let value: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| PageError::NotJson {
-                line: e.line(),
-                column: e.column(),
-            })?;
-        let members = value.as_object().ok_or(PageError::Shape)?;
-        if members.keys().any(|k| !PAGE_MEMBERS.contains(&k.as_str()))
-            || PAGE_MEMBERS
-                .iter()
-                .any(|m| *m != "next_cursor" && !members.contains_key(*m))
-        {
-            return Err(PageError::Shape);
-        }
-        // A misspelt member of a record would be dropped without a word.
-        let records_known = members
-            .get("upserts")
-            .and_then(serde_json::Value::as_array)
-            .is_none_or(|upserts| {
-                upserts.iter().all(|u| {
-                    u.as_object()
-                        .is_some_and(|o| o.keys().all(|k| ITEM_MEMBERS.contains(&k.as_str())))
-                })
-            });
-        if !records_known {
-            return Err(PageError::Shape);
-        }
-        let page: SyncPage = serde_json::from_value(value).map_err(|_| PageError::Shape)?;
-        page.validate()
-            .map_err(|e| PageError::Contract(contract_sentence(&e)))?;
-        if page
-            .next_cursor
-            .as_deref()
-            .is_some_and(|c| !is_usable_cursor(c))
-        {
-            return Err(PageError::Cursor);
-        }
-        Ok(page)
+    fn from_command_output(stdout: &[u8]) -> Result<SyncPage, PageError>;
+}
+
+impl SyncPageCommandExt for SyncPage {
+    fn from_command_output(stdout: &[u8]) -> Result<SyncPage, PageError> {
+        parse_command_page(stdout)
     }
 }
 
@@ -257,21 +249,24 @@ const CURSOR_OUTSIDE_GROUP: &str =
 /// names, its arguments and its timeout. Runs once the resources and
 /// commands are checked.
 pub(crate) fn check(m: &Manifest) -> Result<(), ManifestError> {
-    let is_command = m.host == HostMode::Command;
+    let is_command = m.host() == HostMode::Command;
     if is_command {
-        if m.entry.is_some() {
+        if m.entry().is_some() {
             return Err(ManifestError::CommandHostEntry);
         }
-        if !m.hosts.is_empty() {
+        if !m.hosts().is_empty() {
             return Err(ManifestError::CommandHostHosts);
         }
-        if let Some(a) = m.actions.iter().find(|a| a.command.is_none()) {
+        if m.allow_public_get() {
+            return Err(ManifestError::CommandHostHosts);
+        }
+        if let Some(a) = m.actions().iter().find(|a| a.command.is_none()) {
             return Err(ManifestError::CommandHostAction {
                 action: a.id.clone(),
             });
         }
     }
-    for r in &m.resources {
+    for r in m.resources() {
         let resource = || r.kind.clone();
         match (is_command, &r.command) {
             (true, None) => {
@@ -286,7 +281,7 @@ pub(crate) fn check(m: &Manifest) -> Result<(), ManifestError> {
             }
             (false, None) => {}
             (true, Some(c)) => {
-                if !m.commands.iter().any(|d| d.name == c.name) {
+                if !m.commands().iter().any(|d| d.name == c.name) {
                     return Err(ManifestError::ResourceUnknownCommand {
                         resource: resource(),
                     });
@@ -382,6 +377,6 @@ name = "work"
         assert_eq!(MAX_PAGE_BYTES, 5 * 1024 * 1024);
         assert!(PAGE_TIMEOUT_SECS.contains(&default_timeout()));
         let m = Manifest::parse(BASE).unwrap();
-        assert_eq!(m.resources[0].command.as_ref().unwrap().timeout_secs, 60);
+        assert_eq!(m.resources()[0].command.as_ref().unwrap().timeout_secs, 60);
     }
 }

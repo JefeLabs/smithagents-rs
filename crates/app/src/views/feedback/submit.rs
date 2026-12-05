@@ -47,7 +47,7 @@ use std::path::Path;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -88,7 +88,7 @@ use crate::shell_state::RightView;
 use crate::view_models::{
     repo_title, RepoChoiceVm, SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
 };
-use crate::views::answered;
+use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::rail::RailEntry;
 
 pub use idea::{
@@ -158,13 +158,18 @@ enum Attempt {
     Reupload,
 }
 
+enum FeedbackSending {
+    Submit(FeedbackRequest, Vec<FeedbackFile>),
+    Retry(SubmissionId),
+}
+
 /// The Submit screen's state, kept in the pane.
 pub(super) struct Submit {
     /// The main idea's text box.
     idea: Entity<TextareaState>,
     /// The daemon's targets; `None` while they load.
     targets: Option<FeedbackTargets>,
-    targets_task: Option<Task<()>>,
+    targets_slot: CommandSlot,
     /// The repository picked in the menu.
     picked_repo: Option<RepoId>,
     send_as: SendAs,
@@ -176,9 +181,10 @@ pub(super) struct Submit {
     /// The last send's sentence and the submission it is about: shown again
     /// whenever the screen opens on that submission, until the next send.
     answer: Option<(SubmissionId, String)>,
-    /// The command under way, and its task; dropping the task gives it up.
+    /// The command under way, and its slot; cancelling or giving up drops it.
     busy: Option<Attempt>,
-    command: Option<Task<()>>,
+    prep_task: Option<Task<()>>,
+    command_slot: CommandSlot,
     /// Where the focus was when the screen opened.
     focus_before: Option<FocusHandle>,
 }
@@ -189,16 +195,22 @@ impl Submit {
         Self {
             idea,
             targets: None,
-            targets_task: None,
+            targets_slot: CommandSlot::new(),
             picked_repo: None,
             send_as: SendAs::Intent,
             package: None,
             error: None,
             answer: None,
             busy: None,
-            command: None,
+            prep_task: None,
+            command_slot: CommandSlot::new(),
             focus_before: None,
         }
+    }
+
+    pub(super) fn drop_in_flight(&mut self) {
+        self.targets_slot.give_up();
+        self.command_slot.give_up();
     }
 }
 
@@ -284,7 +296,15 @@ impl FeedbackPane {
                 feedback.pending().cloned(),
             )
         };
-        if empty || busy || self.state.read(cx).feedback_commands().is_none() {
+        if empty
+            || busy
+            || self
+                .services
+                .connection
+                .read(cx)
+                .feedback_commands()
+                .is_none()
+        {
             return;
         }
         tracing::debug!("feedback submit screen");
@@ -334,28 +354,32 @@ impl FeedbackPane {
     /// until they come. A failure is said on the error line unless it has a
     /// sentence already.
     fn load_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(targets) = self
-            .state
-            .read(cx)
-            .feedback_commands()
-            .map(|commands| commands.feedback_targets())
-        else {
+        let (targets, timeout) = {
+            let conn = self.services.connection.read(cx);
+            (
+                conn.feedback_commands()
+                    .map(|commands| commands.feedback_targets()),
+                conn.command_timeout(),
+            )
+        };
+        let Some(targets) = targets else {
             return;
         };
-        let timer = cx
-            .background_executor()
-            .timer(self.state.read(cx).command_timeout());
-        self.submit.targets_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(targets, timer).await;
-            let _ = this.update(cx, |this, cx| {
-                this.submit.targets_task = None;
-                match answer {
-                    Some(Ok(targets)) => this.submit.targets = Some(targets),
-                    Some(Err(e)) => {
+        self.submit.targets_slot.spawn_in(
+            |this| &mut this.submit.targets_slot,
+            (),
+            timeout,
+            targets,
+            window,
+            cx,
+            |this, _, outcome, _, cx| {
+                match outcome {
+                    CommandOutcome::Answered(targets) => this.submit.targets = Some(targets),
+                    CommandOutcome::Error(e) => {
                         tracing::warn!(error = %e.logged(), "the feedback targets did not load");
                         this.submit.error.get_or_insert(submit_error_text(&e));
                     }
-                    None => {
+                    CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                         tracing::warn!("the daemon did not answer the feedback targets in time");
                         this.submit
                             .error
@@ -363,8 +387,8 @@ impl FeedbackPane {
                     }
                 }
                 cx.notify();
-            });
-        }));
+            },
+        );
     }
 
     /// Back to the draft, unless a command is under way; the focus returns
@@ -381,7 +405,7 @@ impl FeedbackPane {
         tracing::debug!("feedback draft screen");
         self.screen = FeedbackScreen::Draft;
         self.submit.error = None;
-        self.submit.targets_task = None;
+        self.submit.targets_slot.cancel();
         let before = self.submit.focus_before.take();
         // Only a focus still in the screen goes back: an answer that comes
         // later never takes the focus from where the user is now.
@@ -408,9 +432,8 @@ impl FeedbackPane {
         if let Some(sent) = self.sent_to(cx) {
             return Some(sent.repo_id);
         }
-        let state = self.state.read(cx);
-        let model = state.model();
-        let repos = model.repos();
+        let agents_state = self.services.agents.read(cx);
+        let repos = agents_state.repos();
         if let Some(picked) = self
             .submit
             .picked_repo
@@ -418,13 +441,16 @@ impl FeedbackPane {
         {
             return Some(picked);
         }
-        let stored = model
+        let stored = self
+            .services
+            .intents
+            .read(cx)
             .feedback_settings()
             .and_then(|settings| settings.meta_repo_id)
             .or_else(|| self.submit.targets.as_ref()?.meta_repo_id);
         starting_repo(
             repos,
-            state.last_repo_id(),
+            agents_state.last_repo_id(),
             effective_meta_repo(stored, repos),
         )
     }
@@ -672,14 +698,16 @@ impl FeedbackPane {
             return;
         }
         let before = before.unwrap_or((None, false));
-        if self.state.read(cx).feedback_commands().is_none() {
+        if self
+            .services
+            .connection
+            .read(cx)
+            .feedback_commands()
+            .is_none()
+        {
             self.submit.error = Some(NOT_CONNECTED_TEXT.to_owned());
             cx.notify();
             return;
-        }
-        enum Sending {
-            Submit(FeedbackRequest, Vec<FeedbackFile>),
-            Retry(SubmissionId),
         }
         let sending = match attempt {
             Attempt::Retry => {
@@ -687,7 +715,7 @@ impl FeedbackPane {
                     return;
                 };
                 tracing::info!(submission_id = %id, "retrying a feedback submission");
-                Sending::Retry(id)
+                FeedbackSending::Retry(id)
             }
             Attempt::Submit | Attempt::Reupload => {
                 let (upload, main_idea, kind) = {
@@ -727,29 +755,92 @@ impl FeedbackPane {
                     public_acknowledged: acknowledged,
                 };
                 tracing::info!(%submission_id, send_as = ?to.send_as, "sending feedback");
-                Sending::Submit(request, files.into_iter().map(|(file, _)| file).collect())
+                FeedbackSending::Submit(request, files.into_iter().map(|(file, _)| file).collect())
             }
         };
         // On disk before the request leaves: a quit or a lost connection
         // from here on leaves the draft locked. Not written, nothing leaves.
+        let async_prep = self
+            .feedback
+            .update(cx, |feedback, cx| feedback.mark_sent_async(to, cx));
+        if let Some(prep) = async_prep {
+            self.submit.busy = Some(attempt);
+            self.submit.error = None;
+            self.submit.answer = None;
+            self.feedback
+                .update(cx, |feedback, cx| feedback.set_submitting(true, cx));
+            cx.notify();
+            self.submit.prep_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let written = prep.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.submit.prep_task = None;
+                    this.launch_send_after_mark(
+                        written,
+                        to,
+                        attempt,
+                        acknowledged,
+                        before,
+                        sending,
+                        window,
+                        cx,
+                    );
+                });
+            }));
+            return;
+        }
         let written = self
             .feedback
             .update(cx, |feedback, cx| feedback.mark_sent(to, cx));
+        self.launch_send_after_mark(
+            written,
+            to,
+            attempt,
+            acknowledged,
+            before,
+            sending,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_send_after_mark(
+        &mut self,
+        written: bool,
+        to: SentTo,
+        attempt: Attempt,
+        acknowledged: bool,
+        before: (Option<SentTo>, bool),
+        sending: FeedbackSending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !written {
             tracing::warn!("the feedback submission could not be written down; nothing is sent");
+            self.submit.busy = None;
+            self.feedback
+                .update(cx, |feedback, cx| feedback.set_submitting(false, cx));
             self.submit.error = Some(SUBMISSION_NOT_SAVED_TEXT.to_owned());
             cx.notify();
             return;
         }
         let Some(command) = self
-            .state
+            .services
+            .connection
             .read(cx)
             .feedback_commands()
             .map(|commands| match sending {
-                Sending::Submit(request, files) => commands.submit_feedback(request, files),
-                Sending::Retry(id) => commands.retry_feedback(id),
+                FeedbackSending::Submit(request, files) => commands.submit_feedback(request, files),
+                FeedbackSending::Retry(id) => commands.retry_feedback(id),
             })
         else {
+            self.submit.busy = None;
+            self.feedback.update(cx, |feedback, cx| {
+                feedback.set_submitting(false, cx);
+                feedback.set_sent(before.0, before.1, cx);
+            });
+            self.submit.error = Some(NOT_CONNECTED_TEXT.to_owned());
+            cx.notify();
             return;
         };
         self.submit.busy = Some(attempt);
@@ -757,13 +848,22 @@ impl FeedbackPane {
         self.submit.answer = None;
         self.feedback
             .update(cx, |feedback, cx| feedback.set_submitting(true, cx));
-        let timer = cx.background_executor().timer(SUBMIT_TIMEOUT);
-        self.submit.command = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(command, timer).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish(to, attempt, acknowledged, before, answer, window, cx)
-            });
-        }));
+        self.submit.command_slot.spawn_in(
+            |this| &mut this.submit.command_slot,
+            (),
+            SUBMIT_TIMEOUT,
+            command,
+            window,
+            cx,
+            move |this, _, outcome, window, cx| {
+                let answer = match outcome {
+                    CommandOutcome::Answered(v) => Some(Ok(v)),
+                    CommandOutcome::Error(e) => Some(Err(e)),
+                    CommandOutcome::TimedOut | CommandOutcome::Disconnected => None,
+                };
+                this.finish(to, attempt, acknowledged, before, answer, window, cx);
+            },
+        );
         cx.notify();
     }
 
@@ -782,7 +882,6 @@ impl FeedbackPane {
         cx: &mut Context<Self>,
     ) {
         self.submit.busy = None;
-        self.submit.command = None;
         self.feedback
             .update(cx, |feedback, cx| feedback.set_submitting(false, cx));
         let pending = self.feedback.read(cx).pending().cloned();
@@ -860,7 +959,7 @@ impl FeedbackPane {
                         // the same id once confirmed. Only while the pane
                         // is on screen: otherwise the sentence stays, and
                         // the next Create meets the same question.
-                        let showing = self.state.read(cx).right_view()
+                        let showing = self.services.chrome.read(cx).right_view(cx)
                             == RightView::Entry(RailEntry::Feedback)
                             && self.focus.is_rendered(window);
                         if !acknowledged
@@ -932,11 +1031,13 @@ impl FeedbackPane {
         cx: &mut Context<Self>,
     ) {
         tracing::info!(submission_id = %outcome.submission_id, "feedback submitted");
-        let showing = self.state.read(cx).right_view() == RightView::Entry(RailEntry::Feedback)
+        let showing = self.services.chrome.read(cx).right_view(cx)
+            == RightView::Entry(RailEntry::Feedback)
             && self.focus.is_rendered(window);
         self.submit.answer = None;
-        self.state
-            .update(cx, |state, _| state.set_last_repo_id(outcome.repo_id));
+        self.services
+            .agents
+            .update(cx, |agents, _| agents.set_last_repo_id(outcome.repo_id));
         self.feedback
             .update(cx, |feedback, cx| feedback.finish_submission(result, cx));
         self.submit.picked_repo = None;
@@ -944,8 +1045,9 @@ impl FeedbackPane {
         self.submit.package = None;
         self.close_submit(window, cx);
         if let Some(intent) = outcome.intent.filter(|_| showing) {
-            self.state
-                .update(cx, |state, cx| state.open_intent(intent.id, cx));
+            self.services
+                .chrome
+                .update(cx, |chrome, cx| chrome.open_intent(intent.id, cx));
         }
     }
 
@@ -1094,7 +1196,7 @@ impl FeedbackPane {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let line = {
-            let repos = self.state.read(cx).model().repos();
+            let repos = self.services.agents.read(cx).repos();
             if let Some(text) = repo_line_text(repos) {
                 RepoLine::Missing(text)
             } else {
@@ -1123,23 +1225,23 @@ impl FeedbackPane {
                 .small()
                 .disabled(frozen)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |state, cx| {
-                        state.request_settings_focus(SettingsSection::Repositories, cx)
-                    })
+                    this.services.chrome.update(cx, |chrome, cx| {
+                        chrome.request_settings_focus(SettingsSection::Repositories, cx)
+                    });
                 }))
                 .into_any_element(),
             RepoLine::Menu { label, choices } => {
                 let pane = cx.entity().downgrade();
-                Button::new(SUBMIT_REPO_ID)
-                    .label(label)
-                    .outline()
-                    .small()
-                    .dropdown_caret(true)
-                    .disabled(frozen)
-                    .dropdown_menu(move |menu, window, cx| {
-                        repo_menu(menu, &choices, &pane, window, cx)
-                    })
-                    .into_any_element()
+                crate::views::overlay::dropdown_menu(
+                    Button::new(SUBMIT_REPO_ID)
+                        .label(label)
+                        .outline()
+                        .small()
+                        .dropdown_caret(true)
+                        .disabled(frozen),
+                    move |menu, window, cx| repo_menu(menu, &choices, &pane, window, cx),
+                )
+                .into_any_element()
             }
         };
         v_flex()

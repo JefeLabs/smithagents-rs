@@ -154,13 +154,16 @@ pub(crate) fn apply_framework_theme(
 /// The native theme `state` names, or, for an unknown id, the system pair's
 /// theme for `state.appearance` (the fallback `apply_theme_state` uses).
 pub fn native_theme_for(set: &ThemeSet, state: &ThemeState) -> Option<NativeTheme> {
-    set.native(&state.theme).or_else(|| {
-        let pair = &set.base.system_pair;
-        set.native(match state.appearance {
-            Appearance::Dark => &pair.dark,
-            Appearance::Light => &pair.light,
-        })
-    })
+    let resolved = set.native(&state.theme).ok().flatten();
+    if resolved.is_some() {
+        return resolved;
+    }
+    let pair = &set.base.system_pair;
+    let fallback = match state.appearance {
+        Appearance::Dark => &pair.dark,
+        Appearance::Light => &pair.light,
+    };
+    set.native(fallback).ok().flatten()
 }
 
 /// The base font size gpui-component uses at text scale 1.0, in pixels. The
@@ -186,37 +189,41 @@ struct ConfigJson {
 
 /// A gpui-component `ThemeSet` JSON document with one config per Smith theme
 /// (`name` is the theme id). Deterministic: same set, same bytes.
-pub fn theme_set_json(set: &ThemeSet) -> String {
+///
+/// # Errors
+/// Returns an error if JSON serialization of the theme set fails.
+pub fn theme_set_json(set: &ThemeSet) -> Result<String, serde_json::Error> {
     let themes = set
         .themes
         .iter()
-        .filter_map(|t| set.native(&t.id))
-        .map(|native| ConfigJson {
-            name: native.id.clone(),
-            mode: match native.appearance {
-                Appearance::Dark => "dark",
-                Appearance::Light => "light",
-            },
-            radius: native.radius_px.max(0.0).round() as usize,
-            highlight: highlight_json(&native),
-            colors: COLOR_KEY_MAP
-                .iter()
-                .filter_map(|(key, token)| Some((*key, native.colors.get(*token)?.hex())))
-                .collect(),
+        .filter_map(|t| set.native(&t.id).ok().flatten())
+        .map(|native| {
+            Ok(ConfigJson {
+                name: native.id.clone(),
+                mode: match native.appearance {
+                    Appearance::Dark => "dark",
+                    Appearance::Light => "light",
+                },
+                radius: native.radius_px.max(0.0).round() as usize,
+                highlight: highlight_json(&native)?,
+                colors: COLOR_KEY_MAP
+                    .iter()
+                    .filter_map(|(key, token)| Some((*key, native.colors.get(*token)?.hex())))
+                    .collect(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
     serde_json::to_string_pretty(&SetJson {
         name: "SmithAgents",
         themes,
     })
-    .expect("a theme set always serializes")
 }
 
 /// The framework's default syntax colors for the theme's mode, with the
 /// editor background and foreground taken from our tokens. Emitting it in the
 /// config makes `apply_config` switch syntax colors together with the mode
 /// (it otherwise leaves the previous highlight theme in place).
-fn highlight_json(native: &NativeTheme) -> serde_json::Value {
+fn highlight_json(native: &NativeTheme) -> Result<serde_json::Value, serde_json::Error> {
     let base = match native.appearance {
         Appearance::Dark => HighlightTheme::default_dark(),
         Appearance::Light => HighlightTheme::default_light(),
@@ -230,7 +237,7 @@ fn highlight_json(native: &NativeTheme) -> serde_json::Value {
     };
     style.editor_background = color("background");
     style.editor_foreground = color("foreground");
-    serde_json::to_value(&style).expect("a highlight style always serializes")
+    serde_json::to_value(&style)
 }
 
 /// The agent accent color for `hue` (degrees) in `native`.
@@ -344,8 +351,19 @@ fn register_themes(set: &ThemeSet, cx: &mut App) {
     if cx.has_global::<ThemesRegistered>() {
         return;
     }
-    if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(&theme_set_json(set)) {
-        tracing::error!("cannot register the Smith themes: {e:#}");
+    let json = match theme_set_json(set) {
+        Ok(json) => json,
+        // Fixed sentences: an error's text is not logged.
+        Err(_) => {
+            tracing::error!("cannot serialize the Smith themes");
+            return;
+        }
+    };
+    if ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(&json)
+        .is_err()
+    {
+        tracing::error!("cannot register the Smith themes");
         return;
     }
     cx.set_global(ThemesRegistered);

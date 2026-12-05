@@ -159,7 +159,7 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
-    let (link, mut rx) = DaemonLink::start(config(home));
+    let (link, mut rx) = DaemonLink::start(config(home)).expect("daemon link started");
     assert!(matches!(
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
@@ -171,7 +171,7 @@ async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
 #[tokio::test]
 async fn snapshot_then_connected() {
     let home = TestHome::new();
-    let (link, mut rx) = DaemonLink::start(config(&home));
+    let (link, mut rx) = DaemonLink::start(config(&home)).expect("daemon link started");
     match next(&mut rx, "snapshot").await {
         Action::Snapshot { agents, repos, .. } => {
             assert!(agents.is_empty() && repos.is_empty());
@@ -309,7 +309,7 @@ async fn intents_and_defaults_arrive_before_connected() {
     other.set_feedback_settings(&chosen).await.unwrap();
     drop(first);
 
-    let (_link, mut rx) = DaemonLink::start(config(&home));
+    let (_link, mut rx) = DaemonLink::start(config(&home)).expect("daemon link started");
     assert!(matches!(
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
@@ -420,7 +420,7 @@ async fn the_limits_status_is_read_again_while_connected() {
     let mut cfg = config(&home);
     cfg.limits_first = Duration::from_millis(100);
     cfg.limits_interval = Duration::from_millis(100);
-    let (_link, mut rx) = DaemonLink::start(cfg);
+    let (_link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -501,7 +501,8 @@ fn lists(overview: &SecretsOverview, name: &str) -> bool {
 #[tokio::test]
 async fn the_overview_arrives_at_connect_and_again_after_a_change() {
     let home = TestHome::new();
-    let (link, mut rx) = DaemonLink::start(config_with_agent_env(&home));
+    let (link, mut rx) =
+        DaemonLink::start(config_with_agent_env(&home)).expect("daemon link started");
     // Every action received, as `{:?}` prints it. The host, the path and
     // `Connected` are compared whole by `loads_then_connected`.
     let mut shown = Vec::new();
@@ -598,16 +599,10 @@ async fn a_link_error_is_logged_by_its_kind_and_code_only() {
 
     // A request that could not be made: its text holds the request's
     // address, and the address a variable's name.
-    let refused = reqwest::Client::new()
-        .put(format!(
-            "http://127.0.0.1:{}/v1/secrets/agent-env/A1_PASTED_5ecret",
-            free_port()
-        ))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(refused.is_connect(), "{refused}");
-    let refused = LinkError::Client(ClientError::Http(refused));
+    let refused = LinkError::Client(ClientError::Connect(format!(
+        "error sending request for url (http://127.0.0.1:{}/v1/secrets/agent-env/A1_PASTED_5ecret)",
+        free_port()
+    )));
     assert!(refused.to_string().contains("5ecret"), "{refused}");
     assert_eq!(refused.logged(), "the connection could not be made");
 
@@ -630,7 +625,7 @@ async fn a_link_error_is_logged_by_its_kind_and_code_only() {
 async fn intent_commands_need_a_connection() {
     let home = TestHome::new();
     let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
-    let (link, _rx) = DaemonLink::start(cfg);
+    let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert!(matches!(
         IntentCommands::send_intent(&link, IntentId::new()).await,
         Err(LinkError::NotConnected)
@@ -804,7 +799,7 @@ async fn close_agent_emits_an_event() {
 async fn an_unstartable_daemon_stays_reconnecting_with_an_error_and_drop_is_prompt() {
     let home = TestHome::new();
     let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert_eq!(
         next(&mut rx, "reconnecting").await,
         Action::ConnectionChanged(Connection::Reconnecting)
@@ -832,14 +827,25 @@ async fn dropping_the_link_ends_its_thread_and_leaves_the_daemon_running() {
 
 #[tokio::test]
 async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
-    // A folder where the lockfile belongs: the lockfile cannot be read, and
-    // the daemon binary has nothing to do with it.
+    use fs2::FileExt;
+
+    // An actively locked `daemon.lock` with a folder where `daemon.json`
+    // belongs: reading `daemon.json` fails and the daemon binary has nothing
+    // to do with it.
     let home = TestHome::new();
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(&lockfile).unwrap();
+    let instance_lock = home.path().join("run").join("daemon.lock");
+    let lock_guard = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&instance_lock)
+        .unwrap();
+    lock_guard.lock_exclusive().unwrap();
     let cfg = config(&home);
     let daemon = daemon_bin().display().to_string();
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert_eq!(
         next(&mut rx, "reconnecting").await,
         Action::ConnectionChanged(Connection::Reconnecting)
@@ -852,6 +858,7 @@ async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
     assert!(!error.contains(&daemon), "{error}");
     assert_eq!(link.last_error_kind(), Some(LinkErrorKind::StartFailed));
     drop_promptly(link).await;
+    drop(lock_guard);
 }
 
 async fn drop_promptly(link: DaemonLink) {
@@ -902,7 +909,7 @@ async fn a_working_agent_is_dead_in_the_snapshot_after_the_daemon_is_killed() {
         ("FAKE_CLAUDE_SLEEP".into(), "30".into()),
         ("FAKE_CLAUDE_PID_FILE".into(), pid_file.clone().into()),
     ];
-    let (_link, mut rx) = DaemonLink::start(cfg);
+    let (_link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -959,7 +966,7 @@ async fn a_version_mismatch_is_reported_and_no_second_daemon_starts() {
 
     let mut cfg = config(&home);
     cfg.version = "0.0.0-other".into();
-    let (link, mut rx2) = DaemonLink::start(cfg);
+    let (link, mut rx2) = DaemonLink::start(cfg).expect("daemon link started");
     assert_eq!(
         next(&mut rx2, "reconnecting").await,
         Action::ConnectionChanged(Connection::Reconnecting)
@@ -974,7 +981,7 @@ async fn a_version_mismatch_is_reported_and_no_second_daemon_starts() {
 async fn dropping_the_receiver_stops_the_link() {
     let home = TestHome::new();
     let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     next(&mut rx, "reconnecting").await;
     drop(rx);
     within("the link thread to end", async {
@@ -1003,7 +1010,7 @@ async fn dropping_the_link_while_the_daemon_never_becomes_ready_is_prompt() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = config_with_bin(&home, &script);
-    let (link, _rx) = DaemonLink::start(cfg);
+    let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
     within("the sleeper to start", async {
         while std::fs::read_to_string(&pid_file).map_or(true, |t| t.trim().is_empty()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1035,7 +1042,7 @@ async fn a_local_events_stream_has_no_silence_limit() {
     let home = TestHome::new();
     let mut cfg = config(&home);
     cfg.events_silence = Duration::from_millis(300);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -1057,6 +1064,11 @@ async fn local_behind_a_switch() -> (TestHome, TestHome, Switch, LinkConfig) {
     let home = TestHome::new();
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+    std::fs::hard_link(
+        runs.path().join("run").join("daemon.lock"),
+        home.path().join("run").join("daemon.lock"),
+    )
+    .unwrap();
     let through = DaemonInfo {
         port: switch.port,
         ..info
@@ -1071,7 +1083,7 @@ async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on
     // As on main: the command's failure is its own, and the link stays
     // connected (its events stream goes on).
     let (_runs, _home, switch, cfg) = local_behind_a_switch().await;
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -1079,7 +1091,12 @@ async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on
     switch.close_new();
     let failed = link.feedback_targets().await;
     assert!(
-        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        matches!(
+            failed,
+            Err(LinkError::Client(
+                ClientError::Connect(_) | ClientError::Transport(_)
+            ))
+        ),
         "{failed:?}"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1198,14 +1215,12 @@ impl Remote for FailingChecks {
     }
 }
 
-/// A key refused or a host key not known needs the owner, and asking again
-/// often can make that machine ban this computer: the link waits from
-/// `refused_backoff_min`, doubling up to `refused_backoff_max` (30 s and 10
-/// minutes by default), and says the same sentence and hint as before. Any
-/// other retried failure keeps the backoff it had. The limits are passed in
-/// short; only how long the link waited at least is asserted.
+/// A key refused or a host key not known needs the owner immediately, and
+/// retrying automatically can lock the account (`fail2ban`), so the link stops
+/// immediately with `LinkFailure::Stopped` and an actionable reconnect message.
+/// Any other retried failure keeps the backoff it had.
 #[tokio::test]
-async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
+async fn a_refused_key_or_an_unknown_host_key_stops_the_link_immediately() {
     let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let defaults = remote_config(remote);
     assert_eq!(
@@ -1229,12 +1244,17 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
         let mut cfg = remote_config(Arc::clone(&remote) as Arc<dyn Remote>);
         (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
         (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
-        let (link, _rx) = DaemonLink::start(cfg);
-        until_true("four checks", || remote.gaps().len() >= 3).await;
-        let gaps = remote.gaps();
-        assert!(gaps[0] >= ms(150), "{line}: {gaps:?}");
-        assert!(gaps[1] >= ms(300), "{line}: {gaps:?}");
-        assert!(gaps[2] >= ms(300), "{line}: {gaps:?}");
+        let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
+        until_true("stopped", || {
+            matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+        })
+        .await;
+        tokio::time::sleep(ms(50)).await;
+        assert!(
+            remote.gaps().is_empty(),
+            "{line}: non-retryable auth/host-key error must not retry: {:?}",
+            remote.gaps()
+        );
         let message = link.last_error().unwrap();
         assert!(
             message.starts_with(&format!("SSH to dev@build.example failed: {line} "))
@@ -1242,9 +1262,10 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
             "{message}"
         );
         assert_eq!(link.last_error_kind(), Some(LinkErrorKind::Unreachable));
+        drop_promptly(link).await;
     }
 
-    // Any other retried failure: the backoff it had, whatever the slow one.
+    // Any other retried failure: the backoff it had.
     for error in [
         RemoteError::SshTimedOut,
         RemoteError::SshFailed {
@@ -1256,7 +1277,7 @@ async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
         (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
         (cfg.refused_backoff_min, cfg.refused_backoff_max) =
             (Duration::from_secs(3600), Duration::from_secs(3600));
-        let (_link, _rx) = DaemonLink::start(cfg);
+        let (_link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
         until_true("four checks", || remote.gaps().len() >= 3).await;
     }
 }
@@ -1280,10 +1301,10 @@ fn check_gaps(remote: &ScriptedRemote) -> Vec<Duration> {
 }
 
 /// The port-forward signs in on an SSH connection of its own: a key refused
-/// there needs the owner as one refused on the check does, and is asked
-/// again as slowly, with a sentence that names the forward's own test.
+/// there needs the owner immediately and stops the link with an actionable
+/// reconnect sentence naming the forward's own test.
 #[tokio::test]
-async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
+async fn a_refused_sign_in_of_the_port_forward_stops_the_link_immediately() {
     let home = TestHome::new();
     let info = local_daemon(&home).await;
     assert!(info.tls.is_none(), "the daemon serves HTTPS");
@@ -1297,12 +1318,13 @@ async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
     let mut cfg = scripted_link(&remote);
     (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(10));
     (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
-    let (link, _rx) = DaemonLink::start(cfg);
-    until_true("four checks", || remote.times(Asked::Check) >= 4).await;
-    let gaps = check_gaps(&remote);
-    assert!(gaps[0] >= ms(150), "{gaps:?}");
-    assert!(gaps[1] >= ms(300), "{gaps:?}");
-    assert!(gaps[2] >= ms(300), "{gaps:?}");
+    let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
+    until_true("stopped", || {
+        matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+    })
+    .await;
+    tokio::time::sleep(ms(50)).await;
+    assert_eq!(remote.times(Asked::Check), 1);
     let sentence = format!(
         "The SSH port-forward to dev@build.example failed: {line} The port-forward signs in on a \
          connection of its own: check that \"ssh -o ControlMaster=no -o ControlPath=none \
@@ -1311,16 +1333,14 @@ async fn a_refused_sign_in_of_the_port_forward_is_asked_again_slowly() {
     let failure = link.last_failure();
     assert_eq!(
         failure,
-        Some(LinkFailure::Other {
+        Some(LinkFailure::Stopped {
             message: sentence.clone(),
             kind: LinkErrorKind::Unreachable
         })
     );
     assert_eq!(
         banner_text("build box", &Connection::Reconnecting, failure.as_ref()),
-        Some(format!(
-            "Reconnecting to the daemon on build box…\n{sentence}"
-        ))
+        Some(sentence)
     );
     drop_promptly(link).await;
 }
@@ -1491,7 +1511,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
         if let Some(start) = start {
             remote.answer_starts(vec![start]);
         }
-        let (link, rx) = DaemonLink::start(scripted_link(&remote));
+        let (link, rx) = DaemonLink::start(scripted_link(&remote)).expect("daemon link started");
         stopped.push((link, rx, remote, sentence, kind, asked));
     }
     for (link, rx, _, sentence, kind, _) in &mut stopped {
@@ -1563,7 +1583,8 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
         let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![check]);
         remote.forward_as(forwards);
-        let (link, mut rx) = DaemonLink::start(scripted_link(&remote));
+        let (link, mut rx) =
+            DaemonLink::start(scripted_link(&remote)).expect("daemon link started");
         assert_eq!(
             next(&mut rx, "reconnecting").await,
             Action::ConnectionChanged(Connection::Reconnecting)
@@ -1587,7 +1608,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
         ..lockfile
     };
     remote.answer_checks(vec![running(&nothing_there)]);
-    let (link, _rx) = DaemonLink::start(scripted_link(&remote));
+    let (link, _rx) = DaemonLink::start(scripted_link(&remote)).expect("daemon link started");
     let not_answering = Some(LinkFailure::Other {
         message: "The daemon on build box is not answering.".into(),
         kind: LinkErrorKind::Unreachable,
@@ -1617,7 +1638,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
     remote.answer_starts(vec![still.clone()]);
     let mut cfg = scripted_link(&remote);
     cfg.still_starting = Duration::from_secs(3600);
-    let (link, _rx) = DaemonLink::start(cfg);
+    let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
     until_true("three starts", || remote.times(Asked::Start) >= 3).await;
     assert_eq!(
         link.last_failure(),
@@ -1644,7 +1665,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
     remote.answer_starts(vec![still]);
     let mut cfg = scripted_link(&remote);
     cfg.still_starting = Duration::ZERO;
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert_eq!(
         next(&mut rx, "reconnecting").await,
         Action::ConnectionChanged(Connection::Reconnecting)
@@ -1667,7 +1688,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
     let remote = Arc::new(SshRemote::new(fake.config(https_on(0))));
     let cfg = remote_config(remote);
     let shown_config = format!("{cfg:?}");
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     // A daemon still starting after the start's 10 s is asked again.
     let mut actions = Vec::new();
     within_patience("connected", async {
@@ -1767,7 +1788,7 @@ async fn a_remote_events_stream_silent_for_its_limit_counts_as_dropped() {
     for https in [https_on(0), None] {
         let mut cfg = remote_config(Arc::new(SshRemote::new(fake.config(https))));
         cfg.events_silence = Duration::from_millis(300);
-        let (link, mut rx) = DaemonLink::start(cfg);
+        let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
         within_patience(
             "connected",
             until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
@@ -1825,7 +1846,7 @@ async fn a_limits_read_that_finds_the_connection_closed_makes_the_link_connect_a
     let mut cfg = scripted_link(&remote);
     cfg.limits_first = Duration::from_millis(100);
     cfg.limits_interval = Duration::from_millis(100);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -1865,7 +1886,7 @@ async fn a_daemon_still_starting_shows_the_first_answers_log_line() {
     ]);
     let mut cfg = scripted_link(&remote);
     cfg.still_starting = Duration::from_millis(300);
-    let (link, _rx) = DaemonLink::start(cfg);
+    let (link, _rx) = DaemonLink::start(cfg).expect("daemon link started");
     let stopped = Some(LinkFailure::Stopped {
         message: "The daemon did not start on build box.\nmigrating the store".into(),
         kind: LinkErrorKind::StartFailed,
@@ -1920,7 +1941,7 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
         )
         .unwrap();
         let cfg = remote_config(Arc::new(SshRemote::new(config)));
-        let (link, mut rx) = DaemonLink::start(cfg);
+        let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
         within_patience(
             "connected",
             until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
@@ -2094,7 +2115,7 @@ async fn the_link_pauses_the_forward_the_moment_its_events_stream_ends() {
     // After the loss, a wait that outlasts the test: nothing connects again.
     cfg.backoff_min = Duration::from_secs(3600);
     cfg.backoff_max = Duration::from_secs(3600);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "a snapshot", |a| {
         matches!(a, Action::Snapshot { .. }).then_some(())
     })
@@ -2150,7 +2171,7 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
     let mut cfg = scripted_link(&remote);
     (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(2));
     cfg.steady = Duration::from_secs(3600);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until_true("four checks", || remote.times(Asked::Check) >= 4).await;
     let gaps = check_gaps(&remote);
     // Each of the first three sessions connected before it ended: the waits
@@ -2184,7 +2205,7 @@ async fn a_session_that_ends_at_once_waits_longer_each_time() {
     let mut cfg = scripted_link(&remote);
     (cfg.backoff_min, cfg.backoff_max) = (ms(100), Duration::from_secs(10));
     cfg.steady = ms(300);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -2215,7 +2236,7 @@ async fn a_request_that_finds_the_connection_closed_makes_the_link_connect_again
     // Only the command's request is made while the switch closes.
     cfg.limits_first = Duration::from_secs(3600);
     cfg.limits_interval = Duration::from_secs(3600);
-    let (link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
@@ -2226,7 +2247,12 @@ async fn a_request_that_finds_the_connection_closed_makes_the_link_connect_again
     switch.close_new();
     let failed = link.feedback_targets().await;
     assert!(
-        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        matches!(
+            failed,
+            Err(LinkError::Client(
+                ClientError::Connect(_) | ClientError::Transport(_)
+            ))
+        ),
         "{failed:?}"
     );
     until(&mut rx, "Reconnecting", |a| {
@@ -2257,7 +2283,7 @@ async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
         tls: None,
     })]);
     remote.silence_forwards(true);
-    let (link, _rx) = DaemonLink::start(scripted_link(&remote));
+    let (link, _rx) = DaemonLink::start(scripted_link(&remote)).expect("daemon link started");
     until_true("the forward", || remote.open_forwards() == 1).await;
     drop_promptly(link).await;
     assert_eq!(remote.open_forwards(), 0, "a forward is left");
@@ -2266,7 +2292,7 @@ async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
     let fake = FakeRemote::without_daemon();
     fake.ssh().hang();
     let remote = Arc::new(SshRemote::new(fake.config(None)));
-    let (link, _rx) = DaemonLink::start(remote_config(remote));
+    let (link, _rx) = DaemonLink::start(remote_config(remote)).expect("daemon link started");
     until_true("the check", || fake.ssh().hang_pid().is_some()).await;
     let hanging = fake.ssh().hang_pid().unwrap();
     assert_eq!(fake.ssh().calls().len(), 1, "the check alone");

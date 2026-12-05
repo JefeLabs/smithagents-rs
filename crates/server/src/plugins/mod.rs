@@ -10,9 +10,9 @@ mod settings;
 
 pub use agents::{guard_mise_lookup, mise_install_taken_away, MISE_TAKEN_AWAY, NO_MISE_INSTALL};
 pub use agents::{guard_program_lookup, AgentProvider, AGENT_PROGRAM_COMMANDS, NO_PROGRAM_LOOKUP};
-pub use command_host::{guard_command_plugin_lookup, CommandHost, COMMAND_PLUGIN_PROGRAMS};
+pub use command_host::{guard_command_plugin_lookup, COMMAND_PLUGIN_PROGRAMS};
 pub use discovery::{
-    builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
+    builtin_plugins_dir, discover, load_backend, Discovered, LoadedIcon, Origin, Rejected,
 };
 pub use embedded::{
     embedded_first, embedded_plugins, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID,
@@ -23,6 +23,6 @@ pub(crate) use manager::missing_command;
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};
 pub use manager::{
-    CommandsChecked, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginManager,
-    PluginsView, Ticket,
+    CommandsChecked, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginBackend,
+    PluginManager, PluginsView, Ticket,
 };

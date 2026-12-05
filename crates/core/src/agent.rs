@@ -15,6 +15,7 @@ pub const PLANETS: [&str; 8] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
     Idle,
@@ -29,6 +30,7 @@ pub enum AgentState {
 
 /// The source control a repository is under.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SourceControl {
     Git { default_branch: String },
@@ -36,6 +38,7 @@ pub enum SourceControl {
 
 /// How `POST /v1/repos` adds a folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AddSourceControl {
     /// The folder as it is, with no source control: no git runs for it.
@@ -48,11 +51,16 @@ pub enum AddSourceControl {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Repo {
     pub id: RepoId,
     pub path: PathBuf,
     /// `None`: a plain folder.
     pub source_control: Option<SourceControl>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub created_at: DateTime<Utc>,
 }
 
@@ -72,6 +80,7 @@ impl Repo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Agent {
     pub id: AgentId,
     pub name: String,
@@ -84,7 +93,15 @@ pub struct Agent {
     pub branch: Option<String>,
     pub harness_session_id: Option<String>,
     pub state: AgentState,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub created_at: DateTime<Utc>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub closed_at: Option<DateTime<Utc>>,
     /// The intent this agent was started for, if any.
     #[serde(default)]
@@ -106,6 +123,7 @@ impl Agent {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProgram {
     #[default]
@@ -148,6 +166,7 @@ impl AgentProgram {
 
 /// How much effort a program is asked to spend on a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Effort {
     Low,
@@ -189,6 +208,7 @@ pub const MAX_BRANCH_BYTES: usize = 1024;
 /// What `GET /v1/repos/match` answers: which source repository a record's
 /// repository is, and whether it has the record's branch here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RepoMatch {
     /// The source repository whose `origin` names the identity (Decision 4).
     pub repo_id: Option<RepoId>,
@@ -196,7 +216,104 @@ pub struct RepoMatch {
     pub branch_exists: bool,
 }
 
+/// Body of `POST /v1/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AddRepoRequest {
+    pub path: PathBuf,
+    /// Absent or `null`: `none`, a plain folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_control: Option<AddSourceControl>,
+}
+
+/// What `PATCH /v1/repos/{id}` switches a repository to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchSourceControl {
+    None,
+    Git,
+}
+
+/// Body of `PATCH /v1/repos/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetSourceControlRequest {
+    pub source_control: SwitchSourceControl,
+}
+
+/// Body of `POST /v1/agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateAgentRequest {
+    pub repo_id: RepoId,
+    /// The local branch the agent's new branch is cut from; absent or
+    /// `null`: the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The agent program the agent runs as; absent or `null`: the runtime's
+    /// default program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<AgentProgram>,
+}
+
+/// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SendMessageRequest {
+    pub text: String,
+}
+
+/// Query parameters for `GET /v1/repos/match`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RepoMatchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Query parameters for `GET /v1/agents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListAgentsQuery {
+    #[serde(default)]
+    pub include_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// Default limit for `GET /v1/agents/{id}/messages`.
+pub const DEFAULT_MESSAGE_PAGE_LIMIT: u32 = 200;
+
+fn default_message_page_limit() -> u32 {
+    DEFAULT_MESSAGE_PAGE_LIMIT
+}
+
+/// Query parameters for `GET /v1/agents/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListMessagesQuery {
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default = "default_message_page_limit")]
+    pub limit: u32,
+}
+
+impl Default for ListMessagesQuery {
+    fn default() -> Self {
+        Self {
+            after: 0,
+            limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
@@ -205,12 +322,17 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChatMessage {
     pub id: MessageId,
     pub agent_id: AgentId,
     pub seq: u64,
     pub role: Role,
     pub text: String,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub created_at: DateTime<Utc>,
 }
 

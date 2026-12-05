@@ -109,11 +109,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -370,10 +370,12 @@ impl fmt::Debug for SshRuntime {
 impl SshRuntime {
     /// Defaults of the form: home ~/.smithagents, Auto, 7443, 0.0.0.0, no address.
     pub fn new(destination: Destination) -> Self {
+        #[allow(clippy::expect_used)]
+        let home = RemoteHome::parse(DEFAULT_REMOTE_HOME).expect("the default home is valid");
         Self {
             destination,
             port: None,
-            home: RemoteHome::parse(DEFAULT_REMOTE_HOME).expect("the default home is valid"),
+            home,
             data_path: DataPathChoice::Auto,
             https_port: DEFAULT_HTTPS_PORT,
             https_listen: DEFAULT_HTTPS_LISTEN,
@@ -669,6 +671,15 @@ impl Workspace {
             },
         }
     }
+
+    /// Whether its first runtime, when this version can use it, runs over
+    /// SSH on another host. The shell asks the runtime it shows instead
+    /// (`WorkspaceMeta::set_workspace`).
+    pub fn is_remote(&self) -> bool {
+        self.first()
+            .known()
+            .is_some_and(|runtime| matches!(runtime.place, Place::Ssh(_)))
+    }
 }
 
 /// Its id and its runtimes as their own `Debug` says them, never its name: a
@@ -783,11 +794,12 @@ impl WorkspaceList {
 
     /// `last_opened` when it is a Workspace this version opens, else local.
     pub fn at_launch(&self) -> &Workspace {
+        static FALLBACK_LOCAL: OnceLock<Workspace> = OnceLock::new();
         self.last_opened
             .as_ref()
             .and_then(|id| self.workspace(id))
             .or_else(|| self.workspace(&WorkspaceId::local()))
-            .expect("the list always holds local, whose first runtime is this computer")
+            .unwrap_or_else(|| FALLBACK_LOCAL.get_or_init(Workspace::local))
     }
 
     /// Makes `id` the Workspace opened at launch, when it is one this
@@ -1151,10 +1163,10 @@ pub fn make_workspace_folder(
     owner_only_folder(&workspace_folder(app_home, id))
 }
 
-/// Makes the folder `path` with mode 0700; true when this call made it.
+/// Makes the folder `path` with mode 0700 on Unix; true when this call made it.
 fn owner_only_folder(path: &Path) -> Result<bool, (PathBuf, io::Error)> {
     let failed = |e| Err((path.to_owned(), e));
-    match DirBuilder::new().mode(0o700).create(path) {
+    match crate::atomic_file::create_private_dir_single(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => Ok(false),
@@ -1220,6 +1232,10 @@ impl WorkspacesStore {
 
     pub fn path(&self) -> PathBuf {
         self.app_home.join(WORKSPACES_FILE)
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.app_home
     }
 
     /// The last [`WorkspacesStore::load`] could neither read the file nor
@@ -1325,11 +1341,20 @@ impl WorkspacesStore {
         }
     }
 
+    /// Serializes `list` for saving after checking [`WorkspacesStore::writable`].
+    pub fn save_bytes(&self, list: &WorkspaceList) -> io::Result<Vec<u8>> {
+        self.writable()?;
+        serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)
+    }
+
+    pub fn app_home(&self) -> &Path {
+        &self.app_home
+    }
+
     /// Atomic, 0600, through `atomic_file::write_private`. Refused when the
     /// list is held or read-only ([`WorkspacesStore::writable`]).
     pub fn save(&self, list: &WorkspaceList) -> io::Result<()> {
-        self.writable()?;
-        let json = serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)?;
+        let json = self.save_bytes(list)?;
         crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
     }
 
@@ -1428,10 +1453,19 @@ pub fn save_for_switch(
     Some(format!("Could not save the list of Workspaces: {e}"))
 }
 
-/// Whether two names are one file: the same device and inode.
+/// Whether two names are one file: the same device and inode on Unix, or
+/// `same_file::is_same_file` on other platforms.
 fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
-    let (a, b) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
-    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b)
+    }
 }
 
 /// The calls that change names on disk while a file is set aside, so a test
@@ -1945,10 +1979,8 @@ fn list_file(list: &WorkspaceList) -> Value {
         .workspaces
         .iter()
         .map(|workspace| {
-            let (first, more) = workspace
-                .runtimes
-                .split_first()
-                .expect("a Workspace has a runtime");
+            let first = workspace.first();
+            let more = &workspace.runtimes()[1..];
             let runtime = runtime_value(&list.unknown, &workspace.id, first, true);
             let more = (!more.is_empty()).then(|| {
                 more.iter()

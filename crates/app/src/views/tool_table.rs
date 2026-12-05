@@ -61,9 +61,9 @@ use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
+    div, px, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
 };
 use serde_json::{Map, Value};
 use smithagents_client::ClientError;
@@ -73,7 +73,7 @@ use smithagents_theme::native::NativeTheme;
 use crate::actions_vm::{OfferTarget, MAX_SELECTION, SELECTION_FULL_TEXT};
 use crate::link::LinkError;
 use crate::plugins_model::PluginsModel;
-use crate::shell_state::ShellState;
+use crate::shell_state::{AppearanceState, ConnectionState, PluginsState, ShellServices};
 use crate::table_vm::{
     cell, child_cell, columns, Cell, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
     SortChoice, TableModel, LOADING_TEXT, TRY_AGAIN_LABEL,
@@ -146,7 +146,9 @@ struct InFlight {
 /// The records of one tool's view, for the kit's table. One per tool view,
 /// which is kept by the tool's full id; nothing here is keyed by a view id.
 pub struct ToolTable {
-    state: WeakEntity<ShellState>,
+    plugins: WeakEntity<PluginsState>,
+    connection: WeakEntity<ConnectionState>,
+    appearance: WeakEntity<AppearanceState>,
     plugin: String,
     /// The tool's view and its resources' fields as the table was built
     /// from them; a view that changes gets a new table.
@@ -237,12 +239,8 @@ impl ToolTable {
     /// The table of the tool `tool_id` as the model lists it, and the first
     /// read to send. A tool the model does not list gets a table that reads
     /// nothing (the panes draw no view for it, and drop it).
-    pub(crate) fn new(
-        state: &Entity<ShellState>,
-        tool_id: &str,
-        cx: &App,
-    ) -> (Self, Option<Fetch>) {
-        let plugins = state.read(cx).model().plugins();
+    pub(crate) fn new(services: &ShellServices, tool_id: &str, cx: &App) -> (Self, Option<Fetch>) {
+        let plugins = services.plugins.read(cx).plugins();
         let tool = plugins.tool(tool_id);
         let plugin = tool.map_or_else(String::new, |tool| tool.plugin_id.clone());
         let view = tool.map_or_else(unlisted_view, |tool| tool.view.clone());
@@ -257,7 +255,9 @@ impl ToolTable {
         };
         let (model, first) = TableModel::new(&view);
         let table = ToolTable {
-            state: state.downgrade(),
+            plugins: services.plugins.downgrade(),
+            connection: services.connection.downgrade(),
+            appearance: services.appearance.downgrade(),
             columns: columns(&view.columns, &fields),
             widths: Vec::new(),
             rows: model.rows(),
@@ -309,12 +309,12 @@ impl ToolTable {
     /// the command timeout has passed) or [`Self::give_up`]. Offline nothing
     /// is sent.
     pub(crate) fn send(&mut self, fetches: Vec<Fetch>, cx: &mut Context<TableState<Self>>) {
-        let Some(state) = self.state.upgrade() else {
+        let Some(conn) = self.connection.upgrade() else {
             return;
         };
-        let timeout = state.read(cx).command_timeout();
+        let timeout = conn.read(cx).command_timeout();
         for fetch in fetches {
-            let command = state.read(cx).tool_commands().map(|commands| {
+            let command = conn.read(cx).tool_commands().map(|commands| {
                 commands.plugin_items(&self.plugin, &fetch.resource, fetch.params.clone())
             });
             let Some(command) = command else {
@@ -386,11 +386,11 @@ impl ToolTable {
     /// same plugin, resource and id), takes that copy: the state keeps it
     /// only when it is no older ([`ShellState::refresh_selected`]).
     fn carry_selected(&self, cx: &mut App) {
-        let Some(state) = self.state.upgrade() else {
+        let Some(plugins) = self.plugins.upgrade() else {
             return;
         };
         let held = {
-            let Some(selected) = state.read(cx).selected_record() else {
+            let Some(selected) = plugins.read(cx).selected_record() else {
                 return;
             };
             if selected.plugin_id != self.plugin {
@@ -400,8 +400,8 @@ impl ToolTable {
                 .map(|item| (selected.resource.clone(), item.clone()))
         };
         if let Some((resource, item)) = held {
-            state.update(cx, |state, cx| {
-                state.refresh_selected(&self.plugin, &resource, &item, cx)
+            plugins.update(cx, |plugins, cx| {
+                plugins.refresh_selected(&self.plugin, &resource, &item, cx)
             });
         }
     }
@@ -814,10 +814,9 @@ impl ToolTable {
     /// What the table says, as the model words it: loading, empty, failed
     /// or full.
     pub(crate) fn note(&self, cx: &App) -> Option<String> {
-        let synced_once = self.state.upgrade().is_some_and(|state| {
-            state
+        let synced_once = self.plugins.upgrade().is_some_and(|plugins| {
+            plugins
                 .read(cx)
-                .model()
                 .plugins()
                 .resource(&self.plugin, &self.view.resource)
                 .is_some_and(|resource| resource.last_ok_at.is_some())
@@ -836,8 +835,8 @@ impl ToolTable {
 
     /// The time the cells' ages are counted to.
     fn now(&self, cx: &App) -> Option<DateTime<Utc>> {
-        let state = self.state.upgrade()?;
-        let now = state.read(cx).now().with_timezone(&Utc);
+        let conn = self.connection.upgrade()?;
+        let now = conn.read(cx).now().with_timezone(&Utc);
         Some(now)
     }
 
@@ -1168,13 +1167,15 @@ impl TableDelegate for ToolTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let (Some(drawn), Some(state)) = (self.rows.get(row).copied(), self.state.upgrade()) else {
+        let (Some(drawn), Some(conn)) = (self.rows.get(row).copied(), self.connection.upgrade())
+        else {
             return div().into_any_element();
         };
-        let (native, now) = {
-            let state = state.read(cx);
-            (state.shared_native_theme(), state.now().with_timezone(&Utc))
-        };
+        let native = self
+            .appearance
+            .upgrade()
+            .and_then(|appearance| appearance.read(cx).native_theme());
+        let now = conn.read(cx).now().with_timezone(&Utc);
         let paint = CellPaint::new(native.as_deref(), cx);
         let content = self
             .cell_at(drawn, col, now)
@@ -1218,9 +1219,9 @@ impl TableDelegate for ToolTable {
     ) -> impl IntoElement {
         let failed = self.model.failed();
         let native = self
-            .state
+            .appearance
             .upgrade()
-            .and_then(|state| state.read(cx).shared_native_theme());
+            .and_then(|appearance| appearance.read(cx).native_theme());
         let color = token_paint(
             native.as_deref(),
             if failed {
@@ -1257,9 +1258,9 @@ impl TableDelegate for ToolTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let native = self
-            .state
+            .appearance
             .upgrade()
-            .and_then(|state| state.read(cx).shared_native_theme());
+            .and_then(|appearance| appearance.read(cx).native_theme());
         let (_, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         div()
             .size_full()

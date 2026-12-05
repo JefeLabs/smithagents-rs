@@ -22,7 +22,7 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -41,7 +41,7 @@ use crate::form_vm::{
 };
 use crate::link::LinkError;
 use crate::model::Connection;
-use crate::shell_state::ShellState;
+use crate::shell_state::ShellServices;
 use crate::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
@@ -114,7 +114,7 @@ struct Slot {
 
 /// A form of typed inputs.
 pub struct InputForm {
-    state: Entity<ShellState>,
+    services: ShellServices,
     slots: Vec<Slot>,
     problems: Vec<Problem>,
     focus: FocusHandle,
@@ -126,7 +126,7 @@ impl InputForm {
     /// The form of `fields`, every box empty, and the read of each record
     /// field's choices started.
     pub fn new(
-        state: Entity<ShellState>,
+        services: ShellServices,
         fields: Vec<FormField>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -178,7 +178,7 @@ impl InputForm {
             }
         }
         let mut form = Self {
-            state,
+            services,
             slots,
             problems: Vec::new(),
             focus: cx.focus_handle(),
@@ -249,10 +249,10 @@ impl InputForm {
             return;
         };
         let (command, timeout) = {
-            let state = self.state.read(cx);
-            let connected = state.model().connection() == Connection::Connected;
+            let conn = self.services.connection.read(cx);
+            let connected = conn.connection() == Connection::Connected;
             (
-                state.tool_commands().filter(|_| connected).map(|commands| {
+                conn.tool_commands().filter(|_| connected).map(|commands| {
                     commands.plugin_items(
                         plugin,
                         resource,
@@ -263,7 +263,7 @@ impl InputForm {
                         },
                     )
                 }),
-                state.command_timeout(),
+                conn.command_timeout(),
             )
         };
         let slot = &mut self.slots[index];
@@ -491,26 +491,26 @@ impl InputForm {
                     Some(caption),
                     Some(
                         div()
-                            .child(
+                            .child(crate::views::overlay::dropdown_menu(
                                 Button::new(id)
                                     .label(shown)
                                     .accessibility_label(label)
                                     .outline()
                                     .small()
                                     .dropdown_caret(true)
-                                    .disabled(!usable)
-                                    .dropdown_menu(move |menu, _, _| {
-                                        choice_menu(
-                                            menu,
-                                            &key_owned,
-                                            index,
-                                            optional,
-                                            &choices_owned,
-                                            &chosen_owned,
-                                            &form,
-                                        )
-                                    }),
-                            )
+                                    .disabled(!usable),
+                                move |menu, _, _| {
+                                    choice_menu(
+                                        menu,
+                                        &key_owned,
+                                        index,
+                                        optional,
+                                        &choices_owned,
+                                        &chosen_owned,
+                                        &form,
+                                    )
+                                },
+                            ))
                             .into_any_element(),
                     ),
                 )
@@ -566,7 +566,7 @@ impl InputForm {
 
 impl Render for InputForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let native = self.state.read(cx).shared_native_theme();
+        let native = self.services.appearance.read(cx).native_theme();
         let muted = token_paint(native.as_deref(), "muted-foreground", cx);
         let destructive = token_paint(native.as_deref(), "destructive", cx);
         let form = cx.entity().downgrade();

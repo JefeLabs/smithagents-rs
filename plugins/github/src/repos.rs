@@ -1,7 +1,7 @@
 //! The `repository` resource: one repository per call.
 
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
+use smithagents_plugin_sdk::{HostApi, Item, PluginError, SyncPage};
 
 use crate::cursor::{normalize_ts, Cursor};
 use crate::{
@@ -12,14 +12,11 @@ use crate::{
 fn item(repo: &str, body: &Value) -> Item {
     let updated = opt_str(body, "updated_at");
     let id = identity(repo);
-    Item {
-        id: id.clone(),
-        // The title is the name as the user wrote it.
-        title: truncate_title(repo),
-        url: web_url(body),
-        updated_at: updated.and_then(parse_time),
-        version: updated.and_then(normalize_ts),
-        fields: fields([
+    Item::new(id.clone(), truncate_title(repo))
+        .with_url(web_url(body))
+        .with_updated_at(updated.and_then(parse_time))
+        .with_version(updated.and_then(normalize_ts))
+        .with_fields(fields([
             ("repository", Some(json!(id))),
             ("description", string(body, "description", MAX_DESCRIPTION)),
             ("private", boolean(body, "private")),
@@ -28,8 +25,7 @@ fn item(repo: &str, body: &Value) -> Item {
             ("open_issues", number(body, "open_issues_count")),
             ("stars", number(body, "stargazers_count")),
             ("pushed_at", datetime(body, "pushed_at")),
-        ]),
-    }
+        ]))
 }
 
 pub fn sync(
@@ -47,13 +43,10 @@ pub fn sync(
     }
     let upserts = vec![item(repo, &fetched.body)];
     let done = cursor.finish_repo(repo, repos.len(), None);
-    Ok(SyncPage {
-        upserts,
-        deletes: Vec::new(),
-        next_cursor: Some(cursor.encode()?),
-        done,
+    Ok(SyncPage::new(upserts)
+        .with_next_cursor(Some(cursor.encode()?))
+        .with_done(done)
         // Every configured repository was seen since the listing began, which
         // is at the first one: the cursor only moves forward from there.
-        snapshot_complete: done,
-    })
+        .with_snapshot_complete(done))
 }

@@ -47,7 +47,7 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_protocol::text::line;
 use smithagents_plugin_protocol::{ActionDecl, Effect};
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 
 use self::plan::Planned;
@@ -64,6 +64,64 @@ const MAX_BATCH: u32 = smithagents_plugin_protocol::MAX_SELECTION as u32;
 /// What an open run holds: its plugin, action, resource and record (none
 /// for an action that applies to no record).
 type ClaimKey = (String, String, Option<String>, Option<String>);
+
+/// Per-run async lock table replacing the global transitions mutex.
+#[derive(Default)]
+pub(super) struct IdLocks(Mutex<HashMap<ActionRunId, Arc<AsyncMutex<()>>>>);
+
+impl IdLocks {
+    /// Acquires the per-run lock for `id`.
+    pub(super) async fn lock(&self, id: ActionRunId) -> IdGuard<'_> {
+        let lock = Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id)
+                .or_default(),
+        );
+        let mut guard = IdGuard {
+            locks: self,
+            id,
+            lock: Arc::clone(&lock),
+            held: None,
+        };
+        guard.held = Some(lock.lock_owned().await);
+        guard
+    }
+
+    /// Acquires per-run locks for all `ids` in ascending order to prevent
+    /// deadlocks across concurrent batch operations.
+    pub(super) async fn lock_all(
+        &self,
+        ids: impl IntoIterator<Item = ActionRunId>,
+    ) -> Vec<IdGuard<'_>> {
+        let mut sorted: Vec<ActionRunId> = ids.into_iter().collect();
+        sorted.sort_unstable_by_key(|id| id.0);
+        sorted.dedup();
+        let mut guards = Vec::with_capacity(sorted.len());
+        for id in sorted {
+            guards.push(self.lock(id).await);
+        }
+        guards
+    }
+}
+
+pub(super) struct IdGuard<'a> {
+    locks: &'a IdLocks,
+    id: ActionRunId,
+    lock: Arc<AsyncMutex<()>>,
+    held: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for IdGuard<'_> {
+    fn drop(&mut self) {
+        self.held.take();
+        let mut map = self.locks.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if Arc::strong_count(&self.lock) == 2 {
+            map.remove(&self.id);
+        }
+    }
+}
 
 /// The manager's state for the runs of plugin actions.
 pub(super) struct ActionsState {
@@ -92,8 +150,8 @@ pub(super) struct ActionsState {
     /// ([`life::wait_for_running`]); a run approved and waiting for a place
     /// is not counted.
     running: watch::Sender<usize>,
-    /// One change of a stored run at a time.
-    transitions: tokio::sync::Mutex<()>,
+    /// Per-run transition locks (`IdLocks<ActionRunId>`).
+    transitions: IdLocks,
     /// The folder an action's command runs in when its binding gives no
     /// absolute one: the daemon's home, or `/`.
     home: PathBuf,
@@ -122,7 +180,7 @@ impl ActionsState {
             busy: watch::channel(0).0,
             carried: Mutex::new(HashMap::new()),
             running: watch::channel(0).0,
-            transitions: tokio::sync::Mutex::new(()),
+            transitions: IdLocks::default(),
             home: home.unwrap_or_else(|| PathBuf::from("/")),
             sweeper: Mutex::new(None),
             sweep_stop: Arc::new(Notify::new()),
@@ -276,7 +334,7 @@ impl PluginManager {
     /// detached, as a start does.
     pub async fn cancel_run(&self, run: ActionRunId) -> Result<ActionRun, ManagerError> {
         detached(&self.inner, move |inner| async move {
-            let _one_change = inner.actions.transitions.lock().await;
+            let _one_change = inner.actions.transitions.lock(run).await;
             let mut record = inner
                 .store
                 .action_run(run)
@@ -298,7 +356,15 @@ impl PluginManager {
     /// its records were named in. It runs detached, as a start does.
     pub async fn cancel_batch(&self, batch: ActionBatchId) -> Result<ActionBatch, ManagerError> {
         detached(&self.inner, move |inner| async move {
-            let _one_change = inner.actions.transitions.lock().await;
+            let initial = inner.batch_runs(batch).await?;
+            if initial.is_empty() {
+                return Err(ManagerError::UnknownBatch);
+            }
+            let _locks = inner
+                .actions
+                .transitions
+                .lock_all(initial.iter().map(|r| r.run.id))
+                .await;
             let mut records = inner.batch_runs(batch).await?;
             if records.is_empty() {
                 return Err(ManagerError::UnknownBatch);
@@ -376,7 +442,7 @@ impl PluginManager {
     ) -> Result<ActionRun, ManagerError> {
         let plan_digest = plan_digest.map(str::to_owned);
         detached(&self.inner, move |inner| async move {
-            let _one_change = inner.actions.transitions.lock().await;
+            let _one_change = inner.actions.transitions.lock(run).await;
             let mut record = inner
                 .store
                 .action_run(run)
@@ -418,7 +484,15 @@ impl PluginManager {
             if named.is_empty() {
                 return Err(ManagerError::BadApprovals(NAME_EACH_RUN));
             }
-            let _one_change = inner.actions.transitions.lock().await;
+            let initial = inner.batch_runs(batch).await?;
+            if initial.is_empty() {
+                return Err(ManagerError::UnknownBatch);
+            }
+            let _locks = inner
+                .actions
+                .transitions
+                .lock_all(initial.iter().map(|r| r.run.id))
+                .await;
             let mut records = inner.batch_runs(batch).await?;
             if records.is_empty() {
                 return Err(ManagerError::UnknownBatch);
@@ -668,7 +742,11 @@ impl Inner {
             })
             .collect();
 
-        let _one_change = inner.actions.transitions.lock().await;
+        let _locks = inner
+            .actions
+            .transitions
+            .lock_all(records.iter().map(|r| r.run.id))
+            .await;
         // On an error the claims are all given back as `claims` drops.
         inner.store.insert_action_runs(&records).await?;
         for record in &records {
@@ -1089,7 +1167,7 @@ fn step_of(state: RunState) -> StepKind {
 mod tests {
     use serde_json::json;
     use smithagents_core::action::{Credential, PlannedRequest, RequestBody};
-    use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+    use smithagents_plugin_protocol::{Auth, HttpRequest, Manifest};
 
     use super::plan::digest;
     use super::*;
@@ -1122,20 +1200,17 @@ mod tests {
     /// A plan of one `POST` whose body is 3 bytes, the last not UTF-8, as
     /// it is shown and as it is sent.
     fn shown_and_sent() -> (RunPlan, PlanToSend) {
-        let send = smithagents_plugin_protocol::ActionPlan {
-            summary: "Add a note to Item item-1".into(),
-            details: vec!["3 bytes".into()],
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: "https://fixture.invalid/note".into(),
-                headers: vec![("X-Fixture".into(), "note".into())],
-                body: Some(vec![b'h', b'i', 0xff]),
-                auth: Some(Auth::Bearer {
+        let send = smithagents_plugin_protocol::ActionPlan::new(
+            "Add a note to Item item-1",
+            vec![HttpRequest::post("https://fixture.invalid/note")
+                .with_headers(vec![("X-Fixture".into(), "note".into())])
+                .with_body(Some(vec![b'h', b'i', 0xff]))
+                .with_auth(Some(Auth::Bearer {
                     secret: "token".into(),
-                }),
-            }],
-            source_version: Some("v1".into()),
-        };
+                }))],
+        )
+        .with_details(vec!["3 bytes".into()])
+        .with_source_version(Some("v1".into()));
         let shown = RunPlan::Requests {
             summary: "Add a note to Item item-1".into(),
             details: vec!["3 bytes".into()],

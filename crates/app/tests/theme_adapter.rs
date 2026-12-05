@@ -12,7 +12,7 @@ use smithagents_theme::color::{contrast_ratio, Oklch, Srgb};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 fn parse(set: &ThemeSet) -> Value {
-    serde_json::from_str(&theme_set_json(set)).expect("valid json")
+    serde_json::from_str(&theme_set_json(set).unwrap()).expect("valid json")
 }
 
 fn config<'a>(v: &'a Value, name: &str) -> &'a Value {
@@ -38,7 +38,7 @@ fn every_mapped_key_is_present_per_theme_and_values_match_native() {
     let set = ThemeSet::embedded();
     let v = parse(set);
     for theme in &set.themes {
-        let native = set.native(&theme.id).unwrap();
+        let native = set.native(&theme.id).unwrap().unwrap();
         let colors = &config(&v, &theme.id)["colors"];
         for (key, token) in COLOR_KEY_MAP {
             let want = native.colors[*token].hex();
@@ -58,13 +58,13 @@ fn every_mapped_key_is_present_per_theme_and_values_match_native() {
 #[test]
 fn output_is_deterministic() {
     let set = ThemeSet::embedded();
-    assert_eq!(theme_set_json(set), theme_set_json(set));
+    assert_eq!(theme_set_json(set).unwrap(), theme_set_json(set).unwrap());
 }
 
 #[test]
 fn parses_with_gpui_components_own_deserializer() {
     let set = ThemeSet::embedded();
-    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set)).unwrap();
+    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set).unwrap()).unwrap();
     assert_eq!(parsed.themes.len(), 2);
     let dark = parsed
         .themes
@@ -72,7 +72,7 @@ fn parses_with_gpui_components_own_deserializer() {
         .find(|t| t.name == "smith-dark")
         .unwrap();
     assert_eq!(dark.mode, ThemeMode::Dark);
-    let native = set.native("smith-dark").unwrap();
+    let native = set.native("smith-dark").unwrap().unwrap();
     assert_eq!(
         dark.colors.background.as_ref().map(|s| s.to_string()),
         Some(native.colors["background"].hex())
@@ -121,7 +121,7 @@ fn a_third_theme_file_appears_without_code_changes() {
 #[test]
 fn agent_accent_for_light_theme_matches_the_plan_value() {
     let set = ThemeSet::embedded();
-    let native = set.native("smith-light").unwrap();
+    let native = set.native("smith-light").unwrap().unwrap();
     let want = Oklch {
         l: 0.62,
         c: 0.10,
@@ -205,7 +205,7 @@ fn mapping_table_is_the_pinned_list() {
 #[test]
 fn every_mapped_key_is_a_real_gpui_component_key() {
     let set = ThemeSet::embedded();
-    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set)).unwrap();
+    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set).unwrap()).unwrap();
     for theme in &parsed.themes {
         let colors = serde_json::to_value(&theme.colors).unwrap();
         for (key, _) in COLOR_KEY_MAP {
@@ -221,10 +221,10 @@ fn every_mapped_key_is_a_real_gpui_component_key() {
 #[test]
 fn each_config_carries_a_highlight_theme_for_its_mode() {
     let set = ThemeSet::embedded();
-    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set)).unwrap();
+    let parsed: GpuiThemeSet = serde_json::from_str(&theme_set_json(set).unwrap()).unwrap();
     for theme in &parsed.themes {
         let h = theme.highlight.as_ref().expect("highlight block");
-        let native = set.native(&theme.name).unwrap();
+        let native = set.native(&theme.name).unwrap().unwrap();
         let bg = gpui_kit::component::theme::try_parse_color(&native.colors["background"].hex())
             .unwrap();
         assert_eq!(h.editor_background, Some(bg), "{}", theme.name);
@@ -240,7 +240,7 @@ fn srgb_to_hsla_keeps_the_color() {
     // Every theme's accent for a few hues survives the trip back to 8-bit RGB.
     let set = ThemeSet::embedded();
     for theme in &set.themes {
-        let native = set.native(&theme.id).unwrap();
+        let native = set.native(&theme.id).unwrap().unwrap();
         for hue in [0.0, 95.0, 210.0, 300.0] {
             let srgb = agent_accent(&native, hue);
             let back = srgb_to_hsla(srgb).to_rgb();
@@ -275,7 +275,7 @@ fn region_mapping_is_pinned() {
 fn region_colors_come_from_the_theme_tokens() {
     let set = ThemeSet::embedded();
     for theme in &set.themes {
-        let native = set.native(&theme.id).unwrap();
+        let native = set.native(&theme.id).unwrap().unwrap();
         let (surface, fg) = region_colors(&native, Region::Rail).unwrap();
         assert_eq!(surface, srgb_to_hsla(native.colors["card-2"]));
         assert_eq!(fg, srgb_to_hsla(native.colors["card-2-foreground"]));
@@ -339,7 +339,7 @@ fn the_more_readable_candidate_wins() {
 fn an_initial_is_readable_on_every_agent_color_in_both_themes() {
     let set = ThemeSet::embedded();
     for theme in &set.themes {
-        let native = set.native(&theme.id).unwrap();
+        let native = set.native(&theme.id).unwrap().unwrap();
         let (fg, bg) = (
             native.colors["center-pane-foreground"],
             native.colors["background"],
@@ -369,7 +369,7 @@ fn an_initial_is_readable_on_every_agent_color_in_both_themes() {
 #[test]
 fn token_color_reads_the_native_theme() {
     let set = ThemeSet::embedded();
-    let native = set.native("smith-dark").unwrap();
+    let native = set.native("smith-dark").unwrap().unwrap();
     for token in [
         "status-info",
         "status-ok",

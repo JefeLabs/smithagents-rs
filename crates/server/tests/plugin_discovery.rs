@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use smithagents_plugin_host::{icon_version, MAX_ICON_BYTES};
 use smithagents_plugin_host::{LoadError, WasmEngine};
 use smithagents_plugin_protocol::HostMode;
-use smithagents_plugins_tool::{pack_fixtures_once, BuiltinScratch};
-use smithagents_server::plugins::{discover, load_runtime, Origin, FEEDBACK_PLUGIN_ID};
+use smithagents_plugins_tool::pack_fixtures_once;
+use smithagents_server::plugins::{
+    discover, load_backend, Origin, PluginBackend, FEEDBACK_PLUGIN_ID,
+};
 
 /// Sets the mode; off Unix there are no modes, so this does nothing.
 fn chmod(path: &Path, mode: u32) {
@@ -85,86 +87,83 @@ fn missing_and_empty_directories_yield_nothing() {
 }
 
 #[tokio::test]
-async fn builtin_dylib_and_installed_wasm_are_discovered_and_load() {
+async fn builtin_and_installed_wasm_are_discovered_and_load() {
     let tmp = tempfile::tempdir().unwrap();
-    // A native plugin loads only from inside the plugins folder beside the
-    // running executable, here this test's.
-    let scratch = BuiltinScratch::new("discovery");
-    let builtin = scratch.path().to_path_buf();
+    let builtin = tmp.path().join("builtin");
     let installed = tmp.path().join("installed");
-    install_fixture(&builtin, "fixture-dylib", "fixture-dylib");
+    install_fixture(&builtin, "github", "github");
     install_fixture(&installed, "fixture-wasm", "fixture-wasm");
     let (found, rejected) = discover(Some(&builtin), &installed);
     assert!(rejected.is_empty(), "{rejected:?}");
-    let ids: Vec<_> = found.iter().map(|d| d.manifest().id.to_string()).collect();
-    assert_eq!(ids, ["fixture-dylib", "fixture-wasm"]);
-    assert_eq!(found[0].origin(), Origin::Builtin);
-    assert_eq!(found[1].origin(), Origin::Installed);
+    let ids: Vec<_> = found
+        .iter()
+        .map(|d| d.manifest().id().to_string())
+        .collect();
+    assert_eq!(ids, ["fixture-wasm", "github"]);
+    assert_eq!(found[0].origin(), Origin::Installed);
+    assert_eq!(found[1].origin(), Origin::Builtin);
 
     let engine = WasmEngine::new(None).unwrap();
-    let dylib = load_runtime(&found[0], Some(&engine)).await.unwrap();
-    assert_eq!(dylib.mode(), HostMode::Dylib);
-    let wasm = load_runtime(&found[1], Some(&engine)).await.unwrap();
-    assert_eq!(wasm.mode(), HostMode::Wasm);
-}
-
-#[tokio::test]
-async fn a_builtin_dylib_outside_the_executables_plugins_folder_does_not_load() {
-    // `discover` takes the built-in folder as given, but the loader does
-    // not: whatever a caller says is built in, a library is opened only
-    // from the folder beside the running executable.
-    let tmp = tempfile::tempdir().unwrap();
-    let builtin = tmp.path().join("builtin");
-    install_fixture(&builtin, "fixture-dylib", "fixture-dylib");
-    let (found, rejected) = discover(Some(&builtin), Path::new("/nonexistent"));
-    assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found[0].origin(), Origin::Builtin);
-
-    let err = load_runtime(&found[0], None).await.err().unwrap();
-
-    assert!(matches!(err, LoadError::Dylib { .. }), "{err:?}");
-    assert!(err.to_string().contains("plugins folder"), "{err}");
-}
-
-#[cfg(feature = "test-util")]
-#[tokio::test]
-async fn load_runtime_refuses_an_installed_dylib_even_if_discover_was_bypassed() {
-    let tmp = tempfile::tempdir().unwrap();
-    install_fixture(tmp.path(), "fixture-dylib", "fixture-dylib");
-    let (found, _) = discover(Some(tmp.path()), Path::new("/nonexistent"));
-    let d = found[0].forged_origin_for_test(Origin::Installed);
-    let engine = WasmEngine::new(None).unwrap();
-    let err = load_runtime(&d, Some(&engine)).await.err().unwrap();
-    assert!(matches!(err, LoadError::Refused { .. }), "{err:?}");
-}
-
-#[test]
-fn installed_dylib_is_rejected() {
-    let tmp = tempfile::tempdir().unwrap();
-    install_fixture(tmp.path(), "fixture-dylib", "fixture-dylib");
-    let (found, rejected) = discover(None, tmp.path());
-    assert!(found.is_empty());
-    assert_eq!(rejected[0].reason, "native plugins can only be built in");
-}
-
-#[test]
-fn process_and_in_process_are_rejected() {
-    for mode in ["process", "in-process"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("p-one");
-        fs::create_dir(&dir).unwrap();
-        fs::write(
-            dir.join("plugin.toml"),
-            format!("id = \"p-one\"\nname = \"X\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"{mode}\"\n"),
-        )
-        .unwrap();
-        chmod(&dir.join("plugin.toml"), 0o644);
-        chmod(&dir, 0o755);
-        assert_eq!(
-            reason_for(tmp.path(), &dir),
-            format!("host mode {mode} is not supported yet")
-        );
+    for d in &found {
+        let backend = load_backend(d, Some(&engine)).await.unwrap();
+        let PluginBackend::Code(rt) = backend else {
+            panic!("expected Code backend");
+        };
+        assert_eq!(rt.mode(), HostMode::Wasm);
     }
+}
+
+#[test]
+fn legacy_dylib_and_process_hosts_are_rejected_without_blocking_other_plugins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dylib_dir = plain_plugin(tmp.path(), "old-dylib", "");
+    let text = fs::read_to_string(dylib_dir.join("plugin.toml")).unwrap();
+    fs::write(
+        dylib_dir.join("plugin.toml"),
+        text.replace("host = \"wasm\"", "host = \"dylib\""),
+    )
+    .unwrap();
+
+    let process_dir = plain_plugin(tmp.path(), "old-process", "");
+    let text = fs::read_to_string(process_dir.join("plugin.toml")).unwrap();
+    fs::write(
+        process_dir.join("plugin.toml"),
+        text.replace("host = \"wasm\"", "host = \"process\""),
+    )
+    .unwrap();
+
+    plain_plugin(tmp.path(), "healthy-wasm", "");
+
+    let (found, rejected) = discover(None, tmp.path());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].manifest().id().as_ref(), "healthy-wasm");
+    let by_dir = |d: &Path| rejected.iter().find(|r| r.dir == d).unwrap().reason.clone();
+    assert_eq!(
+        by_dir(&dylib_dir),
+        "plugin.toml is not valid: native dylib plugins are not supported"
+    );
+    assert_eq!(
+        by_dir(&process_dir),
+        "plugin.toml is not valid: this host mode is not supported"
+    );
+}
+
+#[test]
+fn in_process_on_disk_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p-one");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        "id = \"p-one\"\nname = \"X\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n",
+    )
+    .unwrap();
+    chmod(&dir.join("plugin.toml"), 0o644);
+    chmod(&dir, 0o755);
+    assert_eq!(
+        reason_for(tmp.path(), &dir),
+        "host mode in-process is not supported yet"
+    );
 }
 
 #[test]
@@ -224,7 +223,7 @@ fn an_id_compiled_into_the_daemon_is_refused_in_both_folders() {
     let (builtin, installed) = (tmp.path().join("b"), tmp.path().join("i"));
     let empty = tmp.path().join("none");
     // Real, loadable plugins under the reserved name.
-    let in_builtin = install_fixture(&builtin, "fixture-dylib", FEEDBACK_PLUGIN_ID);
+    let in_builtin = install_fixture(&builtin, "fixture-wasm", FEEDBACK_PLUGIN_ID);
     let in_installed = install_fixture(&installed, "fixture-wasm", FEEDBACK_PLUGIN_ID);
 
     for (builtin, installed, dir) in [
@@ -239,11 +238,11 @@ fn an_id_compiled_into_the_daemon_is_refused_in_both_folders() {
     }
 
     // Other ids in the same folders still load.
-    install_fixture(&builtin, "fixture-dylib", "fixture-dylib");
+    install_fixture(&builtin, "github", "github");
     install_fixture(&installed, "fixture-wasm", "fixture-wasm");
     let (found, _) = discover(Some(&builtin), &installed);
-    let ids: Vec<&str> = found.iter().map(|d| d.manifest().id.as_ref()).collect();
-    assert_eq!(ids, ["fixture-dylib", "fixture-wasm"]);
+    let ids: Vec<&str> = found.iter().map(|d| d.manifest().id().as_ref()).collect();
+    assert_eq!(ids, ["fixture-wasm", "github"]);
 }
 
 #[test]
@@ -382,7 +381,10 @@ fn results_are_sorted_by_id() {
         plain_plugin(tmp.path(), id, "");
     }
     let (found, _) = discover(None, tmp.path());
-    let ids: Vec<_> = found.iter().map(|d| d.manifest().id.to_string()).collect();
+    let ids: Vec<_> = found
+        .iter()
+        .map(|d| d.manifest().id().to_string())
+        .collect();
     assert_eq!(ids, ["alpha-one", "mid-one", "zeta-one"]);
 }
 
@@ -394,7 +396,7 @@ fn manifest_errors_never_quote_the_file() {
     for (id, body) in [
         ("syntax-err", format!("name = \"{SECRET}\" oops\n")),
         ("wrong-type", format!("version = {{ x = \"{SECRET}\" }}\n")),
-        ("bad-field", format!("extra = \"{SECRET}\"\n")),
+        ("bad-host", format!("hosts = [\"{SECRET}\"]\n")),
         ("bad-entry", format!("entry = \"{SECRET}/x\"\n")),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -416,6 +418,21 @@ fn manifest_errors_never_quote_the_file() {
             "{id}: {reason}"
         );
     }
+
+    // Forward-compatible top-level unknown fields produce a note without quoting the value.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = plain_plugin(
+        tmp.path(),
+        "unknown-top",
+        &format!("extra = \"{SECRET}\"\n"),
+    );
+    let (found, rejected) = discover(None, tmp.path());
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found.len(), 1);
+    let notes = format!("{:?}", found[0].manifest().notes());
+    assert!(notes.contains("extra"), "{notes}");
+    assert!(!notes.contains(SECRET), "{notes}");
+    let _ = dir;
 }
 
 #[cfg(unix)]
@@ -449,26 +466,36 @@ fn manifest_writable_by_others_is_rejected() {
 
 #[cfg(unix)]
 #[test]
-fn builtin_directory_between_a_symlinked_entry_and_its_target_must_be_trusted() {
-    let tmp = tempfile::tempdir().unwrap();
-    let builtin = tmp.path().join("b");
-    let dir = plain_plugin(&builtin, "linked-in", "");
-    let sub = dir.join("sub");
-    fs::create_dir(&sub).unwrap();
-    fs::rename(dir.join("p.wasm"), sub.join("real.bin")).unwrap();
-    fs::remove_file(dir.join("p.wasm")).ok();
-    symlink("sub/real.bin", dir.join("p.wasm")).unwrap();
-    chmod(&sub, 0o777);
-    let (found, rejected) = discover(Some(&builtin), &tmp.path().join("none"));
-    assert!(found.is_empty());
-    assert_eq!(
-        rejected[0].reason,
-        "a directory holding the entry file is writable by other users"
-    );
-    chmod(&sub, 0o755);
-    let (found, rejected) = discover(Some(&builtin), &tmp.path().join("none"));
-    assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found.len(), 1);
+fn directory_between_a_symlinked_entry_and_its_target_must_be_trusted_for_both_origins() {
+    for is_builtin in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plugins");
+        let dir = plain_plugin(&root, "linked-in", "");
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::rename(dir.join("p.wasm"), sub.join("real.bin")).unwrap();
+        fs::remove_file(dir.join("p.wasm")).ok();
+        symlink("sub/real.bin", dir.join("p.wasm")).unwrap();
+        chmod(&sub, 0o777);
+        let (found, rejected) = if is_builtin {
+            discover(Some(&root), &tmp.path().join("none"))
+        } else {
+            discover(None, &root)
+        };
+        assert!(found.is_empty(), "builtin={is_builtin}");
+        assert_eq!(
+            rejected[0].reason,
+            "a directory holding the entry file is writable by other users"
+        );
+        chmod(&sub, 0o755);
+        let (found, rejected) = if is_builtin {
+            discover(Some(&root), &tmp.path().join("none"))
+        } else {
+            discover(None, &root)
+        };
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(found.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -483,7 +510,7 @@ async fn a_directory_swapped_after_discovery_is_refused() {
     .unwrap();
     install_fixture(tmp.path(), "fixture-wasm", "fixture-wasm");
     let engine = WasmEngine::new(None).unwrap();
-    let err = load_runtime(&found[0], Some(&engine)).await.err().unwrap();
+    let err = load_backend(&found[0], Some(&engine)).await.err().unwrap();
     assert!(matches!(err, LoadError::Refused { .. }), "{err:?}");
 }
 
@@ -493,10 +520,10 @@ async fn an_entry_made_writable_after_discovery_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = install_fixture(tmp.path(), "fixture-wasm", "fixture-wasm");
     let (found, _) = discover(None, tmp.path());
-    let entry = found[0].manifest().entry.clone().unwrap();
+    let entry = found[0].manifest().entry().unwrap().to_owned();
     chmod(&dir.join(entry), 0o666);
     let engine = WasmEngine::new(None).unwrap();
-    let err = load_runtime(&found[0], Some(&engine)).await.err().unwrap();
+    let err = load_backend(&found[0], Some(&engine)).await.err().unwrap();
     assert!(matches!(err, LoadError::Refused { .. }), "{err:?}");
 }
 
@@ -541,9 +568,9 @@ fn untrusted_builtin_root_still_reserves_its_ids() {
     let tmp = tempfile::tempdir().unwrap();
     let builtin = tmp.path().join("b");
     let installed = tmp.path().join("i");
-    install_fixture(&builtin, "fixture-dylib", "fixture-dylib");
+    install_fixture(&builtin, "github", "github");
     chmod(&builtin, 0o777);
-    let dup = install_fixture(&installed, "fixture-wasm", "fixture-dylib");
+    let dup = install_fixture(&installed, "fixture-wasm", "github");
     let (found, rejected) = discover(Some(&builtin), &installed);
     assert!(found.is_empty());
     assert!(rejected.iter().any(|r| r.dir == builtin));
@@ -820,7 +847,7 @@ fn an_installed_plugin_may_not_provide_an_agent_program_and_a_built_in_one_may()
     plain_plugin(builtin.path(), "my-agent", ROLE);
     let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
     assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found[0].manifest().id.as_ref(), "my-agent");
+    assert_eq!(found[0].manifest().id().as_ref(), "my-agent");
 }
 
 #[test]
@@ -857,37 +884,33 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
     let older = install_fixture(&installed, "fixture-wasm", "fixture-one");
     let manifest = older.join("plugin.toml");
     let text = fs::read_to_string(&manifest).unwrap();
-    assert!(text.contains("contract = 2\n"), "{text}");
+    assert!(text.contains("contract = 3\n"), "{text}");
     fs::write(
         &manifest,
-        text.replacen("contract = 2\n", "contract = 1\n", 1),
+        text.replacen("contract = 3\n", "contract = 1\n", 1),
     )
     .unwrap();
     let (found, rejected) = discover(None, &installed);
     assert!(rejected.is_empty(), "{rejected:?}");
     let contracts: Vec<_> = found
         .iter()
-        .map(|d| (d.manifest().id.to_string(), d.manifest().contract))
+        .map(|d| (d.manifest().id().to_string(), d.manifest().contract()))
         .collect();
     assert_eq!(
         contracts,
         [
             ("fixture-one".to_string(), 1),
-            ("fixture-wasm".to_string(), 2)
+            ("fixture-wasm".to_string(), 3)
         ]
     );
 
     let engine = WasmEngine::new(None).unwrap();
-    let refuse = ActionRequest {
-        action: "refuse".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({}),
-    };
+    let refuse = ActionRequest::new("refuse", json!({}), json!({}));
     let mut answers = Vec::new();
     for d in &found {
-        let runtime = load_runtime(d, Some(&engine)).await.unwrap();
+        let PluginBackend::Code(runtime) = load_backend(d, Some(&engine)).await.unwrap() else {
+            panic!("expected code backend");
+        };
         let secrets = Arc::new(StaticSecrets(Default::default()));
         let services = HostServices::new(d.manifest(), secrets, HttpPolicy::default()).unwrap();
         let call = Arc::new(services).begin_call(CallPurpose::Plan);
@@ -927,5 +950,5 @@ fn an_installed_plugin_whose_action_runs_a_command_is_refused() {
     plain_plugin(builtin.path(), "work", ACTION);
     let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
     assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found[0].manifest().id.as_ref(), "work");
+    assert_eq!(found[0].manifest().id().as_ref(), "work");
 }

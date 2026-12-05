@@ -11,7 +11,16 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+cast_possible_wrap = "warn"
+missing_errors_doc = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
 [workspace.dependencies]
+aho-corasick = "1.1.5"
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "chrono", "uuid"] }
@@ -54,15 +63,20 @@ tempfile = "3.27.0"
 # (its default feature): no extended attribute of this computer's files is
 # read or sent.
 tar = { version = "0.4.46", default-features = false }
+arc-swap = "1.9.5"
 async-trait = "0.1.92"
 futures = "0.3.34"
 tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 tower = "0.5.3"
+hmac = "0.12.1"
 http-body-util = "0.1.5"
 regex = "1.13.2"
 # Already in the lock through GPUI's SVG stack; checks plugin icon files.
 roxmltree = "0.21"
+same-file = "1.0.6"
+schemars = "1.2.3"
 ignore = "0.4.35"
 # Native UI: gpui-kit re-exports GPUI (the `gpui-pre` snapshot it pins with `=`)
 # plus gpui-component. Releases break APIs weekly: pin exactly, upgrade on purpose.
@@ -80,14 +94,12 @@ semver = { version = "1.0.28", features = ["serde"] }
 base64 = "0.23.1"
 # The plugin sandbox. Pinned exactly: their embedding APIs change every release.
 # Only what the runtime uses is enabled; Cranelift dominates the build time.
+wasm-encoder = "0.263.0"
+wasmparser = "0.263.0"
 wasmtime = { version = "=51.0.0", default-features = false, features = ["async", "cache", "component-model", "cranelift", "runtime", "std"] }
 wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p2"] }
 wasmtime-wasi-io = "=51.0.0"
 wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc", "std"] }
-# Built-in native plugins: an ABI-stable interface checked at load. Pinned
-# exactly: host and plugins must agree on stabby's type reports.
-stabby = "=72.1.16"
-libloading = "0.9"
 # Window capture for feedback (crates/capture). Pinned exactly: its platform
 # capture code changes between releases; upgrade on purpose.
 xcap = "=0.9.10"

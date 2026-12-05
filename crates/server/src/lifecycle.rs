@@ -4,6 +4,7 @@
 //! Only the process holding the instance lock writes or removes the lockfile,
 //! so two daemons never race on it.
 
+use std::any::Any;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -20,6 +21,8 @@ use tokio::time::Instant;
 use crate::paths::{ensure_private_dir, write_private_file, Paths};
 
 const INSTANCE_LOCK_FILE: &str = "daemon.lock";
+const LOCK_RETRY_ATTEMPTS: usize = 5;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 const TOKEN_BYTES: usize = 32;
 const INSTANCE_ID_BYTES: usize = 8;
 const MIN_IDLE_SAMPLE: Duration = Duration::from_millis(10);
@@ -96,6 +99,10 @@ pub struct InstanceLock {
 
 /// Takes an exclusive, non-blocking lock on `<home>/run/daemon.lock`, creating
 /// `run/` with mode 0700 if needed.
+///
+/// Retries briefly on contention so a concurrent client liveness probe (which
+/// transiently locks `daemon.lock` for a moment to check whether a daemon is
+/// alive) does not cause a spurious [`LockError::AlreadyRunning`].
 pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, LockError> {
     let dir = ensure_run_dir(paths)?;
     let mut opts = OpenOptions::new();
@@ -103,13 +110,19 @@ pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, LockError> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let file = opts.open(dir.join(INSTANCE_LOCK_FILE))?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(InstanceLock { _file: file }),
-        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Err(LockError::AlreadyRunning)
+    let contended = fs2::lock_contended_error().raw_os_error();
+    for attempt in 0..LOCK_RETRY_ATTEMPTS {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(InstanceLock { _file: file }),
+            Err(e) if e.raw_os_error() == contended => {
+                if attempt + 1 < LOCK_RETRY_ATTEMPTS {
+                    std::thread::sleep(LOCK_RETRY_DELAY);
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
     }
+    Err(LockError::AlreadyRunning)
 }
 
 /// Creates the home and `run/` in it (mode 0700 both), tightening existing
@@ -197,6 +210,26 @@ pub fn write_panic_line(
         None => format!("smithagentsd: a thread panicked: {message}\n"),
     };
     out.write_all(line.as_bytes())
+}
+
+/// Extracts a static string message from a caught panic payload, replacing
+/// formatted `String` payloads and non-string payloads with
+/// [`PANIC_MESSAGE_WITHHELD`] because a dynamic panic can carry secrets.
+pub(crate) fn panic_detail(payload: &(dyn Any + Send)) -> &'static str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or(PANIC_MESSAGE_WITHHELD)
+}
+
+/// Formats a caught panic payload for turn failure records.
+///
+/// Only `'static` string literals (`panic!("…")` with nothing formatted into
+/// them) are preserved; formatted `String` payloads and non-string payloads
+/// are replaced with [`PANIC_MESSAGE_WITHHELD`] because a panic can carry
+/// secrets outside a turn's masker.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    format!("panic: {}", panic_detail(payload))
 }
 
 #[cfg(test)]
@@ -427,6 +460,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn acquire_instance_lock_retries_transient_probe_contention() {
+        let (_tmp, paths) = temp_paths();
+        let held = acquire_instance_lock(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+
+        let reacquired = acquire_instance_lock(&paths)
+            .expect("transient ~60ms lock holder should clear within the retry window");
+        holder.join().unwrap();
+        drop(reacquired);
+    }
+
+    #[test]
+    fn acquire_instance_lock_returns_already_running_when_held_past_retry_window() {
+        let (_tmp, paths) = temp_paths();
+        let held = acquire_instance_lock(&paths).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+
+        let err = acquire_instance_lock(&paths)
+            .expect_err("lock held past the retry window must report AlreadyRunning");
+        assert!(
+            matches!(err, LockError::AlreadyRunning),
+            "expected AlreadyRunning, got {err:?}"
+        );
+        holder.join().unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_monitor_resets_after_activity() {
         let (activity, monitor) = monitor();
@@ -444,5 +510,26 @@ mod tests {
             .await
             .expect("idle monitor never fired after the activity ended");
         assert!(quiet.elapsed() >= IDLE, "fired {:?} after", quiet.elapsed());
+    }
+
+    #[test]
+    fn panic_message_withholds_dynamic_string_and_non_string_payloads() {
+        let static_payload: Box<dyn Any + Send> = Box::new("fixed panic literal");
+        assert_eq!(
+            panic_message(&*static_payload),
+            "panic: fixed panic literal"
+        );
+
+        let dynamic_payload: Box<dyn Any + Send> = Box::new(format!("secret-{}", "tok_12345678"));
+        assert_eq!(
+            panic_message(&*dynamic_payload),
+            format!("panic: {PANIC_MESSAGE_WITHHELD}")
+        );
+
+        let non_string_payload: Box<dyn Any + Send> = Box::new(42_u32);
+        assert_eq!(
+            panic_message(&*non_string_payload),
+            format!("panic: {PANIC_MESSAGE_WITHHELD}")
+        );
     }
 }

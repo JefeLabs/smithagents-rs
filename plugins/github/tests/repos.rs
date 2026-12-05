@@ -110,17 +110,17 @@ fn an_empty_list_is_an_empty_done_page() {
 #[test]
 fn the_manifest_parses() {
     let m = Manifest::parse(include_str!("../plugin.toml")).unwrap();
-    assert_eq!(m.id.to_string(), "github");
-    assert_eq!(m.hosts, ["api.github.com"]);
-    assert_eq!(m.commands[0].name, "gh");
-    let secret = &m.secrets[0];
+    assert_eq!(m.id().to_string(), "github");
+    assert_eq!(m.hosts(), ["api.github.com"]);
+    assert_eq!(m.commands()[0].name, "gh");
+    let secret = &m.secrets()[0];
     assert_eq!(secret.key, "token");
     assert_eq!(
         secret.from_command.as_ref().unwrap().args,
         ["auth", "token"]
     );
     let kinds: Vec<_> = m
-        .resources
+        .resources()
         .iter()
         .map(|r| (r.kind.as_str(), r.interval_secs))
         .collect();

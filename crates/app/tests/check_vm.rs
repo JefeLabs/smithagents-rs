@@ -32,6 +32,7 @@ fn version(version: &str) -> DaemonVersion {
     DaemonVersion {
         version: version.to_owned(),
         protocol: 2,
+        schema_hash: None,
     }
 }
 

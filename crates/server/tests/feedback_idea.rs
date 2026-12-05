@@ -36,7 +36,7 @@ use smithagents_core::intent::{Intent, IntentFilter, IntentState, ItemStatus, Ph
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::brief::idea_instructions;
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::idea::{
     fixed_criteria, package, CRITERION_DEMO, CRITERION_DIAGRAMS, CRITERION_EXPLAINER,
     CRITERION_SCOPE,
@@ -44,13 +44,15 @@ use smithagents_server::feedback::idea::{
 use smithagents_server::feedback::{FeedbackError, FeedbackService};
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{HarnessError, HarnessEvent};
-use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::intents::{IntentError, IntentService, IntentServiceConfig, PolishRunner};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::polish::{IDEA_PASS1_NOTE, IDEA_PASS2_ASK, IDEA_PASS2_NOTE};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -155,20 +157,31 @@ async fn fixture_with(opts: Opts) -> Fx {
     if let Some(delay) = opts.turn_delay {
         harness = harness.with_delay(delay);
     }
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let mut intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        service.clone(),
-        paths.clone(),
-    );
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let mut intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness.clone()),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
     if !polish {
         intents = intents.with_polish_runner(Arc::new(NoPolish));
     }
@@ -190,13 +203,21 @@ async fn fixture_with(opts: Opts) -> Fx {
         let minutes = Arc::clone(&minutes);
         Arc::new(move || now() + chrono::Duration::minutes(minutes.load(Ordering::SeqCst)))
     };
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let mut feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths,
+        tasks.clone(),
     )
     .with_clock(clock);
     if let Some(timeout) = opts.gh_timeout {
@@ -207,9 +228,13 @@ async fn fixture_with(opts: Opts) -> Fx {
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -225,7 +250,11 @@ async fn fixture_with(opts: Opts) -> Fx {
 }
 
 impl Fx {
-    async fn send(&self, req: Request<Body>) -> (StatusCode, Value) {
+    async fn send(&self, mut req: Request<Body>) -> (StatusCode, Value) {
+        if !req.headers().contains_key(header::HOST) {
+            req.headers_mut()
+                .insert(header::HOST, header::HeaderValue::from_static("127.0.0.1"));
+        }
         let resp = router(self.state.clone()).oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -239,6 +268,7 @@ impl Fx {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
@@ -311,6 +341,7 @@ impl Fx {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
@@ -1800,6 +1831,7 @@ async fn two_presses_at_once_open_one_pull_request() {
             let req = Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/intents/{id}/pull-request"))
+                .header(header::HOST, "127.0.0.1")
                 .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                 .body(Body::empty())
                 .unwrap();

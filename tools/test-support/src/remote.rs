@@ -523,9 +523,10 @@ fn tool_body(tool: Tool) -> String {
 /// The fake remotes' login shell: it drops `-l`, reads `PATH` from the
 /// fake remote's `login-path` (beside its `HOME`, which `fake-ssh` sets),
 /// and runs `/bin/sh` with the rest.
-const LOGIN_SHELL: &str = "if [ \"$1\" = -l ]; then shift; fi\n\
-     if [ \"$1\" = -lc ]; then shift; set -- -c \"$@\"; fi\n\
-     IFS= read -r PATH < \"$HOME/../login-path\"\nexport PATH\n\
+const LOGIN_SHELL: &str = "case \"$1\" in\n\
+     -l) shift; IFS= read -r PATH < \"$HOME/../login-path\"; export PATH ;;\n\
+     -lc) shift; set -- -c \"$@\"; IFS= read -r PATH < \"$HOME/../login-path\"; export PATH ;;\n\
+     esac\n\
      exec /bin/sh \"$@\"";
 
 /// The folder of the programs every fake remote shares, `test-support` in
@@ -615,9 +616,11 @@ fn wrapper_text(fixture: &Path, daemon: &Path, claude: &Path) -> String {
         format!("'{text}'")
     };
     format!(
-        "case \" $* \" in *\" --version \"*) ;; *) r=\"${{0%/*/*}}/smithagentsd\"; \
+        "record_launch=1\n\
+         for a in \"$@\"; do case \"$a\" in --version|--help|-h|status|stop|log|tools|start|activate|verify-copy) record_launch=;; esac; done\n\
+         if [ -n \"$record_launch\" ]; then r=\"${{0%/*/*}}/smithagentsd\"; \
          printf \"%s\\n\" \"$@\" > \"$r.args\"; printf \"%s\" \"$PATH\" > \"$r.path\"; \
-         echo launched >> \"$r.launches\";; esac\n\
+         echo launched >> \"$r.launches\"; fi\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
          SMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n\
          SMITHAGENTS_NO_MISE_INSTALL=1\nexport SMITHAGENTS_NO_MISE_INSTALL\n\

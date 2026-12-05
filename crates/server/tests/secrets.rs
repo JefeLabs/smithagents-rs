@@ -55,7 +55,7 @@ fn loaded(manifest: Manifest, origin: Origin) -> LoadedPlugin {
     LoadedPlugin {
         manifest,
         origin,
-        runtime: Err("never runs".into()),
+        backend: Err("never runs".into()),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -153,6 +153,7 @@ impl Fixture {
             &plugins,
             CommandFinder::new(vec![bin.clone()]),
             bus.clone(),
+            None,
         );
         Fixture {
             _dir: dir,

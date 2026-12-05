@@ -1,0 +1,571 @@
+use super::*;
+
+impl IntentService {
+    /// Sends a `Complete` intent to a new agent, writing its `Send` version.
+    /// It starts now when every accepted dependency is `Resolved`, the queue
+    /// has a slot for it (older ready intents go first), its folder is not
+    /// held and no limit holds it; otherwise it becomes `Queued` for the
+    /// scheduler. So it does when another agent's turn takes its plain folder
+    /// before the new agent's first message: `folder_busy` is answered only
+    /// to a chat message. A failed immediate start returns the error and
+    /// leaves the intent `Complete` with `last_start_error` set. A gate that
+    /// cannot read the store returns the store's error and leaves the intent
+    /// `Complete`, with no start error.
+    pub async fn send(&self, id: IntentId) -> Result<Intent, IntentError> {
+        let svc = self.clone();
+        self.detached(async move { svc.send_now(id).await }).await
+    }
+
+    /// Body of [`Self::send`], run detached from the caller.
+    pub(super) async fn send_now(&self, id: IntentId) -> Result<Intent, IntentError> {
+        let starts = self.lock_starts().await;
+        let reservation = self.reserve(id).await;
+        let mut intent = self.get(id).await?;
+        if intent.state != IntentState::Complete {
+            return Err(wrong_state_or_phase(&intent, "complete"));
+        }
+        let store = &self.inner.store;
+        let now = Utc::now();
+        // Decide as the scheduler would, with this intent queued last.
+        let mut candidate = intent.clone();
+        candidate.state = IntentState::Queued;
+        candidate.queued_at = Some(now);
+        let mut queued = store.queued_intents().await?;
+        queued.push(candidate);
+        let resolved = queue::resolved_ids(store).await?;
+        if self.startable(&queued, &resolved).await?.now.contains(&id) {
+            return self
+                .start_reserved(intent)
+                .await
+                .map_err(|failure| failure.error);
+        }
+        self.save_queued(&mut intent, now).await?;
+        drop(reservation);
+        drop(starts);
+        self.kick_scheduler();
+        Ok(intent)
+    }
+
+    /// Saves a `Complete` intent as `Queued` at `queued_at`, with its `Send`
+    /// version and no start error, as Send leaves an intent that cannot start
+    /// now, and publishes it.
+    pub(super) async fn save_queued(
+        &self,
+        intent: &mut Intent,
+        queued_at: DateTime<Utc>,
+    ) -> Result<(), IntentError> {
+        intent.state = IntentState::Queued;
+        intent.queued_at = Some(queued_at);
+        intent.last_start_error = None;
+        touch(intent);
+        self.inner
+            .store
+            .save_intent_with_version(intent, &snapshot(intent, VersionAuthor::Send))
+            .await?;
+        self.publish_updated(intent);
+        Ok(())
+    }
+
+    /// Which of `queued` may start now, as both the scheduler and Send decide
+    /// it: `next_startable` with the held folders (no limits); with every
+    /// limit off (or no monitor) that is all, and `waiting` is 0: the gate is
+    /// not asked, so nothing in the limits can fail or hold a start. Else,
+    /// when the gate has no hold on every intent, `next_startable` with the
+    /// held folders and the gate's repositories, of which only the first
+    /// while starts are spaced (so Send and the scheduler start the same,
+    /// oldest intent); with a hold on every intent, none. `waiting` counts
+    /// the ids of the first list that are not in the second. A gate that
+    /// cannot read the store is the store's error, and nothing starts.
+    pub(crate) async fn startable(
+        &self,
+        queued: &[Intent],
+        resolved: &HashSet<IntentId>,
+    ) -> Result<Startable, IntentError> {
+        let running = queue::running_count(&self.inner.agents);
+        let AgentDefaults {
+            queue_limit: limit,
+            limits,
+            ..
+        } = self.agent_defaults().await?;
+        let mut held = self.held_folders().await?;
+        let free = queue::next_startable(queued, resolved, running, limit, &held);
+        let Some(monitor) = self.inner.agents.limits().filter(|_| !limits.is_off()) else {
+            return Ok(Startable {
+                now: free,
+                waiting: 0,
+            });
+        };
+        let gate = monitor.gate().await?;
+        let mut now = if gate.all.is_empty() {
+            // A repository whose disk is under the floor waits as a held
+            // folder does: its intents take no slot.
+            held.extend(gate.repos);
+            queue::next_startable(queued, resolved, running, limit, &held)
+        } else {
+            Vec::new()
+        };
+        if limits.spaces_starts() {
+            // One start, then a minute: the oldest ready intent is the one,
+            // whoever asks, and the others count as waiting.
+            now.truncate(1);
+        }
+        let waiting = free.iter().filter(|id| !now.contains(id)).count();
+        Ok(Startable { now, waiting })
+    }
+
+    /// Plain repositories the queue may not start an intent on now. Their
+    /// agents work in the folder itself, so one intent has it at a time: a
+    /// plain repository is held while a turn is in flight in it, or while
+    /// one of its intents is `Sent` and that intent's agent is not closed.
+    /// Resolving the intent or closing its agent frees the folder.
+    pub(crate) async fn held_folders(&self) -> Result<HashSet<RepoId>, IntentError> {
+        let store = &self.inner.store;
+        let plain = store.plain_repo_ids().await?;
+        if plain.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut held: HashSet<RepoId> = plain
+            .iter()
+            .copied()
+            .filter(|&repo| self.inner.agents.folder_busy(repo))
+            .collect();
+        held.extend(store.held_plain_repo_ids().await?);
+        Ok(held)
+    }
+
+    /// Starts the intent's agent now, from `Complete` (writing the `Send`
+    /// version, as `send` does) or `Queued`. An intent already `Sent` is
+    /// returned unchanged, so repeated or concurrent starts make one agent.
+    /// Dependencies, the queue limit, held folders and the limits are not
+    /// checked here: the scheduler and [`Self::send`] decide when to start.
+    /// An intent whose plain folder another agent's turn takes before its
+    /// agent's first message is returned `Queued` (a `Complete` one queued
+    /// as `send` queues it), with no start error.
+    pub async fn start(&self, id: IntentId) -> Result<Intent, IntentError> {
+        let svc = self.clone();
+        self.inner
+            .tasks
+            .run_detached(async move { svc.try_start(id).await })
+            .await
+            .map_err(|e| match e {
+                DetachedError::Service(failure) => failure.error,
+                DetachedError::Panicked | DetachedError::Cancelled => IntentError::Panicked,
+            })
+    }
+
+    /// Runs [`Self::start`] inline (for the queue's scheduler, which already
+    /// runs in its own task and catches panics per pass).
+    pub(crate) async fn try_start(&self, id: IntentId) -> Result<Intent, StartFailure> {
+        let _reservation = self.reserve(id).await;
+        let intent = self.get(id).await?;
+        match intent.state {
+            IntentState::Sent => Ok(intent),
+            IntentState::Complete | IntentState::Queued => self.start_reserved(intent).await,
+            _ => Err(wrong_state_or_phase(&intent, "complete or queued").into()),
+        }
+    }
+
+    /// The start itself; the caller holds the intent's reservation and has
+    /// checked that it is `Complete` or `Queued`. In order: the agent's
+    /// environment, the agent (its branch and worktree), its first message
+    /// (the brief), the limits monitor told of the start (spacing counts
+    /// from it), then the intent saved as `Sent`. On a failure the intent
+    /// keeps its state, with the error in `last_start_error`; an agent
+    /// already made is closed. A failure recorded so is logged here
+    /// ([`IntentError::logged`]), at warn, or at debug when it is the error
+    /// the intent has recorded already: a queued start that fails is tried
+    /// again at every pass, and while another intent waits for a limit that
+    /// is every sample.
+    ///
+    /// A first message refused with `FolderBusy` is no failed start: another
+    /// agent's turn took the plain folder after the decision to start, so the
+    /// folder is held. The agent is closed, and the intent waits `Queued`
+    /// with no start error for the scheduler, which that turn's end wakes.
+    ///
+    /// An open agent already attached to the intent (left by a start that
+    /// stopped between creating it and saving `Sent`, or by a failed start
+    /// whose agent could not be closed) blocks the start until it is closed,
+    /// so an intent never has two agents. Closing it wakes the scheduler.
+    pub(super) async fn start_reserved(&self, mut intent: Intent) -> Result<Intent, StartFailure> {
+        #[cfg(feature = "test-util")]
+        self.run_start_hook(intent.id);
+        let open = self.inner.store.list_agents(false).await?;
+        if let Some(attached) = open.iter().find(|a| a.intent_id == Some(intent.id)) {
+            let message = format!(
+                "agent {} is already attached to this intent; close it to start again",
+                attached.name
+            );
+            if repeats_start_error(&intent, &message) {
+                tracing::debug!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            } else {
+                tracing::warn!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            }
+            self.record_start_error(&mut intent, message.clone()).await;
+            return Err(StartFailure::recorded(IntentError::Invalid(message)));
+        }
+        let agent_id = match self.launch_agent(&intent).await {
+            Ok(id) => id,
+            Err(IntentError::Service(ServiceError::FolderBusy)) => {
+                tracing::debug!(intent_id = %intent.id, "another agent's turn took the folder; the intent waits");
+                if intent.state == IntentState::Complete {
+                    self.save_queued(&mut intent, Utc::now()).await?;
+                    self.kick_scheduler();
+                }
+                return Ok(intent);
+            }
+            Err(e) => {
+                let message = agent_start_error(&e);
+                let logged = e.logged();
+                if repeats_start_error(&intent, &message) {
+                    tracing::debug!(intent_id = %intent.id, "could not start the intent's agent: {logged}");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {logged}");
+                }
+                self.record_start_error(&mut intent, message).await;
+                return Err(StartFailure::recorded(e));
+            }
+        };
+        if let Some(limits) = self.inner.agents.limits() {
+            limits.note_start().await;
+        }
+        let mut sent = intent.clone();
+        sent.state = IntentState::Sent;
+        sent.agent_id = Some(agent_id);
+        sent.sent_at = Some(Utc::now());
+        sent.last_start_error = None;
+        touch(&mut sent);
+        let store = &self.inner.store;
+        let saved = if intent.state == IntentState::Complete {
+            // Sent straight from `Complete`: the Send version goes in with it.
+            store
+                .save_intent_with_version(&sent, &snapshot(&sent, VersionAuthor::Send))
+                .await
+                .map(|_version| ())
+        } else {
+            store.save_intent(&sent).await
+        };
+        if let Err(e) = saved {
+            tracing::error!(intent_id = %intent.id, agent_id = %agent_id, "started an agent but could not save its intent: {e}");
+            self.discard_agent(agent_id).await;
+            self.record_start_error(
+                &mut intent,
+                format!("could not save the intent after starting its agent: {e}"),
+            )
+            .await;
+            return Err(StartFailure::recorded(e.into()));
+        }
+        self.publish_updated(&sent);
+        Ok(sent)
+    }
+
+    /// Creates the intent's agent and sends it the brief. On a repository
+    /// with source control the agent works on `intent/<slug>` (or, if that
+    /// branch or its worktree folder is taken, `intent/<slug>-<6 hex of the
+    /// id>`) from the intent's base branch (else the repository's default
+    /// branch). On a plain repository it works in the folder itself, on no
+    /// branch, and no git runs; an intent there that names a base branch or
+    /// has a feedback origin is `NeedsSourceControl`, before anything is made.
+    /// An agent whose first message is refused is closed again.
+    ///
+    /// The agent's environment is resolved once, after the plain-folder
+    /// check (which runs no git and makes nothing, so a lasting setup error
+    /// is not hidden behind the environment's) and before git runs or
+    /// anything is made: while it does not resolve the start fails with
+    /// `AgentEnvUnresolved`, and the environment resolved is the one the
+    /// first message's turn is given.
+    pub(super) async fn launch_agent(&self, intent: &Intent) -> Result<AgentId, IntentError> {
+        let repo = self
+            .inner
+            .store
+            .get_repo(intent.repo_id)
+            .await?
+            .ok_or(IntentError::RepoNotFound)?;
+        let in_place = repo.is_plain();
+        if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
+            return Err(IntentError::NeedsSourceControl);
+        }
+        // The intent's program, else the runtime's default one. Asked before
+        // the environment resolves and before git runs, so a program that
+        // cannot run makes nothing. With no program status connected nothing
+        // is refused.
+        let program = match intent.program {
+            Some(program) => program,
+            None => self.inner.store.agent_defaults().await?.program,
+        };
+        if let Some(programs) = self.inner.agents.programs() {
+            if let Err(unusable) = programs.runnable(program).await {
+                return Err(IntentError::ProgramUnavailable(unusable.for_start()));
+            }
+        }
+        let env = self.inner.agents.agent_env(program).await?;
+        let base = if in_place {
+            None
+        } else {
+            self.checked_base_branch(intent, &repo).await?
+        };
+        let brief = brief::compose(intent, &self.dep_summaries(intent).await?, in_place);
+        let agents = &self.inner.agents;
+        let options = |branch: Option<String>| CreateAgentOptions {
+            branch,
+            intent_id: Some(intent.id),
+            system_prompt_append: Some(brief.system_append.clone()),
+            base: base.clone(),
+            program,
+        };
+        let created = if in_place {
+            agents.create_agent_with(repo.id, options(None)).await
+        } else {
+            let branch = git::branch_name_for_intent(&intent.slug);
+            match agents
+                .create_agent_with(repo.id, options(Some(branch.clone())))
+                .await
+            {
+                Err(ServiceError::Git(GitError::BranchExists(_) | GitError::WorktreeExists(_))) => {
+                    let hex = intent.id.0.simple().to_string();
+                    let suffixed = format!("{branch}-{}", &hex[..BRANCH_SUFFIX_HEX]);
+                    agents
+                        .create_agent_with(repo.id, options(Some(suffixed)))
+                        .await
+                }
+                other => other,
+            }
+        };
+        let agent = match created {
+            Ok(agent) => agent,
+            // What git said of a branch the user's repository holds is never
+            // kept: the start error is a fixed sentence, the log a code.
+            Err(ServiceError::Git(_)) if base.is_some() => {
+                let e = IntentError::BaseBranchFailed;
+                if repeats_start_error(intent, &agent_start_error(&e)) {
+                    tracing::debug!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Err(e) = agents
+            .send_message_with(agent.id, brief.first_message, env)
+            .await
+        {
+            self.discard_agent(agent.id).await;
+            return Err(e.into());
+        }
+        Ok(agent.id)
+    }
+
+    /// The intent's base branch, once it is known to be a valid branch name
+    /// that exists locally; `None` when the intent has none. Checked before
+    /// anything is made, and never replaced by the default branch: a name
+    /// that is not valid, or a branch that is gone, is `Invalid` with a fixed
+    /// sentence. Nothing is fetched, and nothing git prints is kept.
+    pub(super) async fn checked_base_branch(
+        &self,
+        intent: &Intent,
+        repo: &Repo,
+    ) -> Result<Option<String>, IntentError> {
+        let Some(name) = &intent.base_branch else {
+            return Ok(None);
+        };
+        let git_error = |e: GitError| IntentError::from(ServiceError::Git(e));
+        if !git::is_valid_branch_name(&repo.path, name)
+            .await
+            .map_err(git_error)?
+        {
+            return Err(IntentError::Invalid(BASE_BRANCH_INVALID.into()));
+        }
+        if !git::branch_exists(&repo.path, name)
+            .await
+            .map_err(git_error)?
+        {
+            return Err(IntentError::Invalid(format!(
+                "the base branch {name} no longer exists, so the intent cannot start from it"
+            )));
+        }
+        Ok(Some(name.clone()))
+    }
+
+    /// Title, slug and current behavior of each accepted dependency's target.
+    pub(super) async fn dep_summaries(
+        &self,
+        intent: &Intent,
+    ) -> Result<Vec<DepSummary>, StoreError> {
+        let mut deps = Vec::new();
+        let targets = intent
+            .content
+            .depends_on
+            .iter()
+            .filter(|d| d.status == ItemStatus::Accepted)
+            .filter_map(|d| d.intent_ref);
+        for target in targets {
+            if let Some(t) = self.inner.store.get_intent(target).await? {
+                deps.push(DepSummary {
+                    from_record: t.record_origin().is_some(),
+                    slug: t.slug,
+                    title: t.content.title,
+                    current_behavior: t.content.current_behavior,
+                });
+            }
+        }
+        Ok(deps)
+    }
+
+    /// Closes the agent of a failed start (its worktree is kept, as for any
+    /// closed agent). An agent whose turn already runs cannot be closed
+    /// yet; it is closed in the background as soon as that turn ends.
+    pub(super) async fn discard_agent(&self, id: AgentId) {
+        // Subscribed before the close, so the end of the turn cannot be missed.
+        let live = self.inner.bus.subscribe(None).map(|s| s.live);
+        match self.inner.agents.close_agent(id).await {
+            Ok(()) => {}
+            Err(ServiceError::TurnInProgress) => match live {
+                Ok(live) => {
+                    tracing::warn!(agent_id = %id, "the agent of a failed start is busy; closing it when its turn ends");
+                    let cancel = self.inner.tasks.child_token();
+                    self.inner.tasks.spawn(close_after_turn(
+                        self.inner.agents.clone(),
+                        id,
+                        live,
+                        cancel,
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
+                }
+            },
+            Err(e) => {
+                let logged = e.logged();
+                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
+            }
+        }
+    }
+
+    /// Saves `message` as the intent's `last_start_error`, leaving its state.
+    /// The same error again (a queued start retried on every pass) is not
+    /// written or published again.
+    pub(super) async fn record_start_error(&self, intent: &mut Intent, message: String) {
+        if repeats_start_error(intent, &message) {
+            return;
+        }
+        intent.last_start_error = Some(message);
+        touch(intent);
+        match self.inner.store.save_intent(intent).await {
+            Ok(()) => self.publish_updated(intent),
+            Err(e) => {
+                tracing::error!(intent_id = %intent.id, "could not record a start failure: {e}");
+            }
+        }
+    }
+}
+
+/// Closes an agent whose turn is running once that turn ends. `live` must
+/// have been subscribed before the refused close, so the end of the turn
+/// cannot be missed; without an event it tries again every [`CLOSE_RETRY`].
+pub(super) async fn close_after_turn(
+    agents: AgentService,
+    id: AgentId,
+    mut live: broadcast::Receiver<Event>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let turn_over = async {
+            loop {
+                match live.recv().await {
+                    Ok(Event {
+                        kind: EventKind::AgentUpdated(a),
+                        ..
+                    }) if a.id == id
+                        && !matches!(a.state, AgentState::Working | AgentState::Quiet) =>
+                    {
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => return,
+                    // The bus is gone: fall back to the periodic retry.
+                    Err(RecvError::Closed) => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = tokio::time::timeout(CLOSE_RETRY, turn_over) => {}
+        }
+        match agents.close_agent(id).await {
+            Ok(()) => {
+                tracing::info!(agent_id = %id, "closed the agent of a failed start");
+                return;
+            }
+            Err(ServiceError::TurnInProgress) => {}
+            Err(e) => {
+                let logged = e.logged();
+                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
+                return;
+            }
+        }
+    }
+}
+
+/// A start that failed, as [`IntentService::try_start`] answers it.
+pub(crate) struct StartFailure {
+    pub(crate) error: IntentError,
+    /// The start saved the error as the intent's `last_start_error` and
+    /// logged it itself.
+    pub(crate) recorded: bool,
+}
+
+impl StartFailure {
+    fn recorded(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: true,
+        }
+    }
+}
+
+impl From<IntentError> for StartFailure {
+    fn from(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: false,
+        }
+    }
+}
+
+impl From<StoreError> for StartFailure {
+    fn from(e: StoreError) -> Self {
+        IntentError::from(e).into()
+    }
+}
+
+/// The start error saved when an intent's agent could not be started.
+pub(super) fn agent_start_error(e: &IntentError) -> String {
+    format!("could not start the agent: {e}")
+}
+
+/// Whether `message` is the start error `intent` has recorded already.
+pub(super) fn repeats_start_error(intent: &Intent, message: &str) -> bool {
+    intent.last_start_error.as_deref() == Some(message)
+}
+
+/// `InvalidState` for an intent outside `expected_phase`: names the phase
+/// for a draft, the state otherwise (phases only matter in Draft).
+pub(super) fn wrong_state_or_phase(intent: &Intent, expected_phase: &'static str) -> IntentError {
+    let draft = intent.state == IntentState::Draft;
+    IntentError::InvalidState {
+        expected: expected_phase,
+        actual: intent.state,
+        phase: draft.then(|| intent.phase.clone()),
+    }
+}
+
+/// `Queued`, or `in the polishing phase (pass 2)` for a draft in a phase.
+pub(super) fn state_text(actual: &IntentState, phase: &Option<Phase>) -> String {
+    match phase {
+        None => format!("{actual:?}"),
+        Some(Phase::Polishing { pass }) => format!("in the polishing phase (pass {pass})"),
+        Some(Phase::Questions) => "in the questions phase".into(),
+        Some(Phase::Review) => "in the review phase".into(),
+        Some(Phase::Failed { pass, .. }) => format!("in the failed phase (pass {pass})"),
+    }
+}

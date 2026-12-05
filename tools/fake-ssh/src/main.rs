@@ -29,10 +29,10 @@
 //!   machine's folder of that name, `'<FAKE_SSH_DIR>/fixed-0'` or
 //!   `'…/fixed-1'` ([`FIXED_DIRS`]: the two folders the daemon's finder
 //!   searches, which the tools' check is given as its arguments, so no
-//!   test searches this computer's own), runs as `/bin/sh -c <command>`
-//!   in the folder
+//!   test searches this computer's own), runs as `<shell> -c <command>`
+//!   (from the file `shell`, default `/bin/sh`) in the folder
 //!   the file `home` names, with the environment cleared, then `HOME` (that
-//!   folder), `SHELL` (the file `shell`, default `/bin/sh`), `PATH` (the
+//!   folder), `SHELL` (that `shell`), `PATH` (the
 //!   file `path`, default `/usr/bin:/bin`) and `LC_ALL=C`: nothing of this
 //!   machine's environment reaches it. Stdin, stdout and stderr pass through (a copy's
 //!   stream reaches the command as it was written), and the call's exit
@@ -46,13 +46,15 @@
 //! loses or gains something:
 //!
 //! - every call has `--` before the destination;
-//! - every call but `-G` has `-o BatchMode=yes`;
-//! - an `-o` is one of [`KNOWN_OPTIONS`], exactly;
-//! - a forward has each of [`FORWARD_ONLY`], and no other call has one;
-//! - a forward has both of [`OWN_CONNECTION`]; a command has both (a
-//!   connection of its own) or neither, never one alone; `-G` has neither;
-//! - a command has each of [`COMMAND_ONLY`], and no other call has one;
-//! - a command may have [`COMMAND_MAY`] (the copy's), and no other call has it;
+//! - every call but `-G` has every option in [`BASE_OPTION_VALUES`]
+//!   (including `BatchMode=yes`, `ControlMaster=no`, `ControlPersist=no`);
+//! - an `-o` is one of [`ALL_KNOWN_OPTIONS`], exactly;
+//! - a forward has each of [`FORWARD_ONLY_VALUES`] and [`OWN_CONNECTION_VALUES`],
+//!   and no other call has `FORWARD_ONLY_VALUES`;
+//! - a command may have [`OWN_CONNECTION_VALUES`] (`ControlPath=none` for an
+//!   isolated connection) and [`COMMAND_MAY_VALUES`] (`Compression=yes`);
+//! - a command has each of [`COMMAND_ONLY_VALUES`], and no other call has one;
+//! - `-G` has no `-o` options at all;
 //! - any other option is refused.
 //!
 //! A hanging call and a forward also end by themselves once the process that
@@ -67,6 +69,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
+
+use smithagents_ssh_options::{
+    ALL_KNOWN_OPTIONS, BASE_OPTION_VALUES, COMMAND_MAY_VALUES, COMMAND_ONLY_VALUES,
+    FORWARD_ONLY_VALUES, OWN_CONNECTION_VALUES,
+};
 
 /// What a call asks for, once its options are read.
 #[derive(Debug, PartialEq, Eq)]
@@ -133,39 +140,6 @@ fn fake_ssh() -> Result<ExitCode, String> {
     }
 }
 
-/// The `-o` options a call may have, each exactly as the runner passes it.
-const KNOWN_OPTIONS: [&str; 10] = [
-    "BatchMode=yes",
-    "ConnectTimeout=10",
-    "ServerAliveInterval=15",
-    "ServerAliveCountMax=3",
-    "ExitOnForwardFailure=yes",
-    "StreamLocalBindMask=0177",
-    "ControlMaster=no",
-    "ControlPath=none",
-    "ClearAllForwardings=yes",
-    "Compression=yes",
-];
-
-/// Of [`KNOWN_OPTIONS`], those a command may have and no other call has: the
-/// copy compresses the stream it sends.
-const COMMAND_MAY: [&str; 1] = ["Compression=yes"];
-
-/// Of [`KNOWN_OPTIONS`], those a command must have and no other call has:
-/// a command sets up none of the owner's forwardings, and a forward must
-/// not clear its own `-L`.
-const COMMAND_ONLY: [&str; 1] = ["ClearAllForwardings=yes"];
-
-/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has.
-const FORWARD_ONLY: [&str; 2] = ["ExitOnForwardFailure=yes", "StreamLocalBindMask=0177"];
-
-/// Of [`KNOWN_OPTIONS`], a connection of its own, never the owner's shared
-/// one: a forward must have both; a command has both (the check of a
-/// connection of its own, as the forward signs in) or neither (it keeps the
-/// owner's multiplexing), never one alone; `-G` makes no connection and has
-/// neither.
-const OWN_CONNECTION: [&str; 2] = ["ControlMaster=no", "ControlPath=none"];
-
 /// Reads a call's options, as `ssh` would for the ones it knows, and checks
 /// them as the module's documentation says.
 fn read_call(args: &[String]) -> Result<Call, String> {
@@ -182,10 +156,10 @@ fn read_call(args: &[String]) -> Result<Call, String> {
             "-G" => config = true,
             "-o" => {
                 let option = value(&mut words, "-o")?;
-                if !KNOWN_OPTIONS.contains(&option) {
+                if !ALL_KNOWN_OPTIONS.contains(&option) {
                     return Err(format!(
                         "-o {option} is not one of {}",
-                        KNOWN_OPTIONS.join(", ")
+                        ALL_KNOWN_OPTIONS.join(", ")
                     ));
                 }
                 options.push(option);
@@ -216,41 +190,28 @@ fn read_call(args: &[String]) -> Result<Call, String> {
     } else {
         Ask::Run(command)
     };
-    if ask != Ask::Config && !options.contains(&"BatchMode=yes") {
-        return Err("a call without -o BatchMode=yes".into());
+    if ask == Ask::Config {
+        if let Some(first) = options.first() {
+            return Err(format!("-o {first} on ssh -G, which makes no connection"));
+        }
+    } else if let Some(missing) = BASE_OPTION_VALUES.iter().find(|o| !options.contains(o)) {
+        return Err(format!("a call without -o {missing}"));
     }
     if matches!(ask, Ask::Forward { .. }) {
-        let required = FORWARD_ONLY.iter().chain(&OWN_CONNECTION);
+        let required = FORWARD_ONLY_VALUES.iter().chain(&OWN_CONNECTION_VALUES);
         if let Some(missing) = required.into_iter().find(|o| !options.contains(o)) {
             return Err(format!("a forward without -o {missing}"));
         }
-    } else if let Some(extra) = options.iter().find(|o| FORWARD_ONLY.contains(o)) {
+    } else if let Some(extra) = options.iter().find(|o| FORWARD_ONLY_VALUES.contains(o)) {
         return Err(format!("-o {extra} on a call that is not a forward"));
     }
-    let own: Vec<&str> = OWN_CONNECTION
-        .into_iter()
-        .filter(|o| options.contains(o))
-        .collect();
-    match (&ask, own.as_slice()) {
-        // (Two at most: each of OWN_CONNECTION is there or not.)
-        (Ask::Forward { .. }, _) | (Ask::Run(_), [] | [_, _, ..]) | (Ask::Config, []) => {}
-        (Ask::Run(_), [alone]) => {
-            let other = OWN_CONNECTION.into_iter().find(|o| o != alone).unwrap();
-            return Err(format!(
-                "-o {alone} without -o {other}: a connection of its own needs both"
-            ));
-        }
-        (Ask::Config, [first, ..]) => {
-            return Err(format!("-o {first} on ssh -G, which makes no connection"));
-        }
-    }
     if matches!(ask, Ask::Run(_)) {
-        if let Some(missing) = COMMAND_ONLY.iter().find(|o| !options.contains(o)) {
+        if let Some(missing) = COMMAND_ONLY_VALUES.iter().find(|o| !options.contains(o)) {
             return Err(format!("a command without -o {missing}"));
         }
     } else if let Some(extra) = options
         .iter()
-        .find(|o| COMMAND_ONLY.contains(o) || COMMAND_MAY.contains(o))
+        .find(|o| COMMAND_ONLY_VALUES.contains(o) || COMMAND_MAY_VALUES.contains(o))
     {
         return Err(format!("-o {extra} on a call that is not a command"));
     }
@@ -524,7 +485,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
     let home = read("home")?.ok_or("there is no file home in FAKE_SSH_DIR")?;
     let shell = read("shell")?.unwrap_or_else(|| "/bin/sh".to_owned());
     let path = read("path")?.unwrap_or_else(|| "/usr/bin:/bin".to_owned());
-    let status = Command::new("/bin/sh")
+    let status = Command::new(&shell)
         .arg("-c")
         .arg(command)
         .current_dir(&home)
@@ -534,7 +495,7 @@ fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
         .env("PATH", &path)
         .env("LC_ALL", "C")
         .status()
-        .map_err(|e| format!("cannot run /bin/sh in {home}: {e}"))?;
+        .map_err(|e| format!("cannot run {shell} in {home}: {e}"))?;
     // A command ended by a signal: ssh then exits 255.
     let code = status.code().and_then(|code| u8::try_from(code).ok());
     Ok(ExitCode::from(code.unwrap_or(255)))
@@ -561,17 +522,7 @@ mod tests {
     use super::*;
 
     /// The options of every call but `-G`, as the runner passes them.
-    const CALL: [&str; 9] = [
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ];
+    const CALL: [&str; 13] = smithagents_ssh_options::OPTIONS;
 
     /// [`CALL`], then `rest`.
     fn call(rest: &[&'static str]) -> Vec<&'static str> {
@@ -588,17 +539,7 @@ mod tests {
     }
 
     /// What a forward adds to [`CALL`] before its `-L`.
-    const FORWARD: [&str; 9] = [
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "StreamLocalBindMask=0177",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-    ];
+    const FORWARD: [&str; 7] = smithagents_ssh_options::FORWARD_OPTIONS;
 
     /// [`CALL`] with a forward's options, `-L spec`, `--` and a destination.
     fn forward_call(spec: &'static str) -> Vec<&'static str> {
@@ -704,7 +645,7 @@ mod tests {
     #[test]
     fn a_forward_never_rides_a_shared_connection() {
         // Each option of a forward's own is required.
-        for left_out in [2, 4, 6, 8] {
+        for left_out in [2, 4, 6] {
             let mut words = CALL.to_vec();
             for (at, word) in FORWARD.iter().enumerate() {
                 if at != left_out && at != left_out - 1 {
@@ -720,19 +661,30 @@ mod tests {
             let err = read(&words).unwrap_err();
             assert!(err.contains(FORWARD[left_out]), "{err}");
         }
-        // A command has neither of a connection of its own's alone (see
-        // a_command_rides_its_own_connection_whole_or_not_at_all), nor a
-        // forward's own.
-        for option in [
-            "ControlMaster=no",
-            "ControlPath=none",
-            "StreamLocalBindMask=0177",
-        ] {
-            let mut words = call(&["-o", option]);
-            words.extend(["--", "dev@build.example", "true"]);
-            let err = read(&words).unwrap_err();
-            assert!(err.contains(option), "{err}");
+        // ControlMaster=no and ControlPersist=no are required on every non-G call.
+        for required in ["BatchMode=yes", "ControlMaster=no", "ControlPersist=no"] {
+            let mut stripped = vec!["-T"];
+            for pair in CALL[1..].as_chunks::<2>().0 {
+                if pair[1] != required {
+                    stripped.extend(pair);
+                }
+            }
+            stripped.extend([
+                "-o",
+                "ClearAllForwardings=yes",
+                "--",
+                "dev@build.example",
+                "true",
+            ]);
+            let err = read(&stripped).unwrap_err();
+            assert!(err.contains(required), "{err}");
         }
+        // A normal command does not set forward options.
+        let option = "StreamLocalBindMask=0177";
+        let mut words = call(&["-o", option]);
+        words.extend(["--", "dev@build.example", "true"]);
+        let err = read(&words).unwrap_err();
+        assert!(err.contains(option), "{err}");
     }
 
     #[test]
@@ -858,31 +810,54 @@ mod tests {
         assert!(err.contains("Compression=yes"), "{err}");
     }
 
-    /// The check of a connection of its own runs a command as the forward
-    /// signs in: with both of a connection of its own's options, never one
-    /// alone; `-G` makes no connection and has neither.
+    /// The check of a connection of its own adds `-o ControlPath=none` to a
+    /// command (`ControlMaster=no` and `ControlPersist=no` are already on
+    /// every call); `-G` makes no connection and has none of them.
     #[test]
-    fn a_command_rides_its_own_connection_whole_or_not_at_all() {
+    fn a_command_rides_its_own_connection_or_shares_a_configured_one() {
         let own = |options: &[&'static str]| {
             let mut words = command_call(options);
             words.extend(["--", "dev@build.example", "true"]);
             read(&words)
         };
-        let both = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
-        assert_eq!(own(&both).unwrap(), run_on("dev@build.example", "true"));
+        assert_eq!(
+            own(&["-o", "ControlPath=none"]).unwrap(),
+            run_on("dev@build.example", "true")
+        );
         assert_eq!(own(&[]).unwrap(), run_on("dev@build.example", "true"));
-        for (alone, missing) in [
-            ("ControlMaster=no", "ControlPath=none"),
-            ("ControlPath=none", "ControlMaster=no"),
-        ] {
-            let err = own(&["-o", alone]).unwrap_err();
-            assert!(err.contains(alone) && err.contains(missing), "{err}");
-        }
         let mut config = vec!["-G"];
-        config.extend(both);
+        config.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
         config.extend(["--", "dev@build.example"]);
         let err = read(&config).unwrap_err();
         assert!(err.contains("ControlMaster=no"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_executes_the_configured_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = std::process::id();
+        let dir = std::env::temp_dir().join(format!("fake-ssh-shell-test-{nonce}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("remote-home");
+        fs::create_dir_all(&home).unwrap();
+        let marker = dir.join("shell-ran");
+        let custom_shell = dir.join("custom-shell");
+        fs::write(
+            &custom_shell,
+            format!("#!/bin/sh\nprintf '%s' \"$*\" > {}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&custom_shell, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("home"), home.to_str().unwrap()).unwrap();
+        fs::write(dir.join("shell"), custom_shell.to_str().unwrap()).unwrap();
+
+        let code = run(&dir, "echo hi").unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "-c echo hi");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

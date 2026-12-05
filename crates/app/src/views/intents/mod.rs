@@ -80,14 +80,13 @@ use crate::intent_vm::{
     header_editable, idea_action_error_text, intent_error_text, IntentFilterChoice, SectionKind,
 };
 use crate::link::{IntentAnswer, IntentCommands, LinkError};
-use crate::model::Connection;
 use crate::shell::INTENTS_PANEL;
-use crate::shell_state::{RightView, ShellState};
+use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
 use crate::theme_adapter::{
     agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
-use crate::views::answered;
+use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::rail::RailEntry;
 
 /// Key context of the pane, for its key bindings.
@@ -164,7 +163,7 @@ pub enum Busy {
 }
 
 pub struct IntentsPane {
-    state: Entity<ShellState>,
+    services: ShellServices,
     focus: FocusHandle,
     screen: Screen,
     /// The detail's intent was in the model since the detail opened: if it
@@ -178,14 +177,8 @@ pub struct IntentsPane {
     /// which the daemon also records as the intent's start error. The detail
     /// then leaves the error line out ([`IntentsPane::error_line_repeats_start_error`]).
     send_refusal: Option<(String, String)>,
-    /// The command in flight, and its task; dropping the task gives it up.
-    busy: Option<Busy>,
-    command: Option<Task<()>>,
-    /// The screen the command in flight was sent from: only there does its
-    /// failure show.
-    command_screen: Option<Screen>,
-    /// The connection as last seen, to notice it dropping.
-    connection: Connection,
+    /// The command in flight, and the screen it was sent from.
+    command_slot: CommandSlot<(Busy, Option<Screen>)>,
     /// One focus handle per card drawn, so each card is a tab stop.
     card_focus: HashMap<IntentId, FocusHandle>,
     /// The list's scroll position.
@@ -225,15 +218,32 @@ pub struct IntentsPane {
 }
 
 impl IntentsPane {
-    pub fn new(state: Entity<ShellState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: ShellServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let text_box = create::new_text_box(window, cx);
         let title_input = detail::new_title_input(window, cx);
         let item_input = sections::new_item_input(window, cx);
         let subscriptions = vec![
-            cx.observe_in(&state, window, |this, _, window, cx| {
-                this.on_state_changed(window, cx)
+            cx.observe_in(&services.intents, window, |this, _, window, cx| {
+                this.on_intents_changed(window, cx);
             }),
+            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &services.connection,
+                |this, _, event: &ConnectionEvent, cx| {
+                    if matches!(event, ConnectionEvent::Dropped) {
+                        tracing::warn!(
+                            busy = ?this.busy(),
+                            "the connection dropped while an intent command waited"
+                        );
+                        this.command_slot.give_up();
+                        cx.notify();
+                    }
+                },
+            ),
             // The kind rows follow whether the text is blank.
             cx.subscribe_in(&text_box, window, |_, _, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
@@ -268,17 +278,14 @@ impl IntentsPane {
             }),
         ];
         Self {
-            connection: state.read(cx).model().connection(),
-            state,
+            services,
             focus,
             screen: Screen::List,
             detail_seen: false,
             filter: IntentFilterChoice::default(),
             error: None,
             send_refusal: None,
-            busy: None,
-            command: None,
-            command_screen: None,
+            command_slot: CommandSlot::new(),
             card_focus: HashMap::new(),
             scroll: ScrollHandle::new(),
             text_box,
@@ -310,7 +317,7 @@ impl IntentsPane {
 
     /// The command in flight, if any.
     pub fn busy(&self) -> Option<Busy> {
-        self.busy
+        self.command_slot.key().map(|(key, _)| *key)
     }
 
     /// Shows `screen` and clears the error line. The create screen's text box
@@ -330,7 +337,7 @@ impl IntentsPane {
         self.editing_title = None;
         self.item_edit = None;
         self.detail_seen = match screen {
-            Screen::Detail(id) => self.state.read(cx).model().intent(id).is_some(),
+            Screen::Detail(id) => self.services.intents.read(cx).intent(id).is_some(),
             Screen::List | Screen::Create => false,
         };
         if screen != previous && matches!(screen, Screen::Detail(_)) {
@@ -369,51 +376,50 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(busy) = self.busy {
+        if let Some(busy) = self.busy() {
             tracing::debug!(?key, ?busy, "an intent command is already in flight");
             return;
         }
         tracing::debug!(?key, "sending an intent command");
         self.error = None;
         self.send_refusal = None;
-        self.busy = Some(key);
-        self.command_screen = Some(self.screen);
         let timeout = match key {
             Busy::PullRequest | Busy::Implementation => SUBMIT_TIMEOUT,
-            _ => self.state.read(cx).command_timeout(),
+            _ => self.services.connection.read(cx).command_timeout(),
         };
-        let timer = cx.background_executor().timer(timeout);
-        self.command = Some(cx.spawn_in(window, async move |this, cx| {
-            let answer = answered(command, timer).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish(key, answer, done, window, cx)
-            });
-        }));
-        cx.notify();
+        let sent_from = Some(self.screen);
+        self.command_slot.spawn_in(
+            |this| &mut this.command_slot,
+            (key, sent_from),
+            timeout,
+            command,
+            window,
+            cx,
+            move |this, (key, sent_from), outcome, window, cx| {
+                this.finish(key, sent_from, outcome, done, window, cx);
+            },
+        );
     }
 
-    /// `answer` is `None` when the daemon did not answer in time.
     fn finish(
         &mut self,
         key: Busy,
-        answer: Option<Result<Intent, LinkError>>,
+        sent_from: Option<Screen>,
+        outcome: CommandOutcome<Intent>,
         done: impl FnOnce(&mut Self, Intent, &mut Window, &mut Context<Self>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy = None;
-        self.command = None;
-        let sent_from = self.command_screen.take();
-        match answer {
-            None => {
+        match outcome {
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!(?key, "the daemon did not answer an intent command in time");
                 self.show_failure(sent_from, DAEMON_SILENT_TEXT.to_owned());
             }
-            Some(Ok(intent)) => {
+            CommandOutcome::Answered(intent) => {
                 tracing::debug!(?key, intent = %intent.id, "intent command answered");
                 done(self, intent, window, cx);
             }
-            Some(Err(e)) => {
+            CommandOutcome::Error(e) => {
                 // Never `{e}`: the daemon's message can name a variable.
                 tracing::warn!(?key, "intent command failed: {}", e.logged());
                 let text = match key {
@@ -441,11 +447,17 @@ impl IntentsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(busy) = self.busy {
+        if let Some(busy) = self.busy() {
             tracing::debug!(?key, ?busy, "an intent command is already in flight");
             return;
         }
-        let Some(command) = self.state.read(cx).intent_commands().map(make) else {
+        let Some(command) = self
+            .services
+            .connection
+            .read(cx)
+            .intent_commands()
+            .map(make)
+        else {
             self.error = Some(NOT_CONNECTED_TEXT.to_owned());
             cx.notify();
             return;
@@ -468,28 +480,17 @@ impl IntentsPane {
         }
     }
 
-    /// Stops waiting for the command in flight and says so (on the screen
-    /// that sent it). The daemon may still finish it; its change then
-    /// arrives through the events.
-    fn give_up_command(&mut self) {
-        tracing::warn!(busy = ?self.busy, "the connection dropped while an intent command waited");
-        self.command = None;
-        self.busy = None;
-        let sent_from = self.command_screen.take();
-        self.show_failure(sent_from, DAEMON_SILENT_TEXT.to_owned());
-    }
-
-    fn on_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (connection, detail_present, title_editable) = {
-            let model = self.state.read(cx).model();
+    fn on_intents_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (detail_present, title_editable) = {
+            let intents = self.services.intents.read(cx);
             let present = match self.screen {
-                Screen::Detail(id) => Some(model.intent(id).is_some()),
+                Screen::Detail(id) => Some(intents.intent(id).is_some()),
                 Screen::List | Screen::Create => None,
             };
             let editable = self
                 .editing_title
-                .map(|id| model.intent(id).is_some_and(header_editable));
-            (model.connection(), present, editable)
+                .map(|id| intents.intent(id).is_some_and(header_editable));
+            (present, editable)
         };
         // The intent is being polished, or was sent, while its title input
         // was open: the input goes, and a keyboard user stays in the pane.
@@ -501,13 +502,6 @@ impl IntentsPane {
         }
         // Likewise the item input, once its item cannot be reviewed.
         self.close_stale_item_edit(window, cx);
-        let dropped =
-            self.connection == Connection::Connected && connection != Connection::Connected;
-        self.connection = connection;
-        // The answer may never come.
-        if dropped && self.busy.is_some() {
-            self.give_up_command();
-        }
         match detail_present {
             Some(true) => self.detail_seen = true,
             Some(false) if self.detail_seen => {
@@ -517,7 +511,7 @@ impl IntentsPane {
             _ => {}
         }
         // The dock draws the pane from a cache: the model and the theme reach
-        // it through the state.
+        // it through narrow state entities.
         cx.notify();
     }
 
@@ -560,7 +554,7 @@ impl BasePanel for IntentsPane {
     /// Drawn only while the rail has Intents selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Intents)
+        self.services.chrome.read(cx).right_view(cx) == RightView::Entry(RailEntry::Intents)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.
@@ -606,7 +600,7 @@ impl Focusable for IntentsPane {
 
 impl Render for IntentsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paint = Paint::new(self.state.read(cx), cx);
+        let paint = Paint::new(self.services.appearance.read(cx).shared_native_theme(), cx);
         let content = match self.screen {
             Screen::List => self.list_screen(&paint, cx).into_any_element(),
             Screen::Create => self.create_screen(&paint, cx).into_any_element(),
@@ -642,8 +636,7 @@ pub(crate) struct Paint {
 }
 
 impl Paint {
-    fn new(state: &ShellState, cx: &App) -> Self {
-        let native = state.shared_native_theme();
+    fn new(native: Option<Rc<NativeTheme>>, cx: &App) -> Self {
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let token = |name: &str| token_paint(native.as_deref(), name, cx);
         Self {

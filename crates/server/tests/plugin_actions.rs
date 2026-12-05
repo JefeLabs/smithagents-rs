@@ -45,21 +45,23 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
-    Item, LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpRequest, HttpResponse, Item,
+    LogLevel, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::{router, ApiError, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
-    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
+    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginBackend, PluginManager, WallClock,
 };
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{PlanToSend, PluginConfig, RunRecord, Store};
+use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection;
 use tempfile::TempDir;
@@ -333,17 +335,12 @@ impl Counting {
             .as_ref()
             .map(|t| t.id.clone())
             .unwrap_or_default();
-        let one_post = |summary: String, details: Vec<String>, url: String| ActionPlan {
-            summary,
-            details,
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url,
-                headers: Vec::new(),
-                body: Some(b"n".to_vec()),
-                auth: None,
-            }],
-            source_version: None,
+        let one_post = |summary: String, details: Vec<String>, url: String| {
+            ActionPlan::new(
+                summary,
+                vec![HttpRequest::post(url).with_body(Some(b"n".to_vec()))],
+            )
+            .with_details(details)
         };
         match req.action.as_str() {
             "ordered" => {
@@ -397,24 +394,23 @@ impl Counting {
             "long-refusal" => Err(PluginError::Refused {
                 message: long_text(),
             }),
-            "long-denial" => Ok(ActionPlan {
-                summary: "Send a header no service takes".into(),
-                details: Vec::new(),
-                requests: vec![HttpRequest {
-                    method: HttpMethod::Post,
-                    url: req.settings["url"].as_str().unwrap_or_default().into(),
-                    headers: vec![("X bad ".repeat(4096 / 6), "v".into())],
-                    body: None,
-                    auth: None,
-                }],
-                source_version: None,
-            }),
+            "long-denial" => Ok(ActionPlan::new(
+                "Send a header no service takes",
+                vec![
+                    HttpRequest::post(req.settings["url"].as_str().unwrap_or_default())
+                        .with_headers(vec![("X bad ".repeat(4096 / 6), "v".into())]),
+                ],
+            )),
             _ => Fixture.plan_action(host, req),
         }
     }
 }
 
 impl Plugin for Counting {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         self.synced.lock().unwrap().push(req.resource.clone());
@@ -424,20 +420,7 @@ impl Plugin for Counting {
             });
         }
         if req.resource == "notes" {
-            return Ok(SyncPage {
-                upserts: vec![Item {
-                    id: "note-1".into(),
-                    title: "t".repeat(300),
-                    url: None,
-                    updated_at: None,
-                    version: None,
-                    fields: json!({}),
-                }],
-                deletes: Vec::new(),
-                next_cursor: None,
-                done: true,
-                snapshot_complete: false,
-            });
+            return Ok(SyncPage::new(vec![Item::new("note-1", "t".repeat(300))]).with_done(true));
         }
         Fixture.sync(host, req)
     }
@@ -476,35 +459,25 @@ impl Plugin for Counting {
                 if last.is_some_and(|r| r.status >= 400) {
                     Err(PluginError::Refused { message })
                 } else {
-                    Ok(ActionOutcome {
-                        message,
-                        url: None,
-                        sync: Vec::new(),
-                    })
+                    Ok(ActionOutcome::new(message))
                 }
             }
             "slow-complete" => {
                 std::thread::sleep(Duration::from_millis(1000));
-                Ok(ActionOutcome {
-                    message: "late".into(),
-                    url: None,
-                    sync: Vec::new(),
-                })
+                Ok(ActionOutcome::new("late"))
             }
             // Its text is the kinds to sync, by commas, or the outcome's
             // address.
             "sync-note" | "linked-note" => {
                 let text = req.inputs["text"].as_str().unwrap_or_default();
                 let linked = req.action == "linked-note";
-                Ok(ActionOutcome {
-                    message: "noted".into(),
-                    url: linked.then(|| text.to_owned()),
-                    sync: if linked {
+                Ok(ActionOutcome::new("noted")
+                    .with_url(linked.then(|| text.to_owned()))
+                    .with_sync(if linked {
                         Vec::new()
                     } else {
                         text.split(',').map(str::to_owned).collect()
-                    },
-                })
+                    }))
             }
             // What the service echoed, from the body or the `x-echo` header
             // of the last answer, logged and put where `into` says.
@@ -518,11 +491,7 @@ impl Plugin for Counting {
                 let said = format!("said {echoed}");
                 host.log(LogLevel::Info, &said);
                 let outcome = |message: String, url: Option<String>| {
-                    Ok(ActionOutcome {
-                        message,
-                        url,
-                        sync: Vec::new(),
-                    })
+                    Ok(ActionOutcome::new(message).with_url(url))
                 };
                 match into.as_str() {
                     "url" => outcome(
@@ -913,7 +882,7 @@ async fn start(store: &Store, bus: &EventBus, setup: &Setup) -> PluginManager {
             LoadedPlugin {
                 manifest: manifest(id),
                 origin: Origin::Builtin,
-                runtime: Ok(runtime),
+                backend: Ok(PluginBackend::Code(runtime)),
                 icons: Vec::new(),
                 notes: Vec::new(),
             }
@@ -1681,7 +1650,7 @@ async fn a_summary_a_detail_and_a_title_are_shown_as_lines_of_200_characters() {
 }
 
 #[tokio::test]
-async fn a_plan_that_times_out_stops_a_native_plugin_as_a_sync_would() {
+async fn a_plan_that_times_out_does_not_fail_the_plugin() {
     let fx = fixture_on(
         Store::open_in_memory().await.unwrap(),
         &[FIXTURE, ("slow", Duration::from_millis(200))],
@@ -1703,19 +1672,14 @@ async fn a_plan_that_times_out_stops_a_native_plugin_as_a_sync_would() {
         (RunState::Failed, Some("the plugin call timed out"))
     );
     let status = fx.manager.get("slow").await.unwrap();
-    assert_eq!(
-        status.state,
-        PluginState::Failed {
-            message: "the plugin call timed out; it will not run again until the daemon restarts"
-                .into()
-        }
-    );
-    // Stopped as a sync's timeout stops it: nothing more is started.
-    assert!(matches!(
-        fx.start_on("slow", "note", &["item-2"], json!({"text": "x"}))
-            .await,
-        Err(ManagerError::Disabled)
-    ));
+    assert_eq!(status.state, PluginState::Ready);
+    // Recoverable: subsequent actions on the same plugin can still start.
+    let next = fx
+        .start_on("slow", "note", &["item-2"], json!({"text": "x"}))
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(next[0].state, RunState::Proposed);
     // The other plugin runs on.
     assert_eq!(
         fx.run_of("checked-note", "item-1").await.state,
@@ -3361,13 +3325,10 @@ async fn a_completion_that_fails_after_the_send_says_its_request_was_sent() {
         )
     );
     assert_eq!(fx.server.posts().len(), 1);
-    // The plugin's own status says what stopped it, not the run's words.
+    // A completion timeout no longer bricks the plugin into `Failed`.
     assert_eq!(
         fx.manager.get("slow").await.unwrap().state,
-        PluginState::Failed {
-            message: "the plugin call timed out; it will not run again until the daemon restarts"
-                .into()
-        }
+        PluginState::Ready
     );
 
     // A second plan that times out, with nothing sent: no such words.
@@ -3431,7 +3392,7 @@ async fn a_plugin_turned_off_during_the_second_plan_sends_nothing() {
 }
 
 #[tokio::test]
-async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
+async fn a_plugin_disabled_while_a_run_waited_cancels_it_cleanly() {
     let fx = fixture_on(
         Store::open_in_memory().await.unwrap(),
         &[FIXTURE, ("slow", Duration::from_millis(200))],
@@ -3453,7 +3414,8 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
         .await
         .unwrap();
     fx.server.wait_for_posts(4).await;
-    // A plan that times out stops the plugin while the fifth waits.
+    // A plan that times out no longer bricks the plugin while the fifth waits;
+    // disabling the plugin while the fifth waits cancels that waiting run.
     fx.manager
         .set_settings("slow", settings("1000"))
         .await
@@ -3466,6 +3428,11 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
         stopper.runs[0].error.as_deref(),
         Some("the plugin call timed out")
     );
+    assert_eq!(
+        fx.manager.get("slow").await.unwrap().state,
+        PluginState::Ready
+    );
+    fx.manager.set_enabled("slow", false).await.unwrap();
     fx.server.release_posts();
     fx.manager.settle_runs().await;
     let runs = fx.runs_of(batch.id).await;
@@ -3477,7 +3444,7 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
     assert_eq!(
         (stopped[0].error.as_deref(), stopped[0].requests_sent),
         (
-            Some("the plugin stopped before the run started; nothing was sent"),
+            Some("the plugin was turned off before the run started; nothing was sent"),
             0
         )
     );
@@ -3913,13 +3880,9 @@ impl Plugin for Efforts {
         if self.slow.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(2));
         }
-        Ok(SyncPage {
-            upserts: self.records.lock().unwrap().clone(),
-            deletes: Vec::new(),
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::new(self.records.lock().unwrap().clone())
+            .with_done(true)
+            .with_snapshot_complete(true))
     }
 }
 
@@ -3930,14 +3893,7 @@ fn effort(id: &str, area: &str, task: Option<&str>, root: &str) -> Item {
     if let Some(task) = task {
         fields["task"] = json!(task);
     }
-    Item {
-        id: id.into(),
-        title: format!("Effort {id}"),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, format!("Effort {id}")).with_fields(fields)
 }
 
 /// A manager of the plugin `work`, with a scratch folder: `commands` (the
@@ -3984,7 +3940,7 @@ async fn work_limited(store: Store, limit: Duration) -> Work {
     let loaded = vec![LoadedPlugin {
         manifest: Manifest::parse(WORK).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(runtime),
+        backend: Ok(PluginBackend::Code(runtime)),
         icons: Vec::new(),
         notes: Vec::new(),
     }];
@@ -4645,8 +4601,9 @@ async fn what_changed_while_a_command_run_waited_for_a_place_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_command_run_waiting_when_its_plugin_stopped_runs_nothing() {
-    // A call of one second at most: the slow sync stops the plugin.
+async fn a_command_run_waiting_when_its_plugin_is_disabled_runs_nothing() {
+    // A call of one second at most: a slow sync no longer bricks the plugin,
+    // while disabling the plugin while a fifth run waits cancels it cleanly.
     let w = work_limited(
         Store::open_in_memory().await.unwrap(),
         Duration::from_secs(1),
@@ -4654,23 +4611,22 @@ async fn a_command_run_waiting_when_its_plugin_stopped_runs_nothing() {
     .await;
     let project = w.project();
 
-    // The plugin stopped, by a sync past its call's time limit, while the
-    // fifth waited.
     w.records(held_records(&project)).await;
     let (held, waiting) = w.four_held_and("effort-5").await;
     w.efforts.slow.store(true, Ordering::SeqCst);
     w.records(held_records(&project)).await;
-    assert!(matches!(
+    assert_eq!(
         w.manager.get("work").await.unwrap().state,
-        PluginState::Failed { .. }
-    ));
+        PluginState::Ready
+    );
+    w.manager.set_enabled("work", false).await.unwrap();
     w.release(&held).await;
     let ended = w.read(&waiting).await;
     assert_eq!(
         (ended.state, ended.error.as_deref()),
         (
             RunState::Cancelled,
-            Some("the plugin stopped before the run started; nothing was run")
+            Some("the plugin was turned off before the run started; nothing was run")
         )
     );
 }
@@ -4822,28 +4778,47 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
         home: home.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
         bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
+        None,
     );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         manager.clone(),
         paths,
+        tasks.clone(),
     );
     Api {
         state: AppState {
@@ -4851,9 +4826,13 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
             intents,
             feedback,
             bus: bus.clone(),
+            deltas,
             store: store.clone(),
             plugins: manager.clone(),
             secrets,
+            limits: None,
+            programs: None,
+            tasks,
             token: Arc::from(DAEMON_TOKEN),
             instance_id: Arc::from("0123456789abcdef"),
             ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -4868,6 +4847,7 @@ fn request(method: Method, uri: &str, body: Option<String>) -> axum::http::Reque
     axum::http::Request::builder()
         .method(method)
         .uri(uri)
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.map_or_else(Body::empty, Body::from))
@@ -5828,18 +5808,10 @@ const LEFT_INPUT: &str = "zq-left-input";
 /// One `POST` of `n` to `url`, as a plan is sent.
 fn posting(url: &str) -> PlanToSend {
     PlanToSend::Requests {
-        plan: ActionPlan {
-            summary: "Note it".into(),
-            details: Vec::new(),
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: url.into(),
-                headers: Vec::new(),
-                body: Some(b"n".to_vec()),
-                auth: None,
-            }],
-            source_version: None,
-        },
+        plan: ActionPlan::new(
+            "Note it",
+            vec![HttpRequest::post(url).with_body(Some(b"n".to_vec()))],
+        ),
     }
 }
 

@@ -8,6 +8,7 @@ use crate::agent::AgentProgram;
 
 /// Whether a program runs on a runtime, and if not, why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProgramState {
     TurnedOff,
@@ -22,6 +23,7 @@ pub enum ProgramState {
 
 /// One agent program's status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramStatus {
     pub program: AgentProgram,
     /// The agent provider that provides it; `None` with no provider.
@@ -37,11 +39,16 @@ pub struct ProgramStatus {
     pub install_url: Option<String>,
     /// The state's sentence (`ok` and `unchecked`: none).
     pub message: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// Whether git runs on a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GitState {
     Ok,
@@ -51,16 +58,22 @@ pub enum GitState {
 
 /// git's status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GitStatus {
     pub state: GitState,
     pub path: Option<String>,
     pub version: Option<String>,
     pub message: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// The body of `GET /v1/programs` and `POST /v1/programs/check`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramsStatus {
     pub programs: Vec<ProgramStatus>,
     pub git: GitStatus,

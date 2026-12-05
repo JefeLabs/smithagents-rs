@@ -1006,6 +1006,7 @@ impl HealthServer {
         let body = serde_json::json!({
             "version": version.version,
             "protocol": version.protocol,
+            "schema_hash": version.schema_hash,
             "pid": pid,
             "running_agents": 0,
             "ws_clients": 0,
@@ -1185,6 +1186,7 @@ async fn a_health_version_that_is_not_a_version_reaches_no_error() {
             &DaemonVersion {
                 version: version.to_owned(),
                 protocol: PROTOCOL,
+                schema_hash: None,
             },
         );
         let error = connect(&mut c).await.unwrap_err();
@@ -1532,7 +1534,10 @@ async fn a_remote_daemon_works_end_to_end_over_the_port_forward() {
     assert_eq!(after.len(), calls + 1, "one SSH call");
     let check = after.last().unwrap();
     assert!(
-        check.last().is_some_and(|c| c.starts_with("sh -c ")) && !check.iter().any(|a| a == "-N"),
+        check
+            .last()
+            .is_some_and(|c| c.starts_with("sh -s -- ") || c.starts_with("sh -c "))
+            && !check.iter().any(|a| a == "-N"),
         "the call was not a check"
     );
     assert_eq!(again.client.health().await.unwrap().pid, info.pid);
@@ -1580,13 +1585,17 @@ async fn until_gone(what: &str, pid: u32) {
 #[tokio::test]
 async fn a_connect_dropped_half_way_leaves_nothing_set() {
     // It shows the lockfile's certificate, then answers nothing.
-    let silent = TlsServer::start(
-        Answers::LikeADaemon,
-        |mut stream: ServerStream| async move {
+    let saw_health = Arc::new(AtomicUsize::new(0));
+    let saw = Arc::clone(&saw_health);
+    let silent = TlsServer::start(Answers::LikeADaemon, move |mut stream: ServerStream| {
+        let saw = Arc::clone(&saw);
+        async move {
             let mut buf = [0u8; 1024];
-            while let Ok(1..) = stream.read(&mut buf).await {}
-        },
-    )
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                saw.fetch_add(n, Ordering::SeqCst);
+            }
+        }
+    })
     .await;
     let server = HealthServer::start().await;
     server.healthy(4242, &DaemonVersion::this_build());
@@ -1599,11 +1608,11 @@ async fn a_connect_dropped_half_way_leaves_nothing_set() {
     };
     let remote = https_remote(&lockfile);
     let mut c = connector(&remote).await;
-    // Dropped while its health waits over HTTPS: the probe and the
-    // health's own connection have been accepted.
+    // Dropped while its health waits over HTTPS on the single warm-probe
+    // handshake (`accepted == 1`, request bytes already written).
     tokio::select! {
         answer = c.connect() => panic!("the connect ended: {:?}", answer.map(|c| c.pid)),
-        () = until("the health over HTTPS", || silent.accepted.load(Ordering::SeqCst) >= 2) => {}
+        () = until("the health over HTTPS", || saw_health.load(Ordering::SeqCst) > 0) => {}
     }
     // The relay carries nothing now: a connection to it is closed at once,
     // and the server is reached no more.
@@ -1616,7 +1625,7 @@ async fn a_connect_dropped_half_way_leaves_nothing_set() {
         matches!(read, Ok(0)) || read.is_err(),
         "the relay carried it"
     );
-    assert_eq!(silent.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(silent.accepted.load(Ordering::SeqCst), 1);
 
     // Dropped while it opens a new forward: it holds no forward.
     let remote = forward_remote(&server.lockfile(4242));
@@ -1872,4 +1881,38 @@ async fn a_question_leaves_no_forward_and_no_relay_port() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn open_path_reuses_the_initial_tls_handshake_for_health() {
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let server_port = server.port;
+    let listener = TlsServer::start(
+        Answers::LikeADaemon,
+        move |mut tls: ServerStream| async move {
+            if let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", server_port)).await {
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut tcp).await;
+            }
+        },
+    )
+    .await;
+    let lockfile = DaemonInfo {
+        tls: Some(TlsEndpoint {
+            port: listener.port,
+            fingerprint: listener.fingerprint.clone(),
+        }),
+        ..server.lockfile(4242)
+    };
+    let remote = https_remote(&lockfile);
+    let mut c = connector(&remote).await;
+
+    let connected = connect(&mut c).await.unwrap();
+    assert!(matches!(connected.path, PathInUse::Https { .. }));
+    assert_eq!(connected.pid, 4242);
+    assert_eq!(
+        listener.accepted.load(Ordering::SeqCst),
+        1,
+        "open_path must reuse its verified warm TLS handshake for the /v1/health call"
+    );
 }

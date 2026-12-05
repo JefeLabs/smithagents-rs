@@ -14,6 +14,7 @@ use crate::agent::AgentProgram;
 /// Where a secret stands, as the last check or use found it. Kept in memory
 /// only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SecretState {
     /// Nothing has asked for it yet.
@@ -49,6 +50,7 @@ impl SecretState {
 
 /// What a secret's value is taken from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretOrigin {
     /// Nothing is configured.
@@ -69,6 +71,7 @@ pub enum SecretOrigin {
 /// A pointer the app may set: a variable's name or a provider's reference,
 /// never a command (a command is written in `secrets.toml` by hand).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PointerInput {
     Env { name: String },
@@ -77,6 +80,7 @@ pub enum PointerInput {
 
 /// Whether the daemon can use `secrets.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FileState {
     /// Read, and usable.
@@ -89,6 +93,7 @@ pub enum FileState {
 
 /// The state of `secrets.toml`, with the sentence when it cannot be used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FileStatus {
     pub state: FileState,
     pub message: Option<String>,
@@ -96,6 +101,7 @@ pub struct FileStatus {
 
 /// A plugin that provides secrets for others, and whether it can answer now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProviderInfo {
     pub plugin_id: String,
     pub name: String,
@@ -109,6 +115,7 @@ pub struct ProviderInfo {
 /// One secret a plugin declares: where it points and how the last check or
 /// use found it. Never its value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SecretStatus {
     pub key: String,
     pub label: String,
@@ -120,11 +127,16 @@ pub struct SecretStatus {
     /// remembered (a value for five minutes, a failure for 30 seconds), so
     /// for an answer taken from memory this is when it was asked for again,
     /// not when the command ran. `None` while `unchecked`.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// A plugin and the secrets it declares.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PluginSecrets {
     pub plugin_id: String,
     pub name: String,
@@ -134,6 +146,7 @@ pub struct PluginSecrets {
 /// A variable of `[agent_env]`: where it points and how it was last found.
 /// Never its value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentVariable {
     /// The variable's name, the entry's key.
     pub name: String,
@@ -142,6 +155,10 @@ pub struct AgentVariable {
     pub message: Option<String>,
     /// When the resolution that found `state` ended, as
     /// [`SecretStatus::checked_at`]; `None` while `unchecked`.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub checked_at: Option<DateTime<Utc>>,
     /// What the owner should know about the entry, as one fixed sentence
     /// that names nothing; `None` when there is nothing. Today it is set for
@@ -152,6 +169,7 @@ pub struct AgentVariable {
 
 /// An entry of `secrets.toml` that no plugin declares (a typo, most likely).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UnusedEntry {
     pub table: String,
     pub key: String,
@@ -159,6 +177,7 @@ pub struct UnusedEntry {
 
 /// The body of `GET /v1/secrets`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SecretsOverview {
     pub file: FileStatus,
     pub providers: Vec<ProviderInfo>,
@@ -173,6 +192,7 @@ pub struct SecretsOverview {
 /// (`plugin_id`), the agent's environment (`agent_env`), or everything when
 /// neither is asked for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CheckRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -82,10 +82,12 @@ use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion, HostInfo}
 use super::check::{version_order, DaemonFound, VersionOrder};
 use super::error::RemoteError;
 use super::ops::Remote;
-use super::pin::{connect_pinned, PinError};
+use super::pin::{connect_pinned_with, pinned_client_config, PinError};
 use super::relay::{Relay, Upstream};
 use super::ssh::{Forward, Route};
-use crate::api::{Client, ClientError, Health};
+use crate::api::Client;
+use crate::error::ClientError;
+use smithagents_core::daemon::Health;
 
 /// Why the relay carries to an SSH port-forward rather than to HTTPS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +191,7 @@ pub struct Connector {
     limits: ConnectLimits,
     /// Declared before `forward`: when the Connector goes, the relay stops
     /// carrying before the forward is let go of.
-    relay: Relay,
+    relay: Option<Relay>,
     /// The daemon and the path of the last connect, while it succeeded.
     known: Option<Known>,
     /// The forward the relay carries to, when it carries to one.
@@ -218,9 +220,10 @@ impl fmt::Debug for Connector {
 
 impl Drop for Connector {
     fn drop(&mut self) {
-        // No connection is carried to the forward from now on; the relay
-        // then goes with the connections it carries, then the forward.
-        self.relay.set_upstream(None);
+        if let Some(relay) = &self.relay {
+            relay.set_token(None);
+            relay.set_upstream(None);
+        }
     }
 }
 
@@ -237,7 +240,10 @@ struct Connecting<'a> {
 impl Drop for Connecting<'_> {
     fn drop(&mut self) {
         if !self.succeeded {
-            self.connector.relay.set_upstream(None);
+            if let Some(relay) = &self.connector.relay {
+                relay.set_token(None);
+                relay.set_upstream(None);
+            }
             self.connector.forward = None;
             self.connector.known = None;
         }
@@ -283,7 +289,7 @@ impl Connector {
             remote,
             expected,
             limits,
-            relay: Relay::start().await?,
+            relay: Some(Relay::start().await?),
             known: None,
             forward: None,
             not_answering: 0,
@@ -291,7 +297,24 @@ impl Connector {
     }
 
     pub fn relay_port(&self) -> u16 {
-        self.relay.port()
+        self.relay.as_ref().map_or(0, Relay::port)
+    }
+
+    /// Path to the relay's private `0600` Unix-domain socket (Unix only).
+    pub fn relay_socket(&self) -> Option<&std::path::Path> {
+        self.relay.as_ref().and_then(Relay::socket_path)
+    }
+
+    /// Stops accepting, cancels active tunnels, drains the relay up to `drain`,
+    /// aborts stragglers, and only then releases any SSH port-forward.
+    pub async fn shutdown(mut self, drain: Duration) {
+        if let Some(relay) = self.relay.take() {
+            relay.shutdown(drain).await;
+        }
+        if let Some(forward) = self.forward.take() {
+            forward.close().await;
+        }
+        self.known = None;
     }
 
     /// The link's events stream ended, a request found the connection
@@ -304,7 +327,9 @@ impl Connector {
     /// and step 1 asks through it.
     pub fn pause(&mut self) {
         if self.forward.is_some() {
-            self.relay.set_upstream(None);
+            if let Some(relay) = &self.relay {
+                relay.set_upstream(None);
+            }
             tracing::debug!("the relay carries nothing to the forward until the next connect");
         }
     }
@@ -313,12 +338,12 @@ impl Connector {
     /// relay's port: the relay carries nothing (each connection to it is
     /// closed as soon as it is accepted, nothing read from it), the forward
     /// and its `ssh` go, and no daemon is known (a connect after this runs
-    /// every step). For a link that stopped while the app still shows its
-    /// runtime: the chat pages still send the token to the relay's port,
-    /// which no other program can take while the relay holds it. Connections
-    /// already carried over HTTPS end when either side does.
+    /// every step).
     pub fn disconnect(&mut self) {
-        self.relay.set_upstream(None);
+        if let Some(relay) = &self.relay {
+            relay.set_token(None);
+            relay.set_upstream(None);
+        }
         self.forward = None;
         self.known = None;
         tracing::debug!("the relay carries nothing, and holds its port");
@@ -383,6 +408,7 @@ impl Connector {
             Ok(health) => Ok(DaemonVersion {
                 version: health.version,
                 protocol: health.protocol,
+                schema_hash: health.schema_hash,
             }),
             Err(why) => {
                 tracing::debug!("the daemon asked what it is did not answer ({why})");
@@ -412,7 +438,9 @@ impl Connector {
             Some(known) => {
                 // Nothing is carried to the forward until the check says
                 // the daemon behind it is still the one.
-                self.relay.set_upstream(None);
+                if let Some(relay) = &self.relay {
+                    relay.set_upstream(None);
+                }
                 behind_the_forward = Some(known);
             }
             None => {}
@@ -496,7 +524,10 @@ impl Connector {
                 return Ok(None);
             }
         };
-        self.relay.set_upstream(Some(Upstream::Plain { socket }));
+        if let Some(relay) = &self.relay {
+            relay.set_token(Some(info.token.clone()));
+            relay.set_upstream(Some(Upstream::Plain { socket }));
+        }
         let client = self.client_for(info);
         match self.health(&client, info.pid).await {
             Ok(health) => {
@@ -560,18 +591,33 @@ impl Connector {
             },
         };
         let port = tls.port;
-        match connect_pinned(&host, port, &tls.fingerprint).await {
+        let config = match pinned_client_config(&tls.fingerprint) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let reason = forward_reason(&e, host, port);
+                tracing::debug!(port, "HTTPS cannot be used: {}", reason.logged());
+                return self.use_forward(info, reason).await;
+            }
+        };
+        match connect_pinned_with(&host, port, Arc::clone(&config)).await {
             Ok(probe) => {
-                // Nothing was written on it.
-                drop(probe);
                 tracing::debug!(port, "the relay uses HTTPS");
-                self.relay.set_upstream(Some(Upstream::Tls {
-                    host: host.clone(),
-                    port,
-                    fingerprint: tls.fingerprint.clone(),
-                }));
+                if let Some(relay) = &self.relay {
+                    relay.set_token(Some(info.token.clone()));
+                    relay.set_tls_upstream_with_probe(
+                        Upstream::Tls {
+                            host: host.clone(),
+                            port,
+                            fingerprint: tls.fingerprint.clone(),
+                        },
+                        config,
+                        probe,
+                    );
+                }
                 // The relay no longer carries to the forward before.
-                self.forward = None;
+                if let Some(forward) = self.forward.take() {
+                    forward.close().await;
+                }
                 Ok(PathInUse::Https { host, port })
             }
             Err(e) => {
@@ -594,8 +640,13 @@ impl Connector {
         // With no await between: the forward the relay carries to is always
         // one this Connector holds.
         let before = self.forward.replace(forward);
-        self.relay.set_upstream(Some(Upstream::Plain { socket }));
-        drop(before);
+        if let Some(relay) = &self.relay {
+            relay.set_token(Some(info.token.clone()));
+            relay.set_upstream(Some(Upstream::Plain { socket }));
+        }
+        if let Some(before) = before {
+            before.close().await;
+        }
         tracing::debug!(
             port = info.port,
             reason = reason.logged(),
@@ -604,15 +655,19 @@ impl Connector {
         Ok(PathInUse::PortForward(reason))
     }
 
-    /// A client of the daemon `info` names, on the relay: its error answers
-    /// are another machine's text, bounded ([`Client::from_another_machine`]).
+    /// A client of the daemon `info` names, on the relay: uses the private
+    /// `0600` Unix-domain socket on Unix when available, else loopback TCP.
     fn client_for(&self, info: &DaemonInfo) -> Client {
-        Client::new(&DaemonInfo {
-            port: self.relay.port(),
+        let relay_info = DaemonInfo {
+            port: self.relay_port(),
             tls: None,
             ..info.clone()
-        })
-        .from_another_machine()
+        };
+        #[cfg(unix)]
+        if let Some(socket) = self.relay_socket() {
+            return Client::over_unix(&relay_info, socket.to_path_buf()).from_another_machine();
+        }
+        Client::new(&relay_info).from_another_machine()
     }
 
     /// One health request through the relay: an answer of `pid` with this
@@ -622,6 +677,7 @@ impl Connector {
         let running = DaemonVersion {
             version: health.version.clone(),
             protocol: health.protocol,
+            schema_hash: health.schema_hash.clone(),
         };
         self.this_apps(running).map_err(Unhealthy::Version)?;
         Ok(health)
@@ -659,10 +715,8 @@ impl Connector {
 /// any byte of an answer.
 fn unhealthy(error: ClientError) -> Unhealthy {
     match error {
-        ClientError::Http(e) if e.is_timeout() => Unhealthy::TimedOut,
-        ClientError::Http(e) if e.is_decode() => {
-            Unhealthy::Failed("its answer could not be read".to_owned())
-        }
+        ClientError::Timeout => Unhealthy::TimedOut,
+        ClientError::Decode { .. } => Unhealthy::Failed("its answer could not be read".to_owned()),
         // The client refused it: the daemon did not say this status.
         e if e.is_too_large() => Unhealthy::Failed("its answer was too large to read".to_owned()),
         ClientError::Api { status, .. } => Unhealthy::Failed(format!("it answered {status}")),

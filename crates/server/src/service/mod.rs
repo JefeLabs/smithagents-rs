@@ -1,0 +1,369 @@
+//! Agent service: repos, agent lifecycle and turn orchestration.
+//!
+//! Each agent has at most one operation in flight that excludes others (a turn
+//! or a close), tracked in a reservation map behind a `std::sync::Mutex` that is
+//! never held across an `await`. A turn runs in its own task; its reservation is
+//! released by a drop guard, so neither a panic nor an early return can leave
+//! the agent unable to take another message. A turn of an agent that works in
+//! place in a plain folder claims that folder in the same map, and the same
+//! guard frees it: one such turn runs in a folder at a time.
+//!
+//! A message is kept only once the agent environment resolves: the source
+//! passed in [`AgentServiceConfig`] is asked again at each message. The
+//! turn's process is given those variables, and each value is masked
+//! ([`Masker`]) in everything the turn prints before it is kept, published or
+//! logged.
+
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use chrono::Utc;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
+use smithagents_core::agent::{
+    next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
+    Repo, Role, PLANETS,
+};
+use smithagents_core::event::EventKind;
+use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
+use smithagents_core::limits::{RateLimitReading, TurnUsage};
+use smithagents_core::palette::AgentColor;
+
+use crate::events::{DeltaHub, EventBus};
+use crate::git::{self, GitError};
+use crate::harness::{Harness, HarnessEvent, TurnRequest};
+use crate::limits::LimitsMonitor;
+use crate::paths::Paths;
+use crate::programs::ProgramService;
+use crate::repo_coord::RepoCoordinator;
+use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
+use crate::store::{Store, StoreError};
+use crate::tasks::TaskScope;
+
+/// Prefix of the assistant message recorded when a turn fails.
+pub(super) const FAILURE_PREFIX: &str = "Agent process failed: ";
+pub(super) const STREAM_ENDED: &str = "stream ended before the turn completed";
+/// After `TurnCompleted`, how long to let the harness process exit on its own
+/// (so it can finish writing its session) before dropping, and so killing, it.
+pub(super) const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Optional settings for `create_agent_with`.
+#[derive(Debug, Default, Clone)]
+pub struct CreateAgentOptions {
+    pub branch: Option<String>,
+    pub intent_id: Option<IntentId>,
+    pub system_prompt_append: Option<String>,
+    /// The local branch to start from (read as `refs/heads/<base>`, never
+    /// fetched); `None`: the repository's default branch. The caller checks
+    /// the name first.
+    pub base: Option<String>,
+    /// The agent program the agent runs as, for its whole life; the default
+    /// is Claude Code.
+    pub program: AgentProgram,
+}
+
+/// What an agent is reserved for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot {
+    Turn,
+    Closing,
+}
+
+pub(super) struct Inner {
+    pub(super) store: Store,
+    pub(super) bus: EventBus,
+    pub(super) deltas: DeltaHub,
+    pub(super) harness: Arc<dyn Harness>,
+    pub(super) paths: Paths,
+    pub(super) quiet_after: Duration,
+    pub(super) tasks: TaskScope,
+    pub(super) repo_coord: RepoCoordinator,
+    pub(super) reserved: Mutex<Reserved>,
+    pub(super) limits: Option<LimitsMonitor>,
+    pub(super) programs: Option<ProgramService>,
+    pub(super) agent_env: Option<Arc<dyn AgentEnvSource>>,
+    /// A message refused for its environment was logged at `warn`, and no
+    /// environment has resolved since: the next refusal is a `debug` line.
+    /// One for the service, not one for each agent.
+    pub(super) refusal_warned: AtomicBool,
+    /// The same for a message refused for its program: its own flag, so
+    /// neither refusal hides the other's first warning. Reset when a program
+    /// was usable for a message.
+    pub(super) program_refusal_warned: AtomicBool,
+}
+
+impl Inner {
+    pub(super) fn reserved(&self) -> MutexGuard<'_, Reserved> {
+        // Map and set operations cannot leave it inconsistent, so a poisoned lock is still usable.
+        self.reserved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Configuration for [`AgentService::new`].
+#[derive(Clone)]
+pub struct AgentServiceConfig {
+    pub store: Store,
+    pub bus: EventBus,
+    pub deltas: DeltaHub,
+    pub harness: Arc<dyn Harness>,
+    pub paths: Paths,
+    pub quiet_after: Duration,
+    pub tasks: TaskScope,
+    pub repo_coord: RepoCoordinator,
+    pub limits: Option<LimitsMonitor>,
+    pub programs: Option<ProgramService>,
+    pub agent_env: Option<Arc<dyn AgentEnvSource>>,
+}
+
+/// What is claimed now: agents, and the plain folders their turns work in.
+#[derive(Default)]
+pub(super) struct Reserved {
+    /// What each agent is reserved for.
+    pub(super) agents: HashMap<AgentId, Slot>,
+    /// The plain repositories with a turn of one of their in-place agents in
+    /// flight: one agent works in a folder at a time.
+    pub(super) folders: HashSet<RepoId>,
+}
+
+impl Reserved {
+    pub(super) fn release(&mut self, id: AgentId, folder: Option<RepoId>) {
+        self.agents.remove(&id);
+        if let Some(repo) = folder {
+            self.folders.remove(&repo);
+        }
+    }
+}
+
+/// Exclusive claim on one agent, and for a turn of an agent that works in
+/// place on its folder too; both are released when it is dropped.
+pub(super) struct Reservation {
+    pub(super) inner: Arc<Inner>,
+    pub(super) id: AgentId,
+    /// The plain repository whose folder this claim holds.
+    pub(super) folder: Option<RepoId>,
+    pub(super) armed: bool,
+}
+
+impl Reservation {
+    /// Claims the folder of plain repository `repo` as well; `FolderBusy`
+    /// while another agent's turn holds it.
+    pub(super) fn claim_folder(&mut self, repo: RepoId) -> Result<(), ServiceError> {
+        // A second claim would overwrite the first, which then never frees.
+        debug_assert!(self.folder.is_none(), "a reservation holds one folder");
+        if !self.inner.reserved().folders.insert(repo) {
+            return Err(ServiceError::FolderBusy);
+        }
+        self.folder = Some(repo);
+        Ok(())
+    }
+
+    /// Releases the reservation and publishes `kind` under the same lock, so a
+    /// new reservation of this agent or its folder (and everything it
+    /// publishes) comes after `kind`.
+    pub(super) fn release_with(mut self, kind: EventKind) {
+        self.armed = false;
+        let mut reserved = self.inner.reserved();
+        reserved.release(self.id, self.folder);
+        self.inner.bus.publish(kind);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.reserved().release(self.id, self.folder);
+        }
+    }
+}
+
+/// How a turn ended.
+pub(super) enum TurnEnd {
+    Done,
+    Dead,
+}
+
+/// Records what a turn reports for the limits through the monitor, when one
+/// is connected: the run's usage, and every reading of the plan. A record
+/// that cannot be saved is logged and the turn goes on.
+pub(super) struct TurnRecorder {
+    pub(super) monitor: Option<LimitsMonitor>,
+    pub(super) agent_id: AgentId,
+    /// The intent the agent was started for, read at the turn's start.
+    pub(super) intent_id: Option<IntentId>,
+    /// The run reported its usage already: it is recorded once.
+    pub(super) usage_reported: bool,
+}
+
+impl TurnRecorder {
+    pub(super) async fn usage(&mut self, usage: &TurnUsage) {
+        if std::mem::replace(&mut self.usage_reported, true) {
+            tracing::debug!(agent_id = %self.agent_id, "a run's second usage report is not recorded");
+            return;
+        }
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        if let Err(e) = monitor
+            .record_turn(self.agent_id, self.intent_id, usage)
+            .await
+        {
+            tracing::warn!(agent_id = %self.agent_id, "could not record the usage of a turn: {e}");
+        }
+    }
+
+    pub(super) async fn plan(&self, reading: &RateLimitReading) {
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        if let Err(e) = monitor.record_plan(reading).await {
+            tracing::warn!(agent_id = %self.agent_id, "could not record the plan's reading: {e}");
+        }
+    }
+}
+
+/// Assistant text of the running turn that is not saved yet.
+///
+/// Text is saved as its own message whenever a tool call follows it, so the
+/// transcript keeps the order in which things happened. Separate text blocks
+/// within one saved message are joined by a blank line.
+#[derive(Default)]
+pub(super) struct Reply {
+    pub(super) pending: String,
+    /// A text block started after the pending text.
+    pub(super) new_block: bool,
+    /// Some assistant text of this turn has been taken for saving.
+    pub(super) taken_any: bool,
+}
+
+impl Reply {
+    pub(super) fn start_block(&mut self) {
+        self.new_block = !self.pending.is_empty();
+    }
+
+    pub(super) fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.new_block) {
+            self.pending.push_str("\n\n");
+        }
+        self.pending.push_str(text);
+    }
+
+    /// The pending text, if there is any worth saving; empties the buffer.
+    pub(super) fn take(&mut self) -> Option<String> {
+        self.new_block = false;
+        let text = std::mem::take(&mut self.pending);
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.taken_any = true;
+        Some(text)
+    }
+}
+
+#[derive(Clone)]
+pub struct AgentService {
+    inner: Arc<Inner>,
+}
+
+impl AgentService {
+    pub fn new(config: AgentServiceConfig) -> Self {
+        AgentService {
+            inner: Arc::new(Inner {
+                store: config.store,
+                bus: config.bus,
+                deltas: config.deltas,
+                harness: config.harness,
+                paths: config.paths,
+                quiet_after: config.quiet_after,
+                tasks: config.tasks,
+                repo_coord: config.repo_coord,
+                reserved: Mutex::default(),
+                limits: config.limits,
+                programs: config.programs,
+                agent_env: config.agent_env,
+                refusal_warned: AtomicBool::new(false),
+                program_refusal_warned: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The limits monitor, if one was connected at startup.
+    pub fn limits(&self) -> Option<LimitsMonitor> {
+        self.inner.limits.clone()
+    }
+
+    /// The programs' status, if one was connected at startup.
+    pub fn programs(&self) -> Option<ProgramService> {
+        self.inner.programs.clone()
+    }
+
+    /// Per-agent turn delta hub.
+    pub fn deltas(&self) -> &DeltaHub {
+        &self.inner.deltas
+    }
+
+    /// Shared background task scope.
+    pub fn tasks(&self) -> &TaskScope {
+        &self.inner.tasks
+    }
+
+    /// Shared repository mutation coordinator.
+    pub fn repo_coord(&self) -> &RepoCoordinator {
+        &self.inner.repo_coord
+    }
+
+    /// Cancels tracked turns and waits up to `grace` for them to wind down.
+    pub async fn shutdown(&self, grace: Duration) -> bool {
+        self.inner.tasks.shutdown(grace).await
+    }
+
+    /// The agent environment now, or `AgentEnvUnresolved` with its sentence.
+    ///
+    /// The source is asked each time: nothing of an environment is kept from
+    /// one call to the next. Without a source, no variables.
+    ///
+    /// Resolved for `program`'s agents: a variable the sign-in rules give to
+    /// ANOTHER program is not resolved at all (its command or reference
+    /// never runs, and its failure refuses nothing here).
+    pub(crate) async fn agent_env(&self, program: AgentProgram) -> Result<AgentEnv, ServiceError> {
+        let Some(source) = self.inner.agent_env.as_ref() else {
+            return Ok(AgentEnv::default());
+        };
+        let rules = self.programs().map(|programs| programs.rules());
+        let skip = move |name: &str| {
+            rules
+                .as_ref()
+                .and_then(|rules| rules.program_of(name))
+                .is_some_and(|owner| owner != program)
+        };
+        match source.agent_env_except(&skip).await {
+            Ok(env) => {
+                self.inner.refusal_warned.store(false, Ordering::Relaxed);
+                Ok(env)
+            }
+            Err(sentence) => Err(ServiceError::AgentEnvUnresolved(sentence)),
+        }
+    }
+}
+
+mod agents;
+mod error;
+mod repos;
+mod turn;
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests;
+
+pub use error::ServiceError;
+pub(crate) use error::PROGRAM_UNAVAILABLE_CLASS;
+#[allow(unused_imports)]
+use repos::discard_unsaved;

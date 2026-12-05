@@ -79,6 +79,7 @@ pub fn command_line_bytes(args: &[String]) -> usize {
 /// An action a plugin declares, as its status and the catalog show it, in
 /// the manifest's order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionInfo {
     /// Unique in the plugin; its address is `<plugin id>:<id>`.
     pub id: String,
@@ -94,6 +95,7 @@ pub struct ActionInfo {
 
 /// The records an action applies to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AppliesToInfo {
     /// Resource kinds of the plugin, 1 to 16.
     pub resources: Vec<String>,
@@ -106,6 +108,7 @@ pub struct AppliesToInfo {
 /// id of a stored record of that resource; a client shows the record's
 /// title.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InputInfo {
     pub key: String,
     pub label: String,
@@ -124,6 +127,7 @@ pub struct InputInfo {
 
 /// Where a run stands. On the wire in snake case (`proposed`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
     /// Planned and shown; awaiting a decision, or approved and waiting for
@@ -175,6 +179,7 @@ impl RunState {
 
 /// Who proposed or approved a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Actor {
     /// The owner, through a client.
@@ -183,6 +188,7 @@ pub enum Actor {
 
 /// One step of a run's history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
     Proposed,
@@ -197,13 +203,19 @@ pub enum StepKind {
 
 /// A step of a run's history and when it was taken.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunStep {
     pub kind: StepKind,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub at: DateTime<Utc>,
 }
 
 /// The record a run is on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunTarget {
     /// Exactly as the store holds it, so a client can match it.
     pub id: String,
@@ -214,6 +226,7 @@ pub struct RunTarget {
 /// What a run will do, as a person approving it is shown. On the wire:
 /// `{"kind": "requests", ...}` or `{"kind": "command", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunPlan {
     /// The requests the daemon sends, in order, once the plan is approved.
@@ -239,6 +252,7 @@ pub enum RunPlan {
 
 /// One request of a plan, as it is shown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlannedRequest {
     pub method: String,
     /// With `:<port>` when the port is not the scheme's default.
@@ -261,6 +275,7 @@ pub struct PlannedRequest {
 /// The credential a request names: the header the host fills and the key
 /// of each secret, never a value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Credential {
     /// At most [`MAX_CREDENTIAL_HEADER_BYTES`].
     pub header: String,
@@ -269,6 +284,7 @@ pub struct Credential {
 
 /// The body's first 8 KiB, line breaks kept, and its whole size in bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RequestBody {
     pub text: String,
     pub size: u64,
@@ -276,6 +292,7 @@ pub struct RequestBody {
 
 /// How a run that ended `done` went.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunOutcome {
     /// One line of at most 1 KiB.
     pub message: Option<String>,
@@ -286,6 +303,7 @@ pub struct RunOutcome {
 /// One carrying-out of an action, on one record, on a resource, or of the
 /// plugin's own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionRun {
     pub id: ActionRunId,
     /// The batch its start made: one run per record named.
@@ -311,8 +329,16 @@ pub struct ActionRun {
     /// it will be sent; an approval names it.
     pub plan_digest: Option<String>,
     pub proposed_by: Actor,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub proposed_at: DateTime<Utc>,
     pub approved_by: Option<Actor>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub approved_at: Option<DateTime<Utc>>,
     /// Requests handed to the service, answered or not.
     pub requests_sent: u32,
@@ -321,6 +347,10 @@ pub struct ActionRun {
     /// line of at most 1 KiB.
     pub error: Option<String>,
     pub history: Vec<RunStep>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub updated_at: DateTime<Utc>,
     /// Only in `GET /v1/action-runs/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +387,7 @@ impl ActionRun {
 /// was not meant (for a local action on no record, run its command at once
 /// without the inputs given).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StartRunsRequest {
     /// The resource the targets belong to; it may be left out when the
@@ -378,6 +409,7 @@ fn empty_object() -> serde_json::Value {
 
 /// The runs one start made, one per record named.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionBatch {
     pub id: ActionBatchId,
     pub runs: Vec<ActionRun>,
@@ -386,6 +418,7 @@ pub struct ActionBatch {
 /// The body of `POST /v1/action-runs/{id}/approve`; a missing digest is
 /// `plan_changed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ApproveRun {
     #[serde(default)]
     pub plan_digest: Option<String>,
@@ -393,12 +426,14 @@ pub struct ApproveRun {
 
 /// The body of `POST /v1/action-batches/{id}/approve`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ApproveBatch {
     pub runs: Vec<RunApproval>,
 }
 
 /// A run of a batch to approve, and the digest of the plan that was shown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunApproval {
     pub id: ActionRunId,
     pub plan_digest: String,
@@ -409,6 +444,7 @@ pub struct RunApproval {
 /// those with an approval recorded. `before` is a run's id: the runs listed
 /// after it (proposed earlier, or at the same time with a smaller id).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunFilter {
     pub state: Option<RunState>,
     pub plugin: Option<String>,

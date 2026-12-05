@@ -5,7 +5,7 @@
 //! there is, so it is a complete snapshot: a branch it did not see is gone.
 
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
+use smithagents_plugin_sdk::{HostApi, Item, PluginError, SyncPage};
 
 use crate::cursor::Cursor;
 use crate::http::{refused_next, Next};
@@ -14,16 +14,53 @@ use crate::{
     MAX_TEXT,
 };
 
+fn push_encoded_segment(out: &mut String, seg: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in seg.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+        {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+}
+
 /// The branch's page on GitHub, its name encoded part by part so that a `/`
 /// in it stays a separator and anything else is escaped.
 fn tree_url(repo: &str, branch: &str) -> Option<String> {
-    let mut url = url::Url::parse("https://github.com/").ok()?;
-    url.path_segments_mut()
-        .ok()?
-        .extend(repo.split('/'))
-        .push("tree")
-        .extend(branch.split('/'));
-    checked_url(url.as_str())
+    let mut url = String::from("https://github.com");
+    for seg in repo.split('/') {
+        url.push('/');
+        push_encoded_segment(&mut url, seg);
+    }
+    url.push_str("/tree");
+    for seg in branch.split('/') {
+        url.push('/');
+        push_encoded_segment(&mut url, seg);
+    }
+    checked_url(&url)
 }
 
 /// A branch without a name, or with one longer than 1 KiB, is skipped: a
@@ -35,19 +72,17 @@ fn item(repo: &str, entry: &Value) -> Option<Item> {
         .and_then(|c| opt_str(c, "sha"))
         .filter(|sha| sha.len() <= MAX_TEXT);
     let parent = identity(repo);
-    Some(Item {
-        id: format!("{parent}@{name}"),
-        title: truncate_title(name),
-        url: tree_url(repo, name),
-        updated_at: None,
-        version: commit.map(str::to_string),
-        fields: fields([
-            ("repository", Some(json!(parent))),
-            ("branch", Some(json!(name))),
-            ("protected", boolean(entry, "protected")),
-            ("commit", commit.map(|sha| json!(sha))),
-        ]),
-    })
+    Some(
+        Item::new(format!("{parent}@{name}"), truncate_title(name))
+            .with_url(tree_url(repo, name))
+            .with_version(commit.map(str::to_string))
+            .with_fields(fields([
+                ("repository", Some(json!(parent))),
+                ("branch", Some(json!(name))),
+                ("protected", boolean(entry, "protected")),
+                ("commit", commit.map(|sha| json!(sha))),
+            ])),
+    )
 }
 
 pub fn sync(
@@ -77,13 +112,10 @@ pub fn sync(
         Next::Refused => return Err(refused_next(&repo)),
         Next::None => cursor.finish_repo(&repo, repos.len(), None),
     };
-    Ok(SyncPage {
-        upserts: upserts.items,
-        deletes: Vec::new(),
-        next_cursor: Some(cursor.encode()?),
-        done,
+    Ok(SyncPage::new(upserts.items)
+        .with_next_cursor(Some(cursor.encode()?))
+        .with_done(done)
         // As for repositories: every page of every configured repository was
         // read since the listing began at the first one.
-        snapshot_complete: done,
-    })
+        .with_snapshot_complete(done))
 }

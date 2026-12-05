@@ -30,8 +30,8 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tool_icons::{IconCache, ToolIcon};
-use smithagents_core::icon::{check_svg, IconError};
 use smithagents_core::plugin::{IconRef, ToolInfo};
+use smithagents_plugin_host::{check_svg, IconError};
 
 /// An icon file as a plugin ships it.
 const SVG: &[u8] =

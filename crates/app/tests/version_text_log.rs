@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use common::remote::{running, scripted_config, shell_script, FakeRemote, ScriptedRemote};
 use common::TestHome;
+use fs2::FileExt;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use smithagents_app::link::{DaemonLink, LinkConfig, LinkFailure};
 use smithagents_app::model::Connection;
 use smithagents_app::view_models::banner_text;
@@ -88,10 +91,29 @@ async fn health_says(version: &str, pid: u32) -> u16 {
                         _ => return,
                     }
                 }
+                let first_line = String::from_utf8_lossy(&head);
+                let target = first_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let resp_body = if let Some(nonce) = target.strip_prefix("/v1/identify?nonce=") {
+                    let mut mac = Hmac::<Sha256>::new_from_slice(b"a-token-for-the-test").unwrap();
+                    mac.update(nonce.as_bytes());
+                    let hex: String = mac
+                        .finalize()
+                        .into_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    serde_json::json!({ "pid": pid, "hmac": hex }).to_string()
+                } else {
+                    body.clone()
+                };
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
                 );
                 let _ = tcp.write_all(answer.as_bytes()).await;
             });
@@ -155,7 +177,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
         shell_script(&bin.join("smithagentsd"), &body);
         let remote: Arc<dyn Remote> = Arc::new(SshRemote::new(fake.config(None)));
         let config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure = failure_once(&link, |f| matches!(f, LinkFailure::Stopped { .. })).await;
         assert_eq!(
             failure.message(),
@@ -183,7 +205,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
             tls: None,
         })]);
         let config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure = failure_once(&link, |f| !f.message().is_empty()).await;
         assert_eq!(
             failure.message(),
@@ -210,13 +232,21 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
         };
         let path = lockfile_path(home.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let instance_lock = path.with_file_name("daemon.lock");
+        let lock_guard = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&instance_lock)
+            .unwrap();
+        lock_guard.lock_exclusive().unwrap();
         std::fs::write(&path, serde_json::to_string(&lockfile).unwrap()).unwrap();
         let config = LinkConfig::new(
             home.path().to_owned(),
             home.path().join("no-daemon-here"),
             VERSION.into(),
         );
-        let (link, _rx) = DaemonLink::start(fast(config));
+        let (link, _rx) = DaemonLink::start(fast(config)).expect("daemon link started");
         let failure =
             failure_once(&link, |f| matches!(f, LinkFailure::VersionMismatch { .. })).await;
         assert_eq!(
@@ -236,6 +266,7 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
         );
         hostile.push(version.to_owned());
         drop(link);
+        drop(lock_guard);
         // The stand-in is this process: the home must not stop it.
         std::fs::remove_file(&path).unwrap();
     }

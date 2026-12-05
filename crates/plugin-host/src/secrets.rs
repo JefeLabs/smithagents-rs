@@ -144,6 +144,7 @@ pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, Command
         cmd,
         &[],
         &[],
+        PROVIDER_ENV_ALLOWLIST,
         COMMAND_TIMEOUT,
         FirstLine,
         MiseInstalls::Never,
@@ -246,7 +247,9 @@ pub(crate) enum RunError {
     Lost(std::io::Error),
     Timeout,
     /// It printed more than its mode reads ([`Stdout::MAX_BYTES`]).
-    TooMuchOutput,
+    TooMuchOutput {
+        limit: u64,
+    },
     Status(ExitStatus),
 }
 
@@ -289,11 +292,12 @@ pub(crate) async fn run_command<S: Stdout>(
     mut cmd: tokio::process::Command,
     declared: &[(String, Secret)],
     own: &[(&str, &str)],
+    extra_allowlist: &[&str],
     timeout: Duration,
     _stdout: S,
     mise: MiseInstalls,
 ) -> Result<S::Answer, RunError> {
-    set_command_env(&mut cmd, declared, own, mise);
+    set_command_env(&mut cmd, declared, own, extra_allowlist, mise);
     cmd.stdin(Stdio::null())
         .stdout(if S::READ {
             Stdio::piped()
@@ -320,7 +324,9 @@ pub(crate) async fn run_command<S: Stdout>(
                 .await
                 .map_err(RunError::Lost)?;
             if out.len() as u64 > S::MAX_BYTES {
-                return Err(RunError::TooMuchOutput);
+                return Err(RunError::TooMuchOutput {
+                    limit: S::MAX_BYTES,
+                });
             }
         }
         let status = child.wait().await.map_err(RunError::Lost)?;
@@ -342,6 +348,100 @@ pub(crate) async fn run_command<S: Stdout>(
     S::ended(status, out)
 }
 
+/// Maximum bytes of stderr captured from `mise use` for failure diagnostics.
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+
+async fn drain_stdout(mut pipe: tokio::process::ChildStdout) -> std::io::Result<()> {
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
+async fn read_stderr_tail(
+    mut pipe: tokio::process::ChildStderr,
+    cap: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 4096];
+    let mut tail: Vec<u8> = Vec::new();
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if chunk.len() >= cap {
+            tail.clear();
+            tail.extend_from_slice(&chunk[chunk.len() - cap..]);
+        } else {
+            let overflow = (tail.len() + chunk.len()).saturating_sub(cap);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(chunk);
+        }
+    }
+    Ok(tail)
+}
+
+/// Runs `mise use` draining stdout (discarded) and a bounded stderr tail
+/// (`MAX_STDERR_BYTES`) concurrently to avoid pipe deadlocks.
+pub(crate) async fn run_mise_use(
+    mut cmd: tokio::process::Command,
+    own: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(), (RunError, Vec<u8>)> {
+    set_command_env(&mut cmd, &[], own, &[], MiseInstalls::Asked);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| (RunError::Spawn(e), Vec::new()))?;
+    drop(cmd);
+    let group = child.id();
+    let mut unreaped = KillGroupOnDrop(group);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let out_fut = async {
+            if let Some(pipe) = stdout {
+                drain_stdout(pipe).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let err_fut = async {
+            match stderr {
+                Some(pipe) => read_stderr_tail(pipe, MAX_STDERR_BYTES).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let ((), tail) =
+            tokio::try_join!(out_fut, err_fut).map_err(|e| (RunError::Lost(e), Vec::new()))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| (RunError::Lost(e), tail.clone()))?;
+        Ok((status, tail))
+    };
+    let (status, tail) = match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(err)) => {
+            kill_group(group);
+            return Err(err);
+        }
+        Err(_) => {
+            kill_group(group);
+            return Err((RunError::Timeout, Vec::new()));
+        }
+    };
+    unreaped.0 = None;
+    if status.success() {
+        Ok(())
+    } else {
+        Err((RunError::Status(status), tail))
+    }
+}
+
 /// Kills the process group led by the process it names as it drops, unless
 /// that was cleared first.
 struct KillGroupOnDrop(Option<u32>);
@@ -352,41 +452,115 @@ impl Drop for KillGroupOnDrop {
     }
 }
 
+/// Ambient OS, proxy, and TLS variables always forwarded to utility subprocesses
+/// when present in the daemon's environment.
+const BASE_ENV_ALLOWLIST: &[&str] = &[
+    // Core POSIX
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    // XDG
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    // TLS & corporate proxies
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
+#[cfg(target_os = "macos")]
+const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "__CF_USER_TEXT_ENCODING",
+    "SECURITYSESSIONID",
+];
+
+/// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
+#[cfg(all(unix, not(target_os = "macos")))]
+const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "GNOME_KEYRING_CONTROL",
+    "SSH_AUTH_SOCK",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+];
+
+/// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
+#[cfg(not(unix))]
+const PLATFORM_ENV_ALLOWLIST: &[&str] = &[];
+
+/// Extra ambient variables allowed only for the `gh` CLI.
+pub(crate) const GH_ENV_ALLOWLIST: &[&str] = &["GH_CONFIG_DIR"];
+
+/// Extra ambient variables allowed only for secret provider runs and
+/// `secrets.toml` `command` pointers (never unrelated plugins).
+pub(crate) const PROVIDER_ENV_ALLOWLIST: &[&str] = &[
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "OP_ACCOUNT",
+    "OP_CONFIG_DIR",
+    "OP_BIOMETRIC_UNLOCK_ENABLED",
+    "OP_CONNECT_HOST",
+    "OP_CONNECT_TOKEN",
+];
+
 /// Clears `cmd`'s environment, then sets, in this order, each layer over the
 /// one before:
 ///
-/// 1. every variable of one snapshot of the daemon's environment
-///    (`std::env::vars_os()`, read once);
+/// 1. Explicitly allowlisted variables from the daemon's environment
+///    ([`BASE_ENV_ALLOWLIST`], [`PLATFORM_ENV_ALLOWLIST`], and `extra_allowlist`),
+///    each read at spawn time. Ambient daemon secrets (`AWS_*`, `OPENAI_API_KEY`,
+///    `NPM_TOKEN`, etc.) are never copied.
 /// 2. `declared`, the variables a manifest's `env` names, set to their
-///    secrets' values: one of the same name as the daemon's replaces it. A
-///    name that is reserved ([`CommandDecl::is_reserved_env_name`]: the
+///    secrets' values: one of the same name as an allowlisted variable replaces
+///    it. A name that is reserved ([`CommandDecl::is_reserved_env_name`]: the
 ///    daemon's own, the loaders', `PATH`, `HOME`) or that breaks the rule
-///    ([`CommandDecl::is_valid_env_name`]) is left out: the manifest refuses
-///    one in `env`, but the layer is built the same whatever its caller;
+///    ([`CommandDecl::is_valid_env_name`]) is left out.
 /// 3. `own`, what the daemon's code sets for this run, which wins over both:
 ///    a manifest cannot override a variable the daemon fixes. It may set a
 ///    reserved name (`HOME`, say), which only the daemon's code chooses;
 /// 4. [`NO_AUTO_INSTALL`], `MISE_NOT_FOUND_AUTO_INSTALL=false`, which wins
-///    over all three, so that mise installs nothing that a check, a run of a
-///    command, a provider's command or a scheduled sync finds missing:
-///    unless `mise` is [`MiseInstalls::Asked`], an install's own `mise use
-///    --global …`, which must install and is given the three layers alone,
-///    exactly as before.
+///    over all three, unless `mise` is [`MiseInstalls::Asked`].
 ///
 /// Last, every name that starts with `SMITHAGENTS_` is left out, whichever
 /// layer set it.
-///
-/// The child is spawned with exactly that: nothing it would otherwise
-/// inherit, so a variable the daemon sets after the snapshot, a plugin secret
-/// say, cannot reach it. What was set on `cmd`'s environment before is
-/// dropped with the rest.
 pub(crate) fn set_command_env(
     cmd: &mut tokio::process::Command,
     declared: &[(String, Secret)],
     own: &[(&str, &str)],
+    extra_allowlist: &[&str],
     mise: MiseInstalls,
 ) {
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+    for &name in BASE_ENV_ALLOWLIST
+        .iter()
+        .chain(PLATFORM_ENV_ALLOWLIST)
+        .chain(extra_allowlist)
+    {
+        if let Some(value) = std::env::var_os(name) {
+            env.insert(OsString::from(name), value);
+        }
+    }
     env.extend(
         declared
             .iter()
@@ -459,6 +633,10 @@ mod tests {
         let mut cmd = tokio::process::Command::new("/usr/bin/env");
         // Set on the command itself, not given in `own`: dropped.
         cmd.env("SET_ON_THE_COMMAND_K5", "dropped");
+        std::env::set_var("TEST_EXTRA_ALLOWLIST_K5", "extra-allowed");
+        // Names no other test uses, set only for this test's length.
+        std::env::set_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN", "late-5ecret");
+        std::env::set_var("SET_AFTER_THE_SNAPSHOT_K5", "late");
         set_command_env(
             &mut cmd,
             &[],
@@ -468,15 +646,14 @@ mod tests {
                 // Given only to this command, so no other test sees it.
                 ("HOME", "/k5-given-home"),
             ],
+            &["TEST_EXTRA_ALLOWLIST_K5", "SMITHAGENTS_EXTRA_ALLOW_K5"],
             MiseInstalls::Never,
         );
-        // Names no other test uses, set only for this test's length.
-        std::env::set_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN", "late-5ecret");
-        std::env::set_var("SET_AFTER_THE_SNAPSHOT_K5", "late");
 
         let out = cmd.output().await;
         std::env::remove_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN");
         std::env::remove_var("SET_AFTER_THE_SNAPSHOT_K5");
+        std::env::remove_var("TEST_EXTRA_ALLOWLIST_K5");
 
         let out = out.unwrap();
         // The status only: the output is the test process's environment,
@@ -489,15 +666,21 @@ mod tests {
             .collect();
         assert!(names.contains(&"PATH"), "{names:?}");
         assert!(names.contains(&"GIVEN_TO_THE_COMMAND_K5"), "{names:?}");
-        for late in [
+        assert!(
+            text.lines()
+                .any(|l| l == "TEST_EXTRA_ALLOWLIST_K5=extra-allowed"),
+            "{names:?}"
+        );
+        for dropped in [
             "SMITHAGENTS_SECRET_LATE_PLUG__TOKEN",
+            "SMITHAGENTS_EXTRA_ALLOW_K5",
             "SET_AFTER_THE_SNAPSHOT_K5",
+            "SMITHAGENTS_GIVEN_K5",
+            "SET_ON_THE_COMMAND_K5",
         ] {
-            assert!(!names.contains(&late), "{late} reached the command");
+            assert!(!names.contains(&dropped), "{dropped} reached the command");
         }
-        assert!(!names.contains(&"SMITHAGENTS_GIVEN_K5"), "{names:?}");
-        assert!(!names.contains(&"SET_ON_THE_COMMAND_K5"), "{names:?}");
-        // What `own` gives wins over the snapshot.
+        // What `own` gives wins over the allowlist.
         let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
         assert_eq!(homes, ["HOME=/k5-given-home"]);
     }
@@ -526,6 +709,7 @@ mod tests {
             &mut cmd,
             &declared,
             &[("HOME", "/k6-own-home")],
+            &[],
             MiseInstalls::Never,
         );
         let out = cmd.output().await.unwrap();
@@ -563,7 +747,7 @@ mod tests {
 
         // Without `own`'s, the daemon's HOME is kept, not the declared one.
         let mut cmd = tokio::process::Command::new("/usr/bin/env");
-        set_command_env(&mut cmd, &declared, &[], MiseInstalls::Never);
+        set_command_env(&mut cmd, &declared, &[], &[], MiseInstalls::Never);
         let out = cmd.output().await.unwrap();
         assert!(out.status.success(), "{:?}", out.status);
         let text = String::from_utf8(out.stdout).unwrap();
@@ -583,7 +767,7 @@ mod tests {
     async fn every_run_but_an_install_s_mise_use_is_told_mise_may_not_install() {
         let seen = |mise: MiseInstalls, declared: &[(String, Secret)], own: &[(&str, &str)]| {
             let mut cmd = tokio::process::Command::new("/usr/bin/env");
-            set_command_env(&mut cmd, declared, own, mise);
+            set_command_env(&mut cmd, declared, own, &[], mise);
             async move {
                 let out = cmd.output().await.unwrap();
                 assert!(out.status.success(), "{:?}", out.status);
@@ -614,11 +798,7 @@ mod tests {
                 own.len()
             );
         }
-        let inherited: Vec<String> = std::env::var("MISE_NOT_FOUND_AUTO_INSTALL")
-            .map(|value| format!("MISE_NOT_FOUND_AUTO_INSTALL={value}"))
-            .into_iter()
-            .collect();
-        assert_eq!(seen(MiseInstalls::Asked, &[], &[]).await, inherited);
+        assert!(seen(MiseInstalls::Asked, &[], &[]).await.is_empty());
         assert_eq!(
             seen(MiseInstalls::Asked, &[], &own).await,
             ["MISE_NOT_FOUND_AUTO_INSTALL=true"],

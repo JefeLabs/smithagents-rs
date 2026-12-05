@@ -34,17 +34,19 @@ use smithagents_core::daemon::{DaemonInfo, DaemonToken};
 use smithagents_core::event::EventKind;
 use smithagents_core::secrets::{PointerInput, SecretOrigin, SecretState, SecretStatus};
 use smithagents_plugin_host::{CallPurpose, CommandFinder, HostServices, HttpPolicy};
-use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+use smithagents_plugin_protocol::{Auth, HttpRequest, Manifest};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -105,10 +107,7 @@ fn manifest(id: &str, extra: &str) -> Manifest {
 /// is added after parsing, as `crates/plugin-host/tests/http_policy.rs` does.
 fn plain_manifest() -> Manifest {
     let mut m = manifest("plain-plug", TOKEN_SECRET);
-    m.hosts.push("localhost".into());
-    for secret in &mut m.secrets {
-        secret.hosts.push("localhost".into());
-    }
+    m.add_loopback_host_for_test();
     m
 }
 
@@ -118,7 +117,7 @@ fn loaded(manifest: Manifest, origin: Origin) -> LoadedPlugin {
     LoadedPlugin {
         manifest,
         origin,
-        runtime: Err("never runs".into()),
+        backend: Err("never runs".into()),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -287,50 +286,68 @@ async fn fixture_with_harness(make: fn() -> Vec<LoadedPlugin>, harness: FakeHarn
         path
     };
     let (bin, scratch) = (dir("bin"), dir("scratch"));
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let commands = CommandFinder::new(vec![bin.clone()]);
-    let secrets = SecretsService::new(&paths, &make(), commands.clone(), bus.clone());
-    let plugins = PluginManager::start(
+    let (plugins, secrets) = PluginManager::start_with_secrets(
         store.clone(),
         bus.clone(),
-        Arc::new(secrets.clone()),
         make(),
         ManagerConfig {
-            commands,
+            commands: commands.clone(),
             ..ManagerConfig::default()
+        },
+        |view, plugins| {
+            let svc = SecretsService::new(&paths, plugins, commands, bus.clone(), Some(view));
+            (Arc::new(svc.clone()), svc)
         },
     )
     .await
     .unwrap();
-    secrets.connect(plugins.view());
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: Some(Arc::new(secrets.clone())),
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths.clone(),
+        tasks.clone(),
     );
     let state = AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -352,6 +369,7 @@ impl Fx {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
@@ -1401,13 +1419,19 @@ async fn the_client_s_agent_variable_calls_keep_the_name_one_segment() {
             );
         }
     }
-    // A name a URL cannot carry is not found here, and nothing is sent.
+    // A name a URL cannot carry is refused locally, and nothing is sent.
     let sent = seen_by_router.lock().unwrap().len();
     for odd in ["", ".", ".."] {
-        let (status, code, _) = api(client.remove_agent_variable(odd).await);
-        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
-        let (status, code, _) = api(client.set_agent_variable(odd, &pointer).await.map(drop));
-        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
+        let err = client.remove_agent_variable(odd).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
+        let err = client.set_agent_variable(odd, &pointer).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
     }
     assert_eq!(seen_by_router.lock().unwrap().len(), sent);
     assert_eq!(fx.read(), format!("{HEADER}\n\n"));
@@ -1482,6 +1506,7 @@ async fn delete_is_among_the_cors_methods() {
     let req = Request::builder()
         .method(Method::OPTIONS)
         .uri("/v1/secrets/plugins/plain-plug/token")
+        .header(header::HOST, "127.0.0.1")
         .header(header::ORIGIN, "http://localhost:5173")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
         .body(Body::empty())
@@ -1722,8 +1747,8 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
         )
     );
     // Each segment is percent-encoded, so no id names another route; one a
-    // URL cannot carry is not found here.
-    for odd in ["a/b", "..", ".", "a?b", ""] {
+    // URL cannot carry is refused locally.
+    for odd in ["a/b", "a?b"] {
         let (status, _, _) = api(client.remove_plugin_secret(odd, "token").await.map(drop));
         assert_eq!(status, 404, "{odd:?}");
         let (status, _, _) = api(client
@@ -1731,6 +1756,21 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
             .await
             .map(drop));
         assert_eq!(status, 404, "{odd:?}");
+    }
+    for odd in ["..", ".", ""] {
+        let err = client.remove_plugin_secret(odd, "token").await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
+        let err = client
+            .set_plugin_secret("plain-plug", odd, &pointer)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
     }
     let seen_by_router = seen_by_router.lock().unwrap();
     for path in [
@@ -2091,15 +2131,13 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     let request = || async {
         let call = services.begin_call(CallPurpose::Sync);
         let response = call
-            .http(HttpRequest {
-                method: HttpMethod::Get,
-                url: format!("http://127.0.0.1:{}/", addr.port()),
-                headers: Vec::new(),
-                body: None,
-                auth: Some(Auth::Bearer {
-                    secret: "token".into(),
-                }),
-            })
+            .http(
+                HttpRequest::get(format!("http://127.0.0.1:{}/", addr.port())).with_auth(Some(
+                    Auth::Bearer {
+                        secret: "token".into(),
+                    },
+                )),
+            )
             .await
             .unwrap();
         assert_eq!(response.status, 200);
@@ -2306,12 +2344,9 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     }
     assert!(!fx.read().contains("agent_env"), "{}", fx.read());
 
-    // The agent's environment, given to an agent and to polish passes, as
-    // the daemon connects it: GH_TOKEN, set through PUT, to agent-5ecret.
+    // The agent's environment is connected to the service at startup:
+    // GH_TOKEN, set through PUT, to agent-5ecret.
     let _agent = set_var("A1_API_LEAK_AGENT", "agent-5ecret");
-    fx.state
-        .service
-        .set_agent_env(Arc::new(fx.state.secrets.clone()));
     let (status, body) = fx
         .send(
             Method::PUT,
@@ -2530,10 +2565,10 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             .collect::<Vec<_>>()
     );
     assert!(
-        backlog.iter().any(|e| matches!(&e.kind,
-            EventKind::TurnDelta { agent_id, text, .. }
-                if json!(agent_id) == agent && text.contains("[GH_TOKEN]"))),
-        "no turn's text streamed"
+        !backlog
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnDelta { .. })),
+        "TurnDelta must not be published on the event bus"
     );
 
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
@@ -2554,11 +2589,44 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     assert_no_value(&serde_json::to_string(&fx.state.plugins.list().await).unwrap());
     // The database's file exists and is not empty, and with its log it
     // holds the transcript: so the search reads where a value would be.
-    let mut database = fs::read(fx.tmp.path().join("smithagents.db")).unwrap();
+    let state_db = fx.tmp.path().join("smithagents.db");
+    let cache_db = Store::cache_db_path(&state_db);
+    let mut database = fs::read(&state_db).unwrap();
     assert!(!database.is_empty(), "the database's file is empty");
-    match fs::read(fx.tmp.path().join("smithagents.db-wal")) {
-        Ok(bytes) => database.extend(bytes),
-        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+    for extra in [
+        fx.tmp.path().join("smithagents.db-wal"),
+        cache_db.clone(),
+        fx.tmp.path().join("smithagents-cache.db-wal"),
+    ] {
+        match fs::read(&extra) {
+            Ok(bytes) => database.extend(bytes),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for base in [&state_db, &cache_db] {
+            assert_eq!(
+                fs::metadata(base).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                base.display()
+            );
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = base.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = std::path::PathBuf::from(sidecar);
+                if sidecar.exists() {
+                    assert_eq!(
+                        fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                        0o600,
+                        "{}",
+                        sidecar.display()
+                    );
+                }
+            }
+        }
     }
     let holds = |text: &[u8]| database.windows(text.len()).any(|w| w == text);
     assert!(holds(b"the token is [GH_TOKEN], as asked"));

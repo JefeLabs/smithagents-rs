@@ -135,13 +135,18 @@ pub fn asks_to_acknowledge(error: &LinkError) -> bool {
 
 pub fn send_failure(error: &LinkError) -> SendFailure {
     match error {
-        LinkError::NotConnected | LinkError::Client(ClientError::File { .. }) => {
-            SendFailure::NotSent
-        }
-        LinkError::Client(ClientError::Http(e)) if e.is_connect() => SendFailure::NotSent,
+        LinkError::NotConnected
+        | LinkError::Client(
+            ClientError::File { .. } | ClientError::Connect(_) | ClientError::InvalidPathSegment,
+        ) => SendFailure::NotSent,
         LinkError::Stopped
         | LinkError::Client(
-            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+            ClientError::Timeout
+            | ClientError::Transport(_)
+            | ClientError::Decode { .. }
+            | ClientError::ResponseTooLarge { .. }
+            | ClientError::WebSocket(_)
+            | ClientError::EventsHandshakeTooLarge,
         ) => SendFailure::MayExist,
         LinkError::Client(ClientError::Api { status, code, .. }) => match code.as_str() {
             "submission_not_found" => SendFailure::NotRecorded,
@@ -410,7 +415,14 @@ pub fn submit_error_text(error: &LinkError) -> String {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => LINK_STOPPED_TEXT.to_owned(),
         LinkError::Client(
-            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+            ClientError::Timeout
+            | ClientError::Connect(_)
+            | ClientError::Transport(_)
+            | ClientError::Decode { .. }
+            | ClientError::ResponseTooLarge { .. }
+            | ClientError::WebSocket(_)
+            | ClientError::EventsHandshakeTooLarge
+            | ClientError::InvalidPathSegment,
         ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {

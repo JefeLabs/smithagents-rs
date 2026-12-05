@@ -90,20 +90,24 @@ mod runs;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::future::Shared;
+use futures::FutureExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, rems, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, WeakEntity, WeakFocusHandle, Window,
+    Subscription, WeakFocusHandle, Window,
 };
 use smithagents_center_host::{CenterTabHost, HostError};
 use smithagents_client::remote::{parse_address, BundleRoots, InstallKind, Remote};
 
-use crate::app_state::AppStateStore;
-use crate::engine::Engine;
+use crate::app_state::{AppStateStore, APP_STATE_FILE_NAME};
+use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
+use crate::persistence::PersistenceWorker;
 use crate::remote_runner::RemoteRunner;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
@@ -121,8 +125,9 @@ use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, AddRefused, Kept, LoadedList, Place,
     RemoveRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace,
     WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
-    MORE_RUNTIMES_UNREADABLE_TEXT,
+    MORE_RUNTIMES_UNREADABLE_TEXT, WORKSPACES_FILE,
 };
+use crate::AppPersistence;
 
 gpui_kit::actions!(
     smithagents_app,
@@ -162,8 +167,13 @@ const SAME_RUNTIME_TEXT: &str =
 /// Call it after [`crate::shell::init`]. The menu bar shows ⇧⌘O on its
 /// "Workspaces…" item ([`crate::shell::app_menus`]).
 pub fn init(cx: &mut App) {
+    let show_workspaces_key = if cfg!(target_os = "macos") {
+        "cmd-shift-o"
+    } else {
+        "ctrl-shift-o"
+    };
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-o", ShowWorkspaces, Some(KEY_CONTEXT)),
+        KeyBinding::new(show_workspaces_key, ShowWorkspaces, Some(KEY_CONTEXT)),
         KeyBinding::new(
             "escape",
             CloseWorkspaces,
@@ -227,6 +237,7 @@ pub struct AppRoot {
     /// The start page, drawn over the shell while `page_shown`.
     page: Entity<WorkspacesPage>,
     page_shown: bool,
+    page_occlusion: Option<OcclusionGuard>,
     /// Tracked on the element that holds the shell: the focus entering it
     /// while the page is shown goes to the page.
     shell_area: FocusHandle,
@@ -248,17 +259,21 @@ pub struct AppRoot {
     /// The runtime of the open Workspace the shell shows, and is connected
     /// to.
     shown: RuntimeId,
-    /// The open shell's Workspace card, which the shell owns: a saved
-    /// change to the open Workspace gives it the Workspace anew.
-    card: WeakEntity<WorkspaceCard>,
+    /// Shared background coalescing writer (installed in desktop `run`, optional in tests).
+    persistence: Option<Arc<PersistenceWorker>>,
     /// How the root reaches another machine.
     remote: RemoteOptions,
     /// Where the page's operations over SSH run: started as the root is
-    /// built, dropped as it shuts down, which cancels what still runs there.
+    /// built, shut down off the UI thread.
     runner: Option<RemoteRunner>,
+    /// Shared handle to await an already-started non-blocking runner shutdown
+    /// if `on_release` ran before `on_app_quit`.
+    runner_shutdown: Option<Shared<futures::future::LocalBoxFuture<'static, ()>>>,
     /// The page's operation under way, and what the root keeps of the
     /// operations that ended.
     runs: runs::Runs,
+    /// Pending async confirmed save of `app-workspaces.json`, when `persistence` is active.
+    list_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -281,6 +296,7 @@ impl AppRoot {
             None => Box::new(PlaceholderHost) as Box<dyn CenterTabHost>,
         };
         let engine = Engine::new(host);
+        crate::views::overlay::register_window_engine(window, &engine, cx);
         // A failure is the shell's to say: its own attach answers the same.
         if let Err(e) = engine.attach(&*window) {
             // The error's text can hold what the engine reports: its kind only.
@@ -293,6 +309,7 @@ impl AppRoot {
             };
             tracing::debug!("the web engine cannot attach to the window: {kind}");
         }
+        let window_handle = window.window_handle();
 
         let mut store = if list_read_only {
             WorkspacesStore::read_only(&app_home)
@@ -309,11 +326,22 @@ impl AppRoot {
         // written to its `app-state.json`.
         let remembered =
             AppStateStore::new(&workspace_folder(&app_home, &workspace.id)).shown_runtime();
-        let runtime = runtime_to_show(&workspace, remembered.as_deref())
-            .expect("the Workspace opened at launch has a runtime this version can use")
-            .clone();
+        // The Workspace opened at launch is one this version opens, so it has
+        // a usable runtime; the built-in Workspace stands in should it not.
+        let (workspace, runtime) = match runtime_to_show(&workspace, remembered.as_deref()) {
+            Some(runtime) => {
+                let runtime = runtime.clone();
+                (workspace, runtime)
+            }
+            None => {
+                let local = Workspace::local();
+                let runtime = Runtime::first_of(&local.id, Place::ThisComputer);
+                (local, runtime)
+            }
+        };
         tracing::info!(workspace = %workspace.id, runtime = %runtime.id, "opening the Workspace");
-        let (shell, card) = build_shell(
+        let persistence = cx.try_global::<AppPersistence>().map(|p| p.0.clone());
+        let shell = build_shell(
             &mut shells,
             &engine,
             &app_home,
@@ -372,12 +400,32 @@ impl AppRoot {
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
-                this.shut_down(cx);
-                async {}
+                let runner = this.shut_down_sync(cx);
+                let existing = this.runner_shutdown.clone();
+                let persistence = this.persistence.clone();
+                async move {
+                    if let Some(runner) = runner {
+                        runner.shutdown_async().await;
+                    }
+                    if let Some(task) = existing {
+                        task.await;
+                    }
+                    if let Some(persistence) = persistence {
+                        if !persistence.flush_async(Duration::from_secs(2)).await {
+                            tracing::warn!("timed out flushing persistence writes before quit");
+                        }
+                    }
+                }
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the root before the app quits.
-            cx.on_release(|this, cx| this.shut_down(cx)),
+            cx.on_release(move |this, cx| {
+                crate::views::overlay::unregister_window_engine(window_handle, cx);
+                if let Some(runner) = this.shut_down_sync(cx) {
+                    let task = cx.background_spawn(runner.shutdown_async());
+                    this.runner_shutdown = Some(task.boxed_local().shared());
+                }
+            }),
         ];
         Self {
             engine,
@@ -386,6 +434,7 @@ impl AppRoot {
             shell,
             page,
             page_shown: false,
+            page_occlusion: None,
             shell_area,
             focus_before_page: None,
             store,
@@ -394,10 +443,14 @@ impl AppRoot {
             launch_notice,
             open_id: workspace.id,
             shown: runtime.id,
-            card,
+            persistence,
             remote,
-            runner: Some(RemoteRunner::start()),
+            runner: RemoteRunner::start()
+                .inspect_err(|err| tracing::warn!(kind = ?err.kind(), "cannot start remote runner"))
+                .ok(),
+            runner_shutdown: None,
             runs: runs::Runs::default(),
+            list_save_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -458,7 +511,9 @@ impl AppRoot {
         self.list_on_page(cx);
         let notice = self.launch_notice.clone();
         self.page.update(cx, |page, cx| page.set_notice(notice, cx));
-        self.engine.set_hidden(true);
+        if self.page_occlusion.is_none() {
+            self.page_occlusion = Some(self.engine.occlude(OverlayLayer::WorkspacesPage));
+        }
         if !self.page_shown {
             self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
         }
@@ -557,7 +612,7 @@ impl AppRoot {
         self.page.update(cx, |page, cx| page.close_form(cx));
         // A daemon's log is kept only while the page shows it.
         self.log_hidden(cx);
-        self.engine.set_hidden(false);
+        self.page_occlusion = None;
         let before = self
             .focus_before_page
             .take()
@@ -614,28 +669,43 @@ impl AppRoot {
                         .update(cx, |page, cx| page.form_refused(field, text, cx));
                     return;
                 }
-                let created = self.create_workspace(
-                    name.clone(),
-                    runtime_name.clone(),
-                    place.clone(),
-                    window,
-                    cx,
-                );
-                // A new Workspace whose runtime is another machine is saved
-                // and open: Install's question follows.
-                if let (Ok(id), Place::Ssh(_)) = (&created, place) {
-                    self.ask_install(id, window, cx);
-                }
-                if let Err(text) = created {
-                    self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                if let Some(worker) = self.persistence.clone() {
+                    self.create_workspace_async(
+                        worker,
+                        name.clone(),
+                        runtime_name.clone(),
+                        place.clone(),
+                        window,
+                        cx,
+                    );
+                } else {
+                    let created = self.create_workspace(
+                        name.clone(),
+                        runtime_name.clone(),
+                        place.clone(),
+                        window,
+                        cx,
+                    );
+                    // A new Workspace whose runtime is another machine is saved
+                    // and open: Install's question follows.
+                    if let (Ok(id), Place::Ssh(_)) = (&created, place) {
+                        self.ask_install(id, window, cx);
+                    }
+                    if let Err(text) = created {
+                        self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                    }
                 }
             }
             PageEvent::Rename { id, name } => {
-                let renamed = self.rename_workspace(id, name.clone(), cx);
-                self.page.update(cx, |page, cx| match renamed {
-                    Ok(()) => page.close_form(cx),
-                    Err(text) => page.form_failed(text, cx),
-                });
+                if let Some(worker) = self.persistence.clone() {
+                    self.rename_workspace_async(worker, id.clone(), name.clone(), window, cx);
+                } else {
+                    let renamed = self.rename_workspace(id, name.clone(), cx);
+                    self.page.update(cx, |page, cx| match renamed {
+                        Ok(()) => page.close_form(cx),
+                        Err(text) => page.form_failed(text, cx),
+                    });
+                }
             }
             PageEvent::EditRuntime {
                 workspace,
@@ -648,11 +718,24 @@ impl AppRoot {
                         .update(cx, |page, cx| page.form_refused(field, text, cx));
                     return;
                 }
-                let edited = self.edit_runtime(workspace, runtime, name.clone(), place.clone(), cx);
-                self.page.update(cx, |page, cx| match edited {
-                    Ok(()) => page.close_form(cx),
-                    Err(text) => page.form_failed(text, cx),
-                });
+                if let Some(worker) = self.persistence.clone() {
+                    self.edit_runtime_async(
+                        worker,
+                        workspace.clone(),
+                        runtime.clone(),
+                        name.clone(),
+                        place.clone(),
+                        window,
+                        cx,
+                    );
+                } else {
+                    let edited =
+                        self.edit_runtime(workspace, runtime, name.clone(), place.clone(), cx);
+                    self.page.update(cx, |page, cx| match edited {
+                        Ok(()) => page.close_form(cx),
+                        Err(text) => page.form_failed(text, cx),
+                    });
+                }
             }
             PageEvent::AddRuntime {
                 workspace,
@@ -681,20 +764,29 @@ impl AppRoot {
                     });
                     return;
                 }
+                if let Some(worker) = self.persistence.clone() {
+                    self.add_runtime_async(
+                        worker,
+                        workspace.clone(),
+                        name.clone(),
+                        place.clone(),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 match self.add_runtime(workspace, name.clone(), place.clone(), cx) {
                     Ok(added) => {
-                        self.page.update(cx, |page, cx| page.close_form(cx));
-                        // A runtime on another machine: Install's question
-                        // follows, whose Cancel leaves it listed.
-                        if matches!(place, Place::Ssh(_)) {
-                            self.ask_about(workspace, &added, InstallKind::Install, window, cx);
-                        }
+                        let ssh = matches!(place, Place::Ssh(_));
+                        self.runtime_added(workspace, &added, ssh, window, cx);
                     }
                     Err(text) => self.page.update(cx, |page, cx| page.form_failed(text, cx)),
                 }
             }
             PageEvent::Remove(id) => {
-                if let Err(text) = self.remove_workspace(id, cx) {
+                if let Some(worker) = self.persistence.clone() {
+                    self.remove_workspace_async(worker, id.clone(), window, cx);
+                } else if let Err(text) = self.remove_workspace(id, cx) {
                     self.page
                         .update(cx, |page, cx| page.remove_failed(text, cx));
                 }
@@ -735,7 +827,15 @@ impl AppRoot {
             }
             PageEvent::StepsLog => self.steps_log(window, cx),
             PageEvent::RemoveRuntime { workspace, runtime } => {
-                if let Err(text) = self.remove_runtime(workspace, runtime, cx) {
+                if let Some(worker) = self.persistence.clone() {
+                    self.remove_runtime_async(
+                        worker,
+                        workspace.clone(),
+                        runtime.clone(),
+                        window,
+                        cx,
+                    );
+                } else if let Err(text) = self.remove_runtime(workspace, runtime, cx) {
                     self.page
                         .update(cx, |page, cx| page.remove_failed(text, cx));
                 }
@@ -776,6 +876,33 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<WorkspaceId, String> {
+        let (id, made) = self.create_in_list(name, runtime_name, place)?;
+        if let Err(e) = self.store.save(&self.list) {
+            tracing::warn!(
+                workspace = %id,
+                kind = ?e.kind(),
+                "cannot save the list of Workspaces"
+            );
+            self.list.remove(&id);
+            self.remove_folder_made(&id, made);
+            return Err(save_failed_text(&e));
+        }
+        self.open_workspace(&id, window, cx);
+        self.focus_before_page = None;
+        self.hide_page(window, cx);
+        Ok(id)
+    }
+
+    /// What a create does before it saves ([`AppRoot::create_workspace`]):
+    /// its checks, then the entry added to the list and its folder made.
+    /// Answers the new id and whether this call made the folder; refused,
+    /// the list as it was and no folder made.
+    fn create_in_list(
+        &mut self,
+        name: String,
+        runtime_name: Option<String>,
+        place: Place,
+    ) -> Result<(WorkspaceId, bool), String> {
         if self.store.is_read_only() {
             tracing::info!("not creating a Workspace: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -812,30 +939,7 @@ impl AppRoot {
                 return Err(folder_failed_text(&folder, &e));
             }
         };
-        if let Err(e) = self.store.save(&self.list) {
-            tracing::warn!(
-                workspace = %id,
-                kind = ?e.kind(),
-                "cannot save the list of Workspaces"
-            );
-            self.list.remove(&id);
-            if made {
-                let folder = workspace_folder(&self.app_home, &id);
-                // `remove_dir` refuses a folder that is no longer empty.
-                if let Err(e) = fs::remove_dir(&folder) {
-                    tracing::warn!(
-                        workspace = %id,
-                        kind = ?e.kind(),
-                        "cannot remove the Workspace's folder again"
-                    );
-                }
-            }
-            return Err(save_failed_text(&e));
-        }
-        self.open_workspace(&id, window, cx);
-        self.focus_before_page = None;
-        self.hide_page(window, cx);
-        Ok(id)
+        Ok((id, made))
     }
 
     /// Gives Workspace `id` the name `name`, checked and trimmed again
@@ -863,6 +967,14 @@ impl AppRoot {
         name: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let before = self.rename_in_list(id, name)?;
+        self.save_change(before, cx)
+    }
+
+    /// What a rename does before it saves ([`AppRoot::rename_workspace`]):
+    /// its checks, then the list changed. Answers the list as it was before;
+    /// refused, the list as it was.
+    fn rename_in_list(&mut self, id: &WorkspaceId, name: String) -> Result<WorkspaceList, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %id, "not renaming: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -877,7 +989,7 @@ impl AppRoot {
             return Err(NOT_LISTED_TEXT.to_owned());
         }
         tracing::info!(workspace = %id, "renaming a Workspace");
-        self.save_change(before, cx)
+        Ok(before)
     }
 
     /// Gives the runtime `runtime` of Workspace `workspace` the name `name`,
@@ -922,6 +1034,20 @@ impl AppRoot {
         place: Place,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let before = self.edit_in_list(workspace, runtime, name, place)?;
+        self.save_change(before, cx)
+    }
+
+    /// What an edit does before it saves ([`AppRoot::edit_runtime`]): its
+    /// checks, then the list changed. Answers the list as it was before;
+    /// refused, the list as it was.
+    fn edit_in_list(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        name: Option<String>,
+        place: Place,
+    ) -> Result<WorkspaceList, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %workspace, "not editing a runtime: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -1003,7 +1129,7 @@ impl AppRoot {
             return Err(text);
         }
         tracing::info!(workspace = %workspace, "editing a runtime");
-        self.save_change(before, cx)
+        Ok(before)
     }
 
     /// Adds to Workspace `workspace` a runtime named `name` (checked and
@@ -1040,6 +1166,24 @@ impl AppRoot {
         place: Place,
         cx: &mut Context<Self>,
     ) -> Result<RuntimeId, String> {
+        let added = self.add_runtime_in_list(workspace, name, place)?;
+        if let Err(text) = self.save_change(added.before, cx) {
+            self.remove_folder_made(workspace, added.made);
+            return Err(text);
+        }
+        Ok(added.id)
+    }
+
+    /// What an Add does before it saves ([`AppRoot::add_runtime`]): its
+    /// checks, then the folder made when it is this computer's and missing,
+    /// then the runtime added to the list. Refused, the list as it was and
+    /// no folder made.
+    fn add_runtime_in_list(
+        &mut self,
+        workspace: &WorkspaceId,
+        name: Option<String>,
+        place: Place,
+    ) -> Result<AddedRuntime, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %workspace, "not adding a runtime: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -1095,11 +1239,27 @@ impl AppRoot {
         } else {
             tracing::info!(workspace = %workspace, runtime = %added, "adding a runtime on another machine");
         }
-        if let Err(text) = self.save_change(before, cx) {
-            self.remove_folder_made(workspace, made);
-            return Err(text);
+        Ok(AddedRuntime {
+            id: added,
+            before,
+            made,
+        })
+    }
+
+    /// After a saved Add: the form closes, and for a runtime on another
+    /// machine Install's question follows, whose Cancel leaves it listed.
+    fn runtime_added(
+        &mut self,
+        workspace: &WorkspaceId,
+        added: &RuntimeId,
+        on_another_machine: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page.update(cx, |page, cx| page.close_form(cx));
+        if on_another_machine {
+            self.ask_about(workspace, added, InstallKind::Install, window, cx);
         }
-        Ok(added)
     }
 
     /// Removes the folder of Workspace `workspace` when `made` (this call
@@ -1180,6 +1340,14 @@ impl AppRoot {
         id: &WorkspaceId,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let before = self.remove_in_list(id)?;
+        self.save_change(before, cx)
+    }
+
+    /// What a remove does before it saves ([`AppRoot::remove_workspace`]):
+    /// its checks, then the entry taken out. Answers the list as it was
+    /// before; refused, the list as it was.
+    fn remove_in_list(&mut self, id: &WorkspaceId) -> Result<WorkspaceList, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %id, "not removing: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -1195,7 +1363,7 @@ impl AppRoot {
             return Err(NOT_LISTED_TEXT.to_owned());
         }
         tracing::info!(workspace = %id, "removing a Workspace from the list; its folder stays");
-        self.save_change(before, cx)
+        Ok(before)
     }
 
     /// Takes `runtime` out of Workspace `workspace` and saves the list
@@ -1225,6 +1393,18 @@ impl AppRoot {
         runtime: &RuntimeRef,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let before = self.remove_runtime_in_list(workspace, runtime)?;
+        self.save_change(before, cx)
+    }
+
+    /// What a runtime's remove does before it saves
+    /// ([`AppRoot::remove_runtime`]): its checks, then the runtime taken out.
+    /// Answers the list as it was before; refused, the list as it was.
+    fn remove_runtime_in_list(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeRef,
+    ) -> Result<WorkspaceList, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %workspace, "not removing a runtime: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
@@ -1260,7 +1440,7 @@ impl AppRoot {
             RuntimeRef::Place { .. } => tracing::info!(workspace = %workspace,
                 "removing a runtime from the list; nothing else is touched"),
         }
-        self.save_change(before, cx)
+        Ok(before)
     }
 
     /// Saves the list just changed, through the one store that loaded it;
@@ -1285,28 +1465,272 @@ impl AppRoot {
         saved.map_err(|e| save_failed_text(&e))
     }
 
-    /// Gives the open shell's card the open Workspace as the list holds it
-    /// now, and the shell's state its name as shown, then draws them: a
-    /// name is a label, and shows at once. Nothing else of the shell
-    /// changes: its link is neither stopped nor started, and the name its
-    /// runtime is said by in a sentence stays the one the link was started
-    /// with, until it is opened again.
+    /// Single source of truth: updates [`WorkspaceMeta`], which wakes both the
+    /// card and the shell header.
     fn open_workspace_changed(&mut self, cx: &mut Context<Self>) {
-        // The open Workspace is never removed, and its first runtime never
-        // changes kind: it is always one this version opens.
         let Some(open) = self.list.workspace(&self.open_id).cloned() else {
             return;
         };
-        let name = shown_name_or_id(&open.name, &open.id);
-        let state = self.shell.read(cx).state().clone();
-        state.update(cx, |state, cx| {
-            state.set_workspace_name(name);
-            cx.notify();
+        let meta = self.shell.read(cx).services().meta.clone();
+        let shown = self.shown.clone();
+        meta.update(cx, |meta, cx| meta.set_workspace(open, &shown, cx));
+    }
+
+    fn save_change_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        before: WorkspaceList,
+        close_form_on_ok: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.store.writable() {
+            tracing::info!(kind = ?e.kind(), "not saving the list: cannot be written");
+            self.list = before;
+            let text = save_failed_text(&e);
+            self.page.update(cx, |page, cx| {
+                if close_form_on_ok {
+                    page.form_failed(text, cx);
+                } else {
+                    page.remove_failed(text, cx);
+                }
+            });
+            return;
+        }
+        let bytes = match self.store.save_bytes(&self.list) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.list = before;
+                let text = save_failed_text(&e);
+                self.page.update(cx, |page, cx| {
+                    if close_form_on_ok {
+                        page.form_failed(text, cx);
+                    } else {
+                        page.remove_failed(text, cx);
+                    }
+                });
+                return;
+            }
+        };
+        let dir = self.store.home().to_path_buf();
+        let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
+        let task = cx.spawn_in(window, async move |root, cx| {
+            let res = fut.await;
+            let _ = root.update(cx, |root, cx| {
+                root.list_save_task = None;
+                match res {
+                    Ok(()) => {
+                        if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
+                            root.open_workspace_changed(cx);
+                        }
+                        root.list_on_page(cx);
+                        if close_form_on_ok {
+                            root.page.update(cx, |page, cx| page.close_form(cx));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
+                        root.list = before;
+                        root.list_on_page(cx);
+                        let text = save_failed_text(&e);
+                        root.page.update(cx, |page, cx| {
+                            if close_form_on_ok {
+                                page.form_failed(text, cx);
+                            } else {
+                                page.remove_failed(text, cx);
+                            }
+                        });
+                    }
+                }
+            });
         });
-        // The card lives as long as the shell that owns it.
-        let _ = self
-            .card
-            .update(cx, |card, cx| card.set_workspace(open, cx));
+        self.list_save_task = Some(task);
+    }
+
+    fn create_workspace_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        name: String,
+        runtime_name: Option<String>,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ask_ssh = matches!(place, Place::Ssh(_));
+        let (id, made) = match self.create_in_list(name, runtime_name, place) {
+            Ok(created) => created,
+            Err(text) => {
+                self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                return;
+            }
+        };
+        let bytes = match self.store.save_bytes(&self.list) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(workspace = %id, kind = ?e.kind(), "cannot save the list of Workspaces");
+                self.list.remove(&id);
+                self.remove_folder_made(&id, made);
+                self.page
+                    .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+                return;
+            }
+        };
+        let dir = self.store.home().to_path_buf();
+        let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
+        let task = cx.spawn_in(window, async move |root, cx| {
+            let res = fut.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                root.list_save_task = None;
+                match res {
+                    Ok(()) => {
+                        root.open_workspace(&id, window, cx);
+                        root.focus_before_page = None;
+                        root.hide_page(window, cx);
+                        if ask_ssh {
+                            root.ask_install(&id, window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            workspace = %id,
+                            kind = ?e.kind(),
+                            "cannot save the list of Workspaces"
+                        );
+                        root.list.remove(&id);
+                        root.remove_folder_made(&id, made);
+                        root.page
+                            .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+                    }
+                }
+            });
+        });
+        self.list_save_task = Some(task);
+    }
+
+    fn rename_workspace_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        id: WorkspaceId,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.rename_in_list(&id, name) {
+            Ok(before) => self.save_change_async(worker, before, true, window, cx),
+            Err(text) => self.page.update(cx, |page, cx| page.form_failed(text, cx)),
+        }
+    }
+
+    fn edit_runtime_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        name: Option<String>,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.edit_in_list(&workspace, &runtime, name, place) {
+            Ok(before) => self.save_change_async(worker, before, true, window, cx),
+            Err(text) => self.page.update(cx, |page, cx| page.form_failed(text, cx)),
+        }
+    }
+
+    fn remove_workspace_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.remove_in_list(&id) {
+            Ok(before) => self.save_change_async(worker, before, false, window, cx),
+            Err(text) => self
+                .page
+                .update(cx, |page, cx| page.remove_failed(text, cx)),
+        }
+    }
+
+    /// [`AppRoot::remove_runtime`] with the list saved by `worker`, off the
+    /// UI thread; the page says why when it is refused or the save fails.
+    fn remove_runtime_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        workspace: WorkspaceId,
+        runtime: RuntimeRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.remove_runtime_in_list(&workspace, &runtime) {
+            Ok(before) => self.save_change_async(worker, before, false, window, cx),
+            Err(text) => self
+                .page
+                .update(cx, |page, cx| page.remove_failed(text, cx)),
+        }
+    }
+
+    /// [`AppRoot::add_runtime`] with the list saved by `worker`, off the UI
+    /// thread: once saved, the open Workspace's card is given it anew, the
+    /// page lists the Workspaces again and [`AppRoot::runtime_added`]
+    /// follows; refused, or a save that fails, the form says why, and a
+    /// failed save takes the runtime back out and removes a folder this Add
+    /// made when it is still empty.
+    fn add_runtime_async(
+        &mut self,
+        worker: Arc<PersistenceWorker>,
+        workspace: WorkspaceId,
+        name: Option<String>,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ssh = matches!(place, Place::Ssh(_));
+        let added = match self.add_runtime_in_list(&workspace, name, place) {
+            Ok(added) => added,
+            Err(text) => {
+                self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                return;
+            }
+        };
+        let AddedRuntime { id, before, made } = added;
+        let bytes = match self.store.save_bytes(&self.list) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
+                self.list = before;
+                self.remove_folder_made(&workspace, made);
+                self.page
+                    .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+                return;
+            }
+        };
+        let dir = self.store.home().to_path_buf();
+        let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
+        let task = cx.spawn_in(window, async move |root, cx| {
+            let res = fut.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                root.list_save_task = None;
+                match res {
+                    Ok(()) => {
+                        if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
+                            root.open_workspace_changed(cx);
+                        }
+                        root.list_on_page(cx);
+                        root.runtime_added(&workspace, &id, ssh, window, cx);
+                    }
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
+                        root.list = before;
+                        root.list_on_page(cx);
+                        root.remove_folder_made(&workspace, made);
+                        root.page
+                            .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+                    }
+                }
+            });
+        });
+        self.list_save_task = Some(task);
     }
 
     fn on_show_workspaces(
@@ -1388,7 +1812,16 @@ impl AppRoot {
         };
         tracing::info!(workspace = %id, runtime = %runtime.id, "opening the Workspace");
         self.list.set_last_opened(id);
-        let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
+        let status = if let Some(worker) = &self.persistence {
+            save_for_switch_async(
+                &self.store,
+                &self.list,
+                self.unsaved_notice.as_deref(),
+                worker,
+            )
+        } else {
+            save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref())
+        };
 
         self.replace_shell(
             &workspace,
@@ -1450,11 +1883,7 @@ impl AppRoot {
             return;
         }
         tracing::info!(workspace = %workspace.id, runtime = %target.id, "showing another runtime");
-        let folder = workspace_folder(&self.app_home, &workspace.id);
-        if let Err(e) = AppStateStore::new(&folder).set_shown_runtime(&target.id) {
-            tracing::warn!(workspace = %workspace.id, kind = ?e.kind(),
-                "cannot remember the runtime shown");
-        }
+        self.remember_shown(&workspace.id, &target.id);
         let focused = self.page_shown.then(|| window.focused(cx)).flatten();
         self.replace_shell(
             &workspace,
@@ -1473,6 +1902,33 @@ impl AppRoot {
             focused.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Remembers `runtime` as the runtime shown of Workspace `workspace` in
+    /// its `app-state.json` ([`AppStateStore::set_shown_runtime`]): through
+    /// the persistence worker when there is one, made over what the file
+    /// holds when its turn comes, after the shell's own saves queued before
+    /// it. A failure is logged by its kind, and nothing else.
+    fn remember_shown(&self, workspace: &WorkspaceId, runtime: &RuntimeId) {
+        let folder = workspace_folder(&self.app_home, workspace);
+        let store = AppStateStore::new(&folder);
+        let Some(worker) = &self.persistence else {
+            if let Err(e) = store.set_shown_runtime(runtime) {
+                tracing::warn!(workspace = %workspace, kind = ?e.kind(),
+                    "cannot remember the runtime shown");
+            }
+            return;
+        };
+        let (shown, logged) = (runtime.clone(), workspace.clone());
+        worker.enqueue_update(
+            folder,
+            APP_STATE_FILE_NAME.to_owned(),
+            Box::new(move || store.shown_runtime_bytes(&shown)),
+            Some(Box::new(move |e| {
+                tracing::warn!(workspace = %logged, kind = ?e.kind(),
+                    "cannot remember the runtime shown");
+            })),
+        );
     }
 
     /// Shuts the current shell down, takes its notifications off the window
@@ -1497,7 +1953,7 @@ impl AppRoot {
         window.clear_notifications(cx);
         // Replacing the shell drops the root's handle, the only one: the old
         // shell is released when this update ends, and its card with it.
-        (self.shell, self.card) = build_shell(
+        self.shell = build_shell(
             &mut self.shells,
             &self.engine,
             &self.app_home,
@@ -1512,16 +1968,56 @@ impl AppRoot {
     }
 
     /// Shuts the shell down (its tabs close on the engine), then the engine,
-    /// then drops the runner: what still runs there is cancelled (an `ssh`
-    /// under way is killed with its process group) and its thread joined;
-    /// each happens once, whichever of quit and close comes first.
-    fn shut_down(&mut self, cx: &mut App) {
+    /// then takes the runner so the caller can shut it down off the UI thread.
+    fn shut_down_sync(&mut self, cx: &mut App) -> Option<RemoteRunner> {
+        self.page_occlusion = None;
         self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
-        // Steps under way end here, with the runner: none is left without
-        // an owner, and nothing is opened again or asked.
         self.runs_end_with_the_window();
-        drop(self.runner.take());
+        self.runner.take()
+    }
+}
+
+/// A runtime an Add put in the list, before the list is saved
+/// ([`AppRoot::add_runtime`]).
+struct AddedRuntime {
+    /// Its new id.
+    id: RuntimeId,
+    /// The list as it was before the Add.
+    before: WorkspaceList,
+    /// Whether the Add made the Workspace's folder.
+    made: bool,
+}
+
+fn save_for_switch_async(
+    store: &WorkspacesStore,
+    list: &WorkspaceList,
+    unsaved_notice: Option<&str>,
+    worker: &Arc<PersistenceWorker>,
+) -> Option<String> {
+    if let Some(notice) = unsaved_notice {
+        let _ = notice;
+        return None;
+    }
+    if store.is_read_only() {
+        return None;
+    }
+    if let Err(err) = store.writable() {
+        return Some(format!("Could not save the list of Workspaces: {err}"));
+    }
+    match store.save_bytes(list) {
+        Ok(bytes) => {
+            worker.enqueue(
+                store.home().to_path_buf(),
+                WORKSPACES_FILE.to_string(),
+                bytes,
+                Some(Box::new(move |err| {
+                    tracing::warn!(kind = ?err.kind(), "cannot save the list of Workspaces");
+                })),
+            );
+            None
+        }
+        Err(err) => Some(format!("Could not save the list of Workspaces: {err}")),
     }
 }
 
@@ -1529,8 +2025,9 @@ impl AppRoot {
 /// `shells` for them and the Workspace's folder, on its own host on `engine`,
 /// with the Workspace's name as shown, whether the runtime is on another
 /// machine and its name in a sentence, which its link starts with, and its
-/// Workspace card, which shows the runtime and which only the shell holds
-/// (the root keeps the weak handle returned with it). It takes the focus.
+/// Workspace card, which shows the runtime and which only the shell holds;
+/// its saves go through the app's persistence worker when there is one (the
+/// one the root holds). It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -1539,7 +2036,8 @@ fn build_shell(
     runtime: &Runtime,
     window: &mut Window,
     cx: &mut Context<AppRoot>,
-) -> (Entity<Shell>, WeakEntity<WorkspaceCard>) {
+) -> Entity<Shell> {
+    let persistence = cx.try_global::<AppPersistence>().map(|p| p.0.clone());
     let mut options = shells(
         workspace,
         runtime,
@@ -1548,18 +2046,25 @@ fn build_shell(
     options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
     options.workspace_is_remote = matches!(runtime.place, Place::Ssh(_));
     options.runtime_name = Some(runtime_in_sentence(runtime));
+    options.persistence = persistence.clone();
+    if let Some(feedback) = options.feedback.as_mut() {
+        feedback.persistence = persistence;
+    }
     let shell_host = engine.shell_host();
+    options.engine = Some(engine.clone());
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
     }));
     let shell = cx.new(|cx| Shell::new(options, window, cx));
-    let state = shell.read(cx).state().clone();
+    let services = shell.read(cx).services().clone();
+    services.meta.update(cx, |meta, cx| {
+        meta.set_workspace(workspace.clone(), &runtime.id, cx)
+    });
     let root = cx.weak_entity();
     let card =
-        cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), runtime.id.clone(), cx));
-    let weak_card = card.downgrade();
+        cx.new(|cx| WorkspaceCard::new(root, services, workspace.clone(), runtime.id.clone(), cx));
     shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
-    (shell, weak_card)
+    shell
 }
 
 /// The sentence for a value of `place` the file would not read back (a
@@ -1582,14 +2087,15 @@ fn runtime_refused(place: &Place) -> Option<&'static str> {
 /// Says `text` in `shell`'s status bar as an error the connection coming up
 /// does not clear: it is about the app.
 fn say_lasting(shell: &Entity<Shell>, text: String, cx: &mut App) {
-    let state = shell.read(cx).state().clone();
-    state.update(cx, |state, cx| {
-        state.set_lasting_status(StatusMessage::error(text), cx)
+    let chrome = shell.read(cx).services().chrome.clone();
+    chrome.update(cx, |chrome, cx| {
+        chrome.set_lasting_status(StatusMessage::error(text), cx)
     });
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::views::overlay::sync_dialog_occlusion(window, cx);
         let annotating = self.shell.read(cx).annotator().is_some();
         div()
             .key_context(KEY_CONTEXT)

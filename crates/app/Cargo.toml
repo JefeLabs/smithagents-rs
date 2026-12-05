@@ -25,11 +25,13 @@ smithagents-theme = { path = "../theme" }
 smithagents-center-host = { path = "../center-host" }
 # The window handle the center tab host attaches to (`CenterTabHost::attach`).
 raw-window-handle.workspace = true
+same-file.workspace = true
 serde.workspace = true
 # `preserve_order`: the list of Workspaces is written back with its keys in
 # the order they were read, those this version does not know among them
 # (`workspaces.rs`). Named here rather than left to another crate's feature.
 serde_json = { workspace = true, features = ["preserve_order"] }
+tempfile.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
@@ -42,16 +44,18 @@ url.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
+fs2.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 # Headless GPUI windows for the shell smoke test (`#[gpui_kit::test]`).
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-# Only to build the client's transport errors in the view-model tests.
-reqwest.workspace = true
-tokio-tungstenite.workspace = true
 # Captures log output to check that no token is ever logged.
 tracing-subscriber.workspace = true
 # The helpers this crate's and the client's integration tests share.
 smithagents-test-support = { path = "../../tools/test-support" }
+# For testing catalog icons against the daemon's SVG check without pulling roxmltree into core.
+smithagents-plugin-host = { path = "../plugin-host" }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }

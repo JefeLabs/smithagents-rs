@@ -33,7 +33,9 @@ use smithagents_plugin_protocol::{
 };
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{
+    LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
 use smithagents_server::secrets::{AgentEnvSource, CheckScope, SecretsError, SecretsService};
 use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
@@ -85,13 +87,7 @@ impl PluginRuntime for Counting {
                 message: "the service refused the token".into(),
             }));
         }
-        Ok(SyncPage {
-            upserts: vec![],
-            deletes: vec![],
-            next_cursor: None,
-            done: true,
-            snapshot_complete: false,
-        })
+        Ok(SyncPage::new(vec![]).with_done(true))
     }
 }
 
@@ -116,7 +112,7 @@ fn consumer_of(id: &str, keys: &[&str], runtime: &Arc<Counting>) -> LoadedPlugin
     LoadedPlugin {
         manifest,
         origin: Origin::Builtin,
-        runtime: Ok(runtime.clone()),
+        backend: Ok(PluginBackend::Code(runtime.clone())),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -213,12 +209,6 @@ impl Fx {
             plugins
         };
         let bus = EventBus::new(4096);
-        let svc = SecretsService::new(
-            &Paths { home: home.clone() },
-            &plugins(),
-            vault.finder(),
-            bus.clone(),
-        );
         let store = Store::open_in_memory().await.unwrap();
         let pair_plug = setup.pair.then_some("pair-plug");
         for consumer in [setup.consumer, "other-plug"].into_iter().chain(pair_plug) {
@@ -233,21 +223,33 @@ impl Fx {
                 .await
                 .unwrap();
         }
-        let m = PluginManager::start(
-            store,
-            bus.clone(),
-            Arc::new(svc.clone()),
-            plugins(),
-            ManagerConfig {
-                commands: vault.finder(),
-                ..ManagerConfig::default()
-            },
-        )
-        .await
-        .unwrap();
-        if setup.connect {
-            svc.connect(m.view());
-        }
+        let cfg = ManagerConfig {
+            commands: vault.finder(),
+            ..ManagerConfig::default()
+        };
+        let (m, svc) = if setup.connect {
+            let paths = Paths { home: home.clone() };
+            let finder = vault.finder();
+            let bus_for_secrets = bus.clone();
+            PluginManager::start_with_secrets(store, bus.clone(), plugins(), cfg, |view, loaded| {
+                let svc = SecretsService::new(&paths, loaded, finder, bus_for_secrets, Some(view));
+                (Arc::new(svc.clone()), svc)
+            })
+            .await
+            .unwrap()
+        } else {
+            let svc = SecretsService::new(
+                &Paths { home: home.clone() },
+                &plugins(),
+                vault.finder(),
+                bus.clone(),
+                None,
+            );
+            let m = PluginManager::start(store, bus.clone(), Arc::new(svc.clone()), plugins(), cfg)
+                .await
+                .unwrap();
+            (m, svc)
+        };
         let fx = Fx {
             dir,
             home,
@@ -974,39 +976,23 @@ async fn a_provider_turned_off_while_its_own_secret_resolves_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_provider_asked_before_the_manager_is_connected_waits_for_it() {
-    let fx = Fx::start(
-        &format!("{CONFIG}{JIRA}"),
-        Setup {
-            connect: false,
-            ..Setup::default()
-        },
-    )
-    .await;
+async fn a_provider_secret_resolves_immediately_at_startup_without_waiting() {
+    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
     fx.vault.set("value", "vault-5ecret\n");
+    let began = tokio::time::Instant::now();
     assert_eq!(
-        fx.svc.overview().await.providers,
-        [vault_info(false, Some(TURNED_OFF))]
+        value(&fx, "jira-plug", "token").await.as_deref(),
+        Some("vault-5ecret")
     );
-    let mut asked = Box::pin(value(&fx, "jira-plug", "token"));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut asked)
-            .await
-            .is_err(),
-        "a resolution before connect waits"
-    );
-    assert!(fx.vault.calls().is_empty());
-    fx.svc.connect(fx.m.view());
-    assert_eq!(asked.await.as_deref(), Some("vault-5ecret"));
+    assert!(began.elapsed() < Duration::from_secs(5), "startup waited");
     assert_eq!(fx.vault.calls().len(), 1);
     assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);
 }
 
-// A service whose `connect` never comes (a daemon that failed between
-// starting the manager and connecting) does not wait for ever: after 10 s
-// on tokio's clock, which this test moves, the provider is turned off.
+// A service created with no manager view (`None`) reports providers as
+// turned off immediately without any 10-second `CONNECT_WAIT` stall.
 #[tokio::test(start_paused = true)]
-async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
+async fn a_provider_without_a_view_is_turned_off_immediately() {
     logs();
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
@@ -1018,6 +1004,7 @@ async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
         &[vault_plugin(), consumer("jira-plug", &jira)],
         vault.finder(),
         EventBus::new(64),
+        None,
     );
     let file = home.join("secrets.toml");
     fs::write(&file, format!("{CONFIG}{JIRA}")).unwrap();
@@ -1034,7 +1021,7 @@ async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
         (st.state, st.message.as_deref()),
         (Unavailable, Some(TURNED_OFF))
     );
-    assert!(began.elapsed() >= Duration::from_secs(10), "it waited");
+    assert!(began.elapsed() < Duration::from_millis(100), "it waited");
     assert!(vault.calls().is_empty());
 }
 
@@ -1548,4 +1535,59 @@ async fn a_check_renews_only_the_held_plugins_of_its_scope_whose_every_secret_re
     assert_eq!(fx.state("other-plug").await, refused);
     assert_eq!(calls(), (1, 1, 0));
     assert_eq!(updates(), before, "nothing was renewed");
+}
+
+#[tokio::test]
+async fn provider_command_receives_op_allowlist_and_drops_ambient_secrets() {
+    struct Unset(&'static str);
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "aws-ambient-5ecret");
+    let _aws = Unset("AWS_SECRET_ACCESS_KEY");
+    std::env::set_var("OPENAI_API_KEY", "sk-openai-ambient-5ecret");
+    let _openai = Unset("OPENAI_API_KEY");
+    std::env::set_var("GH_CONFIG_DIR", "/ambient/gh-cfg");
+    let _gh = Unset("GH_CONFIG_DIR");
+    std::env::set_var("OP_SERVICE_ACCOUNT_TOKEN", "ops-provider-5ecret");
+    let _op = Unset("OP_SERVICE_ACCOUNT_TOKEN");
+
+    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
+    let dump = fx.dir.path().join("provider-env.txt");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.1.0; exit 0; fi\n\
+         env > '{}'\necho resolved-5ecret\n",
+        dump.display()
+    );
+    let bin = fx.vault.bin.join("fake-vault");
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = fx.check_one("jira-plug", "token").await;
+    assert_eq!(status.state, SecretState::Ok);
+
+    let env_text = fs::read_to_string(&dump).unwrap();
+    let names: Vec<&str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    assert!(names.contains(&"HOME"), "{names:?}");
+    assert!(
+        env_text.contains("OP_SERVICE_ACCOUNT_TOKEN=ops-provider-5ecret"),
+        "{names:?}"
+    );
+    assert!(
+        env_text.contains("FAKE_VAULT_CONFIG=cfg-5ecret"),
+        "{names:?}"
+    );
+    for forbidden in ["AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "GH_CONFIG_DIR"] {
+        assert!(
+            !names.contains(&forbidden),
+            "provider command leaked {forbidden}: {names:?}"
+        );
+    }
+    fx.m.shutdown().await;
 }

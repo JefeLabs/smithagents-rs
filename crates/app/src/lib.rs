@@ -29,6 +29,7 @@ pub mod layout_store;
 pub mod limits_vm;
 pub mod link;
 pub mod model;
+pub mod persistence;
 pub mod plugins_model;
 pub mod record_actions_vm;
 pub mod remote_runner;
@@ -48,8 +49,10 @@ pub mod views;
 pub mod workspace_vm;
 pub mod workspaces;
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
@@ -69,6 +72,7 @@ use crate::feedback::draft::DraftStore;
 use crate::feedback::state::{native_file_picker, FeedbackOptions};
 use crate::layout_store::{restored_window_bounds, LayoutStore, MIN_WINDOW_SIZE};
 use crate::link::LinkConfig;
+use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
@@ -177,7 +181,24 @@ pub fn remote_options(app: &AppConfig, daemons_dir_env: Option<OsString>) -> Rem
     }
 }
 
-/// Runs the app until it quits; never returns.
+/// Shared background coalescing persistence worker installed globally during
+/// desktop [`run`] (and optionally in tests that want async background disk I/O).
+#[derive(Clone)]
+pub struct AppPersistence(pub Arc<PersistenceWorker>);
+
+impl gpui_kit::Global for AppPersistence {}
+
+/// Errors returned by [`run`] when the desktop shell fails to start.
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("cannot open the main window: {0}")]
+    Window(String),
+}
+
+/// Runs the app until it quits.
+///
+/// # Errors
+/// Returns an [`AppError`] if the main window cannot be opened.
 ///
 /// `app` says where the app keeps its files (the list of Workspaces, and
 /// each Workspace's folder, which is its daemon's home and holds its own app
@@ -205,19 +226,25 @@ pub fn remote_options(app: &AppConfig, daemons_dir_env: Option<OsString>) -> Rem
 pub fn run(
     app: AppConfig,
     tab_host: impl FnOnce(&mut App) -> Box<dyn CenterTabHost> + 'static,
-) -> ! {
+) -> Result<(), AppError> {
     // Held to the end of `run`, which is the end of the process.
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
     let lock = app_lock.state();
     // The one read of it.
     let daemons_dir_env = std::env::var_os(DAEMONS_DIR_ENV);
+    let startup_error: Rc<RefCell<Option<AppError>>> = Rc::new(RefCell::new(None));
+    let startup_error_in = startup_error.clone();
     gpui_kit::application()
         // The whole icon catalog; an icon it does not have draws blank.
         .with_assets(AppAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            match PersistenceWorker::start() {
+                Ok(worker) => cx.set_global(AppPersistence(Arc::new(worker))),
+                Err(err) => tracing::warn!(kind = ?err.kind(), "cannot start persistence worker"),
+            }
             shell::init(cx);
             app_root::init(cx);
             cx.set_menus(shell::app_menus());
@@ -232,16 +259,17 @@ pub fn run(
                 Box::new(tab_host),
                 cx,
             ) {
-                eprintln!("smithagents: cannot open the main window: {e:#}");
-                std::process::exit(1);
+                *startup_error_in.borrow_mut() = Some(AppError::Window(format!("{e:#}")));
+                cx.quit();
+                return;
             }
             cx.activate(true);
         });
-    // On macOS `App::quit` ends in `NSApplication terminate:`, which runs the
-    // quit handlers and then exits the process itself, so `run` does not
-    // return there. Exit explicitly for platforms where it does.
     drop(app_lock);
-    std::process::exit(0)
+    if let Some(err) = startup_error.borrow_mut().take() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn open_main_window(

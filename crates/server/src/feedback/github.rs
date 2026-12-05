@@ -641,7 +641,7 @@ fn run_failure(making: Making, e: ManagerError) -> NotCreated {
         ManagerError::Command(CommandRunError::Failed { status }) => {
             (failed(making, status), false)
         }
-        ManagerError::Command(CommandRunError::TooMuchOutput) => (bad_answer(making), true),
+        ManagerError::Command(CommandRunError::TooMuchOutput { .. }) => (bad_answer(making), true),
         ManagerError::Command(CommandRunError::NotFound) => {
             (at("gh_not_ready", not_ready_sentence(NOT_INSTALLED)), false)
         }
@@ -662,7 +662,7 @@ fn run_code(e: &ManagerError) -> &'static str {
     match e {
         ManagerError::Command(CommandRunError::Timeout) => "gh_timeout",
         ManagerError::Command(CommandRunError::NotFound) | ManagerError::Disabled => "gh_not_ready",
-        ManagerError::Command(CommandRunError::TooMuchOutput) => "gh_bad_answer",
+        ManagerError::Command(CommandRunError::TooMuchOutput { .. }) => "gh_bad_answer",
         _ => "gh_failed",
     }
 }
@@ -739,7 +739,7 @@ mod tests {
                 true,
             ),
             (
-                ManagerError::Command(CommandRunError::TooMuchOutput),
+                ManagerError::Command(CommandRunError::TooMuchOutput { limit: 64 * 1024 }),
                 "gh_bad_answer",
                 "gh did not print the issue's address",
                 true,
@@ -861,7 +861,7 @@ mod tests {
                 true,
             ),
             (
-                ManagerError::Command(CommandRunError::TooMuchOutput),
+                ManagerError::Command(CommandRunError::TooMuchOutput { limit: 64 * 1024 }),
                 "gh_bad_answer",
                 "gh did not print the pull request's address",
                 true,

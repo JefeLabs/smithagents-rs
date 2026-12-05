@@ -269,6 +269,17 @@ impl FeedbackService {
         id: IntentId,
         public_acknowledged: bool,
     ) -> Result<Intent, FeedbackError> {
+        self.detached(
+            move |svc| async move { svc.open_pull_request_now(id, public_acknowledged).await },
+        )
+        .await
+    }
+
+    async fn open_pull_request_now(
+        &self,
+        id: IntentId,
+        public_acknowledged: bool,
+    ) -> Result<Intent, FeedbackError> {
         let _running = Running::start(&self.parts.running);
         let _own = self.parts.ideas.lock(id).await;
         let intent = self.intent(id).await?;
@@ -495,19 +506,24 @@ impl FeedbackService {
             tracing::warn!(intent_id = %id, step = "open_pull_request", ?kind, "could not write the pull request's body");
             body_failure_at(FeedbackStep::OpenPullRequest)
         };
-        let scratch =
-            StagingDir::scratch(&self.staging_root(), id).map_err(|e| write_failed(e.kind()))?;
-        let body_file = scratch.path().join(BODY_FILE);
-        tokio::fs::write(&body_file, body)
+        let scratch = StagingDir::scratch(&self.staging_root(), id)
             .await
             .map_err(|e| write_failed(e.kind()))?;
+        let body_file = scratch.path().join(BODY_FILE);
+        if let Err(e) = tokio::fs::write(&body_file, body).await {
+            let err = write_failed(e.kind());
+            scratch.remove().await;
+            return Err(err);
+        }
         let pr = DraftPullRequest {
             base,
             head,
             title,
             body_file: &body_file,
         };
-        match create_pull_request(gh, github, &pr).await {
+        let outcome = create_pull_request(gh, github, &pr).await;
+        scratch.remove().await;
+        match outcome {
             Ok(url) => {
                 locked(&self.parts.unconfirmed_prs).remove(&id);
                 Ok(url)
@@ -539,6 +555,18 @@ impl FeedbackService {
     /// unless `gh` says the repository is private (`PublicNotAcknowledged`,
     /// before anything is made); acknowledged, no `gh` runs.
     pub async fn create_implementation_intent(
+        &self,
+        id: IntentId,
+        public_acknowledged: bool,
+    ) -> Result<Intent, FeedbackError> {
+        self.detached(move |svc| async move {
+            svc.create_implementation_intent_now(id, public_acknowledged)
+                .await
+        })
+        .await
+    }
+
+    async fn create_implementation_intent_now(
         &self,
         id: IntentId,
         public_acknowledged: bool,

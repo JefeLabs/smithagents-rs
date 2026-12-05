@@ -1313,6 +1313,7 @@ fn every_remote_failure_has_its_sentence() {
     let v = |version: &str, protocol| DaemonVersion {
         version: version.into(),
         protocol,
+        schema_hash: None,
     };
     assert_eq!(
         t(RemoteError::Older {
@@ -1420,6 +1421,7 @@ fn every_copy_failure_has_its_sentence() {
     let needed = DaemonVersion {
         version: "0.1.0".into(),
         protocol: 5,
+        schema_hash: None,
     };
     assert_eq!(
         t(RemoteError::WrongBundle {
