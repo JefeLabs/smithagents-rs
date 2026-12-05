@@ -113,6 +113,10 @@ fn fetch(
 }
 
 impl Plugin for Fixture {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         match req.resource.as_str() {
             "items" => Ok(items(req.cursor.as_deref())),

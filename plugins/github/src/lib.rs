@@ -123,6 +123,10 @@ fn repositories(settings: &Value) -> Result<Vec<String>, PluginError> {
 }
 
 impl Plugin for GitHub {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         let sync_fn: ResourceSync = match req.resource.as_str() {
             "repository" => repos::sync,

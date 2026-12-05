@@ -62,29 +62,24 @@ impl AsRef<str> for PluginId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum HostMode {
-    #[serde(rename = "dylib")]
-    Dylib,
     #[serde(rename = "wasm")]
     Wasm,
-    #[serde(rename = "process")]
-    Process,
-    #[serde(rename = "in-process")]
-    InProcess,
-    /// A plugin with no code, whose every resource and action is bound to a
-    /// command of its manifest. Only a built-in plugin may be one.
+    /// Manifest-only built-in plugin whose resources and actions execute declared commands.
     #[serde(rename = "command")]
     Command,
+    /// Compiled-in plugin (embedded daemon manifests and in-process Rust test harness).
+    #[serde(rename = "in-process")]
+    InProcess,
 }
 
 impl fmt::Display for HostMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            HostMode::Dylib => "dylib",
             HostMode::Wasm => "wasm",
-            HostMode::Process => "process",
-            HostMode::InProcess => "in-process",
             HostMode::Command => "command",
+            HostMode::InProcess => "in-process",
         })
     }
 }
@@ -677,7 +672,7 @@ pub struct Manifest {
     pub version: semver::Version,
     pub contract: u32,
     pub host: HostMode,
-    /// File name inside the plugin directory; required for dylib and wasm.
+    /// File name inside the plugin directory; required for wasm.
     #[serde(default)]
     pub entry: Option<String>,
     /// The plugin's own icon, which a tool without one uses.
@@ -711,6 +706,38 @@ pub struct Manifest {
     /// read from the file.
     #[serde(skip)]
     pub notes: Vec<ManifestNote>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    id: PluginId,
+    name: String,
+    version: semver::Version,
+    contract: u32,
+    host: String,
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    icon: Option<IconDecl>,
+    #[serde(default)]
+    hosts: Vec<String>,
+    #[serde(default)]
+    commands: Vec<CommandDecl>,
+    #[serde(default)]
+    secrets: Vec<SecretDecl>,
+    #[serde(default)]
+    settings: Vec<SettingDecl>,
+    #[serde(default)]
+    resources: Vec<ResourceDecl>,
+    #[serde(default)]
+    tools: Vec<ToolDecl>,
+    #[serde(default)]
+    views: Vec<ViewDecl>,
+    #[serde(default)]
+    provides: Provides,
+    #[serde(default)]
+    actions: Vec<ActionDecl>,
 }
 
 /// What a manifest names that this build loads but does not honour: a word
@@ -801,6 +828,10 @@ pub enum ManifestError {
     },
     #[error("unsupported contract {0} (supported: {min} to {max})", min = MIN_CONTRACT_VERSION, max = CONTRACT_VERSION)]
     UnsupportedContract(u32),
+    #[error("unsupported host {host:?}: {hint}")]
+    UnsupportedHost { host: String, hint: &'static str },
+    #[error("unknown host {0:?}")]
+    UnknownHost(String),
     #[error("host mode {0} needs an entry file")]
     EntryRequired(HostMode),
     #[error("entry {0:?} must be a plain file name")]
@@ -1059,6 +1090,11 @@ impl ManifestError {
             ManifestError::UnsupportedContract(_) => {
                 "the contract version is not one this build loads"
             }
+            ManifestError::UnsupportedHost { host, .. } if host == "dylib" => {
+                "native dylib plugins are not supported"
+            }
+            ManifestError::UnsupportedHost { .. } => "this host mode is not supported",
+            ManifestError::UnknownHost(_) => "the host mode is not known",
             ManifestError::EntryRequired(_) => "the host mode needs an entry file",
             ManifestError::BadEntry(_) => "the entry must be a plain file name",
             ManifestError::BadHost(_) => "a host name is not valid",
@@ -1318,7 +1354,7 @@ impl Manifest {
     /// know is not an error: the manifest loads, and [`Manifest::notes`]
     /// says what was ignored.
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
-        let mut m: Manifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
+        let raw: RawManifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
             line: e.span().map(|span| {
                 toml_text[..span.start.min(toml_text.len())]
                     .matches('\n')
@@ -1326,12 +1362,49 @@ impl Manifest {
                     + 1
             }),
         })?;
+        let host = match raw.host.as_str() {
+            "wasm" => HostMode::Wasm,
+            "command" => HostMode::Command,
+            "in-process" => HostMode::InProcess,
+            "dylib" => {
+                return Err(ManifestError::UnsupportedHost {
+                    host: raw.host,
+                    hint: "native dylib plugins were retired; build as host = \"wasm\"",
+                });
+            }
+            "process" => {
+                return Err(ManifestError::UnsupportedHost {
+                    host: raw.host,
+                    hint: "process plugins are not supported in this build",
+                });
+            }
+            _ => return Err(ManifestError::UnknownHost(raw.host)),
+        };
+        let mut m = Manifest {
+            id: raw.id,
+            name: raw.name,
+            version: raw.version,
+            contract: raw.contract,
+            host,
+            entry: raw.entry,
+            icon: raw.icon,
+            hosts: raw.hosts,
+            commands: raw.commands,
+            secrets: raw.secrets,
+            settings: raw.settings,
+            resources: raw.resources,
+            tools: raw.tools,
+            views: raw.views,
+            provides: raw.provides,
+            actions: raw.actions,
+            notes: Vec::new(),
+        };
         if !(MIN_CONTRACT_VERSION..=CONTRACT_VERSION).contains(&m.contract) {
             return Err(ManifestError::UnsupportedContract(m.contract));
         }
         check_text(&m.name, MAX_LABEL_CHARS, || "name".into())?;
         match &m.entry {
-            None if matches!(m.host, HostMode::Dylib | HostMode::Wasm) => {
+            None if matches!(m.host, HostMode::Wasm) => {
                 return Err(ManifestError::EntryRequired(m.host));
             }
             Some(e)

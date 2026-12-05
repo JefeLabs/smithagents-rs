@@ -437,14 +437,26 @@ pub trait Plugin: Send + Sync {
     ///
     /// A call must answer within 60 seconds, and a WebAssembly plugin also
     /// within 10 seconds of its own CPU time. A call that does not, or that
-    /// panics, fails the run, which is tried again later; a native plugin
-    /// is then stopped until the daemon restarts.
+    /// panics, fails the run, which is tried again later.
+    ///
+    /// Both `WasmRuntime` and `LinkedRuntime` map [`PluginError::Refused`]
+    /// and [`PluginError::Conflict`] returned from `sync()` to the same
+    /// retry-with-backoff behavior as [`PluginError::Other`] (Contract 1 WIT
+    /// has no refusal or conflict error variants).
     ///
     /// # Errors
     ///
     /// A [`PluginError`] whose variant says what the daemon should do next:
     /// ask the user to sign in, wait, ask for new settings, or try again.
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError>;
+
+    /// Whether this plugin implements Contract 2 actions ([`Self::plan_action`]
+    /// and [`Self::complete_action`]). Defaults to `false`, so an in-process
+    /// [`Plugin`] that does not override it yields the same missing-actions
+    /// contract error as a Contract 1 WebAssembly component.
+    fn supports_actions(&self) -> bool {
+        false
+    }
 
     /// Plans one run of the action `req.action` (contract 2): what the
     /// daemon will send, and the summary and details a person approves. It

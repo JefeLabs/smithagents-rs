@@ -8,8 +8,8 @@ id = "github"
 name = "GitHub"
 version = "0.1.0"
 contract = 1
-host = "dylib"
-entry = "libsmithagents_plugin_github.dylib"
+host = "wasm"
+entry = "smithagents_plugin_github_wasm.wasm"
 hosts = ["api.github.com"]
 
 [[secrets]]
@@ -52,10 +52,10 @@ fn sample_parses() {
     assert_eq!(m.name, "GitHub");
     assert_eq!(m.version, semver::Version::new(0, 1, 0));
     assert_eq!(m.contract, 1);
-    assert_eq!(m.host, HostMode::Dylib);
+    assert_eq!(m.host, HostMode::Wasm);
     assert_eq!(
         m.entry.as_deref(),
-        Some("libsmithagents_plugin_github.dylib")
+        Some("smithagents_plugin_github_wasm.wasm")
     );
     assert_eq!(m.hosts, vec!["api.github.com"]);
     let secret: SecretDecl = decl(json!({
@@ -244,17 +244,46 @@ fn contract_must_be_supported() {
 
 #[test]
 fn entry_rules() {
-    let no_entry = SAMPLE.replace("entry = \"libsmithagents_plugin_github.dylib\"\n", "");
-    assert_eq!(
-        err(&no_entry),
-        ManifestError::EntryRequired(HostMode::Dylib)
-    );
-    let wasm = no_entry.replace("host = \"dylib\"", "host = \"wasm\"");
-    assert_eq!(err(&wasm), ManifestError::EntryRequired(HostMode::Wasm));
-    let slash = SAMPLE.replace("libsmithagents_plugin_github.dylib", "sub/lib.dylib");
+    let no_entry = SAMPLE.replace("entry = \"smithagents_plugin_github_wasm.wasm\"\n", "");
+    assert_eq!(err(&no_entry), ManifestError::EntryRequired(HostMode::Wasm));
+    let slash = SAMPLE.replace("smithagents_plugin_github_wasm.wasm", "sub/plugin.wasm");
     assert!(matches!(err(&slash), ManifestError::BadEntry(_)));
-    let dots = SAMPLE.replace("libsmithagents_plugin_github.dylib", "..");
+    let dots = SAMPLE.replace("smithagents_plugin_github_wasm.wasm", "..");
     assert!(matches!(err(&dots), ManifestError::BadEntry(_)));
+}
+
+#[test]
+fn legacy_and_unknown_hosts_yield_explicit_diagnostics() {
+    let dylib = SAMPLE.replace("host = \"wasm\"", "host = \"dylib\"");
+    let dylib_err = err(&dylib);
+    assert_eq!(
+        dylib_err,
+        ManifestError::UnsupportedHost {
+            host: "dylib".into(),
+            hint: "native dylib plugins were retired; build as host = \"wasm\"",
+        }
+    );
+    assert_eq!(dylib_err.rule(), "native dylib plugins are not supported");
+
+    let process = SAMPLE.replace("host = \"wasm\"", "host = \"process\"");
+    let process_err = err(&process);
+    assert_eq!(
+        process_err,
+        ManifestError::UnsupportedHost {
+            host: "process".into(),
+            hint: "process plugins are not supported in this build",
+        }
+    );
+    assert_eq!(process_err.rule(), "this host mode is not supported");
+
+    let unknown = SAMPLE.replace("host = \"wasm\"", "host = \"secret-host-text\"");
+    let unknown_err = err(&unknown);
+    assert_eq!(
+        unknown_err,
+        ManifestError::UnknownHost("secret-host-text".into())
+    );
+    assert_eq!(unknown_err.rule(), "the host mode is not known");
+    assert!(!unknown_err.rule().contains("secret-host-text"));
 }
 
 #[test]
@@ -460,8 +489,8 @@ id = "github"
 name = "GitHub"
 version = "0.1.0"
 contract = 1
-host = "dylib"
-entry = "libsmithagents_plugin_github.dylib"
+host = "wasm"
+entry = "smithagents_plugin_github_wasm.wasm"
 hosts = ["api.github.com"]
 
 [[commands]]
