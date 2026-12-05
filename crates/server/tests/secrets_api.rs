@@ -120,7 +120,7 @@ fn loaded(manifest: Manifest, origin: Origin) -> LoadedPlugin {
     LoadedPlugin {
         manifest,
         origin,
-        runtime: Err("never runs".into()),
+        backend: Err("never runs".into()),
         icons: Vec::new(),
         notes: Vec::new(),
     }

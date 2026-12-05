@@ -55,7 +55,7 @@ use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
-    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
+    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginBackend, PluginManager, WallClock,
 };
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
@@ -417,6 +417,10 @@ impl Counting {
 }
 
 impl Plugin for Counting {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         self.syncs.fetch_add(1, Ordering::SeqCst);
         self.synced.lock().unwrap().push(req.resource.clone());
@@ -915,7 +919,7 @@ async fn start(store: &Store, bus: &EventBus, setup: &Setup) -> PluginManager {
             LoadedPlugin {
                 manifest: manifest(id),
                 origin: Origin::Builtin,
-                runtime: Ok(runtime),
+                backend: Ok(PluginBackend::Code(runtime)),
                 icons: Vec::new(),
                 notes: Vec::new(),
             }
@@ -1683,7 +1687,7 @@ async fn a_summary_a_detail_and_a_title_are_shown_as_lines_of_200_characters() {
 }
 
 #[tokio::test]
-async fn a_plan_that_times_out_stops_a_native_plugin_as_a_sync_would() {
+async fn a_plan_that_times_out_does_not_fail_the_plugin() {
     let fx = fixture_on(
         Store::open_in_memory().await.unwrap(),
         &[FIXTURE, ("slow", Duration::from_millis(200))],
@@ -1705,19 +1709,14 @@ async fn a_plan_that_times_out_stops_a_native_plugin_as_a_sync_would() {
         (RunState::Failed, Some("the plugin call timed out"))
     );
     let status = fx.manager.get("slow").await.unwrap();
-    assert_eq!(
-        status.state,
-        PluginState::Failed {
-            message: "the plugin call timed out; it will not run again until the daemon restarts"
-                .into()
-        }
-    );
-    // Stopped as a sync's timeout stops it: nothing more is started.
-    assert!(matches!(
-        fx.start_on("slow", "note", &["item-2"], json!({"text": "x"}))
-            .await,
-        Err(ManagerError::Disabled)
-    ));
+    assert_eq!(status.state, PluginState::Ready);
+    // Recoverable: subsequent actions on the same plugin can still start.
+    let next = fx
+        .start_on("slow", "note", &["item-2"], json!({"text": "x"}))
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(next[0].state, RunState::Proposed);
     // The other plugin runs on.
     assert_eq!(
         fx.run_of("checked-note", "item-1").await.state,
@@ -3363,13 +3362,10 @@ async fn a_completion_that_fails_after_the_send_says_its_request_was_sent() {
         )
     );
     assert_eq!(fx.server.posts().len(), 1);
-    // The plugin's own status says what stopped it, not the run's words.
+    // A completion timeout no longer bricks the plugin into `Failed`.
     assert_eq!(
         fx.manager.get("slow").await.unwrap().state,
-        PluginState::Failed {
-            message: "the plugin call timed out; it will not run again until the daemon restarts"
-                .into()
-        }
+        PluginState::Ready
     );
 
     // A second plan that times out, with nothing sent: no such words.
@@ -3433,7 +3429,7 @@ async fn a_plugin_turned_off_during_the_second_plan_sends_nothing() {
 }
 
 #[tokio::test]
-async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
+async fn a_plugin_disabled_while_a_run_waited_cancels_it_cleanly() {
     let fx = fixture_on(
         Store::open_in_memory().await.unwrap(),
         &[FIXTURE, ("slow", Duration::from_millis(200))],
@@ -3455,7 +3451,8 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
         .await
         .unwrap();
     fx.server.wait_for_posts(4).await;
-    // A plan that times out stops the plugin while the fifth waits.
+    // A plan that times out no longer bricks the plugin while the fifth waits;
+    // disabling the plugin while the fifth waits cancels that waiting run.
     fx.manager
         .set_settings("slow", settings("1000"))
         .await
@@ -3468,6 +3465,11 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
         stopper.runs[0].error.as_deref(),
         Some("the plugin call timed out")
     );
+    assert_eq!(
+        fx.manager.get("slow").await.unwrap().state,
+        PluginState::Ready
+    );
+    fx.manager.set_enabled("slow", false).await.unwrap();
     fx.server.release_posts();
     fx.manager.settle_runs().await;
     let runs = fx.runs_of(batch.id).await;
@@ -3479,7 +3481,7 @@ async fn a_plugin_stopped_while_a_run_waited_cancels_it_as_stopped() {
     assert_eq!(
         (stopped[0].error.as_deref(), stopped[0].requests_sent),
         (
-            Some("the plugin stopped before the run started; nothing was sent"),
+            Some("the plugin was turned off before the run started; nothing was sent"),
             0
         )
     );
@@ -3986,7 +3988,7 @@ async fn work_limited(store: Store, limit: Duration) -> Work {
     let loaded = vec![LoadedPlugin {
         manifest: Manifest::parse(WORK).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(runtime),
+        backend: Ok(PluginBackend::Code(runtime)),
         icons: Vec::new(),
         notes: Vec::new(),
     }];
@@ -4647,8 +4649,9 @@ async fn what_changed_while_a_command_run_waited_for_a_place_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_command_run_waiting_when_its_plugin_stopped_runs_nothing() {
-    // A call of one second at most: the slow sync stops the plugin.
+async fn a_command_run_waiting_when_its_plugin_is_disabled_runs_nothing() {
+    // A call of one second at most: a slow sync no longer bricks the plugin,
+    // while disabling the plugin while a fifth run waits cancels it cleanly.
     let w = work_limited(
         Store::open_in_memory().await.unwrap(),
         Duration::from_secs(1),
@@ -4656,23 +4659,22 @@ async fn a_command_run_waiting_when_its_plugin_stopped_runs_nothing() {
     .await;
     let project = w.project();
 
-    // The plugin stopped, by a sync past its call's time limit, while the
-    // fifth waited.
     w.records(held_records(&project)).await;
     let (held, waiting) = w.four_held_and("effort-5").await;
     w.efforts.slow.store(true, Ordering::SeqCst);
     w.records(held_records(&project)).await;
-    assert!(matches!(
+    assert_eq!(
         w.manager.get("work").await.unwrap().state,
-        PluginState::Failed { .. }
-    ));
+        PluginState::Ready
+    );
+    w.manager.set_enabled("work", false).await.unwrap();
     w.release(&held).await;
     let ended = w.read(&waiting).await;
     assert_eq!(
         (ended.state, ended.error.as_deref()),
         (
             RunState::Cancelled,
-            Some("the plugin stopped before the run started; nothing was run")
+            Some("the plugin was turned off before the run started; nothing was run")
         )
     );
 }

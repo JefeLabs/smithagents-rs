@@ -12,7 +12,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use smithagents_plugin_host::{CallError, CallHandle, CommandFinder, PluginRuntime};
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
-use smithagents_server::plugins::{LoadedPlugin, Origin};
+use smithagents_server::plugins::{LoadedPlugin, Origin, PluginBackend};
 
 /// The vault's manifest: its command, given the vault's own secret `config`
 /// as `FAKE_VAULT_CONFIG`, and the secrets role bound to that command.
@@ -134,7 +134,7 @@ pub fn vault_plugin_of(text: &str, origin: Origin) -> LoadedPlugin {
     LoadedPlugin {
         manifest: Manifest::parse(text).unwrap(),
         origin,
-        runtime: Ok(Arc::new(NeverSynced)),
+        backend: Ok(PluginBackend::Code(Arc::new(NeverSynced))),
         icons: Vec::new(),
         notes: Vec::new(),
     }

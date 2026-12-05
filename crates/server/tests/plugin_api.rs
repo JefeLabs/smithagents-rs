@@ -33,7 +33,9 @@ use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{LoadedIcon, LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{
+    LoadedIcon, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
@@ -78,7 +80,7 @@ fn loaded(manifest: Manifest, plugin: Arc<dyn Plugin>) -> LoadedPlugin {
     LoadedPlugin {
         manifest,
         origin: Origin::Installed,
-        runtime: Ok(runtime),
+        backend: Ok(PluginBackend::Code(runtime)),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -135,7 +137,7 @@ async fn fixture() -> Fx {
                 LoadedPlugin {
                     manifest: manifest("broken", ""),
                     origin: Origin::Installed,
-                    runtime: Err("the entry file is not a component".into()),
+                    backend: Err("the entry file is not a component".into()),
                     icons: Vec::new(),
                     notes: Vec::new(),
                 },
