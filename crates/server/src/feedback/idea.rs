@@ -269,9 +269,9 @@ impl FeedbackService {
         id: IntentId,
         public_acknowledged: bool,
     ) -> Result<Intent, FeedbackError> {
-        self.detached(move |svc| async move {
-            svc.open_pull_request_now(id, public_acknowledged).await
-        })
+        self.detached(
+            move |svc| async move { svc.open_pull_request_now(id, public_acknowledged).await },
+        )
         .await
     }
 

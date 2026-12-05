@@ -4191,7 +4191,13 @@ mod agent_env {
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+        let secrets = SecretsService::new(
+            &paths,
+            &[],
+            CommandFinder::new(Vec::new()),
+            bus.clone(),
+            None,
+        );
         let source = Arc::new(Counted {
             secrets: secrets.clone(),
             asked: AtomicUsize::new(0),
@@ -4222,7 +4228,13 @@ mod agent_env {
             kicker: Some(kicker),
             tasks,
         });
-        let sched = Scheduler::spawn(sched_rx, intents.clone(), agents.clone(), store.clone(), bus.clone());
+        let sched = Scheduler::spawn(
+            sched_rx,
+            intents.clone(),
+            agents.clone(),
+            store.clone(),
+            bus.clone(),
+        );
         EnvFx {
             tmp,
             store,

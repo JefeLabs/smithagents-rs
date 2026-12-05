@@ -168,9 +168,8 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         (None, None)
     };
     let env = SwitchedEnv::new();
-    let agent_env: Arc<dyn AgentEnvSource> = setup
-        .agent_env
-        .unwrap_or_else(|| Arc::new(env.clone()));
+    let agent_env: Arc<dyn AgentEnvSource> =
+        setup.agent_env.unwrap_or_else(|| Arc::new(env.clone()));
     let service = AgentService::new(AgentServiceConfig {
         store: store.clone(),
         bus: bus.clone(),
@@ -209,7 +208,13 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -931,11 +936,7 @@ async fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_pub
         .collect();
     assert_eq!(
         published,
-        [
-            "hi",
-            "token [secret], other [OTHER]",
-            "Bash: echo [secret]",
-        ]
+        ["hi", "token [secret], other [OTHER]", "Bash: echo [secret]",]
     );
     assert!(
         !backlog
@@ -4503,7 +4504,12 @@ async fn host_middleware_rejects_evil_host_and_allows_loopback_ports_and_https_r
         })
     );
 
-    for host in ["127.0.0.1:8080", "localhost", "localhost:3000", "[::1]:8080"] {
+    for host in [
+        "127.0.0.1:8080",
+        "localhost",
+        "localhost:3000",
+        "[::1]:8080",
+    ] {
         let req = Request::builder()
             .method(Method::GET)
             .uri("/v1/health")

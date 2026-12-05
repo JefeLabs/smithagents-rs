@@ -149,7 +149,13 @@ async fn fixture_with(opts: Opts) -> Fx {
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -797,7 +803,8 @@ async fn an_intent_submission_commits_the_folder_and_creates_the_intent() {
     // The user's checkout is untouched, nothing is left behind and gh never ran.
     assert_eq!(git_out(&dir, &["status", "--porcelain"]), "");
     assert_eq!(git_out(&dir, &["branch", "--show-current"]), "main");
-    fx.wait_feedback_tmp_empty("tmp clean after submission").await;
+    fx.wait_feedback_tmp_empty("tmp clean after submission")
+        .await;
     assert!(fx.fake.calls().is_empty(), "{:?}", fx.fake.calls());
 }
 
@@ -817,7 +824,8 @@ async fn a_submission_without_attachments_is_allowed() {
     );
     assert_eq!(tree, "issue.md");
     assert_eq!(out["intent"]["base_branch"], BRANCH);
-    fx.wait_feedback_tmp_empty("tmp clean without attachments").await;
+    fx.wait_feedback_tmp_empty("tmp clean without attachments")
+        .await;
 }
 
 #[tokio::test]
@@ -1209,7 +1217,8 @@ async fn a_name_from_the_client_is_never_a_path() {
     for name in ["outside.png", "outside.png\nsecond line", "passwd"] {
         assert_eq!(find_named(fx.tmp.path(), name), Vec::<PathBuf>::new());
     }
-    fx.wait_feedback_tmp_empty("tmp clean after hostile uploads").await;
+    fx.wait_feedback_tmp_empty("tmp clean after hostile uploads")
+        .await;
 }
 
 #[tokio::test]
@@ -1249,7 +1258,8 @@ async fn the_same_submission_twice_makes_one_branch_and_one_intent() {
         2
     );
     assert_eq!(fx.intents().await.len(), 2);
-    fx.wait_feedback_tmp_empty("tmp clean after concurrent duplicate").await;
+    fx.wait_feedback_tmp_empty("tmp clean after concurrent duplicate")
+        .await;
 }
 
 #[tokio::test]
@@ -1412,7 +1422,8 @@ async fn blocked_folders_and_branches_are_refused_with_their_sentences() {
         "a branch named feedback exists in this repository, so no branch can be created under feedback/"
     );
     assert_eq!(git_out(&b.path, &["branch", "--list", "feedback/*"]), "");
-    fx.wait_feedback_tmp_empty("tmp clean after branch blocked").await;
+    fx.wait_feedback_tmp_empty("tmp clean after branch blocked")
+        .await;
     assert!(fx.intents().await.is_empty());
 }
 
@@ -1456,7 +1467,8 @@ async fn leftovers_are_removed_at_start() {
     fx.state.feedback.remove_leftovers().await;
 
     assert!(fx.paths.feedback_tmp_dir().is_dir());
-    fx.wait_feedback_tmp_empty("tmp clean after remove_leftovers").await;
+    fx.wait_feedback_tmp_empty("tmp clean after remove_leftovers")
+        .await;
 }
 
 #[tokio::test]
@@ -1860,7 +1872,8 @@ async fn a_commit_left_by_a_stopped_daemon_is_adopted() {
         (row.branch.as_str(), row.commit.as_str()),
         (BRANCH, commit.as_str())
     );
-    fx.wait_feedback_tmp_empty("tmp clean after video attachment").await;
+    fx.wait_feedback_tmp_empty("tmp clean after video attachment")
+        .await;
 
     // And the next time it is the recorded submission.
     let (status, again) = fx.submit(&req, &[("file-1", &png(300))]).await;
@@ -2088,7 +2101,8 @@ async fn a_submission_to_a_plain_repository_is_refused_before_anything_is_writte
         std::fs::read_to_string(plain.path.join("notes.txt")).unwrap(),
         "the user's own file\n"
     );
-    fx.wait_feedback_tmp_empty("tmp clean after plain repo refusal").await;
+    fx.wait_feedback_tmp_empty("tmp clean after plain repo refusal")
+        .await;
     assert!(fx.intents().await.is_empty());
     assert!(fx.fake.calls().is_empty(), "{:?}", fx.fake.calls());
 }

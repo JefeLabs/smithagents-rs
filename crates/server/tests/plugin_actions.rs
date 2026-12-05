@@ -4850,7 +4850,13 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
         kicker: None,
         tasks: tasks.clone(),
     });
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),

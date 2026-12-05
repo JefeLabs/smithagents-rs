@@ -247,7 +247,10 @@ impl DeltaHub {
     /// Removes `agent_id`'s channel entry if it has no remaining receivers.
     pub fn prune(&self, agent_id: AgentId) {
         let mut map = self.lock();
-        if map.get(&agent_id).is_some_and(|tx| tx.receiver_count() == 0) {
+        if map
+            .get(&agent_id)
+            .is_some_and(|tx| tx.receiver_count() == 0)
+        {
             map.remove(&agent_id);
         }
     }

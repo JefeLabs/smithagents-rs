@@ -1418,11 +1418,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                paths.secrets_path(),
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
+            std::fs::set_permissions(paths.secrets_path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
         }
         let svc = SecretsService::new(
             &paths,

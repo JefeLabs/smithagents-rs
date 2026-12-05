@@ -721,11 +721,10 @@ impl PluginManager {
         plugins: Vec<LoadedPlugin>,
         cfg: ManagerConfig,
     ) -> Result<PluginManager, ManagerError> {
-        let (manager, ()) =
-            Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), |_, _| {
-                (secrets, ())
-            })
-            .await?;
+        let (manager, ()) = Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), |_, _| {
+            (secrets, ())
+        })
+        .await?;
         Ok(manager)
     }
 
@@ -752,7 +751,8 @@ impl PluginManager {
         cfg: ManagerConfig,
         clock: WallClock,
     ) -> Result<PluginManager, ManagerError> {
-        let (manager, ()) = Self::launch(store, bus, plugins, cfg, clock, |_, _| (secrets, ())).await?;
+        let (manager, ()) =
+            Self::launch(store, bus, plugins, cfg, clock, |_, _| (secrets, ())).await?;
         Ok(manager)
     }
 

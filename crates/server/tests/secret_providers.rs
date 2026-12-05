@@ -235,16 +235,10 @@ impl Fx {
             let paths = Paths { home: home.clone() };
             let finder = vault.finder();
             let bus_for_secrets = bus.clone();
-            PluginManager::start_with_secrets(
-                store,
-                bus.clone(),
-                plugins(),
-                cfg,
-                |view, loaded| {
-                    let svc = SecretsService::new(&paths, loaded, finder, bus_for_secrets, Some(view));
-                    (Arc::new(svc.clone()), svc)
-                },
-            )
+            PluginManager::start_with_secrets(store, bus.clone(), plugins(), cfg, |view, loaded| {
+                let svc = SecretsService::new(&paths, loaded, finder, bus_for_secrets, Some(view));
+                (Arc::new(svc.clone()), svc)
+            })
             .await
             .unwrap()
         } else {
@@ -990,7 +984,10 @@ async fn a_provider_secret_resolves_immediately_at_startup_without_waiting() {
     let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
     fx.vault.set("value", "vault-5ecret\n");
     let began = tokio::time::Instant::now();
-    assert_eq!(value(&fx, "jira-plug", "token").await.as_deref(), Some("vault-5ecret"));
+    assert_eq!(
+        value(&fx, "jira-plug", "token").await.as_deref(),
+        Some("vault-5ecret")
+    );
     assert!(began.elapsed() < Duration::from_secs(2), "startup waited");
     assert_eq!(fx.vault.calls().len(), 1);
     assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);

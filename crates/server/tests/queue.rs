@@ -41,7 +41,9 @@ use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager
 use smithagents_server::programs::{ProgramService, ProgramServiceHandle};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::service::{AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError};
+use smithagents_server::service::{
+    AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
+};
 use smithagents_server::store::{RunKind, RunUsageRow, Store};
 use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::SqliteConnectOptions;

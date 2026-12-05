@@ -194,7 +194,13 @@ async fn fixture_with(opts: Opts) -> Fx {
         let minutes = Arc::clone(&minutes);
         Arc::new(move || start() + chrono::Duration::minutes(minutes.load(Ordering::SeqCst)))
     };
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let mut feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -662,7 +668,8 @@ async fn an_issue_submission_pushes_and_creates_the_issue() {
     assert!(row.pushed);
     assert_eq!(row.issue_url.as_deref(), Some(ISSUE_URL));
     // The body file is gone and the user's checkout is untouched.
-    fx.wait_feedback_tmp_empty("tmp clean after github issue").await;
+    fx.wait_feedback_tmp_empty("tmp clean after github issue")
+        .await;
     assert_eq!(git_out(&repo.path, &["status", "--porcelain"]), "");
     assert_eq!(git_out(&repo.path, &["branch", "--show-current"]), "main");
 }
@@ -1027,7 +1034,8 @@ async fn a_failed_push_keeps_the_commit_and_retry_pushes_and_creates() {
         BRANCH
     );
     assert_eq!(fx.calls_starting("issue create").len(), 1);
-    fx.wait_feedback_tmp_empty("tmp clean after push and issue").await;
+    fx.wait_feedback_tmp_empty("tmp clean after push and issue")
+        .await;
 }
 
 #[tokio::test]
@@ -1816,7 +1824,8 @@ async fn unpushed_default_branch_commits_are_never_published() {
     // Nothing was made, and origin never saw M1.
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
-    fx.wait_feedback_tmp_empty("tmp clean after unpushed commits refusal").await;
+    fx.wait_feedback_tmp_empty("tmp clean after unpushed commits refusal")
+        .await;
     assert_eq!(git_out(&bare, &["rev-parse", "main"]), m0);
     assert!(!has_object(&bare, &m1));
     assert!(
@@ -1913,7 +1922,8 @@ async fn a_public_repository_needs_the_users_acknowledgement() {
     );
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
-    fx.wait_feedback_tmp_empty("tmp clean after public not acknowledged").await;
+    fx.wait_feedback_tmp_empty("tmp clean after public not acknowledged")
+        .await;
     assert_eq!(git_out(&bare, &["for-each-ref"]), "");
     assert!(
         fx.calls_starting("issue").is_empty(),
@@ -2048,7 +2058,8 @@ async fn a_plain_intent_to_a_public_repository_needs_the_acknowledgement() {
     assert_eq!(git_out(&repo.path, &["branch", "--list", "feedback/*"]), "");
     assert_eq!(fx.row(&req["submission_id"]).await, None);
     assert_eq!(fx.intent_count().await, 0);
-    fx.wait_feedback_tmp_empty("tmp clean after unacknowledged meta repo").await;
+    fx.wait_feedback_tmp_empty("tmp clean after unacknowledged meta repo")
+        .await;
 
     // Acknowledged, under the same id: the intent is made (and the daemon
     // pushes nothing itself).

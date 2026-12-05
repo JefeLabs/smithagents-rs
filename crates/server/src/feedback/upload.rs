@@ -255,10 +255,7 @@ impl StagingDir {
     /// An empty one, for files the daemon writes itself (an issue's or a
     /// pull request's body), named after `id` (a submission's, an idea
     /// intent's); made as [`StagingDir::create`] makes one.
-    pub(crate) async fn scratch(
-        root: &Path,
-        id: impl std::fmt::Display,
-    ) -> io::Result<StagingDir> {
+    pub(crate) async fn scratch(root: &Path, id: impl std::fmt::Display) -> io::Result<StagingDir> {
         let root = root.to_path_buf();
         let name = format!("{id}-{}", uuid::Uuid::new_v4().simple());
         tokio::task::spawn_blocking(move || {

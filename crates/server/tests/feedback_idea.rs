@@ -203,7 +203,13 @@ async fn fixture_with(opts: Opts) -> Fx {
         let minutes = Arc::clone(&minutes);
         Arc::new(move || now() + chrono::Duration::minutes(minutes.load(Ordering::SeqCst)))
     };
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
+    let secrets = SecretsService::new(
+        &paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        bus.clone(),
+        None,
+    );
     let mut feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
