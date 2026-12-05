@@ -4722,11 +4722,38 @@ mod agent_env {
         assert!(!held(&events), "{events}");
         // The database: its files exist, and hold what pass 2 kept.
         let mut database = Vec::new();
-        for name in ["smithagents.db", "smithagents.db-wal"] {
+        for name in [
+            "smithagents.db",
+            "smithagents.db-wal",
+            "smithagents-cache.db",
+            "smithagents-cache.db-wal",
+        ] {
             match std::fs::read(fx.tmp.path().join(name)) {
                 Ok(bytes) => database.extend(bytes),
                 Err(e) if name.ends_with("-wal") && e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => panic!("{name}: {e}"),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [
+                "smithagents.db",
+                "smithagents.db-wal",
+                "smithagents.db-shm",
+                "smithagents-cache.db",
+                "smithagents-cache.db-wal",
+                "smithagents-cache.db-shm",
+            ] {
+                let p = fx.tmp.path().join(name);
+                if p.exists() {
+                    assert_eq!(
+                        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                        0o600,
+                        "{}",
+                        p.display()
+                    );
+                }
             }
         }
         let contains = |text: &str| database.windows(text.len()).any(|w| w == text.as_bytes());

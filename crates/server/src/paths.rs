@@ -38,6 +38,11 @@ impl Paths {
         self.home.join("smithagents.db")
     }
 
+    /// Sibling plugin cache database (`<home>/smithagents-cache.db`).
+    pub fn plugin_cache_db_path(&self) -> PathBuf {
+        crate::store::Store::cache_db_path(&self.db_path())
+    }
+
     /// Agent worktrees live under here, one folder per repository (see
     /// [`Paths::repo_worktrees_dir`]).
     pub fn worktrees_dir(&self) -> PathBuf {
@@ -263,6 +268,10 @@ mod tests {
         assert_eq!(custom.home, PathBuf::from("/state"));
         assert_eq!(custom.run_dir(), PathBuf::from("/state/run"));
         assert_eq!(custom.db_path(), PathBuf::from("/state/smithagents.db"));
+        assert_eq!(
+            custom.plugin_cache_db_path(),
+            PathBuf::from("/state/smithagents-cache.db")
+        );
         assert_eq!(custom.worktrees_dir(), PathBuf::from("/state/worktrees"));
         assert_eq!(
             custom.feedback_tmp_dir(),

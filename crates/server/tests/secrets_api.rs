@@ -2594,11 +2594,44 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     assert_no_value(&serde_json::to_string(&fx.state.plugins.list().await).unwrap());
     // The database's file exists and is not empty, and with its log it
     // holds the transcript: so the search reads where a value would be.
-    let mut database = fs::read(fx.tmp.path().join("smithagents.db")).unwrap();
+    let state_db = fx.tmp.path().join("smithagents.db");
+    let cache_db = Store::cache_db_path(&state_db);
+    let mut database = fs::read(&state_db).unwrap();
     assert!(!database.is_empty(), "the database's file is empty");
-    match fs::read(fx.tmp.path().join("smithagents.db-wal")) {
-        Ok(bytes) => database.extend(bytes),
-        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+    for extra in [
+        fx.tmp.path().join("smithagents.db-wal"),
+        cache_db.clone(),
+        fx.tmp.path().join("smithagents-cache.db-wal"),
+    ] {
+        match fs::read(&extra) {
+            Ok(bytes) => database.extend(bytes),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for base in [&state_db, &cache_db] {
+            assert_eq!(
+                fs::metadata(base).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                base.display()
+            );
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = base.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar = std::path::PathBuf::from(sidecar);
+                if sidecar.exists() {
+                    assert_eq!(
+                        fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                        0o600,
+                        "{}",
+                        sidecar.display()
+                    );
+                }
+            }
+        }
     }
     let holds = |text: &[u8]| database.windows(text.len()).any(|w| w == text);
     assert!(holds(b"the token is [GH_TOKEN], as asked"));

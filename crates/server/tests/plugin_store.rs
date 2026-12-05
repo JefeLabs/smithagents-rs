@@ -109,7 +109,7 @@ impl Deref for FileStore {
 impl FileStore {
     async fn connect(&self) -> SqliteConnection {
         SqliteConnectOptions::new()
-            .filename(&self.db)
+            .filename(Store::cache_db_path(&self.db))
             .connect()
             .await
             .unwrap()
@@ -1088,7 +1088,7 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
         .unwrap();
 
     let mut conn = SqliteConnectOptions::new()
-        .filename(&db)
+        .filename(Store::cache_db_path(&db))
         .connect()
         .await
         .unwrap();
@@ -1439,34 +1439,32 @@ async fn migrating_from_a_database_at_0002_keeps_existing_rows() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.db");
     {
-        let store = Store::open(&db).await.unwrap();
-        store
-            .insert_repo(&smithagents_core::agent::Repo {
-                id: "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35".parse().unwrap(),
-                path: "/tmp/r".into(),
-                source_control: Some(smithagents_core::agent::SourceControl::Git {
-                    default_branch: "main".into(),
-                }),
-                created_at: time(AT),
-            })
-            .await
-            .unwrap();
-    }
-    // Make it look like a database that never ran 0003.
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&db)
-        .connect()
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO repos (id, path, default_branch, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind("2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35")
+        .bind("/tmp/r")
+        .bind("main")
+        .bind(AT)
+        .execute(&pool)
         .await
         .unwrap();
-    for sql in [
-        "DROP TABLE plugin_config",
-        "DROP TABLE resource_sync",
-        "DROP TABLE resource_items",
-        "DELETE FROM _sqlx_migrations WHERE version = 3",
-    ] {
-        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        pool.close().await;
     }
-    conn.close().await.unwrap();
 
     let store = Store::open(&db).await.unwrap();
     assert_eq!(store.list_repos().await.unwrap().len(), 1);
@@ -2863,4 +2861,304 @@ async fn a_condition_holding_quotes_and_percent_signs_matches_them_literally() {
     assert_eq!(matching(json!({"status": ["won't fix"]})).await, ["s1"]);
     assert_eq!(matching(json!({"status": ["won%t fix"]})).await, ["s2"]);
     assert_eq!(matching(json!({"repository": "o'brien/50%"})).await, ["s1"]);
+}
+
+#[tokio::test]
+async fn config_epoch_ignores_stale_sync_rows_after_simulated_crash_during_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    let cache = Store::cache_db_path(&db);
+    let store = Store::open(&db).await.unwrap();
+
+    store
+        .set_plugin_config(
+            "p",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"v": 1}),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "run1",
+            &page(vec![fields_item("i1", json!({}))], &[], Some("cur-1")),
+            time(AT),
+            Some("run1"),
+            true,
+            &typed_manifest(),
+        )
+        .await
+        .unwrap();
+    store
+        .save_sync_state(
+            "p",
+            "issue",
+            &SyncState {
+                cursor: Some("cur-1".into()),
+                failures: 4,
+                last_error: Some("old error".into()),
+                listing_id: Some("run1".into()),
+                listing_from_start: true,
+                ..SyncState::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .restart_listing("p", "issue", "fp-old", time(AT))
+        .await
+        .unwrap();
+
+    // Normal reset bumps config_epoch to 1 and deletes resource_sync.
+    store
+        .reset_plugin_state(
+            "p",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({"v": 2}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let state_epoch: i64 = {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&db)
+            .connect()
+            .await
+            .unwrap();
+        let e: i64 = sqlx::query_scalar("SELECT config_epoch FROM plugin_config WHERE plugin_id = 'p'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        e
+    };
+    assert_eq!(state_epoch, 1);
+
+    // Simulate a crash between Step 1 (state DB config_epoch bumped) and Step 2
+    // (cache DB DELETE FROM resource_sync): insert a stale resource_sync row
+    // carrying an older config_epoch (0) with a stale cursor, failures, and schema.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, failures, last_error, \
+             listing_id, listing_from_start, schema, config_epoch) \
+             VALUES ('p', 'issue', 'stale-cur', 9, 'stale-err', 'old-run', 1, 'stale-fp', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    // `sync_state` ignores the stale row and returns default.
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    // `known_resources` includes items but does not count stale-epoch sync-only rows.
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, config_epoch) \
+             VALUES ('p', 'ghost', 'c', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    assert_eq!(store.known_resources("p").await.unwrap(), ["issue"]);
+
+    // Subsequent `apply_page` stamps the new config_epoch (1) and clears stale
+    // failures / last_error / schema from the overwritten stale row.
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "run2",
+            &page(vec![], &[], Some("new-cur")),
+            time(AT),
+            Some("run2"),
+            true,
+            &typed_manifest(),
+        )
+        .await
+        .unwrap();
+    let recovered = store.sync_state("p", "issue").await.unwrap();
+    assert_eq!(recovered.cursor.as_deref(), Some("new-cur"));
+    assert_eq!(recovered.failures, 0);
+    assert_eq!(recovered.last_error, None);
+    assert_eq!(recovered.schema, None);
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn upgrading_pre_split_database_drops_legacy_cache_tables_and_keeps_durable_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("smithagents.db");
+    let repo_id = "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35";
+    let intent_id = "3b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c36";
+
+    // Seed a pre-split DB at migration 0011 containing both durable state and
+    // legacy plugin cache rows inside `smithagents.db`.
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(repo_id)
+        .bind("/repos/legacy")
+        .bind(
+            serde_json::to_string(&smithagents_core::agent::SourceControl::Git {
+                default_branch: "main".into(),
+            })
+            .unwrap(),
+        )
+        .bind(AT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+             content_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(intent_id)
+        .bind(repo_id)
+        .bind("keep-me")
+        .bind("draft")
+        .bind(r#"{"kind":"review"}"#)
+        .bind(r#"{"source":"text","text":"seed"}"#)
+        .bind(
+            serde_json::to_string(&smithagents_core::intent::Content {
+                title: "Keep".into(),
+                kind: smithagents_core::intent::IntentKind::Bug,
+                current_behavior: "b".into(),
+                questions: vec![],
+                preconditions: vec![],
+                criteria: vec![],
+                stories: vec![],
+                depends_on: vec![],
+            })
+            .unwrap(),
+        )
+        .bind(AT)
+        .bind(AT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO plugin_config (plugin_id, enabled, settings_json) VALUES (?, ?, ?)",
+        )
+        .bind("p")
+        .bind(1_i64)
+        .bind(r#"{"org":"acme"}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor) VALUES ('p', 'issue', 'old')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_items (plugin_id, resource, item_id, title, fields_json, synced_at, run_id) \
+             VALUES ('p', 'issue', 'old-1', 'Old Item', '{}', ?, 'r0')",
+        )
+        .bind(AT)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_item_values (plugin_id, resource, item_id, field, ord, text, text_fold) \
+             VALUES ('p', 'issue', 'old-1', 'status', 0, 'open', 'open')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    let store = Store::open(&db).await.unwrap();
+
+    // Durable state survived untouched.
+    assert_eq!(store.list_repos().await.unwrap().len(), 1);
+    assert!(store
+        .get_intent(intent_id.parse().unwrap())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store.plugin_config("p").await.unwrap(),
+        Some(PluginConfig {
+            enabled: true,
+            settings: json!({"org": "acme"}),
+        })
+    );
+
+    // Legacy cache tables were dropped from `smithagents.db`.
+    let mut state_conn = SqliteConnectOptions::new()
+        .filename(&db)
+        .connect()
+        .await
+        .unwrap();
+    for legacy in ["resource_items", "resource_item_values", "resource_sync"] {
+        let present: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(legacy)
+        .fetch_optional(&mut state_conn)
+        .await
+        .unwrap();
+        assert!(present.is_none(), "legacy table {legacy} still present");
+    }
+    state_conn.close().await.unwrap();
+
+    // Cache DB starts clean and accepts fresh syncs.
+    assert_eq!(store.count_items("p", "issue").await.unwrap(), 0);
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![fields_item("fresh-1", json!({"status": "open"}))],
+        &[],
+    )
+    .await;
+    assert_eq!(store.count_items("p", "issue").await.unwrap(), 1);
+    assert!(Store::cache_db_path(&db).exists());
+
+    store.close().await;
 }
