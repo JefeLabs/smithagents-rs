@@ -2897,7 +2897,14 @@ HTTPS through the host.
   so). Only the id is compared, never who is in the group. A group with
   another id never counts: on macOS the group is staff, which every account
   of the Mac is in, so any of them could change such a program, and it is
-  refused, as is root's, also for a daemon that runs as root. That holds for
+  refused, as is root's, also for a daemon that runs as root. A directory
+  is searched only when it, and every directory on its way from `/`, is
+  owned by root or the current user and writable by neither others nor its
+  group, the user's private group excepted as for a file: on macOS
+  Homebrew's `/opt/homebrew/bin` and `/usr/local/bin` are `0775` in the
+  group `admin`, so a command installed there is not found until the
+  directory is tightened with `chmod g-w` (the daemon's log names the
+  command and the directory when it passes one over). That holds for
   every command the daemon runs, a secrets provider's too. Symbolic links
   are followed (a
   Homebrew or mise command is a link); their target must pass. Every

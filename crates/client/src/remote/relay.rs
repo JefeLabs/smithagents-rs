@@ -76,6 +76,9 @@ impl Default for RelayLimits {
     }
 }
 
+/// The one-shot warm TLS probe stream of a route, with when it was made.
+type WarmStream = Arc<Mutex<Option<(TlsStream<TcpStream>, Instant)>>>;
+
 /// An upstream route with its own semaphore, cancellation channel, cached TLS
 /// `ClientConfig`, and optional one-shot warm TLS probe stream.
 #[derive(Clone)]
@@ -83,7 +86,7 @@ struct Route {
     upstream: Upstream,
     turns: Option<Arc<Semaphore>>,
     tls_config: Option<Arc<ClientConfig>>,
-    warm: Arc<Mutex<Option<(TlsStream<TcpStream>, Instant)>>>,
+    warm: WarmStream,
     cancel: watch::Sender<bool>,
 }
 

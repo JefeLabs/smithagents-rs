@@ -51,6 +51,15 @@ pub enum CaptureError {
 
 /// Takes a picture of one window.
 pub trait Capturer: Send + Sync {
+    /// Takes the picture of `target`.
+    ///
+    /// # Errors
+    ///
+    /// [`CaptureError::PermissionDenied`] without the screen recording
+    /// permission, [`CaptureError::WindowNotFound`] when no listed window is
+    /// the target, [`CaptureError::Unsupported`] on a system that cannot
+    /// capture a window, and [`CaptureError::Failed`] when the capture itself
+    /// fails or comes back empty.
     fn capture_window(&self, target: &WindowTarget) -> Result<Screenshot, CaptureError>;
 }
 
@@ -147,6 +156,11 @@ pub fn pick_window(windows: &[WindowInfo], target: &WindowTarget) -> Option<usiz
 /// Only fully opaque pixels (alpha 255) count, compared by color: a real window capture has
 /// rounded corners, transparent and then anti-aliased (partly opaque, of other colors), which
 /// would make a window of one color look like a picture.
+///
+/// # Errors
+///
+/// [`CaptureError::Failed`] with [`WRONG_SIZE_CAPTURE`] or [`EMPTY_CAPTURE`],
+/// as said above.
 pub fn checked(shot: Screenshot) -> Result<Screenshot, CaptureError> {
     let expected_len = (shot.width as usize)
         .checked_mul(shot.height as usize)

@@ -149,22 +149,21 @@ impl AppStateHolder {
         if let Some(worker) = &self.persistence {
             match store.save_bytes(&self.state) {
                 Ok(bytes) => {
-                    let path = store.path();
                     worker.enqueue(
                         store.home().to_path_buf(),
                         APP_STATE_FILE_NAME.to_string(),
                         bytes,
                         Some(Box::new(move |err| {
-                            tracing::warn!("cannot save {}: {err}", path.display());
+                            tracing::warn!(kind = ?err.kind(), "cannot save the app's state");
                         })),
                     );
                 }
                 Err(e) => {
-                    tracing::warn!("cannot save {}: {e}", store.path().display());
+                    tracing::warn!(kind = ?e.kind(), "cannot save the app's state");
                 }
             }
         } else if let Err(e) = store.save(&self.state) {
-            tracing::warn!("cannot save {}: {e}", store.path().display());
+            tracing::warn!(kind = ?e.kind(), "cannot save the app's state");
         }
     }
 }

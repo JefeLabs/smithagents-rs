@@ -87,16 +87,12 @@ impl AppearanceRuntime {
             if let Some(worker) = &self.persistence {
                 match store.save_bytes(&self.settings) {
                     Ok(bytes) => {
-                        let path = store.path();
                         worker.enqueue(
                             store.home().to_path_buf(),
                             SETTINGS_FILE_NAME.to_string(),
                             bytes,
                             Some(Box::new(move |err| {
-                                tracing::warn!(
-                                    "saving app settings to {} failed: {err}",
-                                    path.display()
-                                );
+                                tracing::warn!(kind = ?err.kind(), "cannot save the app settings");
                             })),
                         );
                         None

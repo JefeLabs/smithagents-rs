@@ -536,6 +536,8 @@ struct Live {
 }
 
 /// What stops a plugin from syncing on schedule.
+// Each is what the plugin needs before it syncs again: the prefix is the meaning.
+#[allow(clippy::enum_variant_names)]
 enum Problem {
     /// Until the settings change, it is enabled again, or `sync_now`.
     NeedsAuth {

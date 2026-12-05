@@ -232,6 +232,8 @@ pub fn install_stops(
 /// new daemon then ends with code 3 (another holds the home), the start's
 /// body waits for the old program's lockfile, and the activation answers
 /// Ok with the old program running.
+// The error is told once per install, never in a loop: its size costs nothing.
+#[allow(clippy::result_large_err)]
 pub async fn run_install(
     remote: &dyn Remote,
     kind: InstallKind,
@@ -423,6 +425,7 @@ fn after_the_question(
 }
 
 /// Tells `step` failed with `error`, and gives both.
+#[allow(clippy::result_large_err)]
 fn failed(
     events: &(dyn Fn(InstallEvent) + Send + Sync),
     step: Step,

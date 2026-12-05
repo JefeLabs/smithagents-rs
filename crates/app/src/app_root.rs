@@ -1218,6 +1218,7 @@ impl AppRoot {
         self.save_change_async(worker, before, true, window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn edit_runtime_async(
         &mut self,
         worker: Arc<PersistenceWorker>,
@@ -1508,13 +1509,12 @@ fn save_for_switch_async(
     }
     match store.save_bytes(list) {
         Ok(bytes) => {
-            let path = store.home().join(WORKSPACES_FILE);
             worker.enqueue(
                 store.home().to_path_buf(),
                 WORKSPACES_FILE.to_string(),
                 bytes,
                 Some(Box::new(move |err| {
-                    tracing::warn!("saving {} failed: {err}", path.display());
+                    tracing::warn!(kind = ?err.kind(), "cannot save the list of Workspaces");
                 })),
             );
             None
