@@ -528,7 +528,7 @@ impl RunSheet {
                     }
                     drop(conn_sub);
                     if let Some(sheet) = weak_sheet.upgrade() {
-                        let _ = sheet.update(cx, |this, cx| {
+                        sheet.update(cx, |this, cx| {
                             this.busy = false;
                             cx.notify();
                         });

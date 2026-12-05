@@ -534,8 +534,16 @@ async fn a_lost_start_outwaits_a_winner_that_is_slow_to_publish_its_lockfile() {
         let publish = tokio::spawn({
             let to = to.clone();
             let lock_path = lock_path.clone();
+            let started = started.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(3500)).await;
+                // A round is about a second on an idle machine and longer on a
+                // busy one: wait up to one second more for the second start,
+                // still within the call's 5 s, before the lockfile appears.
+                let more = tokio::time::Instant::now() + Duration::from_millis(1000);
+                while starts(&started) < 2 && tokio::time::Instant::now() < more {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 let lock_guard = std::fs::OpenOptions::new()
                     .create(true)
                     .write(true)

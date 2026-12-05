@@ -1176,10 +1176,10 @@ impl TableDelegate for ToolTable {
             .upgrade()
             .and_then(|appearance| appearance.read(cx).native_theme());
         let now = conn.read(cx).now().with_timezone(&Utc);
-        let paint = CellPaint::new(native.as_deref(), cx);
+        let paint = CellPaint::new(native, cx);
         let content = self
             .cell_at(drawn, col, now)
-            .map(|cell| cell_element(cell, native.as_deref(), &paint, cx));
+            .map(|cell| cell_element(cell, native, &paint, cx));
         let frame = div().w_full().min_w_0().overflow_hidden();
         match drawn {
             RowRef::Record(record)
@@ -1223,7 +1223,7 @@ impl TableDelegate for ToolTable {
             .upgrade()
             .and_then(|appearance| appearance.read(cx).native_theme());
         let color = token_paint(
-            native.as_deref(),
+            native,
             if failed {
                 "destructive"
             } else {
@@ -1261,7 +1261,7 @@ impl TableDelegate for ToolTable {
             .appearance
             .upgrade()
             .and_then(|appearance| appearance.read(cx).native_theme());
-        let (_, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
+        let (_, foreground) = region_paint(native, Region::RightPane, cx);
         div()
             .size_full()
             .p_3()

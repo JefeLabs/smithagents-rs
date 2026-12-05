@@ -91,7 +91,7 @@ impl AppearanceRuntime {
                             store.home().to_path_buf(),
                             SETTINGS_FILE_NAME.to_string(),
                             bytes,
-                            Some(Box::new(|err| {
+                            Some(Box::new(move |err| {
                                 tracing::warn!(kind = ?err.kind(), "cannot save the app settings");
                             })),
                         );

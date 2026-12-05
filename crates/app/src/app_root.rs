@@ -1645,6 +1645,7 @@ impl AppRoot {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn edit_runtime_async(
         &mut self,
         worker: Arc<PersistenceWorker>,

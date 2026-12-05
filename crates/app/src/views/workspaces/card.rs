@@ -439,7 +439,6 @@ impl Render for WorkspaceCard {
                 appearance.read(cx).native_theme(),
             )
         };
-        let native = native.as_deref();
         let (surface, foreground) = region_paint(native, Region::LeftPane, cx);
         let token = |name: &str| token_paint(native, name, cx);
         let paint = Paint {

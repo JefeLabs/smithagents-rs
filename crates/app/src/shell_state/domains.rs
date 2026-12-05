@@ -149,18 +149,19 @@ impl AppStateHolder {
         if let Some(worker) = &self.persistence {
             // Made over what the file holds when the write's turn comes, so
             // that the keys another write left there (`shown_runtime`, the
-            // other runtimes' values, a newer app's) are kept.
+            // other runtimes' values, a newer app's) are kept. A failure to
+            // make it or to write it is the worker's to say.
             let (writer, state) = (store.clone(), self.state.clone());
             worker.enqueue_update(
                 store.home().to_path_buf(),
                 APP_STATE_FILE_NAME.to_string(),
                 Box::new(move || writer.save_bytes(&state)),
-                Some(Box::new(|err| {
-                    tracing::warn!(kind = ?err.kind(), "cannot save the app state");
+                Some(Box::new(move |err| {
+                    tracing::warn!(kind = ?err.kind(), "cannot save the app's state");
                 })),
             );
         } else if let Err(e) = store.save(&self.state) {
-            tracing::warn!(kind = ?e.kind(), "cannot save the app state");
+            tracing::warn!(kind = ?e.kind(), "cannot save the app's state");
         }
     }
 }

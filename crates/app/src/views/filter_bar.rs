@@ -1042,11 +1042,11 @@ impl Render for FilterBar {
             return div().into_any_element();
         }
         let native = self.services.appearance.read(cx).native_theme();
-        let (_, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
+        let (_, foreground) = region_paint(native, Region::RightPane, cx);
         let paint = Paint {
             foreground,
-            muted: token_paint(native.as_deref(), "muted-foreground", cx),
-            destructive: token_paint(native.as_deref(), "destructive", cx),
+            muted: token_paint(native, "muted-foreground", cx),
+            destructive: token_paint(native, "destructive", cx),
         };
         // The line scrolls to the chip the focus has just reached.
         let focused = chips_now.iter().position(|chip| {

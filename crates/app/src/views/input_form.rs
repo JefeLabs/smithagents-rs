@@ -567,8 +567,8 @@ impl InputForm {
 impl Render for InputForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
-        let muted = token_paint(native.as_deref(), "muted-foreground", cx);
-        let destructive = token_paint(native.as_deref(), "destructive", cx);
+        let muted = token_paint(native, "muted-foreground", cx);
+        let destructive = token_paint(native, "destructive", cx);
         let form = cx.entity().downgrade();
         let fields: Vec<AnyElement> = self
             .slots

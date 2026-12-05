@@ -144,9 +144,7 @@ where
                 },
                 None => frames.next().await,
             };
-            let Some(frame) = next else {
-                return None;
-            };
+            let frame = next?;
             match read_step(frame) {
                 Step::Event(event) => return Some((Ok(*event), (frames, false))),
                 Step::Skip => continue,

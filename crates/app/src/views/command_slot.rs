@@ -107,6 +107,7 @@ impl<K> CommandSlot<K> {
     /// Spawns `command` inside `window` under `key`, replacing any prior
     /// in-flight command. Calls `on_done` on the main thread when complete,
     /// timed out, or disconnected (unless `cancel()` was called or `V` dropped).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_in<V, T, F>(
         &mut self,
         slot_mut: fn(&mut V) -> &mut Self,
@@ -256,6 +257,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_in<V, T, F>(
         &mut self,
         map_mut: fn(&mut V) -> &mut Self,
