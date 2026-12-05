@@ -65,6 +65,7 @@ pub(super) async fn health(State(s): State<AppState>) -> Json<Health> {
     Json(Health {
         version: smithagents_core::VERSION.to_owned(),
         protocol: smithagents_core::PROTOCOL,
+        schema_hash: Some(smithagents_core::WIRE_SCHEMA_HASH.to_owned()),
         pid: std::process::id(),
         instance_id: (*s.instance_id).to_owned(),
         latest_seq: s.bus.latest_seq(),
@@ -237,6 +238,19 @@ pub(super) async fn list_agents(
             .list_agents_page(q.include_closed, after, limit)
             .await?,
     ))
+}
+
+pub(super) async fn get_agent(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Agent>, ApiError> {
+    let id = agent_id(&id)?;
+    let agent = s
+        .store
+        .get_agent(id)
+        .await?
+        .ok_or(ServiceError::AgentNotFound)?;
+    Ok(Json(agent))
 }
 
 pub(super) async fn close_agent(

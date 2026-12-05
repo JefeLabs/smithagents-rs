@@ -4121,6 +4121,7 @@ mod tests {
         let needed = smithagents_core::daemon::DaemonVersion {
             version: "0.1.0".into(),
             protocol: 2,
+            schema_hash: None,
         };
         let folder = Path::new("/path/to/bundle");
 
@@ -5234,6 +5235,7 @@ mod tests {
         let needed = smithagents_core::daemon::DaemonVersion {
             version: "0.1.0".into(),
             protocol: 2,
+            schema_hash: None,
         };
         let full = MachineCheck {
             check,
@@ -5394,6 +5396,7 @@ mod tests {
         let needed = smithagents_core::daemon::DaemonVersion {
             version: "0.1.0".into(),
             protocol: 2,
+            schema_hash: None,
         };
         m.place_stand_in(&bin);
         let elsewhere = m.path("leftovers-elsewhere");

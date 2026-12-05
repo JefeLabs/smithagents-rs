@@ -113,6 +113,11 @@ impl Client {
         self.fetch_read(self.http.get(url)).await
     }
 
+    pub async fn get_agent(&self, id: AgentId) -> Result<Agent, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}"));
+        self.fetch_read(self.http.get(url)).await
+    }
+
     pub async fn close_agent(&self, id: AgentId) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/close"));
         self.send_mutation(self.http.post(url)).await

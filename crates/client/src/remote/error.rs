@@ -305,6 +305,7 @@ mod tests {
         let v = DaemonVersion {
             version: "0.1.0".into(),
             protocol: 4,
+            schema_hash: None,
         };
         for e in [
             failed("x"),

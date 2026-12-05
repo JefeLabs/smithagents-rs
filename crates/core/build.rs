@@ -100,4 +100,20 @@ fn main() {
     if let Err(e) = fs::write(out_dir.join("embedded_palette.rs"), out) {
         fail(format!("cannot write embedded_palette.rs: {e}"));
     }
+
+    let wire_schema_path = manifest.join("wire-schema.json");
+    println!("cargo:rerun-if-changed={}", wire_schema_path.display());
+    let schema_bytes = match fs::read(&wire_schema_path) {
+        Ok(bytes) => bytes,
+        Err(e) => fail(format!("cannot read {}: {e}", wire_schema_path.display())),
+    };
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&schema_bytes);
+    let mut hash = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    let hash_rs = format!("pub const WIRE_SCHEMA_HASH: &str = {hash:?};\n");
+    if let Err(e) = fs::write(out_dir.join("wire_schema_hash.rs"), hash_rs) {
+        fail(format!("cannot write wire_schema_hash.rs: {e}"));
+    }
 }

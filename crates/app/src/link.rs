@@ -1275,6 +1275,7 @@ impl Source {
                 let expected = DaemonVersion {
                     version: config.version.clone(),
                     protocol: smithagents_core::PROTOCOL,
+                    schema_hash: Some(smithagents_core::WIRE_SCHEMA_HASH.to_owned()),
                 };
                 let connector = Connector::start(Arc::clone(remote), expected)
                     .await

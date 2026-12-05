@@ -12,6 +12,7 @@ use crate::action::ActionInfo;
 
 /// Where a plugin stands. On the wire: `{"kind": "<snake_case state>", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginState {
     Disabled,
@@ -39,6 +40,7 @@ pub enum PluginState {
 
 /// A command a plugin needs, and how the user can get it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MissingCommand {
     /// The executable's name, such as `gh`.
     pub name: String,
@@ -53,12 +55,25 @@ pub struct MissingCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResourceStatus {
     pub kind: String,
     pub label: String,
     pub item_count: u64,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub last_run_at: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub last_ok_at: Option<DateTime<Utc>>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub next_due_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub syncing: bool,
@@ -76,6 +91,7 @@ pub struct ResourceStatus {
 /// version that changes when its bytes do. On the wire:
 /// `{"kind": "name", "name": ...}` or `{"kind": "file", "version": ...}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IconRef {
     Name { name: String },
@@ -84,6 +100,7 @@ pub enum IconRef {
 
 /// A value an `enum` field is known to take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EnumValueInfo {
     pub value: String,
     pub label: String,
@@ -95,6 +112,7 @@ pub struct EnumValueInfo {
 
 /// A typed field of a resource's items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FieldInfo {
     /// Its key in an item's `fields`.
     pub key: String,
@@ -117,6 +135,7 @@ pub struct FieldInfo {
 
 /// A sort: a field key, `title` or `updated_at`, and `asc` or `desc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SortInfo {
     pub by: String,
     pub dir: String,
@@ -125,6 +144,7 @@ pub struct SortInfo {
 /// The records a view's row expands to: those of `resource` whose parent is
 /// the row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChildrenInfo {
     pub resource: String,
     pub columns: Vec<String>,
@@ -133,6 +153,7 @@ pub struct ChildrenInfo {
 
 /// How a tool shows one resource.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ViewInfo {
     /// A declared view's id, or for a resource's default view its kind.
     pub id: String,
@@ -151,6 +172,7 @@ pub struct ViewInfo {
 
 /// An entry a plugin puts on the app's icon rail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ToolInfo {
     /// `<plugin id>:<tool id>`, which never changes once shipped.
     pub id: String,
@@ -170,6 +192,7 @@ pub struct ToolInfo {
 
 /// The distinct values of a field, for a filter's menu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ValuesPage {
     pub values: Vec<String>,
     /// There are more than were given.
@@ -178,6 +201,7 @@ pub struct ValuesPage {
 
 /// A role of the vocabulary, and the field types that may carry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleInfo {
     pub name: String,
     pub types: Vec<String>,
@@ -185,6 +209,7 @@ pub struct RoleInfo {
 
 /// A shape of the vocabulary, and the roles its resource's fields must have.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ShapeInfo {
     pub name: String,
     pub needs: Vec<String>,
@@ -192,6 +217,7 @@ pub struct ShapeInfo {
 
 /// The words the daemon owns, which every plugin maps its own fields onto.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Vocabulary {
     pub roles: Vec<RoleInfo>,
     pub shapes: Vec<ShapeInfo>,
@@ -201,6 +227,7 @@ pub struct Vocabulary {
 
 /// An enabled plugin, as the catalog describes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogPlugin {
     pub id: String,
     pub name: String,
@@ -216,6 +243,7 @@ pub struct CatalogPlugin {
 
 /// Everything that can be composed: `GET /v1/catalog`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Catalog {
     /// The version of the filter grammar the daemon reads.
     pub filter_grammar: u32,
@@ -224,6 +252,7 @@ pub struct Catalog {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SettingField {
     pub key: String,
     pub label: String,
@@ -237,6 +266,7 @@ pub struct SettingField {
 /// `not_honoured`, `provides` or `actions`. Read the status route for
 /// those, and merge an event into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PluginStatus {
     pub id: String,
     pub name: String,
@@ -346,6 +376,7 @@ pub const MISE_INSTALL_STARTED: &str =
 
 /// One thing an install installs, as the install route names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstallItem {
     /// `mise`, `Node.js`, or the command's label.
     pub name: String,
@@ -401,6 +432,7 @@ impl InstallItem {
 
 /// `GET /v1/plugins/{id}/commands/{name}/install`: what a `POST` would install now, in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstallPlan {
     pub will_install: Vec<InstallItem>,
 }
@@ -415,19 +447,29 @@ pub struct InstallPlan {
 /// off, or one that waits for a sign-in or a setting) says why the plugin
 /// does not run although the command was installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstallAnswer {
     pub plugin: PluginStatus,
     pub installed: Vec<InstallItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResourceItem {
     pub id: String,
     pub title: String,
     pub url: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::opt_date_time")
+    )]
     pub updated_at: Option<DateTime<Utc>>,
     pub version: Option<String>,
     pub fields: serde_json::Value,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub synced_at: DateTime<Utc>,
 }
 
@@ -437,6 +479,7 @@ pub struct ResourceItem {
 /// cleans them: they are checked where they enter the daemon and shown
 /// only through [`crate::text::line`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecordRef {
     pub plugin_id: String,
     pub resource: String,
@@ -444,6 +487,7 @@ pub struct RecordRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ItemsPage {
     pub items: Vec<ResourceItem>,
     pub next: Option<String>,
@@ -469,6 +513,7 @@ pub struct PluginItemsParams {
 
 /// Query parameters for `GET /v1/plugins/{id}/resources/{kind}/items`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ItemsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -487,6 +532,7 @@ pub struct ItemsQuery {
 
 /// Query parameters for `GET /v1/plugins/{id}/resources/{kind}/values`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ValuesQuery {
     pub field: String,
 }

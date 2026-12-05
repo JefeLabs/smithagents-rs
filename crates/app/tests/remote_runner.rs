@@ -246,6 +246,7 @@ fn version() -> DaemonVersion {
     DaemonVersion {
         version: "9.9.9-logged-version".into(),
         protocol: 99,
+        schema_hash: None,
     }
 }
 

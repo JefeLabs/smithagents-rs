@@ -27,6 +27,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
 pub const PROTOCOL: u32 = 9;
 
+include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
+
+#[cfg(feature = "schema")]
+pub(crate) mod schema_helpers;
+
 pub mod action;
 pub mod agent;
 pub mod daemon;

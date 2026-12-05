@@ -8,12 +8,16 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars"]
+
 [dependencies]
 # The one rule for the characters a plugin's text may not show, and the line
 # it is shown as (`text`): the daemon's, and the app's through this crate.
 smithagents-plugin-protocol = { path = "../plugin-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+schemars = { workspace = true, optional = true }
 uuid.workspace = true
 chrono.workspace = true
 # The fingerprint of the daemon's HTTPS certificate.
@@ -23,6 +27,7 @@ thiserror.workspace = true
 [build-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

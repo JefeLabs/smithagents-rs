@@ -1721,3 +1721,76 @@ async fn client_messages_pagination_fetches_multiple_pages_and_caps_at_max_pages
         "expected ResponseTooLarge at MAX_MESSAGE_PAGES cap, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn ensure_daemon_rejects_mismatched_schema_hash() {
+    let home = TestHome::new();
+    bounded(async {
+        let (port, _heads, _lock_guard) = locked_impostor(
+            &home,
+            json!({
+                "version": VERSION,
+                "protocol": smithagents_core::PROTOCOL,
+                "schema_hash": "0000000000000000",
+                "pid": std::process::id(),
+                "running_agents": 0,
+                "ws_clients": 0,
+            }),
+            std::process::id(),
+            "token",
+        )
+        .await;
+        write_lockfile(
+            &home,
+            &DaemonInfo {
+                pid: std::process::id(),
+                port,
+                token: "token".into(),
+                version: VERSION.into(),
+                tls: None,
+            },
+        );
+        let err = within(
+            "ensure_daemon",
+            ensure_daemon(home.path(), daemon_bin(), VERSION),
+        )
+        .await
+        .expect_err("mismatched schema_hash must be rejected");
+        assert!(
+            matches!(
+                &err,
+                EnsureError::VersionMismatch { running, expected }
+                    if running.contains("0000000000000000")
+                        && expected.contains(smithagents_core::WIRE_SCHEMA_HASH)
+            ),
+            "{err:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_get_agent_fetches_single_agent() {
+    let agent_id = AgentId::new();
+    let agent = serde_json::json!({
+        "id": agent_id,
+        "name": "Mercury",
+        "color": { "l": 0.65, "c": 0.15, "h": 120.0 },
+        "repo_id": smithagents_core::ids::RepoId::new(),
+        "worktree_path": "/tmp/repo",
+        "branch": null,
+        "harness_session_id": null,
+        "state": "idle",
+        "created_at": "2026-12-01T00:00:00Z",
+        "closed_at": null
+    });
+    let (info, _served) = http_stub(vec![response(
+        "200 OK",
+        "application/json",
+        &agent.to_string(),
+    )])
+    .await;
+    let got = Client::new(&info).get_agent(agent_id).await.unwrap();
+    assert_eq!(got.id, agent_id);
+    assert_eq!(got.name, "Mercury");
+}

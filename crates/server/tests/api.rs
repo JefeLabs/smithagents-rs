@@ -4630,3 +4630,34 @@ async fn unknown_route_wrong_method_and_oversized_body_return_structured_json() 
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"], "payload_too_large");
 }
+
+#[tokio::test]
+async fn get_agent_returns_single_agent_and_404_when_missing() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let created = fx.create_agent(&repo).await;
+
+    let (status, body) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", created.id), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fetched: Agent = serde_json::from_value(body).unwrap();
+    assert_eq!(fetched, created);
+
+    let (status, body) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", AgentId::new()), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "not_found");
+
+    let (status, _) = fx.call(Method::GET, "/v1/agents/not-a-uuid", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn health_reports_wire_schema_hash() {
+    let fx = default_fx().await;
+    let (status, body) = fx.call(Method::GET, "/v1/health", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["schema_hash"], smithagents_core::WIRE_SCHEMA_HASH);
+}

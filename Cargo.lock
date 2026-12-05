@@ -1306,6 +1306,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "contractgen"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smithagents-core",
+ "uuid",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7930,6 +7943,7 @@ name = "smithagents-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
