@@ -31,12 +31,22 @@ type ErrorCallback = Box<dyn FnOnce(io::Error) + Send>;
 /// earlier.
 pub type FileUpdate = Box<dyn FnOnce() -> io::Result<Vec<u8>> + Send>;
 
+/// An update, and who is told when it fails.
+struct QueuedUpdate {
+    make: FileUpdate,
+    on_error: Option<ErrorCallback>,
+}
+
 struct PendingWrite {
     /// The whole bytes to write first; `None` when only updates are queued.
     bytes: Option<Vec<u8>>,
-    /// The updates queued after `bytes`, each made and written in its turn.
-    updates: Vec<FileUpdate>,
+    /// The updates queued after `bytes`, each made and written in its turn,
+    /// each with its own failure callback.
+    updates: Vec<QueuedUpdate>,
+    /// Told when `bytes` fail: the callbacks of every write of whole bytes
+    /// coalesced into them.
     on_errors: Vec<ErrorCallback>,
+    /// Answered with `bytes`' outcome.
     waiters: Vec<oneshot::Sender<io::Result<()>>>,
 }
 
@@ -157,11 +167,12 @@ impl PersistenceWorker {
             return;
         }
         let key = (dir, file_name);
+        let update = QueuedUpdate {
+            make: update,
+            on_error,
+        };
         if let Some(existing) = guard.entries.get_mut(&key) {
             existing.updates.push(update);
-            if let Some(cb) = on_error {
-                existing.on_errors.push(cb);
-            }
         } else {
             guard.order.push_back(key.clone());
             guard.entries.insert(
@@ -169,7 +180,7 @@ impl PersistenceWorker {
                 PendingWrite {
                     bytes: None,
                     updates: vec![update],
-                    on_errors: on_error.into_iter().collect(),
+                    on_errors: Vec::new(),
                     waiters: Vec::new(),
                 },
             );
@@ -406,26 +417,7 @@ fn run_work(next: NextWork) {
         NextWork::Write {
             key: (dir, file_name),
             job,
-        } => {
-            let result = write_job(&dir, &file_name, job.bytes, job.updates);
-            match result {
-                Ok(()) => {
-                    for tx in job.waiters {
-                        let _ = tx.send(Ok(()));
-                    }
-                }
-                Err(err) => {
-                    let kind = err.kind();
-                    let msg = err.to_string();
-                    for tx in job.waiters {
-                        let _ = tx.send(Err(io::Error::new(kind, msg.clone())));
-                    }
-                    for cb in job.on_errors {
-                        cb(io::Error::new(kind, msg.clone()));
-                    }
-                }
-            }
-        }
+        } => write_job(&dir, &file_name, job),
         NextWork::Flush(flushes) => {
             for tx in flushes {
                 let _ = tx.send(());
@@ -434,26 +426,45 @@ fn run_work(next: NextWork) {
     }
 }
 
-/// Writes `bytes`, then makes and writes each update in turn, so each reads
-/// what the one before it left. One that fails does not stop the others;
-/// the first failure is answered.
-fn write_job(
-    dir: &Path,
-    file_name: &str,
-    bytes: Option<Vec<u8>>,
-    updates: Vec<FileUpdate>,
-) -> io::Result<()> {
-    let mut result = match bytes {
+/// Writes the job's bytes, then makes and writes each update in turn, so
+/// each reads what the one before it left. One that fails does not stop the
+/// others, and each failure is told to its own callbacks only: the bytes'
+/// to the waiters and the callbacks of the bytes, an update's to its own.
+fn write_job(dir: &Path, file_name: &str, job: PendingWrite) {
+    let PendingWrite {
+        bytes,
+        updates,
+        on_errors,
+        waiters,
+    } = job;
+    let written = match bytes {
         Some(bytes) => atomic_file::write_private(dir, file_name, &bytes),
         None => Ok(()),
     };
-    for update in updates {
-        let written = update().and_then(|bytes| atomic_file::write_private(dir, file_name, &bytes));
-        if result.is_ok() {
-            result = written;
+    match written {
+        Ok(()) => {
+            for tx in waiters {
+                let _ = tx.send(Ok(()));
+            }
+        }
+        Err(err) => {
+            let kind = err.kind();
+            let msg = err.to_string();
+            for tx in waiters {
+                let _ = tx.send(Err(io::Error::new(kind, msg.clone())));
+            }
+            for cb in on_errors {
+                cb(io::Error::new(kind, msg.clone()));
+            }
         }
     }
-    result
+    for update in updates {
+        let made = (update.make)();
+        let written = made.and_then(|bytes| atomic_file::write_private(dir, file_name, &bytes));
+        if let (Err(err), Some(cb)) = (written, update.on_error) {
+            cb(err);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +627,57 @@ mod tests {
         }
         worker_loop(&worker.queue);
         assert_eq!(fs::read(&file).unwrap(), b"whole");
+    }
+
+    #[test]
+    fn each_failure_is_told_to_its_own_callbacks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let tell = |name: &'static str| -> Option<ErrorCallback> {
+            let told = told.clone();
+            Some(Box::new(move |_| told.lock().unwrap().push(name)))
+        };
+        let worker = PersistenceWorker::held();
+        let key = || (dir.path().to_path_buf(), "state.json".to_owned());
+
+        // Whole bytes, then an update that fails and one that is written:
+        // only the update that failed is told.
+        worker.enqueue(key().0, key().1, b"a".to_vec(), tell("bytes"));
+        worker.enqueue_update(
+            key().0,
+            key().1,
+            Box::new(|| Err(io::Error::other("cannot make it"))),
+            tell("failed update"),
+        );
+        worker.enqueue_update(
+            key().0,
+            key().1,
+            Box::new(|| Ok(b"b".to_vec())),
+            tell("written update"),
+        );
+        worker.drain();
+        assert_eq!(*told.lock().unwrap(), ["failed update"]);
+        assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), b"b");
+
+        // Whole bytes that fail are told to every callback of the bytes
+        // coalesced into them, and an update after them to its own.
+        told.lock().unwrap().clear();
+        let file_as_dir = dir.path().join("not_a_dir");
+        fs::write(&file_as_dir, b"file").unwrap();
+        let bad = || (file_as_dir.clone(), "bad.json".to_owned());
+        worker.enqueue(bad().0, bad().1, b"1".to_vec(), tell("first bytes"));
+        worker.enqueue(bad().0, bad().1, b"2".to_vec(), tell("second bytes"));
+        worker.enqueue_update(
+            bad().0,
+            bad().1,
+            Box::new(|| Ok(b"3".to_vec())),
+            tell("update after them"),
+        );
+        worker.drain();
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["first bytes", "second bytes", "update after them"]
+        );
     }
 
     #[test]
