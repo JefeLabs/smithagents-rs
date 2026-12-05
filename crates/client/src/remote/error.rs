@@ -150,6 +150,19 @@ pub enum RemoteError {
     /// asked anything and before anything was copied or stopped. Not retried.
     #[error("a daemon runs there")]
     RunsThere,
+    /// Another remote daemon lifecycle operation (`start`, `copy`, `activate`, `stop`)
+    /// is already holding the remote control lock for this daemon home. Not retried
+    /// automatically by the link.
+    #[error("another remote daemon operation is already in progress")]
+    OperationInProgress,
+}
+
+/// Classification of an OpenSSH stderr line for non-retryable failure detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SshFailureKind {
+    HostKey,
+    AuthRefused,
+    Other,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -168,10 +181,26 @@ const HOST_KEY_FAILURES: [&str; 2] = [
 /// command's own `<path>: Permission denied`.
 const PERMISSION_FAILURE: &str = "Permission denied (";
 
+/// Classify one cleaned OpenSSH stderr line.
+pub(super) fn classify_ssh_line(line: &str) -> SshFailureKind {
+    let msg = message(line);
+    if HOST_KEY_FAILURES.iter().any(|text| msg.starts_with(text)) {
+        SshFailureKind::HostKey
+    } else if msg.starts_with(PERMISSION_FAILURE) {
+        SshFailureKind::AuthRefused
+    } else {
+        SshFailureKind::Other
+    }
+}
+
 impl RemoteError {
-    /// Whether the link tries again with backoff: a failure of SSH, of the
-    /// forward or of the answer may pass; the others need the owner.
+    /// Whether the link tries again with backoff: a transient failure of SSH,
+    /// of the forward, or of the answer may pass; host-key, auth-refusal,
+    /// lock-busy, and owner-action failures stop immediately.
     pub fn retried(&self) -> bool {
+        if self.host_key_failure() || self.permission_failure() {
+            return false;
+        }
         matches!(
             self,
             Self::SshFailed { .. }
@@ -186,25 +215,23 @@ impl RemoteError {
     /// whose line begins, after any `<word>: ` lead, with one of
     /// [`HOST_KEY_FAILURES`].
     pub fn host_key_failure(&self) -> bool {
-        self.ssh_message()
-            .is_some_and(|m| HOST_KEY_FAILURES.iter().any(|text| m.starts_with(text)))
+        self.ssh_raw_line()
+            .is_some_and(|line| classify_ssh_line(line) == SshFailureKind::HostKey)
     }
 
     /// An [`RemoteError::SshFailed`] or [`RemoteError::ForwardFailed`]
     /// whose line begins, after any `<word>: ` lead, with
     /// [`PERMISSION_FAILURE`].
     pub fn permission_failure(&self) -> bool {
-        self.ssh_message()
-            .is_some_and(|m| m.starts_with(PERMISSION_FAILURE))
+        self.ssh_raw_line()
+            .is_some_and(|line| classify_ssh_line(line) == SshFailureKind::AuthRefused)
     }
 
-    /// The message of the last line `ssh` printed: of a call, or of the
+    /// The raw error line `ssh` printed: of a call, or of the
     /// port-forward, which signs in on a connection of its own.
-    fn ssh_message(&self) -> Option<&str> {
+    fn ssh_raw_line(&self) -> Option<&str> {
         match self {
-            Self::SshFailed { last_line } | Self::ForwardFailed { last_line } => {
-                Some(message(last_line))
-            }
+            Self::SshFailed { last_line } | Self::ForwardFailed { last_line } => Some(last_line),
             _ => None,
         }
     }
@@ -370,6 +397,16 @@ mod tests {
             RemoteError::DidNotAnswer,
             RemoteError::NoLocalRelay,
             RemoteError::RunsThere,
+            RemoteError::OperationInProgress,
+            failed("Host key verification failed."),
+            failed("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"),
+            failed("dev@build.example: Permission denied (publickey)."),
+            RemoteError::ForwardFailed {
+                last_line: "Host key verification failed.".into(),
+            },
+            RemoteError::ForwardFailed {
+                last_line: "Permission denied (publickey).".into(),
+            },
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -424,6 +461,16 @@ mod tests {
             RemoteError::DidNotAnswer,
             RemoteError::NoLocalRelay,
             RemoteError::RunsThere,
+            RemoteError::OperationInProgress,
+            failed("Host key verification failed."),
+            failed("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"),
+            failed("dev@build.example: Permission denied (publickey)."),
+            RemoteError::ForwardFailed {
+                last_line: "Host key verification failed.".into(),
+            },
+            RemoteError::ForwardFailed {
+                last_line: "Permission denied (publickey).".into(),
+            },
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

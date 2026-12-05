@@ -9,7 +9,10 @@ description = "A stand-in for ssh in the tests: the remote machine is a local fo
 [lints]
 workspace = true
 
-# The standard library only.
+# The standard library only (plus zero-dep shared option constants).
+[dependencies]
+smithagents-ssh-options = { path = "../../crates/ssh-options" }
+
 [[bin]]
 name = "fake-ssh"
 path = "src/main.rs"

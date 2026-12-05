@@ -130,7 +130,7 @@ async fn a_machine_without_the_daemon_says_so() {
     assert_eq!(calls.len(), 1);
     let command = calls[0].last().unwrap();
     assert!(
-        command.starts_with("sh -c '") && command.ends_with("' smithagents '~/.smithagents'"),
+        command.starts_with("sh -s -- ") && command.ends_with(" '~/.smithagents'"),
         "{command}"
     );
     assert_eq!(remote.config().destination.as_str(), "dev@build.example");
@@ -232,8 +232,8 @@ async fn start_lets_ssh_return_while_the_daemon_runs() {
     let home = fake.daemon_home();
     let config = fake.config(https_on(0));
     let command = format!(
-        "sh -c {} smithagents {} {}",
-        quote(START_SCRIPT.as_str()).unwrap(),
+        "sh -s -- {} {} {}",
+        quote("test-nonce").unwrap(),
         quote("~/.smithagents").unwrap(),
         quote("127.0.0.1:0").unwrap()
     );
@@ -241,10 +241,19 @@ async fn start_lets_ssh_return_while_the_daemon_runs() {
     let program = config.ssh_program.clone();
     let (sent, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        use std::io::Write;
         let out = Command::new(program)
             .args(args)
-            .stdin(Stdio::null())
-            .output();
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(START_SCRIPT.as_str().as_bytes());
+                }
+                child.wait_with_output()
+            });
         let _ = sent.send(out);
     });
     // Within the start's own 10 s for the lockfile, unless a daemon holds
@@ -260,9 +269,13 @@ async fn start_lets_ssh_return_while_the_daemon_runs() {
         .unwrap();
     assert!(out.status.success(), "{:?}", out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let first = stdout.lines().next().unwrap_or_default();
-    // started=0 here is a daemon slower than the start's 10 s.
-    assert!(first == "started=1" || first == "started=0", "{first}");
+    assert!(
+        stdout.contains("started=1")
+            || stdout.contains("started=0")
+            || stdout.contains("\"started\":true")
+            || stdout.contains("\"started\":false"),
+        "{stdout}"
+    );
     // And the daemon keeps running.
     let info = wait_for_lockfile(&fake, &home).await;
     let again = SshRemote::new(config).check().await.unwrap();
@@ -534,7 +547,10 @@ async fn a_login_shell_that_fails_leaves_the_scripts_own_path() {
     let home = fake.daemon_home();
     let shell = shell_script(
         &fake.scratch().join("failing-sh"),
-        "echo \"the profile cannot be read\" >&2\nexit 1",
+        "case \"$1\" in\n\
+         -l|-lc) echo \"the profile cannot be read\" >&2; exit 1 ;;\n\
+         *) exec /bin/sh \"$@\" ;;\n\
+         esac",
     );
     fake.ssh().login_shell(&shell);
     // Without HTTPS, too: no --listen.
@@ -612,7 +628,7 @@ async fn a_bundle_is_copied_checked_and_activated() {
     let entries = bundle.files.len();
     assert!(
         calls[0].last().unwrap().ends_with(&format!(
-            "' smithagents '~/.smithagents' '{line}' '{entries}' '/proc/self/mountinfo'"
+            "' '~/.smithagents' '{line}' '{entries}' '/proc/self/mountinfo'"
         )),
         "{:?}",
         calls[0].last()
@@ -931,7 +947,13 @@ async fn a_fake_remote_has_gits_stand_in_from_the_start() {
 #[tokio::test]
 async fn a_login_shell_that_prints_nothing_never_reaches_this_machines_git() {
     let fake = FakeRemote::new();
-    let silent = shell_script(&fake.scratch().join("silent-sh"), "exit 1");
+    let silent = shell_script(
+        &fake.scratch().join("silent-sh"),
+        "case \"$1\" in\n\
+         -l|-lc) exit 1 ;;\n\
+         *) exec /bin/sh \"$@\" ;;\n\
+         esac",
+    );
     fake.ssh().login_shell(&silent);
     let check = SshRemote::new(fake.config(None))
         .check_machine(&|| {})
@@ -1038,7 +1060,8 @@ async fn the_check_finds_a_tool_only_the_daemon_would_find() {
     let calls = fake.ssh().calls();
     let sent = calls[1].last().unwrap();
     assert!(
-        sent.ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"),
+        sent.starts_with("sh -s -- ")
+            && sent.ends_with(" '/opt/homebrew/bin' '/usr/local/bin' '~/.smithagents'"),
         "{sent}"
     );
 }
@@ -1121,26 +1144,25 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
     for call in &calls[..2] {
         assert!(has(call, "ClearAllForwardings=yes"), "{call:?}");
         assert!(
-            !call
-                .iter()
-                .any(|arg| arg.starts_with("ControlMaster") || arg.starts_with("ControlPath")),
+            !call.iter().any(|arg| arg.starts_with("ControlPath")),
             "{call:?}"
         );
     }
-    // The machine's call takes the home, the HTTPS port (a value only:
-    // nothing binds it) and the mount table; the tools' call the two fixed
-    // folders the daemon's finder searches; the last takes nothing.
+    // The machine's call takes the nonce, the home, the HTTPS port (a value
+    // only: nothing binds it) and the mount table; the tools' call the nonce,
+    // the two fixed folders the daemon's finder searches, and the home; the
+    // last takes only the nonce.
     assert!(
-        calls[0][calls[0].len() - 1]
-            .ends_with("' smithagents '~/.smithagents' '7443' '/proc/self/mountinfo'"),
+        calls[0][calls[0].len() - 1].ends_with("' '~/.smithagents' '7443' '/proc/self/mountinfo'"),
         "{:?}",
         calls[0].last()
     );
     assert!(calls[1][calls[1].len() - 1]
-        .ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"));
-    assert_eq!(
-        calls[2][calls[2].len() - 1],
-        "sh -c 'echo smithagents_alone=1' smithagents"
+        .ends_with("' '/opt/homebrew/bin' '/usr/local/bin' '~/.smithagents'"));
+    assert!(
+        calls[2][calls[2].len() - 1].starts_with("sh -s -- "),
+        "{:?}",
+        calls[2].last()
     );
 }
 
@@ -1190,4 +1212,28 @@ async fn the_machine_check_says_when_ssh_got_through() {
         .await
         .is_err());
     assert!(!told.load(SeqCst));
+}
+
+#[tokio::test]
+async fn concurrent_control_lock_returns_operation_in_progress() {
+    use fs2::FileExt;
+
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(run_dir.join("control.lock"))
+        .unwrap();
+    lock_file.lock_exclusive().unwrap();
+
+    let remote = SshRemote::new(fake.config(None));
+    let err = remote.stop().await.unwrap_err();
+    assert_eq!(err, RemoteError::OperationInProgress);
+    assert!(!err.retried());
+    drop(lock_file);
 }

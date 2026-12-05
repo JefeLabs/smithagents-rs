@@ -355,6 +355,9 @@ pub fn logged_remote_error(error: &RemoteError) -> &'static str {
         RemoteError::DidNotAnswer => "the daemon there did not answer",
         RemoteError::NoLocalRelay => "the relay on this computer could not be opened",
         RemoteError::RunsThere => "a daemon runs there",
+        RemoteError::OperationInProgress => {
+            "another remote daemon operation is already in progress"
+        }
     }
 }
 
@@ -1140,10 +1143,6 @@ enum Exit {
     /// found its connection lost.
     StreamEnded,
     Failed(LinkFailure),
-    /// A key refused, or a host key not known, on the way to a daemon on
-    /// another machine: retried as `Failed`, after the slower backoff of
-    /// [`LinkConfig::refused_backoff_min`].
-    Refused(LinkFailure),
 }
 
 fn unreachable(e: impl std::fmt::Display) -> Exit {
@@ -1156,9 +1155,6 @@ fn unreachable(e: impl std::fmt::Display) -> Exit {
 async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) {
     let (backoff_min, backoff_max) = clamp_backoff(config.backoff_min, config.backoff_max);
     let mut delay = backoff_min;
-    let (refused_min, refused_max) =
-        clamp_backoff(config.refused_backoff_min, config.refused_backoff_max);
-    let mut refused_delay = refused_min;
     let mut announced = false;
     let mut source = match Source::open(&config).await {
         Ok(source) => source,
@@ -1178,9 +1174,7 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
             if at.elapsed() >= config.steady {
                 delay = backoff_min;
             }
-            refused_delay = refused_min;
         }
-        let mut wait = None;
         match exit {
             Exit::ReceiverGone => return,
             Exit::StreamEnded => tracing::debug!("event stream ended; reconnecting"),
@@ -1195,12 +1189,6 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 tracing::debug!(kind = ?failure.kind(), "daemon link failed");
                 *lock(&shared.last_error) = Some(failure);
             }
-            Exit::Refused(failure) => {
-                tracing::debug!(kind = ?failure.kind(), "daemon link failed");
-                *lock(&shared.last_error) = Some(failure);
-                wait = Some(refused_delay);
-                refused_delay = next_delay(refused_delay, refused_max);
-            }
         }
         if !announced {
             announced = true;
@@ -1212,13 +1200,8 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 return;
             }
         }
-        match wait {
-            Some(wait) => tokio::time::sleep(wait).await,
-            None => {
-                tokio::time::sleep(delay).await;
-                delay = next_delay(delay, backoff_max);
-            }
-        }
+        tokio::time::sleep(delay).await;
+        delay = next_delay(delay, backoff_max);
     }
 }
 
@@ -1361,11 +1344,7 @@ impl RemoteSource {
                     logged_remote_error(&error)
                 );
                 let failure = self.failure(&error, patience);
-                if error.permission_failure() || error.host_key_failure() {
-                    Err(Exit::Refused(failure))
-                } else {
-                    Err(Exit::Failed(failure))
-                }
+                Err(Exit::Failed(failure))
             }
         }
     }
@@ -1421,6 +1400,9 @@ fn stopped_kind(error: &RemoteError) -> LinkErrorKind {
         RemoteError::NotInstalled | RemoteError::Unusable => LinkErrorKind::NotInstalled,
         RemoteError::Older { .. } => LinkErrorKind::Older,
         RemoteError::Newer { .. } => LinkErrorKind::Newer,
+        RemoteError::SshFailed { .. } | RemoteError::ForwardFailed { .. } => {
+            LinkErrorKind::Unreachable
+        }
         _ => LinkErrorKind::StartFailed,
     }
 }

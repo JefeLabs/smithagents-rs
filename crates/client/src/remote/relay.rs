@@ -962,14 +962,32 @@ async fn pipe(
 
 #[cfg(unix)]
 async fn connect_plain(socket: &Path, user: u32) -> io::Result<tokio::net::UnixStream> {
-    let connect = tokio::net::UnixStream::connect(socket);
-    let stream = match tokio::time::timeout(CONNECT_LIMIT, connect).await {
-        Ok(connected) => connected?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no connection within 5 s",
-            ))
+    const ECONNREFUSED_RETRIES: usize = 5;
+    const ECONNREFUSED_STEP: Duration = Duration::from_millis(10);
+
+    let deadline = tokio::time::Instant::now() + CONNECT_LIMIT;
+    let mut attempts = 0usize;
+    let stream = loop {
+        let connect = tokio::net::UnixStream::connect(socket);
+        match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(stream)) => break stream,
+            Ok(Err(e))
+                if e.kind() == io::ErrorKind::ConnectionRefused
+                    && attempts < ECONNREFUSED_RETRIES =>
+            {
+                attempts += 1;
+                if tokio::time::Instant::now() + ECONNREFUSED_STEP >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(ECONNREFUSED_STEP).await;
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no connection within 5 s",
+                ))
+            }
         }
     };
     if !accepted_by(&stream, user) {

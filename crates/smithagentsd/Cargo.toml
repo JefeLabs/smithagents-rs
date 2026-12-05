@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 smithagents-core = { path = "../core" }
 smithagents-plugin-host = { path = "../plugin-host" }
 smithagents-server = { path = "../server" }
@@ -21,6 +24,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 chrono.workspace = true

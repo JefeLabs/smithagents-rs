@@ -2277,6 +2277,9 @@ dependencies = [
 [[package]]
 name = "fake-ssh"
 version = "0.1.0"
+dependencies = [
+ "smithagents-ssh-options",
+]
 
 [[package]]
 name = "fastrand"
@@ -7925,7 +7928,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "smithagents-core",
+ "smithagents-plugin-host",
  "smithagents-plugins-tool",
+ "smithagents-ssh-options",
  "smithagents-test-support",
  "socket2",
  "subtle",
@@ -8130,6 +8135,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "smithagents-ssh-options"
+version = "0.1.0"
+
+[[package]]
 name = "smithagents-test-support"
 version = "0.1.0"
 dependencies = [
@@ -8160,8 +8169,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "fs2",
  "log",
+ "rustix 1.1.6",
  "rustls",
+ "serde",
  "serde_json",
  "smithagents-client",
  "smithagents-core",
