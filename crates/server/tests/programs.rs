@@ -28,7 +28,7 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
 };
 use smithagents_server::plugins::{
-    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager,
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
 };
 use smithagents_server::programs::{
     unknown_version_sentence, MissingWhy, ProgramService, Unusable, REFUSES_FOR, USABLE_FOR,
@@ -87,7 +87,7 @@ fn builtin(text: &str) -> LoadedPlugin {
     LoadedPlugin {
         manifest: Manifest::parse(text).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(Arc::new(Refusing)),
+        backend: Ok(PluginBackend::Code(Arc::new(Refusing))),
         icons: Vec::new(),
         notes: Vec::new(),
     }

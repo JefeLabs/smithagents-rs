@@ -19,14 +19,14 @@ use async_trait::async_trait;
 use common::feedback::FakeCommands;
 use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus};
 use smithagents_plugin_host::{
-    CallError, CallHandle, CallPurpose, CommandRun, CommandRunError, CommandState, HostServices,
-    HttpPolicy, MissingReason, PluginRuntime, SecretSource, StaticSecrets,
+    CallError, CallHandle, CommandRun, CommandRunError, CommandState, MissingReason, PluginRuntime,
+    SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
     embedded_first, embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin,
-    PluginManager, FEEDBACK_PLUGIN_ID,
+    PluginBackend, PluginManager, FEEDBACK_PLUGIN_ID,
 };
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -215,7 +215,7 @@ fn plugin(manifest: Manifest, origin: Origin, runtime: Arc<Quiet>) -> LoadedPlug
     LoadedPlugin {
         manifest,
         origin,
-        runtime: Ok(runtime),
+        backend: Ok(PluginBackend::Code(runtime)),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -270,27 +270,12 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
 }
 
 #[tokio::test]
-async fn its_runtime_has_nothing_to_sync() {
+async fn its_backend_is_manifest_only() {
     let plugins = embedded_plugins();
-    let runtime = plugins[0].runtime.as_ref().expect("a runtime");
-    assert_eq!(runtime.mode(), HostMode::InProcess);
-
-    let services = Arc::new(
-        HostServices::new(&plugins[0].manifest, no_secrets(), HttpPolicy::default()).unwrap(),
-    );
-    let req = SyncRequest {
-        resource: "anything".into(),
-        cursor: None,
-        settings: serde_json::json!({}),
-    };
-    assert_eq!(
-        runtime
-            .sync(services.begin_call(CallPurpose::Sync), req)
-            .await,
-        Err(CallError::Contract {
-            message: "this plugin has nothing to sync".into()
-        })
-    );
+    assert!(matches!(
+        plugins[0].backend.as_ref().expect("a backend"),
+        PluginBackend::ManifestOnly
+    ));
 }
 
 #[tokio::test]

@@ -304,3 +304,34 @@ async fn a_component_loaded_for_contract_1_carries_out_no_actions() {
     let page = call(&runtime, "items", json!({})).await.unwrap();
     assert_eq!(page.upserts.len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_on_inflight_http_and_trap_leave_wasm_runtime_reusable() {
+    let server = TestServer::start().await;
+    let engine = WasmEngine::new(None).unwrap();
+    let limits = WasmLimits {
+        call_timeout: Duration::from_millis(150),
+        ..WasmLimits::default()
+    };
+    let runtime = load(&engine, limits).await;
+
+    let started = Instant::now();
+    let res = call(&runtime, "http", json!({ "url": server.url("/slow") })).await;
+    assert_eq!(res, Err(CallError::Timeout));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timed-out HTTP call waited too long: {:?}",
+        started.elapsed()
+    );
+
+    let page = call(&runtime, "items", json!({})).await.unwrap();
+    assert_eq!(page.upserts.len(), 2);
+
+    assert!(matches!(
+        call(&runtime, "panic", json!({})).await,
+        Err(CallError::Crashed { .. })
+    ));
+
+    let page = call(&runtime, "items", json!({})).await.unwrap();
+    assert_eq!(page.upserts.len(), 2);
+}

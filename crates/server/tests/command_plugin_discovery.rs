@@ -10,8 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use smithagents_plugin_host::LoadError;
-use smithagents_plugin_protocol::HostMode;
-use smithagents_server::plugins::{discover, load_runtime, Origin};
+use smithagents_server::plugins::{discover, load_backend, Origin, PluginBackend};
 
 /// The plugin `efforts`: its one command `work` and its resource `effort`.
 const EFFORTS: &str = r#"id = "efforts"
@@ -113,8 +112,8 @@ async fn a_command_plugin_in_the_built_in_folder_is_found_with_no_entry_and_load
         found.entry_path(),
         fs::canonicalize(dir.join("plugin.toml")).unwrap()
     );
-    let runtime = load_runtime(found, None).await.unwrap();
-    assert_eq!(runtime.mode(), HostMode::Command);
+    let backend = load_backend(found, None).await.unwrap();
+    assert!(matches!(backend, PluginBackend::Command));
 }
 
 #[tokio::test]
@@ -129,7 +128,7 @@ async fn the_manifest_replaced_after_discovery_is_not_loaded() {
     fs::write(&other, efforts("")).unwrap();
     chmod(&other, 0o644);
     fs::rename(&other, dir.join("plugin.toml")).unwrap();
-    let loaded = load_runtime(&found[0], None).await;
+    let loaded = load_backend(&found[0], None).await;
     assert!(
         matches!(&loaded, Err(LoadError::Refused { message })
             if message == "the plugin changed on disk since it was discovered"),
@@ -208,7 +207,7 @@ async fn a_manifest_others_can_write_is_not_trusted_and_a_forged_origin_loads_no
     let (found, rejected) = discover(Some(&builtin), &none);
     assert!(rejected.is_empty(), "{rejected:?}");
     let forged = found[0].forged_origin_for_test(Origin::Installed);
-    let loaded = load_runtime(&forged, None).await;
+    let loaded = load_backend(&forged, None).await;
     assert!(
         matches!(&loaded, Err(LoadError::Refused { message })
             if message == "an installed plugin cannot be fulfilled by commands"),

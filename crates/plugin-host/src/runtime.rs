@@ -35,8 +35,6 @@ pub enum LoadError {
     /// filesystem or sockets.
     #[error("the plugin imports what the host does not provide: {message}")]
     MissingImport { message: String },
-    #[error("cannot load the native plugin: {message}")]
-    Dylib { message: String },
     #[error("refused: {message}")]
     Refused { message: String },
 }

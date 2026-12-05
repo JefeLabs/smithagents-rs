@@ -23,8 +23,8 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{HostMode, Manifest, PlanWindows, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager,
-    AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
+    embedded_plugins, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginBackend,
+    PluginManager, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
 };
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -77,7 +77,7 @@ fn builtin(text: &str) -> LoadedPlugin {
     LoadedPlugin {
         manifest: Manifest::parse(text).unwrap(),
         origin: Origin::Builtin,
-        runtime: Ok(Arc::new(Refusing)),
+        backend: Ok(PluginBackend::Code(Arc::new(Refusing))),
         icons: Vec::new(),
         notes: Vec::new(),
     }
@@ -954,7 +954,7 @@ async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_an
     let runtime = Arc::new(Quiet::default());
     let m = start(
         vec![LoadedPlugin {
-            runtime: Ok(runtime.clone()),
+            backend: Ok(PluginBackend::Code(runtime.clone())),
             ..builtin(&provider)
         }],
         bin.path(),

@@ -2,7 +2,7 @@
 //!
 //! Plugins receive a [`SyncRequest`], reach the network only through
 //! [`HostApi::http`], and answer with a [`SyncPage`]. Everything that crosses a
-//! host boundary (dylib, WebAssembly, process) is one of these serialisable types.
+//! host boundary (WebAssembly) is one of these serialisable types.
 //! Under contract 2 a plugin's code also plans an action ([`ActionRequest`]
 //! in, [`ActionPlan`] out) and reads the answers to it ([`ActionOutcome`]).
 //!
@@ -41,9 +41,6 @@
 #![warn(missing_debug_implementations)]
 
 mod actions;
-#[cfg(feature = "dylib")]
-pub mod dylib;
-mod envelope;
 mod fields;
 mod filter;
 mod manifest;
@@ -62,7 +59,6 @@ pub use actions::{
     InputError, OptionsFrom, Scope, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_COMMAND_ARGS,
     MAX_COMMAND_ARG_CHARS, MAX_COMMAND_CWD_CHARS, MAX_INPUTS_BYTES, MAX_SELECTION,
 };
-pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use fields::{
     unix_secs, EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS,
 };

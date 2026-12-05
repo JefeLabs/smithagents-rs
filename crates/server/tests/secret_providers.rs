@@ -33,7 +33,9 @@ use smithagents_plugin_protocol::{
 };
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{
+    LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
 use smithagents_server::secrets::{AgentEnvSource, CheckScope, SecretsError, SecretsService};
 use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
@@ -116,7 +118,7 @@ fn consumer_of(id: &str, keys: &[&str], runtime: &Arc<Counting>) -> LoadedPlugin
     LoadedPlugin {
         manifest,
         origin: Origin::Builtin,
-        runtime: Ok(runtime.clone()),
+        backend: Ok(PluginBackend::Code(runtime.clone())),
         icons: Vec::new(),
         notes: Vec::new(),
     }

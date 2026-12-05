@@ -9,14 +9,12 @@
 //! Packed files are never group- or world-writable: discovery refuses those.
 //!
 //! Every pack in one process shares that build directory, and `cargo build`
-//! replaces the libraries it puts there even when nothing needed building:
+//! replaces the artifacts it puts there even when nothing needed building:
 //! it removes each one and links it again. So a pack holds one lock from
-//! before its first build until it has read what it packs (a library's pack
-//! takes it before it copies the sources that build reads), and another
-//! pack's build never runs while it reads. Writing the packed files needs
-//! no lock.
+//! before its first build until it has read what it packs into memory, and
+//! another pack's build never runs while it reads. Writing the packed files
+//! needs no lock.
 
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,8 +57,7 @@ pub enum PackError {
 
 /// Held by a pack of this process from before its first `cargo build` until
 /// it has read the files it packs into memory (see the module's
-/// documentation). [`pack_library`] takes it before it copies the sources
-/// its build reads, which another pack of the same crate would copy over.
+/// documentation).
 static BUILD: Mutex<()> = Mutex::new(());
 
 /// [`BUILD`], whatever a pack that panicked while holding it left behind:
@@ -70,10 +67,8 @@ fn hold_the_build() -> MutexGuard<'static, ()> {
 }
 
 const WASM_TARGET: &str = "wasm32-wasip2";
-/// Manifests and WebAssembly components.
+/// Manifests, icons, and WebAssembly components.
 const FILE_MODE: u32 = 0o644;
-/// Native libraries.
-const LIBRARY_MODE: u32 = 0o755;
 
 /// One plugin this tool knows how to pack.
 struct Spec {
@@ -85,10 +80,9 @@ struct Spec {
     /// The Cargo package that builds the entry file; empty for `command`.
     package: &'static str,
     /// The package's library name: the entry file is `<lib>.wasm` for
-    /// `wasm`, and the platform's library file name (`lib<lib>.dylib` on
-    /// macOS) for `dylib`; empty for `command`.
+    /// `wasm`; empty for `command`.
     lib: &'static str,
-    /// `Wasm`, `Dylib` or `Command` (which builds nothing).
+    /// `Wasm` or `Command` (which builds nothing).
     host: HostMode,
     /// How the manifest is written.
     manifest: ManifestSource,
@@ -101,8 +95,7 @@ enum ManifestSource {
     /// The generated header followed by these parts.
     Generated(&'static [&'static str]),
     /// The plugin's own `plugin.toml`, whose `entry` is replaced with the
-    /// file built for this platform: a library's file name differs by
-    /// platform, and the source file can name only one.
+    /// built artifact name when applicable.
     Source(&'static str),
 }
 
@@ -189,25 +182,7 @@ label = "Grows its memory without end"
 interval_secs = 60
 "#;
 
-/// The behaviour only the native fixture has.
-const FIXTURE_DYLIB_ONLY: &str = r#"
-[[resources]]
-kind = "stale-call"
-label = "Calls the host under the previous call's number"
-interval_secs = 60
-"#;
-
 const PLUGINS: &[Spec] = &[
-    Spec {
-        id: "fixture-dylib",
-        name: "Fixture (native)",
-        dir: "plugins/fixture-dylib",
-        package: "smithagents-plugin-fixture-dylib",
-        lib: "smithagents_plugin_fixture_dylib",
-        host: HostMode::Dylib,
-        manifest: ManifestSource::Generated(&[FIXTURE_DECLS, FIXTURE_DYLIB_ONLY]),
-        fixture: true,
-    },
     Spec {
         id: "fixture-wasm",
         name: "Fixture (WebAssembly)",
@@ -232,9 +207,9 @@ const PLUGINS: &[Spec] = &[
         id: "github",
         name: "GitHub",
         dir: "plugins/github",
-        package: "smithagents-plugin-github-dylib",
-        lib: "smithagents_plugin_github_dylib",
-        host: HostMode::Dylib,
+        package: "smithagents-plugin-github-wasm",
+        lib: "smithagents_plugin_github_wasm",
+        host: HostMode::Wasm,
         manifest: ManifestSource::Source(include_str!("../../../plugins/github/plugin.toml")),
         fixture: false,
     },
@@ -289,22 +264,17 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
     fs::create_dir_all(&opts.out_dir).map_err(io_at(&opts.out_dir))?;
     keep_others_from_writing(&opts.out_dir).map_err(io_at(&opts.out_dir))?;
 
-    let packages = |host: HostMode| -> Vec<&str> {
-        specs
-            .iter()
-            .filter(|s| s.host == host)
-            .map(|s| s.package)
-            .collect()
-    };
-    let wasm = packages(HostMode::Wasm);
-    let native = packages(HostMode::Dylib);
+    let wasm: Vec<&str> = specs
+        .iter()
+        .filter(|s| s.host == HostMode::Wasm)
+        .map(|s| s.package)
+        .collect();
 
     // What each plugin packs, read while the build is held.
     struct Built<'a> {
         spec: &'a Spec,
         /// The entry file's name; none for a plugin with no code.
         entry: Option<String>,
-        mode: u32,
         manifest: String,
         parsed: Manifest,
         bytes: Vec<u8>,
@@ -316,20 +286,15 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
             cmd.args(["--target", WASM_TARGET]);
             run(cmd, &wasm)?;
         }
-        if !native.is_empty() {
-            run(cargo_build(&root, opts.release), &native)?;
-        }
         let mut built = Vec::with_capacity(specs.len());
         for spec in specs {
-            let (entry, out_dir, mode) = match spec.host {
-                // No code: no entry file, no library.
-                HostMode::Command => (None, build_dir(&root), FILE_MODE),
+            let (entry, out_dir) = match spec.host {
                 HostMode::Wasm => (
                     Some(format!("{}.wasm", spec.lib)),
                     build_dir(&root).join(WASM_TARGET),
-                    FILE_MODE,
                 ),
-                _ => (Some(library_file(spec.lib)), build_dir(&root), LIBRARY_MODE),
+                // No code: no entry file.
+                HostMode::Command | HostMode::InProcess | _ => (None, build_dir(&root)),
             };
             let manifest = manifest_text(spec, entry.as_deref())?;
             let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
@@ -357,7 +322,6 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
             built.push(Built {
                 spec,
                 entry,
-                mode,
                 manifest,
                 parsed,
                 bytes,
@@ -374,9 +338,9 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
         // folder that others can write.
         keep_others_from_writing(&dir).map_err(io_at(&dir))?;
         if let Some(entry) = &b.entry {
-            write_atomic(&dir.join(entry), &b.bytes, b.mode)?;
+            write_atomic(&dir.join(entry), &b.bytes, FILE_MODE)?;
         }
-        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, b.mode)?;
+        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, FILE_MODE)?;
         write_atomic(&dir.join("plugin.toml"), b.manifest.as_bytes(), FILE_MODE)?;
         ids.push(b.spec.id.to_string());
     }
@@ -402,11 +366,9 @@ pub fn pack_fixtures_once() -> &'static Packed {
 
 /// A folder of a test's own inside the plugins folder of the running
 /// executable (`<its directory>/plugins/<name>.<pid>.<n>`), removed when
-/// dropped. For tests that load a native plugin: the loader opens a library
-/// only from inside that plugins folder, which for a test is the folder
-/// beside the test executable. Neither folder is writable by the group or
-/// others, as discovery and the loader require. Panics if it cannot be made,
-/// so the test executable's folder must be writable.
+/// dropped. Neither folder is writable by the group or others, as discovery
+/// requires. Panics if it cannot be made, so the test executable's folder
+/// must be writable.
 ///
 /// The shared `plugins` folder stays behind, empty, in the build output
 /// (another test may be using it), and a test process that is killed leaves
@@ -444,42 +406,6 @@ impl Drop for BuiltinScratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
-}
-
-/// Builds the `cdylib` crate in `crate_dir`, which stands apart from this
-/// workspace (its manifest has its own `[workspace]` table), and copies its
-/// library, named from `lib`, into `out_dir`. Returns the copy's path.
-///
-/// The crate is built in release from a copy of its manifest and `src`
-/// beside this workspace's `Cargo.lock`, offline, so it can use only the
-/// crate versions the workspace already locks. For tests that need a native
-/// library that is not a packed plugin.
-pub fn pack_library(crate_dir: &Path, lib: &str, out_dir: &Path) -> Result<PathBuf, PackError> {
-    let root = workspace_root();
-    let name = crate_dir.file_name().unwrap_or(crate_dir.as_os_str());
-    let copy = build_dir(&root).join("libraries").join(name);
-    let file = library_file(lib);
-    let bytes = {
-        // From the copy of the sources, which the build reads, until the
-        // library is read.
-        let _build = hold_the_build();
-        copy_tree(&crate_dir.join("src"), &copy.join("src"))?;
-        copy_file(&crate_dir.join("Cargo.toml"), &copy.join("Cargo.toml"))?;
-        copy_file(&root.join("Cargo.lock"), &copy.join("Cargo.lock"))?;
-
-        let mut cmd = cargo_build(&root, true);
-        cmd.arg("--manifest-path")
-            .arg(copy.join("Cargo.toml"))
-            .arg("--offline");
-        run(cmd, &[])?;
-
-        let artifact = build_dir(&root).join(profile(true)).join(&file);
-        fs::read(&artifact).map_err(io_at(&artifact))?
-    };
-    fs::create_dir_all(out_dir).map_err(io_at(out_dir))?;
-    let packed = out_dir.join(file);
-    write_atomic(&packed, &bytes, LIBRARY_MODE)?;
-    Ok(packed)
 }
 
 /// The manifest a plugin packs: `entry` is the file built for it, or none
@@ -533,12 +459,6 @@ fn profile(release: bool) -> &'static str {
     }
 }
 
-/// The file name the platform gives library `lib`: `lib<lib>.dylib` on
-/// macOS, `lib<lib>.so` on Linux, `<lib>.dll` on Windows.
-fn library_file(lib: &str) -> String {
-    format!("{DLL_PREFIX}{lib}{DLL_SUFFIX}")
-}
-
 /// `$CARGO build` (else `cargo build`) into this workspace's pack directory.
 fn cargo_build(root: &Path, release: bool) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -570,22 +490,6 @@ fn run(mut cmd: Command, packages: &[&str]) -> Result<(), PackError> {
     }
 }
 
-/// Copies the files under `from` into `to`, recursively.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), PackError> {
-    fs::create_dir_all(to).map_err(io_at(to))?;
-    for entry in fs::read_dir(from).map_err(io_at(from))? {
-        let entry = entry.map_err(io_at(from))?;
-        let path = entry.path();
-        let target = to.join(entry.file_name());
-        if entry.file_type().map_err(io_at(&path))?.is_dir() {
-            copy_tree(&path, &target)?;
-        } else {
-            copy_file(&path, &target)?;
-        }
-    }
-    Ok(())
-}
-
 /// Copies every icon file `manifest` names from the plugin's crate directory
 /// `from` into its packed folder `to`, at the same relative path, with
 /// `mode`. A folder made on the way is kept from others' writing, as
@@ -605,11 +509,6 @@ fn copy_icons(manifest: &Manifest, from: &Path, to: &Path, mode: u32) -> Result<
         write_atomic(&to.join(file), &bytes, mode)?;
     }
     Ok(())
-}
-
-fn copy_file(from: &Path, to: &Path) -> Result<(), PackError> {
-    let bytes = fs::read(from).map_err(io_at(from))?;
-    write_atomic(to, &bytes, FILE_MODE)
 }
 
 /// Writes through a uniquely named file in the same directory, then renames
@@ -799,7 +698,7 @@ icon = {{ file = "{tool}" }}
         }
 
         let m = manifest("icons/plugin.svg", "icons/tools/items.svg");
-        copy_icons(&m, source.path(), packed.path(), LIBRARY_MODE).unwrap();
+        copy_icons(&m, source.path(), packed.path(), FILE_MODE).unwrap();
 
         assert_eq!(
             fs::read(packed.path().join("icons/plugin.svg")).unwrap(),
@@ -819,8 +718,8 @@ icon = {{ file = "{tool}" }}
                     .mode()
                     & 0o777
             };
-            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
-            assert_eq!(mode("icons/tools/items.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons/plugin.svg"), FILE_MODE);
+            assert_eq!(mode("icons/tools/items.svg"), FILE_MODE);
             // As for the plugin's folder: nobody else may write the icons'.
             assert_eq!(mode("icons"), 0o755);
             assert_eq!(mode("icons/tools") & 0o022, 0);
@@ -846,19 +745,19 @@ icon = {{ file = "{tool}" }}
         }
     }
 
-    /// The native fixture's code under a manifest that names an icon file,
+    /// The WASM fixture's code under a manifest that names an icon file,
     /// which `tests/fixtures/iconic` holds.
     const ICONIC: Spec = Spec {
         id: "iconic",
         name: "Iconic",
         dir: "tools/plugins/tests/fixtures/iconic",
-        package: "smithagents-plugin-fixture-dylib",
-        lib: "smithagents_plugin_fixture_dylib",
-        host: HostMode::Dylib,
+        package: "smithagents-plugin-fixture-wasm",
+        lib: "smithagents_plugin_fixture_wasm",
+        host: HostMode::Wasm,
         manifest: ManifestSource::Generated(&[
             "icon = { file = \"icons/plugin.svg\" }\n",
             FIXTURE_DECLS,
-            FIXTURE_DYLIB_ONLY,
+            FIXTURE_WASM_ONLY,
         ]),
         fixture: true,
     };
@@ -887,8 +786,7 @@ icon = {{ file = "{tool}" }}
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = |p: &str| fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
-            // The entry file's mode, a native library's here.
-            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons/plugin.svg"), FILE_MODE);
             assert_eq!(mode("icons"), 0o755);
         }
     }

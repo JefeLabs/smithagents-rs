@@ -79,11 +79,10 @@ fn clean_state(state: PluginState) -> PluginState {
     }
 }
 
-/// The plugin's state: unreadable stored state, a load failure, unapproved
-/// commands or a stop first
-/// (enabling does not clear them), then disabled, then invalid settings, then
-/// a problem a run met. A plugin without resources never runs: see
-/// [`settle_state`] for its commands.
+/// The plugin's state: unreadable stored state, a load failure or unapproved
+/// commands first (enabling does not clear them), then disabled, then invalid
+/// settings, then a problem a run met. A plugin without resources never runs:
+/// see [`settle_state`] for its commands.
 fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     if plugin.is_unreadable() {
         return PluginState::LoadFailed {
@@ -99,11 +98,6 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
         return PluginState::NeedsSetup {
             commands: commands::unapproved(&plugin.manifest),
             message: commands::UNAPPROVED.to_string(),
-        };
-    }
-    if let Some(Problem::Failed { message }) = &live.problem {
-        return PluginState::Failed {
-            message: message.clone(),
         };
     }
     if !live.enabled {
@@ -125,9 +119,6 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
         },
         Some(Problem::NeedsSetup { commands, message }) => PluginState::NeedsSetup {
             commands: commands.clone(),
-            message: message.clone(),
-        },
-        Some(Problem::Failed { message }) => PluginState::Failed {
             message: message.clone(),
         },
     }
@@ -156,17 +147,10 @@ async fn settle_state(inner: &Inner, plugin: &Managed, state: PluginState) -> Pl
 pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
     let (enabled, state, resources) = {
         let live = plugin.live();
-        let running = live.running.as_ref().map(|r| r.kind.as_str());
         let resources: Vec<_> = live
             .resources
             .iter()
-            .map(|r| {
-                (
-                    r.kind.clone(),
-                    r.sync.clone(),
-                    running == Some(r.kind.as_str()),
-                )
-            })
+            .map(|r| (r.kind.clone(), r.sync.clone(), r.running.is_some()))
             .collect();
         (live.enabled, raw_state(plugin, &live), resources)
     };

@@ -1,5 +1,5 @@
 //! Built-in plugins compiled into the daemon: a manifest embedded in the
-//! binary and a runtime that never syncs. There are four: the feedback
+//! binary with [`PluginBackend::ManifestOnly`]. There are four: the feedback
 //! plugin, and the agent providers of Claude Code, agy and Codex
 //! ([`embedded_plugins`]). Such a plugin has no resources; it
 //! declares the command-line programs the daemon's own code runs for it (see
@@ -12,14 +12,10 @@
 //! before the plugins it discovers ([`embedded_first`]), and the manager
 //! keeps the first of two equal ids.
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use smithagents_plugin_host::{CallError, CallHandle, PluginRuntime};
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::Manifest;
 
 use super::discovery::icon_note;
-use super::{LoadedPlugin, Origin};
+use super::{LoadedPlugin, Origin, PluginBackend};
 
 /// The feedback tool's plugin: `gh` for issues and pull requests,
 /// `agent-browser` for an idea's demo video.
@@ -64,7 +60,7 @@ pub fn embedded_plugins() -> Vec<LoadedPlugin> {
                 notes: icon_notes(&manifest),
                 manifest,
                 origin: Origin::Builtin,
-                runtime: Ok(Arc::new(NothingToSync)),
+                backend: Ok(PluginBackend::ManifestOnly),
             }),
             // A test parses every embedded manifest; neither can ship.
             Ok(_) => {
@@ -102,23 +98,6 @@ pub fn embedded_first(discovered: Vec<LoadedPlugin>) -> Vec<LoadedPlugin> {
     let mut plugins = embedded_plugins();
     plugins.extend(discovered);
     plugins
-}
-
-/// The runtime of a plugin with no resources: the manager never calls it,
-/// and a call would be a contract error.
-struct NothingToSync;
-
-#[async_trait]
-impl PluginRuntime for NothingToSync {
-    fn mode(&self) -> HostMode {
-        HostMode::InProcess
-    }
-
-    async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
-        Err(CallError::Contract {
-            message: "this plugin has nothing to sync".to_string(),
-        })
-    }
 }
 
 #[cfg(test)]

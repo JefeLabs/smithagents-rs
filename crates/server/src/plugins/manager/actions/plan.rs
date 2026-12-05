@@ -15,12 +15,11 @@ use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose, HostServices, PlannedTarget};
 use smithagents_plugin_protocol::text::{keep_lines, line};
 use smithagents_plugin_protocol::{
-    ActionDecl, ActionPlan, ActionRequest, Auth, HostMode, HttpError, HttpMethod, HttpRequest,
-    Item, PluginError, Scope, MAX_SELECTION,
+    ActionDecl, ActionPlan, ActionRequest, Auth, HttpError, HttpMethod, HttpRequest, Item,
+    PluginError, Scope, MAX_SELECTION,
 };
 
-use super::super::run::stopped_by;
-use super::super::{clean_message, Inner, Managed, ManagerError};
+use super::super::{clean_message, Inner, Managed, ManagerError, PluginBackend};
 use super::{command, NothingDone};
 use crate::plugins::settings;
 use crate::store::PlanToSend;
@@ -77,11 +76,7 @@ pub(super) async fn check_start(
 ) -> Result<Start, ManagerError> {
     let stored = {
         let live = plugin.live();
-        if !plugin.can_run()
-            || !live.enabled
-            || live.is_failed()
-            || inner.stopping.load(Ordering::SeqCst)
-        {
+        if !plugin.can_run() || !live.enabled || inner.stopping.load(Ordering::SeqCst) {
             return Err(ManagerError::Disabled);
         }
         if let Some(message) = live.settings_problem() {
@@ -211,6 +206,12 @@ pub(super) async fn plan_target(
         Ok(loaded) => loaded,
         Err(message) => return Planned::Failed(clean_message(message)),
     };
+    let rt = match &loaded.backend {
+        PluginBackend::Code(rt) => rt,
+        PluginBackend::Command | PluginBackend::ManifestOnly => {
+            return Planned::Failed("this plugin has no code for actions".into());
+        }
+    };
     let req = ActionRequest {
         action: decl.id.clone(),
         resource: resource.map(str::to_owned),
@@ -219,47 +220,26 @@ pub(super) async fn plan_target(
         settings: settings.clone(),
     };
     let call = loaded.services.begin_call(CallPurpose::Plan);
-    let e = match loaded.runtime.plan_action(call, req).await {
+    let e = match rt.plan_action(call, req).await {
         Ok(plan) => return proposal(&loaded.services, plan),
         Err(e) => e,
     };
     if let CallError::Plugin(PluginError::Refused { message }) = &e {
         return Planned::Refused(clean_message(message));
     }
-    Planned::Failed(failed_call(inner, plugin, loaded.runtime.mode(), &e).await)
+    Planned::Failed(failed_call(inner, plugin, &e))
 }
 
-/// What a call into `plugin` for an action that failed with `e` leaves,
-/// beside the run it fails: `Auth` makes the daemon forget the plugin's
-/// cached secrets; a call that timed out or crashed stops the plugin as a
-/// sync's would ([`stopped_by`]), with one warning that names the plugin
-/// and why, never what the plugin said. The error as a run shows it,
-/// through [`clean_message`].
-pub(super) async fn failed_call(
-    inner: &Inner,
-    plugin: &Managed,
-    mode: HostMode,
-    e: &CallError,
-) -> String {
+/// What a call into `plugin` for an action that failed with `e` does: `Auth`
+/// makes the daemon forget the plugin's cached secrets. Returns the error as a
+/// run shows it, through [`clean_message`].
+pub(super) fn failed_call(inner: &Inner, plugin: &Managed, e: &CallError) -> String {
     if matches!(e, CallError::Plugin(PluginError::Auth { .. })) {
         // The service refused the credentials: what was cached is not
         // asked for again.
         inner.secrets.forget(&plugin.manifest.id);
     }
-    let error = clean_message(&e.to_string());
-    if let Some(stop) = stopped_by(e, mode, &error) {
-        let reason = match e {
-            CallError::Timeout => "its call timed out",
-            CallError::Crashed { .. } => "it crashed",
-            CallError::Plugin(_) | CallError::Limit { .. } | CallError::Contract { .. } => {
-                "its call failed"
-            }
-        };
-        tracing::warn!(plugin = %plugin.id, reason, "an action's call stopped the plugin until the daemon restarts");
-        plugin.live().problem = Some(stop);
-        inner.publish_status(plugin).await;
-    }
-    error
+    clean_message(&e.to_string())
 }
 
 /// `plan` made ready to propose: validated, each request checked by

@@ -1,11 +1,8 @@
-//! The runtime of a plugin whose host is `command`.
+//! Guarding lookups of commands declared by `command`-host built-in plugins.
 
 use std::ffi::OsStr;
-use std::sync::Arc;
 
-use async_trait::async_trait;
-use smithagents_plugin_host::{CallError, CallHandle, CommandFinder, PluginRuntime};
-use smithagents_plugin_protocol::{HostMode, SyncPage, SyncRequest};
+use smithagents_plugin_host::CommandFinder;
 
 /// The commands a built-in command plugin's manifest names, which the program
 /// guard keeps a test's daemon from finding: today `work`. Beside
@@ -29,37 +26,12 @@ pub fn guard_command_plugin_lookup(finder: CommandFinder, value: Option<&OsStr>)
         })
 }
 
-/// The runtime of a plugin whose host is `command`: it has no code. The
-/// manager never calls it for a command-bound resource (it runs the
-/// resource's command itself, as it runs an action's); a call would be a
-/// contract error, answered as one and never run.
-pub struct CommandHost;
-
-impl CommandHost {
-    pub fn runtime() -> Arc<dyn PluginRuntime> {
-        Arc::new(CommandHost)
-    }
-}
-
-#[async_trait]
-impl PluginRuntime for CommandHost {
-    fn mode(&self) -> HostMode {
-        HostMode::Command
-    }
-
-    async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
-        Err(CallError::Contract {
-            message: "a command plugin has no code to call".into(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use smithagents_plugin_host::CommandOverride;
-    use smithagents_plugin_protocol::Manifest;
+    use smithagents_plugin_protocol::{HostMode, Manifest};
 
     use super::*;
     use crate::plugins::{embedded_plugins, NO_PROGRAM_LOOKUP};

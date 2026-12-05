@@ -34,11 +34,12 @@ use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_host::{
-    CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
+    CallError, CallPurpose, CommandFinder, HostServices, HttpPolicy, LinkedRuntime, PluginRuntime,
+    StaticSecrets, WasmEngine,
 };
 use smithagents_plugin_protocol::{
-    HostApi, HttpError, HttpRequest, HttpResponse, Item, LogLevel, Manifest, Plugin, PluginError,
-    SyncPage, SyncRequest,
+    ActionRequest, HostApi, HostMode, HttpError, HttpRequest, HttpResponse, Item, LogLevel,
+    Manifest, Plugin, PluginError, SyncPage, SyncRequest,
 };
 use smithagents_plugins_tool::pack_fixtures_once;
 use smithagents_server::api::{router, AppState};
@@ -47,7 +48,9 @@ use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{
+    discover, load_backend, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
 use smithagents_server::polish::RECORD_SEED_NOTE;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -108,11 +111,7 @@ impl Daemon {
                 let entry = entry.unwrap();
                 let to = dst.join(entry.file_name());
                 fs::copy(entry.path(), &to).unwrap();
-                let mode = if entry.file_name() == "plugin.toml" {
-                    0o644
-                } else {
-                    0o755
-                };
+                let mode = 0o644;
                 chmod(&to, mode);
             }
         }
@@ -256,16 +255,16 @@ fn stop_daemon(home: &Path) {
 }
 
 #[tokio::test]
-async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
-    const SECRET: &str = "fixture-dylib-secret-for-e2e";
+async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
+    const SECRET: &str = "fixture-wasm-secret-for-e2e";
     let daemon = Daemon::start(
-        &["fixture-dylib", "github"],
-        &[("SMITHAGENTS_SECRET_FIXTURE_DYLIB__TOKEN", SECRET)],
+        &["fixture-wasm", "github"],
+        &[("SMITHAGENTS_SECRET_FIXTURE_WASM__TOKEN", SECRET)],
     )
     .await;
     let client = &daemon.client;
 
-    // Both are built-ins running as native libraries, beside the plugins
+    // Both are built-ins running as WASM components, beside the plugins
     // compiled into the daemon, which have no resources.
     let all = client.plugins().await.unwrap();
     let ids: Vec<_> = all.iter().map(|p| p.id.as_str()).collect();
@@ -276,7 +275,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
             "claude-code",
             "codex",
             "feedback",
-            "fixture-dylib",
+            "fixture-wasm",
             "github"
         ],
         "{all:?}"
@@ -285,7 +284,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
         assert!(plugin.builtin && plugin.enabled, "{plugin:?}");
         let host = match plugin.id.as_str() {
             "feedback" | "claude-code" | "agy" | "codex" => "in-process",
-            _ => "dylib",
+            _ => "wasm",
         };
         assert_eq!(plugin.host, host, "{plugin:?}");
     }
@@ -318,10 +317,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     // The fixture's other resources need a `url` setting. It names a URL the
     // host refuses before any request is made (not https), so none is sent.
     client
-        .set_plugin_settings(
-            "fixture-dylib",
-            &json!({ "url": "http://fixture.invalid/" }),
-        )
+        .set_plugin_settings("fixture-wasm", &json!({ "url": "http://fixture.invalid/" }))
         .await
         .unwrap();
 
@@ -330,7 +326,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let page = client
-            .plugin_items("fixture-dylib", "items", &PluginItemsParams::default())
+            .plugin_items("fixture-wasm", "items", &PluginItemsParams::default())
             .await
             .unwrap();
         if page.items.len() == 6 {
@@ -344,31 +340,53 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // A panic inside the library is caught: that plugin fails, and the
-    // daemon answers.
+    // A trap inside the WASM component is caught: its resource records the
+    // error, the plugin does not become permanently Failed, and the daemon
+    // keeps answering.
     client
-        .sync_plugin_resource("fixture-dylib", "panic")
+        .sync_plugin_resource("fixture-wasm", "panic")
         .await
         .unwrap();
-    let failed = daemon
-        .until("fixture-dylib", "the plugin failed", |p: &PluginStatus| {
-            matches!(p.state, PluginState::Failed { .. })
-        })
+    let crashed = daemon
+        .until(
+            "fixture-wasm",
+            "panic resource error recorded",
+            |p: &PluginStatus| {
+                p.resources.iter().any(|r| {
+                    r.kind == "panic"
+                        && r.last_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("wasm trap"))
+                })
+            },
+        )
         .await;
-    let panic = failed.resources.iter().find(|r| r.kind == "panic").unwrap();
+    assert!(
+        !matches!(crashed.state, PluginState::Failed { .. }),
+        "{crashed:?}"
+    );
+    let panic = crashed
+        .resources
+        .iter()
+        .find(|r| r.kind == "panic")
+        .unwrap();
     assert!(
         panic.last_error.as_deref().is_some_and(|e| !e.is_empty()),
         "{panic:?}"
     );
     let health = client.health().await.unwrap();
     assert_eq!(health.version, VERSION);
-    // The items stay.
+    // The items stay and can still sync cleanly.
+    client
+        .sync_plugin_resource("fixture-wasm", "items")
+        .await
+        .unwrap();
     let page = client
-        .plugin_items("fixture-dylib", "items", &PluginItemsParams::default())
+        .plugin_items("fixture-wasm", "items", &PluginItemsParams::default())
         .await
         .unwrap();
     assert_eq!(page.items.len(), 6);
-    // GitHub is untouched by the other plugin's failure.
+    // GitHub is untouched by the other plugin's crash.
     let github = client.plugin("github").await.unwrap();
     assert!(
         matches!(github.state, PluginState::NeedsSettings { .. }),
@@ -658,6 +676,10 @@ struct AtFake {
 }
 
 impl Plugin for AtFake {
+    fn supports_actions(&self) -> bool {
+        true
+    }
+
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
         GitHub.sync(
             &Rewriting {
@@ -871,7 +893,7 @@ async fn github_on(store: Store) -> Github {
         vec![LoadedPlugin {
             manifest,
             origin: Origin::Builtin,
-            runtime: Ok(runtime),
+            backend: Ok(PluginBackend::Code(runtime)),
             icons: Vec::new(),
             notes: Vec::new(),
         }],
@@ -1251,8 +1273,8 @@ id = "github"
 name = "GitHub"
 version = "0.1.0"
 contract = 1
-host = "dylib"
-entry = "libsmithagents_plugin_github_dylib.dylib"
+host = "wasm"
+entry = "smithagents_plugin_github_wasm.wasm"
 hosts = ["api.github.com"]
 
 [[settings]]
@@ -1446,13 +1468,12 @@ async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pul
         .replace("widgets", "gadgets");
     gh.fake
         .route("/repos/octo-org/gadgets", Reply::ok(gadgets.into_bytes()));
-    for listing in [ISSUES, PULLS] {
-        gh.fake.route(
-            &listing.replace("widgets", "gadgets"),
-            Reply::ok(b"[]".to_vec()),
-        );
-    }
     let gate = Arc::new(Semaphore::new(0));
+    let gadgets_issues = ISSUES.replace("widgets", "gadgets");
+    let gadgets_pulls = PULLS.replace("widgets", "gadgets");
+    gh.fake
+        .route(&gadgets_issues, Reply::ok(b"[]".to_vec()).held_by(&gate));
+    gh.fake.route(&gadgets_pulls, Reply::ok(b"[]".to_vec()));
     gh.fake
         .route(GADGETS_BRANCHES, Reply::ok(b"[]".to_vec()).held_by(&gate));
 
@@ -1473,19 +1494,25 @@ async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pul
     .await;
 
     // Gadgets in place of widgets. The complete repository listing removes
-    // widgets and everything under it; the plugin's one run is then held on
-    // gadgets' branches, so no issue or pull-request run can start.
+    // widgets and everything under it; with `max_concurrent_per_plugin = 2`,
+    // the plugin's two slots are then held on gadgets' branches and issues,
+    // so no pull-request run can start yet.
     gh.set_repositories(&[GADGETS]).await;
-    gh.until("widgets went and the branch listing is held", |p| {
-        item_counts(p)
-            == [
-                ("repository".to_string(), 1),
-                ("branch".to_string(), 0),
-                ("issue".to_string(), 0),
-                ("pull_request".to_string(), 0),
-            ]
-            && gh.fake.seen().iter().any(|s| s.target == GADGETS_BRANCHES)
-    })
+    gh.until(
+        "widgets went and both branch and issue listings are held",
+        |p| {
+            let seen = gh.fake.seen();
+            item_counts(p)
+                == [
+                    ("repository".to_string(), 1),
+                    ("branch".to_string(), 0),
+                    ("issue".to_string(), 0),
+                    ("pull_request".to_string(), 0),
+                ]
+                && seen.iter().any(|s| s.target == GADGETS_BRANCHES)
+                && seen.iter().any(|s| s.target == gadgets_issues)
+        },
+    )
     .await;
     assert_eq!(
         gh.item_ids("repository").await,
@@ -1496,15 +1523,12 @@ async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pul
     // pull-request cursors would still hold widgets' marks; restarted, they
     // do not.
     gh.set_repositories(&[GADGETS, REPO]).await;
-    // The window is real: while the reply is held, no issue or pull-request
-    // run has started since the cascade, not even for gadgets.
-    let gadgets_listings = [ISSUES, PULLS].map(|listing| listing.replace("widgets", "gadgets"));
+    // The window is real: while both slots are held, no pull-request run
+    // has started since the cascade, not even for gadgets.
     let seen: Vec<String> = gh.fake.seen().into_iter().map(|s| s.target).collect();
     assert!(
-        !seen
-            .iter()
-            .any(|t| gadgets_listings.iter().any(|l| t.starts_with(l.as_str()))),
-        "an issue or pull-request run started in the window: {seen:?}"
+        !seen.iter().any(|t| t.starts_with(gadgets_pulls.as_str())),
+        "a pull-request run started in the window: {seen:?}"
     );
     let asked_before = seen.len();
     gate.add_permits(1);
@@ -2592,4 +2616,120 @@ async fn real_github_smoke() {
         .map_or(0, |r| r.item_count);
     println!("synced {count} repository item(s)");
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
+    let tmp = TempDir::new().unwrap();
+    chmod(tmp.path(), 0o755);
+    let builtin = tmp.path().join("builtin");
+    let installed = tmp.path().join("installed");
+    let dst = builtin.join("github");
+    fs::create_dir_all(&dst).unwrap();
+    chmod(&builtin, 0o755);
+    chmod(&dst, 0o755);
+    for entry in fs::read_dir(pack_fixtures_once().dir.join("github")).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        fs::copy(entry.path(), &to).unwrap();
+        chmod(&to, 0o644);
+    }
+
+    let (found, rejected) = discover(Some(&builtin), &installed);
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found.len(), 1);
+    let d = &found[0];
+    assert_eq!(d.origin(), Origin::Builtin);
+    assert_eq!(d.manifest().id.as_ref(), "github");
+    assert_eq!(d.manifest().host, HostMode::Wasm);
+    assert_eq!(d.manifest().contract, 2);
+
+    let engine = WasmEngine::new(None).unwrap();
+    let PluginBackend::Code(rt) = load_backend(d, Some(&engine)).await.unwrap() else {
+        panic!("expected Code backend for github-wasm");
+    };
+    assert_eq!(rt.mode(), HostMode::Wasm);
+
+    // Verify Contract-2 sync + action exports run inside WasmRuntime without network.
+    let services = Arc::new(
+        HostServices::new(
+            d.manifest(),
+            Arc::new(StaticSecrets(Default::default())),
+            HttpPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let sync_err = rt
+        .sync(
+            services.begin_call(CallPurpose::Sync),
+            SyncRequest {
+                resource: "repository".into(),
+                cursor: None,
+                settings: json!({}),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            sync_err,
+            Err(CallError::Plugin(PluginError::Settings { .. }))
+        ),
+        "{sync_err:?}"
+    );
+    for action in ["comment", "set_state"] {
+        let plan_err = rt
+            .plan_action(
+                services.begin_call(CallPurpose::Plan),
+                ActionRequest {
+                    action: action.into(),
+                    resource: Some("issue".into()),
+                    target: None,
+                    inputs: json!({}),
+                    settings: json!({ "repositories": [REPO] }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(plan_err, Err(CallError::Plugin(_))),
+            "{action}: {plan_err:?}"
+        );
+    }
+
+    // Verify PluginManager + CommandFinder resolution for `gh` command/secret provider.
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    chmod(&bin, 0o755);
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'gh version 2.50.0'; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'test-gh-wasm-token'; fi\n",
+    )
+    .unwrap();
+    chmod(&gh, 0o755);
+
+    let loaded = vec![LoadedPlugin {
+        manifest: d.manifest().clone(),
+        origin: d.origin(),
+        backend: Ok(PluginBackend::Code(rt)),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    }];
+    let manager = PluginManager::start(
+        Store::open_in_memory().await.unwrap(),
+        EventBus::new(256),
+        Arc::new(StaticSecrets(Default::default())),
+        loaded,
+        ManagerConfig {
+            commands: CommandFinder::new(vec![bin]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    manager.run_due().await;
+    let status = manager.get("github").await.unwrap();
+    assert!(
+        matches!(status.state, PluginState::NeedsSettings { .. }),
+        "{status:?}"
+    );
 }

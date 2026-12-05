@@ -193,56 +193,17 @@ fn request() -> HttpRequest {
 }
 
 #[test]
-fn envelopes_round_trip() {
-    let sync = SyncRequest {
-        resource: "issue".into(),
-        cursor: None,
-        settings: json!({}),
-    };
-    let mut full = item("1");
-    full.updated_at = Some(chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap());
-    full.fields = json!({"a": 1});
-    round_trip(PluginCall::Sync {
-        call: 7,
-        request: sync,
-    });
-    round_trip(PluginReply::Sync(Ok(page(vec![full]))));
-    round_trip(PluginReply::Sync(Err(PluginError::RateLimited {
-        retry_after_secs: 5,
-        message: "slow".into(),
-    })));
-    round_trip(PluginReply::Panicked {
-        message: "boom".into(),
-    });
-    round_trip(PluginReply::BadCall {
-        message: "bad".into(),
-    });
-    round_trip(HostCall::Log {
-        call: 1,
-        level: LogLevel::Warn,
-        message: "m".into(),
-    });
-    round_trip(HostReply::Done);
-    round_trip(HostReply::BadCall {
-        message: "bad".into(),
-    });
-    round_trip(HostReply::Http(Err(HttpError::Timeout)));
-
-    let call = round_trip(HostCall::Http {
-        call: 2,
-        request: request(),
-    });
-    assert_eq!(call["type"], "http");
-    assert_eq!(call["request"]["body"], "AQID");
+fn http_types_round_trip_with_base64_bodies() {
+    let req = round_trip(request());
+    assert_eq!(req["body"], "AQID");
 
     let resp = HttpResponse {
         status: 200,
         headers: vec![],
         body: vec![1, 2, 3],
     };
-    let reply = round_trip(HostReply::Http(Ok(resp)));
-    assert_eq!(reply["type"], "http");
-    assert_eq!(reply["Ok"]["body"], "AQID");
+    let reply = round_trip(resp);
+    assert_eq!(reply["body"], "AQID");
 }
 
 #[test]
@@ -361,33 +322,18 @@ fn outcome(url: Option<&str>) -> ActionOutcome {
 }
 
 #[test]
-fn the_action_calls_and_replies_round_trip() {
-    let call = round_trip(PluginCall::PlanAction {
-        call: 3,
-        request: action_request(),
-    });
-    assert_eq!(call["type"], "plan_action");
-    let call = round_trip(PluginCall::CompleteAction {
-        call: 4,
-        request: action_request(),
-        plan: plan(1),
-        responses: vec![response(201)],
-    });
-    assert_eq!(call["type"], "complete_action");
+fn the_action_types_round_trip() {
+    round_trip(action_request());
+    let serialized_plan = round_trip(plan(1));
     assert_eq!(
-        call["plan"]["requests"][0]["body"],
+        serialized_plan["requests"][0]["body"],
         "eyJib2R5IjoiTG9va3MgZ29vZC4ifQ=="
     );
-    round_trip(PluginReply::PlanAction(Ok(plan(2))));
-    round_trip(PluginReply::PlanAction(Err(PluginError::Refused {
-        message: "no".into(),
-    })));
-    round_trip(PluginReply::CompleteAction(Ok(outcome(Some(
+    round_trip(plan(2));
+    round_trip(response(201));
+    round_trip(outcome(Some(
         "https://github.com/octo-org/widgets/issues/7",
-    )))));
-    round_trip(PluginReply::CompleteAction(Err(PluginError::Conflict {
-        message: "moved".into(),
-    })));
+    )));
     assert_eq!(
         serde_json::to_value(PluginError::Refused {
             message: "no".into()
@@ -403,15 +349,12 @@ fn the_action_calls_and_replies_round_trip() {
         json!({"type": "conflict", "message": "moved"})
     );
     // An action's request without a target or a resource.
-    round_trip(PluginCall::PlanAction {
-        call: 5,
-        request: ActionRequest {
-            action: "tidy".into(),
-            resource: None,
-            target: None,
-            inputs: json!({}),
-            settings: json!({}),
-        },
+    round_trip(ActionRequest {
+        action: "tidy".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({}),
     });
 }
 

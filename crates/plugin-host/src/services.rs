@@ -19,6 +19,8 @@ const MAX_LOG_BYTES: usize = 2 * 1024;
 /// Lines one call may log; the rest are dropped, so a plugin cannot flood the
 /// daemon's log.
 const MAX_LOG_LINES: u64 = 100;
+/// Transport error message when an in-flight call is cancelled on timeout or drop.
+pub(crate) const CALL_CANCELLED: &str = "the plugin call was cancelled";
 
 /// Why a call runs. It decides which HTTP methods the plugin may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,11 +170,13 @@ impl HostServices {
     }
 
     fn call(self: &Arc<Self>, rules: Rules) -> Arc<Call> {
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
         Arc::new(Call {
             services: Arc::clone(self),
             rules,
             requests: AtomicU64::new(0),
             log_lines: AtomicU64::new(0),
+            cancel_tx,
         })
     }
 
@@ -495,6 +499,32 @@ fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
     Ok(value)
 }
 
+/// Cooperative cancellation handle for a [`CallHandle`]. Dropping a runtime's
+/// guard cancels in-flight HTTP and secret-resolution awaits without cloning the
+/// call handle into plugin state.
+#[derive(Clone)]
+pub struct CallCancel(tokio::sync::watch::Sender<bool>);
+
+impl CallCancel {
+    /// Signals cancellation to any in-flight `Call::http` await and future calls.
+    pub fn cancel(&self) {
+        let _ = self.0.send(true);
+    }
+
+    /// Whether cancellation has been signalled.
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+impl fmt::Debug for CallCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallCancel")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
 /// One call into a plugin. It counts the call's requests and log lines
 /// against their budgets; clones are cheap and share them. Its requests
 /// only read, whatever its purpose.
@@ -512,9 +542,20 @@ struct Call {
     rules: Rules,
     requests: AtomicU64,
     log_lines: AtomicU64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 impl Call {
+    fn is_cancelled(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
+
     /// Sends `req` if the policy allows it by the call's rules. Every check
     /// runs before anything leaves the host; secrets are resolved last.
     ///
@@ -526,6 +567,11 @@ impl Call {
     /// before anything else is given it. A sync's request and its answer
     /// are left as they are.
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if self.is_cancelled() {
+            return Err(HttpError::Transport {
+                message: CALL_CANCELLED.into(),
+            });
+        }
         let services = &*self.services;
         let policy = &services.policy;
 
@@ -543,21 +589,39 @@ impl Call {
         } = services.check(&req, self.rules)?;
         // An empty body is no body.
         let body = req.body.filter(|b| !b.is_empty());
+        let mut cancel_rx = self.cancel_tx.subscribe();
         let mut masks = Masks::default();
         if let Some(auth) = &req.auth {
             let host = target.host.as_deref();
-            let (name, value, added) = services.credential(auth, host, self.rules).await?;
+            let (name, value, added) = tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel_rx) => {
+                    return Err(HttpError::Transport {
+                        message: CALL_CANCELLED.into(),
+                    });
+                }
+                res = services.credential(auth, host, self.rules) => res?,
+            };
             headers.insert(name, value);
             masks = added;
         }
-        if !self.rules.of_an_action() {
-            return http::send(&services.client, policy, method, target.url, headers, body).await;
+        if self.rules.of_an_action() {
+            // An answer the masks can read: a request of an action may not ask
+            // for another encoding (its rules refuse its own `Accept-Encoding`).
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         }
-        // An answer the masks can read: a request of an action may not ask
-        // for another encoding (its rules refuse its own `Accept-Encoding`).
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        let answer =
-            http::send(&services.client, policy, method, target.url, headers, body).await?;
+        let answer = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => {
+                return Err(HttpError::Transport {
+                    message: CALL_CANCELLED.into(),
+                });
+            }
+            res = http::send(&services.client, policy, method, target.url, headers, body) => res?,
+        };
+        if !self.rules.of_an_action() {
+            return Ok(answer);
+        }
         Ok(within_read_bound(
             masks.applied(unencoded(answer)),
             policy.max_response_bytes,
@@ -660,6 +724,21 @@ impl fmt::Debug for SendHandle {
 }
 
 impl CallHandle {
+    /// Returns a cancellation handle for this call without cloning `CallHandle`.
+    pub fn cancel_handle(&self) -> CallCancel {
+        CallCancel(self.0.cancel_tx.clone())
+    }
+
+    /// Cancels this call, aborting any in-flight `http` await and refusing future ones.
+    pub fn cancel(&self) {
+        let _ = self.0.cancel_tx.send(true);
+    }
+
+    /// Whether this call has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
     /// Sends `req` if the policy allows it for the call's purpose: a read.
     /// Every check runs before anything leaves the host; secrets are
     /// resolved last.
