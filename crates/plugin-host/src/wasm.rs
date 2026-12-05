@@ -25,7 +25,15 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::runtime::{no_actions, CallError, LoadError, PluginRuntime};
-use crate::services::CallHandle;
+use crate::services::{CallCancel, CallHandle};
+
+struct CancelOnDrop(CallCancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -237,12 +245,14 @@ impl WasmRuntime {
         Ok(runtime)
     }
 
-    /// Runs `run` within the call timeout; dropping it on a timeout drops
-    /// its store and instance.
+    /// Runs `run` within the call timeout; dropping it on a timeout or caller
+    /// cancellation fires `cancel` and drops its store and instance.
     async fn within<T>(
         &self,
+        cancel: CallCancel,
         run: impl std::future::Future<Output = wasmtime::Result<T>>,
     ) -> Result<T, CallError> {
+        let _cancel_on_drop = CancelOnDrop(cancel);
         tokio::time::timeout(self.limits.call_timeout, run)
             .await
             .map_err(|_| CallError::Timeout)?
@@ -303,6 +313,7 @@ impl PluginRuntime for WasmRuntime {
     }
 
     async fn sync(&self, call: CallHandle, req: SyncRequest) -> Result<SyncPage, CallError> {
+        let cancel = call.cancel_handle();
         let req = wit::SyncRequest {
             resource: req.resource,
             cursor: req.cursor,
@@ -313,15 +324,11 @@ impl PluginRuntime for WasmRuntime {
             let plugin = self.pre.instantiate_async(&mut store).await?;
             plugin.call_sync(&mut store, &req).await
         };
-        // Dropping the call on a timeout drops its store and instance.
-        let outcome = tokio::time::timeout(self.limits.call_timeout, run)
-            .await
-            .map_err(|_| CallError::Timeout)?;
-        let page = match outcome {
-            Ok(Ok(page)) => page_from_wit(page)?,
-            Ok(Err(err)) => return Err(CallError::Plugin(plugin_error_from_wit(err))),
-            Err(err) => return Err(call_error(&err)),
-        };
+        let page = self
+            .within(cancel, run)
+            .await?
+            .map_err(|err| CallError::Plugin(plugin_error_from_wit(err)))?;
+        let page = page_from_wit(page)?;
         page.validate()?;
         Ok(page)
     }
@@ -335,6 +342,7 @@ impl PluginRuntime for WasmRuntime {
         let Some(actions) = &self.actions else {
             return Err(no_actions());
         };
+        let cancel = call.cancel_handle();
         let req = action_request_to_wit(req);
         let run = async {
             let mut store = self.store(Some(call));
@@ -342,7 +350,7 @@ impl PluginRuntime for WasmRuntime {
             plugin.call_plan_action(&mut store, &req).await
         };
         let plan = self
-            .within(run)
+            .within(cancel, run)
             .await?
             .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
         let plan = plan_from_wit(plan)?;
@@ -360,6 +368,7 @@ impl PluginRuntime for WasmRuntime {
         let Some(actions) = &self.actions else {
             return Err(no_actions());
         };
+        let cancel = call.cancel_handle();
         let req = action_request_to_wit(req);
         let plan = plan_to_wit(plan);
         let responses: Vec<wit::HttpResponse> =
@@ -372,7 +381,7 @@ impl PluginRuntime for WasmRuntime {
                 .await
         };
         let outcome = self
-            .within(run)
+            .within(cancel, run)
             .await?
             .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
         Ok(ActionOutcome {
@@ -479,6 +488,8 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     clocks::wall_clock::add_to_linker::<State, WasiClocks>(&mut l, State::clocks)?;
     clocks::monotonic_clock::add_to_linker::<State, WasiClocks>(&mut l, State::clocks)?;
     random::random::add_to_linker::<State, WasiRandom>(&mut l, State::random)?;
+    random::insecure::add_to_linker::<State, WasiRandom>(&mut l, State::random)?;
+    random::insecure_seed::add_to_linker::<State, WasiRandom>(&mut l, State::random)?;
     cli::exit::add_to_linker::<State, WasiCli>(&mut l, State::cli)?;
     cli::environment::add_to_linker::<State, WasiCli>(&mut l, State::cli)?;
     cli::stdin::add_to_linker::<State, WasiCli>(&mut l, State::cli)?;

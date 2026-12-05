@@ -8,7 +8,6 @@
 //! The plugin host also installs mise when an install finds none.
 
 mod commands;
-mod dylib;
 mod http;
 mod linked;
 mod mise;
@@ -23,9 +22,8 @@ pub use commands::{
     CommandRunError, CommandState, InstallError, Installed, MissingReason, OverrideTo,
     ProviderAnswer, MISE_INSTALL_URL,
 };
-pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;
-pub use linked::LinkedRuntime;
+pub use linked::{LinkedRuntime, MAX_ABANDONED};
 pub use mise::{
     build_target, MiseFolder, MiseInstallError, MiseInstaller, MiseRelease, Unproved, WriteReason,
     MISE_DOWNLOAD_BASE, MISE_PLACE, MISE_RELEASES, MISE_VERSION,
@@ -37,7 +35,7 @@ pub use secrets::{
     NOTHING_CONFIGURED, NOT_RESOLVED,
 };
 pub use services::{
-    CallHandle, CallPurpose, HostServices, PlannedTarget, SendHandle, ServicesError,
+    CallCancel, CallHandle, CallPurpose, HostServices, PlannedTarget, SendHandle, ServicesError,
 };
 // An action's command: its output, and the masking of what it printed.
 pub use commands::ActionOutput;
