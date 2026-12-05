@@ -169,7 +169,7 @@ impl Render for HoldButton {
                 && chrome.right_view(cx) == RightView::Entry(RailEntry::Feedback)
         };
         let native = self.appearance.read(cx).native_theme();
-        let (_, icon_color) = region_paint(native.as_deref(), Region::Rail, cx);
+        let (_, icon_color) = region_paint(native, Region::Rail, cx);
         let button = rail_button(RailEntry::Feedback, selected, icon_color)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_up(

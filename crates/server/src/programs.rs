@@ -857,7 +857,7 @@ mod tests {
 
         handle.shutdown().await;
         assert!(
-            matches!(bus.subscribe(None).unwrap().live.try_recv(), Err(_)),
+            bus.subscribe(None).unwrap().live.try_recv().is_err(),
             "bus stays healthy after program service handle shutdown"
         );
     }

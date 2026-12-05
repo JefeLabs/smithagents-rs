@@ -126,6 +126,7 @@ pub async fn place_and_commit(
     place_and_commit_tracked(repo, title, date, idea, files, id, scratch, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn place_and_commit_tracked(
     repo: &Repo,
     title: &str,

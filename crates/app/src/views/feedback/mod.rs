@@ -597,7 +597,7 @@ impl Focusable for FeedbackPane {
 impl Render for FeedbackPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
-        let paint = Paint::new(native.as_deref(), cx);
+        let paint = Paint::new(native, cx);
         let on_submit = self.screen == FeedbackScreen::Submit;
         let content = if on_submit {
             self.submit_screen(&paint, cx).into_any_element()

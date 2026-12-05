@@ -274,6 +274,13 @@ struct Held {
     runtime: RuntimeId,
 }
 
+/// How an install ended: the daemon it left, or the step that failed and why.
+pub type InstallOutcome = Result<DaemonInfo, (Step, RemoteError)>;
+/// A copied byte count and the total, for the copy's progress.
+type CopyProgress = Option<(u64, u64)>;
+/// The one place a run's outcome is sent from, once.
+type OutcomeSlot<T> = Arc<Mutex<Option<oneshot::Sender<T>>>>;
+
 /// Non-blocking sender used by `RemoteRunner`'s Tokio worker to forward
 /// finite lifecycle events on a bounded `mpsc` channel, high-frequency
 /// byte-copy progress on a coalescing `watch` channel, and the terminal
@@ -281,8 +288,8 @@ struct Held {
 #[derive(Clone)]
 pub struct InstallEventSender {
     lifecycle: mpsc::Sender<InstallEvent>,
-    progress: watch::Sender<Option<(u64, u64)>>,
-    done: Arc<Mutex<Option<oneshot::Sender<Result<DaemonInfo, (Step, RemoteError)>>>>>,
+    progress: watch::Sender<CopyProgress>,
+    done: OutcomeSlot<InstallOutcome>,
 }
 
 impl InstallEventSender {
@@ -310,8 +317,8 @@ impl InstallEventSender {
 pub fn install_channels() -> (
     InstallEventSender,
     mpsc::Receiver<InstallEvent>,
-    watch::Receiver<Option<(u64, u64)>>,
-    oneshot::Receiver<Result<DaemonInfo, (Step, RemoteError)>>,
+    watch::Receiver<CopyProgress>,
+    oneshot::Receiver<InstallOutcome>,
 ) {
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(64);
     let (progress_tx, progress_rx) = watch::channel(None);
@@ -355,7 +362,7 @@ struct Checked {
 #[derive(Clone)]
 pub struct CheckEventSender {
     connected: mpsc::Sender<()>,
-    done: Arc<Mutex<Option<oneshot::Sender<Result<MachineCheck, RemoteError>>>>>,
+    done: OutcomeSlot<Result<MachineCheck, RemoteError>>,
 }
 
 impl CheckEventSender {
@@ -401,6 +408,8 @@ pub async fn drain_check_events(
     let mut connected_open = true;
     loop {
         if connected_open {
+            // Made and matched at once, one at a time: its size costs nothing.
+            #[allow(clippy::large_enum_variant)]
             enum Pick {
                 Done(Option<Result<MachineCheck, RemoteError>>),
                 Connected(Option<()>),

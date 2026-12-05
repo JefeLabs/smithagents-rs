@@ -1218,6 +1218,7 @@ impl AppRoot {
         self.save_change_async(worker, before, true, window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn edit_runtime_async(
         &mut self,
         worker: Arc<PersistenceWorker>,

@@ -705,9 +705,9 @@ fn status_line(
 impl Render for ToolView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
-        let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
-        let destructive = token_paint(native.as_deref(), "destructive", cx);
-        let muted = token_paint(native.as_deref(), "muted-foreground", cx);
+        let (surface, foreground) = region_paint(native, Region::RightPane, cx);
+        let destructive = token_paint(native, "destructive", cx);
+        let muted = token_paint(native, "muted-foreground", cx);
         let said = self.said(cx);
         let closable = self.placement == Placement::Bottom;
         // What the table says goes under it while it shows rows (a failed

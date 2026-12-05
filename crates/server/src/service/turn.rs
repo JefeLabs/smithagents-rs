@@ -359,7 +359,7 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream, &mut recorder, &cancel).await;
+                        wait_for_exit(id, stream, &mut recorder, cancel).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -371,7 +371,7 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream, &mut recorder, &cancel).await {
+                    return match wait_for_exit(id, stream, &mut recorder, cancel).await {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };

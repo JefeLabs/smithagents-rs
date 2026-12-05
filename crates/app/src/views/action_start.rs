@@ -508,7 +508,7 @@ impl ActionForm {
 impl Render for ActionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
-        let destructive = token_paint(native.as_deref(), "destructive", cx);
+        let destructive = token_paint(native, "destructive", cx);
         let muted = cx.theme().muted_foreground;
         let submittable = !self.busy && !self.silent && self.input.read(cx).can_submit();
         let (form, starter) = (cx.entity().downgrade(), self.starter.clone());
