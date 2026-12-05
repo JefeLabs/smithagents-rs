@@ -137,9 +137,9 @@ pub async fn ensure_daemon_with(
     expected_version: &str,
     options: &SpawnOptions,
 ) -> Result<Client, EnsureError> {
+    let http = Client::build_http(Duration::from_secs(5));
     let deadline = Instant::now() + START_DEADLINE;
     let log = log_path(home);
-    let http = Client::build_http(Duration::from_secs(5));
     loop {
         if let Some(client) = connect_existing(home, expected_version, &http).await? {
             return Ok(client);
