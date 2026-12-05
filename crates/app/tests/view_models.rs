@@ -1464,16 +1464,12 @@ mod settings_pane {
         );
         assert_eq!(DAEMON_UNREACHABLE_TEXT, "Could not reach the daemon");
         // A transport error (an HTTP request that failed before an answer).
-        let http = reqwest::Client::new()
-            .get("not a url")
-            .build()
-            .expect_err("an invalid URL is a reqwest error");
-        let http = LinkError::Client(ClientError::Http(http));
+        let http = LinkError::Client(ClientError::Transport(
+            "http://127.0.0.1:1/v1/repos".to_owned(),
+        ));
         assert_eq!(repo_error_text(&http), DAEMON_UNREACHABLE_TEXT);
         assert!(!repo_error_text(&http).contains(&http.to_string()));
-        let ws = LinkError::Client(ClientError::Ws(
-            tokio_tungstenite::tungstenite::Error::ConnectionClosed,
-        ));
+        let ws = LinkError::Client(ClientError::WebSocket("connection closed".to_owned()));
         assert_eq!(repo_error_text(&ws), DAEMON_UNREACHABLE_TEXT);
     }
 

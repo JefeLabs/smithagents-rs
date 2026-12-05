@@ -1161,14 +1161,12 @@ fn a_refusal_for_the_agent_s_environment_is_cleaned_and_sends_to_secrets() {
 
 #[test]
 fn transport_errors_are_unreachable() {
-    let http = reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("an invalid URL is a reqwest error");
-    let http = LinkError::Client(smithagents_client::ClientError::Http(http));
+    let http = LinkError::Client(smithagents_client::ClientError::Transport(
+        "http://127.0.0.1:1/bad".to_owned(),
+    ));
     assert_eq!(intent_error_text(&http), DAEMON_UNREACHABLE_TEXT);
-    let ws = LinkError::Client(smithagents_client::ClientError::Ws(
-        tokio_tungstenite::tungstenite::Error::ConnectionClosed,
+    let ws = LinkError::Client(smithagents_client::ClientError::WebSocket(
+        "connection closed".to_owned(),
     ));
     assert_eq!(intent_error_text(&ws), DAEMON_UNREACHABLE_TEXT);
 }

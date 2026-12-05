@@ -654,12 +654,10 @@ fn nothing_but_the_daemons_fixed_message_is_shown() {
         source: std::io::Error::other("gone"),
     });
     assert_eq!(submit_error_text(&file), FILE_UNREADABLE_TEXT);
-    let http = reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("an invalid URL is a reqwest error");
     assert_eq!(
-        submit_error_text(&LinkError::Client(ClientError::Http(http))),
+        submit_error_text(&LinkError::Client(ClientError::Transport(
+            "http://127.0.0.1:1/bad".to_owned()
+        ))),
         DAEMON_UNREACHABLE_TEXT
     );
 }
@@ -798,28 +796,6 @@ fn the_daemons_limits_are_checked_before_anything_is_sent() {
     );
 }
 
-/// A connect error: the port was free a moment ago, so nothing listens (on
-/// the loopback only; no proxy).
-fn connect_error() -> reqwest::Error {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        client
-            .get(format!("http://127.0.0.1:{port}/"))
-            .send()
-            .await
-            .expect_err("nothing listens there")
-    })
-}
-
 #[test]
 fn what_a_failed_send_leaves_under_its_id() {
     // Refusals after which the daemon recorded and committed nothing, at
@@ -881,25 +857,20 @@ fn what_a_failed_send_leaves_under_its_id() {
         source: std::io::Error::other("gone"),
     });
     assert_eq!(send_failure(&file), SendFailure::NotSent);
-    let refused = connect_error();
+    let refused = ClientError::Connect("connection refused".to_owned());
     assert!(refused.is_connect());
     assert_eq!(
-        send_failure(&LinkError::Client(ClientError::Http(refused))),
+        send_failure(&LinkError::Client(refused)),
         SendFailure::NotSent
     );
     // It may have left: a transport failure after connecting, a stopped link.
-    let broken = reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("an invalid URL is a reqwest error");
+    let broken = ClientError::Transport("broken pipe".to_owned());
     assert!(!broken.is_connect());
     assert_eq!(
-        send_failure(&LinkError::Client(ClientError::Http(broken))),
+        send_failure(&LinkError::Client(broken)),
         SendFailure::MayExist
     );
-    let ws = LinkError::Client(ClientError::Ws(
-        tokio_tungstenite::tungstenite::Error::ConnectionClosed,
-    ));
+    let ws = LinkError::Client(ClientError::WebSocket("connection closed".to_owned()));
     assert_eq!(send_failure(&ws), SendFailure::MayExist);
     assert_eq!(send_failure(&LinkError::Stopped), SendFailure::MayExist);
 }
