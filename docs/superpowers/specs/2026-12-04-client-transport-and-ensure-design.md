@@ -1,6 +1,6 @@
 # Area 6: Client Transport, Relay & Local Daemon Discovery (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-6).
 Audit area: **Area 6 (P1 — High)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).
 
