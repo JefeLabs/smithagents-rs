@@ -20,6 +20,7 @@ too_many_lines = "warn"
 cognitive_complexity = "warn"
 
 [workspace.dependencies]
+aho-corasick = "1.1.5"
 tokio = { version = "1.54.1", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "chrono", "uuid"] }

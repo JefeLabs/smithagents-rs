@@ -12,6 +12,7 @@ workspace = true
 smithagents-core = { path = "../core" }
 smithagents-plugin-protocol = { path = "../plugin-protocol" }
 smithagents-plugin-host = { path = "../plugin-host" }
+aho-corasick.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
 serde.workspace = true
 tokio.workspace = true
