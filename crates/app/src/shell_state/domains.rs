@@ -33,7 +33,7 @@ use smithagents_theme::tokens::{Appearance, ThemeSet};
 use tokio::sync::mpsc;
 
 use crate::action_runs::ActionRunsModel;
-use crate::app_state::{AppState, AppStateStore, APP_STATE_FILE_NAME};
+use crate::app_state::{AppState, AppStateKey, AppStateStore, APP_STATE_FILE_NAME};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{
     BottomPaneLayout, LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH,
@@ -142,7 +142,10 @@ impl AppStateHolder {
         }
     }
 
-    pub(crate) fn save(&self) {
+    /// Saves `key`, the value that just changed, and no other: a value this
+    /// holder read before another shell's or an earlier change landed in
+    /// the file is never written back over it.
+    pub(crate) fn save(&self, key: AppStateKey) {
         let Some(store) = &self.store else {
             return;
         };
@@ -155,12 +158,12 @@ impl AppStateHolder {
             worker.enqueue_update(
                 store.home().to_path_buf(),
                 APP_STATE_FILE_NAME.to_string(),
-                Box::new(move || writer.save_bytes(&state)),
+                Box::new(move || writer.key_bytes(&state, key)),
                 Some(Box::new(move |err| {
                     tracing::warn!(kind = ?err.kind(), "cannot save the app's state");
                 })),
             );
-        } else if let Err(e) = store.save(&self.state) {
+        } else if let Err(e) = store.save_key(&self.state, key) {
             tracing::warn!(kind = ?e.kind(), "cannot save the app's state");
         }
     }
@@ -954,7 +957,7 @@ impl WorkspaceAgentsState {
             return;
         }
         holder.state.last_repo_id = Some(id);
-        holder.save();
+        holder.save(AppStateKey::LastRepoId);
     }
 
     pub fn set_center_bounds_listener(
@@ -1798,7 +1801,7 @@ impl ChromeState {
             }
             tracing::debug!(?entry, "right pane");
             holder.state.right_pane = Some(entry);
-            holder.save();
+            holder.save(AppStateKey::RightPane);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
@@ -1956,7 +1959,7 @@ impl ChromeState {
             }
             tracing::debug!(tool = %id, "bottom pane");
             holder.state.bottom_tool = Some(id);
-            holder.save();
+            holder.save(AppStateKey::BottomTool);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
@@ -1997,7 +2000,7 @@ impl ChromeState {
             } else {
                 collapsed.push(section);
             }
-            holder.save();
+            holder.save(AppStateKey::CollapsedSections);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {

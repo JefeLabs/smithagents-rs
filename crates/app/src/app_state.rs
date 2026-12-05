@@ -15,8 +15,11 @@
 //! - `shown_runtime` is the id of the runtime the shell showed last.
 //!
 //! A store writes over what the file holds, key by key: every key it does
-//! not know is written back with its value, in its place. An older app that
-//! saves the file drops `shown_runtime` and `runtimes` and nothing else.
+//! not know is written back with its value, in its place. A shell's change
+//! writes the one value that changed ([`AppStateKey`]), so a value the shell
+//! read before another write landed is never written back over it. An older
+//! app that saves the file drops `shown_runtime` and `runtimes` and nothing
+//! else.
 //!
 //! It is kept apart from `app-settings.json`, whose shape belongs to the theme
 //! crate's `AppearanceSettings`.
@@ -66,6 +69,54 @@ pub struct AppState {
     /// It is kept while the daemon does not list it, and shown again once it
     /// does.
     pub bottom_tool: Option<String>,
+}
+
+/// One value of [`AppState`]: what a save names when one value changed, so
+/// that it writes that value alone ([`AppStateStore::save_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppStateKey {
+    LastRepoId,
+    CollapsedSections,
+    RightPane,
+    BottomTool,
+}
+
+impl AppStateKey {
+    /// Its key in the file.
+    fn name(self) -> &'static str {
+        match self {
+            Self::LastRepoId => "last_repo_id",
+            Self::CollapsedSections => "collapsed_settings_sections",
+            Self::RightPane => "right_pane",
+            Self::BottomTool => "bottom_tool",
+        }
+    }
+
+    /// Whether it is a runtime's own value (its place is `runtimes.<id>` for
+    /// every runtime but the one whose id is the Workspace's), not the
+    /// Workspace's.
+    fn is_the_runtimes(self) -> bool {
+        matches!(self, Self::LastRepoId | Self::BottomTool)
+    }
+
+    /// Its value in `state`, as the file holds it.
+    fn value_in(self, state: &AppState) -> io::Result<Value> {
+        Ok(match self {
+            Self::LastRepoId => {
+                serde_json::to_value(state.last_repo_id).map_err(io::Error::other)?
+            }
+            Self::CollapsedSections => state
+                .collapsed_sections
+                .iter()
+                .map(|section| section.as_str())
+                .collect::<Vec<_>>()
+                .into(),
+            Self::RightPane => state
+                .right_pane
+                .map_or(Value::Null, |entry| Value::from(entry.as_str())),
+            Self::BottomTool => state.bottom_tool.clone().map_or(Value::Null, Value::from),
+        })
+    }
 }
 
 fn section_names<S: Serializer>(sections: &[SettingsSection], s: S) -> Result<S::Ok, S::Error> {
@@ -301,33 +352,65 @@ impl AppStateStore {
     ///
     /// The file cannot be read (but for its absence).
     pub fn save_bytes(&self, state: &AppState) -> io::Result<Vec<u8>> {
+        use AppStateKey::{BottomTool, CollapsedSections, LastRepoId, RightPane};
         let mut file = self.read_object()?;
-        let last_repo_id = serde_json::to_value(state.last_repo_id).map_err(io::Error::other)?;
-        let sections: Vec<&str> = state
-            .collapsed_sections
-            .iter()
-            .map(|section| section.as_str())
-            .collect();
-        let right_pane = state
-            .right_pane
-            .map_or(Value::Null, |entry| Value::from(entry.as_str()));
-        let bottom_tool = state.bottom_tool.clone().map_or(Value::Null, Value::from);
-        match &self.runtime {
-            None => {
-                set_key(&mut file, "last_repo_id", last_repo_id);
-                set_key(&mut file, "collapsed_settings_sections", sections.into());
-                set_key(&mut file, "right_pane", right_pane);
-                set_key(&mut file, "bottom_tool", bottom_tool);
-            }
-            Some(id) => {
-                set_key(&mut file, "collapsed_settings_sections", sections.into());
-                set_key(&mut file, "right_pane", right_pane);
-                let own = object_at(object_at(&mut file, RUNTIMES_KEY), id);
-                set_key(own, "last_repo_id", last_repo_id);
-                set_key(own, "bottom_tool", bottom_tool);
-            }
+        // In the order a new file has them.
+        let keys = match &self.runtime {
+            None => [LastRepoId, CollapsedSections, RightPane, BottomTool],
+            Some(_) => [CollapsedSections, RightPane, LastRepoId, BottomTool],
+        };
+        for key in keys {
+            self.set_value(&mut file, state, key)?;
         }
         serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)
+    }
+
+    /// What [`AppStateStore::save_key`] writes, made from what the file holds
+    /// now: `key`'s value in `state` over the file's object, and nothing
+    /// else of it. For a write made later, off the UI thread, call it when
+    /// that write's turn comes.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence).
+    pub fn key_bytes(&self, state: &AppState, key: AppStateKey) -> io::Result<Vec<u8>> {
+        let mut file = self.read_object()?;
+        self.set_value(&mut file, state, key)?;
+        serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)
+    }
+
+    /// Writes `key`'s value in `state` and nothing else of the file, as
+    /// [`AppStateStore::save`] writes them all: what another shell, or an
+    /// earlier change, left in the other keys stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read (but for its absence) or written.
+    pub fn save_key(&self, state: &AppState, key: AppStateKey) -> io::Result<()> {
+        let json = self.key_bytes(state, key)?;
+        crate::atomic_file::write_private(&self.home, FILE_NAME, &json)
+    }
+
+    /// Sets `key`'s value in `state` in `file`: at the top, or in this
+    /// store's runtime's object in `runtimes` for a runtime's own value.
+    fn set_value(
+        &self,
+        file: &mut Map<String, Value>,
+        state: &AppState,
+        key: AppStateKey,
+    ) -> io::Result<()> {
+        let value = key.value_in(state)?;
+        match &self.runtime {
+            Some(id) if key.is_the_runtimes() => {
+                set_key(
+                    object_at(object_at(file, RUNTIMES_KEY), id),
+                    key.name(),
+                    value,
+                );
+            }
+            _ => set_key(file, key.name(), value),
+        }
+        Ok(())
     }
 
     /// Writes the state atomically, mode 0600 (see

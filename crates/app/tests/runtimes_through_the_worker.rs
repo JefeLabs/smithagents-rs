@@ -335,6 +335,47 @@ fn every_shell_on_a_list_another_process_holds_says_its_notice(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_change_queued_before_a_switch_is_not_written_back_by_the_next_shell(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let list = studio_list(laptop(), json!([build_box_runtime()]));
+    let (window, root, worker) = open_root(cx, &home, list, &scripted, false);
+
+    // A value of the Workspace's, changed while Laptop is shown, is still
+    // queued when build box is shown: the new shell reads the file without
+    // it.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx);
+    });
+    assert!(
+        worker
+            .queued()
+            .iter()
+            .any(|queued| queued.file_name == "app-state.json"),
+        "the change is still queued"
+    );
+    show(cx, window, &root, &build_box());
+
+    // The new shell's own change writes its own value, and nothing of what
+    // it read stale.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_bottom_tool("github:issues".to_owned(), cx);
+    });
+    settle(cx, window, &worker);
+    let file = read_json(&workspace_folder(&home, &studio()).join("app-state.json"));
+    assert_eq!(
+        file["right_pane"], "intents",
+        "the change made before the switch stays: {file}"
+    );
+    assert_eq!(
+        file["runtimes"][BUILD_BOX_RUNTIME]["bottom_tool"], "github:issues",
+        "{file}"
+    );
+    assert_eq!(file["shown_runtime"], BUILD_BOX_RUNTIME, "{file}");
+}
+
+#[gpui_kit::test]
 fn the_runtime_shown_and_the_shells_state_are_both_kept(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
     let home = dir.path().to_owned();

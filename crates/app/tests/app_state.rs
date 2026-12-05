@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use smithagents_app::app_state::{AppState, AppStateStore};
+use smithagents_app::app_state::{AppState, AppStateKey, AppStateStore};
 use smithagents_app::view_models::SettingsSection;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::workspaces::{RuntimeId, WorkspaceId};
@@ -593,5 +593,45 @@ fn an_older_apps_save_loses_the_shown_runtime_and_nothing_else() {
         first_store.load().bottom_tool.as_deref(),
         Some("github:issues"),
         "the first runtime's values are where both apps keep them"
+    );
+}
+
+#[test]
+fn a_change_saves_its_one_key_over_values_read_before_another_landed() {
+    let home = tempfile::tempdir().unwrap();
+    let (first_store, gpu) = (
+        AppStateStore::for_runtime(home.path(), &studio(), &first()),
+        AppStateStore::for_runtime(home.path(), &studio(), &runtime(GPU)),
+    );
+    // The GPU runtime's shell read the file before the first's change landed.
+    let stale = gpu.load();
+    first_store
+        .save_key(
+            &AppState {
+                right_pane: Some(RailEntry::Intents),
+                ..AppState::default()
+            },
+            AppStateKey::RightPane,
+        )
+        .unwrap();
+
+    // Its own change writes its own key, in its place, and nothing it read.
+    gpu.save_key(
+        &AppState {
+            bottom_tool: Some("linear:issues".into()),
+            ..stale
+        },
+        AppStateKey::BottomTool,
+    )
+    .unwrap();
+    assert_eq!(
+        file(home.path()),
+        json!({"right_pane": "intents",
+               "runtimes": {GPU: {"bottom_tool": "linear:issues"}}})
+    );
+    assert_eq!(
+        gpu.key_bytes(&gpu.load(), AppStateKey::BottomTool).unwrap(),
+        fs::read(home.path().join("app-state.json")).unwrap(),
+        "the bytes are what save_key writes"
     );
 }
