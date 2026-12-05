@@ -176,6 +176,11 @@ impl Script {
         Ok(Self(text))
     }
 
+    /// A multi-line script delivered via stdin to `sh -s -- <args>`.
+    pub const fn stdin(text: &'static str) -> Self {
+        Self(text)
+    }
+
     pub const fn as_str(&self) -> &'static str {
         self.0
     }

@@ -453,11 +453,7 @@ fn relay_started(started: std::io::Result<Connector>) -> Result<Connector, Remot
 /// is CopyFailed and the first `got=` WrongBundle, each line cleaned as
 /// `ssh`'s last line is (`got` None when nothing is left of it), and the
 /// first `not_ours=` is CopyFailed with the line of [`not_ours`].
-pub(super) fn parse_copy(
-    stdout: &str,
-    folder: &Path,
-    needed: &DaemonVersion,
-) -> Result<(), RemoteError> {
+pub fn parse_copy(stdout: &str, folder: &Path, needed: &DaemonVersion) -> Result<(), RemoteError> {
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("copied="));
@@ -501,10 +497,7 @@ pub(super) fn parse_copy(
 /// its removal or move) the old daemon was started again, as for
 /// `failed=`; after `moved=1`, the rest is the start's answer
 /// ([`parse_start`]).
-pub(super) fn parse_activate(
-    stdout: &str,
-    https_port: Option<u16>,
-) -> Result<DaemonInfo, RemoteError> {
+pub fn parse_activate(stdout: &str, https_port: Option<u16>) -> Result<DaemonInfo, RemoteError> {
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("stopped=") && !line.starts_with("moved="));
@@ -564,7 +557,7 @@ fn not_ours(folder: &str) -> RemoteError {
 
 /// What [`STOP_SCRIPT`] printed, after any login script's noise:
 /// `stopped=1` is Ok, `stopped=0` DidNotStop.
-pub(super) fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
+pub fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
     match stdout.lines().find(|line| line.starts_with("stopped=")) {
         Some("stopped=1") => Ok(()),
         Some("stopped=0") => Err(RemoteError::DidNotStop),
@@ -577,7 +570,7 @@ pub(super) fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
 /// What [`LOG_SCRIPT`] printed, after any login script's noise: the size
 /// from `log_bytes=` (digits only, else None), then, after `log_begin=1`,
 /// the lines as [`DaemonLog`] keeps them.
-pub(super) fn parse_log(stdout: &str) -> Result<DaemonLog, RemoteError> {
+pub fn parse_log(stdout: &str) -> Result<DaemonLog, RemoteError> {
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("log_bytes="));
@@ -639,10 +632,7 @@ fn push_run(out: &mut String, run: &mut String) {
 /// hides it ([`parse_log`]), then cleaned and bounded as `ssh`'s last line
 /// is, blank ones dropped, the last [`LOG_LINES`] kept. `https_port` is the port the
 /// daemon was given with `--listen`, if any.
-pub(super) fn parse_start(
-    stdout: &str,
-    https_port: Option<u16>,
-) -> Result<DaemonInfo, RemoteError> {
+pub fn parse_start(stdout: &str, https_port: Option<u16>) -> Result<DaemonInfo, RemoteError> {
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("started="));

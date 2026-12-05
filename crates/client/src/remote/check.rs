@@ -206,7 +206,7 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
 mod tests {
     use super::*;
     use crate::remote::{
-        Script, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+        ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
         OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
     };
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
@@ -576,9 +576,13 @@ mod tests {
 
     #[test]
     fn the_scripts_travel_in_single_quotes() {
-        // Task 4's review: the scripts are `Script`s; building each one checks it.
-        // The compiler already refuses one that would not pass: this says the
-        // rule where it can be read. No `!` either, for csh and tcsh.
+        // `copy_unpack_command` travels over `sh -c '...'` because stdin carries the
+        // binary tar stream; it must remain single-line and single-quote-safe.
+        let collapsed = super::super::copy_unpack_command();
+        assert!(super::super::ssh::ShellWord::new(collapsed).is_ok());
+        assert!(!collapsed.contains(['\'', '\\', '!', '\n', '\r']));
+        // All other scripts are delivered via stdin (`sh -s -- <args>`), so they
+        // remain non-empty POSIX shell scripts without NUL bytes.
         for script in [
             CHECK_SCRIPT,
             START_SCRIPT,
@@ -590,8 +594,8 @@ mod tests {
             TOOLS_SCRIPT,
             OWN_CONNECTION_SCRIPT,
         ] {
-            assert!(Script::new(script.as_str()).is_ok());
-            assert!(!script.as_str().contains(['\'', '\\', '!', '\n', '\r']));
+            assert!(!script.as_str().is_empty());
+            assert!(!script.as_str().contains('\0'));
         }
     }
 }

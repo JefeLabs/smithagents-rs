@@ -390,7 +390,7 @@ pub fn parse_tools(stdout: &str) -> Result<Tools, RemoteError> {
 
 /// What [`super::OWN_CONNECTION_SCRIPT`] printed: Ok when its line came
 /// back, after any login script's noise; else BadAnswer.
-pub(super) fn parse_own_connection(stdout: &str) -> Result<(), RemoteError> {
+pub fn parse_own_connection(stdout: &str) -> Result<(), RemoteError> {
     if stdout.lines().any(|line| line == OWN_CONNECTION_LINE) {
         Ok(())
     } else {
