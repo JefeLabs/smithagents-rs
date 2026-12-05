@@ -175,8 +175,7 @@ impl DbPools {
             .pragma("mmap_size", "134217728");
         let reader = SqlitePoolOptions::new()
             .max_connections(4)
-            .connect_with(reader_opts)
-            .await?;
+            .connect_lazy_with(reader_opts);
 
         // The -wal and -shm files exist now; tighten any left by an older build.
         let path_after = path.to_path_buf();
