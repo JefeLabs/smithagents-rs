@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
-use smithagents_client::{Client, ClientError, FeedbackFile, SpawnOptions};
+use smithagents_client::{Client, ClientError, EventStreamError, FeedbackFile, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
@@ -460,9 +460,12 @@ async fn wait_intent(client: &Client, id: IntentId, pred: impl Fn(&Intent) -> bo
 
 /// Consumes `events` until the agent of `intent` is updated to Done: it is
 /// published once its turn is over, so its branch holds what it committed.
-async fn agent_done(events: &mut (impl Stream<Item = Event> + Unpin), intent: IntentId) -> Agent {
+async fn agent_done(
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
+    intent: IntentId,
+) -> Agent {
     within("the idea agent's turn", async {
-        while let Some(event) = events.next().await {
+        while let Some(Ok(event)) = events.next().await {
             if let EventKind::AgentUpdated(agent) = event.kind {
                 if agent.intent_id == Some(intent) {
                     assert_ne!(agent.state, AgentState::Dead, "the agent died");

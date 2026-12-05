@@ -648,12 +648,32 @@ async fn every_route_needs_the_token_on_the_port_and_on_the_https_router() {
     let plain = router(state.clone());
     tokio::spawn(async move { axum::serve(listener, plain).await.unwrap() });
     for (method, path) in probes.iter().chain(&requests) {
+        if *method == Method::GET && path == "/v1/identify" {
+            // The zero-secret identity challenge probe is intentionally
+            // unauthenticated on loopback GET only; verify valid/invalid nonces.
+            let (status, body) = ask_over_tcp(
+                port,
+                method,
+                "/v1/identify?nonce=0123456789abcdef0123456789abcdef",
+            )
+            .await;
+            assert_eq!(status, 200, "GET /v1/identify with valid nonce: {body}");
+            assert_eq!(body["pid"], std::process::id());
+            assert_eq!(body["hmac"].as_str().map(str::len), Some(64));
+            let (bad_status, bad_body) =
+                ask_over_tcp(port, method, "/v1/identify?nonce=not-hex").await;
+            assert_eq!(
+                bad_status, 400,
+                "GET /v1/identify with bad nonce: {bad_body}"
+            );
+            continue;
+        }
         let (status, body) = ask_over_tcp(port, method, path).await;
         assert_eq!(status, 401, "{method} {path} on the port: {body}");
         assert_eq!(body["error"], "unauthorized", "{method} {path} on the port");
     }
 
-    // The router the HTTPS listener serves.
+    // The router the HTTPS listener serves (even GET /v1/identify requires the token).
     let https = https_router(state.clone());
     for (method, path) in probes.iter().chain(&requests) {
         let (status, body, _) = ask(&https, method, path, false).await;

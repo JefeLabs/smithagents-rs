@@ -42,12 +42,12 @@ url.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
+fs2.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 # Headless GPUI windows for the shell smoke test (`#[gpui_kit::test]`).
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-# Only to build the client's transport errors in the view-model tests.
-reqwest.workspace = true
-tokio-tungstenite.workspace = true
 # Captures log output to check that no token is ever logged.
 tracing-subscriber.workspace = true
 # The helpers this crate's and the client's integration tests share.

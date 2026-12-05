@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use serde_json::json;
-use smithagents_client::{Client, ClientError, SpawnOptions};
+use smithagents_client::{Client, ClientError, EventStreamError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentProgram, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::intent::{
@@ -102,11 +102,12 @@ async fn start_with(extra_env: &[(&str, &str)]) -> Fixture {
 
 /// Consumes `events` until an intent update `wanted` accepts, and returns it.
 async fn next_intent(
-    events: &mut (impl Stream<Item = Event> + Unpin),
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
     wanted: impl Fn(&Intent) -> bool,
 ) -> Intent {
     within("an intent event", async {
-        while let Some(event) = events.next().await {
+        while let Some(item) = events.next().await {
+            let event = item.expect("event stream failed");
             match event.kind {
                 EventKind::IntentCreated(i) | EventKind::IntentUpdated(i) if wanted(&i) => {
                     return i
@@ -152,7 +153,7 @@ async fn full_loop_through_the_client() {
         .await
         .unwrap();
     within("the chat turn", async {
-        while let Some(e) = events.next().await {
+        while let Some(Ok(e)) = events.next().await {
             if matches!(&e.kind, EventKind::AgentUpdated(a)
                 if a.id == agent.id && matches!(a.state, AgentState::Done | AgentState::Dead))
             {
@@ -516,7 +517,7 @@ async fn chat_seed_carries_every_message() {
     for text in ["first request", "second request"] {
         client.send_message(agent.id, text).await.unwrap();
         within("the chat turn", async {
-            while let Some(e) = events.next().await {
+            while let Some(Ok(e)) = events.next().await {
                 if matches!(&e.kind, EventKind::AgentUpdated(a)
                     if a.id == agent.id && matches!(a.state, AgentState::Done | AgentState::Dead))
                 {

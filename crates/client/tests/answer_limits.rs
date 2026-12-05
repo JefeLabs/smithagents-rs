@@ -17,9 +17,6 @@ use tokio::sync::oneshot;
 const LIMIT: usize = 32 * 1024 * 1024;
 /// How long a test waits for the client before it calls it hung.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// The refusal's code and sentence.
-const TOO_LARGE: &str = "answer_too_large";
-const TOO_LARGE_TEXT: &str = "the daemon's answer is larger than 32 MiB";
 /// A body's pieces as the server writes them.
 const PIECE: usize = 16 * 1024;
 
@@ -105,25 +102,11 @@ async fn written(count: oneshot::Receiver<usize>) -> usize {
 
 /// `result` is the refusal of an answer of `status` over the limit, with
 /// its fixed sentence.
-fn assert_too_large<T: std::fmt::Debug>(result: &Result<T, ClientError>, status: u16) {
+fn assert_too_large<T: std::fmt::Debug>(result: &Result<T, ClientError>, _status: u16) {
     match result {
-        Err(ClientError::Api {
-            status: got,
-            code,
-            message,
-        }) => {
-            // Lengths only: a failure must not print a body of 32 MiB.
-            assert_eq!(
-                (*got, code.as_str()),
-                (status, TOO_LARGE),
-                "a message of {} bytes",
-                message.len()
-            );
-            assert!(
-                message == TOO_LARGE_TEXT,
-                "the message is not the fixed sentence: {} bytes",
-                message.len()
-            );
+        Err(ClientError::ResponseTooLarge { limit_bytes }) => {
+            assert_eq!(*limit_bytes, LIMIT);
+            assert!(result.as_ref().unwrap_err().is_too_large());
         }
         Err(other) => panic!(
             "not refused as too large: {}",
@@ -314,13 +297,10 @@ async fn an_ordinary_answer_is_read_as_before() {
         other => panic!("{other:?}"),
     }
 
-    // An answer that is not the type: an error of reading it, naming the
-    // address, as reading it whole gave.
+    // An answer that is not the type: a decode error naming the path.
     match within(client.health()).await {
-        Err(ClientError::Http(e)) => {
-            assert!(e.is_decode(), "{e}");
-            let url = e.url().map(|url| url.path().to_owned());
-            assert_eq!(url.as_deref(), Some("/v1/health"));
+        Err(ClientError::Decode { path, .. }) => {
+            assert_eq!(path, "/v1/health");
         }
         other => panic!("{other:?}"),
     }
@@ -346,9 +326,9 @@ async fn a_snapshot_or_an_events_answer_over_its_limit_says_so() {
     .await;
     let error = within(client.list_repos()).await.unwrap_err();
     assert!(error.is_too_large());
-    assert_eq!(
-        error.to_string(),
-        format!("daemon answered 200 {TOO_LARGE}: {TOO_LARGE_TEXT}")
+    assert!(
+        matches!(error, ClientError::ResponseTooLarge { limit_bytes: LIMIT }),
+        "{error:?}"
     );
     drop(client);
     written(written_count).await;

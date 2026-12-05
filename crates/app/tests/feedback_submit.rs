@@ -1181,13 +1181,11 @@ fn a_connection_lost_after_sending_locks_the_draft(cx: &mut TestAppContext) {
     let opened = ready_to_send(cx, &setup, &repos);
     let window = opened.window;
     // Not a connect error: the request may have reached the daemon.
-    let broken = reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("an invalid URL is a reqwest error");
     opened
         .fake
-        .queue_outcome(Err(LinkError::Client(ClientError::Http(broken))));
+        .queue_outcome(Err(LinkError::Client(ClientError::Transport(
+            "broken pipe".to_owned(),
+        ))));
 
     click(cx, window, SUBMIT_CONFIRM_ID);
     let id = sent_id(&opened);

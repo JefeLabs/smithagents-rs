@@ -793,7 +793,14 @@ fn daemon_text(error: &LinkError) -> String {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => "The daemon link has stopped".to_owned(),
         LinkError::Client(
-            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+            ClientError::Timeout
+            | ClientError::Connect(_)
+            | ClientError::Transport(_)
+            | ClientError::Decode { .. }
+            | ClientError::ResponseTooLarge { .. }
+            | ClientError::WebSocket(_)
+            | ClientError::EventsHandshakeTooLarge
+            | ClientError::InvalidPathSegment,
         ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {

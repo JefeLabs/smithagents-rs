@@ -598,16 +598,10 @@ async fn a_link_error_is_logged_by_its_kind_and_code_only() {
 
     // A request that could not be made: its text holds the request's
     // address, and the address a variable's name.
-    let refused = reqwest::Client::new()
-        .put(format!(
-            "http://127.0.0.1:{}/v1/secrets/agent-env/A1_PASTED_5ecret",
-            free_port()
-        ))
-        .send()
-        .await
-        .unwrap_err();
-    assert!(refused.is_connect(), "{refused}");
-    let refused = LinkError::Client(ClientError::Http(refused));
+    let refused = LinkError::Client(ClientError::Connect(format!(
+        "error sending request for url (http://127.0.0.1:{}/v1/secrets/agent-env/A1_PASTED_5ecret)",
+        free_port()
+    )));
     assert!(refused.to_string().contains("5ecret"), "{refused}");
     assert_eq!(refused.logged(), "the connection could not be made");
 
@@ -832,11 +826,22 @@ async fn dropping_the_link_ends_its_thread_and_leaves_the_daemon_running() {
 
 #[tokio::test]
 async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
-    // A folder where the lockfile belongs: the lockfile cannot be read, and
-    // the daemon binary has nothing to do with it.
+    use fs2::FileExt;
+
+    // An actively locked `daemon.lock` with a folder where `daemon.json`
+    // belongs: reading `daemon.json` fails and the daemon binary has nothing
+    // to do with it.
     let home = TestHome::new();
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(&lockfile).unwrap();
+    let instance_lock = home.path().join("run").join("daemon.lock");
+    let lock_guard = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&instance_lock)
+        .unwrap();
+    lock_guard.lock_exclusive().unwrap();
     let cfg = config(&home);
     let daemon = daemon_bin().display().to_string();
     let (link, mut rx) = DaemonLink::start(cfg);
@@ -852,6 +857,7 @@ async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
     assert!(!error.contains(&daemon), "{error}");
     assert_eq!(link.last_error_kind(), Some(LinkErrorKind::StartFailed));
     drop_promptly(link).await;
+    drop(lock_guard);
 }
 
 async fn drop_promptly(link: DaemonLink) {
@@ -1057,6 +1063,11 @@ async fn local_behind_a_switch() -> (TestHome, TestHome, Switch, LinkConfig) {
     let home = TestHome::new();
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+    std::fs::hard_link(
+        runs.path().join("run").join("daemon.lock"),
+        home.path().join("run").join("daemon.lock"),
+    )
+    .unwrap();
     let through = DaemonInfo {
         port: switch.port,
         ..info
@@ -1079,7 +1090,12 @@ async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on
     switch.close_new();
     let failed = link.feedback_targets().await;
     assert!(
-        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        matches!(
+            failed,
+            Err(LinkError::Client(
+                ClientError::Connect(_) | ClientError::Transport(_)
+            ))
+        ),
         "{failed:?}"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2226,7 +2242,12 @@ async fn a_request_that_finds_the_connection_closed_makes_the_link_connect_again
     switch.close_new();
     let failed = link.feedback_targets().await;
     assert!(
-        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        matches!(
+            failed,
+            Err(LinkError::Client(
+                ClientError::Connect(_) | ClientError::Transport(_)
+            ))
+        ),
         "{failed:?}"
     );
     until(&mut rx, "Reconnecting", |a| {

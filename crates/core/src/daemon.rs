@@ -275,6 +275,66 @@ pub fn lockfile_path(home: &Path) -> PathBuf {
     home.join("run").join("daemon.json")
 }
 
+/// `GET /v1/health`.
+///
+/// Fields added after the first version are defaulted when absent, so the
+/// answer of a daemon of another version still decodes and is reported as a
+/// version mismatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub version: String,
+    /// The wire protocol the daemon speaks (`smithagents_core::PROTOCOL` of
+    /// its build); 0 from a daemon built before it reported one.
+    #[serde(default)]
+    pub protocol: u32,
+    pub pid: u32,
+    /// Identifies this daemon process. It changes when the daemon restarts,
+    /// and with it the event sequence: seqs seen before are then void.
+    #[serde(default)]
+    pub instance_id: String,
+    /// Seq of the latest event this daemon published (0 before the first).
+    #[serde(default)]
+    pub latest_seq: u64,
+    pub running_agents: usize,
+    pub ws_clients: usize,
+    /// Whether the daemon could run git the last time something asked for
+    /// git (adding or switching a repository); `None` until then, since the
+    /// daemon runs no git before it is asked to.
+    #[serde(default)]
+    pub git: Option<bool>,
+    /// The machine the daemon runs on; `None` from a daemon built before it
+    /// said so. Its `user_home` is a path on that machine.
+    #[serde(default)]
+    pub host: Option<HostInfo>,
+}
+
+/// JSON error `{ "error": <code>, "message": <text> }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+}
+
+/// Query parameters for `GET /v1/identify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyQuery {
+    pub nonce: String,
+}
+
+/// Response of `GET /v1/identify?nonce=<32-hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyResponse {
+    pub pid: u32,
+    pub hmac: String,
+}
+
+/// Query parameters for `GET /v1/events`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
 /// Reads the lockfile; `Ok(None)` when it does not exist.
 pub fn read_lockfile(home: &Path) -> io::Result<Option<DaemonInfo>> {
     match std::fs::read_to_string(lockfile_path(home)) {

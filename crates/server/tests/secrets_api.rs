@@ -1401,13 +1401,19 @@ async fn the_client_s_agent_variable_calls_keep_the_name_one_segment() {
             );
         }
     }
-    // A name a URL cannot carry is not found here, and nothing is sent.
+    // A name a URL cannot carry is refused locally, and nothing is sent.
     let sent = seen_by_router.lock().unwrap().len();
     for odd in ["", ".", ".."] {
-        let (status, code, _) = api(client.remove_agent_variable(odd).await);
-        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
-        let (status, code, _) = api(client.set_agent_variable(odd, &pointer).await.map(drop));
-        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
+        let err = client.remove_agent_variable(odd).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
+        let err = client.set_agent_variable(odd, &pointer).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
     }
     assert_eq!(seen_by_router.lock().unwrap().len(), sent);
     assert_eq!(fx.read(), format!("{HEADER}\n\n"));
@@ -1722,8 +1728,8 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
         )
     );
     // Each segment is percent-encoded, so no id names another route; one a
-    // URL cannot carry is not found here.
-    for odd in ["a/b", "..", ".", "a?b", ""] {
+    // URL cannot carry is refused locally.
+    for odd in ["a/b", "a?b"] {
         let (status, _, _) = api(client.remove_plugin_secret(odd, "token").await.map(drop));
         assert_eq!(status, 404, "{odd:?}");
         let (status, _, _) = api(client
@@ -1731,6 +1737,21 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
             .await
             .map(drop));
         assert_eq!(status, 404, "{odd:?}");
+    }
+    for odd in ["..", ".", ""] {
+        let err = client.remove_plugin_secret(odd, "token").await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
+        let err = client
+            .set_plugin_secret("plain-plug", odd, &pointer)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidPathSegment),
+            "{odd:?}: {err:?}"
+        );
     }
     let seen_by_router = seen_by_router.lock().unwrap();
     for path in [

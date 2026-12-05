@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use smithagents_client::remote::{connect_pinned, PinError, Relay, RelayLimits, Upstream};
-use smithagents_client::{Client, SpawnOptions};
+use smithagents_client::{Client, EventStreamError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent};
-use smithagents_core::daemon::{read_lockfile, DaemonInfo, Fingerprint};
+use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonToken, Fingerprint};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use common::{
     daemon_bin, echo, ensure_ready, fake_claude, free_port, tls_server, Answers, ServerStream,
@@ -57,8 +57,12 @@ fn request_with_token(token: &str) -> String {
     format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n")
 }
 
+fn test_token() -> DaemonToken {
+    DaemonToken::from("5e".repeat(32))
+}
+
 /// Asserts that the other end closes `stream` without sending a byte.
-async fn assert_closed(stream: &mut TcpStream) {
+async fn assert_closed(stream: &mut (impl AsyncRead + Unpin)) {
     let mut buf = [0u8; 64];
     match within("the connection to close", stream.read(&mut buf)).await {
         Ok(0) => {}
@@ -83,8 +87,17 @@ async fn until_closed(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     .await
 }
 
-/// A connection to the relay that has sent `request`.
-async fn sends(relay: &Relay, request: &[u8]) -> TcpStream {
+/// A Unix-domain connection to the relay that has sent `request`.
+async fn sends(relay: &Relay, request: &[u8]) -> UnixStream {
+    let mut local = UnixStream::connect(relay.socket_path().expect("unix socket path"))
+        .await
+        .unwrap();
+    let _ = local.write_all(request).await;
+    local
+}
+
+/// A loopback TCP connection to the relay that has sent `request`.
+async fn sends_tcp(relay: &Relay, request: &[u8]) -> TcpStream {
     let mut local = TcpStream::connect(("127.0.0.1", relay.port()))
         .await
         .unwrap();
@@ -95,12 +108,12 @@ async fn sends(relay: &Relay, request: &[u8]) -> TcpStream {
 /// A connection to the relay that has sent the request of a relay client.
 async fn relay_client_sends_its_token(relay: &Relay) -> TcpStream {
     let token = "5e".repeat(32);
-    sends(relay, request_with_token(&token).as_bytes()).await
+    sends_tcp(relay, request_with_token(&token).as_bytes()).await
 }
 
 /// A connection to the relay whose first byte has come back from an echoing
 /// upstream: it is carried.
-async fn carried(relay: &Relay, byte: u8) -> TcpStream {
+async fn carried(relay: &Relay, byte: u8) -> UnixStream {
     let mut local = sends(relay, &[byte]).await;
     let mut back = [0u8; 1];
     within("the echo", local.read_exact(&mut back))
@@ -113,6 +126,7 @@ async fn carried(relay: &Relay, byte: u8) -> TcpStream {
 /// A relay with these limits, carrying to `upstream`.
 async fn relay_to(upstream: Upstream, limits: RelayLimits) -> Relay {
     let relay = Relay::start_with(limits).await.unwrap();
+    relay.set_token(Some(test_token()));
     relay.set_upstream(Some(upstream));
     relay
 }
@@ -176,6 +190,7 @@ async fn a_certificate_that_does_not_match_gets_no_byte() {
     // Through a relay set to that upstream, a client's request and its token
     // go nowhere: its connection is closed.
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(test_token()));
     relay.set_upstream(Some(Upstream::Tls {
         host: "127.0.0.1".into(),
         port: server.port,
@@ -199,6 +214,7 @@ async fn a_peer_without_the_certificates_key_gets_no_byte() {
     ));
 
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(test_token()));
     relay.set_upstream(Some(server.upstream()));
     let mut local = relay_client_sends_its_token(&relay).await;
     assert_closed(&mut local).await;
@@ -322,9 +338,13 @@ async fn new_agent(client: &Client, home: &TestHome, name: &str) -> Agent {
 }
 
 /// Reads `events` until the event of agent `id`'s creation.
-async fn created(events: &mut (impl Stream<Item = Event> + Unpin), id: AgentId) {
+async fn created(
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
+    id: AgentId,
+) {
     within("the agent's event", async {
-        while let Some(event) = events.next().await {
+        while let Some(item) = events.next().await {
+            let event = item.expect("event stream failed");
             if matches!(event.kind, EventKind::AgentCreated(agent) if agent.id == id) {
                 return;
             }
@@ -338,6 +358,7 @@ async fn created(events: &mut (impl Stream<Item = Event> + Unpin), id: AgentId) 
 async fn the_relay_carries_the_daemons_api_over_pinned_tls() {
     let (home, info) = daemon_with_https().await;
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(info.token.clone()));
     relay.set_upstream(Some(https_of(&info)));
     let client = through(&relay, &info);
 
@@ -389,6 +410,7 @@ async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> (u16, Vec<Strin
 async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
     let (_home, info) = daemon_with_https().await;
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(info.token.clone()));
     relay.set_upstream(Some(https_of(&info)));
     let origin = "Origin: smithagents://app\r\n";
 
@@ -397,7 +419,7 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
          Access-Control-Request-Method: GET\r\n\
          Access-Control-Request-Headers: authorization\r\n\r\n"
     );
-    let mut first = sends(&relay, preflight.as_bytes()).await;
+    let mut first = sends_tcp(&relay, preflight.as_bytes()).await;
     let (status, headers, _) = read_response(&mut first).await;
     assert_eq!(status, 200, "{headers:?}");
     for wanted in ["access-control-allow-origin: *", "connection: close"] {
@@ -416,7 +438,7 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
          Authorization: Bearer {}\r\n\r\n",
         info.token.expose()
     );
-    let mut second = sends(&relay, request.as_bytes()).await;
+    let mut second = sends_tcp(&relay, request.as_bytes()).await;
     let (status, headers, body) = read_response(&mut second).await;
     assert_eq!(status, 200);
     assert!(
@@ -431,8 +453,9 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
 
 #[tokio::test]
 async fn the_relay_keeps_its_port_and_follows_its_upstream() {
-    let (home, info) = daemon_with_https().await;
+    let (_home, info) = daemon_with_https().await;
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(info.token.clone()));
     let port = relay.port();
     assert_eq!(
         format!("{relay:?}"),
@@ -450,14 +473,19 @@ async fn the_relay_keeps_its_port_and_follows_its_upstream() {
         .await
         .unwrap();
 
-    // With no upstream a new connection is closed at once, and one carried
-    // before keeps the upstream it was accepted with.
+    // Clearing the upstream revokes open tunnels on the superseded route and
+    // rejects new connections immediately.
     relay.set_upstream(None);
     let mut fresh = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     assert_closed(&mut fresh).await;
-    let direct = Client::new(&info);
-    let agent = new_agent(&direct, &home, "plain").await;
-    created(&mut events, agent.id).await;
+    let revoked = within("open events stream to close on revocation", events.next()).await;
+    assert!(
+        matches!(revoked, Some(Err(_)) | None),
+        "clearing the upstream must revoke in-flight tunnels, got {revoked:?}"
+    );
+    if revoked.is_some() {
+        assert!(events.next().await.is_none());
+    }
 
     relay.set_upstream(Some(https_of(&info)));
     let https = through(&relay, &info);
@@ -620,13 +648,9 @@ async fn each_upstream_set_has_its_own_turns() {
     }
     assert_eq!(forward.most_open.load(Ordering::SeqCst), 3);
 
-    // The ones carried before keep their upstream.
-    held[0].write_all(b"k").await.unwrap();
-    let mut back = [0u8; 1];
-    within("the old upstream's echo", held[0].read_exact(&mut back))
-        .await
-        .unwrap();
-    assert_eq!(&back, b"k");
+    // Superseded routes are cancelled so held connections on `first` are closed
+    // instead of pinning permits indefinitely.
+    assert_closed(&mut held[0]).await;
 }
 
 #[tokio::test]
@@ -732,7 +756,7 @@ fn at_least_open_files(wanted: u64) {
 /// A connection to the relay that is carried to an echoing upstream, asked
 /// again while the relay closes it: a place given back a moment ago may not
 /// be free yet.
-async fn carried_once_free(relay: &Relay, byte: u8) -> TcpStream {
+async fn carried_once_free(relay: &Relay, byte: u8) -> UnixStream {
     within("a place in the relay", async {
         loop {
             let mut local = sends(relay, &[byte]).await;
@@ -770,14 +794,22 @@ async fn the_relay_holds_at_most_128_connections_a_forward_s_included() {
 
     // One ends: a place comes back.
     drop(open.pop());
-    let _again = carried_once_free(&relay, b'y').await;
+    let again = carried_once_free(&relay, b'y').await;
     assert_eq!(forward.most_open.load(Ordering::SeqCst), 128);
-    // Over HTTPS too: the place is the relay's, whatever the upstream.
+    // Over HTTPS too: switching the route revokes the superseded plain tunnels
+    // and frees their held permits immediately so HTTPS traffic is admitted.
     let server = TlsServer::start(Answers::LikeADaemon, echo).await;
     relay.set_upstream(Some(server.upstream()));
-    let mut over_https = sends(&relay, b"z").await;
-    assert_closed(&mut over_https).await;
-    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+    within("plain tunnels to drop on route switch", async {
+        while forward.open.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    drop(open);
+    drop(again);
+    let _over_https = carried(&relay, b'z').await;
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -847,6 +879,7 @@ async fn health_server() -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>) {
 async fn a_connection_left_idle_past_the_pools_time_is_not_reused() {
     let (_dir, socket, accepted) = health_server().await;
     let relay = Relay::start().await.unwrap();
+    relay.set_token(Some("t".into()));
     relay.set_upstream(Some(Upstream::Plain { socket }));
     let idle = Duration::from_millis(100);
     let info = DaemonInfo {
@@ -862,4 +895,196 @@ async fn a_connection_left_idle_past_the_pools_time_is_not_reused() {
     tokio::time::sleep(idle * 3).await;
     within("health", client.health()).await.unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn half_close_on_local_write_side_drains_multi_kb_upstream_response() {
+    let (dir, socket, listener) = socket_listener();
+    let expected: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload = expected.clone();
+    tokio::spawn(async move {
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 4];
+        upstream.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"PING");
+        // Wait until the client half-closes before writing multi-KB chunks back.
+        let mut eof = [0u8; 1];
+        assert_eq!(upstream.read(&mut eof).await.unwrap(), 0);
+        for chunk in payload.chunks(4096) {
+            upstream.write_all(chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let _ = upstream.shutdown().await;
+    });
+
+    let relay = Relay::start().await.unwrap();
+    relay.set_upstream(Some(Upstream::Plain { socket }));
+    let mut local = UnixStream::connect(relay.socket_path().unwrap())
+        .await
+        .unwrap();
+    local.write_all(b"PING").await.unwrap();
+    local.shutdown().await.unwrap();
+
+    let got = until_closed(&mut local).await;
+    assert_eq!(got, expected);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn queued_peer_disconnect_while_waiting_releases_permit_without_upstream_dial() {
+    let server = TlsServer::start(Answers::LikeADaemon, echo).await;
+    let limits = RelayLimits {
+        tls_carried: 1,
+        waiting: 4,
+        turn: Duration::from_secs(5),
+        ..RelayLimits::default()
+    };
+    let relay = relay_to(server.upstream(), limits).await;
+
+    let mut first = carried(&relay, b'1').await;
+    let waiting_b = sends(&relay, b"B").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut waiting_c = sends(&relay, b"C").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // B disconnects while still waiting in the queue; upstream never sees B.
+    drop(waiting_b);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Release slot 1; C must receive its echo immediately and total dials stay 2.
+    drop(first.shutdown().await);
+    drop(first);
+    let mut back = [0u8; 1];
+    within(
+        "waiting peer C after B disconnected",
+        waiting_c.read_exact(&mut back),
+    )
+    .await
+    .unwrap();
+    assert_eq!(&back, b"C");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tcp_gate_rejects_missing_or_wrong_token_without_dialing_upstream() {
+    let server = TlsServer::start(Answers::LikeADaemon, answer_and_close).await;
+    let relay = Relay::start().await.unwrap();
+    relay.set_token(Some(test_token()));
+    relay.set_upstream(Some(server.upstream()));
+
+    let mut unauth = sends_tcp(
+        &relay,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    let (status, _, _) = read_response(&mut unauth).await;
+    assert_eq!(status, 401);
+
+    let mut wrong = sends_tcp(
+        &relay,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\n\r\n",
+    )
+    .await;
+    let (status, _, _) = read_response(&mut wrong).await;
+    assert_eq!(status, 401);
+
+    // Query token on /v1/events is admitted (only /v1/events supports ?token=).
+    let query_req = format!(
+        "GET /v1/events?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        test_token().expose()
+    );
+    let mut allowed = sends_tcp(&relay, query_req.as_bytes()).await;
+    assert_eq!(until_closed(&mut allowed).await, UNAUTHORIZED);
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn emfile_accept_backoff_does_not_starve_reaping_finished_connections() {
+    let forward = PlainServer::start().await;
+    let relay = Relay::start_with(RelayLimits {
+        held: 2,
+        ..RelayLimits::default()
+    })
+    .await
+    .unwrap();
+    relay.set_upstream(Some(Upstream::Plain {
+        socket: forward.socket.clone(),
+    }));
+
+    let mut c1 = carried(&relay, b'1').await;
+    let c2 = carried(&relay, b'2').await;
+
+    // Trigger EMFILE accept backoff (~1s), then immediately drop c1.
+    let emfile = io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error());
+    relay.test_inject_accept_error(emfile);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(c1.shutdown().await);
+    drop(c1);
+
+    // Wait for c1's connection task to be reaped while backoff is still active!
+    within("c1 to be reaped during EMFILE backoff", async {
+        while forward.open.load(Ordering::SeqCst) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Once backoff expires (~1s), a new connection must acquire the freed held permit.
+    let _c3 = carried_once_free(&relay, b'3').await;
+    drop(c2);
+}
+
+#[tokio::test]
+async fn connect_pinned_supports_ipv6_loopback_literal() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["::1".into(), "localhost".into()]).unwrap();
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let fingerprint = Fingerprint::of_der(&cert_der);
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.cipher_suites.retain(|cs| {
+        matches!(
+            cs.suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+                | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        )
+    });
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let Ok(listener) = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).await else {
+        // Host without IPv6 loopback enabled.
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            if let Ok(mut tls) = acceptor.accept(tcp).await {
+                let mut buf = [0u8; 4];
+                if tls.read_exact(&mut buf).await.is_ok() {
+                    let _ = tls.write_all(&buf).await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        }
+    });
+
+    let mut stream = within(
+        "pinned IPv6 connection",
+        connect_pinned("[::1]", port, &fingerprint),
+    )
+    .await
+    .unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"ping");
 }

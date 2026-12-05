@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::Value;
-use smithagents_client::{Client, SpawnOptions};
+use smithagents_client::{Client, EventStreamError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
@@ -221,11 +221,12 @@ async fn new_agent(client: &Client, dir: &Path) -> Agent {
 /// Consumes `events` until one reports agent `id` in a state `wanted`
 /// accepts, and returns the agent as of that event.
 async fn next_state(
-    events: &mut (impl Stream<Item = Event> + Unpin),
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
     id: AgentId,
     wanted: impl Fn(AgentState) -> bool,
 ) -> Agent {
-    while let Some(event) = events.next().await {
+    while let Some(item) = events.next().await {
+        let event = item.expect("event stream failed");
         match event.kind {
             EventKind::AgentUpdated(agent) if agent.id == id && wanted(agent.state) => {
                 return agent
@@ -237,7 +238,10 @@ async fn next_state(
 }
 
 /// Consumes `events` until agent `id` ends its turn, `Done` or `Dead`.
-async fn turn_end(events: &mut (impl Stream<Item = Event> + Unpin), id: AgentId) -> Agent {
+async fn turn_end(
+    events: &mut (impl Stream<Item = Result<Event, EventStreamError>> + Unpin),
+    id: AgentId,
+) -> Agent {
     next_state(events, id, |state| {
         matches!(state, AgentState::Done | AgentState::Dead)
     })
@@ -401,7 +405,7 @@ async fn tool_using_turn_is_saved_in_the_order_it_happened() {
         // Collect the live deltas on the way to the end of the turn.
         let mut deltas = String::new();
         let end = within("the turn", async {
-            while let Some(event) = events.next().await {
+            while let Some(Ok(event)) = events.next().await {
                 match event.kind {
                     EventKind::TurnDelta { agent_id, text } if agent_id == agent.id => {
                         deltas.push_str(&text);

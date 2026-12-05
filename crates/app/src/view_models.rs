@@ -842,7 +842,14 @@ pub fn repo_error_text(error: &LinkError) -> String {
             None => daemon_message_text(message),
         },
         LinkError::Client(
-            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+            ClientError::Timeout
+            | ClientError::Connect(_)
+            | ClientError::Transport(_)
+            | ClientError::Decode { .. }
+            | ClientError::ResponseTooLarge { .. }
+            | ClientError::WebSocket(_)
+            | ClientError::EventsHandshakeTooLarge
+            | ClientError::InvalidPathSegment,
         ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
     }

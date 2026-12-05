@@ -69,10 +69,12 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
     // An id never reaches another route: these name no plugin. Unencoded,
     // `x/../fixture-wasm` would reach the real plugin's routes.
     let not_found = |what: &str, odd: &str, err: ClientError| {
-        assert!(
-            matches!(&err, ClientError::Api { status: 404, .. }),
-            "{what} {odd:?}: {err:?}"
-        );
+        let expected = if matches!(odd, "" | "." | "..") {
+            matches!(&err, ClientError::InvalidPathSegment)
+        } else {
+            matches!(&err, ClientError::Api { status: 404, .. })
+        };
+        assert!(expected, "{what} {odd:?}: {err:?}");
     };
     let empty = serde_json::json!({});
     for odd in [
@@ -136,7 +138,7 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, ClientError::Api { status: 404, .. }),
+            matches!(&err, ClientError::InvalidPathSegment),
             "{odd:?}: {err:?}"
         );
     }
