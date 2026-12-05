@@ -8,11 +8,11 @@
 //! three plugin reads run the same way, so that a caller that gives up does not
 //! end a command's version check before its answer is kept.
 
+use smithagents_core::agent::AgentState;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,16 +26,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
+use hmac::{Hmac, Mac};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::json;
+use sha2::Sha256;
 use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, RunFilter, RunState, StartRunsRequest,
 };
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo,
+    AddRepoRequest, Agent, ChatMessage, CreateAgentRequest, ListAgentsQuery, ListMessagesQuery,
+    Repo, RepoMatchQuery, SendMessageRequest, SetSourceControlRequest, SwitchSourceControl,
 };
-use smithagents_core::daemon::HostInfo;
+use smithagents_core::daemon::{
+    ErrorBody, EventsQuery, Health, HostInfo, IdentifyQuery, IdentifyResponse,
+};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackSettings, FeedbackTargets, SubmissionId,
@@ -43,12 +47,13 @@ use smithagents_core::feedback::{
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, MessageId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentState,
-    IntentVersion, Patch, ReviewAction,
+    AgentDefaults, AnswerInput, CreateIntentRequest, EditItemRequest, IdeaActionRequest, Intent,
+    IntentFilter, IntentState, IntentVersion, ListIntentsQuery, Patch, ReviewAction,
+    SetIntentProgramRequest,
 };
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
-    Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
+    Catalog, ItemsPage, ItemsQuery, PluginState, PluginStatus, ToolInfo, ValuesPage, ValuesQuery,
 };
 use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
@@ -72,10 +77,10 @@ use crate::store::{Store, StoreError};
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-const DEFAULT_MESSAGE_LIMIT: u32 = 200;
 const MAX_MESSAGE_LIMIT: u32 = 1000;
 const DEFAULT_LIST_LIMIT: u32 = 200;
 const MAX_LIST_LIMIT: u32 = 1000;
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -102,7 +107,7 @@ pub fn router(state: AppState) -> Router {
     // auth is a bearer token, not cookies (credentials stay disabled).
     // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
     // rebinding.
-    routes(&state).layer(cors_layer()).with_state(state)
+    routes(&state, true).layer(cors_layer()).with_state(state)
 }
 
 /// The API as the HTTPS listener serves it: [`router`] itself, the same
@@ -110,14 +115,16 @@ pub fn router(state: AppState) -> Router {
 /// relay, and a browser's preflight carries no token, so it is answered
 /// here as on the loopback port; the listener then ends its connection, as
 /// it ends every connection whose request had no token (see `tls::serve`).
+/// `/v1/identify` still requires the bearer token here.
 pub fn https_router(state: AppState) -> Router {
-    router(state)
+    routes(&state, false).layer(cors_layer()).with_state(state)
 }
 
 /// Every route, behind the token check (an unknown path and a method a
 /// route does not take included: the layer wraps the fallbacks too).
-fn routes(state: &AppState) -> Router<AppState> {
+fn routes(state: &AppState, allow_identify: bool) -> Router<AppState> {
     Router::new()
+        .route("/v1/identify", get(identify))
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
         .route("/v1/repos/match", get(repo_match))
@@ -218,7 +225,13 @@ fn routes(state: &AppState) -> Router<AppState> {
         )
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .layer(middleware::from_fn_with_state(
+            AuthConfig {
+                token: Arc::clone(&state.token),
+                allow_identify,
+            },
+            authenticate,
+        ))
 }
 
 fn cors_layer() -> CorsLayer {
@@ -275,7 +288,10 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({ "error": self.code, "message": self.message });
+        let body = ErrorBody {
+            error: self.code.into_owned(),
+            message: self.message,
+        };
         (self.status, Json(body)).into_response()
     }
 }
@@ -597,6 +613,15 @@ impl From<SecretsError> for ApiError {
 /// Query string `token` is honored only for this path: browsers cannot set
 /// headers on WebSocket upgrades.
 const EVENTS_PATH: &str = "/v1/events";
+/// Zero-secret identity challenge endpoint on loopback only (`GET`).
+const IDENTIFY_PATH: &str = "/v1/identify";
+const IDENTIFY_NONCE_HEX_LEN: usize = 32;
+
+#[derive(Clone)]
+struct AuthConfig {
+    token: Arc<str>,
+    allow_identify: bool,
+}
 
 #[derive(Deserialize)]
 struct TokenQuery {
@@ -629,8 +654,11 @@ pub fn carries_token<B>(req: &axum::http::Request<B>, token: &str) -> bool {
     provided.is_some_and(|t| token_matches(&t, token))
 }
 
-async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if carries_token(&req, &state.token) {
+async fn authenticate(State(auth): State<AuthConfig>, req: Request, next: Next) -> Response {
+    if auth.allow_identify && req.method() == Method::GET && req.uri().path() == IDENTIFY_PATH {
+        return next.run(req).await;
+    }
+    if carries_token(&req, &auth.token) {
         next.run(req).await
     } else {
         ApiError::unauthorized().into_response()
@@ -883,17 +911,6 @@ async fn plugin_install_plan(
         .map(Json)
 }
 
-#[derive(Deserialize, Default)]
-struct ItemsQuery {
-    limit: Option<u32>,
-    after: Option<String>,
-    q: Option<String>,
-    sort: Option<String>,
-    /// A JSON object, as text.
-    filter: Option<String>,
-    parent: Option<String>,
-}
-
 fn invalid_sort(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_sort", message)
 }
@@ -962,11 +979,6 @@ async fn plugin_items(
     };
     let page = s.plugins.items(&id, &kind, req).await?;
     Ok(Json(page))
-}
-
-#[derive(Deserialize)]
-struct ValuesQuery {
-    field: String,
 }
 
 async fn plugin_values(
@@ -1329,36 +1341,56 @@ fn agent_id(raw: &str) -> Result<AgentId, ApiError> {
 
 // -------------------------------------------------------------- handlers
 
+/// Proves daemon identity without sending the bearer token: returns
+/// `{ pid, hmac: HMAC-SHA256(token, nonce) }` for a 32-hex nonce.
+async fn identify(State(s): State<AppState>, uri: Uri) -> Result<Json<IdentifyResponse>, ApiError> {
+    use std::fmt::Write as _;
+
+    let IdentifyQuery { nonce } = query(&uri)?;
+    if nonce.len() != IDENTIFY_NONCE_HEX_LEN || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("nonce must be 32 hex characters"));
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(s.token.as_bytes()).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    })?;
+    mac.update(nonce.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut hmac = String::with_capacity(tag.len() * 2);
+    for byte in tag {
+        let _ = write!(hmac, "{byte:02x}");
+    }
+    Ok(Json(IdentifyResponse {
+        pid: std::process::id(),
+        hmac,
+    }))
+}
+
 /// `latest_seq` and `instance_id` let a client tell whether its last seen
 /// event seq still means anything: seqs restart with every daemon. `git`
 /// says whether git could be run the last time something asked for it, or
 /// is `null` before that: nothing here runs git. `host` is the machine the
 /// daemon runs on, read at each request; its `user_home` goes to a client
 /// that holds the token, as every answer does, and is never logged.
-async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
-        "version": smithagents_core::VERSION,
-        "protocol": smithagents_core::PROTOCOL,
-        "pid": std::process::id(),
-        "instance_id": &*s.instance_id,
-        "latest_seq": s.bus.latest_seq(),
-        "running_agents": s.service.running_agent_count(),
-        "ws_clients": s.ws_clients.load(Ordering::SeqCst),
-        "git": git::installed_as_last_found(),
-        "host": HostInfo::this_machine(),
-    }))
-}
-
-#[derive(Deserialize)]
-struct AddRepoBody {
-    path: PathBuf,
-    /// Absent or `null`: `none`, a plain folder.
-    #[serde(default)]
-    source_control: Option<AddSourceControl>,
+async fn health(State(s): State<AppState>) -> Json<Health> {
+    Json(Health {
+        version: smithagents_core::VERSION.to_owned(),
+        protocol: smithagents_core::PROTOCOL,
+        pid: std::process::id(),
+        instance_id: (*s.instance_id).to_owned(),
+        latest_seq: s.bus.latest_seq(),
+        running_agents: s.service.running_agent_count(),
+        ws_clients: s.ws_clients.load(Ordering::SeqCst),
+        git: git::installed_as_last_found(),
+        host: Some(HostInfo::this_machine()),
+    })
 }
 
 async fn add_repo(State(s): State<AppState>, body: Bytes) -> Result<Json<Repo>, ApiError> {
-    let AddRepoBody {
+    let AddRepoRequest {
         path,
         source_control,
     } = json_body(&body)?;
@@ -1371,27 +1403,14 @@ async fn add_repo(State(s): State<AppState>, body: Bytes) -> Result<Json<Repo>, 
     .map(Json)
 }
 
-/// What `PATCH /v1/repos/{id}` switches a repository to.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SwitchTo {
-    None,
-    Git,
-}
-
-#[derive(Deserialize)]
-struct SetSourceControlBody {
-    source_control: SwitchTo,
-}
-
 async fn set_source_control(
     State(s): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Repo>, ApiError> {
     let id: RepoId = path_id(&id, "repo")?;
-    let SetSourceControlBody { source_control } = json_body(&body)?;
-    let on = matches!(source_control, SwitchTo::Git);
+    let SetSourceControlRequest { source_control } = json_body(&body)?;
+    let on = matches!(source_control, SwitchSourceControl::Git);
     let (svc, feedback) = (s.service, s.feedback);
     detached(async move {
         let repo = svc.set_source_control(id, on).await?;
@@ -1409,13 +1428,6 @@ async fn set_source_control(
 
 async fn list_repos(State(s): State<AppState>) -> Result<Json<Vec<Repo>>, ApiError> {
     Ok(Json(s.store.list_repos().await?))
-}
-
-/// The query of `GET /v1/repos/match`, both values as a record holds them.
-#[derive(Deserialize)]
-struct RepoMatchQuery {
-    repository: Option<String>,
-    branch: Option<String>,
 }
 
 /// The refusal of a match query that cannot be read (a parameter given
@@ -1459,21 +1471,8 @@ fn match_param(value: Option<String>, name: &str, max: usize) -> Result<String, 
     }
 }
 
-#[derive(Deserialize)]
-struct CreateAgentBody {
-    repo_id: RepoId,
-    /// The local branch the agent's new branch is cut from; absent or
-    /// `null`: the repository's default branch.
-    #[serde(default)]
-    base: Option<String>,
-    /// The agent program the agent runs as; absent or `null`: the runtime's
-    /// default program.
-    #[serde(default)]
-    program: Option<AgentProgram>,
-}
-
 async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
-    let CreateAgentBody {
+    let CreateAgentRequest {
         repo_id,
         base,
         program,
@@ -1506,14 +1505,6 @@ fn parse_cursor<T: std::str::FromStr>(raw: &str, what: &str) -> Result<CursorKey
         .parse()
         .map_err(|_| ApiError::bad_request(format!("invalid {what} cursor")))?;
     Ok(CursorKey::IdOnly(id))
-}
-
-#[derive(Deserialize, Default)]
-struct ListAgentsQuery {
-    #[serde(default)]
-    include_closed: bool,
-    limit: Option<u32>,
-    after: Option<String>,
 }
 
 async fn list_agents(State(s): State<AppState>, uri: Uri) -> Result<Json<Vec<Agent>>, ApiError> {
@@ -1556,11 +1547,6 @@ async fn close_agent(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct SendMessageBody {
-    text: String,
-}
-
 async fn send_message(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -1577,7 +1563,7 @@ async fn send_message(
 /// sends one. Text of nothing but white space is refused here, before a
 /// message is stored or a turn started.
 fn message_text(body: &Bytes) -> Result<String, ApiError> {
-    let SendMessageBody { text } = json_body(body)?;
+    let SendMessageRequest { text } = json_body(body)?;
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("text must not be empty"));
     }
@@ -1764,18 +1750,6 @@ fn chat_stream(state: ChatStream) -> impl futures::Stream<Item = Result<Bytes, I
     })
 }
 
-#[derive(Deserialize)]
-struct ListMessagesQuery {
-    #[serde(default)]
-    after: u64,
-    #[serde(default = "default_limit")]
-    limit: u32,
-}
-
-fn default_limit() -> u32 {
-    DEFAULT_MESSAGE_LIMIT
-}
-
 async fn list_messages(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -1842,14 +1816,6 @@ async fn create_intent_from_record(
     let made = async move { crate::record_intent::create(&plugins, &store, &intents, req).await };
     let intent = detached(made).await?;
     Ok((StatusCode::CREATED, Json(intent)))
-}
-
-#[derive(Deserialize, Default)]
-struct ListIntentsQuery {
-    state: Option<String>,
-    repo_id: Option<String>,
-    limit: Option<u32>,
-    after: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -1975,17 +1941,12 @@ async fn drop_item(
     review_item(s, &id, &iid, ReviewAction::Drop).await
 }
 
-#[derive(Deserialize)]
-struct EditItemBody {
-    text: String,
-}
-
 async fn edit_item(
     State(s): State<AppState>,
     Path((id, iid)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Json<Intent>, ApiError> {
-    let EditItemBody { text } = json_body(&body)?;
+    let EditItemRequest { text } = json_body(&body)?;
     review_item(s, &id, &iid, ReviewAction::Edit(text)).await
 }
 
@@ -2009,41 +1970,24 @@ async fn resolve_intent(
         .map(Json)
 }
 
-/// The body of "Set an intent's program": the member must be there, a
-/// program's word or `null` (the runtime's default). Serde reads a missing
-/// `Option` member as `None`, which would clear the program.
-#[derive(Deserialize)]
-struct SetProgramBody {
-    #[serde(deserialize_with = "Option::deserialize")]
-    program: Option<AgentProgram>,
-}
-
 async fn set_intent_program(
     State(s): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let SetProgramBody { program } = json_body(&body)?;
+    let SetIntentProgramRequest { program } = json_body(&body)?;
     let svc = s.intents;
     detached(async move { svc.set_program(id, program).await })
         .await
         .map(Json)
 }
 
-/// The body of "Open pull request" and "Create implementation intent": none,
-/// or `{"public_acknowledged": …}`.
-#[derive(Default, Deserialize)]
-struct IdeaActionBody {
-    #[serde(default)]
-    public_acknowledged: bool,
-}
-
 /// An idea action's body: none, or `{}`, is not acknowledged; a body that is
 /// not that JSON is the usual 400.
-fn idea_action_body(body: &Bytes) -> Result<IdeaActionBody, ApiError> {
+fn idea_action_body(body: &Bytes) -> Result<IdeaActionRequest, ApiError> {
     if body.is_empty() {
-        Ok(IdeaActionBody::default())
+        Ok(IdeaActionRequest::default())
     } else {
         json_body(body)
     }
@@ -2058,7 +2002,7 @@ async fn open_pull_request(
     body: Bytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let IdeaActionBody {
+    let IdeaActionRequest {
         public_acknowledged,
     } = idea_action_body(&body)?;
     let svc = s.feedback;
@@ -2076,7 +2020,7 @@ async fn create_implementation_intent(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Intent>), ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let IdeaActionBody {
+    let IdeaActionRequest {
         public_acknowledged,
     } = idea_action_body(&body)?;
     let svc = s.feedback;
@@ -2194,11 +2138,6 @@ async fn retry_feedback(
 
 // ------------------------------------------------------------- websocket
 
-#[derive(Deserialize)]
-struct EventsQuery {
-    since: Option<u64>,
-}
-
 async fn events(
     State(s): State<AppState>,
     uri: Uri,
@@ -2227,7 +2166,9 @@ async fn events(
         ),
     })?;
     let clients = s.ws_clients;
-    Ok(ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, Liveness::DAEMON)))
+    Ok(ws
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| serve_socket(socket, sub, clients, Liveness::DAEMON)))
 }
 
 /// How often the daemon pings each events socket.

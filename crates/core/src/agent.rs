@@ -253,6 +253,10 @@ pub struct RepoMatchQuery {
 pub struct ListAgentsQuery {
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// Default limit for `GET /v1/agents/{id}/messages`.
