@@ -11,14 +11,16 @@ use smithagents_core::daemon::{DaemonInfo, DaemonVersion, LISTEN_IN_USE};
 use smithagents_core::text;
 
 use super::bundle::{write_tar, Bundle};
-use super::check::{parse_check, read_lock, CheckReport};
+use super::check::{parse_check_framed, read_lock, CheckReport};
 use super::config::RemoteConfig;
 use super::connect::Connector;
 use super::error::RemoteError;
-use super::machine::{parse_machine, parse_own_connection, parse_tools, MachineCheck};
+use super::machine::{
+    parse_machine_framed, parse_own_connection_framed, parse_tools_framed, MachineCheck,
+};
 use super::scripts::{
-    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
-    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    copy_unpack_command, extract_framed, new_nonce, ACTIVATE_SCRIPT, CHECK_SCRIPT, LOG_SCRIPT,
+    MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 
@@ -238,6 +240,16 @@ impl SshRemote {
     }
 }
 
+fn nonce_word(nonce: &str) -> ShellWord {
+    ShellWord::new(nonce).expect("hex nonce is a shell word")
+}
+
+fn extract_frame_str(stdout: &str, nonce: &str) -> Result<String, RemoteError> {
+    extract_framed(stdout, nonce)
+        .map(|lines| lines.join("\n"))
+        .map_err(|e| RemoteError::BadAnswer(e.to_owned()))
+}
+
 impl Remote for SshRemote {
     fn config(&self) -> &RemoteConfig {
         &self.config
@@ -246,9 +258,13 @@ impl Remote for SshRemote {
     /// [`CHECK_SCRIPT`] with the home, within 20 s.
     fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
         Box::pin(async move {
+            let nonce = new_nonce();
             let home = ShellWord::from(&self.config.home);
-            let out = self.ssh.run(&CHECK_SCRIPT, &[home], CHECK_LIMIT).await?;
-            parse_check(&out.stdout)
+            let out = self
+                .ssh
+                .run_stdin_script(&CHECK_SCRIPT, &[nonce_word(&nonce), home], CHECK_LIMIT)
+                .await?;
+            parse_check_framed(&out.stdout, &nonce)
         })
     }
 
@@ -258,11 +274,18 @@ impl Remote for SshRemote {
     /// end: DidNotStart.
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         Box::pin(async move {
+            let nonce = new_nonce();
+            let [home, listen] = self.start_args();
             let out = self
                 .ssh
-                .run(&START_SCRIPT, &self.start_args(), START_LIMIT)
+                .run_stdin_script(
+                    &START_SCRIPT,
+                    &[nonce_word(&nonce), home, listen],
+                    START_LIMIT,
+                )
                 .await?;
-            parse_start(&out.stdout, self.config.https.map(|https| https.port))
+            let framed = extract_frame_str(&out.stdout, &nonce)?;
+            parse_start(&framed, self.config.https.map(|https| https.port))
         })
     }
 
@@ -274,24 +297,9 @@ impl Remote for SshRemote {
         Box::pin(self.ssh.forward(remote_port))
     }
 
-    /// [`COPY_SCRIPT`] with the home, `expected`'s line, how many entries
-    /// the bundle's tar stream holds and the mount table ([`MOUNT_TABLE`]),
-    /// that stream as its standard input
-    /// ([`write_tar`]), compressed, each 64 KiB that `ssh` takes told to
-    /// `progress`. `copied=1` is Ok; `got=` is WrongBundle (the bundle's
-    /// folder, the line cleaned, None when it is empty); `failed=` is
-    /// CopyFailed with its line cleaned (`the copy was cut short` when what
-    /// was unpacked is not every entry); `not_ours=` is CopyFailed with the
-    /// line of [`not_ours`] (a `bin`, `bin.old`, `bin.part` or `bin.new`
-    /// there that is not SmithAgents' own: nothing was made, removed or
-    /// unpacked). A failure of the call is CopyFailed
-    /// too: `ssh`'s last line, `no answer in time` when nothing was taken
-    /// for 60 s or no answer came 60 s after the whole bundle was sent (the
-    /// runner does not tell those apart), or the error of what was sent. A
-    /// copy cut so (a stall, a file of the bundle that changed) is the
-    /// other machine's stream ending early: there it leaves a `bin.part` at
-    /// most, never a `bin.new` and never a change to `bin`, and the next
-    /// copy removes it before anything else.
+    /// [`copy_unpack_command`] with nonce, home, `expected`'s line, how many
+    /// entries the bundle's tar stream holds and the mount table ([`MOUNT_TABLE`]),
+    /// that stream as its standard input ([`write_tar`]).
     fn copy<'a>(
         &'a self,
         bundle: &'a Bundle,
@@ -305,7 +313,9 @@ impl Remote for SshRemote {
             // Digits: always a word.
             let entries =
                 ShellWord::new(&bundle.files.len().to_string()).expect("a number is a shell word");
+            let nonce = new_nonce();
             let args = [
+                nonce_word(&nonce),
                 ShellWord::from(&self.config.home),
                 line,
                 entries,
@@ -314,8 +324,8 @@ impl Remote for SshRemote {
             let stream = bundle.clone();
             let out = self
                 .ssh
-                .run_with_input(
-                    &COPY_SCRIPT,
+                .run_with_input_command(
+                    copy_unpack_command(),
                     &args,
                     move |pipe| write_tar(&stream, pipe),
                     progress,
@@ -333,55 +343,63 @@ impl Remote for SshRemote {
                     },
                     other => other,
                 })?;
-            parse_copy(&out.stdout, &bundle.folder, expected)
+            let framed = extract_framed(&out.stdout, &nonce)
+                .map(|lines| lines.join("\n"))
+                .map_err(|e| RemoteError::CopyFailed {
+                    last_line: e.to_owned(),
+                })?;
+            parse_copy(&framed, &bundle.folder, expected)
         })
     }
 
-    /// [`ACTIVATE_SCRIPT`] with the home, the listen address and the mount
-    /// table ([`MOUNT_TABLE`]), within
-    /// [`ACTIVATE_LIMIT`]: `stopped=0` is DidNotStop, `moved=0` CopyFailed,
-    /// and the rest is read as the start's answer ([`parse_start`]).
+    /// [`ACTIVATE_SCRIPT`] with nonce, home, listen address, and mount table
+    /// ([`MOUNT_TABLE`]), within [`ACTIVATE_LIMIT`].
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         Box::pin(async move {
+            let nonce = new_nonce();
+            let [home, listen, table] = self.activate_args();
             let out = self
                 .ssh
-                .run(&ACTIVATE_SCRIPT, &self.activate_args(), ACTIVATE_LIMIT)
+                .run_stdin_script(
+                    &ACTIVATE_SCRIPT,
+                    &[nonce_word(&nonce), home, listen, table],
+                    ACTIVATE_LIMIT,
+                )
                 .await?;
-            parse_activate(&out.stdout, self.config.https.map(|https| https.port))
+            let framed = extract_frame_str(&out.stdout, &nonce)?;
+            parse_activate(&framed, self.config.https.map(|https| https.port))
         })
     }
 
-    /// [`STOP_SCRIPT`] with the home, within [`STOP_LIMIT`]: `stopped=0` is
-    /// DidNotStop.
+    /// [`STOP_SCRIPT`] with nonce and home, within [`STOP_LIMIT`].
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
         Box::pin(async move {
+            let nonce = new_nonce();
             let home = ShellWord::from(&self.config.home);
-            let out = self.ssh.run(&STOP_SCRIPT, &[home], STOP_LIMIT).await?;
-            parse_stop(&out.stdout)
+            let out = self
+                .ssh
+                .run_stdin_script(&STOP_SCRIPT, &[nonce_word(&nonce), home], STOP_LIMIT)
+                .await?;
+            let framed = extract_frame_str(&out.stdout, &nonce)?;
+            parse_stop(&framed)
         })
     }
 
-    /// [`LOG_SCRIPT`] with the home, within [`LOG_LIMIT`]. What it answers
-    /// is the other machine's text: kept as [`DaemonLog`] says, never logged.
+    /// [`LOG_SCRIPT`] with nonce and home, within [`LOG_LIMIT`].
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
         Box::pin(async move {
+            let nonce = new_nonce();
             let home = ShellWord::from(&self.config.home);
-            let out = self.ssh.run(&LOG_SCRIPT, &[home], LOG_LIMIT).await?;
-            parse_log(&out.stdout)
+            let out = self
+                .ssh
+                .run_stdin_script(&LOG_SCRIPT, &[nonce_word(&nonce), home], LOG_LIMIT)
+                .await?;
+            let framed = extract_frame_str(&out.stdout, &nonce)?;
+            parse_log(&framed)
         })
     }
 
-    /// [`MACHINE_SCRIPT`] with the home, the HTTPS port (empty for none) and
-    /// the mount table ([`MOUNT_TABLE`]),
-    /// within [`MACHINE_LIMIT`]: its failure, or an answer that does not
-    /// read ([`parse_machine`]), is the check's, and nothing more is run.
-    /// Then [`TOOLS_SCRIPT`] with the two [`FINDER_FIXED_DIRS`] within
-    /// [`TOOLS_LIMIT`], and
-    /// [`OWN_CONNECTION_SCRIPT`] on a connection of its own within
-    /// [`OWN_CONNECTION_LIMIT`], each keeping its own failure. What the
-    /// machine answered is the other machine's text: kept as
-    /// [`MachineCheck`] says, never logged. `connected` is called once the
-    /// first call's answer was read, before the two others.
+    /// [`MACHINE_SCRIPT`], [`TOOLS_SCRIPT`], and [`OWN_CONNECTION_SCRIPT`].
     fn check_machine<'a>(
         &'a self,
         connected: &'a (dyn Fn() + Send + Sync),
@@ -391,23 +409,44 @@ impl Remote for SshRemote {
                 .config
                 .https
                 .map_or_else(ShellWord::default, |https| ShellWord::from(https.port));
-            let args = [ShellWord::from(&self.config.home), port, mount_table()];
-            let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
-            let (check, machine) = parse_machine(&out.stdout)?;
+            let m_nonce = new_nonce();
+            let m_args = [
+                nonce_word(&m_nonce),
+                ShellWord::from(&self.config.home),
+                port,
+                mount_table(),
+            ];
+            let out = self
+                .ssh
+                .run_stdin_script(&MACHINE_SCRIPT, &m_args, MACHINE_LIMIT)
+                .await?;
+            let (check, machine) = parse_machine_framed(&out.stdout, &m_nonce)?;
             connected();
             // Absolute paths of plain characters: always words.
             let fixed = FINDER_FIXED_DIRS
                 .map(|dir| ShellWord::new(dir).expect("a fixed folder is a shell word"));
+            let t_nonce = new_nonce();
+            let t_args = [
+                nonce_word(&t_nonce),
+                fixed[0].clone(),
+                fixed[1].clone(),
+                ShellWord::from(&self.config.home),
+            ];
             let tools = self
                 .ssh
-                .run(&TOOLS_SCRIPT, &fixed, TOOLS_LIMIT)
+                .run_stdin_script(&TOOLS_SCRIPT, &t_args, TOOLS_LIMIT)
                 .await
-                .and_then(|out| parse_tools(&out.stdout));
+                .and_then(|out| parse_tools_framed(&out.stdout, &t_nonce));
+            let o_nonce = new_nonce();
             let own_connection = self
                 .ssh
-                .run_on_own_connection(&OWN_CONNECTION_SCRIPT, &[], OWN_CONNECTION_LIMIT)
+                .run_stdin_script_on_own_connection(
+                    &OWN_CONNECTION_SCRIPT,
+                    &[nonce_word(&o_nonce)],
+                    OWN_CONNECTION_LIMIT,
+                )
                 .await
-                .and_then(|out| parse_own_connection(&out.stdout));
+                .and_then(|out| parse_own_connection_framed(&out.stdout, &o_nonce));
             Ok(MachineCheck {
                 check,
                 machine,
@@ -453,7 +492,103 @@ fn relay_started(started: std::io::Result<Connector>) -> Result<Connector, Remot
 /// is CopyFailed and the first `got=` WrongBundle, each line cleaned as
 /// `ssh`'s last line is (`got` None when nothing is left of it), and the
 /// first `not_ours=` is CopyFailed with the line of [`not_ours`].
+#[derive(serde::Deserialize)]
+struct VerifyCopyJson {
+    copied: bool,
+    #[serde(default)]
+    failed: Option<String>,
+    #[serde(default)]
+    got: Option<String>,
+    #[serde(default)]
+    not_ours: Option<String>,
+    #[serde(default)]
+    operation_in_progress: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct ActivateJson {
+    #[serde(default)]
+    stopped: Option<bool>,
+    #[serde(default)]
+    moved: Option<bool>,
+    #[serde(default)]
+    not_ours: Option<String>,
+    #[serde(default)]
+    failed: Option<String>,
+    #[serde(default)]
+    started: Option<bool>,
+    #[serde(default)]
+    lock: Option<DaemonInfo>,
+    #[serde(default)]
+    exit: Option<Option<i32>>,
+    #[serde(default)]
+    log: Option<Vec<String>>,
+    #[serde(default)]
+    operation_in_progress: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct StopJson {
+    #[serde(default)]
+    stopped: Option<bool>,
+    #[serde(default)]
+    operation_in_progress: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct LogJson {
+    bytes: u64,
+    lines: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct StartJson {
+    #[serde(default)]
+    started: Option<bool>,
+    #[serde(default)]
+    lock: Option<DaemonInfo>,
+    #[serde(default)]
+    exit: Option<Option<i32>>,
+    #[serde(default)]
+    log: Option<Vec<String>>,
+    #[serde(default)]
+    operation_in_progress: Option<bool>,
+}
+
 pub fn parse_copy(stdout: &str, folder: &Path, needed: &DaemonVersion) -> Result<(), RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: VerifyCopyJson = serde_json::from_str(trimmed)
+            .map_err(|_| RemoteError::BadAnswer("the copy printed invalid JSON".to_owned()))?;
+        if resp.operation_in_progress == Some(true) {
+            return Err(RemoteError::OperationInProgress);
+        }
+        if resp.copied {
+            return Ok(());
+        }
+        if let Some(not_ours_folder) = resp.not_ours {
+            return Err(not_ours(&not_ours_folder));
+        }
+        if let Some(failed) = resp.failed {
+            return Err(RemoteError::CopyFailed {
+                last_line: clean(&failed),
+            });
+        }
+        if let Some(got) = resp.got {
+            let got = clean(&got);
+            return Err(RemoteError::WrongBundle {
+                folder: folder.to_path_buf(),
+                got: (!got.is_empty()).then_some(got),
+                needed: needed.clone(),
+            });
+        }
+        return Err(RemoteError::BadAnswer(
+            "the copy printed neither failed, not_ours nor got".to_owned(),
+        ));
+    }
+    if stdout.lines().any(|line| line == "operation_in_progress=1") {
+        return Err(RemoteError::OperationInProgress);
+    }
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("copied="));
@@ -488,16 +623,45 @@ pub fn parse_copy(stdout: &str, folder: &Path, needed: &DaemonVersion) -> Result
     }
 }
 
-/// What [`ACTIVATE_SCRIPT`] printed, after any login script's noise: from
-/// its first `stopped=` or `moved=` on. `stopped=0` is DidNotStop;
-/// `moved=0` is CopyFailed with the first `failed=` after it, cleaned (the
-/// daemon of `bin` was started again all the same), or with the line of
-/// [`not_ours`] for a `not_ours=`: with no `stopped=` before it nothing
-/// was stopped, and after `stopped=1` (a folder asked again just before
-/// its removal or move) the old daemon was started again, as for
-/// `failed=`; after `moved=1`, the rest is the start's answer
-/// ([`parse_start`]).
 pub fn parse_activate(stdout: &str, https_port: Option<u16>) -> Result<DaemonInfo, RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: ActivateJson = serde_json::from_str(trimmed).map_err(|_| {
+            RemoteError::BadAnswer("the activation printed invalid JSON".to_owned())
+        })?;
+        if resp.operation_in_progress == Some(true) {
+            return Err(RemoteError::OperationInProgress);
+        }
+        if resp.stopped == Some(false) {
+            return Err(RemoteError::DidNotStop);
+        }
+        if let Some(not_ours_folder) = resp.not_ours {
+            return Err(not_ours(&not_ours_folder));
+        }
+        if resp.moved == Some(false) {
+            return Err(RemoteError::CopyFailed {
+                last_line: resp.failed.map_or_else(String::new, |f| clean(&f)),
+            });
+        }
+        if resp.moved == Some(true) {
+            return parse_start_json_fields(
+                resp.started,
+                resp.lock,
+                resp.exit,
+                resp.log,
+                https_port,
+            );
+        }
+        return Err(RemoteError::BadAnswer(
+            "the activation printed neither moved=1 nor moved=0".to_owned(),
+        ));
+    }
+    if let Some(err) = stdout.lines().find_map(|line| line.strip_prefix("error=")) {
+        return Err(RemoteError::BadAnswer(err.to_owned()));
+    }
+    if stdout.lines().any(|line| line == "operation_in_progress=1") {
+        return Err(RemoteError::OperationInProgress);
+    }
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("stopped=") && !line.starts_with("moved="));
@@ -558,6 +722,27 @@ fn not_ours(folder: &str) -> RemoteError {
 /// What [`STOP_SCRIPT`] printed, after any login script's noise:
 /// `stopped=1` is Ok, `stopped=0` DidNotStop.
 pub fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: StopJson = serde_json::from_str(trimmed)
+            .map_err(|_| RemoteError::BadAnswer("the stop printed invalid JSON".to_owned()))?;
+        if resp.operation_in_progress == Some(true) {
+            return Err(RemoteError::OperationInProgress);
+        }
+        return match resp.stopped {
+            Some(true) => Ok(()),
+            Some(false) => Err(RemoteError::DidNotStop),
+            None => Err(RemoteError::BadAnswer(
+                "the stop printed neither stopped=1 nor stopped=0".to_owned(),
+            )),
+        };
+    }
+    if let Some(err) = stdout.lines().find_map(|line| line.strip_prefix("error=")) {
+        return Err(RemoteError::BadAnswer(err.to_owned()));
+    }
+    if stdout.lines().any(|line| line == "operation_in_progress=1") {
+        return Err(RemoteError::OperationInProgress);
+    }
     match stdout.lines().find(|line| line.starts_with("stopped=")) {
         Some("stopped=1") => Ok(()),
         Some("stopped=0") => Err(RemoteError::DidNotStop),
@@ -567,10 +752,31 @@ pub fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
     }
 }
 
-/// What [`LOG_SCRIPT`] printed, after any login script's noise: the size
-/// from `log_bytes=` (digits only, else None), then, after `log_begin=1`,
-/// the lines as [`DaemonLog`] keeps them.
+/// What [`LOG_SCRIPT`] printed, after any login script's noise: either JSON
+/// from `smithagentsd log` or `log_bytes=` / `log_begin=1`.
 pub fn parse_log(stdout: &str) -> Result<DaemonLog, RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: LogJson = serde_json::from_str(trimmed).map_err(|_| {
+            RemoteError::BadAnswer("the log's read printed invalid JSON".to_owned())
+        })?;
+        let mut shown: Vec<String> = resp
+            .lines
+            .iter()
+            .map(|line| text::line(&hide_hex_runs(line), SHOWN_LOG_CHARS))
+            .filter(|line| !line.is_empty())
+            .collect();
+        shown.drain(..shown.len().saturating_sub(SHOWN_LOG_LINES));
+        return Ok(DaemonLog {
+            lines: shown,
+            bytes: Some(resp.bytes),
+        });
+    }
+    if let Some(first_line) = stdout.lines().find(|line| !line.is_empty()) {
+        if let Some(err) = first_line.strip_prefix("error=") {
+            return Err(RemoteError::BadAnswer(err.to_owned()));
+        }
+    }
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("log_bytes="));
@@ -632,7 +838,58 @@ fn push_run(out: &mut String, run: &mut String) {
 /// hides it ([`parse_log`]), then cleaned and bounded as `ssh`'s last line
 /// is, blank ones dropped, the last [`LOG_LINES`] kept. `https_port` is the port the
 /// daemon was given with `--listen`, if any.
+fn parse_start_json_fields(
+    started: Option<bool>,
+    lock: Option<DaemonInfo>,
+    exit: Option<Option<i32>>,
+    log: Option<Vec<String>>,
+    https_port: Option<u16>,
+) -> Result<DaemonInfo, RemoteError> {
+    match started {
+        Some(true) => lock.ok_or_else(|| {
+            RemoteError::BadAnswer("a running daemon came without its lockfile".to_owned())
+        }),
+        Some(false) => {
+            let exit = exit.flatten();
+            let mut sanitized: Vec<String> = log
+                .unwrap_or_default()
+                .into_iter()
+                .map(|line| clean(&hide_hex_runs(&line)))
+                .filter(|line| !line.is_empty())
+                .collect();
+            sanitized.drain(..sanitized.len().saturating_sub(LOG_LINES));
+            match (exit, https_port) {
+                (Some(4), Some(port)) if sanitized.last().is_some_and(|line| in_use(line)) => {
+                    Err(RemoteError::PortInUse { port })
+                }
+                _ => Err(RemoteError::DidNotStart {
+                    exit,
+                    log: sanitized,
+                }),
+            }
+        }
+        None => Err(RemoteError::BadAnswer(
+            "the start printed neither started=1 nor started=0".to_owned(),
+        )),
+    }
+}
+
 pub fn parse_start(stdout: &str, https_port: Option<u16>) -> Result<DaemonInfo, RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: StartJson = serde_json::from_str(trimmed)
+            .map_err(|_| RemoteError::BadAnswer("the start printed invalid JSON".to_owned()))?;
+        if resp.operation_in_progress == Some(true) {
+            return Err(RemoteError::OperationInProgress);
+        }
+        return parse_start_json_fields(resp.started, resp.lock, resp.exit, resp.log, https_port);
+    }
+    if let Some(err) = stdout.lines().find_map(|line| line.strip_prefix("error=")) {
+        return Err(RemoteError::BadAnswer(err.to_owned()));
+    }
+    if stdout.lines().any(|line| line == "operation_in_progress=1") {
+        return Err(RemoteError::OperationInProgress);
+    }
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("started="));

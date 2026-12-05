@@ -292,6 +292,30 @@ impl Tools {
 /// `bin_daemon`, `bin_others` and the `bin_other` lines are read
 /// ([`BinOthers`]). `mounts=unknown` alone makes `mounts_known` false: any
 /// other value, or no such line (an older script's), reads as known.
+#[derive(serde::Deserialize)]
+struct ToolEntryJson {
+    name: String,
+    path: String,
+    #[serde(default)]
+    version_line: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolsResponseJson {
+    tools: Vec<ToolEntryJson>,
+}
+
+/// Extract sentinel-framed output of `machine.sh` and parse it.
+pub fn parse_machine_framed(
+    stdout: &str,
+    nonce: &str,
+) -> Result<(CheckReport, Machine), RemoteError> {
+    let framed = super::scripts::extract_framed(stdout, nonce)
+        .map_err(|_| RemoteError::NoCheck)?
+        .join("\n");
+    parse_machine(&framed)
+}
+
 pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError> {
     let check = parse_check(stdout)?;
     let keys = Keys::after(stdout, MACHINE_MARKER).ok_or_else(|| {
@@ -359,13 +383,41 @@ fn bin_others(keys: &Keys) -> Option<BinOthers> {
     })
 }
 
-/// What [`super::TOOLS_SCRIPT`] printed: the lines after the last
-/// `smithagents_tools=1` (a login script's noise before it cannot stand in
-/// for them), without which it is BadAnswer. Each tool's `<command>=` line
-/// must be there, else BadAnswer; an empty path is a tool not found. A
-/// tool's path is `text::line`'d to 1024 characters and its version line
-/// to 200, None when nothing is left of it.
+/// Extract sentinel-framed output of `tools_bootstrap.sh` / `smithagentsd tools` and parse it.
+pub fn parse_tools_framed(stdout: &str, nonce: &str) -> Result<Tools, RemoteError> {
+    let framed = super::scripts::extract_framed(stdout, nonce)
+        .map_err(|e| RemoteError::BadAnswer(e.to_owned()))?
+        .join("\n");
+    parse_tools(&framed)
+}
+
+/// What [`super::TOOLS_SCRIPT`] printed: either JSON from `smithagentsd tools`
+/// or the legacy `key=value` lines after the last `smithagents_tools=1`.
 pub fn parse_tools(stdout: &str) -> Result<Tools, RemoteError> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{') {
+        let resp: ToolsResponseJson = serde_json::from_str(trimmed).map_err(|_| {
+            RemoteError::BadAnswer("the tools' check printed invalid JSON".to_owned())
+        })?;
+        let mut tools = Tools::default();
+        for tool in Tool::ALL {
+            let cmd = tool.command();
+            let entry = resp.tools.iter().find(|e| e.name == cmd).ok_or_else(|| {
+                RemoteError::BadAnswer(format!("the tools' check printed no {cmd}"))
+            })?;
+            let path = text::line(&entry.path, PATH_CHARS);
+            if path.is_empty() {
+                continue;
+            }
+            let version_line = entry
+                .version_line
+                .as_deref()
+                .map(|line| text::line(line, VERSION_CHARS))
+                .filter(|line| !line.is_empty());
+            tools = tools.with(tool, ToolFound { path, version_line });
+        }
+        return Ok(tools);
+    }
     let keys = Keys::after(stdout, TOOLS_MARKER).ok_or_else(|| {
         RemoteError::BadAnswer(format!("the tools' check printed no {TOOLS_MARKER}"))
     })?;
@@ -386,6 +438,14 @@ pub fn parse_tools(stdout: &str) -> Result<Tools, RemoteError> {
         tools = tools.with(tool, ToolFound { path, version_line });
     }
     Ok(tools)
+}
+
+/// Extract sentinel-framed output of `own_connection.sh` and verify it.
+pub fn parse_own_connection_framed(stdout: &str, nonce: &str) -> Result<(), RemoteError> {
+    let framed = super::scripts::extract_framed(stdout, nonce)
+        .map_err(|e| RemoteError::BadAnswer(e.to_owned()))?
+        .join("\n");
+    parse_own_connection(&framed)
 }
 
 /// What [`super::OWN_CONNECTION_SCRIPT`] printed: Ok when its line came

@@ -311,7 +311,9 @@ impl Connector {
         if let Some(relay) = self.relay.take() {
             relay.shutdown(drain).await;
         }
-        self.forward = None;
+        if let Some(forward) = self.forward.take() {
+            forward.close().await;
+        }
         self.known = None;
     }
 
@@ -613,7 +615,9 @@ impl Connector {
                     );
                 }
                 // The relay no longer carries to the forward before.
-                self.forward = None;
+                if let Some(forward) = self.forward.take() {
+                    forward.close().await;
+                }
                 Ok(PathInUse::Https { host, port })
             }
             Err(e) => {
@@ -640,7 +644,9 @@ impl Connector {
             relay.set_token(Some(info.token.clone()));
             relay.set_upstream(Some(Upstream::Plain { socket }));
         }
-        drop(before);
+        if let Some(before) = before {
+            before.close().await;
+        }
         tracing::debug!(
             port = info.port,
             reason = reason.logged(),

@@ -45,71 +45,94 @@ pub struct CheckReport {
     pub running: Option<DaemonInfo>,
 }
 
-/// The keys of the check, each its first value. The script prints each one
-/// once, before anything a value of its could carry onto a line of its own
-/// (a lockfile of more than one line, say): what it printed itself wins.
-#[derive(Default)]
-struct Keys<'a> {
-    os: Option<&'a str>,
-    arch: Option<&'a str>,
-    user_home: Option<&'a str>,
-    home: Option<&'a str>,
-    daemon: Option<&'a str>,
-    running: Option<&'a str>,
-    lock: Option<&'a str>,
-}
-
 /// Lines before `smithagents_check=1` are ignored; without it, NoCheck. Unknown keys are
 /// ignored. A `lock=` that is not a lockfile is BadAnswer.
 ///
+#[derive(serde::Deserialize)]
+struct StatusJson {
+    running: bool,
+    #[serde(default)]
+    lock: Option<DaemonInfo>,
+}
+
+/// Extract a sentinel-framed check report and parse it.
+pub fn parse_check_framed(stdout: &str, nonce: &str) -> Result<CheckReport, RemoteError> {
+    let framed = super::scripts::extract_framed(stdout, nonce)
+        .map_err(|_| RemoteError::NoCheck)?
+        .join("\n");
+    parse_check(&framed)
+}
+
 /// A key given twice keeps its first value (see `Keys`). The homes are kept
 /// as text, a quote or a control character included: nothing of a report
 /// is passed back to a script here. An `os` or `arch` this app does not
 /// know is kept in lower case. A check that ran prints `os`, `arch`,
-/// `home`, `daemon` and `running`; one that leaves any out, or prints an
-/// empty home, is BadAnswer.
+/// `home`, `daemon` and `running` (or `status_json`); one that leaves any out,
+/// or prints an empty home, is BadAnswer.
 pub fn parse_check(stdout: &str) -> Result<CheckReport, RemoteError> {
+    if let Some(err) = stdout.lines().find_map(|line| line.strip_prefix("error=")) {
+        return Err(RemoteError::BadAnswer(err.to_owned()));
+    }
     let mut lines = stdout.lines();
     if !lines.by_ref().any(|line| line == MARKER) {
         return Err(RemoteError::NoCheck);
     }
-    let mut keys = Keys::default();
+    let mut os = None;
+    let mut arch = None;
+    let mut user_home = None;
+    let mut home = None;
+    let mut daemon = None;
+    let mut running = None;
+    let mut lock = None;
+    let mut status_json = None;
     for line in lines {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let slot = match key {
-            "os" => &mut keys.os,
-            "arch" => &mut keys.arch,
-            "user_home" => &mut keys.user_home,
-            "home" => &mut keys.home,
-            "daemon" => &mut keys.daemon,
-            "running" => &mut keys.running,
-            "lock" => &mut keys.lock,
+            "os" => &mut os,
+            "arch" => &mut arch,
+            "user_home" => &mut user_home,
+            "home" => &mut home,
+            "daemon" => &mut daemon,
+            "running" => &mut running,
+            "lock" => &mut lock,
+            "status_json" => &mut status_json,
             _ => continue,
         };
         slot.get_or_insert(value);
     }
     let missing = |key: &str| RemoteError::BadAnswer(format!("the check printed no {key}"));
-    let home = keys.home.filter(|home| !home.is_empty());
-    let report = CheckReport {
-        os: rust_os(keys.os.ok_or_else(|| missing("os"))?),
-        arch: rust_arch(keys.arch.ok_or_else(|| missing("arch"))?),
-        user_home: keys
-            .user_home
-            .filter(|home| !home.is_empty())
-            .map(str::to_owned),
-        home: home.ok_or_else(|| missing("home"))?.to_owned(),
-        daemon: daemon_found(keys.daemon.ok_or_else(|| missing("daemon"))?),
-        running: match keys.running.ok_or_else(|| missing("running"))? {
+    let home = home.filter(|home| !home.is_empty());
+    let running_info = if let Some(raw_json) = status_json {
+        let parsed: StatusJson = serde_json::from_str(raw_json).map_err(|_| {
+            RemoteError::BadAnswer("the check's status_json is not valid JSON".to_owned())
+        })?;
+        if parsed.running {
+            Some(parsed.lock.ok_or_else(|| {
+                RemoteError::BadAnswer("a running daemon came without its lockfile".to_owned())
+            })?)
+        } else {
+            None
+        }
+    } else {
+        match running.ok_or_else(|| missing("running"))? {
             "0" => None,
-            "1" => Some(read_lock(keys.lock)?),
+            "1" => Some(read_lock(lock)?),
             _ => {
                 return Err(RemoteError::BadAnswer(
                     "the check's running is neither 0 nor 1".to_owned(),
                 ))
             }
-        },
+        }
+    };
+    let report = CheckReport {
+        os: rust_os(os.ok_or_else(|| missing("os"))?),
+        arch: rust_arch(arch.ok_or_else(|| missing("arch"))?),
+        user_home: user_home.filter(|home| !home.is_empty()).map(str::to_owned),
+        home: home.ok_or_else(|| missing("home"))?.to_owned(),
+        daemon: daemon_found(daemon.ok_or_else(|| missing("daemon"))?),
+        running: running_info,
     };
     Ok(report)
 }

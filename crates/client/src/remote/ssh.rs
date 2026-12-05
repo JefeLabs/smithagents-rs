@@ -44,38 +44,17 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use smithagents_core::text;
+use smithagents_ssh_options::{
+    FORWARD_OPTIONS, INPUT_OPTIONS, OPTIONS, OWN_CONNECTION_OPTIONS, RUN_OPTIONS,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 use super::config::{
     parse_address, unquotable, Destination, InvalidRemote, RemoteConfig, RemoteHome,
 };
-use super::error::RemoteError;
+use super::error::{classify_ssh_line, RemoteError, SshFailureKind};
 
-/// The options of every call but `ssh -G`, before `-p`.
-const OPTIONS: [&str; 9] = [
-    "-T",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-];
-/// What a command adds to [`OPTIONS`]: none of the forwardings the owner's
-/// configuration names for that host is set up (each call would bind the
-/// owner's `LocalForward` ports for a moment, and fail while the owner's own
-/// session holds one).
-const RUN_OPTIONS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
-/// What a command with a standard input of its own adds to [`RUN_OPTIONS`]:
-/// what it sends is compressed on the way.
-const INPUT_OPTIONS: [&str; 2] = ["-o", "Compression=yes"];
-/// What a command on a connection of its own adds to [`RUN_OPTIONS`]: it
-/// signs in as the port-forward does, never on the owner's shared
-/// connection (a ControlMaster's).
-const OWN_CONNECTION_OPTIONS: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 /// The chunks a standard input is handed to `ssh` in.
 const INPUT_CHUNK: usize = 64 * 1024;
 /// How many chunks of a standard input wait for `ssh` at most.
@@ -89,9 +68,8 @@ const STDERR_TAIL: usize = 4096;
 /// The most characters of the last line kept.
 const LAST_LINE_CHARS: usize = 256;
 /// How long the output is still read once `ssh` exited, for what it printed
-/// last: a process it left behind (a ControlPersist master, say) can hold
-/// its pipes open.
-const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
+/// last: a process it left behind can hold its pipes open.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(200);
 /// How long a killed call is waited for, so it is not left unreaped; past
 /// that tokio reaps it once it ends.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -186,14 +164,25 @@ impl Script {
     }
 }
 
-/// `sh -c '<script>' smithagents <args, each quoted>`.
-pub(super) fn remote_command(script: &Script, args: &[ShellWord]) -> String {
-    let mut command = format!("sh -c {} smithagents", in_quotes(script.0));
+/// `sh -s -- <args, each quoted>`.
+pub(super) fn stdin_command(args: &[ShellWord]) -> String {
+    let mut command = String::from("sh -s --");
     for arg in args {
         command.push(' ');
         command.push_str(&in_quotes(&arg.0));
     }
     command
+}
+
+/// `sh -c '<raw_script>' smithagents <args, each quoted>`.
+fn raw_command(raw_script: &str, args: &[ShellWord]) -> Result<String, InvalidRemote> {
+    let script = ShellWord::new(raw_script)?;
+    let mut command = format!("sh -c {} smithagents", in_quotes(&script.0));
+    for arg in args {
+        command.push(' ');
+        command.push_str(&in_quotes(&arg.0));
+    }
+    Ok(command)
 }
 
 /// Runs `ssh` to one destination.
@@ -237,11 +226,28 @@ pub enum Route {
     },
 }
 
-/// A port-forward held open; dropping it ends it (the `ssh` it started is
-/// killed, then its socket and folder are removed).
+trait ForwardCleanup: Send + Sync {
+    fn cleanup(self: Box<Self>);
+    fn cleanup_in_background(self: Box<Self>);
+}
+
+struct AnyForwardGuard(Option<Box<dyn Send + Sync>>);
+
+impl ForwardCleanup for AnyForwardGuard {
+    fn cleanup(mut self: Box<Self>) {
+        drop(self.0.take());
+    }
+
+    fn cleanup_in_background(mut self: Box<Self>) {
+        drop(self.0.take());
+    }
+}
+
+/// A port-forward held open; calling [`Forward::close`] awaits cleanup of the
+/// `ssh` process and socket directory, and dropping it cleans up in the background.
 pub struct Forward {
     socket: PathBuf,
-    _guard: Box<dyn Send + Sync>,
+    guard: Option<Box<dyn ForwardCleanup>>,
 }
 
 impl Forward {
@@ -250,13 +256,36 @@ impl Forward {
     pub fn new(socket: PathBuf, guard: impl Send + Sync + 'static) -> Self {
         Self {
             socket,
-            _guard: Box::new(guard),
+            guard: Some(Box::new(AnyForwardGuard(Some(Box::new(guard))))),
+        }
+    }
+
+    fn from_cleanup(socket: PathBuf, cleanup: impl ForwardCleanup + 'static) -> Self {
+        Self {
+            socket,
+            guard: Some(Box::new(cleanup)),
         }
     }
 
     /// The local end, for [`super::Upstream::Plain`].
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Close the port-forward cleanly, killing `ssh`, reaping it, and removing
+    /// the socket directory before returning.
+    pub async fn close(mut self) {
+        if let Some(guard) = self.guard.take() {
+            let _ = tokio::task::spawn_blocking(move || guard.cleanup()).await;
+        }
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.cleanup_in_background();
+        }
     }
 }
 
@@ -310,11 +339,57 @@ impl Ssh {
         args: &[ShellWord],
         limit: Duration,
     ) -> Result<SshOutput, RemoteError> {
-        let command = remote_command(script, args);
+        let mut command = format!("sh -c {} smithagents", in_quotes(script.0));
+        for arg in args {
+            command.push(' ');
+            command.push_str(&in_quotes(&arg.0));
+        }
         self.call(self.args(&command), limit).await?.output()
     }
 
-    /// As `run`, with `-o ControlMaster=no -o ControlPath=none` before `-p`: never the owner's
+    /// Runs a multi-line script delivered via stdin to `sh -s -- <args quoted>`,
+    /// freeing the script body from single-quote restrictions.
+    pub async fn run_stdin_script(
+        &self,
+        script: &Script,
+        args: &[ShellWord],
+        limit: Duration,
+    ) -> Result<SshOutput, RemoteError> {
+        let command = stdin_command(args);
+        self.call_stdin_script(self.args(&command), script.0.as_bytes(), limit)
+            .await?
+            .output()
+    }
+
+    /// As [`Ssh::run_stdin_script`], forcing an isolated connection (`ControlPath=none`).
+    pub async fn run_stdin_script_on_own_connection(
+        &self,
+        script: &Script,
+        args: &[ShellWord],
+        limit: Duration,
+    ) -> Result<SshOutput, RemoteError> {
+        let command = stdin_command(args);
+        let args = self.command_args(&command, &OWN_CONNECTION_OPTIONS);
+        self.call_stdin_script(args, script.0.as_bytes(), limit)
+            .await?
+            .output()
+    }
+
+    async fn call_stdin_script(
+        &self,
+        args: Vec<OsString>,
+        bytes: &'static [u8],
+        limit: Duration,
+    ) -> Result<Ended, RemoteError> {
+        tokio::time::timeout(
+            limit,
+            self.call_with_input(args, move |w| w.write_all(bytes), &|_| {}, limit, limit),
+        )
+        .await
+        .unwrap_or(Err(RemoteError::SshTimedOut))
+    }
+
+    /// As `run`, with `-o ControlPath=none` before `-p`: never the owner's
     /// shared connection. It opens one connection of its own and closes it, and no socket is
     /// made on this computer for it.
     pub async fn run_on_own_connection(
@@ -323,30 +398,33 @@ impl Ssh {
         args: &[ShellWord],
         limit: Duration,
     ) -> Result<SshOutput, RemoteError> {
-        let command = remote_command(script, args);
+        let mut command = format!("sh -c {} smithagents", in_quotes(script.0));
+        for arg in args {
+            command.push(' ');
+            command.push_str(&in_quotes(&arg.0));
+        }
         let args = self.command_args(&command, &OWN_CONNECTION_OPTIONS);
         self.call(args, limit).await?.output()
     }
 
-    /// Runs `sh -c '<script>' smithagents <args quoted>` as `run` does (its arguments plus
-    /// `-o Compression=yes` before `-p`), with what `input` writes as its standard input. `input`
-    /// runs on a thread of its own, writing into a pipe of at most four 64 KiB chunks; each chunk
-    /// `ssh` takes is told to `progress` with the bytes taken so far. No byte taken for `stall`:
-    /// the call's process group is killed, SshTimedOut. Once `input` returned, standard input is
-    /// closed and the answer gets `finish`: else SshTimedOut, the same error (a caller cannot tell
-    /// the two apart, and says nothing that would). An `input` that fails kills the call:
-    /// BadAnswer("what was sent could not be read: <error>"). `ssh` ending before it took everything
-    /// (a broken pipe) is no error of its own: the call ends as its exit says (255: SshFailed).
-    ///
-    /// The call has no limit of its own besides those two. An `input` that
-    /// fails fails the call, whatever the other machine then answers, and
-    /// the call is killed before its standard input is closed (a dropped
-    /// call too). That kill reaches a command of the fake machine through
-    /// the process group, but over a real `ssh` the other machine sees only
-    /// its stream end where it was cut, and a `tar` there takes a stream cut
-    /// between two entries for a whole one (GNU tar, busybox and bsdtar
-    /// alike): the copy's script counts what it unpacked for that reason.
-    /// Neither `input`'s bytes nor its error are logged.
+    /// Runs `sh -c '<raw_script>' smithagents <args quoted>` with `input` streamed over stdin.
+    pub async fn run_with_input_command(
+        &self,
+        raw_script: &str,
+        args: &[ShellWord],
+        input: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+        progress: &(dyn Fn(u64) + Send + Sync),
+        stall: Duration,
+        finish: Duration,
+    ) -> Result<SshOutput, RemoteError> {
+        let command = raw_command(raw_script, args)
+            .map_err(|e| RemoteError::BadAnswer(format!("invalid remote copy command: {e}")))?;
+        let args = self.command_args(&command, &INPUT_OPTIONS);
+        self.call_with_input(args, input, progress, stall, finish)
+            .await?
+            .output()
+    }
+
     pub async fn run_with_input(
         &self,
         script: &Script,
@@ -356,11 +434,8 @@ impl Ssh {
         stall: Duration,
         finish: Duration,
     ) -> Result<SshOutput, RemoteError> {
-        let command = remote_command(script, args);
-        let args = self.command_args(&command, &INPUT_OPTIONS);
-        self.call_with_input(args, input, progress, stall, finish)
-            .await?
-            .output()
+        self.run_with_input_command(script.0, args, input, progress, stall, finish)
+            .await
     }
 
     /// `ssh -G [-p <port>] -- <destination>` (no connection, 10 s):
@@ -462,8 +537,14 @@ impl Ssh {
     async fn call(&self, args: Vec<OsString>, limit: Duration) -> Result<Ended, RemoteError> {
         let options = options_of(&args);
         let mut child = self.spawn(&args, Stdio::null(), Stdio::piped())?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RemoteError::BadAnswer("ssh stdout was not piped".to_owned()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RemoteError::BadAnswer("ssh stderr was not piped".to_owned()))?;
         let (mut out, mut tail) = (Vec::new(), Tail::default());
         let reading = read_output(stdout, stderr, &mut out, &mut tail);
         let ended = tokio::time::timeout(limit, until_ended(&mut child, reading)).await;
@@ -503,16 +584,21 @@ impl Ssh {
         let mut stdin;
         let mut child = self.spawn(&args, Stdio::piped(), Stdio::piped())?;
         stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let chunks = start_input(input);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RemoteError::BadAnswer("ssh stdout was not piped".to_owned()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RemoteError::BadAnswer("ssh stderr was not piped".to_owned()))?;
+        let (chunks, mut done_rx, writer) = start_input(input);
         let (mut out, mut tail) = (Vec::new(), Tail::default());
         let sent = {
             let reading = read_output(stdout, stderr, &mut out, &mut tail);
             let answer = until_ended(&mut child, reading);
             tokio::pin!(answer);
-            let feeding = feed(&mut stdin, chunks, progress, stall);
-            tokio::pin!(feeding);
+            let mut feeding = Box::pin(feed(&mut stdin, chunks, progress, stall));
             tokio::select! {
                 // What `input` said comes first: one that failed fails the
                 // call, whatever ssh answered meanwhile.
@@ -531,11 +617,27 @@ impl Ssh {
                 ended = &mut answer => Sent::Ended(ended),
             }
         };
-        let failed = match sent {
-            Sent::Ended(Ok(status)) => {
-                drop(stdin);
-                return Ok(Ended::new(&options, status, &out, &tail));
+        if let Sent::Ended(Ok(status)) = sent {
+            drop(stdin);
+            let input_err =
+                match tokio::time::timeout(Duration::from_millis(50), &mut done_rx).await {
+                    Ok(Ok(Err(e))) if e.kind() != io::ErrorKind::BrokenPipe => Some(e),
+                    _ => None,
+                };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = writer.join();
+            })
+            .await;
+            if let Some(e) = input_err {
+                tracing::debug!(?options, "what was sent to ssh could not be read");
+                return Err(RemoteError::BadAnswer(format!(
+                    "what was sent could not be read: {e}"
+                )));
             }
+            return Ok(Ended::new(&options, status, &out, &tail));
+        }
+        let failed = match sent {
+            Sent::Ended(Ok(_)) => unreachable!(),
             Sent::Ended(Err(lost)) => {
                 tracing::debug!(?options, "the output of ssh could not be read");
                 lost.into()
@@ -555,6 +657,9 @@ impl Ssh {
         kill(&mut child);
         drop(stdin);
         reap(&mut child).await;
+        drop(tokio::task::spawn_blocking(move || {
+            let _ = writer.join();
+        }));
         Err(failed)
     }
 }
@@ -594,8 +699,13 @@ enum Chunk {
 /// thread's next write fails, which ends `input`.
 fn start_input(
     input: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
-) -> tokio::sync::mpsc::Receiver<Chunk> {
+) -> (
+    tokio::sync::mpsc::Receiver<Chunk>,
+    tokio::sync::oneshot::Receiver<io::Result<()>>,
+    std::thread::JoinHandle<()>,
+) {
     let (chunks, taken) = tokio::sync::mpsc::channel(INPUT_CHUNKS);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let ends = chunks.clone();
     let started = std::thread::Builder::new()
         .name("ssh input".into())
@@ -605,13 +715,22 @@ fn start_input(
                 chunk: Vec::with_capacity(INPUT_CHUNK),
             };
             let wrote = input(&mut pipe).and_then(|()| pipe.send());
+            let oneshot_result = match &wrote {
+                Ok(()) => Ok(()),
+                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            };
+            let _ = done_tx.send(oneshot_result);
             // A call that stopped listening has decided already.
             let _ = pipe.chunks.blocking_send(Chunk::End(wrote));
         });
-    if let Err(e) = started {
-        let _ = ends.try_send(Chunk::End(Err(e)));
-    }
-    taken
+    let handle = match started {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = ends.try_send(Chunk::End(Err(e)));
+            std::thread::spawn(|| {})
+        }
+    };
+    (taken, done_rx, handle)
 }
 
 /// What `input` writes into: whole chunks for the call.
@@ -831,7 +950,7 @@ impl Ended {
         Self {
             status,
             stdout: String::from_utf8_lossy(out).into_owned(),
-            last_line: tail.last_line(),
+            last_line: tail.failure_line(),
         }
     }
 
@@ -926,6 +1045,25 @@ impl Tail {
             .find(|line| !line.is_empty())
             .unwrap_or_default()
     }
+
+    /// Scans the full 4 KiB tail buffer for any host-key or auth-refusal failure
+    /// line before falling back to the final non-empty line.
+    fn failure_line(&self) -> String {
+        let text = String::from_utf8_lossy(&self.0);
+        let cleaned: Vec<String> = text
+            .lines()
+            .rev()
+            .map(clean)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if let Some(classified) = cleaned
+            .iter()
+            .find(|line| classify_ssh_line(line) != SshFailureKind::Other)
+        {
+            return classified.clone();
+        }
+        cleaned.into_iter().next().unwrap_or_default()
+    }
 }
 
 /// A line another program printed, for a sentence of the app's: a tab
@@ -1006,30 +1144,13 @@ mod socket {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
-    use tokio::net::UnixStream;
     use tokio::task::JoinHandle;
 
     use super::{
-        accepted_by, describe, kill, options_of, read_chunks, reap, this_user, Forward,
-        RemoteError, Running, Ssh, Tail, DRAIN_AFTER_EXIT,
+        classify_ssh_line, describe, kill, options_of, read_chunks, reap, this_user, Forward,
+        ForwardCleanup, RemoteError, Running, Ssh, SshFailureKind, Tail, DRAIN_AFTER_EXIT,
+        FORWARD_OPTIONS,
     };
-
-    /// What a forward adds to the options of every call: no command; an exit
-    /// when the forward cannot be set up; a socket only this user can open,
-    /// whatever the owner's configuration says; and a connection of its own,
-    /// never the owner's shared one (a ControlMaster would hold the forward
-    /// after this handle is gone, and does not apply ExitOnForwardFailure).
-    pub(super) const FORWARD_OPTIONS: [&str; 9] = [
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "StreamLocalBindMask=0177",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-    ];
     /// How long a forward gets until its socket accepts.
     const FORWARD_READY: Duration = Duration::from_secs(15);
     /// How often the forward's socket is tried until then.
@@ -1053,7 +1174,11 @@ mod socket {
         "the port-forward's socket was answered by another user's program";
 
     pub(super) async fn forward(ssh: &Ssh, remote_port: u16) -> Result<Forward, RemoteError> {
-        let dir = SocketDir::new()?;
+        let dir = tokio::task::spawn_blocking(SocketDir::new)
+            .await
+            .map_err(|_| RemoteError::ForwardFailed {
+                last_line: NO_FOLDER.to_owned(),
+            })??;
         let mut args = ssh.options();
         args.extend(FORWARD_OPTIONS.map(OsString::from));
         args.push("-L".into());
@@ -1068,7 +1193,12 @@ mod socket {
         }
 
         let mut child = ssh.spawn(&args, Stdio::null(), Stdio::null())?;
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RemoteError::ForwardFailed {
+                last_line: "ssh stderr was not piped".to_owned(),
+            })?;
         let tail = Arc::new(Mutex::new(Tail::default()));
         let drain = tokio::spawn({
             let tail = Arc::clone(&tail);
@@ -1082,28 +1212,32 @@ mod socket {
             }
         });
         // From here, a dropped call kills ssh and removes the folder.
+        let socket = dir.socket.clone();
         let mut process = ForwardProcess {
-            ssh: child,
+            ssh: Some(child),
             drain,
-            dir,
+            dir: Some(dir),
         };
-        let socket = process.dir.socket.clone();
         let user = this_user();
 
         let ready = tokio::time::timeout(FORWARD_READY, async {
             loop {
-                if let Some(status) = process.ssh.try_wait().map_err(NotReady::Lost)? {
+                let Some(ssh_ref) = process.ssh.as_mut() else {
+                    return Err(NotReady::Lost(io::Error::other("ssh process missing")));
+                };
+                if let Some(status) = ssh_ref.try_wait().map_err(NotReady::Lost)? {
                     return Err(NotReady::Exited(status));
                 }
                 // Only this ssh was given the path, in a folder of this
-                // user's alone; what accepts is checked to be this user's.
+                // user's alone; readiness uses symlink_metadata so zero TCP
+                // connections are opened to the remote during polling.
                 match probe(&socket, user).await {
                     Probe::Accepted => return Ok(()),
                     Probe::Foreign => return Err(NotReady::Foreign),
                     Probe::Nothing => {}
                 }
                 tokio::select! {
-                    status = process.ssh.wait() => {
+                    status = ssh_ref.wait() => {
                         return Err(status.map_or_else(NotReady::Lost, NotReady::Exited));
                     }
                     () = tokio::time::sleep(FORWARD_PROBE) => {}
@@ -1114,15 +1248,19 @@ mod socket {
         let failed = match ready {
             Ok(Ok(())) => {
                 tracing::debug!(?options, "the SSH port-forward is ready");
-                return Ok(Forward::new(socket, process));
+                return Ok(Forward::from_cleanup(socket, process));
             }
             Ok(Err(not_ready)) => not_ready,
             Err(_) => NotReady::TimedOut,
         };
         // One that exited was reaped, and is not signalled again.
-        kill(&mut process.ssh);
-        let last_line = process.last_line(&tail).await;
-        reap(&mut process.ssh).await;
+        if let Some(ssh_ref) = process.ssh.as_mut() {
+            kill(ssh_ref);
+        }
+        let last_line = process.failure_line(&tail).await;
+        if let Some(ssh_ref) = process.ssh.as_mut() {
+            reap(ssh_ref).await;
+        }
         let status = match &failed {
             NotReady::Exited(status) => status.code(),
             NotReady::Lost(_) | NotReady::TimedOut | NotReady::Foreign => None,
@@ -1138,7 +1276,8 @@ mod socket {
                 FORWARD_READY.as_secs()
             ),
         };
-        // `process` goes now: its folder is removed before the caller hears.
+        // Ensure ssh is reaped and the socket directory is removed before returning.
+        let _ = tokio::task::spawn_blocking(move || Box::new(process).cleanup()).await;
         Err(RemoteError::ForwardFailed { last_line })
     }
 
@@ -1163,13 +1302,22 @@ mod socket {
         Nothing,
     }
 
-    /// One try of the forward's `socket`, which a process of `user` must
-    /// accept on. Nothing is written on the connection either way.
+    /// Checks socket metadata without opening any connection during readiness polling.
     pub(super) async fn probe(socket: &Path, user: u32) -> Probe {
-        match UnixStream::connect(socket).await {
-            Ok(stream) if accepted_by(&stream, user) => Probe::Accepted,
-            Ok(_) => Probe::Foreign,
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+        match tokio::fs::symlink_metadata(socket).await {
             Err(_) => Probe::Nothing,
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() || !ft.is_socket() || meta.uid() != user {
+                    return Probe::Foreign;
+                }
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Probe::Nothing;
+                }
+                Probe::Accepted
+            }
         }
     }
 
@@ -1178,33 +1326,91 @@ mod socket {
         tail.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What a forward holds. Dropping it stops reading ssh's stderr, then
-    /// (its fields drop in the order they are declared) kills ssh with its
-    /// process group, then removes the socket and its folder: a killed ssh
-    /// never removes its socket.
+    /// What a forward holds. [`Forward::close`] shuts down synchronously in
+    /// `spawn_blocking`, and dropping without `close` kills `ssh` synchronously
+    /// and offloads bounded reap + socket directory cleanup so async worker
+    /// threads never block.
     struct ForwardProcess {
-        ssh: Running,
+        ssh: Option<Running>,
         drain: JoinHandle<()>,
-        dir: SocketDir,
+        dir: Option<SocketDir>,
+    }
+
+    fn shutdown_forward_sync(mut ssh: Running, dir: SocketDir) {
+        kill(&mut ssh);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match ssh.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        drop(ssh);
+        drop(dir);
+    }
+
+    impl ForwardCleanup for ForwardProcess {
+        fn cleanup(mut self: Box<Self>) {
+            self.drain.abort();
+            if let (Some(ssh), Some(dir)) = (self.ssh.take(), self.dir.take()) {
+                shutdown_forward_sync(ssh, dir);
+            } else {
+                drop(self.ssh.take());
+                drop(self.dir.take());
+            }
+        }
+
+        fn cleanup_in_background(mut self: Box<Self>) {
+            self.drain.abort();
+            if let (Some(mut ssh), Some(dir)) = (self.ssh.take(), self.dir.take()) {
+                kill(&mut ssh);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || shutdown_forward_sync(ssh, dir));
+                } else {
+                    std::thread::spawn(move || shutdown_forward_sync(ssh, dir));
+                }
+            } else {
+                drop(self.ssh.take());
+                drop(self.dir.take());
+            }
+        }
     }
 
     impl ForwardProcess {
-        /// Its stderr's last line, once the reading ended (a little after it
+        /// Its stderr failure line, once the reading ended (a little after it
         /// exited, at most).
-        async fn last_line(&mut self, tail: &Mutex<Tail>) -> String {
+        async fn failure_line(&mut self, tail: &Mutex<Tail>) -> String {
             if tokio::time::timeout(DRAIN_AFTER_EXIT, &mut self.drain)
                 .await
                 .is_err()
             {
                 self.drain.abort();
             }
-            lock(tail).last_line()
+            let guard = lock(tail);
+            let line = guard.failure_line();
+            if classify_ssh_line(&line) != SshFailureKind::Other || !line.is_empty() {
+                line
+            } else {
+                guard.last_line()
+            }
         }
     }
 
     impl Drop for ForwardProcess {
         fn drop(&mut self) {
             self.drain.abort();
+            if let Some(mut ssh) = self.ssh.take() {
+                kill(&mut ssh);
+                let dir = self.dir.take();
+                if let Some(dir) = dir {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || shutdown_forward_sync(ssh, dir));
+                    } else {
+                        std::thread::spawn(move || shutdown_forward_sync(ssh, dir));
+                    }
+                }
+            }
         }
     }
 
@@ -1359,20 +1565,24 @@ mod tests {
             .iter()
             .map(|w| ShellWord::new(w).unwrap())
             .collect();
-        let echo = Script::new("echo \"$1\"").unwrap();
         assert_eq!(
-            remote_command(&echo, &words),
+            raw_command("echo \"$1\"", &words).unwrap(),
             "sh -c 'echo \"$1\"' smithagents 'a b' '$(x)' ''"
         );
-        let nothing = Script::new("true").unwrap();
-        assert_eq!(remote_command(&nothing, &[]), "sh -c 'true' smithagents");
+        assert_eq!(
+            raw_command("true", &[]).unwrap(),
+            "sh -c 'true' smithagents"
+        );
+        assert_eq!(stdin_command(&words), "sh -s -- 'a b' '$(x)' ''");
+        assert_eq!(stdin_command(&[]), "sh -s --");
         // A port is its digits.
         let ports = [ShellWord::from(7443u16), ShellWord::from(0u16)];
         assert_eq!(
-            remote_command(&echo, &ports),
+            raw_command("echo \"$1\"", &ports).unwrap(),
             "sh -c 'echo \"$1\"' smithagents '7443' '0'"
         );
         assert!(Script::new("echo 'x'").is_err() && Script::new("printf \"%s\\n\" x").is_err());
+        assert!(raw_command("echo 'x'", &[]).is_err());
         assert!(quote("a\0b").is_err());
         // A script constant can be checked when it is compiled.
         const CHECKED: Script = match Script::new("true") {
@@ -1586,6 +1796,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_forward_s_socket_answered_by_another_user_is_not_the_forward() {
+        use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncReadExt;
 
         use super::socket::{probe, Probe};
@@ -1594,6 +1805,7 @@ mod tests {
         let socket = dir.path().join("forward");
         assert_eq!(probe(&socket, this_user()).await, Probe::Nothing);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         // Each connection's bytes, once it ends.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let accepting = tokio::spawn(async move {
@@ -1610,12 +1822,10 @@ mod tests {
             probe(&socket, this_user().wrapping_add(1)).await,
             Probe::Foreign
         );
-        let received = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-            .await
-            .expect("the probe's connection was not closed")
-            .unwrap();
-        assert!(received.is_empty(), "the probe wrote {received:?}");
         assert_eq!(probe(&socket, this_user()).await, Probe::Accepted);
+        // Probing socket metadata must NOT open any connection on the listener.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(rx.try_recv().is_err(), "probe must not connect to socket");
         accepting.abort();
     }
 

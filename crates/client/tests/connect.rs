@@ -1534,7 +1534,10 @@ async fn a_remote_daemon_works_end_to_end_over_the_port_forward() {
     assert_eq!(after.len(), calls + 1, "one SSH call");
     let check = after.last().unwrap();
     assert!(
-        check.last().is_some_and(|c| c.starts_with("sh -c ")) && !check.iter().any(|a| a == "-N"),
+        check
+            .last()
+            .is_some_and(|c| c.starts_with("sh -s -- ") || c.starts_with("sh -c "))
+            && !check.iter().any(|a| a == "-N"),
         "the call was not a check"
     );
     assert_eq!(again.client.health().await.unwrap().pid, info.pid);
