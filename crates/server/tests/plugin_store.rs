@@ -3218,7 +3218,7 @@ async fn fts5_trigram_query_plan_and_equivalence_across_edge_cases() {
     .collect();
     assert!(
         plan.iter()
-            .any(|d| d.contains("resource_items_fts") && d.contains("VIRTUAL TABLE INDEX")),
+            .any(|d| d.contains("SCAN fts VIRTUAL TABLE INDEX")),
         "expected FTS5 virtual table index in query plan: {plan:?}"
     );
     assert!(
