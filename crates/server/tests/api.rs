@@ -4648,7 +4648,7 @@ async fn get_agent_returns_single_agent_and_404_when_missing() {
         .call(Method::GET, &format!("/v1/agents/{}", AgentId::new()), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"], "not_found");
+    assert_eq!(body["error"], "agent_not_found");
 
     let (status, _) = fx.call(Method::GET, "/v1/agents/not-a-uuid", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
