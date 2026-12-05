@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,11 +54,35 @@ const MAX_ROWS_READ: usize = 5 * MAX_LIMIT as usize;
 const MAX_WARNED_RUNS: usize = 4 * MAX_ROWS_READ;
 
 /// The ids of the runs whose record could not be read and was warned
-/// about, so that each is warned about once while the daemon runs rather
-/// than at every listing. It holds at most [`MAX_WARNED_RUNS`]: past that,
-/// a run it does not hold is warned about at each read, so none goes
-/// unreported.
-static WARNED_RUNS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// about, shared by a store's clones, so each is warned about once while
+/// the store is open rather than at every listing. It holds at most
+/// [`MAX_WARNED_RUNS`]: past that, a run it does not hold is warned about
+/// at each read, so none goes unreported.
+#[derive(Clone, Default)]
+pub(super) struct UnreadableRuns(Arc<Mutex<BTreeSet<String>>>);
+
+impl UnreadableRuns {
+    /// Whether to warn about the run `id` now: at its first unreadable read,
+    /// and at every one while the set is full and does not hold it.
+    fn first_sight(&self, id: &str) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.contains(id) {
+            return false;
+        }
+        if seen.len() < MAX_WARNED_RUNS {
+            seen.insert(id.to_owned());
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+}
 
 /// A run as the store keeps it: what the API shows (its `inputs` None), the
 /// inputs, and what is sent.
@@ -178,12 +202,18 @@ impl Store {
 
     /// The run stored as `id`; `None` when there is none, or when its
     /// record cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
     pub async fn action_run(&self, id: ActionRunId) -> Result<Option<RunRecord>, StoreError> {
         let row = sqlx::query("SELECT id, run_json FROM action_runs WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.as_ref().and_then(record_of))
+        Ok(row
+            .as_ref()
+            .and_then(|r| record_of(r, &self.unreadable_runs)))
     }
 
     /// Newest proposal first, ties by id descending; `filter.limit`
@@ -215,7 +245,7 @@ impl Store {
                 };
                 // A run whose place cannot be read has no runs listed after
                 // it.
-                let Some(place) = place_of(&row) else {
+                let Some(place) = place_of(&row, &self.unreadable_runs) else {
                     return Ok(Some(Vec::new()));
                 };
                 Some(place)
@@ -232,6 +262,7 @@ impl Store {
             }
             let rows = listing(filter, after.as_ref(), wanted)
                 .build()
+                .persistent(false)
                 .fetch_all(&self.pool)
                 .await?;
             read += rows.len();
@@ -239,11 +270,11 @@ impl Store {
                 // On from the last row read, whether its record could be
                 // read or not; a row whose place cannot be read ends the
                 // page with what was kept.
-                let Some(place) = place_of(row) else {
+                let Some(place) = place_of(row, &self.unreadable_runs) else {
                     return Ok(Some(kept));
                 };
                 after = Some(place);
-                kept.extend(record_of(row));
+                kept.extend(record_of(row, &self.unreadable_runs));
             }
             if rows.len() < wanted {
                 break;
@@ -266,7 +297,7 @@ impl Store {
         .await?;
         Ok(rows
             .iter()
-            .filter_map(record_of)
+            .filter_map(|r| record_of(r, &self.unreadable_runs))
             .filter(|r| r.run.is_open())
             .collect())
     }
@@ -349,11 +380,11 @@ where
 /// `None` when either cannot be read as text (edited by hand), so that
 /// the row is unreadable like any other: warned about once, by its id as
 /// [`record_of`] reads it (empty when that cannot be read either).
-fn place_of(row: &SqliteRow) -> Option<(String, String)> {
+fn place_of(row: &SqliteRow, warned: &UnreadableRuns) -> Option<(String, String)> {
     match (row.try_get("proposed_at"), row.try_get("id")) {
         (Ok(proposed_at), Ok(id)) => Some((proposed_at, id)),
         _ => {
-            warn_unreadable(&row.try_get::<String, _>("id").unwrap_or_default());
+            warn_unreadable(&row.try_get::<String, _>("id").unwrap_or_default(), warned);
             None
         }
     }
@@ -493,8 +524,8 @@ fn as_kept(record: &RunRecord) -> Cow<'_, RunRecord> {
 /// so a run that could never be changed or ended), so that one such row
 /// neither fails a listing nor stops the daemon's start, and is never read
 /// as another run. The warning names the run by its id, never by what the row holds,
-/// once while the daemon runs ([`WARNED_RUNS`]).
-fn record_of(row: &SqliteRow) -> Option<RunRecord> {
+/// once while the store is open ([`UnreadableRuns`]).
+fn record_of(row: &SqliteRow, warned: &UnreadableRuns) -> Option<RunRecord> {
     let id = row.try_get::<String, _>("id").unwrap_or_default();
     let record = row
         .try_get::<String, _>("run_json")
@@ -502,30 +533,17 @@ fn record_of(row: &SqliteRow) -> Option<RunRecord> {
         .and_then(|json| serde_json::from_str::<RunRecord>(&json).ok())
         .filter(|record| record.run.id.to_string() == id && over_bound(record).is_none());
     if record.is_none() {
-        warn_unreadable(&id);
+        warn_unreadable(&id, warned);
     }
     record
 }
 
 /// Warns that the run `id`'s row cannot be read and is left out, naming
-/// it by its id only, once while the daemon runs ([`first_sight`]).
-fn warn_unreadable(id: &str) {
-    if first_sight(id) {
+/// it by its id only, once while the store is open ([`UnreadableRuns::first_sight`]).
+fn warn_unreadable(id: &str, warned: &UnreadableRuns) {
+    if warned.first_sight(id) {
         tracing::warn!(run_id = ?id, "the stored record of an action run cannot be read, so it is left out");
     }
-}
-
-/// Whether to warn about the run `id` now: at its first unreadable read,
-/// and at every one while [`WARNED_RUNS`] is full and does not hold it.
-fn first_sight(id: &str) -> bool {
-    let mut seen = WARNED_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
-    if seen.contains(id) {
-        return false;
-    }
-    if seen.len() < MAX_WARNED_RUNS {
-        seen.insert(id.to_owned());
-    }
-    true
 }
 
 /// Whether `text` has more than `max` characters, read no further than
@@ -1415,12 +1433,9 @@ mod tests {
 
     /// Whether the store holds the run `id` as warned about: a later
     /// unreadable read of it does not warn again.
-    fn warned_about(id: ActionRunId) -> bool {
-        let held = WARNED_RUNS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&id.to_string());
-        held && !first_sight(&id.to_string())
+    fn warned_about(store: &Store, id: ActionRunId) -> bool {
+        let key = id.to_string();
+        store.unreadable_runs.contains(&key) && !store.unreadable_runs.first_sight(&key)
     }
 
     /// Inserts by hand an open row of plugin `fixture` for `id`, proposed
@@ -1463,7 +1478,7 @@ mod tests {
         ] {
             row_by_hand(&store, id, at(2), run_json).await;
             // Not read yet, so not warned about.
-            assert!(!warned_about(id));
+            assert!(!warned_about(&store, id));
         }
 
         let captured = Captured::default();
@@ -1479,7 +1494,7 @@ mod tests {
             // After the first round each is held as warned about, so the
             // reads of the later rounds warn of none again.
             for id in [cut_short, not_a_record, elsewhere] {
-                assert_eq!(warned_about(id), round > 0, "round {round}");
+                assert_eq!(warned_about(&store, id), round > 0, "round {round}");
             }
             assert_eq!(list(&store, RunFilter::default()).await, [good.run.id]);
             assert_eq!(ids(&store.open_action_runs().await.unwrap()), [good.run.id]);
@@ -1510,7 +1525,7 @@ mod tests {
         // however often it is read.
         let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         for id in [cut_short, not_a_record, elsewhere] {
-            assert!(warned_about(id));
+            assert!(warned_about(&store, id));
             let warnings = logs
                 .lines()
                 .filter(|l| {
@@ -1676,7 +1691,7 @@ mod tests {
         for _ in 0..2 {
             assert!(list(&store, RunFilter::default()).await.is_empty());
         }
-        assert!(warned_about(late.run.id));
+        assert!(warned_about(&store, late.run.id));
         let latest = RunFilter {
             before: Some(late.run.id),
             ..Default::default()

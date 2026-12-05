@@ -34,7 +34,6 @@ use smithagents_core::agent::{
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
-use smithagents_core::intent::{IntentFilter, IntentState};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 use smithagents_core::palette::AgentColor;
 
@@ -608,8 +607,7 @@ impl AgentService {
         if has_source_control == on {
             return Ok(repo);
         }
-        let open = store.list_agents(false).await?;
-        if open.iter().any(|agent| agent.repo_id == id) {
+        if store.has_open_agent_in_repo(id).await? {
             return Err(ServiceError::RepoInUse);
         }
         let source_control = if on {
@@ -621,16 +619,7 @@ impl AgentService {
             Some(git_of(info.default_branch))
         } else {
             self.refuse_overlap(&repo.path, true, Some(id)).await?;
-            let intents = store
-                .list_intents(IntentFilter {
-                    state: None,
-                    repo_id: Some(id),
-                })
-                .await?;
-            let feedback_open = intents
-                .iter()
-                .any(|i| i.feedback_origin().is_some() && i.state != IntentState::Resolved);
-            if feedback_open {
+            if store.has_open_feedback_intent_in_repo(id).await? {
                 return Err(ServiceError::FeedbackIntentsOpen);
             }
             None

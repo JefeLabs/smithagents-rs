@@ -74,6 +74,8 @@ use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MESSAGE_LIMIT: u32 = 200;
 const MAX_MESSAGE_LIMIT: u32 = 1000;
+const DEFAULT_LIST_LIMIT: u32 = 200;
+const MAX_LIST_LIMIT: u32 = 1000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -1485,15 +1487,63 @@ async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Age
     .map(Json)
 }
 
+enum CursorKey<T> {
+    TimestampAndId(chrono::DateTime<chrono::Utc>, T),
+    IdOnly(T),
+}
+
+fn parse_cursor<T: std::str::FromStr>(raw: &str, what: &str) -> Result<CursorKey<T>, ApiError> {
+    if let Some((ts_part, id_part)) = raw.split_once(',').or_else(|| raw.split_once('|')) {
+        let at = chrono::DateTime::parse_from_rfc3339(ts_part)
+            .map_err(|_| ApiError::bad_request(format!("invalid {what} cursor timestamp")))?
+            .with_timezone(&chrono::Utc);
+        let id: T = id_part
+            .parse()
+            .map_err(|_| ApiError::bad_request(format!("invalid {what} cursor id")))?;
+        return Ok(CursorKey::TimestampAndId(at, id));
+    }
+    let id: T = raw
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("invalid {what} cursor")))?;
+    Ok(CursorKey::IdOnly(id))
+}
+
 #[derive(Deserialize, Default)]
 struct ListAgentsQuery {
     #[serde(default)]
     include_closed: bool,
+    limit: Option<u32>,
+    after: Option<String>,
 }
 
 async fn list_agents(State(s): State<AppState>, uri: Uri) -> Result<Json<Vec<Agent>>, ApiError> {
     let q: ListAgentsQuery = query(&uri)?;
-    Ok(Json(s.store.list_agents(q.include_closed).await?))
+    if q.limit.is_none() && q.after.is_none() {
+        return Ok(Json(s.store.list_agents(q.include_closed).await?));
+    }
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let after = match q.after.as_deref() {
+        None => None,
+        Some(raw) => match parse_cursor::<AgentId>(raw, "agent")? {
+            CursorKey::TimestampAndId(at, id) => Some((at, id)),
+            CursorKey::IdOnly(id) => {
+                let agent = s
+                    .store
+                    .get_agent(id)
+                    .await?
+                    .ok_or(ServiceError::AgentNotFound)?;
+                Some((agent.created_at, agent.id))
+            }
+        },
+    };
+    Ok(Json(
+        s.store
+            .list_agents_page(q.include_closed, after, limit)
+            .await?,
+    ))
 }
 
 async fn close_agent(
@@ -1798,6 +1848,8 @@ async fn create_intent_from_record(
 struct ListIntentsQuery {
     state: Option<String>,
     repo_id: Option<String>,
+    limit: Option<u32>,
+    after: Option<String>,
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -1820,7 +1872,25 @@ async fn list_intents(State(s): State<AppState>, uri: Uri) -> Result<Json<Vec<In
                 .map_err(|_| invalid("invalid repo id"))
         })
         .transpose()?;
-    Ok(Json(s.intents.list(IntentFilter { state, repo_id }).await?))
+    let filter = IntentFilter { state, repo_id };
+    if q.limit.is_none() && q.after.is_none() {
+        return Ok(Json(s.intents.list(filter).await?));
+    }
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let after = match q.after.as_deref() {
+        None => None,
+        Some(raw) => match parse_cursor::<IntentId>(raw, "intent")? {
+            CursorKey::TimestampAndId(at, id) => Some((at, id)),
+            CursorKey::IdOnly(id) => {
+                let intent = s.intents.get(id).await?;
+                Some((intent.updated_at, intent.id))
+            }
+        },
+    };
+    Ok(Json(s.intents.list_page(filter, after, limit).await?))
 }
 
 async fn get_intent(
