@@ -1808,6 +1808,72 @@ async fn panicking_turn_marks_agent_dead_and_frees_the_agent() {
     until_turn_ends(&mut rx, agent.id).await;
 }
 
+struct DynamicPanickingHarness {
+    secret: String,
+}
+
+#[async_trait]
+impl Harness for DynamicPanickingHarness {
+    async fn run_turn(
+        &self,
+        _req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        let secret = self.secret.clone();
+        Ok(stream::once(async move { panic!("leaked outside turn masker: {secret}") }).boxed())
+    }
+
+    async fn run_structured(
+        &self,
+        _req: StructuredRequest,
+    ) -> Result<StructuredResult, HarnessError> {
+        Err(HarnessError::Failed("not used".into()))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_string_panic_payload_is_withheld_from_message_and_log() {
+    let fx = fixture(vec![]).await;
+    let non_turn_secret = "non-turn-5ecret-tok_9876543210";
+    let svc = fx.svc_with(
+        Arc::new(DynamicPanickingHarness {
+            secret: non_turn_secret.to_owned(),
+        }),
+        None,
+        None,
+        None,
+    );
+    let agent = svc.create_agent(fx.repo.id).await.unwrap();
+    let mut rx = fx.live();
+    let (log, _capturing) = Log::capture();
+
+    svc.send_message(agent.id, "go".into()).await.unwrap();
+    until_turn_ends(&mut rx, agent.id).await;
+
+    assert_eq!(fx.agent(agent.id).await.state, AgentState::Dead);
+    assert_eq!(svc.running_agent_count(), 0);
+    let (role, last) = fx.messages(agent.id).await.pop().unwrap();
+    assert_eq!(role, Role::Assistant);
+    let withheld = format!(
+        "turn aborted: panic: {}",
+        crate::lifecycle::PANIC_MESSAGE_WITHHELD
+    );
+    assert!(
+        last.contains(&withheld) && !last.contains(non_turn_secret),
+        "expected withheld panic message without secret, got: {last}"
+    );
+    let aborted_logs = log.lines("turn aborted");
+    assert!(
+        aborted_logs.iter().any(|line| line.contains(&withheld)),
+        "expected withheld panic in log, got: {aborted_logs:?}"
+    );
+    for line in log.lines("") {
+        assert!(
+            !line.contains(non_turn_secret),
+            "panic leaked secret into log: {line}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unknown_ids_are_not_found() {
     let fx = fixture(vec![]).await;
@@ -2867,7 +2933,7 @@ impl Harness for FailsToStart {
     }
 }
 
-/// A harness whose stream panics with `0`.
+/// A harness whose stream panics with a formatted `String` holding `0`.
 struct PanicsWith(&'static str);
 
 #[async_trait]
@@ -2888,6 +2954,26 @@ impl Harness for PanicsWith {
     }
 }
 
+/// A harness whose stream panics with a `'static` string literal payload.
+struct PanicsWithLiteral;
+
+#[async_trait]
+impl Harness for PanicsWithLiteral {
+    async fn run_turn(
+        &self,
+        _req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        Ok(stream::once(async { panic!("static panic ghx-12345-5ecret") }).boxed())
+    }
+
+    async fn run_structured(
+        &self,
+        _req: StructuredRequest,
+    ) -> Result<StructuredResult, HarnessError> {
+        Err(HarnessError::Failed("not used".into()))
+    }
+}
+
 // Every line of a turn is logged on this test's thread: a
 // current-thread runtime runs the turn's task there.
 #[tokio::test(flavor = "current_thread")]
@@ -2896,14 +2982,22 @@ async fn a_failure_outside_the_stream_is_masked_before_it_is_kept_or_logged() {
     let source = SwitchedEnv::new();
     source.give(&[("GH_TOKEN", VALUE)]);
     let (log, _capturing) = Log::capture();
-    let harnesses: [(Arc<dyn Harness>, &str); 2] = [
+    let withheld = format!(
+        "turn aborted: panic: {}",
+        crate::lifecycle::PANIC_MESSAGE_WITHHELD
+    );
+    let harnesses: [(Arc<dyn Harness>, &str); 3] = [
         (
             Arc::new(FailsToStart("could not start ghx-12345-5ecret")),
             "harness run failed: could not start [GH_TOKEN]",
         ),
         (
             Arc::new(PanicsWith("exploded ghx-12345-5ecret")),
-            "turn aborted: panic: exploded [GH_TOKEN]",
+            withheld.as_str(),
+        ),
+        (
+            Arc::new(PanicsWithLiteral),
+            "turn aborted: panic: static panic [GH_TOKEN]",
         ),
     ];
     for (harness, kept) in harnesses {
@@ -2915,8 +3009,14 @@ async fn a_failure_outside_the_stream_is_masked_before_it_is_kept_or_logged() {
             &(Role::Assistant, format!("{FAILURE_PREFIX}{kept}"))
         );
     }
-    // The log masks the value too, and names no variable.
-    assert_eq!(log.lines("turn aborted: panic: exploded [secret]").len(), 1);
+    // Formatted String panics are withheld in the log; static literals are
+    // preserved and masked as defense in depth, naming no variable.
+    assert_eq!(log.lines(&withheld).len(), 1);
+    assert_eq!(
+        log.lines("turn aborted: panic: static panic [secret]")
+            .len(),
+        1
+    );
     let logged = log.lines("");
     assert!(!logged.is_empty());
     for line in logged {

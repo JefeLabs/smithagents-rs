@@ -225,14 +225,17 @@ pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
 }
 
 /// Formats a caught panic payload for turn failure records.
+///
+/// Only `'static` string literals (`panic!("…")` with nothing formatted into
+/// them) are preserved; formatted `String` payloads and non-string payloads
+/// are replaced with [`PANIC_MESSAGE_WITHHELD`] because a panic can carry
+/// secrets outside a turn's masker.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("panic: {s}")
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("panic: {s}")
-    } else {
-        "panic".into()
-    }
+    let detail = payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or(PANIC_MESSAGE_WITHHELD);
+    format!("panic: {detail}")
 }
 
 #[cfg(test)]
@@ -513,5 +516,26 @@ mod tests {
             .await
             .expect("idle monitor never fired after the activity ended");
         assert!(quiet.elapsed() >= IDLE, "fired {:?} after", quiet.elapsed());
+    }
+
+    #[test]
+    fn panic_message_withholds_dynamic_string_and_non_string_payloads() {
+        let static_payload: Box<dyn Any + Send> = Box::new("fixed panic literal");
+        assert_eq!(
+            panic_message(&*static_payload),
+            "panic: fixed panic literal"
+        );
+
+        let dynamic_payload: Box<dyn Any + Send> = Box::new(format!("secret-{}", "tok_12345678"));
+        assert_eq!(
+            panic_message(&*dynamic_payload),
+            format!("panic: {PANIC_MESSAGE_WITHHELD}")
+        );
+
+        let non_string_payload: Box<dyn Any + Send> = Box::new(42_u32);
+        assert_eq!(
+            panic_message(&*non_string_payload),
+            format!("panic: {PANIC_MESSAGE_WITHHELD}")
+        );
     }
 }
