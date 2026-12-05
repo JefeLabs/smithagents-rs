@@ -1,6 +1,6 @@
 # Area 8: Desktop Shell Responsiveness, State Architecture & Portability (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-8).
 Audit area: **Area 8 (P1 — High)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 8).
 
