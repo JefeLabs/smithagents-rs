@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 smithagents-ssh-options = { path = "../ssh-options" }
 smithagents-core = { path = "../core" }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["gzip", "zstd"] }
 # Default features only: `connect` + `handshake`, no TLS.
 tokio-tungstenite.workspace = true
 tokio.workspace = true
@@ -56,3 +56,5 @@ rustls = { workspace = true, features = ["tls12"] }
 tracing-subscriber.workspace = true
 # The events stream's silence limit, on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+flate2 = "1.1.11"
+zstd = "0.14.5"

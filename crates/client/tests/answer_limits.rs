@@ -361,3 +361,121 @@ async fn a_snapshot_or_an_events_answer_over_its_limit_says_so() {
         "{text}"
     );
 }
+
+fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn zstd_compress(data: &[u8]) -> Vec<u8> {
+    zstd::stream::encode_all(data, 1).unwrap()
+}
+
+/// Reads one request's head up to its blank line, returning it lowercased.
+async fn read_head_text(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&head).to_ascii_lowercase()
+}
+
+#[tokio::test]
+async fn compressed_gzip_and_zstd_answers_are_decompressed() {
+    let health_json = br#"{"version":"9.9.9","protocol":5,"pid":42,"instance_id":"abc","latest_seq":7,"running_agents":1,"ws_clients":2,"git":true}"#;
+    let gz_body = gzip_compress(health_json);
+    let zstd_body = zstd_compress(health_json);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accept_tx, mut accept_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        for (encoding, body) in [("gzip", gz_body), ("zstd", zstd_body)] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_head_text(&mut stream).await;
+            let accept_encoding = head
+                .lines()
+                .find_map(|line| line.strip_prefix("accept-encoding:"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let _ = accept_tx.send(accept_encoding);
+
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-encoding: {encoding}\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response_head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        }
+    });
+
+    let client = Client::new(&DaemonInfo {
+        pid: 0,
+        port,
+        token: "test-token-not-a-real-one".into(),
+        version: "test".into(),
+        tls: None,
+    });
+
+    for encoding in ["gzip", "zstd"] {
+        let health = within(client.health())
+            .await
+            .unwrap_or_else(|e| panic!("{encoding} failed: {e}"));
+        assert_eq!(health.version, "9.9.9");
+        assert_eq!(health.pid, 42);
+        let seen_accept = accept_rx.recv().await.unwrap();
+        assert!(
+            seen_accept.contains("gzip") && seen_accept.contains("zstd"),
+            "client did not advertise gzip and zstd: {seen_accept:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn decompression_bombs_are_refused_at_the_decompressed_limit() {
+    // 40 MiB of spaces inside a JSON array compresses to well under 100 KiB.
+    let bomb_len = 40 * 1024 * 1024;
+    let mut raw = Vec::with_capacity(bomb_len + 2);
+    raw.push(b'[');
+    raw.resize(bomb_len + 1, b' ');
+    raw.push(b']');
+
+    let gz_bomb = gzip_compress(&raw);
+    let zstd_bomb = zstd_compress(&raw);
+    assert!(
+        gz_bomb.len() < 100 * 1024 && zstd_bomb.len() < 100 * 1024,
+        "compressed sizes should be small: gz={}, zstd={}",
+        gz_bomb.len(),
+        zstd_bomb.len()
+    );
+
+    for (encoding, payload) in [("gzip", gz_bomb), ("zstd", zstd_bomb)] {
+        let (client, _count) = serve(move |mut stream| async move {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-encoding: {encoding}\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n",
+                payload.len()
+            );
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return 0;
+            }
+            let _ = stream.write_all(&payload).await;
+            payload.len()
+        })
+        .await;
+
+        let answer = within(client.list_repos()).await;
+        assert_too_large(&answer, 200);
+    }
+}
