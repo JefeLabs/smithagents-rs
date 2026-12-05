@@ -1,6 +1,6 @@
 # Area 2: WASM Sandbox Hardening & Protocol Evolvability (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-2).
 Audit area: **Area 2 (P0 — Critical)**.
 Depends softly on: **Area 1** (`2026-12-04-plugin-ffi-and-runtimes-design.md`, which retires `HostMode::Dylib`/`Process` and moves built-ins like `github` onto WASM).
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).

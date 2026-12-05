@@ -1,6 +1,6 @@
 # Enhancement: HTTP/2 Multiplexing & Remote Response Compression (Design)
 
-Status: draft for review (2026-12-04).
+Status: Phase 1 implemented (2026-12-05, remed/area-2); Phase 2 in progress; Phase 3 deferred pending WAN profiling.
 Kind: **Enhancement Spec** (extends **Area 2 — Plugin Sandbox & Protocol** and **Area 6 — Client Transport, Relay & Local Daemon Discovery**).
 Builds on: `2026-12-04-plugin-ffi-and-runtimes-design.md` (Area 1), `2026-12-04-plugin-sandbox-and-protocol-design.md` (Area 2), `2026-12-04-client-transport-and-ensure-design.md` (Area 6), and `2026-12-04-webview-and-web-contract-design.md` (Area 9).
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).
