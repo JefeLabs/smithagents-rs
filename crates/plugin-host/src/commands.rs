@@ -1147,9 +1147,12 @@ pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
 // private group, as a Linux with private groups gives), where an npm that
 // ran under a umask of 002 leaves its programs so. Only the id is compared,
 // never who is in the group. A group with another id, such as macOS's
-// `staff` or `admin`, never counts: Homebrew's `/opt/homebrew/bin` and
-// `/usr/local/bin`, `0775` in the group `admin`, are skipped until tightened
-// with `chmod g-w`, and the log says so ([`warn_if_group_writable_dir`]).
+// `staff`, which every account of the Mac is in, never counts, and the log
+// names a folder skipped for it ([`warn_if_group_writable_dir`]). One case
+// more for a folder only, on macOS: root's or the user's, writable by
+// `wheel` or `admin` ([`is_admin_group`]), whose members can act as root
+// already; so Homebrew's `/opt/homebrew/bin`, `/usr/local/bin`, its
+// `Cellar` and `Caskroom`, and `/Applications` (all `0775` in `admin`) pass.
 // Unix only: other platforms have no such permission bits here.
 
 /// Maximum number of symlink hops resolved while validating directory ancestors
@@ -1157,15 +1160,29 @@ pub async fn version_of_file(path: &Path) -> Option<Option<semver::Version>> {
 #[cfg(unix)]
 const MAX_SYMLINK_HOPS: u8 = 16;
 
-/// A search directory to use: aligned strictly with [`exe_mode_ok`].
+/// A search directory to use, or one on the way to it or to a link's target.
 /// Owned by root or the current user and not writable by group or others, or
-/// owned by the non-root current user in a private group (`group == my_group == me`).
+/// owned by the non-root current user in a private group (`group == my_group == me`),
+/// or owned by root or the current user and writable only by a group whose
+/// members can already act as root ([`is_admin_group`]).
 #[cfg(unix)]
 fn dir_mode_ok(mode: u32, owner: u32, group: u32, me: u32, my_group: u32) -> bool {
     let plain = (owner == 0 || owner == me) && mode & 0o022 == 0;
     let private_group =
         me != 0 && owner == me && mode & 0o002 == 0 && group == my_group && my_group == me;
-    plain || private_group
+    let admins = (owner == 0 || owner == me) && mode & 0o002 == 0 && is_admin_group(group);
+    plain || private_group || admins
+}
+
+/// On macOS, `wheel` (gid 0) and `admin` (gid 80): a member of `admin` may run
+/// anything as root through `sudo`, so that group's write on a folder lets
+/// nobody change what the daemon runs who could not already. Homebrew's
+/// folders (`/opt/homebrew/bin`, its `Cellar` and `Caskroom`, `/usr/local/bin`)
+/// and `/Applications` are `0775` in `admin`. Elsewhere no group counts: on
+/// Linux a group named so grants nothing by itself.
+#[cfg(unix)]
+fn is_admin_group(group: u32) -> bool {
+    cfg!(target_os = "macos") && (group == 0 || group == 80)
 }
 
 /// An executable to run: owned by root or the current user, executable, and
@@ -1464,13 +1481,27 @@ mod tests {
                 assert!(!dir_mode_ok(0o757, owner, group, me, mine));
             }
         }
-        // Group-writable: kept only when the user owns it and its group is their private group.
+        // Group-writable: kept when the user owns it and its group is their
+        // private group, or (on macOS) when root or the user owns it and its
+        // group is `wheel` or `admin`, whose members can act as root already.
         assert!(dir_mode_ok(0o775, me, private, me, private));
-        assert!(!dir_mode_ok(0o775, 0, 0, 0, 0), "root's 0775");
         assert!(!dir_mode_ok(0o775, me, staff, me, staff), "shared group");
         assert!(!dir_mode_ok(0o775, me, staff, me, private));
         assert!(!dir_mode_ok(0o775, root, private, me, private));
         assert!(!dir_mode_ok(0o775, other, private, me, private));
+        let admin = 80;
+        let on_a_mac = cfg!(target_os = "macos");
+        // Homebrew's folders: the user's, in `admin`; `/Applications`: root's, in `admin`.
+        assert_eq!(dir_mode_ok(0o775, me, admin, me, staff), on_a_mac);
+        assert_eq!(dir_mode_ok(0o775, root, admin, me, staff), on_a_mac);
+        assert_eq!(
+            dir_mode_ok(0o775, 0, 0, 0, 0),
+            on_a_mac,
+            "root's 0775 in wheel"
+        );
+        // Never another user's, and never one others can write.
+        assert!(!dir_mode_ok(0o775, other, admin, me, staff));
+        assert!(!dir_mode_ok(0o777, me, admin, me, staff));
     }
 
     #[cfg(unix)]
