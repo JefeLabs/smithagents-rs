@@ -76,7 +76,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Deserializer};
 use smithagents_core::agent::{
-    is_model_name, AgentProgram, AgentState, Effort, Repo, INVALID_MODEL,
+    is_model_name, AgentProgram, AgentState, Effort, Repo, Role, INVALID_MODEL,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
@@ -573,6 +573,19 @@ impl IntentService {
         Ok(self.inner.store.list_intents(filter).await?)
     }
 
+    pub async fn list_page(
+        &self,
+        filter: IntentFilter,
+        after: Option<(DateTime<Utc>, IntentId)>,
+        limit: u32,
+    ) -> Result<Vec<Intent>, IntentError> {
+        Ok(self
+            .inner
+            .store
+            .list_intents_page(filter, after, limit)
+            .await?)
+    }
+
     pub async fn versions(&self, id: IntentId) -> Result<Vec<IntentVersion>, IntentError> {
         self.get(id).await?;
         Ok(self.inner.store.list_versions(id).await?)
@@ -614,7 +627,7 @@ impl IntentService {
                     .get_agent(agent_id)
                     .await?
                     .ok_or(IntentError::AgentNotFound)?;
-                let messages = load_messages(store, agent_id).await?;
+                let messages = load_messages(store, agent_id, from_seq, to_seq).await?;
                 let text = seed_from_transcript(&messages, from_seq, to_seq, MAX_SEED_BYTES)
                     .map_err(|e| match e {
                         SeedError::Empty => {
@@ -1097,14 +1110,12 @@ impl IntentService {
     /// `Failed`, ready for a retry. Returns how many were changed.
     pub async fn recover(&self) -> Result<u64, IntentError> {
         let mut changed = 0;
-        for intent in self.inner.store.intents_in_phase_polishing().await? {
-            if let Phase::Polishing { pass } = intent.phase {
-                if self
-                    .record_failure(intent.id, pass, RESTART_MESSAGE.into())
-                    .await?
-                {
-                    changed += 1;
-                }
+        for (id, pass) in self.inner.store.polishing_intent_ids().await? {
+            if self
+                .record_failure(id, pass, RESTART_MESSAGE.into())
+                .await?
+            {
+                changed += 1;
             }
         }
         Ok(changed)
@@ -1231,13 +1242,7 @@ impl IntentService {
     /// Resolving the intent or closing its agent frees the folder.
     pub(crate) async fn held_folders(&self) -> Result<HashSet<RepoId>, IntentError> {
         let store = &self.inner.store;
-        let plain: HashSet<RepoId> = store
-            .list_repos()
-            .await?
-            .iter()
-            .filter(|repo| repo.is_plain())
-            .map(|repo| repo.id)
-            .collect();
+        let plain = store.plain_repo_ids().await?;
         if plain.is_empty() {
             return Ok(HashSet::new());
         }
@@ -1246,24 +1251,7 @@ impl IntentService {
             .copied()
             .filter(|&repo| self.inner.agents.folder_busy(repo))
             .collect();
-        let open: HashSet<AgentId> = store
-            .list_agents(false)
-            .await?
-            .into_iter()
-            .map(|agent| agent.id)
-            .collect();
-        let sent = store
-            .list_intents(IntentFilter {
-                state: Some(IntentState::Sent),
-                repo_id: None,
-            })
-            .await?;
-        held.extend(
-            sent.iter()
-                .filter(|i| plain.contains(&i.repo_id))
-                .filter(|i| i.agent_id.is_some_and(|agent| open.contains(&agent)))
-                .map(|i| i.repo_id),
-        );
+        held.extend(store.held_plain_repo_ids().await?);
         Ok(held)
     }
 
@@ -2137,8 +2125,23 @@ pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults
 async fn load_messages(
     store: &Store,
     agent_id: AgentId,
+    from_seq: Option<u64>,
+    to_seq: Option<u64>,
 ) -> Result<Vec<smithagents_core::agent::ChatMessage>, StoreError> {
-    store.list_messages(agent_id, 0, u32::MAX).await
+    if let (Some(f), Some(t)) = (from_seq, to_seq) {
+        if f > t {
+            return Ok(Vec::new());
+        }
+    }
+    store
+        .list_messages_range(
+            agent_id,
+            from_seq,
+            to_seq,
+            Some(&[Role::User, Role::Assistant]),
+            None,
+        )
+        .await
 }
 
 /// An item the daemon sets (see [`CreateExtras`]): accepted, and kept as it

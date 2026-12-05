@@ -44,7 +44,7 @@ use std::panic::AssertUnwindSafe;
 use futures::FutureExt;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{IntentId, RepoId};
-use smithagents_core::intent::{Intent, IntentFilter, IntentState, ItemStatus};
+use smithagents_core::intent::{Intent, IntentState, ItemStatus};
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -95,13 +95,7 @@ pub fn dependencies_resolved(intent: &Intent, resolved: &HashSet<IntentId>) -> b
 
 /// Ids of every `Resolved` intent.
 pub(crate) async fn resolved_ids(store: &Store) -> Result<HashSet<IntentId>, StoreError> {
-    let resolved = store
-        .list_intents(IntentFilter {
-            state: Some(IntentState::Resolved),
-            repo_id: None,
-        })
-        .await?;
-    Ok(resolved.into_iter().map(|i| i.id).collect())
+    store.resolved_intent_ids().await
 }
 
 /// Agents with a turn in flight, intent-started or not. An agent counts from
