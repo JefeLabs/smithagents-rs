@@ -1,8 +1,9 @@
 //! The plugin manager: every plugin's state, when each of its resources
 //! syncs, the runs themselves, and the events they publish.
 //!
-//! - [`schedule`]: one task wakes at the earliest due time and starts runs, at
-//!   most one per plugin; a semaphore keeps `max_concurrent` calls at once.
+//! - [`schedule`]: one task wakes at the earliest due time and starts runs, up
+//!   to `max_concurrent_per_plugin` per plugin; a semaphore keeps `max_concurrent`
+//!   calls at once.
 //! - [`run`]: one run of one resource: settings, commands and secrets checks,
 //!   pages, outcome.
 //! - [`status`]: the [`PluginStatus`] the API and events carry.
@@ -18,10 +19,9 @@
 //! [`PluginsView`] of the manager, never the manager itself.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
-//! which tests replace. A call into a plugin is never cancelled: a native
-//! runtime marks itself stopped only when its own timeout fires, so a dropped
-//! call would leave a stuck thread behind a plugin that looks healthy.
-//! Disabling, new settings and shutdown take effect between pages.
+//! which tests replace. Timeouts and dropped futures cancel cooperative HTTP
+//! calls via `CallCancel`, and disabling, new settings and shutdown take effect
+//! between pages.
 
 mod actions;
 mod commands;
@@ -81,6 +81,8 @@ const BUILT_IN_SORTS: [&str; 2] = ["title", "updated_at"];
 pub struct ManagerConfig {
     /// Plugin calls running at once, across all plugins.
     pub max_concurrent: usize,
+    /// Resources of a single plugin syncing at once (clamped to at least 1).
+    pub max_concurrent_per_plugin: usize,
     /// Pages one run may fetch before it waits for the next interval.
     pub pages_per_run: u32,
     /// The first retry delay after a failure; it doubles with each failure.
@@ -101,7 +103,8 @@ pub struct ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> ManagerConfig {
         ManagerConfig {
-            max_concurrent: 4,
+            max_concurrent: 8,
+            max_concurrent_per_plugin: 2,
             pages_per_run: 20,
             backoff_min: Duration::from_secs(30),
             backoff_max: Duration::from_secs(30 * 60),
@@ -113,11 +116,32 @@ impl Default for ManagerConfig {
     }
 }
 
-/// A discovered plugin and its runtime, or why the runtime could not be built.
+/// How a loaded plugin executes syncs and actions.
+#[derive(Clone)]
+pub enum PluginBackend {
+    /// Executable plugin code (`WasmRuntime` in production; `LinkedRuntime` in Rust tests).
+    Code(Arc<dyn PluginRuntime>),
+    /// Manifest-only built-in plugin (`workbrokr`): resources and actions run declared commands.
+    Command,
+    /// Manifest-only embedded plugin (`feedback`, `claude-code`, `agy`, `codex`): no resources.
+    ManifestOnly,
+}
+
+impl fmt::Debug for PluginBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginBackend::Code(rt) => f.debug_tuple("Code").field(&rt.mode()).finish(),
+            PluginBackend::Command => f.write_str("Command"),
+            PluginBackend::ManifestOnly => f.write_str("ManifestOnly"),
+        }
+    }
+}
+
+/// A discovered plugin and its backend, or why the backend could not be built.
 pub struct LoadedPlugin {
     pub manifest: Manifest,
     pub origin: Origin,
-    pub runtime: Result<Arc<dyn PluginRuntime>, String>,
+    pub backend: Result<PluginBackend, String>,
     /// The icon files that loaded ([`Discovered::icons`](super::Discovered::icons)).
     pub icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured, such as an icon file that was
@@ -420,6 +444,8 @@ struct Inner {
     plugins: BTreeMap<String, Managed>,
     /// One permit per call allowed at once; closed at shutdown.
     permits: Arc<Semaphore>,
+    /// Maximum resources of one plugin allowed to sync concurrently.
+    max_concurrent_per_plugin: usize,
     /// Wakes the scheduler: a run ended, or a plugin or resource changed.
     wake: Arc<Notify>,
     /// Runs started and not yet ended.
@@ -479,7 +505,7 @@ struct Managed {
 }
 
 struct Loaded {
-    runtime: Arc<dyn PluginRuntime>,
+    backend: PluginBackend,
     services: Arc<HostServices>,
 }
 
@@ -502,7 +528,6 @@ struct Live {
     /// Bumped by new settings and by enabling: a run that started before
     /// stops after its current call, and its outcome does not hold the plugin.
     generation: u64,
-    running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
     /// The answer of the last check of the plugin's commands, and the check
@@ -526,14 +551,6 @@ enum Problem {
         commands: Vec<MissingCommand>,
         message: String,
     },
-    /// Until the daemon restarts: a native call is stuck or crashed.
-    Failed { message: String },
-}
-
-struct Running {
-    kind: String,
-    /// Tells this run's end from a later run's start.
-    token: u64,
 }
 
 struct ResourceLive {
@@ -546,6 +563,10 @@ struct ResourceLive {
     /// Also asked for by an action's run that handed requests to the
     /// service ([`Inner::request_sync`]), only while the plugin is not held.
     forced: bool,
+    /// Token of this resource's active run, if syncing right now.
+    running: Option<u64>,
+    /// Bumped whenever a parent-resource delete cascades a restart onto this resource.
+    listing_generation: u64,
 }
 
 impl Managed {
@@ -598,11 +619,13 @@ impl Managed {
         }
     }
 
-    /// Clears `running` if run `token` still holds it.
-    fn end_run(&self, token: u64) {
+    /// Clears `running` on resource `kind` if run `token` still holds it.
+    fn end_run(&self, kind: &str, token: u64) {
         let mut live = self.live();
-        if live.running.as_ref().is_some_and(|r| r.token == token) {
-            live.running = None;
+        if let Some(r) = live.resource_mut(kind) {
+            if r.running == Some(token) {
+                r.running = None;
+            }
         }
     }
 }
@@ -616,6 +639,13 @@ impl Live {
         self.resources.iter_mut().find(|r| r.kind == kind)
     }
 
+    fn running_count(&self) -> usize {
+        self.resources
+            .iter()
+            .filter(|r| r.running.is_some())
+            .count()
+    }
+
     /// Why the plugin needs settings, if it does: its stored settings do not
     /// validate, or a run was told so by the plugin.
     fn settings_problem(&self) -> Option<&str> {
@@ -624,33 +654,15 @@ impl Live {
         }
         match &self.problem {
             Some(Problem::NeedsSettings { message }) => Some(message),
-            Some(
-                Problem::NeedsAuth { .. } | Problem::NeedsSetup { .. } | Problem::Failed { .. },
-            )
-            | None => None,
-        }
-    }
-
-    fn is_failed(&self) -> bool {
-        match &self.problem {
-            Some(Problem::Failed { .. }) => true,
-            Some(
-                Problem::NeedsAuth { .. }
-                | Problem::NeedsSettings { .. }
-                | Problem::NeedsSetup { .. },
-            )
-            | None => false,
+            Some(Problem::NeedsAuth { .. } | Problem::NeedsSetup { .. }) | None => None,
         }
     }
 
     /// New settings or enabling: forget failures, auth, settings and setup
-    /// problems and the last command check (a stopped plugin stays stopped),
-    /// and make everything due now.
+    /// problems and the last command check, and make everything due now.
     fn reset(&mut self, now: Instant, wall: DateTime<Utc>) {
         self.generation += 1;
-        if !self.is_failed() {
-            self.problem = None;
-        }
+        self.problem = None;
         self.command_checks.forget();
         for r in &mut self.resources {
             r.sync.failures = 0;
@@ -819,6 +831,7 @@ impl PluginManager {
                 backoff_max: cfg.backoff_max,
                 plugins: managed,
                 permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
+                max_concurrent_per_plugin: cfg.max_concurrent_per_plugin.max(1),
                 wake: Arc::new(Notify::new()),
                 active,
                 commands: cfg.commands,
@@ -1037,20 +1050,16 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         {
             let mut live = plugin.live();
-            if live.resource(resource).is_none() {
+            let Some(running) = live.resource(resource).map(|r| r.running.is_some()) else {
                 return Err(ManagerError::UnknownResource);
-            }
-            if !plugin.can_run()
-                || !live.enabled
-                || live.is_failed()
-                || self.inner.stopping.load(Ordering::SeqCst)
-            {
+            };
+            if !plugin.can_run() || !live.enabled || self.inner.stopping.load(Ordering::SeqCst) {
                 return Err(ManagerError::Disabled);
             }
             if let Some(message) = live.settings_problem() {
                 return Err(ManagerError::InvalidSettings(message.to_string()));
             }
-            if live.running.as_ref().is_some_and(|r| r.kind == resource) {
+            if running {
                 return Err(ManagerError::Busy);
             }
             if let Some(r) = live.resource_mut(resource) {
@@ -1491,11 +1500,7 @@ impl Inner {
     /// a command, which the user asks for, does not ask this.
     fn commands_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
         let live = plugin.live();
-        if !plugin.can_run()
-            || !live.enabled
-            || live.is_failed()
-            || self.stopping.load(Ordering::SeqCst)
-        {
+        if !plugin.can_run() || !live.enabled || self.stopping.load(Ordering::SeqCst) {
             return Err(ManagerError::Disabled);
         }
         Ok(())
@@ -1764,7 +1769,7 @@ fn build_managed(
     let LoadedPlugin {
         manifest,
         origin,
-        runtime,
+        backend,
         icons,
         notes,
     } = plugin;
@@ -1773,16 +1778,16 @@ fn build_managed(
         stored,
         unreadable_state,
     } = prep;
-    let loaded = match runtime {
+    let loaded = match backend {
         Err(message) => Err(clean_message(&message)),
         // Only a built-in plugin's command is run: one handed over from
         // elsewhere never has one run, whatever its manifest says.
         Ok(_) if manifest.host == HostMode::Command && origin != Origin::Builtin => {
             Err("an installed plugin's commands are not run".to_owned())
         }
-        Ok(runtime) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
+        Ok(backend) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
             Ok(services) => Ok(Loaded {
-                runtime,
+                backend,
                 services: Arc::new(services),
             }),
             Err(e) => Err(services_failure(&e).to_string()),
@@ -1799,6 +1804,8 @@ fn build_managed(
             interval: Duration::from_secs(decl.interval_secs.into()),
             due: due_from(sync.next_due_at, now, wall),
             forced: false,
+            running: None,
+            listing_generation: 0,
             sync,
         })
         .collect();
@@ -1829,7 +1836,6 @@ fn build_managed(
             settings_error,
             problem: None,
             generation: 0,
-            running: None,
             resources,
             command_checks: commands::CommandChecks::default(),
         }),

@@ -453,9 +453,7 @@ pub(super) async fn install(
     let missing = check.missing.clone();
     let renewed = {
         let mut live = plugin.live();
-        if live.is_failed() {
-            false
-        } else if missing.is_empty() {
+        if missing.is_empty() {
             // The renewal forgets every answer; the one this install just
             // found is held again, so the run it makes due checks nothing.
             live.reset(Instant::now(), inner.now());

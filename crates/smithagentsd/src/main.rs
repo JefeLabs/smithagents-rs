@@ -37,7 +37,7 @@ use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
     builtin_plugins_dir, discover, embedded_first, guard_command_plugin_lookup,
-    guard_program_lookup, load_runtime, LoadedPlugin, ManagerConfig, PluginManager,
+    guard_program_lookup, load_backend, LoadedPlugin, ManagerConfig, PluginManager,
     NO_PROGRAM_LOOKUP,
 };
 use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
@@ -595,17 +595,17 @@ async fn start_plugins(
     let engine = start_wasm_engine(paths);
     let mut discovered = Vec::with_capacity(found.len());
     for d in &found {
-        // Without an engine only wasm plugins fail (inside `load_runtime`).
-        let runtime = load_runtime(d, engine.as_deref())
+        // Without an engine only wasm plugins fail (inside `load_backend`).
+        let backend = load_backend(d, engine.as_deref())
             .await
             .map_err(|e| e.to_string());
-        if let Err(message) = &runtime {
+        if let Err(message) = &backend {
             tracing::warn!(plugin = %d.manifest().id, %message, "plugin failed to load");
         }
         discovered.push(LoadedPlugin {
             manifest: d.manifest().clone(),
             origin: d.origin(),
-            runtime,
+            backend,
             icons: d.icons().to_vec(),
             notes: d.notes().to_vec(),
         });
@@ -663,7 +663,9 @@ fn start_wasm_engine(paths: &Paths) -> Option<Arc<WasmEngine>> {
             WasmEngine::new(None).ok().map(Arc::new)
         }
         Err(e) => {
-            tracing::error!("the WebAssembly engine could not start: {e}");
+            tracing::error!(
+                "the WebAssembly engine could not start ({e}); WebAssembly plugins will show LoadFailed"
+            );
             None
         }
     }

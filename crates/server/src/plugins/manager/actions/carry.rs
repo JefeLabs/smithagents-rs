@@ -37,7 +37,7 @@ use super::command::{self, Ended};
 use super::life;
 use super::plan::{self, could_not_be_sent, Planned};
 use super::{end, hold_plan, step, within_bounds, ActionsState, NothingDone};
-use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError};
+use crate::plugins::manager::{clean_message, Inner, Managed, ManagerError, PluginBackend};
 use crate::plugins::settings;
 use crate::store::{PlanToSend, RunRecord, StoreError};
 
@@ -369,18 +369,22 @@ impl Run<'_> {
         // The plugin reads the answers: what came of the run. Whatever its
         // call ends in but an outcome, the run says that the service was
         // handed requests.
-        let call = loaded.services.begin_call(CallPurpose::Complete);
-        let req = ActionRequest {
-            action: decl.id.clone(),
-            resource,
-            target: target.as_ref().map(plan::item_of),
-            inputs: self.record.inputs.clone(),
-            settings,
+        let completed = match &loaded.backend {
+            PluginBackend::Code(rt) => {
+                let call = loaded.services.begin_call(CallPurpose::Complete);
+                let req = ActionRequest {
+                    action: decl.id.clone(),
+                    resource,
+                    target: target.as_ref().map(plan::item_of),
+                    inputs: self.record.inputs.clone(),
+                    settings,
+                };
+                rt.complete_action(call, req, approved, responses).await
+            }
+            PluginBackend::Command | PluginBackend::ManifestOnly => Err(CallError::Contract {
+                message: "this plugin has no code for actions".into(),
+            }),
         };
-        let completed = loaded
-            .runtime
-            .complete_action(call, req, approved, responses)
-            .await;
         let sent = self.record.run.requests_sent;
         match (completed, refusal) {
             (Ok(outcome), None) => self.done(&outcome).await,
@@ -398,7 +402,7 @@ impl Run<'_> {
                 self.end(RunState::Conflict, error).await;
             }
             (Err(e), _) => {
-                let error = plan::failed_call(inner, plugin, loaded.runtime.mode(), &e).await;
+                let error = plan::failed_call(inner, plugin, &e);
                 let error = after_sending(&error, sent, m);
                 self.end(RunState::Failed, error).await;
             }

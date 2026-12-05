@@ -258,7 +258,7 @@ mod tests {
         LoadedPlugin {
             manifest: Manifest::parse(&text).unwrap(),
             origin: Origin::Builtin,
-            runtime: Err("never run".into()),
+            backend: Err("never run".into()),
             icons: Vec::new(),
             notes: Vec::new(),
         }
