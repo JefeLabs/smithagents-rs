@@ -54,9 +54,12 @@ use smithagents_server::tls::{
 };
 use tokio::net::TcpListener;
 
+mod remote_ops;
+
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
                      [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] \
-                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]";
+                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
+                     remote subcommands: status, stop, log, tools, start, activate, verify-copy";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 /// The `--listen` address could not be bound.
@@ -190,7 +193,11 @@ fn resolve_paths(home: Option<PathBuf>) -> io::Result<Paths> {
 }
 
 fn main() -> ExitCode {
-    let opts = match parse_args(std::env::args_os().skip(1)) {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = remote_ops::try_dispatch(&raw_args) {
+        return code;
+    }
+    let opts = match parse_args(raw_args) {
         Ok(Invocation::Run(opts)) => opts,
         Ok(Invocation::Help) => {
             println!("{USAGE}");
