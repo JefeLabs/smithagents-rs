@@ -18,7 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+};
 use sqlx::{Row, SqlitePool};
 
 pub use action_runs::{PlanToSend, RunRecord};
@@ -125,6 +127,7 @@ where
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    in_memory: bool,
     unreadable_origins: intents::UnreadableOrigins,
     unreadable_runs: action_runs::UnreadableRuns,
     usage_generation: Arc<AtomicU64>,
@@ -152,13 +155,19 @@ impl Store {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-32000")
+            .pragma("mmap_size", "134217728")
+            .pragma("wal_autocheckpoint", "1000")
+            .optimize_on_close(true, Some(400));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(opts)
             .await?;
-        let store = Self::migrated(pool).await?;
+        let store = Self::migrated(pool, false).await?;
         // The -wal and -shm files exist now; tighten any left by an older build.
         let path_after = path.to_path_buf();
         tokio::task::spawn_blocking(move || restrict_db_files(&path_after))
@@ -167,8 +176,17 @@ impl Store {
         Ok(store)
     }
 
-    /// Closes the SQLite pool cleanly.
+    /// Checkpoints the WAL (truncating `-wal` when on disk) and closes the
+    /// SQLite pool cleanly, triggering `optimize_on_close`.
     pub async fn close(&self) {
+        if !self.in_memory {
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!("WAL checkpoint on store close failed: {e}");
+            }
+        }
         self.pool.close().await;
     }
 
@@ -184,13 +202,14 @@ impl Store {
             .max_connections(1)
             .connect_with(opts)
             .await?;
-        Self::migrated(pool).await
+        Self::migrated(pool, true).await
     }
 
-    async fn migrated(pool: SqlitePool) -> Result<Store, StoreError> {
+    async fn migrated(pool: SqlitePool, in_memory: bool) -> Result<Store, StoreError> {
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Store {
             pool,
+            in_memory,
             unreadable_origins: intents::UnreadableOrigins::default(),
             unreadable_runs: action_runs::UnreadableRuns::default(),
             usage_generation: Arc::new(AtomicU64::new(0)),
@@ -656,5 +675,62 @@ pub(super) mod tests {
         assert_eq!(store.usage_between(t0, t1).await.unwrap().runs, 0);
         assert!(store.plan_windows().await.unwrap().is_empty());
         assert!(store.run_usage_rows().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_disk_store_applies_wal_pragmas_and_truncates_wal_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tuned.db");
+        let store = Store::open(&db).await.unwrap();
+        store.insert_repo(&repo("/repos/tuned")).await.unwrap();
+
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(synchronous, 1);
+
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(temp_store, 2);
+
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -32000);
+
+        let wal_autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(wal_autocheckpoint, 1000);
+
+        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(mmap_size, 134_217_728);
+
+        let wal = {
+            let mut name = db.as_os_str().to_owned();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
+        assert!(wal.exists());
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+
+        store.close().await;
+        if wal.exists() {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        }
     }
 }
