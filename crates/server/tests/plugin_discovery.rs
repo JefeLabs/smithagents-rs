@@ -396,7 +396,7 @@ fn manifest_errors_never_quote_the_file() {
     for (id, body) in [
         ("syntax-err", format!("name = \"{SECRET}\" oops\n")),
         ("wrong-type", format!("version = {{ x = \"{SECRET}\" }}\n")),
-        ("bad-field", format!("extra = \"{SECRET}\"\n")),
+        ("bad-host", format!("hosts = [\"{SECRET}\"]\n")),
         ("bad-entry", format!("entry = \"{SECRET}/x\"\n")),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -418,6 +418,21 @@ fn manifest_errors_never_quote_the_file() {
             "{id}: {reason}"
         );
     }
+
+    // Forward-compatible top-level unknown fields produce a note without quoting the value.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = plain_plugin(
+        tmp.path(),
+        "unknown-top",
+        &format!("extra = \"{SECRET}\"\n"),
+    );
+    let (found, rejected) = discover(None, tmp.path());
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert_eq!(found.len(), 1);
+    let notes = format!("{:?}", found[0].manifest().notes());
+    assert!(notes.contains("extra"), "{notes}");
+    assert!(!notes.contains(SECRET), "{notes}");
+    let _ = dir;
 }
 
 #[cfg(unix)]
