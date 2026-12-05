@@ -2675,38 +2675,46 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
     let home = tmp.path().join("home");
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    // A stand-in for claude: `--version` prints an older version without ambient env.
+    let claude = bin.join("claude-stand-in");
+    std::fs::write(&claude, "#!/bin/sh\necho '2.1.330 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     // A stand-in for agy: `--version` writes the one variable its binding sets.
     let agy = bin.join("agy-stand-in");
     std::fs::write(&agy, "#!/bin/sh\nprintf '%s\\n' \"${AGY_CLI_DISABLE_AUTO_UPDATE-unset}\" > \"$(dirname \"$0\")/agy.seen\"\necho 1.5.18\n").unwrap();
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     let no_codex = tmp.path().join("no-codex");
-    let mut daemon = Daemon::spawn_with_env(
-        tmp.path(),
-        "daemon",
-        &home,
-        &[
+    let log_path = tmp.path().join("daemon.log");
+    let out = File::create(&log_path).unwrap();
+    let err = out.try_clone().unwrap();
+    let mut cmd = Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .args([
+            "--claude-bin",
+            claude.to_str().unwrap(),
             "--agy-bin",
             agy.to_str().unwrap(),
             "--codex-bin",
             no_codex.to_str().unwrap(),
-        ],
-        None,
-        &[
-            (
-                "FAKE_CLAUDE_VERSION",
-                Some(OsStr::new("2.1.330 (Claude Code)")),
-            ),
-            // The daemon starts without it, so what the stand-in sees is the
-            // manifest's, never the shell's that runs the tests.
-            ("AGY_CLI_DISABLE_AUTO_UPDATE", None),
-        ],
-    );
+        ])
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .env_remove("SMITHAGENTS_HOME")
+        // The daemon starts without it, so what the stand-in sees is the
+        // manifest's, never the shell's that runs the tests.
+        .env_remove("AGY_CLI_DISABLE_AUTO_UPDATE");
+    let mut daemon = Daemon {
+        child: cmd.spawn().unwrap(),
+        log: log_path,
+    };
     let client = smithagents_client::Client::new(&daemon.wait_for_lockfile(&home).await);
     let reason = |p: &PluginStatus| match &p.state {
         PluginState::NeedsSetup { commands, .. } => commands[0].reason.clone(),
         other => format!("{other:?}"),
     };
-    // --claude-bin is fake-claude, saying a version older than the minimum.
+    // --claude-bin is `claude-stand-in`, saying a version older than the minimum.
     assert_eq!(
         reason(&client.plugin("claude-code").await.unwrap()),
         "older than the required version 2.1.331"
@@ -2744,7 +2752,9 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
     }
     let log = daemon.log_text();
     assert!(
-        !log.contains("agy-stand-in") && !log.contains("no-codex"),
+        !log.contains("claude-stand-in")
+            && !log.contains("agy-stand-in")
+            && !log.contains("no-codex"),
         "{log}"
     );
     assert!(daemon.exited().is_none());
