@@ -27,7 +27,7 @@ use super::text::{
 
 pub const DRAFT_VERSION: u32 = 1;
 
-const DRAFT_FILE: &str = "draft.json";
+pub const DRAFT_FILE: &str = "draft.json";
 /// The draft's pending submission (see `state::Pending`).
 pub const SUBMISSION_FILE: &str = "submission.json";
 /// A set-aside draft is the whole directory renamed to this and a number.
@@ -525,15 +525,15 @@ impl DraftStore {
         }
     }
 
-    /// Atomic: the old `draft.json` stays readable when this fails.
-    pub fn save(&self, draft: &Draft) -> io::Result<()> {
+    /// Checks `writable_dir` and returns `(dir, json_bytes)` for background persistence.
+    pub(crate) fn prepare_save(&self, draft: &Draft) -> io::Result<(PathBuf, Vec<u8>)> {
         let dir = self.writable_dir()?;
         let json = serde_json::to_vec_pretty(draft).map_err(io::Error::other)?;
-        crate::atomic_file::write_private(&dir, DRAFT_FILE, &json)
+        Ok((dir, json))
     }
 
-    /// Atomic. A name that is not a plain file name is refused.
-    pub fn write_file(&self, stored_name: &str, bytes: &[u8]) -> io::Result<()> {
+    /// Checks `writable_dir` and validates `stored_name` for background persistence.
+    pub(crate) fn prepare_write_file(&self, stored_name: &str) -> io::Result<PathBuf> {
         let dir = self.writable_dir()?;
         if !is_plain_name(stored_name) {
             return Err(io::Error::new(
@@ -541,6 +541,23 @@ impl DraftStore {
                 "not a plain file name",
             ));
         }
+        Ok(dir)
+    }
+
+    /// Checks `writable_dir` for background `submission.json` persistence.
+    pub(crate) fn prepare_submission_dir(&self) -> io::Result<PathBuf> {
+        self.writable_dir()
+    }
+
+    /// Atomic: the old `draft.json` stays readable when this fails.
+    pub fn save(&self, draft: &Draft) -> io::Result<()> {
+        let (dir, json) = self.prepare_save(draft)?;
+        crate::atomic_file::write_private(&dir, DRAFT_FILE, &json)
+    }
+
+    /// Atomic. A name that is not a plain file name is refused.
+    pub fn write_file(&self, stored_name: &str, bytes: &[u8]) -> io::Result<()> {
+        let dir = self.prepare_write_file(stored_name)?;
         crate::atomic_file::write_private(&dir, stored_name, bytes)
     }
 

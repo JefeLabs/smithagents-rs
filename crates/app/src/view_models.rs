@@ -389,8 +389,16 @@ pub struct AgentRowVm {
 
 /// Every open agent in the model's order (oldest first).
 pub fn agent_rows(model: &ShellModel) -> Vec<AgentRowVm> {
-    model
-        .agents()
+    agent_rows_from(model.agents(), model.selected(), model.tabs())
+}
+
+/// Every open agent in `agents`'s order.
+pub fn agent_rows_from<'a>(
+    agents: impl IntoIterator<Item = &'a Agent>,
+    selected: Option<AgentId>,
+    tabs: &[AgentId],
+) -> Vec<AgentRowVm> {
+    agents
         .into_iter()
         .map(|agent| {
             let kind = state_kind(agent.state);
@@ -401,8 +409,8 @@ pub fn agent_rows(model: &ShellModel) -> Vec<AgentRowVm> {
                 state_label: state_label(kind),
                 state_kind: kind,
                 accent_hue: agent.color.h,
-                selected: model.selected() == Some(agent.id),
-                has_open_tab: model.tabs().contains(&agent.id),
+                selected: selected == Some(agent.id),
+                has_open_tab: tabs.contains(&agent.id),
                 a11y_label: agent_label(&agent.name, kind),
             }
         })
@@ -614,10 +622,13 @@ impl SettingsSection {
 
     /// The section's position in the pane.
     pub fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|section| *section == self)
-            .expect("every section is in SettingsSection::ALL")
+        match self {
+            SettingsSection::Appearance => 0,
+            SettingsSection::AgentDefaults => 1,
+            SettingsSection::Secrets => 2,
+            SettingsSection::Repositories => 3,
+            SettingsSection::Limits => 4,
+        }
     }
 }
 

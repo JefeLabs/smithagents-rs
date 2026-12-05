@@ -120,6 +120,10 @@ impl LayoutStore {
         }
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn path(&self) -> PathBuf {
         self.home.join(LAYOUT_FILE_NAME)
     }
@@ -139,9 +143,13 @@ impl LayoutStore {
         Some(state)
     }
 
+    pub fn save_bytes(&self, state: &DockAreaState) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(state).map_err(io::Error::other)
+    }
+
     /// Writes the layout atomically, mode 0600 (see `atomic_file`).
     pub fn save(&self, state: &DockAreaState) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
+        let json = self.save_bytes(state)?;
         crate::atomic_file::write_private(&self.home, LAYOUT_FILE_NAME, &json)
     }
 
@@ -165,9 +173,13 @@ impl LayoutStore {
         Some(saved)
     }
 
+    pub fn save_window_bytes(&self, saved: &SavedWindow) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(saved).map_err(io::Error::other)
+    }
+
     /// Writes the window bounds atomically, mode 0600.
     pub fn save_window(&self, saved: &SavedWindow) -> io::Result<()> {
-        let json = serde_json::to_vec_pretty(saved).map_err(io::Error::other)?;
+        let json = self.save_window_bytes(saved)?;
         crate::atomic_file::write_private(&self.home, WINDOW_FILE_NAME, &json)
     }
 }

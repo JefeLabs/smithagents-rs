@@ -35,7 +35,7 @@ use gpui_kit::{
     Task, Window,
 };
 use serde::{Deserialize, Serialize};
-use smithagents_capture::{CaptureError, Capturer, Frame, WindowTarget};
+use smithagents_capture::{window_id_from_handle, CaptureError, Capturer, Frame, WindowTarget};
 use smithagents_client::FeedbackFile;
 use smithagents_core::feedback::{
     FeedbackAttachment, FeedbackBox, FeedbackKind, FeedbackOutcome, IdeaOptions, SendAs,
@@ -46,7 +46,7 @@ use smithagents_core::ids::RepoId;
 use super::annotation::Annotation;
 use super::draft::{
     annotated_name, upload_bytes, Attachment, AttachmentId, AttachmentKind, Draft, DraftStore,
-    Loaded,
+    Loaded, DRAFT_FILE, SUBMISSION_FILE,
 };
 use super::files::{FileKind, Refusal};
 use super::render::decode;
@@ -61,6 +61,7 @@ use super::work::{
     capture_error_text, copy_in, io_text, read_thumbnail, redraw, render_image, take_picture,
     Copied, Files, JobError, Picture,
 };
+use crate::persistence::PersistenceWorker;
 
 /// How long a submission (an upload of up to 100 MB, a commit, a push and
 /// `gh`) or a retry may go unanswered before the Submit screen gives up on
@@ -208,6 +209,9 @@ pub struct FeedbackOptions {
     /// before it moves, so a test sets a short limit instead of a slow
     /// capturer.)
     pub picture_timeout: Option<Duration>,
+    /// Background coalescing writer when running inside `AppRoot`; `None`
+    /// falls back to synchronous writes for standalone unit tests.
+    pub persistence: Option<Arc<PersistenceWorker>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +263,7 @@ fn sanitized(annotation: Annotation) -> Option<Annotation> {
 /// The feedback draft, its notices and the work running on it.
 pub struct Feedback {
     files: Files,
+    persistence: Option<Arc<PersistenceWorker>>,
     capturer: Option<Arc<dyn Capturer>>,
     picker: Option<FilePicker>,
     frame_hop: FrameHop,
@@ -315,6 +320,7 @@ impl Feedback {
             picker,
             frame_hop,
             picture_timeout,
+            persistence,
         } = options;
         let files = match store {
             Some(store) => Files::Disk(store),
@@ -326,6 +332,7 @@ impl Feedback {
             .and_then(|bytes| read_pending(&bytes));
         let mut this = Self {
             files,
+            persistence,
             capturer,
             picker,
             frame_hop: frame_hop.unwrap_or_else(|| {
@@ -489,6 +496,7 @@ impl Feedback {
                 height: f32::from(bounds.size.height),
             },
             scale: window.scale_factor(),
+            window_id: window_id_from_handle(window),
         };
         tracing::debug!(?target, "feedback capture: taking the picture");
         let capturer = self.capturer.clone();
@@ -510,9 +518,65 @@ impl Feedback {
         }));
     }
 
+    /// Validates `picture` against draft constraints without writing yet, returning
+    /// `(stored_name, picture)` when ready to persist.
+    fn validate_screenshot(
+        &self,
+        picture: Result<Picture, CaptureError>,
+    ) -> Result<(String, Picture), String> {
+        let picture = picture.map_err(|e| {
+            tracing::warn!(error = %e, "feedback capture failed");
+            capture_error_text(&e)
+        })?;
+        if self.locked() {
+            return Err(SUBMISSION_LOCKED_TEXT.to_string());
+        }
+        let usage = self.draft.usage();
+        if usage.count >= MAX_ATTACHMENTS {
+            return Err(DRAFT_FULL_TEXT.to_string());
+        }
+        let size = picture.png.len() as u64;
+        if size > MAX_IMAGE_BYTES {
+            return Err(Refusal::ImageTooLarge.sentence("The screenshot"));
+        }
+        let sent = upload_bytes(AttachmentKind::Screenshot, size);
+        if usage.bytes.saturating_add(sent) > MAX_TOTAL_BYTES {
+            return Err(Refusal::TotalTooLarge.sentence("The screenshot"));
+        }
+        let stored_name = self
+            .draft
+            .next_stored_name(AttachmentKind::Screenshot, FileKind::Png);
+        Ok((stored_name, picture))
+    }
+
+    /// Commits a screenshot whose PNG bytes have already been written to disk/memory.
+    fn commit_screenshot(
+        &mut self,
+        stored_name: String,
+        width: u32,
+        height: u32,
+        size: u64,
+    ) -> AttachmentId {
+        let id = AttachmentId::new();
+        self.draft.attachments.push(Attachment {
+            id: id.clone(),
+            kind: AttachmentKind::Screenshot,
+            original_name: stored_name.clone(),
+            stored_name,
+            size,
+            width: Some(width),
+            height: Some(height),
+            boxes: Vec::new(),
+            rendered: false,
+        });
+        self.set_notices(Vec::new());
+        self.save();
+        id
+    }
+
     /// The picture, or `None` when the picture's time limit passed first. A
     /// picture that comes at or after the limit is dropped too: nothing of
-    /// it is written (the file is written only here, on the UI thread).
+    /// it is written.
     fn finish_capture(
         &mut self,
         generation: u64,
@@ -523,8 +587,6 @@ impl Feedback {
         if !self.capturing || generation != self.capture_generation {
             return;
         }
-        self.capturing = false;
-        self.capture = None;
         let waited = cx
             .background_executor()
             .now()
@@ -539,6 +601,66 @@ impl Feedback {
                 Err(CaptureError::Failed(CAPTURE_TOO_SLOW.to_string()))
             }
         };
+        if let (Some(worker), Files::Disk(store)) = (&self.persistence, &self.files) {
+            match self.validate_screenshot(picture) {
+                Ok((stored_name, pic)) => {
+                    let dir = match store.prepare_write_file(&stored_name) {
+                        Ok(dir) => dir,
+                        Err(e) => {
+                            self.capturing = false;
+                            self.capture = None;
+                            tracing::warn!(error = %e, file = %stored_name, "could not write the screenshot");
+                            self.set_notices(vec![io_text(&e)]);
+                            cx.emit(FeedbackEvent::RevealPane);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let (width, height, size) = (pic.width, pic.height, pic.png.len() as u64);
+                    let write = worker.write_confirmed(dir, stored_name.clone(), pic.png);
+                    self.capture = Some(cx.spawn(async move |this, cx| {
+                        let written = write.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.capturing || generation != this.capture_generation {
+                                return;
+                            }
+                            this.capturing = false;
+                            this.capture = None;
+                            match written {
+                                Ok(()) => {
+                                    if this.locked() {
+                                        this.files.remove(&stored_name);
+                                        this.set_notices(vec![SUBMISSION_LOCKED_TEXT.to_string()]);
+                                        cx.emit(FeedbackEvent::RevealPane);
+                                    } else {
+                                        let id = this.commit_screenshot(stored_name, width, height, size);
+                                        this.annotating = Some(id.clone());
+                                        cx.emit(FeedbackEvent::OpenAnnotator(id));
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, file = %stored_name, "could not write the screenshot");
+                                    this.set_notices(vec![io_text(&e)]);
+                                    cx.emit(FeedbackEvent::RevealPane);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }));
+                    return;
+                }
+                Err(sentence) => {
+                    self.capturing = false;
+                    self.capture = None;
+                    self.set_notices(vec![sentence]);
+                    cx.emit(FeedbackEvent::RevealPane);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.capturing = false;
+        self.capture = None;
         match self.add_screenshot(picture) {
             Ok(id) => {
                 self.annotating = Some(id.clone());
@@ -557,51 +679,17 @@ impl Feedback {
         &mut self,
         picture: Result<Picture, CaptureError>,
     ) -> Result<AttachmentId, String> {
-        let picture = picture.map_err(|e| {
-            tracing::warn!(error = %e, "feedback capture failed");
-            capture_error_text(&e)
-        })?;
-        // The draft was sent while the picture was taken: what a success
-        // deletes must be only what was sent.
-        if self.locked() {
-            return Err(SUBMISSION_LOCKED_TEXT.to_string());
-        }
-        // The draft may have filled up while the picture was taken.
-        let usage = self.draft.usage();
-        if usage.count >= MAX_ATTACHMENTS {
-            return Err(DRAFT_FULL_TEXT.to_string());
-        }
-        let size = picture.png.len() as u64;
-        if size > MAX_IMAGE_BYTES {
-            return Err(Refusal::ImageTooLarge.sentence("The screenshot"));
-        }
-        // Counted as it will be sent: with its annotated copy.
-        let sent = upload_bytes(AttachmentKind::Screenshot, size);
-        if usage.bytes.saturating_add(sent) > MAX_TOTAL_BYTES {
-            return Err(Refusal::TotalTooLarge.sentence("The screenshot"));
-        }
-        let stored_name = self
-            .draft
-            .next_stored_name(AttachmentKind::Screenshot, FileKind::Png);
+        let (stored_name, picture) = self.validate_screenshot(picture)?;
         self.files.write(&stored_name, &picture.png).map_err(|e| {
             tracing::warn!(error = %e, file = %stored_name, "could not write the screenshot");
             io_text(&e)
         })?;
-        let id = AttachmentId::new();
-        self.draft.attachments.push(Attachment {
-            id: id.clone(),
-            kind: AttachmentKind::Screenshot,
-            original_name: stored_name.clone(),
+        Ok(self.commit_screenshot(
             stored_name,
-            size,
-            width: Some(picture.width),
-            height: Some(picture.height),
-            boxes: Vec::new(),
-            rendered: false,
-        });
-        self.set_notices(Vec::new());
-        self.save();
-        Ok(id)
+            picture.width,
+            picture.height,
+            picture.png.len() as u64,
+        ))
     }
 
     /// Asks the picker for files and adds them one by one, in order. Each
@@ -1156,11 +1244,82 @@ impl Feedback {
         true
     }
 
+    /// Prepares `submission.json` for [`mark_sent`] and, when `persistence` is
+    /// configured, returns an async task that writes it off the UI thread.
+    pub(crate) fn mark_sent_async(
+        &mut self,
+        to: SentTo,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        let worker = self.persistence.clone()?;
+        let Files::Disk(store) = &self.files else {
+            return None;
+        };
+        let Some(pending) = self.pending.as_mut() else {
+            return Some(Task::ready(false));
+        };
+        if pending.sent == Some(to) && pending.awaiting {
+            return Some(Task::ready(true));
+        }
+        let before = (pending.sent, pending.awaiting);
+        pending.sent = Some(to);
+        pending.awaiting = true;
+        let prepared = store.prepare_submission_dir().and_then(|dir| {
+            let json = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
+            Ok((dir, json))
+        });
+        let (dir, json) = match prepared {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not prepare the pending feedback submission");
+                pending.sent = before.0;
+                pending.awaiting = before.1;
+                self.add_notice(io_text(&e));
+                cx.notify();
+                return Some(Task::ready(false));
+            }
+        };
+        cx.notify();
+        let write = worker.write_confirmed(dir, SUBMISSION_FILE.to_owned(), json);
+        Some(cx.spawn(async move |this, cx| match write.await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not save the pending feedback submission");
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(pending) = this.pending.as_mut() {
+                        pending.sent = before.0;
+                        pending.awaiting = before.1;
+                    }
+                    this.add_notice(io_text(&e));
+                    cx.notify();
+                });
+                false
+            }
+        }))
+    }
+
     /// Writes `submission.json`; whether it was written (a failure is said).
     fn save_pending(&mut self) -> bool {
         let Some(pending) = &self.pending else {
             return false;
         };
+        if let (Some(worker), Files::Disk(store)) = (&self.persistence, &self.files) {
+            let prepared = store.prepare_submission_dir().and_then(|dir| {
+                let json = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
+                Ok((dir, json))
+            });
+            return match prepared {
+                Ok((dir, json)) => {
+                    worker.enqueue(dir, SUBMISSION_FILE.to_owned(), json, None);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not save the pending feedback submission");
+                    self.add_notice(io_text(&e));
+                    false
+                }
+            };
+        }
         let written = serde_json::to_vec_pretty(pending)
             .map_err(std::io::Error::other)
             .and_then(|json| self.files.write_submission(&json));
@@ -1193,6 +1352,20 @@ impl Feedback {
     /// changed, so the last success sentence goes.
     fn save(&mut self) -> bool {
         self.result = None;
+        if let (Some(worker), Files::Disk(store)) = (&self.persistence, &self.files) {
+            return match store.prepare_save(&self.draft) {
+                Ok((dir, json)) => {
+                    worker.enqueue(dir, DRAFT_FILE.to_owned(), json, None);
+                    self.idea_save = None;
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not save the feedback draft");
+                    self.add_notice(io_text(&e));
+                    false
+                }
+            };
+        }
         match self.files.save(&self.draft) {
             Ok(()) => {
                 // The whole draft is written, a waiting main idea with it.

@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -477,7 +478,7 @@ pub struct DaemonLink {
     shared: Arc<Shared>,
     cmd: Commander,
     stop: Arc<Notify>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DaemonLink {
@@ -505,12 +506,13 @@ impl DaemonLink {
     /// or for a process: the relay closes, a port-forward's `ssh` and an
     /// `ssh` call under way are killed with their process groups, and the
     /// forward's folder is removed.
-    pub fn start(config: LinkConfig) -> (DaemonLink, mpsc::Receiver<Action>) {
+    /// # Errors
+    /// Returns an error if the link's Tokio runtime or OS thread cannot be created.
+    pub fn start(config: LinkConfig) -> io::Result<(DaemonLink, mpsc::Receiver<Action>)> {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("tokio runtime builds");
+            .build()?;
         let handle = runtime.handle().clone();
         let shared = Arc::new(Shared::default());
         let stop = Arc::new(Notify::new());
@@ -532,8 +534,7 @@ impl DaemonLink {
                     // name being looked up for a remote daemon's HTTPS), so
                     // whoever joins this thread never waits on the network.
                     runtime.shutdown_background();
-                })
-                .expect("link thread spawns")
+                })?
         };
         let link = DaemonLink {
             cmd: Commander {
@@ -543,20 +544,44 @@ impl DaemonLink {
             },
             shared,
             stop,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         };
-        (link, rx)
+        Ok((link, rx))
+    }
+
+    /// Stops the link thread and returns its join handle so a caller can
+    /// join it off the UI thread.
+    pub(crate) fn begin_shutdown(&self) -> Option<JoinHandle<()>> {
+        // `notify_one` stores a permit, so this works even before the loop polls.
+        self.stop.notify_one();
+        lock(&self.thread).take()
+    }
+
+    /// Signals the link thread to stop and joins it off the calling thread.
+    pub fn detach_shutdown(self) -> impl Future<Output = ()> + Send + 'static {
+        let thread = self.begin_shutdown();
+        async move {
+            let Some(thread) = thread else {
+                return;
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            if std::thread::Builder::new()
+                .name("smithagents-link-reap".into())
+                .spawn(move || {
+                    let _ = thread.join();
+                    let _ = tx.send(());
+                })
+                .is_err()
+            {
+                return;
+            }
+            let _ = rx.await;
+        }
     }
 
     /// Stops the link thread and waits for it. The daemon is left running.
-    pub fn shutdown(mut self) {
-        self.stop_and_join();
-    }
-
-    fn stop_and_join(&mut self) {
-        // `notify_one` stores a permit, so this works even before the loop polls.
-        self.stop.notify_one();
-        if let Some(thread) = self.thread.take() {
+    pub fn shutdown(self) {
+        if let Some(thread) = self.begin_shutdown() {
             let _ = thread.join();
         }
     }
@@ -582,7 +607,7 @@ impl DaemonLink {
 
     /// Whether the link thread has ended (shut down, or nobody listens).
     pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(|t| t.is_finished())
+        lock(&self.thread).as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Port and token of the connected daemon, for the web tabs: for a
@@ -1101,7 +1126,9 @@ fn tell_if_lost(error: &ClientError, lost: Option<&Notify>) {
 
 impl Drop for DaemonLink {
     fn drop(&mut self) {
-        self.stop_and_join();
+        if let Some(thread) = self.begin_shutdown() {
+            let _ = thread.join();
+        }
     }
 }
 
