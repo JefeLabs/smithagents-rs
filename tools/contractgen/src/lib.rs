@@ -7,10 +7,12 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use smithagents_core::action::{ActionBatch, ActionRun, StartRunsRequest};
+use smithagents_core::action::{
+    ActionBatch, ActionRun, ApproveBatch, ApproveRun, RunFilter, StartRunsRequest,
+};
 use smithagents_core::agent::{
     AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest, Effort,
-    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, Role, SendMessageRequest,
+    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role, SendMessageRequest,
     SetSourceControlRequest,
 };
 use smithagents_core::daemon::{
@@ -22,16 +24,20 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, ListIntentsQuery, Patch,
+    AgentDefaults, AnswerInput, CreateIntentRequest, EditItemRequest, IdeaActionRequest, Intent,
+    IntentKind, IntentState, IntentVersion, ListIntentsQuery, Patch, RecordIntentRequest,
     ReviewAction, SetIntentProgramRequest,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::plugin::{
-    Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginStatus, ResourceItem, ValuesPage,
+    Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, ResourceItem,
+    ToolInfo, ValuesPage, ValuesQuery,
 };
 use smithagents_core::program::{ProgramStatus, ProgramsStatus};
-use smithagents_core::secrets::{PointerInput, SecretsOverview};
+use smithagents_core::secrets::{
+    AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
+};
 use uuid::Uuid;
 
 const WIRE_SCHEMA_REL: &str = "crates/core/wire-schema.json";
@@ -181,7 +187,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 54] = [
+    let entries: [(&str, Result<Value, String>); 69] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -190,11 +196,17 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("AgentDefaults", schema_entry::<AgentDefaults>()),
         ("AgentProgram", schema_entry::<AgentProgram>()),
         ("AgentState", schema_entry::<AgentState>()),
+        ("AgentVariable", schema_entry::<AgentVariable>()),
+        ("AnswerInput", schema_entry::<AnswerInput>()),
+        ("ApproveBatch", schema_entry::<ApproveBatch>()),
+        ("ApproveRun", schema_entry::<ApproveRun>()),
         ("Catalog", schema_entry::<Catalog>()),
         ("ChatMessage", schema_entry::<ChatMessage>()),
+        ("CheckRequest", schema_entry::<CheckRequest>()),
         ("CreateAgentRequest", schema_entry::<CreateAgentRequest>()),
         ("CreateIntentRequest", schema_entry::<CreateIntentRequest>()),
         ("DaemonInfo", schema_entry::<DaemonInfo>()),
+        ("EditItemRequest", schema_entry::<EditItemRequest>()),
         ("Effort", schema_entry::<Effort>()),
         ("ErrorBody", schema_entry::<ErrorBody>()),
         ("Event", schema_entry::<Event>()),
@@ -207,6 +219,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("FeedbackTargets", schema_entry::<FeedbackTargets>()),
         ("Health", schema_entry::<Health>()),
         ("HostInfo", schema_entry::<HostInfo>()),
+        ("IdeaActionRequest", schema_entry::<IdeaActionRequest>()),
         ("IdentifyQuery", schema_entry::<IdentifyQuery>()),
         ("IdentifyResponse", schema_entry::<IdentifyResponse>()),
         ("InstallAnswer", schema_entry::<InstallAnswer>()),
@@ -214,7 +227,9 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("Intent", schema_entry::<Intent>()),
         ("IntentKind", schema_entry::<IntentKind>()),
         ("IntentState", schema_entry::<IntentState>()),
+        ("IntentVersion", schema_entry::<IntentVersion>()),
         ("ItemsPage", schema_entry::<ItemsPage>()),
+        ("ItemsQuery", schema_entry::<ItemsQuery>()),
         ("Limits", schema_entry::<Limits>()),
         ("LimitsStatus", schema_entry::<LimitsStatus>()),
         ("ListAgentsQuery", schema_entry::<ListAgentsQuery>()),
@@ -225,11 +240,15 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("PointerInput", schema_entry::<PointerInput>()),
         ("ProgramStatus", schema_entry::<ProgramStatus>()),
         ("ProgramsStatus", schema_entry::<ProgramsStatus>()),
+        ("RecordIntentRequest", schema_entry::<RecordIntentRequest>()),
         ("Repo", schema_entry::<Repo>()),
         ("RepoMatch", schema_entry::<RepoMatch>()),
+        ("RepoMatchQuery", schema_entry::<RepoMatchQuery>()),
         ("ResourceItem", schema_entry::<ResourceItem>()),
         ("ReviewAction", schema_entry::<ReviewAction>()),
         ("Role", schema_entry::<Role>()),
+        ("RunFilter", schema_entry::<RunFilter>()),
+        ("SecretStatus", schema_entry::<SecretStatus>()),
         ("SecretsOverview", schema_entry::<SecretsOverview>()),
         ("SendMessageRequest", schema_entry::<SendMessageRequest>()),
         (
@@ -241,10 +260,14 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
             schema_entry::<SetSourceControlRequest>(),
         ),
         ("StartRunsRequest", schema_entry::<StartRunsRequest>()),
+        ("ToolInfo", schema_entry::<ToolInfo>()),
         ("ValuesPage", schema_entry::<ValuesPage>()),
+        ("ValuesQuery", schema_entry::<ValuesQuery>()),
     ];
     for (name, schema) in entries {
-        schemas.insert(name.to_owned(), schema?);
+        if schemas.insert(name.to_owned(), schema?).is_some() {
+            return Err(format!("{name} is in the wire's schemas twice"));
+        }
     }
     Ok(schemas)
 }
@@ -614,4 +637,182 @@ pub fn check(root: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Core types that derive `JsonSchema` and that the routes' code names,
+    /// but that never cross the wire themselves.
+    const OFF_THE_WIRE: [&str; 1] = [
+        // The typed filter both sides build `GET /v1/intents`' query from
+        // and read it into; the query on the wire is `ListIntentsQuery`.
+        "IntentFilter",
+    ];
+
+    /// The folders whose code reads and writes the routes' bodies: the
+    /// daemon's handlers and the client's calls.
+    const ROUTE_CODE: [&str; 2] = ["crates/server/src/api", "crates/client/src/api"];
+
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// Every `.rs` file under `dir`, but the handlers' own `tests.rs`.
+    fn rust_sources(dir: &Path) -> Vec<String> {
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources.extend(rust_sources(&path));
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                sources.push(fs::read_to_string(&path).unwrap());
+            }
+        }
+        sources
+    }
+
+    /// The public types of `smithagents-core` whose attributes derive
+    /// `JsonSchema`.
+    fn core_schema_types(root: &Path) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for source in rust_sources(&root.join("crates/core/src")) {
+            let mut attrs = String::new();
+            let mut depth = 0i32;
+            for line in source.lines().map(str::trim) {
+                if depth > 0 || line.starts_with("#[") {
+                    attrs.push_str(line);
+                    depth += line.chars().fold(0, |d, c| match c {
+                        '[' => d + 1,
+                        ']' => d - 1,
+                        _ => d,
+                    });
+                    continue;
+                }
+                if line.starts_with("//") {
+                    continue;
+                }
+                if attrs.contains("JsonSchema") {
+                    let item = ["pub struct ", "pub enum ", "pub type "]
+                        .iter()
+                        .find_map(|kw| line.strip_prefix(kw));
+                    if let Some(item) = item {
+                        let end = item
+                            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .unwrap_or(item.len());
+                        names.insert(item[..end].to_owned());
+                    }
+                }
+                attrs.clear();
+            }
+        }
+        names
+    }
+
+    /// Where the path at the start of `rest` ends: after its `{...}` group
+    /// when it has one, else at the first character a path does not hold.
+    fn path_end(rest: &str) -> usize {
+        let mut depth = 0usize;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                c if depth > 0 || c.is_alphanumeric() || c == '_' || c == ':' => {}
+                _ => return i,
+            }
+        }
+        rest.len()
+    }
+
+    /// The names every `smithagents_core::` path in `source` brings in: a
+    /// path's last segment, or each name of its `{...}` group.
+    fn core_names(source: &str) -> BTreeSet<String> {
+        const PREFIX: &str = "smithagents_core::";
+        let mut names = BTreeSet::new();
+        for (at, _) in source.match_indices(PREFIX) {
+            let rest = &source[at + PREFIX.len()..];
+            let path = &rest[..path_end(rest)];
+            let words = path.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            for word in words.filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase())) {
+                names.insert(word.to_owned());
+            }
+        }
+        names
+    }
+
+    /// A route's body or query whose type changes without the wire's hash
+    /// changing is a break nobody sees: every core type with a schema that
+    /// the routes' code names is in the hashed document, as a schema of its
+    /// own or as a definition inside one.
+    #[test]
+    fn every_schema_type_the_routes_name_is_in_the_hashed_document() {
+        let root = workspace_root();
+        let schemas = collect_schemas().unwrap();
+        let mut hashed: BTreeSet<&str> = schemas.keys().map(String::as_str).collect();
+        for schema in schemas.values() {
+            if let Some(defs) = schema.get("$defs").and_then(Value::as_object) {
+                hashed.extend(defs.keys().map(String::as_str));
+            }
+        }
+        let schema_types = core_schema_types(&root);
+        assert!(
+            schema_types.contains("ActionRun") && schema_types.contains("Intent"),
+            "the scan of core's sources found its types: {schema_types:?}"
+        );
+
+        let mut named = BTreeSet::new();
+        for dir in ROUTE_CODE {
+            let sources = rust_sources(&root.join(dir));
+            assert!(!sources.is_empty(), "{dir} holds the routes' code");
+            for source in sources {
+                named.extend(core_names(&source));
+            }
+        }
+        assert!(named.contains("CreateIntentRequest"), "{named:?}");
+
+        let missing: Vec<&str> = named
+            .iter()
+            .map(String::as_str)
+            .filter(|n| schema_types.contains(*n))
+            .filter(|n| !hashed.contains(n) && !OFF_THE_WIRE.contains(n))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the routes use these core types, but the wire's hash does not cover their \
+             schemas; add each to `collect_schemas`: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn every_schema_is_kept_under_its_own_type_name() {
+        for (name, schema) in collect_schemas().unwrap() {
+            assert_eq!(
+                schema["title"],
+                name.as_str(),
+                "{name}'s schema is another type's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_kept_off_the_wire_is_still_a_core_schema_type() {
+        let schema_types = core_schema_types(&workspace_root());
+        for name in OFF_THE_WIRE {
+            assert!(
+                schema_types.contains(name),
+                "{name} is no longer a core schema type"
+            );
+        }
+    }
 }
