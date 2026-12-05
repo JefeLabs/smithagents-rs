@@ -1,6 +1,6 @@
 # Area 1: Plugin FFI Soundness & Runtime Consolidation (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-1).
 Audit area: **Area 1 (P0 — Critical)**.
 Legend: **`[decided]`** = confirmed by owner in review. **`[my call]`** = proposed by designer; owner should check (collected in Section 9).
 
