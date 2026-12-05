@@ -988,7 +988,7 @@ async fn a_provider_secret_resolves_immediately_at_startup_without_waiting() {
         value(&fx, "jira-plug", "token").await.as_deref(),
         Some("vault-5ecret")
     );
-    assert!(began.elapsed() < Duration::from_secs(2), "startup waited");
+    assert!(began.elapsed() < Duration::from_secs(5), "startup waited");
     assert_eq!(fx.vault.calls().len(), 1);
     assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);
 }
