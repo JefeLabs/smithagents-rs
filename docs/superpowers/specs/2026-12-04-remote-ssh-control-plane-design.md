@@ -1,6 +1,6 @@
 # Area 7: Remote SSH Control Plane & `scripts.rs` Redesign (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-7).
 Audit area: **Area 7 (P2 — High-Med)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).
 
