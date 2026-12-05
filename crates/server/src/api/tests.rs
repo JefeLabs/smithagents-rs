@@ -825,3 +825,264 @@ mod liveness {
         }
     }
 }
+
+mod compression_tests {
+    use std::convert::Infallible;
+    use std::io::Read;
+
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn gunzip(bytes: &[u8]) -> Vec<u8> {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn unzstd(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::decode_all(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn compression_layer_compresses_eligible_bodies_and_skips_others() {
+        let payload = "x".repeat(2048);
+        let small = "x".repeat(COMPRESSION_MIN_BYTES as usize - 1);
+
+        let app =
+            Router::new()
+                .route(
+                    "/json-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "application/json")],
+                                payload.clone(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/json-small",
+                    get({
+                        let small = small.clone();
+                        move || async move {
+                            ([(header::CONTENT_TYPE, "application/json")], small.clone())
+                        }
+                    }),
+                )
+                .route(
+                    "/text-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                                payload.clone(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/svg-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+                                payload.clone(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/png-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "image/png")],
+                                payload.clone().into_bytes(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/webp-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "image/webp")],
+                                payload.clone().into_bytes(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/octet-large",
+                    get({
+                        let payload = payload.clone();
+                        move || async move {
+                            (
+                                [(header::CONTENT_TYPE, "application/octet-stream")],
+                                payload.clone().into_bytes(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/upgrade",
+                    get(|| async {
+                        Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header(header::UPGRADE, "websocket")
+                            .header(header::CONNECTION, "upgrade")
+                            .body(Body::empty())
+                            .unwrap()
+                    }),
+                )
+                .layer(compression_layer());
+
+        // Eligible types >= 1024 B compress with gzip and zstd.
+        for path in ["/json-large", "/text-large", "/svg-large"] {
+            let gz_req = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap();
+            let gz_res = app.clone().oneshot(gz_req).await.unwrap();
+            assert_eq!(
+                gz_res
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "{path} gzip"
+            );
+            let gz_bytes = gz_res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                gunzip(&gz_bytes),
+                payload.as_bytes(),
+                "{path} gzip roundtrip"
+            );
+
+            let zstd_req = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT_ENCODING, "zstd")
+                .body(Body::empty())
+                .unwrap();
+            let zstd_res = app.clone().oneshot(zstd_req).await.unwrap();
+            assert_eq!(
+                zstd_res
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("zstd"),
+                "{path} zstd"
+            );
+            let zstd_bytes = zstd_res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                unzstd(&zstd_bytes),
+                payload.as_bytes(),
+                "{path} zstd roundtrip"
+            );
+        }
+
+        // Below threshold, binary images, octet-stream, and 101 upgrades are never compressed.
+        for path in [
+            "/json-small",
+            "/png-large",
+            "/webp-large",
+            "/octet-large",
+            "/upgrade",
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT_ENCODING, "gzip, zstd")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert!(
+                res.headers().get(header::CONTENT_ENCODING).is_none(),
+                "{path} unexpectedly compressed: {:?}",
+                res.headers().get(header::CONTENT_ENCODING)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compression_layer_leaves_sse_uncompressed_and_unbuffered() {
+        let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+        let rx = Arc::new(std::sync::Mutex::new(Some(rx)));
+        let app = Router::new()
+            .route(
+                "/sse",
+                get({
+                    let rx = Arc::clone(&rx);
+                    move || {
+                        let stream =
+                            UnboundedReceiverStream::new(rx.lock().unwrap().take().unwrap());
+                        async move {
+                            (
+                                [
+                                    (
+                                        header::CONTENT_TYPE.as_str(),
+                                        "text/event-stream; charset=utf-8",
+                                    ),
+                                    (header::CACHE_CONTROL.as_str(), "no-cache"),
+                                    (STREAM_HEADER.0, STREAM_HEADER.1),
+                                ],
+                                Body::from_stream(stream),
+                            )
+                        }
+                    }
+                }),
+            )
+            .layer(compression_layer());
+
+        let req = Request::builder()
+            .uri("/sse")
+            .header(header::ACCEPT_ENCODING, "gzip, zstd")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+
+        let mut body = res.into_body();
+        // Send first SSE chunk while stream remains open; it must arrive immediately
+        // without waiting for more bytes or EOF.
+        let first = "data: {\"type\":\"start\"}\n\n";
+        tx.send(Ok(Bytes::from_static(first.as_bytes()))).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("SSE chunk was buffered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap().as_ref(), first.as_bytes());
+
+        // Send a large SSE chunk (> 1024 B) and DONE, proving it remains uncompressed.
+        let large_chunk = format!("data: {{\"delta\":\"{}\"}}\n\n", "a".repeat(2048));
+        tx.send(Ok(Bytes::from(large_chunk.clone()))).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("second SSE chunk arrived")
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap().as_ref(), large_chunk.as_bytes());
+
+        drop(tx);
+        assert!(body.frame().await.is_none());
+    }
+}

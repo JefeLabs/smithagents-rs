@@ -25,7 +25,7 @@ use axum::extract::{
     DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Path, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -68,6 +68,8 @@ use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::events::{BusError, DeltaHub, DeltaRx, EventBus, Subscription, TurnDelta};
@@ -84,6 +86,7 @@ use crate::tasks::TaskScope;
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
 
 pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(super) const COMPRESSION_MIN_BYTES: u64 = 1024;
 pub(super) const MAX_MESSAGE_LIMIT: u32 = 1000;
 pub(super) const DEFAULT_LIST_LIMIT: u32 = 200;
 pub(super) const MAX_LIST_LIMIT: u32 = 1000;
@@ -237,6 +240,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .fallback(not_found)
         .layer(middleware::from_fn(map_method_not_allowed))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(compression_layer())
         .layer(middleware::from_fn_with_state(
             AuthConfig {
                 token: Arc::clone(&state.token),
@@ -244,6 +248,55 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             },
             authenticate,
         ))
+}
+
+/// Compresses eligible API responses (`gzip` or `zstd`) at or above
+/// [`COMPRESSION_MIN_BYTES`] when `Accept-Encoding` permits.
+///
+/// Never compresses WebSocket upgrades (`/v1/events`), SSE / streaming chat
+/// responses (`text/event-stream` or `x-vercel-ai-ui-message-stream`), or
+/// binary payloads (`image/png`, `image/jpeg`, `image/webp`, `image/gif`,
+/// `application/octet-stream`, etc.). Compresses `application/json`, `text/*`
+/// (except `text/event-stream`), and `image/svg+xml`.
+pub(super) fn compression_layer() -> CompressionLayer<impl Predicate + Clone> {
+    let predicate = SizeAbove::new(COMPRESSION_MIN_BYTES)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::SSE)
+        .and(compressible_response);
+    CompressionLayer::new()
+        .gzip(true)
+        .zstd(true)
+        .compress_when(predicate)
+}
+
+fn compressible_response(
+    status: StatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    if status == StatusCode::SWITCHING_PROTOCOLS || headers.contains_key(header::UPGRADE) {
+        return false;
+    }
+    if headers.contains_key(STREAM_HEADER.0) {
+        return false;
+    }
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
+    media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("image/svg+xml")
+        || media_type
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
 }
 
 pub(super) fn cors_layer() -> CorsLayer {
