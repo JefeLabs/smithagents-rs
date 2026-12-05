@@ -1,6 +1,6 @@
 # SmithAgents Architectural Remediation Index
 
-Status: draft for review (2026-12-04).
+Status: in progress (remed/integration).
 
 This index maps every weak point, soundness/security risk, and bad practice identified in the 2026-12-04 workspace architectural audit into **9 core remediation specs** plus **2 complementary enhancement specs** under `docs/superpowers/specs/`. Each spec is self-contained and ready for its own **review → implementation plan → execution** cycle.
 
@@ -30,6 +30,8 @@ This index maps every weak point, soundness/security risk, and bad practice iden
 ---
 
 ## Cross-Cutting Pre-Work (Workspace Guardrail)
+
+**Status:** Implemented (`remed/prework` merged into `remed/integration`; `unwrap_used`/`expect_used`/`cast_possible_wrap`/`missing_errors_doc`/`too_many_lines`/`cognitive_complexity` at `"warn"` in `Cargo.toml`, with `allow-unwrap-in-tests` / `allow-expect-in-tests` in `clippy.toml`).
 
 Before (or alongside) Wave 1, add a curated `[workspace.lints.clippy]` baseline to root `Cargo.toml` (e.g., denying `unwrap_used` / `expect_used` in production targets, warning on `cast_possible_wrap`, `missing_errors_doc`, `too_many_lines`, and `cognitive_complexity`) so newly refactored modules inherit strict static guardrails automatically.
 
