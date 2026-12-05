@@ -1,6 +1,6 @@
 # Area 4: Daemon Lifecycle, Concurrency & Service Wiring (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-4).
 Audit area: **Area 4 (P1 — High)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 7).
 
