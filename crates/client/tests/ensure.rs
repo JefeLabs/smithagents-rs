@@ -42,8 +42,12 @@ const TEST_DEADLINE: Duration = Duration::from_secs(60);
 const DEAD_PID: u32 = i32::MAX as u32;
 
 /// Bounds a whole test body, on top of the finer `within` bounds inside it.
-/// The daemon binary is resolved first, so a cold build of it never counts
-/// against (and is never reported as) a test running out of time.
+/// The daemon binary is resolved first, so a cold build of it, and its
+/// first run, which macOS can hold for seconds ([`daemon_bin`] runs it once
+/// with `--version`), never count against (and are never reported as) a
+/// test running out of time or a daemon not ready in time. The scripts these
+/// tests write in its place are run once as they are written
+/// ([`shell_script`]).
 async fn bounded<T>(test: impl Future<Output = T>) -> T {
     daemon_bin();
     tokio::time::timeout(TEST_DEADLINE, test)
@@ -531,17 +535,20 @@ async fn a_lost_start_outwaits_a_winner_that_is_slow_to_publish_its_lockfile() {
         let from = lockfile_path(winner_home.path());
         let to = lockfile_path(home.path());
         let lock_path = home.path().join("run").join("daemon.lock");
+        // Both times count from the call's start, so a sleep that wakes late
+        // on a busy machine never pushes the lockfile past the call's 5 s.
+        let began = tokio::time::Instant::now();
         let publish = tokio::spawn({
             let to = to.clone();
             let lock_path = lock_path.clone();
             let started = started.clone();
             async move {
-                tokio::time::sleep(Duration::from_millis(3500)).await;
+                tokio::time::sleep_until(began + Duration::from_millis(3500)).await;
                 // A round is about a second on an idle machine and longer on a
-                // busy one: wait up to one second more for the second start,
-                // still within the call's 5 s, before the lockfile appears.
-                let more = tokio::time::Instant::now() + Duration::from_millis(1000);
-                while starts(&started) < 2 && tokio::time::Instant::now() < more {
+                // busy one: wait for the second start, up to 4.5 s in all,
+                // before the lockfile appears.
+                let latest = began + Duration::from_millis(4500);
+                while starts(&started) < 2 && tokio::time::Instant::now() < latest {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 let lock_guard = std::fs::OpenOptions::new()
