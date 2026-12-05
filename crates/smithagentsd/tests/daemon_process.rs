@@ -2885,7 +2885,7 @@ fn every_cleared_environment_keeps_both_switches() {
             "a plugin's command, no daemon",
         ),
         (
-            "crates/client/src/remote/scripts.rs",
+            "crates/client/tests/remote_scripts.rs",
             "its own tests' shell stand-ins, no daemon of the build",
         ),
         (
