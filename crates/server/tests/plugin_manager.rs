@@ -1334,6 +1334,17 @@ impl FileStore {
         conn.close().await.unwrap();
     }
 
+    async fn cache_exec(&self, sql: &'static str) {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(Store::cache_db_path(&self.db))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
     /// The raw `settings_json` of `id`.
     async fn settings_json(&self, id: &str) -> String {
         use sqlx::Connection;
@@ -1506,7 +1517,7 @@ async fn new_settings_repair_an_unreadable_plugin_and_keep_its_items() {
         )
         .await
         .unwrap();
-    fs.exec("UPDATE resource_sync SET failures = 'many' WHERE plugin_id = 'mended'")
+    fs.cache_exec("UPDATE resource_sync SET failures = 'many' WHERE plugin_id = 'mended'")
         .await;
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let note = "[[settings]]\nkey = \"note\"\nlabel = \"Note\"\nkind = \"text\"\n";
@@ -2708,7 +2719,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
     let stored = env.store.sync_state("typed", "issue").await.unwrap();
 
     // The database refuses every value row, so the rebuild of `issue` fails.
-    fs.exec(
+    fs.cache_exec(
         "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
          BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
     )
@@ -2739,7 +2750,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
 
     // Once the database takes value rows again, the next start rebuilds
     // them and restarts the listing.
-    fs.exec("DROP TRIGGER refuse_values").await;
+    fs.cache_exec("DROP TRIGGER refuse_values").await;
     let gate = Arc::new(Semaphore::new(0));
     let again = gated_pages(&gate);
     let m = env

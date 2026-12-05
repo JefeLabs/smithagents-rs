@@ -204,7 +204,7 @@ impl Store {
         intent: &Intent,
         first_version: &IntentVersion,
     ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         sqlx::query(
             "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
              content_json, agent_id, created_at, updated_at, queued_at, sent_at, \
@@ -242,7 +242,7 @@ impl Store {
     pub async fn get_intent(&self, id: IntentId) -> Result<Option<Intent>, StoreError> {
         let row = sqlx::query("SELECT * FROM intents WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.as_ref()
             .map(|r| intent_from_row(r, &self.unreadable_origins))
@@ -260,19 +260,19 @@ impl Store {
         let rows = match (state, repo_id) {
             (None, None) => {
                 sqlx::query("SELECT * FROM intents ORDER BY updated_at DESC, id")
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
             }
             (Some(state), None) => {
                 sqlx::query("SELECT * FROM intents WHERE state = ? ORDER BY updated_at DESC, id")
                     .bind(state)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
             }
             (None, Some(repo_id)) => {
                 sqlx::query("SELECT * FROM intents WHERE repo_id = ? ORDER BY updated_at DESC, id")
                     .bind(repo_id)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
             }
             (Some(state), Some(repo_id)) => {
@@ -282,7 +282,7 @@ impl Store {
                 )
                 .bind(repo_id)
                 .bind(state)
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?
             }
         };
@@ -311,7 +311,7 @@ impl Store {
                 (None, None, None) => {
                     sqlx::query("SELECT * FROM intents ORDER BY updated_at DESC, id LIMIT ?")
                         .bind(limit)
-                        .fetch_all(&self.pool)
+                        .fetch_all(self.state.reader())
                         .await?
                 }
                 (Some(state), None, None) => sqlx::query(
@@ -319,14 +319,14 @@ impl Store {
                 )
                 .bind(state)
                 .bind(limit)
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?,
                 (None, Some(repo_id), None) => sqlx::query(
                     "SELECT * FROM intents WHERE repo_id = ? ORDER BY updated_at DESC, id LIMIT ?",
                 )
                 .bind(repo_id)
                 .bind(limit)
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?,
                 (Some(state), Some(repo_id), None) => {
                     sqlx::query(
@@ -336,7 +336,7 @@ impl Store {
                     .bind(repo_id)
                     .bind(state)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
                 (None, None, Some((at, id))) => {
@@ -348,7 +348,7 @@ impl Store {
                     .bind(at)
                     .bind(id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
                 (Some(state), None, Some((at, id))) => {
@@ -361,7 +361,7 @@ impl Store {
                     .bind(at)
                     .bind(id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
                 (None, Some(repo_id), Some((at, id))) => {
@@ -374,7 +374,7 @@ impl Store {
                     .bind(at)
                     .bind(id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
                 (Some(state), Some(repo_id), Some((at, id))) => {
@@ -388,7 +388,7 @@ impl Store {
                     .bind(at)
                     .bind(id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
             };
@@ -405,7 +405,7 @@ impl Store {
     /// Returns [`StoreError::Conflict`] on duplicate `(repo_id, slug)`, or
     /// [`StoreError::Corrupt`] / [`StoreError::Sqlx`] on failure.
     pub async fn save_intent(&self, intent: &Intent) -> Result<(), StoreError> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.state.writer().acquire().await?;
         update_intent(&mut conn, intent).await
     }
 
@@ -417,7 +417,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn append_version(&self, v: &IntentVersion) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         let next = next_version(&mut tx, v.intent_id).await?;
         insert_version(&mut tx, v, next).await?;
         tx.commit().await?;
@@ -436,7 +436,7 @@ impl Store {
         intent: &Intent,
         v: &IntentVersion,
     ) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         update_intent(&mut tx, intent).await?;
         let next = next_version(&mut tx, v.intent_id).await?;
         insert_version(&mut tx, v, next).await?;
@@ -451,7 +451,7 @@ impl Store {
         let rows =
             sqlx::query("SELECT * FROM intent_versions WHERE intent_id = ? ORDER BY version")
                 .bind(id.to_string())
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?;
         rows.iter().map(version_from_row).collect()
     }
@@ -464,7 +464,7 @@ impl Store {
             sqlx::query_scalar("SELECT COUNT(*) FROM intents WHERE repo_id = ? AND slug = ?")
                 .bind(repo_id.to_string())
                 .bind(slug)
-                .fetch_one(&self.pool)
+                .fetch_one(self.state.reader())
                 .await?;
         Ok(n > 0)
     }
@@ -477,7 +477,7 @@ impl Store {
             "SELECT * FROM intents WHERE json_extract(phase_json, '$.kind') = 'polishing' \
              ORDER BY created_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         rows.iter()
             .map(|r| intent_from_row(r, &self.unreadable_origins))
@@ -496,7 +496,7 @@ impl Store {
              FROM intents WHERE json_extract(phase_json, '$.kind') = 'polishing' \
              ORDER BY created_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         rows.iter()
             .map(|r| {
@@ -520,7 +520,7 @@ impl Store {
             "SELECT * FROM intents INDEXED BY intents_queued \
              WHERE state = 'queued' ORDER BY queued_at, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         rows.iter()
             .map(|r| intent_from_row(r, &self.unreadable_origins))
@@ -535,7 +535,7 @@ impl Store {
     pub async fn resolved_intent_ids(&self) -> Result<HashSet<IntentId>, StoreError> {
         let ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM intents WHERE state = 'resolved'")
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?;
         ids.iter().map(|id| parse_id(id)).collect()
     }
@@ -555,7 +555,7 @@ impl Store {
              WHERE repo_id = ? AND state != 'resolved' AND origin_json IS NOT NULL",
         )
         .bind(repo_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         for r in &rows {
             let id: IntentId = parse_id(r.try_get("id")?)?;

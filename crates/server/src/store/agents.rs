@@ -80,7 +80,7 @@ impl Store {
         .bind(agent.intent_id.map(|i| i.to_string()))
         .bind(system_prompt_append)
         .bind(enum_to_str(&agent.program)?)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
@@ -91,7 +91,7 @@ impl Store {
     pub async fn get_agent(&self, id: AgentId) -> Result<Option<Agent>, StoreError> {
         let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
             .bind(id.to_string())
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         row.as_ref().map(agent_from_row).transpose()
     }
@@ -105,7 +105,7 @@ impl Store {
         } else {
             "SELECT * FROM agents WHERE closed_at IS NULL ORDER BY created_at, id"
         };
-        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sql).fetch_all(self.state.reader()).await?;
         rows.iter().map(agent_from_row).collect()
     }
 
@@ -125,14 +125,14 @@ impl Store {
                 (true, None) => {
                     sqlx::query("SELECT * FROM agents ORDER BY created_at, id LIMIT ?")
                         .bind(i64::from(limit))
-                        .fetch_all(&self.pool)
+                        .fetch_all(self.state.reader())
                         .await?
                 }
                 (false, None) => sqlx::query(
                     "SELECT * FROM agents WHERE closed_at IS NULL ORDER BY created_at, id LIMIT ?",
                 )
                 .bind(i64::from(limit))
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?,
                 (true, Some((created_at, id))) => {
                     sqlx::query(
@@ -142,7 +142,7 @@ impl Store {
                     .bind(ts(created_at))
                     .bind(id.to_string())
                     .bind(i64::from(limit))
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.state.reader())
                     .await?
                 }
                 (false, Some((created_at, id))) => sqlx::query(
@@ -152,7 +152,7 @@ impl Store {
                 .bind(ts(created_at))
                 .bind(id.to_string())
                 .bind(i64::from(limit))
-                .fetch_all(&self.pool)
+                .fetch_all(self.state.reader())
                 .await?,
             };
         rows.iter().map(agent_from_row).collect()
@@ -168,7 +168,7 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM agents WHERE repo_id = ? AND closed_at IS NULL)",
         )
         .bind(repo_id.to_string())
-        .fetch_one(&self.pool)
+        .fetch_one(self.state.reader())
         .await?;
         Ok(exists != 0)
     }
@@ -184,7 +184,7 @@ impl Store {
         sqlx::query("UPDATE agents SET state = ? WHERE id = ?")
             .bind(enum_to_str(&state)?)
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(())
     }
@@ -196,7 +196,7 @@ impl Store {
         sqlx::query("UPDATE agents SET harness_session_id = ? WHERE id = ?")
             .bind(session)
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(())
     }
@@ -211,7 +211,7 @@ impl Store {
     pub async fn mark_stale_running_agents_dead(&self) -> Result<u64, StoreError> {
         let res = sqlx::query("UPDATE agents SET state = ? WHERE state IN ('working', 'quiet')")
             .bind(enum_to_str(&AgentState::Dead)?)
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(res.rows_affected())
     }
@@ -226,7 +226,7 @@ impl Store {
         sqlx::query("UPDATE agents SET closed_at = ? WHERE id = ? AND closed_at IS NULL")
             .bind(ts(at))
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Store {
         sqlx::query("UPDATE agents SET system_prompt_append = ? WHERE id = ?")
             .bind(text)
             .bind(id.to_string())
-            .execute(&self.pool)
+            .execute(self.state.writer())
             .await?;
         Ok(())
     }
@@ -257,7 +257,7 @@ impl Store {
         let v: Option<Option<String>> =
             sqlx::query_scalar("SELECT system_prompt_append FROM agents WHERE id = ?")
                 .bind(id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.state.reader())
                 .await?;
         Ok(v.flatten())
     }
@@ -275,7 +275,7 @@ impl Store {
         } else {
             "DROP TRIGGER refuse_new_agents"
         };
-        sqlx::query(sql).execute(&self.pool).await.unwrap();
+        sqlx::query(sql).execute(self.state.writer()).await.unwrap();
     }
 }
 

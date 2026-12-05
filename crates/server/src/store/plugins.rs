@@ -796,16 +796,19 @@ async fn restart_listings(
     id: &str,
     kinds: &[String],
     at: DateTime<Utc>,
+    config_epoch: i64,
 ) -> Result<(), StoreError> {
     if kinds.is_empty() {
         return Ok(());
     }
     sqlx::query(
         "UPDATE resource_sync SET cursor = NULL, listing_id = NULL, listing_from_start = 1, \
-         next_due_at = ? WHERE plugin_id = ? AND resource IN (SELECT value FROM json_each(?))",
+         next_due_at = ? WHERE plugin_id = ? AND config_epoch = ? \
+         AND resource IN (SELECT value FROM json_each(?))",
     )
     .bind(ts(at))
     .bind(id)
+    .bind(config_epoch)
     .bind(serde_json::to_string(kinds).map_err(corrupt)?)
     .execute(&mut *conn)
     .await?;
@@ -825,6 +828,21 @@ fn like_pattern(q: &str) -> String {
     out
 }
 
+fn fts5_literal_phrase(q: &str) -> String {
+    // Wrap in double quotes and double internal quotes so FTS5 operators
+    // (`AND`, `OR`, `NOT`, `*`, `-`, `:`, `^`) are treated as literal text.
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('"');
+    for ch in q.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
 impl Store {
     /// # Errors
     ///
@@ -833,7 +851,7 @@ impl Store {
         let row =
             sqlx::query("SELECT enabled, settings_json FROM plugin_config WHERE plugin_id = ?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.state.reader())
                 .await?;
         row.map(|r| {
             Ok(PluginConfig {
@@ -856,68 +874,99 @@ impl Store {
         .bind(id)
         .bind(i64::from(cfg.enabled))
         .bind(serde_json::to_string(&cfg.settings).map_err(corrupt)?)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
 
-    /// Replaces the plugin's configuration with `cfg` and drops all of its
-    /// sync state (cursors, listings, due times) in one transaction. Its
-    /// items stay.
+    async fn plugin_config_epoch(&self, id: &str) -> Result<i64, StoreError> {
+        let epoch: Option<i64> =
+            sqlx::query_scalar("SELECT config_epoch FROM plugin_config WHERE plugin_id = ?")
+                .bind(id)
+                .fetch_optional(self.state.reader())
+                .await?;
+        Ok(epoch.unwrap_or(0))
+    }
+
+    /// Replaces the plugin's configuration with `cfg`, bumps `config_epoch` in
+    /// the state database, and drops all of its sync state (cursors, listings,
+    /// due times) in the cache database. Its items stay.
+    ///
+    /// If the process crashes after updating `plugin_config` and before
+    /// deleting `resource_sync`, the bumped `config_epoch` causes
+    /// [`Store::sync_state`] to treat any leftover stale sync rows as absent.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn reset_plugin_state(&self, id: &str, cfg: &PluginConfig) -> Result<(), StoreError> {
         let settings = serde_json::to_string(&cfg.settings).map_err(corrupt)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut state_tx = self.state.begin_write().await?;
         sqlx::query(
-            "INSERT INTO plugin_config (plugin_id, enabled, settings_json) VALUES (?, ?, ?) \
+            "INSERT INTO plugin_config (plugin_id, enabled, settings_json, config_epoch) \
+             VALUES (?, ?, ?, 1) \
              ON CONFLICT (plugin_id) DO UPDATE SET enabled = excluded.enabled, \
-             settings_json = excluded.settings_json",
+             settings_json = excluded.settings_json, \
+             config_epoch = plugin_config.config_epoch + 1",
         )
         .bind(id)
         .bind(i64::from(cfg.enabled))
         .bind(settings)
-        .execute(&mut *tx)
+        .execute(&mut *state_tx)
         .await?;
+        state_tx.commit().await?;
+
+        let mut cache_tx = self.cache.begin_write().await?;
         sqlx::query("DELETE FROM resource_sync WHERE plugin_id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut *cache_tx)
             .await?;
-        tx.commit().await?;
+        cache_tx.commit().await?;
         Ok(())
     }
 
-    /// The saved state, or the default when the resource never ran.
+    /// The saved state, or the default when the resource never ran (or when its
+    /// `config_epoch` predates the plugin's current configuration epoch).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
     pub async fn sync_state(&self, id: &str, resource: &str) -> Result<SyncState, StoreError> {
+        let epoch = self.plugin_config_epoch(id).await?;
         let row = sqlx::query("SELECT * FROM resource_sync WHERE plugin_id = ? AND resource = ?")
             .bind(id)
             .bind(resource)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.cache.reader())
             .await?;
-        row.map(|r| {
-            Ok(SyncState {
-                cursor: r.try_get("cursor")?,
-                last_run_at: opt_ts(&r, "last_run_at")?,
-                last_ok_at: opt_ts(&r, "last_ok_at")?,
-                last_error: r.try_get("last_error")?,
-                next_due_at: opt_ts(&r, "next_due_at")?,
-                failures: u32::try_from(r.try_get::<i64, _>("failures")?).map_err(corrupt)?,
-                listing_id: r.try_get("listing_id")?,
-                listing_from_start: r.try_get::<i64, _>("listing_from_start")? != 0,
-                schema: r.try_get("schema")?,
-            })
+        row.and_then(|r| {
+            let row_epoch = match r.try_get::<i64, _>("config_epoch") {
+                Ok(e) => e,
+                Err(e) => return Some(Err(StoreError::Sqlx(e))),
+            };
+            if row_epoch != epoch {
+                return None;
+            }
+            Some((|| {
+                Ok(SyncState {
+                    cursor: r.try_get("cursor")?,
+                    last_run_at: opt_ts(&r, "last_run_at")?,
+                    last_ok_at: opt_ts(&r, "last_ok_at")?,
+                    last_error: r.try_get("last_error")?,
+                    next_due_at: opt_ts(&r, "next_due_at")?,
+                    failures: u32::try_from(r.try_get::<i64, _>("failures")?).map_err(corrupt)?,
+                    listing_id: r.try_get("listing_id")?,
+                    listing_from_start: r.try_get::<i64, _>("listing_from_start")? != 0,
+                    schema: r.try_get("schema")?,
+                })
+            })())
         })
         .transpose()
         .map(Option::unwrap_or_default)
     }
 
-    /// Writes `s`, except `schema`: the stored one stays as it is.
+    /// Writes `s`, except `schema`: the stored one stays as it is (unless the
+    /// stored row belongs to a previous `config_epoch`, in which case it is
+    /// cleared).
     ///
     /// # Errors
     ///
@@ -928,15 +977,19 @@ impl Store {
         resource: &str,
         s: &SyncState,
     ) -> Result<(), StoreError> {
+        let epoch = self.plugin_config_epoch(id).await?;
         sqlx::query(
             "INSERT INTO resource_sync (plugin_id, resource, cursor, last_run_at, last_ok_at, \
-             last_error, next_due_at, failures, listing_id, listing_from_start) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             last_error, next_due_at, failures, listing_id, listing_from_start, config_epoch) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (plugin_id, resource) DO UPDATE SET cursor = excluded.cursor, \
              last_run_at = excluded.last_run_at, last_ok_at = excluded.last_ok_at, \
              last_error = excluded.last_error, next_due_at = excluded.next_due_at, \
              failures = excluded.failures, listing_id = excluded.listing_id, \
-             listing_from_start = excluded.listing_from_start",
+             listing_from_start = excluded.listing_from_start, \
+             schema = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.schema ELSE NULL END, \
+             config_epoch = excluded.config_epoch",
         )
         .bind(id)
         .bind(resource)
@@ -948,7 +1001,8 @@ impl Store {
         .bind(i64::from(s.failures))
         .bind(s.listing_id.as_deref())
         .bind(i64::from(s.listing_from_start))
-        .execute(&self.pool)
+        .bind(epoch)
+        .execute(self.cache.writer())
         .await?;
         Ok(())
     }
@@ -986,23 +1040,38 @@ impl Store {
         let decl = manifest.resource(resource);
         let prepared = prepare_upserts(&page.upserts, decl)?;
         let synced_at = ts(at);
+        let epoch = self.plugin_config_epoch(id).await?;
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.cache.begin_write().await?;
         let upserted = apply_upserts(&mut tx, id, resource, run_id, &synced_at, prepared).await?;
         let removed =
             delete_with_children(&mut tx, id, resource, page.deletes.clone(), manifest).await?;
-        restart_listings(&mut tx, id, &removed.others, at).await?;
+        restart_listings(&mut tx, id, &removed.others, at, epoch).await?;
         sqlx::query(
             "INSERT INTO resource_sync (plugin_id, resource, cursor, listing_id, \
-             listing_from_start) VALUES (?, ?, ?, ?, ?) \
+             listing_from_start, config_epoch) VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT (plugin_id, resource) DO UPDATE SET cursor = excluded.cursor, \
-             listing_id = excluded.listing_id, listing_from_start = excluded.listing_from_start",
+             listing_id = excluded.listing_id, listing_from_start = excluded.listing_from_start, \
+             last_run_at = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_run_at ELSE NULL END, \
+             last_ok_at = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_ok_at ELSE NULL END, \
+             last_error = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_error ELSE NULL END, \
+             next_due_at = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.next_due_at ELSE NULL END, \
+             failures = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.failures ELSE 0 END, \
+             schema = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.schema ELSE NULL END, \
+             config_epoch = excluded.config_epoch",
         )
         .bind(id)
         .bind(resource)
         .bind(page.next_cursor.as_deref())
         .bind(listing_id)
         .bind(i64::from(listing_from_start))
+        .bind(epoch)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1030,7 +1099,8 @@ impl Store {
         at: DateTime<Utc>,
         manifest: &Manifest,
     ) -> Result<Applied, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let epoch = self.plugin_config_epoch(id).await?;
+        let mut tx = self.cache.begin_write().await?;
         let unseen: Vec<String> = sqlx::query_scalar(
             "SELECT item_id FROM resource_items WHERE plugin_id = ? AND resource = ? AND run_id <> ?",
         )
@@ -1040,7 +1110,7 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         let removed = delete_with_children(&mut tx, id, resource, unseen, manifest).await?;
-        restart_listings(&mut tx, id, &removed.others, at).await?;
+        restart_listings(&mut tx, id, &removed.others, at, epoch).await?;
         tx.commit().await?;
         Ok(Applied {
             upserted: 0,
@@ -1063,7 +1133,7 @@ impl Store {
         // sorts after the first batch's "".
         let mut after = String::new();
         loop {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = self.cache.begin_write().await?;
             let rows = sqlx::query(
                 "SELECT item_id, title, url, source_updated_at, version, fields_json \
                  FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id > ? \
@@ -1106,19 +1176,31 @@ impl Store {
         fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        let epoch = self.plugin_config_epoch(id).await?;
         // With no cursor and no listing, the next listing starts at the
         // beginning, as after one that ended.
         sqlx::query(
             "INSERT INTO resource_sync (plugin_id, resource, cursor, listing_id, \
-             listing_from_start, next_due_at, schema) VALUES (?, ?, NULL, NULL, 1, ?, ?) \
+             listing_from_start, next_due_at, schema, config_epoch) \
+             VALUES (?, ?, NULL, NULL, 1, ?, ?, ?) \
              ON CONFLICT (plugin_id, resource) DO UPDATE SET cursor = NULL, listing_id = NULL, \
-             listing_from_start = 1, next_due_at = excluded.next_due_at, schema = excluded.schema",
+             listing_from_start = 1, next_due_at = excluded.next_due_at, schema = excluded.schema, \
+             last_run_at = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_run_at ELSE NULL END, \
+             last_ok_at = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_ok_at ELSE NULL END, \
+             last_error = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.last_error ELSE NULL END, \
+             failures = CASE WHEN resource_sync.config_epoch = excluded.config_epoch \
+                 THEN resource_sync.failures ELSE 0 END, \
+             config_epoch = excluded.config_epoch",
         )
         .bind(id)
         .bind(resource)
         .bind(ts(now))
         .bind(fingerprint)
-        .execute(&self.pool)
+        .bind(epoch)
+        .execute(self.cache.writer())
         .await?;
         Ok(())
     }
@@ -1130,7 +1212,7 @@ impl Store {
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn delete_resource(&self, id: &str, resource: &str) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.cache.begin_write().await?;
         let n = sqlx::query("DELETE FROM resource_items WHERE plugin_id = ? AND resource = ?")
             .bind(id)
             .bind(resource)
@@ -1206,12 +1288,21 @@ impl Store {
         };
         let compared = by.compared();
 
+        let use_fts = q.is_some_and(|s| s.chars().count() >= 3 && !s.contains('\0'));
+
         let mut sql = QueryBuilder::<Sqlite>::new(
             "SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
              o.synced_at, p.sort_value FROM (SELECT i.item_id AS item_id, ",
         );
-        sql.push(by.column())
-            .push(" AS sort_value FROM resource_items i");
+        sql.push(by.column());
+        if use_fts {
+            sql.push(
+                " AS sort_value FROM resource_items_fts fts \
+                 CROSS JOIN resource_items i",
+            );
+        } else {
+            sql.push(" AS sort_value FROM resource_items i");
+        }
         if let Some(field) = by.field() {
             // A sortable field is never `tags`, so it has one value row at
             // most, at position 0.
@@ -1222,7 +1313,13 @@ impl Store {
             )
             .push_bind(field);
         }
-        sql.push(" WHERE i.plugin_id = ")
+        sql.push(" WHERE ");
+        if let Some(q_str) = q.filter(|_| use_fts) {
+            sql.push("fts.resource_items_fts MATCH ")
+                .push_bind(fts5_literal_phrase(q_str))
+                .push(" AND i.rowid = fts.rowid AND ");
+        }
+        sql.push("i.plugin_id = ")
             .push_bind(id)
             .push(" AND i.resource = ")
             .push_bind(decl.kind.as_str());
@@ -1278,7 +1375,11 @@ impl Store {
             .push(by.page_compared())
             .push(order)
             .push(" NULLS LAST, p.item_id");
-        let rows = sql.build().persistent(false).fetch_all(&self.pool).await?;
+        let rows = sql
+            .build()
+            .persistent(false)
+            .fetch_all(self.cache.reader())
+            .await?;
 
         let page = &rows[..rows.len().min(limit as usize)];
         let next = match page.last() {
@@ -1323,7 +1424,7 @@ impl Store {
         .bind(id)
         .bind(resource)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.cache.reader())
         .await?;
         row.as_ref().map(resource_item_from_row).transpose()
     }
@@ -1351,7 +1452,7 @@ impl Store {
         .bind(resource)
         .bind(field)
         .bind(i64::from(limit) + 1)
-        .fetch_all(&self.pool)
+        .fetch_all(self.cache.reader())
         .await?;
         let more = rows.len() > limit as usize;
         let values = rows
@@ -1371,7 +1472,7 @@ impl Store {
         )
         .bind(id)
         .bind(resource)
-        .fetch_one(&self.pool)
+        .fetch_one(self.cache.reader())
         .await?;
         u64::try_from(n).map_err(corrupt)
     }
@@ -1382,12 +1483,15 @@ impl Store {
     ///
     /// Returns [`StoreError::Sqlx`] on read failure.
     pub async fn known_resources(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let epoch = self.plugin_config_epoch(id).await?;
         Ok(sqlx::query_scalar(
             "SELECT resource FROM resource_items WHERE plugin_id = ?1 \
-             UNION SELECT resource FROM resource_sync WHERE plugin_id = ?1 ORDER BY resource",
+             UNION SELECT resource FROM resource_sync WHERE plugin_id = ?1 AND config_epoch = ?2 \
+             ORDER BY resource",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .bind(epoch)
+        .fetch_all(self.cache.reader())
         .await?)
     }
 }

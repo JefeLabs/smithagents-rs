@@ -34,7 +34,7 @@ impl Store {
     ) -> Result<ChatMessage, StoreError> {
         let msg_id = MessageId::new();
         let created_at = Utc::now();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.state.begin_write().await?;
         let seq: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE agent_id = ?")
                 .bind(agent_id.to_string())
@@ -81,7 +81,7 @@ impl Store {
         .bind(agent_id.to_string())
         .bind(after)
         .bind(i64::from(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(self.state.reader())
         .await?;
         rows.iter().map(message_from_row).collect()
     }
@@ -137,7 +137,11 @@ impl Store {
         if let Some(limit) = limit {
             sql.push(" LIMIT ").push_bind(i64::from(limit));
         }
-        let rows = sql.build().persistent(false).fetch_all(&self.pool).await?;
+        let rows = sql
+            .build()
+            .persistent(false)
+            .fetch_all(self.state.reader())
+            .await?;
         rows.iter().map(message_from_row).collect()
     }
 }

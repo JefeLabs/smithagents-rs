@@ -344,12 +344,18 @@ async fn query_plans_use_scaling_indexes() {
         "queued_intents",
     );
 
-    // delete_unseen
+    // delete_unseen (lives in the sibling plugin cache DB)
+    let mut cache_conn = SqliteConnectOptions::new()
+        .filename(Store::cache_db_path(&db))
+        .connect()
+        .await
+        .unwrap();
     let unseen_plan = explain(
-        &mut conn,
+        &mut cache_conn,
         "SELECT item_id FROM resource_items WHERE plugin_id = 'p' AND resource = 'issue' AND run_id <> 'r1'",
     )
     .await;
+    cache_conn.close().await.unwrap();
     assert_uses_index(
         &unseen_plan,
         "resource_items",

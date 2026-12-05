@@ -18,7 +18,7 @@ impl Store {
     ) -> Result<Option<T>, StoreError> {
         let v: Option<String> = sqlx::query_scalar("SELECT value_json FROM settings WHERE key = ?")
             .bind(key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.state.reader())
             .await?;
         v.map(|s| serde_json::from_str(&s).map_err(corrupt))
             .transpose()
@@ -39,7 +39,7 @@ impl Store {
         )
         .bind(key)
         .bind(serde_json::to_string(value).map_err(corrupt)?)
-        .execute(&self.pool)
+        .execute(self.state.writer())
         .await?;
         Ok(())
     }
