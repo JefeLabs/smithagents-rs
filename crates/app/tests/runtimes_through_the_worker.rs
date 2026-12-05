@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use common::page::{
     choose_in_menu, click, dialog_open, drawn, fill, frame, label, open_menu_of, open_with, press,
-    read_json, shell_state,
+    read_json, shell_state, status_text,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{offline_shells_at, scripted_remote};
@@ -34,7 +34,8 @@ use smithagents_app::views::workspaces::{
     RUNTIME_NAME_INPUT_ID,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, RuntimeId, WorkspaceId, MORE_RUNTIMES_UNREADABLE_TEXT, WORKSPACES_FILE,
+    workspace_folder, RuntimeId, WorkspaceId, LIST_READ_ONLY_TEXT, MORE_RUNTIMES_UNREADABLE_TEXT,
+    WORKSPACES_FILE,
 };
 use smithagents_app::AppPersistence;
 
@@ -280,6 +281,57 @@ fn a_runtime_is_removed_through_the_worker(cx: &mut TestAppContext) {
         window,
         runtime_row_id(&studio(), BUILD_BOX_RUNTIME)
     ));
+}
+
+fn open_workspace(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.open_workspace(id, window, cx))
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn every_shell_on_a_list_another_process_holds_says_its_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let list = studio_list(laptop(), json!([build_box_runtime()]));
+    let (window, root, worker) = open_root(cx, &home, list, &scripted, true);
+    let list_file = home.join(WORKSPACES_FILE);
+    let written = fs::read(&list_file).unwrap_or_else(|e| panic!("no list: {e}"));
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+
+    // Another Workspace: its shell says the notice again, and the list is
+    // neither saved nor queued.
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+    assert!(
+        worker
+            .queued()
+            .iter()
+            .all(|queued| queued.file_name != WORKSPACES_FILE),
+        "{:?}",
+        worker.queued()
+    );
+
+    // Back to Studio, then another of its runtimes: each shell says it.
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+    show(cx, window, &root, &build_box());
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+    settle(cx, window, &worker);
+    assert_eq!(
+        fs::read(&list_file).unwrap_or_else(|e| panic!("no list: {e}")),
+        written,
+        "the list is never written"
+    );
 }
 
 #[gpui_kit::test]

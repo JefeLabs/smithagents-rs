@@ -2014,6 +2014,10 @@ struct AddedRuntime {
     made: bool,
 }
 
+/// [`save_for_switch`] through `worker`: a list the store refuses to save
+/// (held, or read-only) is not saved, and its notice is answered for the new
+/// shell to say, as the direct path answers it; else the list is queued, and
+/// a store that cannot write answers its sentence.
 fn save_for_switch_async(
     store: &WorkspacesStore,
     list: &WorkspaceList,
@@ -2021,8 +2025,7 @@ fn save_for_switch_async(
     worker: &Arc<PersistenceWorker>,
 ) -> Option<String> {
     if let Some(notice) = unsaved_notice {
-        let _ = notice;
-        return None;
+        return Some(notice.to_owned());
     }
     if store.is_read_only() {
         return None;
