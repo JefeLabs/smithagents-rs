@@ -132,7 +132,7 @@ impl HostServices {
         // `Manifest::parse` refuses dotted quads; this also catches the spellings
         // a URL parser still reads as an address, such as `0x7f.0x0.0x0.0x1`.
         let hosts = manifest
-            .hosts
+            .hosts()
             .iter()
             .map(|host| {
                 if http::is_ip_host(host) {
@@ -144,10 +144,10 @@ impl HostServices {
             .collect::<Result<_, _>>()?;
         let client = http::client().map_err(|e| ServicesError::Client(e.to_string()))?;
         Ok(HostServices {
-            plugin: manifest.id.clone(),
+            plugin: manifest.id().clone(),
             hosts,
             secret_hosts: manifest
-                .secrets
+                .secrets()
                 .iter()
                 .map(|s| (s.key.clone(), s.hosts.clone()))
                 .collect(),
@@ -263,6 +263,9 @@ impl HostServices {
                 let masks = Masks::of(&header, &[&value]);
                 Ok((name, header, masks))
             }
+            _ => Err(HttpError::Denied {
+                reason: "unsupported authentication method".into(),
+            }),
         }
     }
 
@@ -355,6 +358,9 @@ impl HostServices {
                 self.check_secret(secret, host)?;
                 Ok(name)
             }
+            _ => Err(HttpError::Denied {
+                reason: "unsupported authentication method".into(),
+            }),
         }
     }
 }
@@ -787,6 +793,7 @@ impl CallHandle {
             LogLevel::Info => tracing::info!(plugin = %plugin, "{message}"),
             LogLevel::Warn => tracing::warn!(plugin = %plugin, "{message}"),
             LogLevel::Error => tracing::error!(plugin = %plugin, "{message}"),
+            _ => tracing::info!(plugin = %plugin, "{message}"),
         }
     }
 }
@@ -942,13 +949,15 @@ mod tests {
 
     #[test]
     fn an_encoded_answer_keeps_its_headers_and_no_body() {
-        let answer = |encoding: Option<&str>| HttpResponse {
-            status: 200,
-            headers: encoding
-                .map(|e| ("content-encoding".to_owned(), e.to_owned()))
-                .into_iter()
-                .collect(),
-            body: b"body".to_vec(),
+        let answer = |encoding: Option<&str>| {
+            HttpResponse::new(
+                200,
+                encoding
+                    .map(|e| ("content-encoding".to_owned(), e.to_owned()))
+                    .into_iter()
+                    .collect(),
+                b"body".to_vec(),
+            )
         };
         for kept in [None, Some("identity"), Some(" Identity ")] {
             assert_eq!(unencoded(answer(kept)).body, b"body", "{kept:?}");
@@ -966,10 +975,8 @@ mod tests {
         // as a body may be read.
         let masks = Masks::of(&HeaderValue::from_static("x"), &[]);
         let max = HttpPolicy::default().max_response_bytes;
-        let answer = |body: Vec<u8>| HttpResponse {
-            status: 200,
-            headers: vec![("x-echo".to_owned(), "x and x".to_owned())],
-            body,
+        let answer = |body: Vec<u8>| {
+            HttpResponse::new(200, vec![("x-echo".to_owned(), "x and x".to_owned())], body)
         };
         let handed = |body| within_read_bound(masks.applied(answer(body)), max);
         // Side by side, its occurrences are one run and one mark.

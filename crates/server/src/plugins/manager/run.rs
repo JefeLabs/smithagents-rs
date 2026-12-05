@@ -211,9 +211,9 @@ async fn ready<'a>(
 /// with the source's sentence that says why (which names no value).
 async fn missing_secrets(inner: &Inner, plugin: &Managed) -> Vec<(String, String)> {
     let mut missing = Vec::new();
-    for decl in &plugin.manifest.secrets {
+    for decl in plugin.manifest.secrets() {
         if let Err(Unresolved(sentence)) =
-            inner.secrets.resolve(&plugin.manifest.id, &decl.key).await
+            inner.secrets.resolve(plugin.manifest.id(), &decl.key).await
         {
             missing.push((decl.key.clone(), sentence));
         }
@@ -263,11 +263,7 @@ async fn fetch(
         if interrupted(inner, plugin, call.generation) {
             return End::Interrupted;
         }
-        let request = SyncRequest {
-            resource: kind.to_string(),
-            cursor: cursor.clone(),
-            settings: call.settings.clone(),
-        };
+        let request = SyncRequest::new(kind, cursor.clone(), call.settings.clone());
         // A resource bound to a command is listed by running it, as the
         // manager runs an action's command; the plugin's runtime has no
         // code to call for it.
@@ -508,7 +504,7 @@ enum Redaction {
 }
 
 fn redaction_for(plugin: &Managed, kind: &str) -> Redaction {
-    let is_command = plugin.manifest.host == HostMode::Command
+    let is_command = plugin.manifest.host() == HostMode::Command
         || plugin
             .manifest
             .resource(kind)
@@ -626,9 +622,8 @@ fn effect(end: End, redaction: Redaction) -> Effect {
                 | CallError::Crashed { .. } => failed(error, Next::Backoff, None, CALL_FAILED),
                 // An action's errors: a sync that answers with one is
                 // retried like `Other`.
-                CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. }) => {
-                    failed(error, Next::Backoff, None, CALL_FAILED)
-                }
+                CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. })
+                | CallError::Plugin(_) => failed(error, Next::Backoff, None, CALL_FAILED),
             }
         }
     }
@@ -650,7 +645,7 @@ async fn finish(
     if matches!(&end, End::Call(CallError::Plugin(PluginError::Auth { .. }))) {
         // The service refused the credentials: after a fresh sign-in the
         // next run must ask the source again, not reuse what it cached.
-        inner.secrets.forget(&plugin.manifest.id);
+        inner.secrets.forget(plugin.manifest.id());
     }
     let effect = effect(end, redaction);
     if let Some(error) = &effect.error {

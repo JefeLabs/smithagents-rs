@@ -48,49 +48,69 @@ fn decl<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
 #[test]
 fn sample_parses() {
     let m = Manifest::parse(SAMPLE).unwrap();
-    assert_eq!(m.id.to_string(), "github");
-    assert_eq!(m.name, "GitHub");
-    assert_eq!(m.version, semver::Version::new(0, 1, 0));
-    assert_eq!(m.contract, 1);
-    assert_eq!(m.host, HostMode::Wasm);
-    assert_eq!(
-        m.entry.as_deref(),
-        Some("smithagents_plugin_github_wasm.wasm")
-    );
-    assert_eq!(m.hosts, vec!["api.github.com"]);
+    assert_eq!(m.id().to_string(), "github");
+    assert_eq!(m.name(), "GitHub");
+    assert_eq!(m.version(), &semver::Version::new(0, 1, 0));
+    assert_eq!(m.contract(), 1);
+    assert_eq!(m.host(), HostMode::Wasm);
+    assert_eq!(m.entry(), Some("smithagents_plugin_github_wasm.wasm"));
+    assert_eq!(m.hosts(), vec!["api.github.com"]);
     let secret: SecretDecl = decl(json!({
         "key": "token",
         "label": "Personal access token",
         "hosts": ["api.github.com"],
     }));
-    assert_eq!(m.secrets, vec![secret]);
-    assert_eq!(m.secrets[0].help, None);
-    assert_eq!(m.secrets[0].from_command, None);
-    assert_eq!(m.settings.len(), 1);
-    assert_eq!(m.settings[0].kind, SettingKind::List);
-    assert!(m.settings[0].required);
+    assert_eq!(m.secrets(), vec![secret]);
+    assert_eq!(m.secrets()[0].help, None);
+    assert_eq!(m.secrets()[0].from_command, None);
+    assert_eq!(m.settings().len(), 1);
+    assert_eq!(m.settings()[0].kind, SettingKind::List);
+    assert!(m.settings()[0].required);
     let resource: ResourceDecl = decl(json!({
         "kind": "issue",
         "label": "Issues",
         "interval_secs": 300,
     }));
-    assert_eq!(m.resources, vec![resource]);
+    assert_eq!(m.resources(), vec![resource]);
 }
 
 #[test]
-fn unknown_keys_are_rejected_at_every_level() {
-    assert!(matches!(
-        err(&with("bogus = 1", "")),
-        ManifestError::Toml { .. }
-    ));
-    let nested = with("", "[[secrets]]\nkey = \"t\"\nlabel = \"T\"\nbogus = 1\n");
-    assert!(matches!(err(&nested), ManifestError::Toml { .. }));
-    for text in [
-        AGENT.replace("default_model = ", "bogus = 1\ndefault_model = "),
-        AGENT.replace("adapter = \"agy\"\n", "adapter = \"agy\"\nbogus = 1\n"),
-        with("", "[provides.runtime]\n"),
-    ] {
-        assert!(matches!(err(&text), ManifestError::Toml { .. }), "{text}");
+fn unknown_keys_are_noted_in_forward_compat_and_rejected_in_strict() {
+    let cases = [
+        (with("bogus = 1", ""), "bogus"),
+        (
+            with(
+                "hosts = [\"api.github.com\"]",
+                "[[secrets]]\nkey = \"t\"\nlabel = \"T\"\nbogus = 1\n",
+            ),
+            "secrets[0].bogus",
+        ),
+        (
+            AGENT.replace("default_model = ", "bogus = 1\ndefault_model = "),
+            "provides.agent.bogus",
+        ),
+        (
+            AGENT.replace("adapter = \"agy\"\n", "adapter = \"agy\"\nbogus = 1\n"),
+            "provides.agent.command.bogus",
+        ),
+        (with("", "[provides.runtime]\n"), "provides.runtime"),
+    ];
+    for (text, expected_path) in cases {
+        let m = Manifest::parse(&text).unwrap();
+        assert!(
+            m.notes()
+                .iter()
+                .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == expected_path)),
+            "{text}\nnotes: {:?}",
+            m.notes()
+        );
+        assert_eq!(
+            Manifest::parse_strict(&text).unwrap_err(),
+            ManifestError::UnknownField {
+                path: expected_path.into()
+            },
+            "{text}"
+        );
     }
 }
 
@@ -141,7 +161,7 @@ fn secret_key_rules() {
     let longest = "k".repeat(64);
     for key in ["t", "api-key", "k2", "a-b-c", &longest] {
         let text = SAMPLE.replace("key = \"token\"", &format!("key = \"{key}\""));
-        assert_eq!(Manifest::parse(&text).unwrap().secrets[0].key, key);
+        assert_eq!(Manifest::parse(&text).unwrap().secrets()[0].key, key);
     }
 }
 
@@ -174,7 +194,7 @@ fn setting_keys_and_resource_kinds() {
 #[test]
 fn a_secret_without_hosts_is_bound_to_the_only_host() {
     let m = Manifest::parse(SAMPLE).unwrap();
-    assert_eq!(m.secrets[0].hosts, vec!["api.github.com"]);
+    assert_eq!(m.secrets()[0].hosts, vec!["api.github.com"]);
 }
 
 #[test]
@@ -206,7 +226,7 @@ fn a_secret_must_name_its_hosts_unless_there_is_exactly_one() {
         "label = \"Personal access token\"\nhosts = [\"API.github.com\"]",
     );
     let m = Manifest::parse(&bound).unwrap();
-    assert_eq!(m.secrets[0].hosts, vec!["api.github.com"]);
+    assert_eq!(m.secrets()[0].hosts, vec!["api.github.com"]);
 }
 
 #[test]
@@ -326,7 +346,7 @@ fn good_hosts() {
         "example.xn--p1ai",
     ] {
         let text = SAMPLE.replace("api.github.com", h);
-        assert_eq!(Manifest::parse(&text).unwrap().hosts, vec![h], "{h:?}");
+        assert_eq!(Manifest::parse(&text).unwrap().hosts(), vec![h], "{h:?}");
     }
 }
 
@@ -334,7 +354,7 @@ fn good_hosts() {
 fn hosts_are_lower_cased() {
     let text = SAMPLE.replace("api.github.com", "API.GitHub.com");
     assert_eq!(
-        Manifest::parse(&text).unwrap().hosts,
+        Manifest::parse(&text).unwrap().hosts(),
         vec!["api.github.com"]
     );
 }
@@ -518,32 +538,32 @@ fn the_commands_sample_parses() {
         "install_url": "https://cli.github.com/",
         "install": { "brew": "gh", "mise": "gh" },
     }));
-    assert_eq!(m.commands, vec![command]);
+    assert_eq!(m.commands(), vec![command]);
     assert_eq!(
-        m.commands[0].min_version,
+        m.commands()[0].min_version,
         Some(semver::Version::new(2, 40, 0))
     );
     let source: CommandSource = decl(json!({ "command": "gh", "args": ["auth", "token"] }));
-    assert_eq!(m.secrets[0].from_command, Some(source));
-    assert_eq!(m.secrets[0].help.as_deref(), Some("Run: gh auth login"));
+    assert_eq!(m.secrets()[0].from_command, Some(source));
+    assert_eq!(m.secrets()[0].help.as_deref(), Some("Run: gh auth login"));
 }
 
 #[test]
 fn commands_are_optional_and_so_are_their_details() {
     let m = Manifest::parse(SAMPLE).unwrap();
-    assert!(m.commands.is_empty());
-    assert_eq!(m.secrets[0].from_command, None);
+    assert!(m.commands().is_empty());
+    assert_eq!(m.secrets()[0].from_command, None);
 
     let bare = with("", "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\n");
     let m = Manifest::parse(&bare).unwrap();
-    assert_eq!(m.commands[0].min_version, None);
-    assert_eq!(m.commands[0].install_url, None);
-    assert!(m.commands[0].install.is_empty());
+    assert_eq!(m.commands()[0].min_version, None);
+    assert_eq!(m.commands()[0].install_url, None);
+    assert!(m.commands()[0].install.is_empty());
 
     let no_args = COMMANDS_SAMPLE.replace(", args = [\"auth\", \"token\"]", "");
     let m = Manifest::parse(&no_args).unwrap();
     assert_eq!(
-        m.secrets[0].from_command.as_ref().unwrap().args,
+        m.secrets()[0].from_command.as_ref().unwrap().args,
         Vec::<String>::new()
     );
 }
@@ -595,7 +615,7 @@ fn a_command_name_is_a_bare_executable_name() {
         let text = COMMANDS_SAMPLE
             .replace("name = \"gh\"", &format!("name = {name:?}"))
             .replace("command = \"gh\"", &format!("command = {name:?}"));
-        assert_eq!(Manifest::parse(&text).unwrap().commands[0].name, name);
+        assert_eq!(Manifest::parse(&text).unwrap().commands()[0].name, name);
     }
 }
 
@@ -663,7 +683,7 @@ fn install_specs_are_plain_package_names() {
             &format!("install = {{ mise = {spec:?} }}"),
         );
         assert_eq!(
-            Manifest::parse(&text).unwrap().commands[0].install["mise"],
+            Manifest::parse(&text).unwrap().commands()[0].install["mise"],
             spec,
             "{spec:?}"
         );
@@ -722,7 +742,7 @@ fn an_install_url_is_an_https_url() {
     ] {
         let ok = COMMANDS_SAMPLE.replace("https://cli.github.com", given);
         assert_eq!(
-            Manifest::parse(&ok).unwrap().commands[0]
+            Manifest::parse(&ok).unwrap().commands()[0]
                 .install_url
                 .as_deref(),
             Some(stored),
@@ -732,14 +752,37 @@ fn an_install_url_is_an_https_url() {
 }
 
 #[test]
-fn unknown_keys_are_rejected_in_commands_and_from_command() {
+fn unknown_keys_are_noted_in_commands_and_from_command() {
     let command = COMMANDS_SAMPLE.replace(
         "label = \"GitHub CLI\"",
         "label = \"GitHub CLI\"\npath = \"/bin/gh\"",
     );
-    assert!(matches!(err(&command), ManifestError::Toml { .. }));
+    assert!(Manifest::parse(&command)
+        .unwrap()
+        .notes()
+        .iter()
+        .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == "commands[0].path")));
+    assert_eq!(
+        Manifest::parse_strict(&command).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "commands[0].path".into()
+        }
+    );
     let source = COMMANDS_SAMPLE.replace("command = \"gh\",", "command = \"gh\", shell = true,");
-    assert!(matches!(err(&source), ManifestError::Toml { .. }));
+    assert!(Manifest::parse(&source)
+        .unwrap()
+        .notes()
+        .iter()
+        .any(|n| matches!(
+            n,
+            ManifestNote::UnknownField { path } if path == "secrets[0].from_command.shell"
+        )));
+    assert_eq!(
+        Manifest::parse_strict(&source).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "secrets[0].from_command.shell".into()
+        }
+    );
 }
 
 /// The smallest valid manifest with one host, for a test to add tables to.
@@ -753,8 +796,8 @@ fn commands_are_declared_with_commands_and_the_old_key_is_refused() {
            [[secrets]]\nkey = \"token\"\nlabel = \"Sign-in\"\n\
            from_command = { command = \"gh\", args = [\"auth\", \"token\"] }\n";
     let m = Manifest::parse(&new).unwrap();
-    assert_eq!(m.commands[0].name, "gh");
-    assert_eq!(m.secrets[0].from_command.as_ref().unwrap().command, "gh");
+    assert_eq!(m.commands()[0].name, "gh");
+    assert_eq!(m.secrets()[0].from_command.as_ref().unwrap().command, "gh");
 
     let old = BASE.to_owned() + "[[tools]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
     assert!(matches!(
@@ -936,7 +979,7 @@ fn before_role(text: &str, table: &str) -> String {
 
 /// The binding of a manifest that declares the secrets role.
 fn binding(m: &Manifest) -> &SecretsCommand {
-    m.provides
+    m.provides()
         .secrets
         .as_ref()
         .unwrap()
@@ -949,14 +992,14 @@ fn binding(m: &Manifest) -> &SecretsCommand {
 fn the_fake_vault_manifest_parses() {
     let m = Manifest::parse(VAULT).unwrap();
     assert_eq!(
-        m.commands[0].env,
+        m.commands()[0].env,
         BTreeMap::from([("FAKE_VAULT_CONFIG".into(), "config".into())])
     );
     assert!(
-        m.secrets[0].hosts.is_empty(),
+        m.secrets()[0].hosts.is_empty(),
         "named by a command's env: no hosts"
     );
-    let role = m.provides.secrets.as_ref().unwrap();
+    let role = m.provides().secrets.as_ref().unwrap();
     assert_eq!(
         (
             role.reference_label.as_str(),
@@ -983,7 +1026,7 @@ fn the_fake_vault_manifest_parses() {
         .replace("not_found_exit = [3]", "")
         .replace("signed_out_exit = [4]", "");
     let m = Manifest::parse(&bare).unwrap();
-    let role = m.provides.secrets.as_ref().unwrap();
+    let role = m.provides().secrets.as_ref().unwrap();
     assert_eq!(role.reference_label, "Reference");
     assert_eq!(role.reference_example, None);
     let cmd = binding(&m);
@@ -994,18 +1037,20 @@ fn the_fake_vault_manifest_parses() {
 #[test]
 fn a_manifest_without_the_new_declarations_has_none() {
     let m = Manifest::parse(COMMANDS_SAMPLE).unwrap();
-    assert!(m.commands[0].env.is_empty());
-    assert_eq!(m.provides, Provides::default());
-    assert_eq!(m.provides.secrets, None);
-    assert_eq!(m.provides.agent, None);
+    assert!(m.commands()[0].env.is_empty());
+    assert_eq!(m.provides(), &Provides::default());
+    assert_eq!(m.provides().secrets, None);
+    assert_eq!(m.provides().agent, None);
     // An empty `[provides]` declares no role.
     let m = Manifest::parse(&format!("{COMMANDS_SAMPLE}\n[provides]\n")).unwrap();
-    assert_eq!(m.provides.secrets, None);
-    assert_eq!(m.provides.agent, None);
+    assert_eq!(m.provides().secrets, None);
+    assert_eq!(m.provides().agent, None);
     // And an empty `env` is no variable at all.
     let empty =
         COMMANDS_SAMPLE.replace("label = \"GitHub CLI\"", "label = \"GitHub CLI\"\nenv = {}");
-    assert!(Manifest::parse(&empty).unwrap().commands[0].env.is_empty());
+    assert!(Manifest::parse(&empty).unwrap().commands()[0]
+        .env
+        .is_empty());
 }
 
 #[test]
@@ -1013,7 +1058,7 @@ fn a_secret_only_a_command_uses_may_leave_its_hosts_out() {
     for hosts in [r#"["a.example", "b.example"]"#, r#"["a.example"]"#, "[]"] {
         let m = Manifest::parse(&with_hosts(VAULT, hosts)).unwrap();
         // Also with exactly one manifest host (Decision 1).
-        assert!(m.secrets[0].hosts.is_empty(), "{hosts}");
+        assert!(m.secrets()[0].hosts.is_empty(), "{hosts}");
     }
 
     // A secret no command names keeps the rule it had.
@@ -1025,8 +1070,8 @@ fn a_secret_only_a_command_uses_may_leave_its_hosts_out() {
     );
     let one = before_role(&with_hosts(VAULT, r#"["a.example"]"#), token);
     let m = Manifest::parse(&one).unwrap();
-    assert!(m.secrets[0].hosts.is_empty());
-    assert_eq!(m.secrets[1].hosts, ["a.example"]);
+    assert!(m.secrets()[0].hosts.is_empty());
+    assert_eq!(m.secrets()[1].hosts, ["a.example"]);
 
     // A secret a command names may still list hosts, checked as any are.
     let listed = |hosts: &str| {
@@ -1036,7 +1081,7 @@ fn a_secret_only_a_command_uses_may_leave_its_hosts_out() {
         )
     };
     let m = Manifest::parse(&listed(r#"["B.example"]"#)).unwrap();
-    assert_eq!(m.secrets[0].hosts, ["b.example"]);
+    assert_eq!(m.secrets()[0].hosts, ["b.example"]);
     assert_eq!(
         err(&listed(r#"["evil.example"]"#)),
         ManifestError::SecretHostNotDeclared {
@@ -1164,7 +1209,7 @@ fn each_broken_rule_is_refused_with_its_sentence() {
         ManifestError::TooManyCommandEnv("fake-vault".into())
     );
     let m = Manifest::parse(&variables(MAX_COMMAND_ENV)).unwrap();
-    assert_eq!(m.commands[0].env.len(), 16);
+    assert_eq!(m.commands()[0].env.len(), 16);
 
     // A secret printed by a command that needs secrets itself; a command
     // whose `env` is empty needs none.
@@ -1184,25 +1229,67 @@ fn each_broken_rule_is_refused_with_its_sentence() {
                   from_command = { command = \"acme-cli\", args = [\"token\"] }\n";
     let m = Manifest::parse(&before_role(&with_hosts(VAULT, r#"["a.example"]"#), second)).unwrap();
     assert_eq!(
-        m.secrets[1].from_command.as_ref().unwrap().command,
+        m.secrets()[1].from_command.as_ref().unwrap().command,
         "acme-cli"
     );
 
-    // A role this build does not know, and a key no new table has.
+    // An unknown role or key is noted under `parse` and refused under `parse_strict`.
     let unknown_role = format!("{VAULT}\n[provides.hosts]\nlabel = \"Hosts\"\n");
-    assert!(matches!(err(&unknown_role), ManifestError::Toml { .. }));
-    for (from, to) in [
-        ("[provides.secrets]\n", "[provides.secrets]\nstore = true\n"),
-        ("timeout_secs = 10", "timeout_secs = 10\nshell = true"),
+    assert!(Manifest::parse(&unknown_role)
+        .unwrap()
+        .notes()
+        .iter()
+        .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == "provides.hosts")));
+    assert_eq!(
+        Manifest::parse_strict(&unknown_role).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "provides.hosts".into()
+        }
+    );
+    for (from, to, expected_path) in [
+        (
+            "[provides.secrets]\n",
+            "[provides.secrets]\nstore = true\n",
+            "provides.secrets.store",
+        ),
+        (
+            "timeout_secs = 10",
+            "timeout_secs = 10\nshell = true",
+            "provides.secrets.command.shell",
+        ),
     ] {
         let text = VAULT.replace(from, to);
-        assert!(matches!(err(&text), ManifestError::Toml { .. }), "{to}");
+        assert!(
+            Manifest::parse(&text)
+                .unwrap()
+                .notes()
+                .iter()
+                .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == expected_path)),
+            "{to}"
+        );
+        assert_eq!(
+            Manifest::parse_strict(&text).unwrap_err(),
+            ManifestError::UnknownField {
+                path: expected_path.into()
+            },
+            "{to}"
+        );
     }
     let provides = VAULT.replace(
         "[provides.secrets]\n",
         "[provides]\nagent_env = true\n\n[provides.secrets]\n",
     );
-    assert!(matches!(err(&provides), ManifestError::Toml { .. }));
+    assert!(Manifest::parse(&provides)
+        .unwrap()
+        .notes()
+        .iter()
+        .any(|n| matches!(n, ManifestNote::UnknownField { path } if path == "provides.agent_env")));
+    assert_eq!(
+        Manifest::parse_strict(&provides).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "provides.agent_env".into()
+        }
+    );
 
     // The two texts.
     for (from, field, max) in [
@@ -1462,7 +1549,7 @@ fn a_variable_name_is_a_letter_or_underscore_then_letters_digits_or_underscores(
     ] {
         assert!(CommandDecl::is_valid_env_name(good), "{good:?}");
         let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{good} = "));
-        assert!(Manifest::parse(&text).unwrap().commands[0]
+        assert!(Manifest::parse(&text).unwrap().commands()[0]
             .env
             .contains_key(good));
     }
@@ -1512,7 +1599,7 @@ fn a_reserved_name_is_matched_on_its_exact_bytes() {
         assert!(!CommandDecl::is_reserved_env_name(name), "{name}");
         let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{name} = "));
         assert_eq!(
-            Manifest::parse(&text).unwrap().commands[0].env[name],
+            Manifest::parse(&text).unwrap().commands()[0].env[name],
             "config"
         );
     }
@@ -1548,7 +1635,7 @@ fixed_env = { EXAMPLE_NO_UPDATE = "true" }
 #[test]
 fn an_agent_provider_declares_what_it_provides_and_binds_it_to_a_command() {
     let m = Manifest::parse(AGENT).unwrap();
-    let role = m.provides.agent.as_ref().unwrap();
+    let role = m.provides().agent.as_ref().unwrap();
     assert_eq!(
         role.sign_in_variables,
         ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"]
@@ -1570,15 +1657,15 @@ fn an_agent_provider_declares_what_it_provides_and_binds_it_to_a_command() {
         b.fixed_env,
         BTreeMap::from([("EXAMPLE_NO_UPDATE".to_owned(), "true".to_owned())])
     );
-    assert!(m.notes.is_empty());
-    assert_eq!(m.provides.secrets, None);
+    assert!(m.notes().is_empty());
+    assert_eq!(m.provides().secrets, None);
 
     // Beside the binding's two keys, everything may be left out.
     let bare = Manifest::parse(&agent_only_binding(
         "adapter = \"codex\"\ncommand = \"example\"\n",
     ))
     .unwrap();
-    let role = bare.provides.agent.as_ref().unwrap();
+    let role = bare.provides().agent.as_ref().unwrap();
     assert!(role.sign_in_variables.is_empty() && role.sign_in_folder.is_none());
     assert_eq!(
         (role.default_model.as_deref(), role.windows()),
@@ -1788,17 +1875,17 @@ fn a_plan_windows_word_this_build_does_not_know_loads_and_is_noted() {
         .replace("plan_windows_args = [\"-p\", \"/usage\"]\n", "");
     let m = Manifest::parse(&text).unwrap();
     assert_eq!(
-        m.provides.agent.as_ref().unwrap().windows(),
+        m.provides().agent.as_ref().unwrap().windows(),
         PlanWindows::NotRead
     );
     assert_eq!(
-        m.notes,
+        m.notes(),
         [ManifestNote::UnknownPlanWindows {
             word: "nightly".into()
         }]
     );
     assert_eq!(
-        m.notes[0].to_string(),
+        m.notes()[0].to_string(),
         "[provides.agent] plan_windows is \"nightly\", which this build does not know, so no plan windows are read"
     );
 }
@@ -1859,7 +1946,7 @@ fn the_accepted_side_of_an_agent_provider_s_limits() {
     let long = AGENT.replace("\"/usage\"", &format!("\"{}\"", "u".repeat(128)));
     let m = Manifest::parse(&long).unwrap();
     let args = m
-        .provides
+        .provides()
         .agent
         .as_ref()
         .and_then(|r| r.command.as_ref())
@@ -1872,7 +1959,12 @@ fn the_accepted_side_of_an_agent_provider_s_limits() {
     // A 1-character model.
     let m = Manifest::parse(&AGENT.replace("example-1.5-fast", "m")).unwrap();
     assert_eq!(
-        m.provides.agent.as_ref().unwrap().default_model.as_deref(),
+        m.provides()
+            .agent
+            .as_ref()
+            .unwrap()
+            .default_model
+            .as_deref(),
         Some("m")
     );
 
@@ -1888,8 +1980,12 @@ fn the_accepted_side_of_an_agent_provider_s_limits() {
             )
             .replace("plan_windows_args = [\"-p\", \"/usage\"]\n", "");
         let m = Manifest::parse(&text).unwrap();
-        assert_eq!(m.provides.agent.as_ref().unwrap().windows(), want, "{word}");
-        assert!(m.notes.is_empty(), "{word}");
+        assert_eq!(
+            m.provides().agent.as_ref().unwrap().windows(),
+            want,
+            "{word}"
+        );
+        assert!(m.notes().is_empty(), "{word}");
     }
 }
 
@@ -1906,6 +2002,6 @@ fn the_guides_command_manifest_example_parses() {
     let example = blocks.next().expect("the guide has a command manifest");
     assert!(blocks.next().is_none(), "one command manifest example");
     let manifest = Manifest::parse(example).unwrap();
-    assert_eq!(format!("{}", manifest.id), "efforts");
-    assert!(manifest.notes.is_empty(), "{:?}", manifest.notes);
+    assert_eq!(format!("{}", manifest.id()), "efforts");
+    assert!(manifest.notes().is_empty(), "{:?}", manifest.notes());
 }

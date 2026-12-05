@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use smithagents_core::plugin::{ItemsPage, ResourceItem};
 use smithagents_plugin_protocol::{
@@ -455,14 +456,14 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// An item as [`Store::apply_page`] stored it.
 fn stored_item(r: &SqliteRow) -> Result<Item, StoreError> {
-    Ok(Item {
-        id: r.try_get("item_id")?,
-        title: r.try_get("title")?,
-        url: r.try_get("url")?,
-        updated_at: opt_ts(r, "source_updated_at")?,
-        version: r.try_get("version")?,
-        fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
-    })
+    let id: String = r.try_get("item_id")?;
+    let title: String = r.try_get("title")?;
+    let fields: Value = serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?;
+    Ok(Item::new(id, title)
+        .with_url(r.try_get("url")?)
+        .with_updated_at(opt_ts(r, "source_updated_at")?)
+        .with_version(r.try_get("version")?)
+        .with_fields(fields))
 }
 
 /// A stored item as a listing gives it, with when it was synced.
@@ -694,7 +695,7 @@ async fn replace_many_values(
 /// with that field's key.
 fn children_of<'m>(manifest: &'m Manifest, kind: &str) -> Vec<(&'m str, &'m str)> {
     manifest
-        .resources
+        .resources()
         .iter()
         .filter_map(|r| {
             let parent = r.parent_field()?;
@@ -1284,7 +1285,7 @@ impl Store {
             .transpose()?;
         let (order, past): (&'static str, &'static str) = match dir {
             SortDir::Asc => (" ASC", " > "),
-            SortDir::Desc => (" DESC", " < "),
+            SortDir::Desc | _ => (" DESC", " < "),
         };
         let compared = by.compared();
 

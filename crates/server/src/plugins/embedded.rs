@@ -55,7 +55,7 @@ pub fn embedded_plugins() -> Vec<LoadedPlugin> {
     EMBEDDED
         .iter()
         .filter_map(|(id, text)| match Manifest::parse(text) {
-            Ok(manifest) if manifest.id.as_ref() == *id => Some(LoadedPlugin {
+            Ok(manifest) if manifest.id().as_ref() == *id => Some(LoadedPlugin {
                 icons: Vec::new(),
                 notes: icon_notes(&manifest),
                 manifest,

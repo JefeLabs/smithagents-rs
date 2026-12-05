@@ -131,7 +131,7 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
 /// makes it `NeedsSetup`, which is advice and holds nothing back. Every
 /// message is cleaned.
 async fn settle_state(inner: &Inner, plugin: &Managed, state: PluginState) -> PluginState {
-    if plugin.manifest.resources.is_empty() && state == PluginState::Ready {
+    if plugin.manifest.resources().is_empty() && state == PluginState::Ready {
         let missing = commands::missing_commands(inner, plugin).await;
         if !missing.is_empty() {
             return clean_state(PluginState::NeedsSetup {
@@ -157,7 +157,7 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
     let manifest = &plugin.manifest;
     let state = settle_state(inner, plugin, state).await;
     let mut statuses = Vec::with_capacity(resources.len());
-    for (decl, (kind, sync, syncing)) in manifest.resources.iter().zip(resources) {
+    for (decl, (kind, sync, syncing)) in manifest.resources().iter().zip(resources) {
         let item_count = match inner.store.count_items(&plugin.id, &kind).await {
             Ok(n) => n,
             Err(e) => {
@@ -180,22 +180,22 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
     }
     PluginStatus {
         id: plugin.id.clone(),
-        name: manifest.name.clone(),
-        version: manifest.version.to_string(),
-        host: manifest.host.to_string(),
+        name: manifest.name().to_owned(),
+        version: manifest.version().to_string(),
+        host: manifest.host().to_string(),
         builtin: plugin.origin == Origin::Builtin,
         enabled,
-        hosts: manifest.hosts.clone(),
-        secrets: manifest.secrets.iter().map(|s| s.key.clone()).collect(),
+        hosts: manifest.hosts().to_vec(),
+        secrets: manifest.secrets().iter().map(|s| s.key.clone()).collect(),
         settings: settings::fields(manifest),
         resources: statuses,
         icon: icon_ref(plugin.shown_icon(None)),
         tools: tool_infos(plugin, &state),
-        views: manifest.views.iter().map(view_info).collect(),
+        views: manifest.views().iter().map(view_info).collect(),
         not_honoured: plugin.not_honoured.clone(),
         provides: provides(manifest),
         state,
-        actions: manifest.actions.iter().map(action_info).collect(),
+        actions: manifest.actions().iter().map(action_info).collect(),
     }
 }
 
@@ -205,13 +205,13 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
 /// categories all the same.
 fn provides(manifest: &Manifest) -> Vec<String> {
     let mut categories = Vec::new();
-    if !manifest.resources.is_empty() || !manifest.tools.is_empty() {
+    if !manifest.resources().is_empty() || !manifest.tools().is_empty() {
         categories.push("context".to_owned());
     }
-    if manifest.provides.agent.is_some() {
+    if manifest.provides().agent.is_some() {
         categories.push("agent".to_owned());
     }
-    if manifest.provides.secrets.is_some() {
+    if manifest.provides().secrets.is_some() {
         categories.push("secrets".to_owned());
     }
     categories
@@ -221,7 +221,7 @@ fn provides(manifest: &Manifest) -> Vec<String> {
 /// A plugin that declares no tools answers none before its state is read,
 /// so reading the rail checks none of its commands.
 pub(super) async fn tools(inner: &Inner, plugin: &Managed) -> Vec<ToolInfo> {
-    if plugin.manifest.tools.is_empty() {
+    if plugin.manifest.tools().is_empty() {
         return Vec::new();
     }
     let state = raw_state(plugin, &plugin.live());
@@ -246,7 +246,7 @@ fn icon_ref(shown: Option<ShownIcon<'_>>) -> Option<IconRef> {
 fn tool_infos(plugin: &Managed, state: &PluginState) -> Vec<ToolInfo> {
     let manifest = &plugin.manifest;
     manifest
-        .tools
+        .tools()
         .iter()
         .filter_map(|t| {
             // Every tool of a parsed manifest has one.

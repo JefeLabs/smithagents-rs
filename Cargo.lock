@@ -7958,7 +7958,7 @@ name = "smithagents-plugin-fixture"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7966,14 +7966,14 @@ name = "smithagents-plugin-fixture-wasm"
 version = "0.1.0"
 dependencies = [
  "smithagents-plugin-fixture",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
 name = "smithagents-plugin-fixture-wasm-fs"
 version = "0.1.0"
 dependencies = [
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7984,7 +7984,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smithagents-plugin-protocol",
- "url",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -7992,7 +7992,7 @@ name = "smithagents-plugin-github-wasm"
 version = "0.1.0"
 dependencies = [
  "smithagents-plugin-github",
- "smithagents-plugin-protocol",
+ "smithagents-plugin-sdk",
 ]
 
 [[package]]
@@ -8028,14 +8028,24 @@ dependencies = [
 name = "smithagents-plugin-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
  "chrono",
  "semver",
  "serde",
  "serde_json",
+ "smithagents-plugin-sdk",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "smithagents-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "wit-bindgen 0.63.0",
 ]
 

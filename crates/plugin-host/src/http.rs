@@ -122,6 +122,7 @@ pub(crate) fn check_method(rules: Rules, method: HttpMethod) -> Result<Method, H
         HttpMethod::Put => Method::PUT,
         HttpMethod::Patch => Method::PATCH,
         HttpMethod::Delete => Method::DELETE,
+        _ => return Err(denied("unsupported HTTP method")),
     };
     match rules {
         Rules::Call(CallPurpose::Sync) if method == Method::GET || method == Method::HEAD => {
@@ -275,11 +276,7 @@ pub(crate) async fn send(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        Ok(HttpResponse::new(status, headers, body))
     };
     tokio::time::timeout(policy.timeout, exchange)
         .await

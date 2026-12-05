@@ -20,13 +20,13 @@ fn check_fixture(dir: &Path, id: &str) {
     let dir = dir.join(id);
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), id);
-    assert_eq!(manifest.hosts, ["fixture.invalid"]);
-    assert_eq!(manifest.secrets.len(), 1);
-    assert_eq!(manifest.secrets[0].key, "token");
-    assert_eq!(manifest.secrets[0].hosts, ["fixture.invalid"]);
+    assert_eq!(manifest.id().as_ref(), id);
+    assert_eq!(manifest.hosts(), ["fixture.invalid"]);
+    assert_eq!(manifest.secrets().len(), 1);
+    assert_eq!(manifest.secrets()[0].key, "token");
+    assert_eq!(manifest.secrets()[0].hosts, ["fixture.invalid"]);
     let settings: Vec<_> = manifest
-        .settings
+        .settings()
         .iter()
         .map(|s| (s.key.as_str(), s.kind))
         .collect();
@@ -34,10 +34,14 @@ fn check_fixture(dir: &Path, id: &str) {
         settings,
         [("url", SettingKind::Text), ("ms", SettingKind::Text)]
     );
-    let kinds: Vec<_> = manifest.resources.iter().map(|r| r.kind.as_str()).collect();
-    let entry_name = manifest.entry.unwrap();
+    let kinds: Vec<_> = manifest
+        .resources()
+        .iter()
+        .map(|r| r.kind.as_str())
+        .collect();
+    let entry_name = manifest.entry().unwrap().to_owned();
     let entry = fs::read(dir.join(&entry_name)).unwrap();
-    assert_eq!(manifest.host, HostMode::Wasm);
+    assert_eq!(manifest.host(), HostMode::Wasm);
     assert_eq!(kinds, [&SHARED[..], &["forever", "spin", "bloat"]].concat());
     assert!(entry.starts_with(b"\0asm"), "the entry is not WebAssembly");
     for file in [dir.join("plugin.toml"), dir.join(&entry_name)] {
@@ -72,13 +76,13 @@ fn check_github(dir: &Path) {
     let dir = dir.join("github");
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), "github");
-    assert_eq!(manifest.host, HostMode::Wasm);
-    assert_eq!(manifest.hosts, ["api.github.com"]);
-    assert_eq!(manifest.commands[0].name, "gh");
-    assert_eq!(manifest.resources.len(), 4);
+    assert_eq!(manifest.id().as_ref(), "github");
+    assert_eq!(manifest.host(), HostMode::Wasm);
+    assert_eq!(manifest.hosts(), ["api.github.com"]);
+    assert_eq!(manifest.commands()[0].name, "gh");
+    assert_eq!(manifest.resources().len(), 4);
     let entry = "smithagents_plugin_github_wasm.wasm";
-    assert_eq!(manifest.entry.as_deref(), Some(entry));
+    assert_eq!(manifest.entry(), Some(entry));
     // Everything but the entry line is the source file's text.
     let source = include_str!("../../../plugins/github/plugin.toml");
     let without_entry = |text: &str| -> Vec<String> {
@@ -217,9 +221,9 @@ fn check_workbrokr(dir: &Path) {
     let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
     assert_eq!(text, include_str!("../../../plugins/workbrokr/plugin.toml"));
     let manifest = Manifest::parse(&text).unwrap();
-    assert_eq!(manifest.id.as_ref(), "workbrokr");
-    assert_eq!(manifest.host, HostMode::Command);
-    assert_eq!(manifest.entry, None);
+    assert_eq!(manifest.id().as_ref(), "workbrokr");
+    assert_eq!(manifest.host(), HostMode::Command);
+    assert_eq!(manifest.entry(), None);
     let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

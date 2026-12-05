@@ -151,10 +151,10 @@ fn pages_from_every_fixture() -> Vec<(&'static str, SyncPage)> {
 fn the_manifest_parses_with_three_tools_and_no_notes() {
     let m = manifest();
     assert_eq!(
-        m.tools.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        m.tools().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         ["pulls", "issues", "repos"]
     );
-    assert_eq!(m.notes, vec![]);
+    assert_eq!(m.notes(), &[]);
     assert_eq!(
         m.resource("pull_request").unwrap().shape.as_deref(),
         Some("change")
@@ -169,10 +169,10 @@ fn the_manifest_parses_with_three_tools_and_no_notes() {
         Some("repository")
     );
     assert_eq!(
-        m.views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+        m.views().iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
         ["pulls", "issues", "repos"]
     );
-    assert_eq!(m.icon, Some(IconDecl::Name("github".into())));
+    assert_eq!(m.icon(), Some(&IconDecl::Name("github".into())));
     assert!(m.icon_files().is_empty(), "names only: no icon file ships");
 }
 

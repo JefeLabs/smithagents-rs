@@ -74,8 +74,12 @@ hosts = ["fixture.invalid"]
 /// secret except `token` may also be sent there.
 fn manifest() -> Manifest {
     let mut m = Manifest::parse(MANIFEST).unwrap();
-    m.hosts.push("localhost".into());
-    for secret in m.secrets.iter_mut().filter(|s| s.key != "token") {
+    m.hosts_mut_for_test().push("localhost".into());
+    for secret in m
+        .secrets_mut_for_test()
+        .iter_mut()
+        .filter(|s| s.key != "token")
+    {
         secret.hosts.push("localhost".into());
     }
     m
@@ -113,13 +117,7 @@ fn sync_call(policy: HttpPolicy) -> CallHandle {
 }
 
 fn request(method: HttpMethod, url: &str) -> HttpRequest {
-    HttpRequest {
-        method,
-        url: url.to_string(),
-        headers: Vec::new(),
-        body: None,
-        auth: None,
-    }
+    HttpRequest::new(method, url)
 }
 
 fn get(url: &str) -> HttpRequest {
@@ -127,10 +125,7 @@ fn get(url: &str) -> HttpRequest {
 }
 
 fn with_auth(url: &str, auth: Auth) -> HttpRequest {
-    HttpRequest {
-        auth: Some(auth),
-        ..get(url)
-    }
+    get(url).with_auth(Some(auth))
 }
 
 fn assert_no_secret(text: &str) {
@@ -696,9 +691,9 @@ const CONFIG: &str = "cfg-5ecret-value-5";
 async fn a_secret_with_no_hosts_is_sent_nowhere_not_even_to_loopback() {
     let server = TestServer::start().await;
     let mut manifest = Manifest::parse(COMMAND_ONLY).unwrap();
-    assert!(manifest.secrets[0].hosts.is_empty());
+    assert!(manifest.secrets()[0].hosts.is_empty());
     // As in `manifest`: localhost reaches the policy's own checks.
-    manifest.hosts.push("localhost".into());
+    manifest.hosts_mut_for_test().push("localhost".into());
     let secrets = Arc::new(StaticSecrets(HashMap::from([(
         ("vault-plug".to_string(), "config".to_string()),
         CONFIG.to_string(),
@@ -742,7 +737,7 @@ fn a_manifest_host_the_url_parser_reads_as_an_ip_is_refused() {
     // `Manifest::parse` refuses this host; a manifest built in code can still
     // carry it, and a URL parser reads it as 127.0.0.1.
     let mut manifest = manifest();
-    manifest.hosts = vec!["0x7f.0x0.0x0.0x1".into()];
+    *manifest.hosts_mut_for_test() = vec!["0x7f.0x0.0x0.0x1".into()];
 
     let err = HostServices::new(&manifest, secrets_with(TOKEN), HttpPolicy::default())
         .expect_err("an IP-like host must be refused");
@@ -1055,20 +1050,23 @@ fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
     // `api.example.com` is declared, and `api-key` may be sent there;
     // `token` may not.
     let mut m = manifest();
-    m.hosts.push("api.example.com".into());
-    for secret in m.secrets.iter_mut().filter(|s| s.key == "api-key") {
+    m.hosts_mut_for_test().push("api.example.com".into());
+    for secret in m
+        .secrets_mut_for_test()
+        .iter_mut()
+        .filter(|s| s.key == "api-key")
+    {
         secret.hosts.push("api.example.com".into());
     }
     let asked = Arc::new(Counted::default());
     let services = HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap();
-    let post = |url: &str| HttpRequest {
-        method: HttpMethod::Post,
-        url: url.into(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: Some(b"{}".to_vec()),
-        auth: Some(Auth::Bearer {
-            secret: "api-key".into(),
-        }),
+    let post = |url: &str| {
+        HttpRequest::post(url)
+            .with_headers(vec![("Content-Type".into(), "application/json".into())])
+            .with_body(Some(b"{}".to_vec()))
+            .with_auth(Some(Auth::Bearer {
+                secret: "api-key".into(),
+            }))
     };
 
     let target = |host: &str, path: &str| PlannedTarget {
@@ -1164,10 +1162,10 @@ async fn what_the_proposal_refuses_the_send_refuses_too() {
     let port = server.port;
     // `nowhere` is declared with no host: a secret only a command is given.
     let mut m = manifest();
-    let mut nowhere = m.secrets[0].clone();
+    let mut nowhere = m.secrets()[0].clone();
     nowhere.key = "nowhere".into();
     nowhere.hosts.clear();
-    m.secrets.push(nowhere);
+    m.secrets_mut_for_test().push(nowhere);
     let asked = Arc::new(Counted::default());
     let services = Arc::new(HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap());
     let bearer = |secret: &str| {
@@ -1175,12 +1173,11 @@ async fn what_the_proposal_refuses_the_send_refuses_too() {
             secret: secret.into(),
         })
     };
-    let post = || HttpRequest {
-        method: HttpMethod::Post,
-        url: "https://fixture.invalid/x".into(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: Some(b"{}".to_vec()),
-        auth: bearer("api-key"),
+    let post = || {
+        HttpRequest::post("https://fixture.invalid/x")
+            .with_headers(vec![("Content-Type".into(), "application/json".into())])
+            .with_body(Some(b"{}".to_vec()))
+            .with_auth(bearer("api-key"))
     };
     assert!(services.check_request(&post()).is_ok());
 

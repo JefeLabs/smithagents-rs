@@ -158,7 +158,7 @@ pub(crate) fn honour(plugins: &[LoadedPlugin]) -> (Vec<AgentProvider>, Vec<Vec<S
     // a `fixed_env` may name none of them.
     let sign_in: Vec<String> = plugins
         .iter()
-        .filter_map(|plugin| plugin.manifest.provides.agent.as_ref())
+        .filter_map(|plugin| plugin.manifest.provides().agent.as_ref())
         .flat_map(|role| role.sign_in_names().map(str::to_owned).collect::<Vec<_>>())
         .collect();
     for plugin in plugins {
@@ -180,15 +180,15 @@ pub(crate) fn honour(plugins: &[LoadedPlugin]) -> (Vec<AgentProvider>, Vec<Vec<S
 /// [`Manifest::parse`] refuses both, so only a manifest built without it
 /// can be one, and it is not honoured, with no sentence.
 fn provider(manifest: &Manifest) -> Option<AgentProvider> {
-    let role = manifest.provides.agent.as_ref()?;
+    let role = manifest.provides().agent.as_ref()?;
     let binding = role.command.clone()?;
     let command = manifest
-        .commands
+        .commands()
         .iter()
         .find(|c| c.name == binding.command)?
         .clone();
     Some(AgentProvider {
-        plugin_id: manifest.id.to_string(),
+        plugin_id: manifest.id().to_string(),
         role: role.clone(),
         binding,
         command,
@@ -267,13 +267,21 @@ mod tests {
     #[test]
     fn a_role_without_its_binding_or_its_command_is_not_honoured_and_claims_nothing() {
         let mut unbound = plugin("unbound");
-        let role = unbound.manifest.provides.agent.as_mut().unwrap();
+        let role = unbound
+            .manifest
+            .provides_agent_mut_for_test()
+            .as_mut()
+            .unwrap();
         role.command = None;
         let mut dangling = plugin("dangling");
-        let role = dangling.manifest.provides.agent.as_mut().unwrap();
+        let role = dangling
+            .manifest
+            .provides_agent_mut_for_test()
+            .as_mut()
+            .unwrap();
         role.command.as_mut().unwrap().command = "gone-cli".into();
         let mut plain = plugin("plain");
-        plain.manifest.provides.agent = None;
+        *plain.manifest.provides_agent_mut_for_test() = None;
 
         let (honoured, sentences) = honour(&[unbound, dangling, plain, plugin("kept")]);
         let ids: Vec<&str> = honoured.iter().map(|p| p.plugin_id.as_str()).collect();
@@ -289,8 +297,7 @@ mod tests {
         let mut p = plugin(id);
         let binding = p
             .manifest
-            .provides
-            .agent
+            .provides_agent_mut_for_test()
             .as_mut()
             .unwrap()
             .command
@@ -304,7 +311,7 @@ mod tests {
     /// `OTHER_HOME`.
     fn agy(id: &str) -> LoadedPlugin {
         let mut p = plugin(id);
-        let role = p.manifest.provides.agent.as_mut().unwrap();
+        let role = p.manifest.provides_agent_mut_for_test().as_mut().unwrap();
         role.command.as_mut().unwrap().adapter = "agy".into();
         role.sign_in_variables = vec!["OTHER_KEY".into()];
         role.sign_in_folder = Some("OTHER_HOME".into());
@@ -342,7 +349,11 @@ mod tests {
     #[test]
     fn a_fixed_env_may_not_name_the_sign_in_variable_of_an_unbound_role_either() {
         let mut unbound = plugin("unbound");
-        let role = unbound.manifest.provides.agent.as_mut().unwrap();
+        let role = unbound
+            .manifest
+            .provides_agent_mut_for_test()
+            .as_mut()
+            .unwrap();
         role.command = None;
         role.sign_in_variables = vec!["UNBOUND_KEY".into()];
         let (honoured, sentences) = honour(&[fixing("fixed", "UNBOUND_KEY"), unbound]);

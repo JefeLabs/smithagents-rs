@@ -30,6 +30,7 @@ const UPDATED_AT: &str = "updated_at";
 /// Which way a sort runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SortDir {
     Asc,
     Desc,
@@ -48,7 +49,6 @@ impl SortDir {
 /// A view's default sort. A manifest that leaves out `dir` means
 /// descending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SortDecl {
     /// After [`Manifest::parse`], a sortable field of the resource, `title`
@@ -76,7 +76,6 @@ impl Default for SortDecl {
 /// The records a view's row expands to: those of `resource` whose parent
 /// `ref` points at the row. One level only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ChildrenDecl {
     /// After [`Manifest::parse`], a resource whose parent `ref` has the
@@ -91,7 +90,6 @@ pub struct ChildrenDecl {
 
 /// How a tool shows one resource.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ViewDecl {
     /// `^[a-z][a-z0-9-]{0,31}$` with no `--` and no trailing `-`, unique in
@@ -167,7 +165,7 @@ impl Manifest {
     /// manifest.
     pub fn tool_view(&self, tool: &ToolDecl) -> Option<ViewDecl> {
         match (&tool.view, &tool.resource) {
-            (Some(id), None) => self.views.iter().find(|v| &v.id == id).cloned(),
+            (Some(id), None) => self.views().iter().find(|v| &v.id == id).cloned(),
             (None, Some(kind)) => self.default_view(kind),
             _ => None,
         }
@@ -177,11 +175,11 @@ impl Manifest {
 /// Checks every view against the resources. Runs once their fields are
 /// checked, so that the fields a role or a parent makes filterable are.
 pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
-    if m.views.len() > MAX_VIEWS {
+    if m.views().len() > MAX_VIEWS {
         return Err(ManifestError::TooManyViews);
     }
     let mut seen = HashSet::new();
-    for v in &m.views {
+    for v in m.views() {
         if !is_view_id(&v.id) {
             return Err(ManifestError::BadViewId(v.id.clone()));
         }

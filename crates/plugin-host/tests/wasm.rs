@@ -23,7 +23,7 @@ fn component(id: &str) -> PathBuf {
     let dir = pack_fixtures_once().dir.join(id);
     let manifest = std::fs::read_to_string(dir.join("plugin.toml")).unwrap();
     let manifest = Manifest::parse(&manifest).unwrap();
-    dir.join(manifest.entry.unwrap())
+    dir.join(manifest.entry().unwrap())
 }
 
 async fn load(engine: &WasmEngine, limits: WasmLimits) -> WasmRuntime {
@@ -37,11 +37,7 @@ async fn call(
     resource: &str,
     settings: Value,
 ) -> Result<SyncPage, CallError> {
-    let req = SyncRequest {
-        resource: resource.into(),
-        cursor: None,
-        settings,
-    };
+    let req = SyncRequest::new(resource, None, settings);
     runtime
         .sync(fixture_services().begin_call(CallPurpose::Sync), req)
         .await
@@ -274,24 +270,17 @@ async fn a_component_loaded_for_contract_1_carries_out_no_actions() {
         message: NO_ACTIONS.into(),
     };
     // `checked-note` would read the server first: nothing is called.
-    let req = ActionRequest {
-        action: "checked-note".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({ "url": server.url("/ok") }),
-    };
+    let req = ActionRequest::new(
+        "checked-note",
+        json!({}),
+        json!({ "url": server.url("/ok") }),
+    );
     let plan_call = fixture_services().begin_call(CallPurpose::Plan);
     assert_eq!(
         runtime.plan_action(plan_call, req.clone()).await,
         Err(no_actions.clone())
     );
-    let plan = ActionPlan {
-        summary: "Add a note".into(),
-        details: Vec::new(),
-        requests: Vec::new(),
-        source_version: None,
-    };
+    let plan = ActionPlan::new("Add a note", Vec::new());
     let complete_call = fixture_services().begin_call(CallPurpose::Complete);
     assert_eq!(
         runtime

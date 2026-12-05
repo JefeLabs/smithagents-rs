@@ -19,9 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use smithagents_plugin_host::{CallPurpose, HostServices, HttpPolicy, StaticSecrets};
-use smithagents_plugin_protocol::{
-    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, Manifest,
-};
+use smithagents_plugin_protocol::{Auth, HttpError, HttpRequest, HttpResponse, Manifest};
 
 const TOKEN: &str = "tok-5ecret-value-1";
 const USER: &str = "usr-5ecret-value-2";
@@ -191,13 +189,9 @@ async fn server() -> Server {
 }
 
 fn post(port: u16, path: &str, auth: Auth) -> HttpRequest {
-    HttpRequest {
-        method: HttpMethod::Post,
-        url: format!("http://127.0.0.1:{port}{path}"),
-        headers: Vec::new(),
-        body: Some(b"a note".to_vec()),
-        auth: Some(auth),
-    }
+    HttpRequest::post(format!("http://127.0.0.1:{port}{path}"))
+        .with_body(Some(b"a note".to_vec()))
+        .with_auth(Some(auth))
 }
 
 /// The body the server answers with, its four echoes as given.
@@ -322,11 +316,8 @@ async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
     let server = server().await;
     let port = server.port;
     let services = services();
-    let get = |auth| HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..post(port, "/echo", auth)
-    };
+    let get =
+        |auth| HttpRequest::get(format!("http://127.0.0.1:{port}/echo")).with_auth(Some(auth));
     let bearer = || Auth::Bearer {
         secret: "token".into(),
     };
@@ -397,11 +388,8 @@ async fn an_actions_own_read_is_masked_and_a_syncs_answer_is_as_it_came() {
             "{purpose:?}"
         );
         // An answer that says it is encoded: its headers, masked, no body.
-        let gzip = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..post(port, "/gzip", bearer())
-        };
+        let gzip =
+            HttpRequest::get(format!("http://127.0.0.1:{port}/gzip")).with_auth(Some(bearer()));
         let answer = call.http(gzip).await.unwrap();
         assert!(answer.body.is_empty(), "{purpose:?}: {:?}", answer.body);
         assert_eq!(
@@ -451,11 +439,12 @@ async fn a_request_that_sets_the_header_its_credential_fills_is_refused() {
         services.begin_send().http(req.clone()).await,
         Err(refused.clone())
     );
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..req
-    };
+    let mut get = HttpRequest::get(format!(
+        "http://127.0.0.1:{server_port}/echo",
+        server_port = server.port
+    ))
+    .with_auth(Some(named()));
+    get.headers.push(("x-api-key".into(), "shown".into()));
     for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
         let call = services.begin_call(purpose);
         assert_eq!(
@@ -528,11 +517,11 @@ async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_
     assert_eq!(services.begin_send().http(req).await, Err(refused));
     // A plan's and a completion's own read: refused as the send's is.
     for purpose in [CallPurpose::Plan, CallPurpose::Complete] {
-        let get = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..with_header(post(server.port, "/echo", bearer()), "Accept-Encoding")
-        };
+        let get = with_header(
+            HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port))
+                .with_auth(Some(bearer())),
+            "Accept-Encoding",
+        );
         assert_eq!(
             services.begin_call(purpose).http(get).await,
             Err(denied("a plugin may not set the accept-encoding header")),
@@ -542,11 +531,11 @@ async fn an_accept_encoding_is_refused_in_every_request_of_an_action_and_not_in_
     assert_eq!(server.count(), 0);
 
     // A sync's request is sent as it was: its own encoding asked for.
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..with_header(post(server.port, "/echo", bearer()), "Accept-Encoding")
-    };
+    let get = with_header(
+        HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port))
+            .with_auth(Some(bearer())),
+        "Accept-Encoding",
+    );
     let call = services.begin_call(CallPurpose::Sync);
     assert_eq!(call.http(get).await.unwrap().status, 200);
     assert_eq!(
@@ -584,11 +573,8 @@ async fn the_send_asks_for_no_encoding_and_hands_on_no_encoded_body() {
     assert_eq!(answer.body, body("[secret]", "[secret]", USER, PASSWORD));
 
     // A sync's answer that says it is encoded is given as it came.
-    let get = HttpRequest {
-        method: HttpMethod::Get,
-        body: None,
-        ..post(server.port, "/gzip", bearer())
-    };
+    let get = HttpRequest::get(format!("http://127.0.0.1:{}/gzip", server.port))
+        .with_auth(Some(bearer()));
     let answer = services
         .begin_call(CallPurpose::Sync)
         .http(get)
@@ -638,11 +624,8 @@ async fn a_send_and_a_call_deliver_the_same_credential() {
             .await
             .unwrap();
         let sent = server.last(header);
-        let get = HttpRequest {
-            method: HttpMethod::Get,
-            body: None,
-            ..post(server.port, "/echo", auth)
-        };
+        let get = HttpRequest::get(format!("http://127.0.0.1:{}/echo", server.port))
+            .with_auth(Some(auth));
         services
             .begin_call(CallPurpose::Sync)
             .http(get)

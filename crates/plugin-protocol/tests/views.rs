@@ -177,13 +177,13 @@ children = { resource = "branch", columns = ["title", "protected", "updated_at"]
 fn the_specs_github_shaped_manifest_parses() {
     let m = Manifest::parse(&github_like()).unwrap();
     assert_eq!(
-        m.icon,
-        Some(IconDecl::File {
+        m.icon(),
+        Some(&IconDecl::File {
             file: "icons/plugin.svg".into()
         })
     );
-    assert_eq!(m.tools.len(), 3);
-    let pulls = &m.tools[0];
+    assert_eq!(m.tools().len(), 3);
+    let pulls = &m.tools()[0];
     assert_eq!(
         (pulls.id.as_str(), pulls.placement),
         ("pulls", Placement::Bottom)
@@ -203,18 +203,18 @@ fn the_specs_github_shaped_manifest_parses() {
     assert_eq!(view.filter, Some(json!({ "status": ["open"] })));
     assert!(view.children.is_none());
 
-    assert_eq!(m.tools[1].placement, Placement::Right);
-    let repos = m.views.iter().find(|v| v.id == "repos").unwrap();
-    assert_eq!(m.tool_view(&m.tools[1]).as_ref(), Some(repos));
+    assert_eq!(m.tools()[1].placement, Placement::Right);
+    let repos = m.views().iter().find(|v| v.id == "repos").unwrap();
+    assert_eq!(m.tool_view(&m.tools()[1]).as_ref(), Some(repos));
     assert_eq!(repos.sort, None, "a view without a sort says so");
     let children = repos.children.as_ref().unwrap();
     assert_eq!(children.resource, "branch");
     assert_eq!(children.columns, ["title", "protected", "updated_at"]);
     assert_eq!(children.sort, Some(sort("title", "asc")));
 
-    assert_eq!(m.tool_view(&m.tools[2]), m.default_view("branch"));
+    assert_eq!(m.tool_view(&m.tools()[2]), m.default_view("branch"));
     assert_eq!(m.icon_files(), vec![(None, "icons/plugin.svg")]);
-    assert!(m.notes.is_empty(), "{:?}", m.notes);
+    assert!(m.notes().is_empty(), "{:?}", m.notes());
 }
 
 /// A resource `issue` with 9 declared fields, of which `status` (by its
@@ -234,7 +234,7 @@ fn nine_field_issue_with_tool_on_resource() -> String {
 #[test]
 fn a_tool_that_names_a_resource_gets_the_default_view() {
     let m = Manifest::parse(&nine_field_issue_with_tool_on_resource()).unwrap();
-    let v = m.tool_view(&m.tools[0]).unwrap();
+    let v = m.tool_view(&m.tools()[0]).unwrap();
     assert_eq!(v.id, "issue");
     assert_eq!(v.resource, "issue");
     assert_eq!(v.columns.len(), 8);
@@ -284,30 +284,30 @@ fn a_default_view_of_few_fields_shows_them_all() {
 fn the_typed_fixture_declares_its_icon_views_and_tools() {
     let m = typed_manifest();
     assert_eq!(
-        m.icon,
-        Some(IconDecl::File {
+        m.icon(),
+        Some(&IconDecl::File {
             file: "icons/plugin.svg".into()
         })
     );
-    let ids: Vec<&str> = m.tools.iter().map(|t| t.id.as_str()).collect();
+    let ids: Vec<&str> = m.tools().iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["issues", "branches"]);
-    assert_eq!(m.tools[0].icon, None);
-    assert_eq!(m.tools[1].icon, Some(IconDecl::Name("git-branch".into())));
-    assert!(m.tools.iter().all(|t| t.placement == Placement::Bottom));
+    assert_eq!(m.tools()[0].icon, None);
+    assert_eq!(m.tools()[1].icon, Some(IconDecl::Name("git-branch".into())));
+    assert!(m.tools().iter().all(|t| t.placement == Placement::Bottom));
 
-    let issues = m.tool_view(&m.tools[0]).unwrap();
-    assert_eq!(issues, m.views[0]);
+    let issues = m.tool_view(&m.tools()[0]).unwrap();
+    assert_eq!(issues, m.views()[0]);
     assert_eq!(
         issues.columns,
         ["title", "status", "labels", "comments", "updated_at"]
     );
     assert_eq!(issues.filters, ["status", "labels"]);
     assert_eq!(
-        m.tool_view(&m.tools[1]).unwrap().columns,
+        m.tool_view(&m.tools()[1]).unwrap().columns,
         ["title", "repository", "updated_at"]
     );
     assert_eq!(m.icon_files(), vec![(None, "icons/plugin.svg")]);
-    assert_eq!(m.notes.len(), 1, "still only the unknown role");
+    assert_eq!(m.notes().len(), 1, "still only the unknown role");
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn a_view_or_its_children_without_a_sort_take_the_one_default() {
             )),
     )
     .unwrap();
-    let repos = &m.views[0];
+    let repos = &m.views()[0];
     let children = repos.children.as_ref().unwrap();
     assert_eq!((&repos.sort, &children.sort), (&None, &None));
     assert_eq!(SortDecl::default(), sort("updated_at", "desc"));
@@ -367,9 +367,9 @@ fn a_view_or_its_children_without_a_sort_take_the_one_default() {
 
     // A declared sort is kept.
     let m = Manifest::parse(&github_like()).unwrap();
-    let pulls = m.views.iter().find(|v| v.id == "pulls").unwrap();
+    let pulls = m.views().iter().find(|v| v.id == "pulls").unwrap();
     assert_eq!(pulls.sort_or_default(), sort("updated_at", "desc"));
-    let repos = m.views.iter().find(|v| v.id == "repos").unwrap();
+    let repos = m.views().iter().find(|v| v.id == "repos").unwrap();
     let children = repos.children.as_ref().unwrap();
     assert_eq!(children.sort_or_default(), sort("title", "asc"));
     assert_eq!((SortDir::Asc.name(), SortDir::Desc.name()), ("asc", "desc"));
@@ -378,8 +378,8 @@ fn a_view_or_its_children_without_a_sort_take_the_one_default() {
 #[test]
 fn a_manifest_without_tools_or_views_parses_as_before() {
     let m = Manifest::parse(&(base() + &resource("issue", ""))).unwrap();
-    assert_eq!(m.icon, None);
-    assert!(m.tools.is_empty() && m.views.is_empty());
+    assert_eq!(m.icon(), None);
+    assert!(m.tools().is_empty() && m.views().is_empty());
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn a_placement_is_bottom_or_right() {
                 &format!("resource = \"issue\"\nplacement = \"{placement}\""),
             )
     };
-    let placed = |placement| Manifest::parse(&with(placement)).unwrap().tools[0].placement;
+    let placed = |placement| Manifest::parse(&with(placement)).unwrap().tools()[0].placement;
     assert_eq!(placed("bottom"), Placement::Bottom);
     assert_eq!(placed("right"), Placement::Right);
     assert_eq!(Placement::default(), Placement::Bottom);
@@ -416,23 +416,45 @@ fn unknown_keys_are_refused_in_tools_views_sorts_children_and_icons() {
             + &view("v", "repository", &["title"], view_extra)
     };
     parses(&tail("", ""));
-    let cases = [
-        tail("colour = \"red\"", ""),
-        tail("icon = { file = \"a.svg\", colour = \"red\" }", ""),
+    // Structural mismatches / unknown enum values / invalid IconDecl still fail TOML parse.
+    let toml_err_cases = [
+        tail("icon = { file = \"a.svg\", name = \"git-branch\" }", ""),
         tail("icon = { name = \"git-branch\" }", ""),
         tail("icon = 7", ""),
+        tail("", "sort = { by = \"title\", dir = \"up\" }"),
+        tail("", "children = { resource = \"branch\" }"),
+    ];
+    for text in toml_err_cases {
+        assert!(
+            matches!(refusal(&text), ManifestError::Toml { .. }),
+            "{text}"
+        );
+    }
+    // Unknown keys are tolerated by `Manifest::parse` with `UnknownField` notes,
+    // and rejected by `Manifest::parse_strict`.
+    let unknown_key_cases = [
+        tail("colour = \"red\"", ""),
+        tail("icon = { file = \"a.svg\", colour = \"red\" }", ""),
         tail("", "width = 3"),
         tail("", "sort = { by = \"title\", nulls = \"last\" }"),
-        tail("", "sort = { by = \"title\", dir = \"up\" }"),
         tail(
             "",
             "children = { resource = \"branch\", columns = [\"title\"], x = 1 }",
         ),
-        tail("", "children = { resource = \"branch\" }"),
     ];
-    for text in cases {
+    for text in unknown_key_cases {
+        let m = Manifest::parse(&text).unwrap();
         assert!(
-            matches!(refusal(&text), ManifestError::Toml { .. }),
+            m.notes()
+                .iter()
+                .any(|n| matches!(n, ManifestNote::UnknownField { .. })),
+            "{text}"
+        );
+        assert!(
+            matches!(
+                Manifest::parse_strict(&text),
+                Err(ManifestError::UnknownField { .. })
+            ),
             "{text}"
         );
     }

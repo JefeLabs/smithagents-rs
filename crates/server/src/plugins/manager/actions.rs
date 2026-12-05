@@ -1167,7 +1167,7 @@ fn step_of(state: RunState) -> StepKind {
 mod tests {
     use serde_json::json;
     use smithagents_core::action::{Credential, PlannedRequest, RequestBody};
-    use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+    use smithagents_plugin_protocol::{Auth, HttpRequest, Manifest};
 
     use super::plan::digest;
     use super::*;
@@ -1200,20 +1200,17 @@ mod tests {
     /// A plan of one `POST` whose body is 3 bytes, the last not UTF-8, as
     /// it is shown and as it is sent.
     fn shown_and_sent() -> (RunPlan, PlanToSend) {
-        let send = smithagents_plugin_protocol::ActionPlan {
-            summary: "Add a note to Item item-1".into(),
-            details: vec!["3 bytes".into()],
-            requests: vec![HttpRequest {
-                method: HttpMethod::Post,
-                url: "https://fixture.invalid/note".into(),
-                headers: vec![("X-Fixture".into(), "note".into())],
-                body: Some(vec![b'h', b'i', 0xff]),
-                auth: Some(Auth::Bearer {
+        let send = smithagents_plugin_protocol::ActionPlan::new(
+            "Add a note to Item item-1",
+            vec![HttpRequest::post("https://fixture.invalid/note")
+                .with_headers(vec![("X-Fixture".into(), "note".into())])
+                .with_body(Some(vec![b'h', b'i', 0xff]))
+                .with_auth(Some(Auth::Bearer {
                     secret: "token".into(),
-                }),
-            }],
-            source_version: Some("v1".into()),
-        };
+                }))],
+        )
+        .with_details(vec!["3 bytes".into()])
+        .with_source_version(Some("v1".into()));
         let shown = RunPlan::Requests {
             summary: "Add a note to Item item-1".into(),
             details: vec!["3 bytes".into()],

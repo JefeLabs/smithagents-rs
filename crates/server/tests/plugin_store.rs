@@ -140,14 +140,7 @@ async fn store_and_three_level_manifest() -> (FileStore, Manifest) {
 }
 
 fn fields_item(id: &str, fields: serde_json::Value) -> Item {
-    Item {
-        id: id.into(),
-        title: id.to_uppercase(),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, id.to_uppercase()).with_fields(fields)
 }
 
 /// Stores one page of `kind` for the plugin `p`, outside any listing.
@@ -284,24 +277,17 @@ async fn seed_three_levels(store: &Store, m: &Manifest) {
 }
 
 fn item(id: &str, title: &str, updated: Option<&str>) -> Item {
-    Item {
-        id: id.into(),
-        title: title.into(),
-        url: Some(format!("https://example.com/{id}")),
-        updated_at: updated.map(time),
-        version: Some("1".into()),
-        fields: json!({"n": id}),
-    }
+    Item::new(id, title)
+        .with_url(Some(format!("https://example.com/{id}")))
+        .with_updated_at(updated.map(time))
+        .with_version(Some("1".into()))
+        .with_fields(json!({"n": id}))
 }
 
 fn page(upserts: Vec<Item>, deletes: &[&str], cursor: Option<&str>) -> SyncPage {
-    SyncPage {
-        upserts,
-        deletes: deletes.iter().map(|s| (*s).into()).collect(),
-        next_cursor: cursor.map(Into::into),
-        done: false,
-        snapshot_complete: false,
-    }
+    SyncPage::new(upserts)
+        .with_deletes(deletes.iter().map(|s| (*s).into()).collect())
+        .with_next_cursor(cursor.map(Into::into))
 }
 
 const AT: &str = "2026-11-26T10:00:00Z";
@@ -845,25 +831,30 @@ async fn each_changed_column_counts_once() {
         .await
         .unwrap();
     let variants: Vec<Item> = vec![
-        Item {
-            title: "A2".into(),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.title = "A2".into();
+            it
         },
-        Item {
-            url: None,
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.url = None;
+            it
         },
-        Item {
-            updated_at: None,
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.updated_at = None;
+            it
         },
-        Item {
-            version: Some("2".into()),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.version = Some("2".into());
+            it
         },
-        Item {
-            fields: json!({"n": "other"}),
-            ..base.clone()
+        {
+            let mut it = base.clone();
+            it.fields = json!({"n": "other"});
+            it
         },
     ];
     for (i, v) in variants.into_iter().enumerate() {
@@ -2095,9 +2086,10 @@ async fn sorts_by_a_field_with_nulls_last_both_ways() {
 async fn title_text_and_datetime_fields_sort_by_their_values() {
     // The title ignores case; "Alpha" and "alpha" tie, so their ids decide.
     let store = Store::open_in_memory().await.unwrap();
-    let titled = |id: &str, title: &str| Item {
-        title: title.into(),
-        ..fields_item(id, json!({}))
+    let titled = |id: &str, title: &str| {
+        let mut it = fields_item(id, json!({}));
+        it.title = title.into();
+        it
     };
     apply(
         &store,
@@ -2252,10 +2244,7 @@ async fn older_than_is_measured_from_now() {
     let store = Store::open_in_memory().await.unwrap();
     let issue = |id: &str, ago: Option<TimeDelta>| {
         let at = ago.map(|ago| now - ago);
-        Item {
-            updated_at: at,
-            ..fields_item(id, json!({ "created_at": at.map(|t| t.to_rfc3339()) }))
-        }
+        fields_item(id, json!({ "created_at": at.map(|t| t.to_rfc3339()) })).with_updated_at(at)
     };
     apply(
         &store,
@@ -2290,9 +2279,8 @@ async fn older_than_is_measured_from_now() {
 async fn a_time_bound_holds_its_own_instant_after_and_not_before() {
     let (t1, t2) = ("2026-05-01T12:00:00.25Z", "2026-05-01T12:00:00.5Z");
     let store = Store::open_in_memory().await.unwrap();
-    let issue = |id: &str, at: &str| Item {
-        updated_at: Some(time(at)),
-        ..fields_item(id, json!({ "created_at": at }))
+    let issue = |id: &str, at: &str| {
+        fields_item(id, json!({ "created_at": at })).with_updated_at(Some(time(at)))
     };
     apply(
         &store,
@@ -2335,10 +2323,7 @@ async fn a_span_reaching_before_the_calendar_begins_leaves_nothing_older() {
         &typed_manifest(),
         "issue",
         vec![
-            Item {
-                updated_at: Some(time(AT)),
-                ..fields_item("dated", json!({ "created_at": AT }))
-            },
+            fields_item("dated", json!({ "created_at": AT })).with_updated_at(Some(time(AT))),
             fields_item("undated", json!({})),
         ],
         &[],
@@ -2588,9 +2573,8 @@ async fn a_forged_token_is_refused() {
 #[tokio::test]
 async fn updated_at_ascending_lists_oldest_first_and_the_undated_last() {
     let store = Store::open_in_memory().await.unwrap();
-    let dated = |id: &str, updated: Option<&str>| Item {
-        updated_at: updated.map(time),
-        ..fields_item(id, json!({}))
+    let dated = |id: &str, updated: Option<&str>| {
+        fields_item(id, json!({})).with_updated_at(updated.map(time))
     };
     apply(
         &store,
@@ -2628,9 +2612,8 @@ async fn items_stored_before_their_fields_were_typed_still_list() {
     // Review Focus 1: applied under an untyped manifest, queried under the
     // typed one, with no rebuild in between.
     let store = Store::open_in_memory().await.unwrap();
-    let issue = |id: &str, updated: Option<&str>| Item {
-        updated_at: updated.map(time),
-        ..fields_item(id, json!({"status": "open", "comments": 3}))
+    let issue = |id: &str, updated: Option<&str>| {
+        fields_item(id, json!({"status": "open", "comments": 3})).with_updated_at(updated.map(time))
     };
     apply(
         &store,

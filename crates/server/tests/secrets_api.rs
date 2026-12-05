@@ -34,7 +34,7 @@ use smithagents_core::daemon::{DaemonInfo, DaemonToken};
 use smithagents_core::event::EventKind;
 use smithagents_core::secrets::{PointerInput, SecretOrigin, SecretState, SecretStatus};
 use smithagents_plugin_host::{CallPurpose, CommandFinder, HostServices, HttpPolicy};
-use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+use smithagents_plugin_protocol::{Auth, HttpRequest, Manifest};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
@@ -107,10 +107,7 @@ fn manifest(id: &str, extra: &str) -> Manifest {
 /// is added after parsing, as `crates/plugin-host/tests/http_policy.rs` does.
 fn plain_manifest() -> Manifest {
     let mut m = manifest("plain-plug", TOKEN_SECRET);
-    m.hosts.push("localhost".into());
-    for secret in &mut m.secrets {
-        secret.hosts.push("localhost".into());
-    }
+    m.add_loopback_host_for_test();
     m
 }
 
@@ -2134,15 +2131,13 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     let request = || async {
         let call = services.begin_call(CallPurpose::Sync);
         let response = call
-            .http(HttpRequest {
-                method: HttpMethod::Get,
-                url: format!("http://127.0.0.1:{}/", addr.port()),
-                headers: Vec::new(),
-                body: None,
-                auth: Some(Auth::Bearer {
-                    secret: "token".into(),
-                }),
-            })
+            .http(
+                HttpRequest::get(format!("http://127.0.0.1:{}/", addr.port())).with_auth(Some(
+                    Auth::Bearer {
+                        secret: "token".into(),
+                    },
+                )),
+            )
             .await
             .unwrap();
         assert_eq!(response.status, 200);

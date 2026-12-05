@@ -600,7 +600,7 @@ async fn start_plugins(
             .await
             .map_err(|e| e.to_string());
         if let Err(message) = &backend {
-            tracing::warn!(plugin = %d.manifest().id, %message, "plugin failed to load");
+            tracing::warn!(plugin = %d.manifest().id(), %message, "plugin failed to load");
         }
         discovered.push(LoadedPlugin {
             manifest: d.manifest().clone(),

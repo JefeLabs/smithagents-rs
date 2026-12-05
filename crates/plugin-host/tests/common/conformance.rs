@@ -18,11 +18,7 @@ use smithagents_plugin_protocol::{
 use super::{fixture_services, TestServer, FIXTURE_TOKEN};
 
 fn request(resource: &str, cursor: Option<&str>, settings: Value) -> SyncRequest {
-    SyncRequest {
-        resource: resource.into(),
-        cursor: cursor.map(str::to_string),
-        settings,
-    }
+    SyncRequest::new(resource, cursor.map(str::to_string), settings)
 }
 
 async fn call(
@@ -166,33 +162,20 @@ fn complete_call() -> CallHandle {
 
 /// A run of the fixture's action `action`, with the input `text`.
 fn action(action: &str, target: Option<Item>, settings: &Value) -> ActionRequest {
-    ActionRequest {
-        action: action.into(),
-        resource: target.as_ref().map(|_| "items".to_string()),
-        target,
-        inputs: json!({ "text": "a note" }),
-        settings: settings.clone(),
-    }
+    let resource = target.as_ref().map(|_| "items".to_string());
+    ActionRequest::new(action, json!({ "text": "a note" }), settings.clone())
+        .with_resource(resource)
+        .with_target(target)
 }
 
 /// A record as the store holds one of the fixture's `items`.
 fn item(id: &str) -> Item {
-    Item {
-        id: id.into(),
-        title: format!("Item {id}"),
-        url: None,
-        updated_at: Some(Utc.with_ymd_and_hms(2026, 11, 30, 9, 30, 0).unwrap()),
-        version: None,
-        fields: json!({}),
-    }
+    Item::new(id, format!("Item {id}"))
+        .with_updated_at(Some(Utc.with_ymd_and_hms(2026, 11, 30, 9, 30, 0).unwrap()))
 }
 
 fn response(status: u16) -> HttpResponse {
-    HttpResponse {
-        status,
-        headers: Vec::new(),
-        body: Vec::new(),
-    }
+    HttpResponse::new(status, Vec::new(), Vec::new())
 }
 
 /// Contract 2's two calls, the same in every mode. The runtime must be

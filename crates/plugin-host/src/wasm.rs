@@ -16,7 +16,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use smithagents_plugin_protocol::{
     ActionOutcome, ActionPlan, ActionRequest, Auth, ContractError, HostMode, HttpError, HttpMethod,
     HttpRequest, HttpResponse, Item, LogLevel, PluginError, SyncPage, SyncRequest,
-    MAX_PLAN_DETAILS, MAX_PLAN_HEADERS, MAX_PLAN_REQUESTS,
+    MAX_FIELDS_BYTES, MAX_PAGE_ITEMS, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS, MAX_PLAN_REQUESTS,
 };
 use wasmtime::component::{Component, HasData, HasSelf, Linker, ResourceTable};
 use wasmtime::{
@@ -37,7 +37,7 @@ impl Drop for CancelOnDrop {
 
 mod bindings {
     wasmtime::component::bindgen!({
-        path: "../plugin-protocol/wit/plugin.wit",
+        path: "../plugin-sdk/wit/plugin.wit",
         world: "plugin",
         imports: { default: async },
         exports: { default: async },
@@ -52,7 +52,7 @@ use bindings::PluginPre;
 /// one linker and one host implementation serve both.
 mod bindings_v2 {
     wasmtime::component::bindgen!({
-        path: "../plugin-protocol/wit/plugin.wit",
+        path: "../plugin-sdk/wit/plugin.wit",
         world: "plugin-v2",
         imports: { default: async },
         exports: { default: async },
@@ -68,10 +68,6 @@ use bindings_v2::PluginV2Pre;
 
 /// How often the epoch advances. The CPU budget is counted in these ticks.
 const TICK: Duration = Duration::from_millis(100);
-/// The contract's page limits, checked before any JSON is parsed: a guest
-/// could otherwise hand the host up to its whole memory to parse.
-const MAX_UPSERTS: usize = 500;
-const MAX_FIELDS_BYTES: usize = 64 * 1024;
 /// Caps on what one instance may create. Every memory and table also counts
 /// against the one memory budget.
 const MAX_INSTANCES: usize = 64;
@@ -384,11 +380,9 @@ impl PluginRuntime for WasmRuntime {
             .within(cancel, run)
             .await?
             .map_err(|err| CallError::Plugin(action_error_from_wit(err)))?;
-        Ok(ActionOutcome {
-            message: outcome.message,
-            url: outcome.url,
-            sync: outcome.sync,
-        })
+        Ok(ActionOutcome::new(outcome.message)
+            .with_url(outcome.url)
+            .with_sync(outcome.sync))
     }
 }
 
@@ -582,7 +576,7 @@ fn contract(message: &str) -> CallError {
 }
 
 fn page_from_wit(page: wit::SyncPage) -> Result<SyncPage, CallError> {
-    if page.upserts.len() > MAX_UPSERTS {
+    if page.upserts.len() > MAX_PAGE_ITEMS {
         return Err(ContractError::TooManyUpserts(page.upserts.len()).into());
     }
     if page
@@ -592,17 +586,16 @@ fn page_from_wit(page: wit::SyncPage) -> Result<SyncPage, CallError> {
     {
         return Err(contract("an item's fields are larger than 64 KiB"));
     }
-    Ok(SyncPage {
-        upserts: page
-            .upserts
+    Ok(SyncPage::new(
+        page.upserts
             .into_iter()
             .map(item_from_wit)
             .collect::<Result<_, _>>()?,
-        deletes: page.deletes,
-        next_cursor: page.next_cursor,
-        done: page.done,
-        snapshot_complete: page.snapshot_complete,
-    })
+    )
+    .with_deletes(page.deletes)
+    .with_next_cursor(page.next_cursor)
+    .with_done(page.done)
+    .with_snapshot_complete(page.snapshot_complete))
 }
 
 fn item_from_wit(item: wit::Item) -> Result<Item, CallError> {
@@ -617,14 +610,11 @@ fn item_from_wit(item: wit::Item) -> Result<Item, CallError> {
                 "an item's updated-at is not an RFC 3339 time: {e}"
             ))
         })?;
-    Ok(Item {
-        id: item.id,
-        title: item.title,
-        url: item.url,
-        updated_at,
-        version: item.version,
-        fields,
-    })
+    Ok(Item::new(item.id, item.title)
+        .with_url(item.url)
+        .with_updated_at(updated_at)
+        .with_version(item.version)
+        .with_fields(fields))
 }
 
 fn plugin_error_from_wit(err: wit::PluginError) -> PluginError {
@@ -641,27 +631,26 @@ fn plugin_error_from_wit(err: wit::PluginError) -> PluginError {
 }
 
 fn request_from_wit(req: wit::HttpRequest) -> HttpRequest {
-    HttpRequest {
-        method: match req.method {
-            wit::HttpMethod::Get => HttpMethod::Get,
-            wit::HttpMethod::Head => HttpMethod::Head,
-            wit::HttpMethod::Post => HttpMethod::Post,
-            wit::HttpMethod::Put => HttpMethod::Put,
-            wit::HttpMethod::Patch => HttpMethod::Patch,
-            wit::HttpMethod::Delete => HttpMethod::Delete,
+    let method = match req.method {
+        wit::HttpMethod::Get => HttpMethod::Get,
+        wit::HttpMethod::Head => HttpMethod::Head,
+        wit::HttpMethod::Post => HttpMethod::Post,
+        wit::HttpMethod::Put => HttpMethod::Put,
+        wit::HttpMethod::Patch => HttpMethod::Patch,
+        wit::HttpMethod::Delete => HttpMethod::Delete,
+    };
+    let auth = req.auth.map(|auth| match auth {
+        wit::Auth::Bearer(secret) => Auth::Bearer { secret },
+        wit::Auth::Basic((user_secret, password_secret)) => Auth::Basic {
+            user_secret,
+            password_secret,
         },
-        url: req.url,
-        headers: req.headers,
-        body: req.body,
-        auth: req.auth.map(|auth| match auth {
-            wit::Auth::Bearer(secret) => Auth::Bearer { secret },
-            wit::Auth::Basic((user_secret, password_secret)) => Auth::Basic {
-                user_secret,
-                password_secret,
-            },
-            wit::Auth::Header((name, secret)) => Auth::Header { name, secret },
-        }),
-    }
+        wit::Auth::Header((name, secret)) => Auth::Header { name, secret },
+    });
+    HttpRequest::new(method, req.url)
+        .with_headers(req.headers)
+        .with_body(req.body)
+        .with_auth(auth)
 }
 
 fn response_to_wit(resp: HttpResponse) -> wit::HttpResponse {
@@ -679,6 +668,7 @@ fn http_error_to_wit(err: HttpError) -> wit::HttpError {
         HttpError::Timeout => wit::HttpError::Timeout,
         HttpError::TooLarge => wit::HttpError::TooLarge,
         HttpError::Transport { message } => wit::HttpError::Transport(message),
+        _ => wit::HttpError::Transport(err.to_string()),
     }
 }
 
@@ -729,12 +719,12 @@ fn plan_from_wit(plan: wit_actions::ActionPlan) -> Result<ActionPlan, CallError>
     {
         return Err(ContractError::TooManyPlanHeaders(r.headers.len()).into());
     }
-    Ok(ActionPlan {
-        summary: plan.summary,
-        details: plan.details,
-        requests: plan.requests.into_iter().map(request_from_wit).collect(),
-        source_version: plan.source_version,
-    })
+    Ok(ActionPlan::new(
+        plan.summary,
+        plan.requests.into_iter().map(request_from_wit).collect(),
+    )
+    .with_details(plan.details)
+    .with_source_version(plan.source_version))
 }
 
 /// A plan as the guest reads it, for `complete-action`.
@@ -756,17 +746,19 @@ fn request_to_wit(req: HttpRequest) -> wit::HttpRequest {
             HttpMethod::Put => wit::HttpMethod::Put,
             HttpMethod::Patch => wit::HttpMethod::Patch,
             HttpMethod::Delete => wit::HttpMethod::Delete,
+            _ => wit::HttpMethod::Get,
         },
         url: req.url,
         headers: req.headers,
         body: req.body,
-        auth: req.auth.map(|auth| match auth {
-            Auth::Bearer { secret } => wit::Auth::Bearer(secret),
+        auth: req.auth.and_then(|auth| match auth {
+            Auth::Bearer { secret } => Some(wit::Auth::Bearer(secret)),
             Auth::Basic {
                 user_secret,
                 password_secret,
-            } => wit::Auth::Basic((user_secret, password_secret)),
-            Auth::Header { name, secret } => wit::Auth::Header((name, secret)),
+            } => Some(wit::Auth::Basic((user_secret, password_secret))),
+            Auth::Header { name, secret } => Some(wit::Auth::Header((name, secret))),
+            _ => None,
         }),
     }
 }
@@ -844,10 +836,10 @@ mod tests {
 
     #[test]
     fn oversized_pages_are_refused_before_parsing() {
-        let many = (0..=MAX_UPSERTS).map(|_| wit_item("{", None)).collect();
+        let many = (0..=MAX_PAGE_ITEMS).map(|_| wit_item("{", None)).collect();
         assert_eq!(
             page_from_wit(wit_page(many)).unwrap_err(),
-            CallError::from(ContractError::TooManyUpserts(MAX_UPSERTS + 1))
+            CallError::from(ContractError::TooManyUpserts(MAX_PAGE_ITEMS + 1))
         );
         let big = format!("{{\"x\":\"{}\"}}", "y".repeat(MAX_FIELDS_BYTES));
         match page_from_wit(wit_page(vec![wit_item(&big, None)])) {

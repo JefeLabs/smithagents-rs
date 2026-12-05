@@ -204,7 +204,7 @@ pub fn discover(builtin: Option<&Path>, installed: &Path) -> (Vec<Discovered>, V
     }
     result
         .found
-        .sort_by(|a, b| a.manifest.id.as_ref().cmp(b.manifest.id.as_ref()));
+        .sort_by(|a, b| a.manifest.id().as_ref().cmp(b.manifest.id().as_ref()));
     result.rejected.sort_by(|a, b| a.dir.cmp(&b.dir));
     (result.found, result.rejected)
 }
@@ -302,18 +302,18 @@ fn check_dir(
     let manifest = read_manifest(&dir.join("plugin.toml"))?;
 
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if dir_name != manifest.id.as_ref() {
+    if dir_name != manifest.id().as_ref() {
         return Err(format!(
             "the directory name does not match the plugin id {}",
-            manifest.id
+            manifest.id()
         ));
     }
     // For a built-in directory, the ids compiled into the daemon; for an
     // installed one, those and every built-in directory's name.
-    if reserved.iter().any(|n| n == manifest.id.as_ref()) {
+    if reserved.iter().any(|n| n == manifest.id().as_ref()) {
         return Err("a built-in plugin has this id".into());
     }
-    match manifest.host {
+    match manifest.host() {
         HostMode::Command if origin == Origin::Installed => {
             return Err(INSTALLED_COMMAND_HOST.into());
         }
@@ -322,10 +322,10 @@ fn check_dir(
             return Err(format!("host mode {mode} is not supported yet"));
         }
     }
-    if origin == Origin::Installed && manifest.provides.agent.is_some() {
+    if origin == Origin::Installed && manifest.provides().agent.is_some() {
         return Err(INSTALLED_AGENT_PROVIDER.into());
     }
-    if origin == Origin::Installed && manifest.actions.iter().any(|a| a.command.is_some()) {
+    if origin == Origin::Installed && manifest.actions().iter().any(|a| a.command.is_some()) {
         return Err(INSTALLED_COMMAND_ACTION.into());
     }
     let (entry_path, entry_id) = entry_of(dir, &manifest)?;
@@ -405,7 +405,7 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
 /// canonical path and file id are then the entry's. One function for both, so
 /// that discovery and the re-check cannot disagree.
 fn entry_of(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, FileId), String> {
-    if manifest.host != HostMode::Command {
+    if manifest.host() != HostMode::Command {
         return check_entry(dir, manifest);
     }
     let unreadable = || "plugin.toml cannot be read".to_string();
@@ -421,8 +421,7 @@ fn entry_of(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, FileId), String
 /// Resolves the entry file and checks it. Returns its canonical path.
 fn check_entry(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, FileId), String> {
     let name = manifest
-        .entry
-        .as_deref()
+        .entry()
         .ok_or_else(|| "the manifest names no entry file".to_string())?;
     let entry = dir.join(name);
     let missing = || "the entry file does not exist".to_string();
@@ -641,20 +640,20 @@ pub async fn load_backend(
     engine: Option<&WasmEngine>,
 ) -> Result<PluginBackend, LoadError> {
     // The same reason as discovery's, whatever origin a copy claims.
-    if d.manifest.host == HostMode::Command && d.origin != Origin::Builtin {
+    if d.manifest.host() == HostMode::Command && d.origin != Origin::Builtin {
         return Err(LoadError::Refused {
             message: INSTALLED_COMMAND_HOST.into(),
         });
     }
     recheck(d).map_err(|message| LoadError::Refused { message })?;
-    match d.manifest.host {
+    match d.manifest.host() {
         // No code: the manager runs the plugin's commands itself.
         HostMode::Command => Ok(PluginBackend::Command),
         HostMode::Wasm => {
             let engine = engine.ok_or_else(|| LoadError::Refused {
                 message: "the WebAssembly engine could not start".into(),
             })?;
-            if d.manifest.contract >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
+            if d.manifest.contract() >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
                 return Ok(PluginBackend::Code(Arc::new(
                     WasmRuntime::load_with_actions(engine, &d.entry_path, WasmLimits::default())
                         .await?,

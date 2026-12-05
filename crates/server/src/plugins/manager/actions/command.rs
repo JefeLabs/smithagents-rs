@@ -140,7 +140,7 @@ pub(super) async fn prepare<'a>(
     if let Some(missing) = missing.into_iter().find(|m| m.name == decl.name) {
         return Err(clean_message(&commands::setup_message(&[missing])));
     }
-    match inner.secrets.command_env(&plugin.manifest.id, decl).await {
+    match inner.secrets.command_env(plugin.manifest.id(), decl).await {
         Ok(secrets) => Ok((decl, secrets)),
         Err((key, Unresolved(_))) => Err(clean_message(&format!(
             "the command's secret {key} did not resolve"

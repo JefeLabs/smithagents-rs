@@ -1995,14 +1995,7 @@ fn loaded_icon(tool: Option<&str>, svg: &str) -> LoadedIcon {
 }
 
 fn record(id: &str, fields: Value) -> Item {
-    Item {
-        id: id.into(),
-        title: format!("Record {id}"),
-        url: None,
-        updated_at: None,
-        version: None,
-        fields,
-    }
+    Item::new(id, format!("Record {id}")).with_fields(fields)
 }
 
 /// The typed fixture's records, each resource on one complete page.
@@ -2042,13 +2035,9 @@ impl Plugin for Typed {
             ],
             _ => vec![],
         };
-        Ok(SyncPage {
-            upserts,
-            deletes: vec![],
-            next_cursor: None,
-            done: true,
-            snapshot_complete: true,
-        })
+        Ok(SyncPage::new(upserts)
+            .with_done(true)
+            .with_snapshot_complete(true))
     }
 }
 

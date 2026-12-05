@@ -297,11 +297,12 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
                 HostMode::Command | HostMode::InProcess | _ => (None, build_dir(&root)),
             };
             let manifest = manifest_text(spec, entry.as_deref())?;
-            let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
-                id: spec.id.to_string(),
-                source,
-            })?;
-            if parsed.entry != entry {
+            let parsed =
+                Manifest::parse_strict(&manifest).map_err(|source| PackError::Manifest {
+                    id: spec.id.to_string(),
+                    source,
+                })?;
+            if parsed.entry() != entry.as_deref() {
                 return Err(match entry {
                     Some(entry) => PackError::Manifest {
                         id: spec.id.to_string(),

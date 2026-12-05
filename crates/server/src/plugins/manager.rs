@@ -591,7 +591,7 @@ impl Managed {
     /// one rule for both the icon a status names and the file a route
     /// serves, so that the two always agree.
     fn shown_icon<'a>(&'a self, tool: Option<&'a ToolDecl>) -> Option<ShownIcon<'a>> {
-        let own = || self.declared_icon(self.manifest.icon.as_ref(), None);
+        let own = || self.declared_icon(self.manifest.icon(), None);
         match tool {
             None => own(),
             Some(t) => self
@@ -780,18 +780,18 @@ impl PluginManager {
         let mut plugins: Vec<LoadedPlugin> = plugins
             .into_iter()
             .filter(|plugin| {
-                let first = ids.insert(plugin.manifest.id.to_string());
+                let first = ids.insert(plugin.manifest.id().to_string());
                 if !first {
-                    tracing::warn!(plugin = %plugin.manifest.id, "a plugin id is listed twice; the first is kept");
+                    tracing::warn!(plugin = %plugin.manifest.id(), "a plugin id is listed twice; the first is kept");
                 }
                 first
             })
             // As discovery refuses it, should a list bypass discovery.
             .filter(|plugin| {
                 let refused =
-                    plugin.origin == Origin::Installed && plugin.manifest.provides.agent.is_some();
+                    plugin.origin == Origin::Installed && plugin.manifest.provides().agent.is_some();
                 if refused {
-                    tracing::warn!(plugin = %plugin.manifest.id, reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
+                    tracing::warn!(plugin = %plugin.manifest.id(), reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
                 }
                 !refused
             })
@@ -803,7 +803,7 @@ impl PluginManager {
         let mut prepared = Vec::with_capacity(plugins.len());
         let mut action_ids = Vec::with_capacity(plugins.len());
         for plugin in &plugins {
-            let id = plugin.manifest.id.to_string();
+            let id = plugin.manifest.id().to_string();
             let prep = prepare_stored(&store, &clock, &id, &plugin.manifest, plugin.origin).await?;
             action_ids.push(id);
             prepared.push(prep);
@@ -817,7 +817,7 @@ impl PluginManager {
             built_extra = Some(extra);
             let mut managed = BTreeMap::new();
             for (plugin, prep) in plugins.into_iter().zip(prepared) {
-                let id = plugin.manifest.id.to_string();
+                let id = plugin.manifest.id().to_string();
                 let m = build_managed(plugin, prep, &secrets, &cfg.http, &clock);
                 managed.insert(id, m);
             }
@@ -892,8 +892,9 @@ impl PluginManager {
             .values()
             .filter(|plugin| plugin.live().enabled)
             .collect();
-        plugins
-            .sort_by_cached_key(|plugin| (plugin.manifest.name.to_lowercase(), plugin.id.clone()));
+        plugins.sort_by_cached_key(|plugin| {
+            (plugin.manifest.name().to_lowercase(), plugin.id.clone())
+        });
         futures::future::join_all(
             plugins
                 .into_iter()
@@ -947,7 +948,7 @@ impl PluginManager {
             Some(tool) => Some(
                 plugin
                     .manifest
-                    .tools
+                    .tools()
                     .iter()
                     .find(|t| t.id == tool)
                     .ok_or(ManagerError::UnknownTool)?,
@@ -992,7 +993,7 @@ impl PluginManager {
             }
         }
         if enabled {
-            inner.secrets.forget(&plugin.manifest.id);
+            inner.secrets.forget(plugin.manifest.id());
             inner.persist_all(plugin).await;
         }
         inner.wake.notify_one();
@@ -1034,7 +1035,7 @@ impl PluginManager {
                 live.reset(Instant::now(), inner.now());
             }
         }
-        inner.secrets.forget(&plugin.manifest.id);
+        inner.secrets.forget(plugin.manifest.id());
         inner.persist_all(plugin).await;
         inner.wake.notify_one();
         Ok(inner.publish_status(plugin).await)
@@ -1067,7 +1068,7 @@ impl PluginManager {
             }
             live.command_checks.forget();
         }
-        self.inner.secrets.forget(&plugin.manifest.id);
+        self.inner.secrets.forget(plugin.manifest.id());
         self.inner.wake.notify_one();
         Ok(())
     }
@@ -1212,7 +1213,7 @@ impl PluginManager {
         let secrets = match self
             .inner
             .secrets
-            .command_env(&plugin.manifest.id, decl)
+            .command_env(plugin.manifest.id(), decl)
             .await
         {
             Ok(secrets) => secrets,
@@ -1592,7 +1593,7 @@ impl Inner {
     }
 
     async fn persist_all(&self, plugin: &Managed) {
-        for decl in &plugin.manifest.resources {
+        for decl in plugin.manifest.resources() {
             self.persist(plugin, &decl.kind).await;
         }
     }
@@ -1657,18 +1658,18 @@ async fn read_stored(
         }
     };
     for kind in store.known_resources(id).await? {
-        if !manifest.resources.iter().any(|r| r.kind == kind) {
+        if !manifest.resources().iter().any(|r| r.kind == kind) {
             let removed = store.delete_resource(id, &kind).await?;
             tracing::info!(plugin = %id, resource = %kind, removed, "removed a resource the plugin no longer declares");
         }
     }
-    let mut syncs = Vec::with_capacity(manifest.resources.len());
-    for decl in &manifest.resources {
+    let mut syncs = Vec::with_capacity(manifest.resources().len());
+    for decl in manifest.resources() {
         syncs.push(store.sync_state(id, &decl.kind).await?);
     }
     // Only once every row was read: nothing is written for a plugin one of
     // whose rows cannot be.
-    for (decl, sync) in manifest.resources.iter().zip(&mut syncs) {
+    for (decl, sync) in manifest.resources().iter().zip(&mut syncs) {
         apply_declaration(store, id, decl, sync, now).await?;
     }
     Ok(Stored { config, syncs })
@@ -1746,7 +1747,7 @@ async fn prepare_stored(
                     enabled: false,
                     settings: settings::defaults(manifest),
                 },
-                syncs: vec![SyncState::default(); manifest.resources.len()],
+                syncs: vec![SyncState::default(); manifest.resources().len()],
             };
             (stored, true)
         }
@@ -1773,7 +1774,7 @@ fn build_managed(
         icons,
         notes,
     } = plugin;
-    let id = manifest.id.to_string();
+    let id = manifest.id().to_string();
     let PreparedStored {
         stored,
         unreadable_state,
@@ -1782,7 +1783,7 @@ fn build_managed(
         Err(message) => Err(clean_message(&message)),
         // Only a built-in plugin's command is run: one handed over from
         // elsewhere never has one run, whatever its manifest says.
-        Ok(_) if manifest.host == HostMode::Command && origin != Origin::Builtin => {
+        Ok(_) if manifest.host() == HostMode::Command && origin != Origin::Builtin => {
             Err("an installed plugin's commands are not run".to_owned())
         }
         Ok(backend) => match HostServices::new(&manifest, Arc::clone(secrets), http.clone()) {
@@ -1796,7 +1797,7 @@ fn build_managed(
     let Stored { config, syncs } = stored;
     let (now, wall) = (Instant::now(), clock());
     let resources = manifest
-        .resources
+        .resources()
         .iter()
         .zip(syncs)
         .map(|(decl, sync)| ResourceLive {
@@ -1812,12 +1813,12 @@ fn build_managed(
     let settings_error = settings::effective(&manifest, &config.settings).err();
     let unapproved_commands = match origin {
         Origin::Builtin => false,
-        Origin::Installed => !manifest.commands.is_empty(),
+        Origin::Installed => !manifest.commands().is_empty(),
     };
     // A note about a word the host does not know quotes the manifest, at
     // any length.
     let not_honoured = manifest
-        .notes
+        .notes()
         .iter()
         .map(|note| clean_message(&note.to_string()))
         .chain(notes.iter().map(|note| clean_message(note)))

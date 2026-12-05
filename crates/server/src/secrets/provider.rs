@@ -73,10 +73,10 @@ impl Provider {
             Origin::Installed => return None,
         }
         let manifest = &loaded.manifest;
-        let role = manifest.provides.secrets.as_ref()?;
+        let role = manifest.provides().secrets.as_ref()?;
         let binding = role.command.clone()?;
         let command = manifest
-            .commands
+            .commands()
             .iter()
             .find(|command| command.name == binding.name)?
             .clone();

@@ -128,7 +128,9 @@ const MAX_FILTERABLE: usize = 8;
 /// forge lines, reorder what a reader sees, or make a label read as blank or
 /// as another).
 pub(crate) fn is_shown_text(s: &str, max: usize) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(crate::text::hidden)
+    !s.trim().is_empty()
+        && s.chars().count() <= max
+        && !s.chars().any(smithagents_plugin_sdk::text::hidden)
 }
 
 /// `Ok` if `text` may be shown; else the error naming `field`.
@@ -151,7 +153,6 @@ pub(crate) fn check_text(
 /// manifest, it can gain fields: outside this crate one is made by parsing,
 /// not written out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretDecl {
     pub key: String,
@@ -188,7 +189,6 @@ impl SecretDecl {
 /// `<command> <args>`, run by the daemon without a shell; the first line it
 /// prints is the secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CommandSource {
     /// The `name` of one of the manifest's `[[commands]]`.
@@ -200,7 +200,6 @@ pub struct CommandSource {
 /// A command-line program the plugin depends on. Honoured only for built-in
 /// plugins; the daemon runs it, never the plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CommandDecl {
     /// The executable's name, never a path: `^[a-z][a-z0-9_-]{0,31}$`.
@@ -294,7 +293,6 @@ fn install_url(raw: &str) -> Option<String> {
 /// The roles a plugin fills, one table each under `[provides]`. A later
 /// build may know more roles: this type can gain fields.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Provides {
     /// `[provides.secrets]`: the plugin resolves a reference to a secret.
@@ -311,7 +309,6 @@ pub struct Provides {
 /// installed plugin that declares the role is held, as any installed plugin
 /// with commands is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsRole {
     /// What the plugin calls a reference, such as `Path`: 1 to 64
@@ -356,7 +353,6 @@ const PROVIDER_EXIT_CODES: std::ops::RangeInclusive<i32> = 1..=255;
 /// answer. The daemon runs it without a shell, and the value is the one line
 /// it prints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecretsCommand {
     /// The `name` of one of the manifest's `[[commands]]`.
@@ -444,7 +440,6 @@ const MAX_MODEL_CHARS: usize = 100;
 /// sign-in rule, its default model, how its plan windows are read), never
 /// how. Only a built-in plugin may declare it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AgentRole {
     /// The variables that pick the program's account or where its requests go.
@@ -502,7 +497,6 @@ impl AgentRole {
 /// `[provides.agent.command]`: the binding, by one of the manifest's
 /// commands, run by the daemon's compiled-in adapter `adapter`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AgentCommand {
     /// The adapter's name, such as `claude_code`. Any word loads: which
@@ -595,7 +589,6 @@ impl SettingKind {
 
 /// A setting the user can give the plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SettingDecl {
     pub key: String,
@@ -609,7 +602,6 @@ pub struct SettingDecl {
 
 /// A kind of record the plugin lists, and how often.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ResourceDecl {
     pub kind: String,
@@ -660,56 +652,35 @@ impl ResourceDecl {
 }
 
 /// A plugin's `plugin.toml`. [`Manifest::parse`] builds a checked one, and
-/// every rule in these docs that begins "after `parse`" holds only for that;
-/// deserialising one directly checks nothing. A later build may read more
-/// from the file: this type and the declarations in it can gain fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// every rule in these docs that begins "after `parse`" holds for every
+/// [`Manifest`] value because its fields are private behind read-only
+/// accessors. A later build may read more from the file: this type and the
+/// declarations in it can gain fields.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Manifest {
-    pub id: PluginId,
-    pub name: String,
-    pub version: semver::Version,
-    pub contract: u32,
-    pub host: HostMode,
-    /// File name inside the plugin directory; required for wasm.
-    #[serde(default)]
-    pub entry: Option<String>,
-    /// The plugin's own icon, which a tool without one uses.
-    #[serde(default)]
-    pub icon: Option<IconDecl>,
-    #[serde(default)]
-    pub hosts: Vec<String>,
-    #[serde(default)]
-    pub commands: Vec<CommandDecl>,
-    #[serde(default)]
-    pub secrets: Vec<SecretDecl>,
-    #[serde(default)]
-    pub settings: Vec<SettingDecl>,
-    #[serde(default)]
-    pub resources: Vec<ResourceDecl>,
-    /// The entries the plugin puts on the app's icon rail, in the order the
-    /// rail shows them.
-    #[serde(default)]
-    pub tools: Vec<ToolDecl>,
-    /// How its tools show its resources.
-    #[serde(default)]
-    pub views: Vec<ViewDecl>,
-    /// The roles the plugin fills.
-    #[serde(default)]
-    pub provides: Provides,
-    /// What the plugin can do to its records, or of its own, each declared
-    /// apart from what fulfils it.
-    #[serde(default)]
-    pub actions: Vec<ActionDecl>,
-    /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
-    /// read from the file.
+    id: PluginId,
+    name: String,
+    version: semver::Version,
+    contract: u32,
+    host: HostMode,
+    entry: Option<String>,
+    icon: Option<IconDecl>,
+    hosts: Vec<String>,
+    allow_public_get: bool,
+    commands: Vec<CommandDecl>,
+    secrets: Vec<SecretDecl>,
+    settings: Vec<SettingDecl>,
+    resources: Vec<ResourceDecl>,
+    tools: Vec<ToolDecl>,
+    views: Vec<ViewDecl>,
+    provides: Provides,
+    actions: Vec<ActionDecl>,
     #[serde(skip)]
-    pub notes: Vec<ManifestNote>,
+    notes: Vec<ManifestNote>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawManifest {
     id: PluginId,
     name: String,
@@ -722,6 +693,8 @@ struct RawManifest {
     icon: Option<IconDecl>,
     #[serde(default)]
     hosts: Vec<String>,
+    #[serde(default)]
+    allow_public_get: bool,
     #[serde(default)]
     commands: Vec<CommandDecl>,
     #[serde(default)]
@@ -740,11 +713,16 @@ struct RawManifest {
     actions: Vec<ActionDecl>,
 }
 
+/// The most unknown-field notes retained on one [`Manifest`].
+const MAX_UNKNOWN_FIELD_NOTES: usize = 64;
+/// The most characters of a sanitized unknown-field path in [`ManifestNote::UnknownField`].
+const MAX_UNKNOWN_FIELD_PATH_CHARS: usize = 128;
+
 /// What a manifest names that this build loads but does not honour: a word
-/// of the host's vocabulary it does not know, which a newer build may. The
-/// set of variants can grow. `Display` is one sentence, which names where
-/// the word is (the resource and the field, or the table) and the word, as
-/// `{:?}` writes it.
+/// of the host's vocabulary or an optional manifest field it does not know,
+/// which a newer build may. The set of variants can grow. `Display` is one
+/// sentence, which names where the word is (the resource and the field, or
+/// the table) and the word, as `{:?}` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ManifestNote {
@@ -765,6 +743,11 @@ pub enum ManifestNote {
     /// `[provides.agent]`'s `plan_windows` word, read as `none`.
     UnknownPlanWindows {
         word: String,
+    },
+    /// An optional TOML key that this build does not recognise, tolerated under
+    /// [`Manifest::parse`] for forward compatibility.
+    UnknownField {
+        path: String,
     },
 }
 
@@ -794,6 +777,10 @@ impl fmt::Display for ManifestNote {
             ManifestNote::UnknownPlanWindows { word } => write!(
                 f,
                 "[provides.agent] plan_windows is {word:?}, which this build does not know, so no plan windows are read"
+            ),
+            ManifestNote::UnknownField { path } => write!(
+                f,
+                "manifest field {path:?} is not known to this build, so it is ignored"
             ),
         }
     }
@@ -1074,6 +1061,8 @@ pub enum ManifestError {
     ResourceTimeout { resource: String, secs: u32 },
     #[error("action {action:?}: an action of a plugin whose host is command must be fulfilled by a command")]
     CommandHostAction { action: String },
+    #[error("unknown manifest field {path:?}")]
+    UnknownField { path: String },
 }
 
 impl ManifestError {
@@ -1285,6 +1274,7 @@ impl ManifestError {
             ManifestError::CommandHostAction { .. } => {
                 "an action of a plugin whose host is command must be fulfilled by a command"
             }
+            ManifestError::UnknownField { .. } => "the manifest contains an unknown field",
         }
     }
 }
@@ -1308,7 +1298,11 @@ pub enum SettingsError {
 /// not start or end with `-`, the last starting with a letter. That rules out
 /// `localhost` and every spelling a resolver or URL parser may read as an
 /// address (`127.1`, `0x7f.0x0.0x0.0x1`, `a.0x1`).
-fn normalise_host(raw: &str) -> Result<String, ManifestError> {
+///
+/// # Errors
+///
+/// [`ManifestError::BadHost`] when `raw` is not a plain DNS host name.
+pub fn normalise_host(raw: &str) -> Result<String, ManifestError> {
     let host = raw.to_ascii_lowercase();
     let labels: Vec<&str> = host.split('.').collect();
     let label_ok = |l: &&str| {
@@ -1353,6 +1347,26 @@ impl Manifest {
     /// A role, shape, category or `plan_windows` word this build does not
     /// know is not an error: the manifest loads, and [`Manifest::notes`]
     /// says what was ignored.
+    /// Parses and checks a `plugin.toml`, rejecting any unknown field with
+    /// [`ManifestError::UnknownField`]. Intended for authoring, CI, and
+    /// plugin packing.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`Manifest::parse`], plus [`ManifestError::UnknownField`]
+    /// when any unrecognised key is present.
+    pub fn parse_strict(toml_text: &str) -> Result<Manifest, ManifestError> {
+        let manifest = Self::parse(toml_text)?;
+        if let Some(ManifestNote::UnknownField { path }) = manifest
+            .notes
+            .iter()
+            .find(|n| matches!(n, ManifestNote::UnknownField { .. }))
+        {
+            return Err(ManifestError::UnknownField { path: path.clone() });
+        }
+        Ok(manifest)
+    }
+
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
         let raw: RawManifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
             line: e.span().map(|span| {
@@ -1389,6 +1403,7 @@ impl Manifest {
             entry: raw.entry,
             icon: raw.icon,
             hosts: raw.hosts,
+            allow_public_get: raw.allow_public_get,
             commands: raw.commands,
             secrets: raw.secrets,
             settings: raw.settings,
@@ -1568,7 +1583,135 @@ impl Manifest {
             }
         }
         actions::check_actions(&m)?;
+        if let Ok(table) = toml::from_str::<toml::Table>(toml_text) {
+            let mut unknown = Vec::new();
+            collect_unknown_fields(&table, &mut unknown);
+            for path in unknown {
+                add_note(&mut m.notes, ManifestNote::UnknownField { path });
+            }
+        }
         Ok(m)
+    }
+
+    pub fn id(&self) -> &PluginId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn version(&self) -> &semver::Version {
+        &self.version
+    }
+
+    pub fn contract(&self) -> u32 {
+        self.contract
+    }
+
+    pub fn host(&self) -> HostMode {
+        self.host
+    }
+
+    pub fn entry(&self) -> Option<&str> {
+        self.entry.as_deref()
+    }
+
+    pub fn icon(&self) -> Option<&IconDecl> {
+        self.icon.as_ref()
+    }
+
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    pub fn allow_public_get(&self) -> bool {
+        self.allow_public_get
+    }
+
+    pub fn commands(&self) -> &[CommandDecl] {
+        &self.commands
+    }
+
+    pub fn secrets(&self) -> &[SecretDecl] {
+        &self.secrets
+    }
+
+    pub fn settings(&self) -> &[SettingDecl] {
+        &self.settings
+    }
+
+    pub fn resources(&self) -> &[ResourceDecl] {
+        &self.resources
+    }
+
+    pub fn tools(&self) -> &[ToolDecl] {
+        &self.tools
+    }
+
+    pub fn views(&self) -> &[ViewDecl] {
+        &self.views
+    }
+
+    pub fn provides(&self) -> &Provides {
+        &self.provides
+    }
+
+    pub fn actions(&self) -> &[ActionDecl] {
+        &self.actions
+    }
+
+    pub fn notes(&self) -> &[ManifestNote] {
+        &self.notes
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn add_loopback_host_for_test(&mut self) {
+        self.hosts.push("localhost".into());
+        for secret in self
+            .secrets
+            .iter_mut()
+            .filter(|s| s.key != "token" && !s.hosts.is_empty())
+        {
+            secret.hosts.push("localhost".into());
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn add_host_for_test(&mut self, host: impl Into<String>) {
+        self.hosts.push(host.into());
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn clear_resources_for_test(&mut self) {
+        self.resources.clear();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn provides_agent_mut_for_test(&mut self) -> &mut Option<AgentRole> {
+        &mut self.provides.agent
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn hosts_mut_for_test(&mut self) -> &mut Vec<String> {
+        &mut self.hosts
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn secrets_mut_for_test(&mut self) -> &mut Vec<SecretDecl> {
+        &mut self.secrets
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn commands_mut_for_test(&mut self) -> &mut Vec<CommandDecl> {
+        &mut self.commands
     }
 
     /// The resource of `kind`.
@@ -1993,6 +2136,387 @@ fn add_note(notes: &mut Vec<ManifestNote>, note: ManifestNote) {
     if !notes.contains(&note) {
         notes.push(note);
     }
+}
+
+fn push_unknown(out: &mut Vec<String>, path: &str) {
+    if out.len() >= MAX_UNKNOWN_FIELD_NOTES {
+        return;
+    }
+    let clean = smithagents_plugin_sdk::text::line(path, MAX_UNKNOWN_FIELD_PATH_CHARS);
+    if !out.contains(&clean) {
+        out.push(clean);
+    }
+}
+
+fn child_path(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+fn inspect_table(
+    table: &toml::Table,
+    prefix: &str,
+    known: &[&str],
+    out: &mut Vec<String>,
+    mut nested: impl FnMut(&str, &str, &toml::Value, &mut Vec<String>),
+) {
+    for (key, value) in table {
+        if out.len() >= MAX_UNKNOWN_FIELD_NOTES {
+            return;
+        }
+        let path = child_path(prefix, key);
+        if !known.contains(&key.as_str()) {
+            push_unknown(out, &path);
+        } else {
+            nested(key.as_str(), &path, value, out);
+        }
+    }
+}
+
+fn inspect_array(
+    value: &toml::Value,
+    prefix: &str,
+    out: &mut Vec<String>,
+    mut item: impl FnMut(&toml::Table, &str, &mut Vec<String>),
+) {
+    if let Some(arr) = value.as_array() {
+        for (idx, v) in arr.iter().enumerate() {
+            if out.len() >= MAX_UNKNOWN_FIELD_NOTES {
+                return;
+            }
+            if let Some(t) = v.as_table() {
+                item(t, &format!("{prefix}[{idx}]"), out);
+            }
+        }
+    }
+}
+
+fn inspect_icon(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(t) = value.as_table() {
+        inspect_table(t, prefix, &["file", "name"], out, |_, _, _, _| {});
+    }
+}
+
+fn inspect_sort(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(t) = value.as_table() {
+        inspect_table(t, prefix, &["by", "dir"], out, |_, _, _, _| {});
+    }
+}
+
+fn inspect_enum_values(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    inspect_array(value, prefix, out, |t, p, out| {
+        inspect_table(
+            t,
+            p,
+            &["value", "label", "tone", "category"],
+            out,
+            |_, _, _, _| {},
+        );
+    });
+}
+
+fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
+    const TOP_KEYS: &[&str] = &[
+        "id",
+        "name",
+        "version",
+        "contract",
+        "host",
+        "entry",
+        "icon",
+        "hosts",
+        "allow_public_get",
+        "commands",
+        "secrets",
+        "settings",
+        "resources",
+        "tools",
+        "views",
+        "provides",
+        "actions",
+    ];
+    inspect_table(table, "", TOP_KEYS, out, |key, path, val, out| match key {
+        "icon" => inspect_icon(val, path, out),
+        "commands" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &[
+                    "name",
+                    "label",
+                    "min_version",
+                    "install_url",
+                    "install",
+                    "env",
+                ],
+                out,
+                |_, _, _, _| {},
+            );
+        }),
+        "secrets" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &["key", "label", "help", "hosts", "from_command"],
+                out,
+                |k, sub, v, out| {
+                    if k == "from_command" {
+                        if let Some(sub_t) = v.as_table() {
+                            inspect_table(sub_t, sub, &["command", "args"], out, |_, _, _, _| {});
+                        }
+                    }
+                },
+            );
+        }),
+        "settings" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &["key", "label", "kind", "required", "default"],
+                out,
+                |_, _, _, _| {},
+            );
+        }),
+        "resources" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &[
+                    "kind",
+                    "label",
+                    "interval_secs",
+                    "shape",
+                    "fields",
+                    "command",
+                ],
+                out,
+                |k, sub, v, out| match k {
+                    "fields" => inspect_array(v, sub, out, |ft, fp, out| {
+                        inspect_table(
+                            ft,
+                            fp,
+                            &[
+                                "key",
+                                "label",
+                                "type",
+                                "role",
+                                "sortable",
+                                "filterable",
+                                "values",
+                                "to",
+                                "parent",
+                            ],
+                            out,
+                            |fk, fsub, fv, out| {
+                                if fk == "values" {
+                                    inspect_enum_values(fv, fsub, out);
+                                }
+                            },
+                        );
+                    }),
+                    "command" => {
+                        if let Some(sub_t) = v.as_table() {
+                            inspect_table(
+                                sub_t,
+                                sub,
+                                &["name", "args", "timeout_secs"],
+                                out,
+                                |_, _, _, _| {},
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        }),
+        "tools" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &["id", "label", "icon", "placement", "view", "resource"],
+                out,
+                |k, sub, v, out| {
+                    if k == "icon" {
+                        inspect_icon(v, sub, out);
+                    }
+                },
+            );
+        }),
+        "views" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &[
+                    "id", "resource", "columns", "sort", "filters", "where", "children",
+                ],
+                out,
+                |k, sub, v, out| match k {
+                    "sort" => inspect_sort(v, sub, out),
+                    "children" => {
+                        if let Some(sub_t) = v.as_table() {
+                            inspect_table(
+                                sub_t,
+                                sub,
+                                &["resource", "columns", "sort"],
+                                out,
+                                |ck, csub, cv, out| {
+                                    if ck == "sort" {
+                                        inspect_sort(cv, csub, out);
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        }),
+        "provides" => {
+            if let Some(sub_t) = val.as_table() {
+                inspect_table(
+                    sub_t,
+                    path,
+                    &["secrets", "agent"],
+                    out,
+                    |k, sub, v, out| match k {
+                        "secrets" => {
+                            if let Some(st) = v.as_table() {
+                                inspect_table(
+                                    st,
+                                    sub,
+                                    &["reference_label", "reference_example", "command"],
+                                    out,
+                                    |sk, ssub, sv, out| {
+                                        if sk == "command" {
+                                            if let Some(ct) = sv.as_table() {
+                                                inspect_table(
+                                                    ct,
+                                                    ssub,
+                                                    &[
+                                                        "name",
+                                                        "args",
+                                                        "timeout_secs",
+                                                        "not_found_exit",
+                                                        "signed_out_exit",
+                                                    ],
+                                                    out,
+                                                    |_, _, _, _| {},
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                        "agent" => {
+                            if let Some(at) = v.as_table() {
+                                inspect_table(
+                                    at,
+                                    sub,
+                                    &[
+                                        "sign_in_variables",
+                                        "sign_in_folder",
+                                        "default_model",
+                                        "plan_windows",
+                                        "command",
+                                    ],
+                                    out,
+                                    |ak, asub, av, out| {
+                                        if ak == "command" {
+                                            if let Some(ct) = av.as_table() {
+                                                inspect_table(
+                                                    ct,
+                                                    asub,
+                                                    &[
+                                                        "adapter",
+                                                        "command",
+                                                        "plan_windows_args",
+                                                        "fixed_env",
+                                                    ],
+                                                    out,
+                                                    |_, _, _, _| {},
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    },
+                );
+            }
+        }
+        "actions" => inspect_array(val, path, out, |t, p, out| {
+            inspect_table(
+                t,
+                p,
+                &["id", "label", "effect", "applies_to", "inputs", "command"],
+                out,
+                |k, sub, v, out| match k {
+                    "applies_to" => {
+                        if let Some(st) = v.as_table() {
+                            inspect_table(st, sub, &["resource", "scope"], out, |_, _, _, _| {});
+                        }
+                    }
+                    "inputs" => inspect_array(v, sub, out, |it, ip, out| {
+                        inspect_table(
+                            it,
+                            ip,
+                            &[
+                                "key",
+                                "label",
+                                "type",
+                                "multiline",
+                                "required",
+                                "values",
+                                "options_from",
+                            ],
+                            out,
+                            |ik, isub, iv, out| match ik {
+                                "values" => inspect_enum_values(iv, isub, out),
+                                "options_from" => {
+                                    if let Some(ot) = iv.as_table() {
+                                        inspect_table(
+                                            ot,
+                                            isub,
+                                            &["resource"],
+                                            out,
+                                            |_, _, _, _| {},
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            },
+                        );
+                    }),
+                    "command" => {
+                        if let Some(ct) = v.as_table() {
+                            inspect_table(
+                                ct,
+                                sub,
+                                &[
+                                    "name",
+                                    "args",
+                                    "cwd",
+                                    "timeout_secs",
+                                    "refused_exit",
+                                    "output",
+                                ],
+                                out,
+                                |_, _, _, _| {},
+                            );
+                        }
+                    }
+                    _ => {}
+                },
+            );
+        }),
+        _ => {}
+    });
 }
 
 #[cfg(test)]

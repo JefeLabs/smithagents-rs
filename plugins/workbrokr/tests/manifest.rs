@@ -4,7 +4,9 @@
 
 use smithagents_plugin_protocol::semver::Version;
 use smithagents_plugin_protocol::serde_json::json;
-use smithagents_plugin_protocol::{ArgError, Effect, HostMode, Item, Manifest, Role, SyncPage};
+use smithagents_plugin_protocol::{
+    ArgError, Effect, HostMode, Item, Manifest, Role, SyncPage, SyncPageCommandExt,
+};
 use smithagents_plugin_workbrokr::{COMMAND, MANIFEST, PLUGIN_ID};
 
 fn effort_item() -> Item {
@@ -16,17 +18,17 @@ fn effort_item() -> Item {
 fn the_manifest_parses_as_a_built_in_command_plugin_with_one_tool() {
     let m = Manifest::parse(MANIFEST).unwrap();
     assert_eq!(
-        (m.id.as_ref(), m.host, m.entry.as_deref()),
+        (m.id().as_ref(), m.host(), m.entry()),
         (PLUGIN_ID, HostMode::Command, None)
     );
-    assert!(m.hosts.is_empty() && m.secrets.is_empty() && m.settings.is_empty());
-    assert_eq!(m.commands[0].name, COMMAND);
-    assert_eq!(m.commands[0].min_version, Some(Version::new(0, 5, 0)));
+    assert!(m.hosts().is_empty() && m.secrets().is_empty() && m.settings().is_empty());
+    assert_eq!(m.commands()[0].name, COMMAND);
+    assert_eq!(m.commands()[0].min_version, Some(Version::new(0, 5, 0)));
     assert_eq!(
-        m.tools.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        m.tools().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
         ["work"]
     );
-    assert_eq!(m.views[0].children.as_ref().unwrap().resource, "lease");
+    assert_eq!(m.views()[0].children.as_ref().unwrap().resource, "lease");
     assert_eq!(
         m.resource("lease")
             .unwrap()
@@ -41,7 +43,7 @@ fn the_manifest_parses_as_a_built_in_command_plugin_with_one_tool() {
         effort.role_field(Role::Branch).is_some() && effort.role_field(Role::Worktree).is_some()
     );
     // Every role, shape and category is one the host knows.
-    assert!(m.notes.is_empty(), "{:?}", m.notes);
+    assert!(m.notes().is_empty(), "{:?}", m.notes());
 }
 
 #[test]
@@ -78,7 +80,7 @@ fn the_example_pages_are_pages_and_their_records_fit_the_declared_fields() {
 #[test]
 fn finish_and_retire_are_local_command_lines_in_the_effort_s_project_folder() {
     let m = Manifest::parse(MANIFEST).unwrap();
-    let ids: Vec<&str> = m.actions.iter().map(|a| a.id.as_str()).collect();
+    let ids: Vec<&str> = m.actions().iter().map(|a| a.id.as_str()).collect();
     assert_eq!(ids, ["finish", "retire"]);
     let effort = effort_item();
     let mut no_task = effort.clone();
@@ -89,7 +91,7 @@ fn finish_and_retire_are_local_command_lines_in_the_effort_s_project_folder() {
         .as_object_mut()
         .unwrap()
         .remove("project_root");
-    for action in &m.actions {
+    for action in m.actions() {
         assert_eq!(action.effect, Effect::Local, "{}", action.id);
         let c = action.command.as_ref().unwrap();
         assert_eq!(c.name, COMMAND);

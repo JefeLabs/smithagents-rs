@@ -49,11 +49,7 @@ pub fn sync<P: Plugin + Default>(req: WitSyncRequest) -> Result<WitSyncPage, Wit
     let settings: Value = serde_json::from_str(&req.settings).map_err(|e| {
         WitPluginError::Other(format!("the host sent settings that are not JSON: {e}"))
     })?;
-    let req = SyncRequest {
-        resource: req.resource,
-        cursor: req.cursor,
-        settings,
-    };
+    let req = SyncRequest::new(req.resource, req.cursor, settings);
     P::default()
         .sync(&WasmHost, req)
         .map(page_to_wit)
@@ -80,12 +76,12 @@ pub fn complete_action<P: Plugin + Default>(
     responses: Vec<WitHttpResponse>,
 ) -> Result<WitActionOutcome, WitActionError> {
     let req = action_request_from_wit(req)?;
-    let plan = ActionPlan {
-        summary: plan.summary,
-        details: plan.details,
-        requests: plan.requests.into_iter().map(request_from_wit).collect(),
-        source_version: plan.source_version,
-    };
+    let plan = ActionPlan::new(
+        plan.summary,
+        plan.requests.into_iter().map(request_from_wit).collect(),
+    )
+    .with_details(plan.details)
+    .with_source_version(plan.source_version);
     let responses = responses.into_iter().map(response_from_wit).collect();
     P::default()
         .complete_action(&WasmHost, req, plan, responses)
@@ -143,35 +139,30 @@ fn request_to_wit(req: HttpRequest) -> wit::HttpRequest {
 }
 
 fn request_from_wit(req: wit::HttpRequest) -> HttpRequest {
-    HttpRequest {
-        method: match req.method {
-            wit::HttpMethod::Get => HttpMethod::Get,
-            wit::HttpMethod::Head => HttpMethod::Head,
-            wit::HttpMethod::Post => HttpMethod::Post,
-            wit::HttpMethod::Put => HttpMethod::Put,
-            wit::HttpMethod::Patch => HttpMethod::Patch,
-            wit::HttpMethod::Delete => HttpMethod::Delete,
+    let method = match req.method {
+        wit::HttpMethod::Get => HttpMethod::Get,
+        wit::HttpMethod::Head => HttpMethod::Head,
+        wit::HttpMethod::Post => HttpMethod::Post,
+        wit::HttpMethod::Put => HttpMethod::Put,
+        wit::HttpMethod::Patch => HttpMethod::Patch,
+        wit::HttpMethod::Delete => HttpMethod::Delete,
+    };
+    let auth = req.auth.map(|auth| match auth {
+        wit::Auth::Bearer(secret) => Auth::Bearer { secret },
+        wit::Auth::Basic((user_secret, password_secret)) => Auth::Basic {
+            user_secret,
+            password_secret,
         },
-        url: req.url,
-        headers: req.headers,
-        body: req.body,
-        auth: req.auth.map(|auth| match auth {
-            wit::Auth::Bearer(secret) => Auth::Bearer { secret },
-            wit::Auth::Basic((user_secret, password_secret)) => Auth::Basic {
-                user_secret,
-                password_secret,
-            },
-            wit::Auth::Header((name, secret)) => Auth::Header { name, secret },
-        }),
-    }
+        wit::Auth::Header((name, secret)) => Auth::Header { name, secret },
+    });
+    HttpRequest::new(method, req.url)
+        .with_headers(req.headers)
+        .with_body(req.body)
+        .with_auth(auth)
 }
 
 fn response_from_wit(resp: wit::HttpResponse) -> HttpResponse {
-    HttpResponse {
-        status: resp.status,
-        headers: resp.headers,
-        body: resp.body,
-    }
+    HttpResponse::new(resp.status, resp.headers, resp.body)
 }
 
 fn http_error_from_wit(err: wit::HttpError) -> HttpError {
@@ -235,11 +226,8 @@ fn action_request_from_wit(req: WitActionRequest) -> Result<ActionRequest, WitAc
     };
     let target = match req.target {
         None => None,
-        Some(item) => Some(Item {
-            id: item.id,
-            title: item.title,
-            url: item.url,
-            updated_at: item
+        Some(item) => {
+            let updated_at = item
                 .updated_at
                 .map(|t| {
                     DateTime::parse_from_rfc3339(&t)
@@ -250,18 +238,23 @@ fn action_request_from_wit(req: WitActionRequest) -> Result<ActionRequest, WitAc
                             ))
                         })
                 })
-                .transpose()?,
-            version: item.version,
-            fields: json("fields", &item.fields)?,
-        }),
+                .transpose()?;
+            Some(
+                Item::new(item.id, item.title)
+                    .with_url(item.url)
+                    .with_updated_at(updated_at)
+                    .with_version(item.version)
+                    .with_fields(json("fields", &item.fields)?),
+            )
+        }
     };
-    Ok(ActionRequest {
-        action: req.action,
-        resource: req.resource,
-        target,
-        inputs: json("inputs", &req.inputs)?,
-        settings: json("settings", &req.settings)?,
-    })
+    Ok(ActionRequest::new(
+        req.action,
+        json("inputs", &req.inputs)?,
+        json("settings", &req.settings)?,
+    )
+    .with_resource(req.resource)
+    .with_target(target))
 }
 
 fn plan_to_wit(plan: ActionPlan) -> WitActionPlan {

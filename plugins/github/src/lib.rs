@@ -29,16 +29,16 @@ use std::collections::HashSet;
 use chrono::{DateTime, Duration, Utc};
 use cursor::Cursor;
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{HostApi, Item, Plugin, PluginError, SyncPage, SyncRequest};
+use smithagents_plugin_sdk::{
+    is_web_url, HostApi, Item, Plugin, PluginError, SyncPage, SyncRequest, MAX_FIELDS_BYTES,
+    MAX_TITLE_CHARS, MAX_URL_BYTES,
+};
 
 /// A sanity cap; what a cursor can actually hold (a mark per repository in
 /// 4 KiB) is checked against the configured names by `Cursor::check_fits`.
 const MAX_REPOSITORIES: usize = 50;
-const MAX_TITLE_CHARS: usize = 512;
-const MAX_URL_BYTES: usize = 4 * 1024;
 /// Entries taken from one response, however many it holds.
 pub(crate) const MAX_ENTRIES: usize = 500;
-const MAX_FIELDS_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TEXT: usize = 1024;
 pub(crate) const MAX_DESCRIPTION: usize = 2048;
 /// An issue's `body`, in bytes.
@@ -144,13 +144,10 @@ impl Plugin for GitHub {
             // The user configured nothing: for repositories and their
             // branches that is a complete (empty) listing; the others never
             // delete.
-            return Ok(SyncPage {
-                upserts: Vec::new(),
-                deletes: Vec::new(),
-                next_cursor: None,
-                done: true,
-                snapshot_complete: matches!(req.resource.as_str(), "repository" | "branch"),
-            });
+            return Ok(SyncPage::empty_done(matches!(
+                req.resource.as_str(),
+                "repository" | "branch"
+            )));
         }
         sync_fn(host, &repos, req.cursor.as_deref())
     }
@@ -158,18 +155,18 @@ impl Plugin for GitHub {
     fn plan_action(
         &self,
         host: &dyn HostApi,
-        req: smithagents_plugin_protocol::ActionRequest,
-    ) -> Result<smithagents_plugin_protocol::ActionPlan, PluginError> {
+        req: smithagents_plugin_sdk::ActionRequest,
+    ) -> Result<smithagents_plugin_sdk::ActionPlan, PluginError> {
         actions::plan(host, &req)
     }
 
     fn complete_action(
         &self,
         _host: &dyn HostApi,
-        req: smithagents_plugin_protocol::ActionRequest,
-        _plan: smithagents_plugin_protocol::ActionPlan,
-        responses: Vec<smithagents_plugin_protocol::HttpResponse>,
-    ) -> Result<smithagents_plugin_protocol::ActionOutcome, PluginError> {
+        req: smithagents_plugin_sdk::ActionRequest,
+        _plan: smithagents_plugin_sdk::ActionPlan,
+        responses: Vec<smithagents_plugin_sdk::HttpResponse>,
+    ) -> Result<smithagents_plugin_sdk::ActionOutcome, PluginError> {
         actions::complete(&req, &responses)
     }
 }
@@ -188,10 +185,7 @@ pub(crate) fn web_url(entry: &Value) -> Option<String> {
 
 /// `raw` when it is a plain absolute http(s) URL the contract accepts.
 pub(crate) fn checked_url(raw: &str) -> Option<String> {
-    let plain = !raw.chars().any(|c| c.is_control() || c.is_whitespace());
-    let web = url::Url::parse(raw)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
-    (plain && web && raw.len() <= MAX_URL_BYTES).then(|| raw.to_string())
+    (raw.len() <= MAX_URL_BYTES && is_web_url(raw)).then(|| raw.to_string())
 }
 
 pub(crate) fn parse_time(raw: &str) -> Option<DateTime<Utc>> {

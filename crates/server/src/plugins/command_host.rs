@@ -75,11 +75,11 @@ mod tests {
     /// lacks, when its host is `command`: a name outside the list would be
     /// looked up for real by a test daemon.
     fn unguarded(manifest: &Manifest) -> Vec<String> {
-        if manifest.host != HostMode::Command {
+        if manifest.host() != HostMode::Command {
             return Vec::new();
         }
         manifest
-            .commands
+            .commands()
             .iter()
             .map(|c| c.name.clone())
             .filter(|name| !COMMAND_PLUGIN_PROGRAMS.contains(&name.as_str()))

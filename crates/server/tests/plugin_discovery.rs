@@ -95,7 +95,10 @@ async fn builtin_and_installed_wasm_are_discovered_and_load() {
     install_fixture(&installed, "fixture-wasm", "fixture-wasm");
     let (found, rejected) = discover(Some(&builtin), &installed);
     assert!(rejected.is_empty(), "{rejected:?}");
-    let ids: Vec<_> = found.iter().map(|d| d.manifest().id.to_string()).collect();
+    let ids: Vec<_> = found
+        .iter()
+        .map(|d| d.manifest().id().to_string())
+        .collect();
     assert_eq!(ids, ["fixture-wasm", "github"]);
     assert_eq!(found[0].origin(), Origin::Installed);
     assert_eq!(found[1].origin(), Origin::Builtin);
@@ -133,7 +136,7 @@ fn legacy_dylib_and_process_hosts_are_rejected_without_blocking_other_plugins() 
 
     let (found, rejected) = discover(None, tmp.path());
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].manifest().id.as_ref(), "healthy-wasm");
+    assert_eq!(found[0].manifest().id().as_ref(), "healthy-wasm");
     let by_dir = |d: &Path| rejected.iter().find(|r| r.dir == d).unwrap().reason.clone();
     assert_eq!(
         by_dir(&dylib_dir),
@@ -238,7 +241,7 @@ fn an_id_compiled_into_the_daemon_is_refused_in_both_folders() {
     install_fixture(&builtin, "github", "github");
     install_fixture(&installed, "fixture-wasm", "fixture-wasm");
     let (found, _) = discover(Some(&builtin), &installed);
-    let ids: Vec<&str> = found.iter().map(|d| d.manifest().id.as_ref()).collect();
+    let ids: Vec<&str> = found.iter().map(|d| d.manifest().id().as_ref()).collect();
     assert_eq!(ids, ["fixture-wasm", "github"]);
 }
 
@@ -378,7 +381,10 @@ fn results_are_sorted_by_id() {
         plain_plugin(tmp.path(), id, "");
     }
     let (found, _) = discover(None, tmp.path());
-    let ids: Vec<_> = found.iter().map(|d| d.manifest().id.to_string()).collect();
+    let ids: Vec<_> = found
+        .iter()
+        .map(|d| d.manifest().id().to_string())
+        .collect();
     assert_eq!(ids, ["alpha-one", "mid-one", "zeta-one"]);
 }
 
@@ -499,7 +505,7 @@ async fn an_entry_made_writable_after_discovery_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = install_fixture(tmp.path(), "fixture-wasm", "fixture-wasm");
     let (found, _) = discover(None, tmp.path());
-    let entry = found[0].manifest().entry.clone().unwrap();
+    let entry = found[0].manifest().entry().unwrap().to_owned();
     chmod(&dir.join(entry), 0o666);
     let engine = WasmEngine::new(None).unwrap();
     let err = load_backend(&found[0], Some(&engine)).await.err().unwrap();
@@ -826,7 +832,7 @@ fn an_installed_plugin_may_not_provide_an_agent_program_and_a_built_in_one_may()
     plain_plugin(builtin.path(), "my-agent", ROLE);
     let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
     assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found[0].manifest().id.as_ref(), "my-agent");
+    assert_eq!(found[0].manifest().id().as_ref(), "my-agent");
 }
 
 #[test]
@@ -873,7 +879,7 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
     assert!(rejected.is_empty(), "{rejected:?}");
     let contracts: Vec<_> = found
         .iter()
-        .map(|d| (d.manifest().id.to_string(), d.manifest().contract))
+        .map(|d| (d.manifest().id().to_string(), d.manifest().contract()))
         .collect();
     assert_eq!(
         contracts,
@@ -884,13 +890,7 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
     );
 
     let engine = WasmEngine::new(None).unwrap();
-    let refuse = ActionRequest {
-        action: "refuse".into(),
-        resource: None,
-        target: None,
-        inputs: json!({}),
-        settings: json!({}),
-    };
+    let refuse = ActionRequest::new("refuse", json!({}), json!({}));
     let mut answers = Vec::new();
     for d in &found {
         let PluginBackend::Code(runtime) = load_backend(d, Some(&engine)).await.unwrap() else {
@@ -935,5 +935,5 @@ fn an_installed_plugin_whose_action_runs_a_command_is_refused() {
     plain_plugin(builtin.path(), "work", ACTION);
     let (found, rejected) = discover(Some(builtin.path()), Path::new("/nonexistent"));
     assert!(rejected.is_empty(), "{rejected:?}");
-    assert_eq!(found[0].manifest().id.as_ref(), "work");
+    assert_eq!(found[0].manifest().id().as_ref(), "work");
 }

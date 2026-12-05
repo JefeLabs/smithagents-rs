@@ -37,6 +37,7 @@ rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 smithagents-plugin-fixture = { path = "../../plugins/fixture" }
+smithagents-plugin-protocol = { path = "../plugin-protocol", features = ["test-util"] }
 smithagents-plugins-tool = { path = "../../tools/plugins" }
 axum.workspace = true
 tempfile.workspace = true
