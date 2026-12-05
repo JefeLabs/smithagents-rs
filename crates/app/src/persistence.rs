@@ -2,17 +2,22 @@
 //!
 //! Runs a single dedicated OS thread (`"smithagents-persist"`) so `write_all` +
 //! `sync_all` + atomic rename never blocks the GPUI main thread.
+//!
+//! With the `test-support` feature (this crate's tests only), a worker can be
+//! made without that thread ([`PersistenceWorker::held`]): the same queue
+//! holds what is queued until the test runs it on its own thread.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
+use futures::future::Either;
 
 use crate::atomic_file;
 
@@ -80,6 +85,47 @@ impl PersistenceWorker {
             thread: Mutex::new(Some(thread)),
             timed_out: AtomicBool::new(false),
         })
+    }
+
+    /// A worker with no thread of its own, for tests: what is queued stays
+    /// in the same queue, coalescing as it would while the thread is busy,
+    /// until [`PersistenceWorker::drain`] runs it on the calling thread
+    /// through the same writes. [`PersistenceWorker::flush_async`] and
+    /// dropping it drain it too, so no other thread ever wakes the caller.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn held() -> Self {
+        Self {
+            queue: Arc::new((Mutex::new(PendingQueue::default()), Condvar::new())),
+            thread: Mutex::new(None),
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    /// Runs every write and flush queued now, in the order the worker's
+    /// thread would, on the calling thread; a write's waiters and failure
+    /// callbacks are answered here.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drain(&self) {
+        drain_queue(&self.queue);
+    }
+
+    /// What is queued now, file by file, in the order it would be written.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn queued(&self) -> Vec<QueuedFile> {
+        let (lock, _) = &*self.queue;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .order
+            .iter()
+            .filter_map(|key| {
+                guard.entries.get(key).map(|entry| QueuedFile {
+                    file_name: key.1.clone(),
+                    bytes: entry.bytes.is_some(),
+                    updates: entry.updates.len(),
+                })
+            })
+            .collect()
     }
 
     /// Enqueues a non-blocking, fire-and-forget coalesced write.
@@ -159,6 +205,17 @@ impl PersistenceWorker {
         self: &Arc<Self>,
         timeout: Duration,
     ) -> impl Future<Output = bool> + Send + 'static {
+        // A worker with no thread of its own ([`PersistenceWorker::held`]) is
+        // drained here, on the calling thread, and starts no thread to wait.
+        let held = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none();
+        if held {
+            drain_queue(&self.queue);
+            return Either::Left(std::future::ready(true));
+        }
         let (tx, rx) = oneshot::channel::<()>();
         {
             let (lock, cv) = &*self.queue;
@@ -172,7 +229,7 @@ impl PersistenceWorker {
             }
         }
         let worker = self.clone();
-        async move {
+        Either::Right(async move {
             let (done_tx, done_rx) = oneshot::channel::<bool>();
             let waiter = std::thread::Builder::new()
                 .name("smithagents-persist-flush".into())
@@ -206,7 +263,7 @@ impl PersistenceWorker {
                 return false;
             }
             done_rx.await.unwrap_or(false)
-        }
+        })
     }
 
     fn push_job(
@@ -263,18 +320,53 @@ impl Drop for PersistenceWorker {
             guard.shutdown = true;
             cv.notify_all();
         }
-        if !self.timed_out.load(Ordering::SeqCst) {
-            if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = handle.join();
+        let thread = self
+            .thread
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match thread {
+            // The thread writes what is queued before it ends.
+            Some(handle) => {
+                if !self.timed_out.load(Ordering::SeqCst) {
+                    let _ = handle.join();
+                }
             }
+            // A worker with no thread of its own writes it here, as the
+            // thread would.
+            None => drain_queue(&self.queue),
         }
     }
+}
+
+/// What the queue holds for one file ([`PersistenceWorker::queued`]).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedFile {
+    pub file_name: String,
+    /// Whether whole bytes are queued for it.
+    pub bytes: bool,
+    /// How many updates ([`FileUpdate`]) are queued after them.
+    pub updates: usize,
 }
 
 enum NextWork {
     Write { key: FileKey, job: PendingWrite },
     Flush(Vec<oneshot::Sender<()>>),
-    Exit,
+}
+
+/// The next thing to do, in the queue's order: the oldest file's write, then
+/// the flushes once no write is left; `None` when nothing is queued.
+fn next_work(queue: &mut PendingQueue) -> Option<NextWork> {
+    while let Some(key) = queue.order.pop_front() {
+        if let Some(job) = queue.entries.remove(&key) {
+            return Some(NextWork::Write { key, job });
+        }
+    }
+    if queue.flushes.is_empty() {
+        return None;
+    }
+    Some(NextWork::Flush(std::mem::take(&mut queue.flushes)))
 }
 
 fn worker_loop(queue: &(Mutex<PendingQueue>, Condvar)) {
@@ -283,53 +375,61 @@ fn worker_loop(queue: &(Mutex<PendingQueue>, Condvar)) {
         let next = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(key) = guard.order.pop_front() {
-                    if let Some(job) = guard.entries.remove(&key) {
-                        break NextWork::Write { key, job };
-                    }
-                    continue;
-                }
-                if !guard.flushes.is_empty() {
-                    let flushes = std::mem::take(&mut guard.flushes);
-                    break NextWork::Flush(flushes);
+                if let Some(next) = next_work(&mut guard) {
+                    break next;
                 }
                 if guard.shutdown {
-                    break NextWork::Exit;
+                    return;
                 }
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
+        run_work(next);
+    }
+}
 
+/// Does what is queued now on the calling thread, as [`worker_loop`] does,
+/// and returns once nothing is left.
+fn drain_queue(queue: &(Mutex<PendingQueue>, Condvar)) {
+    let (lock, _) = queue;
+    loop {
+        let next = next_work(&mut lock.lock().unwrap_or_else(PoisonError::into_inner));
         match next {
-            NextWork::Write {
-                key: (dir, file_name),
-                job,
-            } => {
-                let result = write_job(&dir, &file_name, job.bytes, job.updates);
-                match result {
-                    Ok(()) => {
-                        for tx in job.waiters {
-                            let _ = tx.send(Ok(()));
-                        }
+            Some(next) => run_work(next),
+            None => return,
+        }
+    }
+}
+
+fn run_work(next: NextWork) {
+    match next {
+        NextWork::Write {
+            key: (dir, file_name),
+            job,
+        } => {
+            let result = write_job(&dir, &file_name, job.bytes, job.updates);
+            match result {
+                Ok(()) => {
+                    for tx in job.waiters {
+                        let _ = tx.send(Ok(()));
                     }
-                    Err(err) => {
-                        let kind = err.kind();
-                        let msg = err.to_string();
-                        for tx in job.waiters {
-                            let _ = tx.send(Err(io::Error::new(kind, msg.clone())));
-                        }
-                        for cb in job.on_errors {
-                            cb(io::Error::new(kind, msg.clone()));
-                        }
+                }
+                Err(err) => {
+                    let kind = err.kind();
+                    let msg = err.to_string();
+                    for tx in job.waiters {
+                        let _ = tx.send(Err(io::Error::new(kind, msg.clone())));
+                    }
+                    for cb in job.on_errors {
+                        cb(io::Error::new(kind, msg.clone()));
                     }
                 }
             }
-            NextWork::Flush(flushes) => {
-                for tx in flushes {
-                    let _ = tx.send(());
-                }
+        }
+        NextWork::Flush(flushes) => {
+            for tx in flushes {
+                let _ = tx.send(());
             }
-            NextWork::Exit => return,
         }
     }
 }
@@ -516,6 +616,55 @@ mod tests {
         }
         worker_loop(&worker.queue);
         assert_eq!(fs::read(&file).unwrap(), b"whole");
+    }
+
+    #[test]
+    fn a_held_worker_writes_when_drained_flushed_or_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let worker = Arc::new(PersistenceWorker::held());
+        let put = |name: &str, bytes: &[u8]| {
+            worker.enqueue(
+                dir.path().to_path_buf(),
+                name.to_owned(),
+                bytes.to_vec(),
+                None,
+            );
+        };
+        put("a.json", b"a1");
+        put("a.json", b"a2");
+        let confirmed =
+            worker.write_confirmed(dir.path().to_path_buf(), "b.json".to_owned(), b"b".to_vec());
+        assert_eq!(
+            worker.queued(),
+            [
+                QueuedFile {
+                    file_name: "a.json".to_owned(),
+                    bytes: true,
+                    updates: 0
+                },
+                QueuedFile {
+                    file_name: "b.json".to_owned(),
+                    bytes: true,
+                    updates: 0
+                },
+            ],
+            "held, and coalesced as the thread's queue is"
+        );
+        assert!(!file("a.json").exists());
+
+        worker.drain();
+        assert!(worker.queued().is_empty());
+        assert_eq!(fs::read(file("a.json")).unwrap(), b"a2");
+        assert!(block_on(confirmed).is_ok(), "the waiter is answered");
+
+        put("c.json", b"c");
+        assert!(block_on(worker.flush_async(Duration::from_secs(2))));
+        assert_eq!(fs::read(file("c.json")).unwrap(), b"c");
+
+        put("d.json", b"d");
+        drop(worker);
+        assert_eq!(fs::read(file("d.json")).unwrap(), b"d");
     }
 
     #[test]

@@ -43,7 +43,15 @@ url.workspace = true
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
 
+[features]
+# This crate's test hooks: a persistence worker with no thread of its own,
+# which a test runs on its own thread (`PersistenceWorker::held`). Only this
+# crate's dev-dependency on itself turns it on; the app never does.
+test-support = []
+
 [dev-dependencies]
+# The crate's own test hooks (`test-support`), for the tests in `tests/`.
+smithagents-app = { path = ".", features = ["test-support"] }
 fs2.workspace = true
 hmac.workspace = true
 sha2.workspace = true
