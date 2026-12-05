@@ -109,3 +109,39 @@ impl TaskScope {
         tokio::time::timeout(grace, self.tracker.wait()).await.is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn task_scope_tracks_active_count_cancels_on_shutdown_and_withholds_panics() {
+        let scope = TaskScope::new();
+        assert_eq!(scope.active_count(), 0);
+
+        let panic_res: Result<(), DetachedError<&'static str>> = scope
+            .run_detached(async {
+                panic!("secret panic payload 123");
+            })
+            .await;
+        assert!(matches!(panic_res, Err(DetachedError::Panicked)));
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = Arc::clone(&exited);
+        let cancel = scope.child_token();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        scope.spawn(async move {
+            let _ = started_tx.send(());
+            cancel.cancelled().await;
+            exited_clone.store(true, Ordering::SeqCst);
+        });
+        started_rx.await.unwrap();
+        assert_eq!(scope.active_count(), 1);
+
+        assert!(scope.shutdown(Duration::from_secs(2)).await);
+        assert!(exited.load(Ordering::SeqCst));
+        assert_eq!(scope.active_count(), 0);
+    }
+}

@@ -1291,4 +1291,25 @@ mod tests {
         );
         assert_eq!(one_line("a\u{2028}b"), "a b");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn temp_worktree_drop_does_not_stall_current_thread_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_dir = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("file.txt"), b"hello").unwrap();
+
+        let scope = TaskScope::new();
+        let mut wt = TempWorktree::new(tmp.path(), wt_dir.clone(), Duration::from_secs(2));
+        wt.tasks = Some(scope.clone());
+
+        let sleeper = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            42usize
+        });
+        drop(wt);
+        assert_eq!(sleeper.await.unwrap(), 42);
+        assert!(scope.shutdown(Duration::from_secs(5)).await);
+        assert!(!wt_dir.exists());
+    }
 }

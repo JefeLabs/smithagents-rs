@@ -519,23 +519,28 @@ impl From<StoreError> for ApiError {
 }
 
 /// Runs `fut` to completion on `tasks` so a dropped request cannot cancel it.
+impl<E: Into<ApiError>> From<crate::tasks::DetachedError<E>> for ApiError {
+    fn from(e: crate::tasks::DetachedError<E>) -> Self {
+        match e {
+            crate::tasks::DetachedError::Service(inner) => inner.into(),
+            crate::tasks::DetachedError::Panicked | crate::tasks::DetachedError::Cancelled => {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "internal error",
+                )
+            }
+        }
+    }
+}
+
 async fn detached<T, E, F>(tasks: &TaskScope, fut: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     E: Into<ApiError> + Send + 'static,
     F: Future<Output = Result<T, E>> + Send + 'static,
 {
-    match tasks.run_detached(fut).await {
-        Ok(result) => Ok(result),
-        Err(crate::tasks::DetachedError::Service(e)) => Err(e.into()),
-        Err(crate::tasks::DetachedError::Panicked | crate::tasks::DetachedError::Cancelled) => {
-            Err(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "internal error",
-            ))
-        }
-    }
+    tasks.run_detached(fut).await.map_err(ApiError::from)
 }
 
 impl From<ManagerError> for ApiError {

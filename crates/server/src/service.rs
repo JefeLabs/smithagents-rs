@@ -4489,4 +4489,29 @@ mod tests {
         );
         assert_eq!(fx.store.list_agents(true).await.unwrap().len(), before);
     }
+
+    #[tokio::test]
+    async fn agent_service_shutdown_cancels_and_drains_active_turn() {
+        let harness = FakeHarness::scripted(vec![vec![HarnessEvent::TurnCompleted {
+            session_id: "s1".into(),
+            is_error: false,
+            result_text: None,
+        }]])
+        .with_delay(Duration::from_secs(30));
+        let fx = fixture(vec![]).await;
+        let svc = fx.svc_with(Arc::new(harness), fx.svc.limits(), None, None);
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
+        let rx = fx.deltas.subscribe(agent.id);
+
+        svc.send_message(agent.id, "long turn".into())
+            .await
+            .unwrap();
+        assert_eq!(fx.tasks.active_count(), 1);
+
+        assert!(svc.shutdown(Duration::from_secs(5)).await);
+        assert_eq!(fx.tasks.active_count(), 0);
+        drop(rx);
+        fx.deltas.prune(agent.id);
+        assert_eq!(fx.deltas.channel_count(), 0);
+    }
 }

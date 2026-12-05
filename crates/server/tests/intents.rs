@@ -5180,4 +5180,39 @@ mod program {
             "the environment was not asked for"
         );
     }
+
+    #[tokio::test]
+    async fn panicking_detached_task_withholds_payload_from_response_and_log() {
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+        use smithagents_server::api::ApiError;
+        use smithagents_server::tasks::DetachedError;
+
+        let cap = logs();
+        let tasks = TaskScope::new();
+        let err: Result<(), DetachedError<IntentError>> = tasks
+            .run_detached(async {
+                panic!("SENSITIVE_SECRET_PANIC_TOKEN_XYZ");
+            })
+            .await;
+        assert!(matches!(err, Err(DetachedError::Panicked)));
+
+        let api_err = ApiError::from(err.unwrap_err());
+        let resp = api_err.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "error": "internal",
+                "message": "internal error",
+            })
+        );
+        let logged = cap.text();
+        assert!(
+            !logged.contains("SENSITIVE_SECRET_PANIC_TOKEN_XYZ"),
+            "panic payload leaked into log: {logged}"
+        );
+    }
 }

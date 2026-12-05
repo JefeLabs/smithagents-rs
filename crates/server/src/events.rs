@@ -469,4 +469,45 @@ mod tests {
             assert_eq!(all, expected, "gap or duplicate between backlog and live");
         }
     }
+
+    #[tokio::test]
+    async fn delta_hub_isolation_and_pruning() {
+        let bus = EventBus::new(16);
+        let mut bus_sub = bus.subscribe(None).unwrap();
+        let hub = DeltaHub::new();
+
+        let agent_a = AgentId::new();
+        let agent_b = AgentId::new();
+        let msg_a = MessageId::new();
+        let msg_b = MessageId::new();
+
+        let rx_a = hub.subscribe(agent_a);
+        let mut rx_b = hub.subscribe(agent_b);
+        assert_eq!(hub.channel_count(), 2);
+
+        // Flood Agent A beyond DELTA_CAPACITY (1024); Agent B and EventBus must stay untouched.
+        for i in 0..10_000 {
+            hub.publish(agent_a, msg_a, format!("chunk-{i}"));
+        }
+        hub.publish(agent_b, msg_b, "hello-b".into());
+
+        // EventBus received zero deltas and suffered no lag.
+        assert!(matches!(
+            bus_sub.live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        // Agent B's subscriber receives its single delta with zero lag.
+        let recv_b = rx_b.recv().await.unwrap();
+        assert_eq!(recv_b.agent_id, agent_b);
+        assert_eq!(recv_b.message_id, msg_b);
+        assert_eq!(recv_b.text, "hello-b");
+
+        // Dropping receivers & pruning returns channel_count() to zero.
+        drop(rx_a);
+        drop(rx_b);
+        hub.prune(agent_a);
+        hub.prune(agent_b);
+        assert_eq!(hub.channel_count(), 0);
+    }
 }

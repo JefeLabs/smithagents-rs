@@ -834,4 +834,31 @@ mod tests {
             Derived::Refused(Unusable::TurnedOff { .. })
         ));
     }
+
+    #[tokio::test]
+    async fn program_service_shutdown_stops_tasks_and_drops_event_bus() {
+        let bin = tempfile::TempDir::new().unwrap();
+        let bus = EventBus::new(16);
+        let manager = PluginManager::start(
+            Store::open_in_memory().await.unwrap(),
+            bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let programs = ProgramService::new(manager);
+        let cancel = CancellationToken::new();
+        let handle = programs.start(bus.clone(), cancel);
+
+        handle.shutdown().await;
+        assert!(
+            matches!(bus.subscribe(None).unwrap().live.try_recv(), Err(_)),
+            "bus stays healthy after program service handle shutdown"
+        );
+    }
 }

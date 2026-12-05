@@ -4476,3 +4476,151 @@ async fn empty_worktree_not_made_with(program: std::path::PathBuf, version: &str
         .await;
     w.assert_nothing_fetched();
 }
+
+#[tokio::test]
+async fn host_middleware_rejects_evil_host_and_allows_loopback_ports_and_https_router() {
+    use smithagents_server::api::https_router;
+    let fx = default_fx().await;
+    let app = router(fx.state.clone());
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(header::HOST, "evil.example")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body,
+        json!({
+            "error": "forbidden_host",
+            "message": "host header is not allowed",
+        })
+    );
+
+    for host in ["127.0.0.1:8080", "localhost", "localhost:3000", "[::1]:8080"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/health")
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "host {host} should pass");
+    }
+
+    let https_app = https_router(fx.state.clone());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(header::HOST, "evil.example")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = https_app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cors_allows_loopback_and_app_origins_and_excludes_evil_origin() {
+    let fx = default_fx().await;
+    let app = router(fx.state.clone());
+
+    let evil_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/health")
+        .header(header::HOST, "127.0.0.1")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let evil_res = app.clone().oneshot(evil_req).await.unwrap();
+    assert_eq!(evil_res.status(), StatusCode::OK);
+    assert!(evil_res
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    for origin in ["smithagents://app", "http://localhost:5173"] {
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/health")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::ORIGIN, origin)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let ok_res = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        assert_eq!(
+            ok_res
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_route_wrong_method_and_oversized_body_return_structured_json() {
+    let fx = default_fx().await;
+    let app = router(fx.state.clone());
+
+    // 404 JSON
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/does-not-exist")
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "not_found");
+
+    // 405 JSON with Allow header preserved
+    let req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/v1/health")
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = res
+        .headers()
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(allow.contains("GET"), "missing Allow header: {allow:?}");
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "method_not_allowed");
+
+    // 413 JSON for body > 1 MiB
+    let big = vec![b'a'; (1024 * 1024) + 1];
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/repos")
+        .header(header::HOST, "127.0.0.1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::from(big))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "payload_too_large");
+}

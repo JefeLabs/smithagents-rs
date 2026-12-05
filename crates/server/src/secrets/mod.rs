@@ -1402,4 +1402,41 @@ mod tests {
              provider."
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn secrets_file_refresh_runs_off_current_thread_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: tmp.path().to_path_buf(),
+        };
+        paths.ensure_dirs().unwrap();
+        std::fs::write(
+            paths.secrets_path(),
+            "[agent_env]\nDEMO = { env = \"PATH\" }\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                paths.secrets_path(),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let svc = SecretsService::new(
+            &paths,
+            &[],
+            CommandFinder::default(),
+            EventBus::new(16),
+            None,
+        );
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            true
+        });
+        let overview = svc.overview().await;
+        assert!(ticker.await.unwrap());
+        assert_eq!(overview.agent_env.len(), 1);
+    }
 }
