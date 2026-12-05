@@ -284,7 +284,9 @@ pub fn current_shell(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<
 
 /// The JSON file at `path`.
 pub fn read_json(path: &Path) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read the file: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("the file is not JSON: {e}"))
 }
 
 /// The status bar's message as the last frame drew it.
@@ -298,7 +300,7 @@ pub fn status_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Strin
             .unwrap_or_default()
             .to_owned();
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     text
 }
 

@@ -15,11 +15,11 @@ const LAB: &str = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
 const REPO: &str = "0d1e2f30-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
 
 fn studio() -> WorkspaceId {
-    WorkspaceId::parse(STUDIO).unwrap()
+    WorkspaceId::parse(STUDIO).unwrap_or_else(|| panic!("STUDIO is a Workspace id"))
 }
 
 fn runtime(text: &str) -> RuntimeId {
-    RuntimeId::parse(text).unwrap()
+    RuntimeId::parse(text).unwrap_or_else(|| panic!("{text} is not a runtime id"))
 }
 
 fn first() -> RuntimeId {
@@ -27,17 +27,17 @@ fn first() -> RuntimeId {
 }
 
 fn file(home: &Path) -> Value {
-    serde_json::from_str(&fs::read_to_string(home.join("app-state.json")).unwrap()).unwrap()
+    let text = fs::read_to_string(home.join("app-state.json"))
+        .unwrap_or_else(|e| panic!("cannot read the app state: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("the app state is not JSON: {e}"))
 }
 
 /// What an older app's save writes: its four keys, pretty, and nothing else.
 fn older_save(home: &Path, last_repo_id: Value, bottom_tool: Value) {
     let older = json!({"last_repo_id": last_repo_id, "collapsed_settings_sections": [], "right_pane": null, "bottom_tool": bottom_tool});
-    fs::write(
-        home.join("app-state.json"),
-        serde_json::to_vec_pretty(&older).unwrap(),
-    )
-    .unwrap();
+    let bytes = serde_json::to_vec_pretty(&older).unwrap_or_else(|e| panic!("not JSON: {e}"));
+    fs::write(home.join("app-state.json"), bytes)
+        .unwrap_or_else(|e| panic!("cannot write the app state: {e}"));
 }
 
 #[test]

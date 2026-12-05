@@ -564,12 +564,8 @@ impl RuntimeEntry {
                 index,
                 raw: raw.to_string(),
             },
-            known_or_with_id => RuntimeRef::Id(
-                known_or_with_id
-                    .id()
-                    .expect("a usable runtime and a kept one that took an id have one")
-                    .clone(),
-            ),
+            RuntimeEntry::Kept { id: Some(id), .. } => RuntimeRef::Id(id.clone()),
+            RuntimeEntry::Known(runtime) => RuntimeRef::Id(runtime.id.clone()),
         }
     }
 }
@@ -975,6 +971,13 @@ impl WorkspaceList {
     /// connected, with a new id (a UUID that is no Workspace's id and no
     /// runtime's of the list), and answers that id. Refused, nothing
     /// changed: `place_refused(Some(workspace), None, &place)`.
+    ///
+    /// # Errors
+    ///
+    /// [`AddRefused::NotListed`] when the Workspace is not listed,
+    /// [`AddRefused::Place`] when the place rules refuse `place`, and
+    /// [`AddRefused::MoreRuntimesUnreadable`] when the Workspace's
+    /// `more_runtimes` is a value this version cannot read.
     pub fn add_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -1013,6 +1016,13 @@ impl WorkspaceList {
                 break candidate;
             }
         };
+        let Some(listed) = self
+            .workspaces
+            .iter_mut()
+            .find(|listed| &listed.id == workspace)
+        else {
+            return Err(AddRefused::NotListed);
+        };
         // A `more_runtimes` that was `null` or an empty list is this
         // version's key from now on, at the place it had.
         if let Some(layout) = self.unknown.entries.get_mut(workspace) {
@@ -1021,11 +1031,6 @@ impl WorkspaceList {
                 layout.object.insert(MORE_RUNTIMES.to_owned(), Value::Null);
             }
         }
-        let listed = self
-            .workspaces
-            .iter_mut()
-            .find(|listed| &listed.id == workspace)
-            .expect("the Workspace was found above");
         listed.runtimes.push(RuntimeEntry::Known(Runtime {
             id: id.clone(),
             name,
@@ -1038,6 +1043,10 @@ impl WorkspaceList {
     /// Takes `runtime` out of Workspace `workspace`, from the list only.
     /// When it was the first, the next takes the first place. What the file
     /// held of it that this version does not know goes with it.
+    ///
+    /// # Errors
+    ///
+    /// What [`WorkspaceList::remove_refused`] answers, nothing changed.
     pub fn remove_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -1046,14 +1055,17 @@ impl WorkspaceList {
         if let Some(refused) = self.remove_refused(workspace, runtime) {
             return Err(refused);
         }
-        let listed = self
+        // Both were found by `remove_refused`: these answers are its own.
+        let Some(listed) = self
             .workspaces
             .iter_mut()
             .find(|listed| &listed.id == workspace)
-            .expect("the Workspace was found by its check");
-        let index = listed
-            .position(runtime)
-            .expect("the runtime was found by its check");
+        else {
+            return Err(RemoveRefused::NotListed);
+        };
+        let Some(index) = listed.position(runtime) else {
+            return Err(RemoveRefused::NotListed);
+        };
         let removed = listed.runtimes.remove(index);
         if let Some(id) = removed.id() {
             self.unknown.runtimes.remove(id);
@@ -1153,6 +1165,11 @@ pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf {
 /// never makes them with the default mode. A folder already there is left
 /// as it is; something else there fails. True when this call made the
 /// Workspace's own folder. The error names the folder it is about.
+///
+/// # Errors
+///
+/// A folder cannot be made, or something that is not a folder is in its
+/// place: with that folder's path.
 pub fn make_workspace_folder(
     app_home: &Path,
     id: &WorkspaceId,
@@ -1342,6 +1359,11 @@ impl WorkspacesStore {
     }
 
     /// Serializes `list` for saving after checking [`WorkspacesStore::writable`].
+    ///
+    /// # Errors
+    ///
+    /// What [`WorkspacesStore::writable`] answers, or a list that cannot be
+    /// serialized.
     pub fn save_bytes(&self, list: &WorkspaceList) -> io::Result<Vec<u8>> {
         self.writable()?;
         serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)
@@ -1353,6 +1375,10 @@ impl WorkspacesStore {
 
     /// Atomic, 0600, through `atomic_file::write_private`. Refused when the
     /// list is held or read-only ([`WorkspacesStore::writable`]).
+    ///
+    /// # Errors
+    ///
+    /// What [`WorkspacesStore::save_bytes`] answers, or a write that fails.
     pub fn save(&self, list: &WorkspaceList) -> io::Result<()> {
         let json = self.save_bytes(list)?;
         crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
@@ -1361,6 +1387,11 @@ impl WorkspacesStore {
     /// Whether [`WorkspacesStore::save`] would write: the error it answers
     /// when the list is read-only or held, so a change can be refused before
     /// anything is done.
+    ///
+    /// # Errors
+    ///
+    /// The list is read-only (another app process holds it) or held (it
+    /// could neither be read nor set aside).
     pub fn writable(&self) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::other(

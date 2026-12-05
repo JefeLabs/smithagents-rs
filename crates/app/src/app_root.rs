@@ -868,6 +868,10 @@ impl AppRoot {
     /// read back otherwise: a refused one answers its sentence and adds
     /// nothing. Nothing opens after a failure. A `app-workspaces/` the
     /// owner made with another mode keeps it.
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn create_workspace(
         &mut self,
         name: String,
@@ -961,6 +965,10 @@ impl AppRoot {
     /// A save that fails (it always does on a list that could not be read
     /// or set aside) takes the change back and answers [`save_failed_text`];
     /// the card has not changed.
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn rename_workspace(
         &mut self,
         id: &WorkspaceId,
@@ -1026,6 +1034,10 @@ impl AppRoot {
     ///
     /// A save that fails (it always does on a list that could not be read
     /// or set aside) takes the change back and answers [`save_failed_text`].
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn edit_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -1159,6 +1171,10 @@ impl AppRoot {
     ///
     /// A save that fails takes the runtime back out, removes a folder this
     /// call made when it is still empty, and answers [`save_failed_text`].
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn add_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -1335,6 +1351,10 @@ impl AppRoot {
     ///
     /// A save that fails puts the entry back where it was and answers
     /// [`save_failed_text`].
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn remove_workspace(
         &mut self,
         id: &WorkspaceId,
@@ -1387,6 +1407,10 @@ impl AppRoot {
     ///
     /// A save that fails puts the runtime back where it was and answers
     /// [`save_failed_text`].
+    ///
+    /// # Errors
+    ///
+    /// The sentence to show, for each refusal above and for a failed save.
     pub fn remove_runtime(
         &mut self,
         workspace: &WorkspaceId,

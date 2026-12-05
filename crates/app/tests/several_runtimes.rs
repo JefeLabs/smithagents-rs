@@ -84,7 +84,7 @@ fn not_followed() -> String {
 }
 
 fn studio() -> WorkspaceId {
-    WorkspaceId::parse(STUDIO).unwrap()
+    WorkspaceId::parse(STUDIO).unwrap_or_else(|| panic!("STUDIO is a Workspace id"))
 }
 
 fn laptop() -> RuntimeId {
@@ -92,7 +92,8 @@ fn laptop() -> RuntimeId {
 }
 
 fn build_box() -> RuntimeId {
-    RuntimeId::parse(BUILD_BOX_RUNTIME).unwrap()
+    RuntimeId::parse(BUILD_BOX_RUNTIME)
+        .unwrap_or_else(|| panic!("BUILD_BOX_RUNTIME is a runtime id"))
 }
 
 /// Build box, as the file has it.
@@ -119,7 +120,9 @@ fn two_runtimes() -> Value {
 /// The Workspace's and the runtime's ids the factory was asked for last.
 fn asked_last(asked: &common::root::Asked<(WorkspaceId, RuntimeId)>) -> (String, String) {
     let asked = asked.borrow();
-    let (workspace, runtime) = asked.last().expect("a shell was built");
+    let Some((workspace, runtime)) = asked.last() else {
+        panic!("no shell was built");
+    };
     (workspace.to_string(), runtime.to_string())
 }
 
@@ -137,7 +140,7 @@ fn show(
     cx.update_window(window.into(), |_, window, cx| {
         root.update(cx, |root, cx| root.show_runtime(runtime, window, cx))
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
     frame(cx, window);
 }
@@ -151,7 +154,7 @@ fn open_workspace(
     cx.update_window(window.into(), |_, window, cx| {
         root.update(cx, |root, cx| root.open_workspace(id, window, cx))
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
     frame(cx, window);
 }
@@ -163,9 +166,10 @@ fn shown(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> String {
 /// Writes Studio's `app-state.json` as `file` says it, in its folder.
 fn write_studio_state(home: &Path, file: &Value) -> std::path::PathBuf {
     let folder = workspace_folder(home, &studio());
-    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
     let path = folder.join("app-state.json");
-    fs::write(&path, serde_json::to_vec(file).unwrap()).unwrap();
+    let bytes = serde_json::to_vec(file).unwrap_or_else(|e| panic!("not JSON: {e}"));
+    fs::write(&path, bytes).unwrap_or_else(|e| panic!("cannot write the app state: {e}"));
     path
 }
 
@@ -507,7 +511,7 @@ fn held_machine_list(last: &str) -> Value {
 }
 
 fn lab() -> WorkspaceId {
-    WorkspaceId::parse(LAB).unwrap()
+    WorkspaceId::parse(LAB).unwrap_or_else(|| panic!("LAB is a Workspace id"))
 }
 
 /// A machine that answers `runs` upgrades: no daemon there, a copy, a start.
@@ -739,7 +743,7 @@ fn check_lines(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<Strin
             }
         }
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     names
 }
 
@@ -1032,9 +1036,9 @@ fn an_edit_that_leaves_a_shared_name_as_it_was_is_saved(cx: &mut TestAppContext)
 /// Every file directly in `folder`, by name, with its bytes.
 fn files_of(folder: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<_> = fs::read_dir(folder)
-        .unwrap()
+        .unwrap_or_else(|e| panic!("cannot list the folder: {e}"))
         .map(|entry| {
-            let entry = entry.unwrap();
+            let entry = entry.unwrap_or_else(|e| panic!("cannot read an entry: {e}"));
             (
                 entry.file_name().to_string_lossy().into_owned(),
                 fs::read(entry.path()).unwrap_or_default(),
@@ -1056,7 +1060,7 @@ fn keys_of(
         workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
             .into_iter()
             .find(|row| row.id == *workspace)
-            .unwrap()
+            .unwrap_or_else(|| panic!("the Workspace has no row"))
             .runtimes
             .into_iter()
             .map(|runtime| runtime.key)
@@ -1076,7 +1080,7 @@ fn remove_runtime_of(
         .update_window(window.into(), |_, _, cx| {
             root.update(cx, |root, cx| root.remove_runtime(workspace, runtime, cx))
         })
-        .unwrap();
+        .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
     frame(cx, window);
     result
@@ -1614,7 +1618,7 @@ fn a_rows_element_ids_carry_its_runtimes_id(cx: &mut TestAppContext) {
 }
 
 fn annex() -> WorkspaceId {
-    WorkspaceId::parse(ANNEX).unwrap()
+    WorkspaceId::parse(ANNEX).unwrap_or_else(|| panic!("ANNEX is a Workspace id"))
 }
 
 /// A first runtime on another machine, as a file holds one that took no id.
@@ -1643,7 +1647,7 @@ fn chosen(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str)
         assert_eq!(checked.len(), 1, "one choice in {id}: {checked:?}");
         text = checked[0].clone();
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     text
 }
 
@@ -1673,7 +1677,7 @@ fn add_runtime_of(
         .update_window(window.into(), |_, _, cx| {
             root.update(cx, |root, cx| root.add_runtime(workspace, name, place, cx))
         })
-        .unwrap();
+        .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
     frame(cx, window);
     result
@@ -1690,7 +1694,7 @@ fn lines_of(
         workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
             .into_iter()
             .find(|row| row.id == *id)
-            .unwrap()
+            .unwrap_or_else(|| panic!("the Workspace has no row"))
             .runtimes
             .into_iter()
             .map(|runtime| runtime.line)
@@ -2456,7 +2460,7 @@ fn menu_items(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(Strin
             })
             .collect();
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     items
 }
 
@@ -2480,7 +2484,7 @@ fn popover(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<St
                 .collect()
         });
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     found
 }
 
@@ -2495,7 +2499,7 @@ fn wait(cx: &mut TestAppContext, window: WindowHandle<Root>, time: Duration) {
 fn point_at(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
     let id = id.into();
     cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
-        .unwrap();
+        .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
 }
 
@@ -2528,7 +2532,7 @@ fn hold_the_queue(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
         "plan": [],
         "holds": [{"kind": "cpu", "percent": 91.3, "max_percent": 85}]
     }))
-    .unwrap();
+    .unwrap_or_else(|e| panic!("not a limits status: {e}"));
     shell_state(cx, root).update(cx, |state, cx| {
         // A hold shows on a queued intent.
         state.dispatch(

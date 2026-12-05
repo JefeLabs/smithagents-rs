@@ -65,6 +65,10 @@ impl std::fmt::Debug for PersistenceWorker {
 
 impl PersistenceWorker {
     /// Starts the dedicated persistence thread (`"smithagents-persist"`).
+    ///
+    /// # Errors
+    ///
+    /// The thread cannot be spawned.
     pub fn start() -> io::Result<Self> {
         let queue = Arc::new((Mutex::new(PendingQueue::default()), Condvar::new()));
         let worker_queue = queue.clone();
@@ -129,6 +133,11 @@ impl PersistenceWorker {
 
     /// Enqueues a coalesced write and resolves once it has durably landed on
     /// disk (or failed).
+    ///
+    /// # Errors
+    ///
+    /// The future answers the write's error, or one of its own when the
+    /// worker stopped before the write.
     pub fn write_confirmed(
         &self,
         dir: PathBuf,

@@ -326,6 +326,10 @@ pub fn remove_local_text(folder: &Path) -> String {
 /// banner shows the name on its first line, and so is what is around a
 /// character that draws nothing or reorders the text ([`text::hidden`]). It
 /// is then 1 to [`MAX_NAME_CHARS`] characters (`char`s).
+///
+/// # Errors
+///
+/// The sentence under the field for a blank or too long name.
 pub fn validate_name(input: &str) -> Result<String, &'static str> {
     let name = one_line(input);
     if name.is_empty() {
@@ -372,6 +376,10 @@ fn one_line(text: &str) -> String {
 
 /// The SSH destination, trimmed, or the sentence under its field:
 /// [`Destination::parse`] is the one rule.
+///
+/// # Errors
+///
+/// The sentence under the field for each refusal of [`Destination::parse`].
 pub fn validate_destination(input: &str) -> Result<Destination, &'static str> {
     Destination::parse(input.trim()).map_err(|refusal| match refusal {
         InvalidRemote::Empty => DESTINATION_REQUIRED,
@@ -381,6 +389,10 @@ pub fn validate_destination(input: &str) -> Result<Destination, &'static str> {
 }
 
 /// A port from 1 to 65535, trimmed. Blank is None when `optional`, else PORT_INVALID.
+///
+/// # Errors
+///
+/// `PORT_INVALID` for anything else.
 pub fn validate_port(input: &str, optional: bool) -> Result<Option<u16>, &'static str> {
     let input = input.trim();
     if input.is_empty() && optional {
@@ -395,6 +407,10 @@ pub fn validate_port(input: &str, optional: bool) -> Result<Option<u16>, &'stati
 /// The daemon's home on that machine, trimmed, or the sentence under its
 /// field: [`RemoteHome::parse`] is the one rule, and each of its refusals
 /// has its sentence.
+///
+/// # Errors
+///
+/// The sentence under the field for each refusal of [`RemoteHome::parse`].
 pub fn validate_remote_home(input: &str) -> Result<RemoteHome, &'static str> {
     RemoteHome::parse(input.trim()).map_err(|refusal| match refusal {
         InvalidRemote::Empty | InvalidRemote::NotAbsolute => HOME_INVALID,
@@ -404,12 +420,20 @@ pub fn validate_remote_home(input: &str) -> Result<RemoteHome, &'static str> {
 }
 
 /// The address the HTTPS listener binds there, trimmed: an IP address.
+///
+/// # Errors
+///
+/// `LISTEN_INVALID` for anything that is not an IP address.
 pub fn validate_listen(input: &str) -> Result<IpAddr, &'static str> {
     input.trim().parse().map_err(|_| LISTEN_INVALID)
 }
 
 /// Where this computer connects for HTTPS, trimmed: blank is None (the host
 /// `ssh` reaches); else [`parse_address`] is the one rule.
+///
+/// # Errors
+///
+/// The sentence under the field when [`parse_address`] refuses it.
 pub fn validate_address(input: &str) -> Result<Option<String>, &'static str> {
     let input = input.trim();
     if input.is_empty() {
@@ -571,6 +595,10 @@ pub fn other_shown_names(workspace: &Workspace, index: usize) -> Vec<String> {
 /// The runtime name typed: `Ok(None)` when blank; else the name on one
 /// line, 1 to [`MAX_NAME_CHARS`] characters ([`validate_name`]'s rule and
 /// its [`NAME_TOO_LONG`]).
+///
+/// # Errors
+///
+/// What [`validate_name`] answers but for a blank name: [`NAME_TOO_LONG`].
 pub fn validate_runtime_name(input: &str) -> Result<Option<String>, &'static str> {
     match validate_name(input) {
         Ok(name) => Ok(Some(name)),

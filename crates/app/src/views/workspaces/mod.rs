@@ -1289,49 +1289,9 @@ fn runtime_menu_items(
         };
         (target, it.id.clone())
     });
-    let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+    menu = edit_and_remove_items(menu, workspace, runtime, busy, page);
     let check_page = page.clone();
     let asks = (page.clone(), workspace.clone());
-    if items.edit {
-        let (page, workspace, edited) = (page.clone(), workspace.clone(), runtime.clone());
-        menu = menu.item(
-            PopupMenuItem::new(EDIT_LABEL).on_click(move |_, window, cx| {
-                let (page, workspace, runtime) = (page.clone(), workspace.clone(), edited.clone());
-                window.defer(cx, move |window, cx| {
-                    let _ = page.update(cx, |page, cx| {
-                        page.open_edit_runtime(&workspace, &runtime, window, cx)
-                    });
-                });
-            }),
-        );
-    }
-    if let Some(enabled) = items.remove {
-        // Also while the check or the steps under way are of this very
-        // runtime: the daemon's items say why, under their line.
-        let operating = runtime.runtime.as_ref().is_some_and(|it| {
-            busy.operation_of
-                .as_ref()
-                .is_some_and(|(of, id)| *of == workspace && *id == it.id)
-        });
-        let (page, workspace) = (page.clone(), workspace.clone());
-        menu = menu.item(
-            PopupMenuItem::new(REMOVE_LABEL)
-                .disabled(!enabled || operating)
-                .on_click(move |_, window, cx| {
-                    let (page, workspace, runtime) =
-                        (page.clone(), workspace.clone(), runtime.clone());
-                    window.defer(cx, move |window, cx| {
-                        let (title, text) =
-                            (runtime.remove_title.clone(), runtime.remove_text.clone());
-                        let removal = Removal::Runtime {
-                            workspace,
-                            runtime: runtime.target.clone(),
-                        };
-                        confirm_remove(page, removal, title, text, window, cx)
-                    });
-                }),
-        );
-    }
     let Some((target, id)) = checked.filter(|_| items.daemon) else {
         return menu;
     };
@@ -1395,6 +1355,60 @@ fn runtime_menu_items(
             });
         },
     ));
+    menu
+}
+
+/// `runtime`'s `Edit…` and `Remove…`, of [`runtime_menu_items`], as
+/// [`RuntimeRowVm::menu`] has them; `Remove…` is also disabled while the
+/// check or the steps under way are of this very runtime.
+fn edit_and_remove_items(
+    mut menu: PopupMenu,
+    workspace: &WorkspaceId,
+    runtime: &RuntimeRowVm,
+    busy: &Busy,
+    page: &WeakEntity<WorkspacesPage>,
+) -> PopupMenu {
+    let items = runtime.menu;
+    if items.edit {
+        let (page, workspace, edited) = (page.clone(), workspace.clone(), runtime.clone());
+        menu = menu.item(
+            PopupMenuItem::new(EDIT_LABEL).on_click(move |_, window, cx| {
+                let (page, workspace, runtime) = (page.clone(), workspace.clone(), edited.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.open_edit_runtime(&workspace, &runtime, window, cx)
+                    });
+                });
+            }),
+        );
+    }
+    if let Some(enabled) = items.remove {
+        // Also while the check or the steps under way are of this very
+        // runtime: the daemon's items say why, under their line.
+        let operating = runtime.runtime.as_ref().is_some_and(|it| {
+            busy.operation_of
+                .as_ref()
+                .is_some_and(|(of, id)| of == workspace && *id == it.id)
+        });
+        let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+        menu = menu.item(
+            PopupMenuItem::new(REMOVE_LABEL)
+                .disabled(!enabled || operating)
+                .on_click(move |_, window, cx| {
+                    let (page, workspace, runtime) =
+                        (page.clone(), workspace.clone(), runtime.clone());
+                    window.defer(cx, move |window, cx| {
+                        let (title, text) =
+                            (runtime.remove_title.clone(), runtime.remove_text.clone());
+                        let removal = Removal::Runtime {
+                            workspace,
+                            runtime: runtime.target.clone(),
+                        };
+                        confirm_remove(page, removal, title, text, window, cx)
+                    });
+                }),
+        );
+    }
     menu
 }
 
