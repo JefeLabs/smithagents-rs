@@ -40,6 +40,8 @@
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use futures::FutureExt;
 use smithagents_core::event::{Event, EventKind};
@@ -113,6 +115,20 @@ enum Msg {
     Shutdown,
 }
 
+/// Receiver half of [`channel`], handed to [`Scheduler::spawn`].
+pub struct SchedulerRx {
+    kicker: Kicker,
+    rx: mpsc::UnboundedReceiver<Msg>,
+}
+
+/// Pre-creates the scheduler channel so [`LimitsMonitor::new`] and
+/// [`IntentService::new`] can receive [`Kicker`] at construction time.
+pub fn channel() -> (Kicker, SchedulerRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let kicker = Kicker { tx };
+    (kicker.clone(), SchedulerRx { kicker, rx })
+}
+
 /// Wakes the scheduler for a pass; cheap to clone, never blocks. Kicks that
 /// arrive while a pass runs coalesce into one more pass.
 #[derive(Clone)]
@@ -131,10 +147,17 @@ impl Kicker {
 /// [`Self::shutdown`], which also waits for a pass in progress to finish.
 pub struct SchedulerHandle {
     kicker: Kicker,
+    passing: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SchedulerHandle {
+    /// Returns a shared flag that is `true` while a scheduler pass is active
+    /// (including the initial startup pass before its first poll).
+    pub fn busy_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.passing)
+    }
+
     pub fn kick(&self) {
         self.kicker.kick();
     }
@@ -187,24 +210,37 @@ pub struct Scheduler {
     intents: IntentService,
     agents: AgentService,
     store: Store,
+    passing: Arc<AtomicBool>,
     /// Whether the last pass failed, so a run of failed passes is logged
     /// once.
     failing: bool,
 }
 
+struct PassGuard<'a>(&'a AtomicBool);
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Scheduler {
-    /// Spawns the scheduler task, which runs a first pass at once, and
-    /// connects `intents` to it so that sending, resolving and changing the
-    /// queue limit wake it.
-    pub fn start(
+    /// Pre-creates the scheduler channel so [`LimitsMonitor::new`] and
+    /// [`IntentService::new`] can receive [`Kicker`] at construction time.
+    pub fn channel() -> (Kicker, SchedulerRx) {
+        channel()
+    }
+
+    /// Spawns the scheduler task using a pre-created [`SchedulerRx`] from [`channel`],
+    /// running a first pass at once.
+    pub fn spawn(
+        rx: SchedulerRx,
         intents: IntentService,
         agents: AgentService,
         store: Store,
         bus: EventBus,
     ) -> SchedulerHandle {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let kicker = Kicker { tx };
-        intents.set_scheduler(kicker.clone());
+        let SchedulerRx { kicker, rx } = rx;
         // Subscribed before the first pass, so no agent update after it is missed.
         let events = match bus.subscribe(None) {
             Ok(sub) => Some(sub.live),
@@ -213,15 +249,18 @@ impl Scheduler {
                 None
             }
         };
+        let passing = Arc::new(AtomicBool::new(true));
         let scheduler = Scheduler {
             intents,
             agents,
             store,
+            passing: Arc::clone(&passing),
             failing: false,
         };
         let task = tokio::spawn(scheduler.run(rx, events));
         SchedulerHandle {
             kicker,
+            passing,
             task: Some(task),
         }
     }
@@ -286,6 +325,8 @@ impl Scheduler {
     /// each sample runs the pass again. A pass that fails tells the limits
     /// monitor so, since the count it would have reported is not known.
     async fn pass(&mut self) {
+        self.passing.store(true, Ordering::Release);
+        let _guard = PassGuard(&self.passing);
         let _starts = self.intents.lock_starts().await;
         let outcome = AssertUnwindSafe(self.start_ready()).catch_unwind().await;
         let was_failing = self.failing;

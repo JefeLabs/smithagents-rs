@@ -721,7 +721,25 @@ impl PluginManager {
         plugins: Vec<LoadedPlugin>,
         cfg: ManagerConfig,
     ) -> Result<PluginManager, ManagerError> {
-        Self::launch(store, bus, secrets, plugins, cfg, Arc::new(Utc::now)).await
+        let (manager, ()) =
+            Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), |_, _| {
+                (secrets, ())
+            })
+            .await?;
+        Ok(manager)
+    }
+
+    /// Atomically constructs [`PluginManager`] and a coupled secret source (such
+    /// as [`crate::secrets::SecretsService`]) via [`Arc::new_cyclic`], so the
+    /// secret source holds an immutable [`PluginsView`] before any task starts.
+    pub async fn start_with_secrets<S>(
+        store: Store,
+        bus: EventBus,
+        plugins: Vec<LoadedPlugin>,
+        cfg: ManagerConfig,
+        make_secrets: impl FnOnce(PluginsView, &[LoadedPlugin]) -> (Arc<dyn SecretSource>, S),
+    ) -> Result<(PluginManager, S), ManagerError> {
+        Self::launch(store, bus, plugins, cfg, Arc::new(Utc::now), make_secrets).await
     }
 
     /// [`Self::start`] with a wall clock of the test's choosing.
@@ -734,19 +752,20 @@ impl PluginManager {
         cfg: ManagerConfig,
         clock: WallClock,
     ) -> Result<PluginManager, ManagerError> {
-        Self::launch(store, bus, secrets, plugins, cfg, clock).await
+        let (manager, ()) = Self::launch(store, bus, plugins, cfg, clock, |_, _| (secrets, ())).await?;
+        Ok(manager)
     }
 
-    async fn launch(
+    async fn launch<S>(
         store: Store,
         bus: EventBus,
-        secrets: Arc<dyn SecretSource>,
         plugins: Vec<LoadedPlugin>,
         cfg: ManagerConfig,
         clock: WallClock,
-    ) -> Result<PluginManager, ManagerError> {
+        make_secrets: impl FnOnce(PluginsView, &[LoadedPlugin]) -> (Arc<dyn SecretSource>, S),
+    ) -> Result<(PluginManager, S), ManagerError> {
         let mut ids = HashSet::new();
-        let plugins: Vec<LoadedPlugin> = plugins
+        let mut plugins: Vec<LoadedPlugin> = plugins
             .into_iter()
             .filter(|plugin| {
                 let first = ids.insert(plugin.manifest.id.to_string());
@@ -766,35 +785,51 @@ impl PluginManager {
             })
             .collect();
         let (agents, sentences) = agents::honour(&plugins);
-        let mut managed = BTreeMap::new();
-        for (mut plugin, sentences) in plugins.into_iter().zip(sentences) {
-            let id = plugin.manifest.id.to_string();
-            plugin.notes.extend(sentences);
-            let plugin = prepare(&store, &secrets, &cfg.http, &clock, plugin).await?;
-            managed.insert(id, plugin);
+        for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
+            plugin.notes.extend(extra_notes);
         }
-        let actions = actions::ActionsState::new(managed.keys(), cfg.home);
+        let mut prepared = Vec::with_capacity(plugins.len());
+        let mut action_ids = Vec::with_capacity(plugins.len());
+        for plugin in &plugins {
+            let id = plugin.manifest.id.to_string();
+            let prep = prepare_stored(&store, &clock, &id, &plugin.manifest, plugin.origin).await?;
+            action_ids.push(id);
+            prepared.push(prep);
+        }
+        let actions = actions::ActionsState::new(action_ids.iter(), cfg.home);
         let (active, _) = watch::channel(0);
-        let inner = Arc::new(Inner {
-            store,
-            bus,
-            secrets,
-            clock,
-            pages_per_run: cfg.pages_per_run.max(1),
-            backoff_min: cfg.backoff_min,
-            backoff_max: cfg.backoff_max,
-            plugins: managed,
-            permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
-            wake: Arc::new(Notify::new()),
-            active,
-            commands: cfg.commands,
-            installing: AtomicBool::new(false),
-            next_token: AtomicU64::new(1),
-            stopping: AtomicBool::new(false),
-            scheduler: Mutex::new(None),
-            agents,
-            actions,
-            mise: cfg.mise,
+        let mut built_extra = None;
+        let inner = Arc::new_cyclic(|weak| {
+            let view = PluginsView(weak.clone());
+            let (secrets, extra) = make_secrets(view, &plugins);
+            built_extra = Some(extra);
+            let mut managed = BTreeMap::new();
+            for (plugin, prep) in plugins.into_iter().zip(prepared) {
+                let id = plugin.manifest.id.to_string();
+                let m = build_managed(plugin, prep, &secrets, &cfg.http, &clock);
+                managed.insert(id, m);
+            }
+            Inner {
+                store,
+                bus,
+                secrets,
+                clock,
+                pages_per_run: cfg.pages_per_run.max(1),
+                backoff_min: cfg.backoff_min,
+                backoff_max: cfg.backoff_max,
+                plugins: managed,
+                permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
+                wake: Arc::new(Notify::new()),
+                active,
+                commands: cfg.commands,
+                installing: AtomicBool::new(false),
+                next_token: AtomicU64::new(1),
+                stopping: AtomicBool::new(false),
+                scheduler: Mutex::new(None),
+                agents,
+                actions,
+                mise: cfg.mise,
+            }
         });
         // Nothing else can change a run yet: the scheduler and the sweep's
         // task start below, and no route has the manager before this
@@ -811,7 +846,8 @@ impl PluginManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
         actions::life::start_sweeping(&inner);
-        Ok(PluginManager { inner })
+        let extra = built_extra.ok_or(ManagerError::Disabled)?;
+        Ok((PluginManager { inner }, extra))
     }
 
     /// Every plugin, sorted by id. Their statuses are read together, so the
@@ -845,32 +881,40 @@ impl PluginManager {
             .collect();
         plugins
             .sort_by_cached_key(|plugin| (plugin.manifest.name.to_lowercase(), plugin.id.clone()));
-        let mut out = Vec::new();
-        for plugin in plugins {
-            out.extend(status::tools(&self.inner, plugin).await);
-        }
-        out
+        futures::future::join_all(
+            plugins
+                .into_iter()
+                .map(|plugin| status::tools(&self.inner, plugin)),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Everything that can be composed: every enabled plugin, sorted by id,
     /// with its resources and their fields and its views; and the
     /// vocabulary.
     pub async fn catalog(&self) -> Catalog {
-        let mut plugins = Vec::new();
-        for plugin in self.inner.plugins.values() {
-            if !plugin.live().enabled {
-                continue;
-            }
-            let status = status::status(&self.inner, plugin).await;
-            plugins.push(CatalogPlugin {
+        let statuses = futures::future::join_all(
+            self.inner
+                .plugins
+                .values()
+                .filter(|plugin| plugin.live().enabled)
+                .map(|plugin| status::status(&self.inner, plugin)),
+        )
+        .await;
+        let plugins = statuses
+            .into_iter()
+            .map(|status| CatalogPlugin {
                 id: status.id,
                 name: status.name,
                 state: status.state,
                 resources: status.resources,
                 views: status.views,
                 actions: status.actions,
-            });
-        }
+            })
+            .collect();
         Catalog {
             filter_grammar: FILTER_GRAMMAR,
             plugins,
@@ -1672,16 +1716,51 @@ fn is_unreadable_row(e: &StoreError) -> bool {
     )
 }
 
-/// Builds one plugin's state from its stored rows. A row that cannot be
-/// decoded leaves the plugin `LoadFailed` (see [`Managed::unreadable_state`]);
-/// any other store error fails the start.
-async fn prepare(
+struct PreparedStored {
+    stored: Stored,
+    unreadable_state: bool,
+}
+
+/// Reads one plugin's stored rows. A row that cannot be decoded leaves the
+/// plugin `LoadFailed` (see [`Managed::unreadable_state`]); any other store
+/// error fails the start.
+async fn prepare_stored(
     store: &Store,
+    clock: &WallClock,
+    id: &str,
+    manifest: &Manifest,
+    origin: Origin,
+) -> Result<PreparedStored, ManagerError> {
+    let (stored, unreadable_state) = match read_stored(store, id, manifest, origin, clock()).await {
+        Ok(stored) => (stored, false),
+        Err(e) if is_unreadable_row(&e) => {
+            // The error may quote what the row holds: the id only.
+            tracing::error!(plugin = %id, "{UNREADABLE_STATE}; the plugin is not loaded until it is enabled or given settings");
+            let stored = Stored {
+                config: PluginConfig {
+                    enabled: false,
+                    settings: settings::defaults(manifest),
+                },
+                syncs: vec![SyncState::default(); manifest.resources.len()],
+            };
+            (stored, true)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(PreparedStored {
+        stored,
+        unreadable_state,
+    })
+}
+
+/// Builds one plugin's in-memory state synchronously inside [`Arc::new_cyclic`].
+fn build_managed(
+    plugin: LoadedPlugin,
+    prep: PreparedStored,
     secrets: &Arc<dyn SecretSource>,
     http: &HttpPolicy,
     clock: &WallClock,
-    plugin: LoadedPlugin,
-) -> Result<Managed, ManagerError> {
+) -> Managed {
     let LoadedPlugin {
         manifest,
         origin,
@@ -1690,23 +1769,10 @@ async fn prepare(
         notes,
     } = plugin;
     let id = manifest.id.to_string();
-    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await
-    {
-        Ok(stored) => (stored, false),
-        Err(e) if is_unreadable_row(&e) => {
-            // The error may quote what the row holds: the id only.
-            tracing::error!(plugin = %id, "{UNREADABLE_STATE}; the plugin is not loaded until it is enabled or given settings");
-            let stored = Stored {
-                config: PluginConfig {
-                    enabled: false,
-                    settings: settings::defaults(&manifest),
-                },
-                syncs: vec![SyncState::default(); manifest.resources.len()],
-            };
-            (stored, true)
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let PreparedStored {
+        stored,
+        unreadable_state,
+    } = prep;
     let loaded = match runtime {
         Err(message) => Err(clean_message(&message)),
         // Only a built-in plugin's command is run: one handed over from
@@ -1749,7 +1815,7 @@ async fn prepare(
         .map(|note| clean_message(&note.to_string()))
         .chain(notes.iter().map(|note| clean_message(note)))
         .collect();
-    Ok(Managed {
+    Managed {
         id,
         origin,
         loaded,
@@ -1771,7 +1837,7 @@ async fn prepare(
         sync_writes: tokio::sync::Mutex::new(()),
         looked_up: AtomicBool::new(false),
         manifest,
-    })
+    }
 }
 
 #[cfg(test)]

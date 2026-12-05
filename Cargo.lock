@@ -8122,6 +8122,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "toml_edit 0.25.21+spec-1.1.0",
  "tower",
  "tower-http 0.7.1",
@@ -8153,6 +8154,29 @@ dependencies = [
  "smithagents-core",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "smithagentsd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "log",
+ "rustls",
+ "serde_json",
+ "smithagents-client",
+ "smithagents-core",
+ "smithagents-plugin-host",
+ "smithagents-server",
+ "smithagents-test-support",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -9026,6 +9050,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

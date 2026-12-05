@@ -28,19 +28,21 @@ use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{IntentFilter, Phase};
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::issue::{file_names, render_issue, FileKind, IssueInput};
 use smithagents_server::feedback::repo::{place_and_commit, FileSource, FolderFile};
 use smithagents_server::feedback::upload::UploadLimits;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::intents::{IntentError, IntentService, IntentServiceConfig, PolishRunner};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -100,22 +102,40 @@ async fn fixture_with(opts: Opts) -> Fx {
     };
     paths.ensure_dirs().unwrap();
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    )
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    })
     .with_polish_runner(Arc::new(NoPolish));
-    let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
+    let sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
+        service.clone(),
+        store.clone(),
+        bus.clone(),
+    );
     let fake = FakeCommands::new(&tmp.path().join("fakes"), opts.gh, opts.agent_browser);
     let plugins = PluginManager::start(
         store.clone(),
@@ -129,13 +149,15 @@ async fn fixture_with(opts: Opts) -> Fx {
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths.clone(),
+        tasks.clone(),
     )
     .with_clock(Arc::new(now))
     .with_limits(opts.limits);
@@ -144,9 +166,13 @@ async fn fixture_with(opts: Opts) -> Fx {
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -176,6 +202,7 @@ impl Fx {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(t) = token {
             req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -191,7 +218,11 @@ impl Fx {
     }
 
     /// The answer's status and its body as text.
-    async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+    async fn send(&self, mut req: Request<Body>) -> (StatusCode, String) {
+        if !req.headers().contains_key(header::HOST) {
+            req.headers_mut()
+                .insert(header::HOST, header::HeaderValue::from_static("127.0.0.1"));
+        }
         let resp = router(self.state.clone()).oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -208,6 +239,7 @@ impl Fx {
         let req = Request::builder()
             .method(Method::POST)
             .uri("/v1/feedback")
+            .header(header::HOST, "127.0.0.1")
             .header(header::CONTENT_TYPE, content_type)
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .body(body.into())
@@ -282,6 +314,10 @@ impl Fx {
         }
     }
 
+    async fn wait_feedback_tmp_empty(&self, what: &str) {
+        until(what, || self.feedback_tmp_is_empty()).await;
+    }
+
     async fn intents(&self) -> Vec<smithagents_core::intent::Intent> {
         self.state
             .intents
@@ -307,7 +343,7 @@ impl Fx {
             None,
             "{what}"
         );
-        assert!(self.feedback_tmp_is_empty(), "{what}");
+        self.wait_feedback_tmp_empty(what).await;
         assert!(self.intents().await.is_empty(), "{what}");
     }
 
@@ -761,7 +797,7 @@ async fn an_intent_submission_commits_the_folder_and_creates_the_intent() {
     // The user's checkout is untouched, nothing is left behind and gh never ran.
     assert_eq!(git_out(&dir, &["status", "--porcelain"]), "");
     assert_eq!(git_out(&dir, &["branch", "--show-current"]), "main");
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after submission").await;
     assert!(fx.fake.calls().is_empty(), "{:?}", fx.fake.calls());
 }
 
@@ -781,7 +817,7 @@ async fn a_submission_without_attachments_is_allowed() {
     );
     assert_eq!(tree, "issue.md");
     assert_eq!(out["intent"]["base_branch"], BRANCH);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean without attachments").await;
 }
 
 #[tokio::test]
@@ -1173,7 +1209,7 @@ async fn a_name_from_the_client_is_never_a_path() {
     for name in ["outside.png", "outside.png\nsecond line", "passwd"] {
         assert_eq!(find_named(fx.tmp.path(), name), Vec::<PathBuf>::new());
     }
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after hostile uploads").await;
 }
 
 #[tokio::test]
@@ -1213,7 +1249,7 @@ async fn the_same_submission_twice_makes_one_branch_and_one_intent() {
         2
     );
     assert_eq!(fx.intents().await.len(), 2);
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after concurrent duplicate").await;
 }
 
 #[tokio::test]
@@ -1340,7 +1376,7 @@ async fn a_repository_git_cannot_read_is_refused_before_anything_is_made() {
             "",
             "{what}"
         );
-        assert!(fx.feedback_tmp_is_empty(), "{what}");
+        fx.wait_feedback_tmp_empty(what).await;
         assert!(fx.intents().await.is_empty(), "{what}");
         assert!(fx.fake.calls().is_empty(), "{what}: {:?}", fx.fake.calls());
     }
@@ -1376,7 +1412,7 @@ async fn blocked_folders_and_branches_are_refused_with_their_sentences() {
         "a branch named feedback exists in this repository, so no branch can be created under feedback/"
     );
     assert_eq!(git_out(&b.path, &["branch", "--list", "feedback/*"]), "");
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after branch blocked").await;
     assert!(fx.intents().await.is_empty());
 }
 
@@ -1420,7 +1456,7 @@ async fn leftovers_are_removed_at_start() {
     fx.state.feedback.remove_leftovers().await;
 
     assert!(fx.paths.feedback_tmp_dir().is_dir());
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after remove_leftovers").await;
 }
 
 #[tokio::test]
@@ -1824,7 +1860,7 @@ async fn a_commit_left_by_a_stopped_daemon_is_adopted() {
         (row.branch.as_str(), row.commit.as_str()),
         (BRANCH, commit.as_str())
     );
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after video attachment").await;
 
     // And the next time it is the recorded submission.
     let (status, again) = fx.submit(&req, &[("file-1", &png(300))]).await;
@@ -2052,7 +2088,7 @@ async fn a_submission_to_a_plain_repository_is_refused_before_anything_is_writte
         std::fs::read_to_string(plain.path.join("notes.txt")).unwrap(),
         "the user's own file\n"
     );
-    assert!(fx.feedback_tmp_is_empty());
+    fx.wait_feedback_tmp_empty("tmp clean after plain repo refusal").await;
     assert!(fx.intents().await.is_empty());
     assert!(fx.fake.calls().is_empty(), "{:?}", fx.fake.calls());
 }
@@ -2161,6 +2197,7 @@ async fn a_repository_that_loses_source_control_while_feedback_commits_gets_no_i
                 let req = Request::builder()
                     .method(Method::PATCH)
                     .uri(format!("/v1/repos/{repo_id}"))
+                    .header(header::HOST, "127.0.0.1")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
                     .body(Body::from(json!({"source_control": "none"}).to_string()))

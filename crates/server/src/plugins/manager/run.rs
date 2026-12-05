@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::page::{self, CommandFailure};
 use super::{clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, Problem};
-use crate::intents::panic_text;
+use crate::lifecycle::panic_text;
 use crate::plugins::settings;
 use crate::store::StoreError;
 

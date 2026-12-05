@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 use super::{FixedClock, LimitsMonitor, MachineProbe, ScriptedProbe, StartGate, WallClock};
 use crate::events::EventBus;
-use crate::intents::AGENT_DEFAULTS_KEY;
+use crate::store::AGENT_DEFAULTS_KEY;
 use crate::store::{RunKind, RunUsageRow, Store};
 use crate::test_log::Log;
 
@@ -92,6 +92,7 @@ async fn fx() -> Fx {
         home.clone(),
         Arc::new(probe.clone()),
         clock.clone(),
+        None,
     )
     .with_disk_timeout(PATIENT);
     Fx {
@@ -115,6 +116,7 @@ impl Fx {
             self.home.clone(),
             Arc::new(self.probe.clone()),
             self.clock.clone(),
+            None,
         )
         .with_disk_timeout(PATIENT)
     }
@@ -519,6 +521,7 @@ async fn a_read_that_panics_is_not_available_and_logged() {
         f.home.clone(),
         probe.clone(),
         f.clock.clone(),
+        None,
     )
     .with_disk_timeout(PATIENT);
     let (log, _logging) = Log::capture();

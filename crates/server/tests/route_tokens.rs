@@ -27,15 +27,17 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{https_router, router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -299,7 +301,7 @@ fn declared() -> Declared {
         }
         match call.name.as_str() {
             "route" => {}
-            "layer" => continue,
+            "fallback" | "layer" => continue,
             // Reported as misplaced: the token does not cover it.
             _ if n >= first_layer => continue,
             other => {
@@ -479,25 +481,36 @@ fn routes_are_added_only_in_routes_before_the_token_s_layer() {
 async fn state(tmp: &TempDir) -> AppState {
     let store = Store::open_in_memory().await.unwrap();
     let bus = EventBus::new(64);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: tmp.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
@@ -507,22 +520,28 @@ async fn state(tmp: &TempDir) -> AppState {
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths,
+        tasks.clone(),
     );
     AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -552,7 +571,10 @@ async fn ask(
     path: &str,
     token: bool,
 ) -> (StatusCode, Value, String) {
-    let mut request = Request::builder().method(method.clone()).uri(path);
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(header::HOST, "127.0.0.1");
     if token {
         request = request.header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
     }

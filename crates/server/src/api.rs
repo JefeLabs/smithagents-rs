@@ -19,9 +19,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartRejection;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
-use axum::http::{header, Method, StatusCode, Uri};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Multipart, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -63,17 +66,19 @@ use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::events::{BusError, EventBus, Subscription};
+use crate::events::{BusError, DeltaHub, DeltaRx, EventBus, Subscription, TurnDelta};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
+use crate::limits::LimitsMonitor;
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
+use crate::tasks::TaskScope;
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -88,9 +93,13 @@ pub struct AppState {
     pub intents: IntentService,
     pub feedback: FeedbackService,
     pub bus: EventBus,
+    pub deltas: DeltaHub,
     pub store: Store,
     pub plugins: PluginManager,
     pub secrets: SecretsService,
+    pub limits: Option<LimitsMonitor>,
+    pub programs: Option<ProgramService>,
+    pub tasks: TaskScope,
     pub token: Arc<str>,
     /// Identifies this daemon process; see `lifecycle::generate_instance_id`.
     pub instance_id: Arc<str>,
@@ -99,24 +108,22 @@ pub struct AppState {
 }
 
 /// The API as the loopback port serves it: every route behind the token
-/// check, with CORS outside it.
+/// check, with CORS and the loopback `Host` header check outside it.
 pub fn router(state: AppState) -> Router {
-    // CORS is added after (so outside) auth: preflights carry no token and
-    // must be answered before `authenticate` runs, and 401s still get the
-    // CORS headers so a browser can read them. Origin `*` is fine because
-    // auth is a bearer token, not cookies (credentials stay disabled).
-    // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
-    // rebinding.
-    routes(&state, true).layer(cors_layer()).with_state(state)
+    routes(&state, true)
+        .layer(cors_layer())
+        .layer(middleware::from_fn(require_loopback_host))
+        .with_state(state)
 }
 
-/// The API as the HTTPS listener serves it: [`router`] itself, the same
-/// routes, token check and CORS. The app's pages are browsers behind the
-/// relay, and a browser's preflight carries no token, so it is answered
-/// here as on the loopback port; the listener then ends its connection, as
-/// it ends every connection whose request had no token (see `tls::serve`).
+/// The API as the HTTPS listener serves it: every route behind the token
+/// check, with strict CORS outside it (and no loopback `Host` check, since
+/// remote clients address the listener by its host or IP).
 /// `/v1/identify` still requires the bearer token here.
 pub fn https_router(state: AppState) -> Router {
+    // CORS is added after (so outside) auth: preflights carry no token and
+    // must be answered before `authenticate` runs, and 401s still get the
+    // CORS headers so an allowed origin can read them.
     routes(&state, false).layer(cors_layer()).with_state(state)
 }
 
@@ -224,6 +231,8 @@ fn routes(state: &AppState, allow_identify: bool) -> Router<AppState> {
             put(put_agent_variable).delete(delete_agent_variable),
         )
         .route("/v1/events", get(events))
+        .fallback(not_found)
+        .layer(middleware::from_fn(map_method_not_allowed))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             AuthConfig {
@@ -236,7 +245,7 @@ fn routes(state: &AppState, allow_identify: bool) -> Router<AppState> {
 
 fn cors_layer() -> CorsLayer {
     CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(is_loopback_or_app_origin))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -247,6 +256,174 @@ fn cors_layer() -> CorsLayer {
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .max_age(Duration::from_secs(600))
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_loopback_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.contains('/')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(after_bracket) = raw.strip_prefix("[::1]") {
+        return match after_bracket {
+            "" => true,
+            rest => rest.strip_prefix(':').is_some_and(is_valid_port),
+        };
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (raw, None),
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    host_ok && port.is_none_or(is_valid_port)
+}
+
+fn is_loopback_or_app_origin(origin: &HeaderValue, _parts: &Parts) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    if s == "smithagents://app"
+        || s == "tauri://localhost"
+        || s == "http://tauri.localhost"
+        || s == "https://tauri.localhost"
+    {
+        return true;
+    }
+    let Some(rest) = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    is_valid_loopback_host(rest)
+}
+
+async fn require_loopback_host(req: Request<Body>, next: Next) -> Response {
+    let allowed = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_valid_loopback_host);
+    if !allowed {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden_host",
+            "host header is not allowed",
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+async fn not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "not found")
+}
+
+async fn map_method_not_allowed(req: Request<Body>, next: Next) -> Response {
+    let res = next.run(req).await;
+    if res.status() != StatusCode::METHOD_NOT_ALLOWED {
+        return res;
+    }
+    let allow = res.headers().get(header::ALLOW).cloned();
+    let mut out = ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
+    .into_response();
+    if let Some(allow) = allow {
+        out.headers_mut().insert(header::ALLOW, allow);
+    }
+    out
+}
+
+struct ApiBytes(Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for ApiBytes {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        match Bytes::from_request(req, state).await {
+            Ok(bytes) => Ok(Self(bytes)),
+            Err(BytesRejection::FailedToBufferBody(err)) => {
+                let status = err.status();
+                if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    Err(ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        "request body is too large",
+                    ))
+                } else {
+                    Err(ApiError::new(
+                        status,
+                        "bad_request",
+                        "could not read request body",
+                    ))
+                }
+            }
+            Err(_) => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "could not read request body",
+            )),
+        }
+    }
+}
+
+struct ApiPath<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(val)) => Ok(Self(val)),
+            Err(rejection) => {
+                let _ = rejection.into_response();
+                Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "invalid path parameter",
+                ))
+            }
+        }
+    }
+}
+
+struct ApiWs(WebSocketUpgrade);
+
+impl<S: Send + Sync> FromRequestParts<S> for ApiWs {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match WebSocketUpgrade::from_request_parts(parts, state).await {
+            Ok(ws) => Ok(Self(ws)),
+            Err(err) => {
+                let status = match err {
+                    WebSocketUpgradeRejection::MethodNotGet(_) => StatusCode::METHOD_NOT_ALLOWED,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                let code = if status == StatusCode::METHOD_NOT_ALLOWED {
+                    "method_not_allowed"
+                } else {
+                    "bad_request"
+                };
+                Err(ApiError::new(status, code, err.body_text()))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- errors
@@ -341,18 +518,17 @@ impl From<StoreError> for ApiError {
     }
 }
 
-/// Runs `fut` to completion in its own task so a dropped request cannot cancel it.
-async fn detached<T, E, F>(fut: F) -> Result<T, ApiError>
+/// Runs `fut` to completion on `tasks` so a dropped request cannot cancel it.
+async fn detached<T, E, F>(tasks: &TaskScope, fut: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     E: Into<ApiError> + Send + 'static,
     F: Future<Output = Result<T, E>> + Send + 'static,
 {
-    match tokio::spawn(fut).await {
-        Ok(result) => result.map_err(Into::into),
-        Err(e) => {
-            // A panic's message can hold anything the task held: never logged.
-            tracing::error!(panicked = e.is_panic(), "service task failed");
+    match tasks.run_detached(fut).await {
+        Ok(result) => Ok(result),
+        Err(crate::tasks::DetachedError::Service(e)) => Err(e.into()),
+        Err(crate::tasks::DetachedError::Panicked | crate::tasks::DetachedError::Cancelled) => {
             Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -689,7 +865,7 @@ const ICON_POLICY: &str = "default-src 'none'; sandbox";
 /// Detached: a client that gives up must not end the version checks before
 /// their answer is kept.
 async fn list_plugins(State(s): State<AppState>) -> Result<Json<Vec<PluginStatus>>, ApiError> {
-    detached(async move { Ok::<_, ApiError>(s.plugins.list().await) })
+    detached(&s.tasks, async move { Ok::<_, ApiError>(s.plugins.list().await) })
         .await
         .map(Json)
 }
@@ -701,21 +877,21 @@ async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>> {
 /// Detached: a client that gives up must not end the version checks before
 /// their answer is kept.
 async fn catalog(State(s): State<AppState>) -> Result<Json<Catalog>, ApiError> {
-    detached(async move { Ok::<_, ApiError>(s.plugins.catalog().await) })
+    detached(&s.tasks, async move { Ok::<_, ApiError>(s.plugins.catalog().await) })
         .await
         .map(Json)
 }
 
 async fn plugin_icon(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     Ok(icon_response(s.plugins.icon(&id, None)?))
 }
 
 async fn tool_icon(
     State(s): State<AppState>,
-    Path((id, tool)): Path<(String, String)>,
+    ApiPath((id, tool)): ApiPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     Ok(icon_response(s.plugins.icon(&id, Some(&tool))?))
 }
@@ -737,50 +913,53 @@ fn icon_response(icon: LoadedIcon) -> Response {
 /// their answer is kept.
 async fn get_plugin(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<PluginStatus>, ApiError> {
-    detached(async move { s.plugins.get(&id).await.ok_or(ManagerError::UnknownPlugin) })
-        .await
-        .map(Json)
+    detached(&s.tasks, async move {
+        s.plugins.get(&id).await.ok_or(ManagerError::UnknownPlugin)
+    })
+    .await
+    .map(Json)
 }
 
 async fn enable_plugin(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<PluginStatus>, ApiError> {
-    set_plugin_enabled(s.plugins, id, true).await
+    set_plugin_enabled(&s.tasks, s.plugins, id, true).await
 }
 
 async fn disable_plugin(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<PluginStatus>, ApiError> {
-    set_plugin_enabled(s.plugins, id, false).await
+    set_plugin_enabled(&s.tasks, s.plugins, id, false).await
 }
 
 /// Detached: a client that disconnects must not leave the stored flag changed
 /// while the live state, the scheduler wake and the event never follow.
 async fn set_plugin_enabled(
+    tasks: &TaskScope,
     plugins: PluginManager,
     id: String,
     enabled: bool,
 ) -> Result<Json<PluginStatus>, ApiError> {
-    detached(async move { plugins.set_enabled(&id, enabled).await })
+    detached(tasks, async move { plugins.set_enabled(&id, enabled).await })
         .await
         .map(Json)
 }
 
 async fn get_plugin_settings(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     Ok(Json(s.plugins.settings(&id).await?))
 }
 
 async fn put_plugin_settings(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<PluginStatus>, ApiError> {
     if body.len() > MAX_SETTINGS_BYTES {
         return Err(ApiError::new(
@@ -798,7 +977,7 @@ async fn put_plugin_settings(
         ));
     }
     let plugins = s.plugins;
-    detached(async move { plugins.set_settings(&id, value).await })
+    detached(&s.tasks, async move { plugins.set_settings(&id, value).await })
         .await
         .map(Json)
 }
@@ -818,7 +997,7 @@ fn not_ready_message(state: &PluginState) -> String {
 
 async fn sync_plugin_resource(
     State(s): State<AppState>,
-    Path((id, kind)): Path<(String, String)>,
+    ApiPath((id, kind)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let conflict =
         |code: &'static str, message: String| ApiError::new(StatusCode::CONFLICT, code, message);
@@ -885,10 +1064,10 @@ async fn sync_plugin_resource(
 /// command); whether the command runs is the status's state.
 async fn install_plugin_command(
     State(s): State<AppState>,
-    Path((id, name)): Path<(String, String)>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
 ) -> Result<Json<smithagents_core::plugin::InstallAnswer>, ApiError> {
     let plugins = s.plugins;
-    detached(async move { plugins.install_command(&id, &name).await })
+    detached(&s.tasks, async move { plugins.install_command(&id, &name).await })
         .await
         .map(Json)
 }
@@ -903,10 +1082,10 @@ async fn install_plugin_command(
 /// started; the run ends at its own bound, with its process group.
 async fn plugin_install_plan(
     State(s): State<AppState>,
-    Path((id, name)): Path<(String, String)>,
+    ApiPath((id, name)): ApiPath<(String, String)>,
 ) -> Result<Json<smithagents_core::plugin::InstallPlan>, ApiError> {
     let plugins = s.plugins;
-    detached(async move { plugins.install_plan(&id, &name).await })
+    detached(&s.tasks, async move { plugins.install_plan(&id, &name).await })
         .await
         .map(Json)
 }
@@ -924,7 +1103,7 @@ fn invalid_filter(message: impl Into<String>) -> ApiError {
 /// resource's declared fields.
 async fn plugin_items(
     State(s): State<AppState>,
-    Path((id, kind)): Path<(String, String)>,
+    ApiPath((id, kind)): ApiPath<(String, String)>,
     uri: Uri,
 ) -> Result<Json<ItemsPage>, ApiError> {
     let q: ItemsQuery = query(&uri)?;
@@ -983,7 +1162,7 @@ async fn plugin_items(
 
 async fn plugin_values(
     State(s): State<AppState>,
-    Path((id, kind)): Path<(String, String)>,
+    ApiPath((id, kind)): ApiPath<(String, String)>,
     uri: Uri,
 ) -> Result<Json<ValuesPage>, ApiError> {
     let q: ValuesQuery = query(&uri)?;
@@ -1021,8 +1200,8 @@ const QUERY_UNREAD: &str = "the query cannot be read";
 /// exactly, never with a default in the place of what was mistyped.
 async fn start_action_runs(
     State(s): State<AppState>,
-    Path((id, action)): Path<(String, String)>,
-    body: Bytes,
+    ApiPath((id, action)): ApiPath<(String, String)>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<ActionBatch>, ApiError> {
     let value: serde_json::Value = json_body(&body)?;
     let req: StartRunsRequest = value
@@ -1047,7 +1226,7 @@ async fn list_action_runs(
 /// that carries them.
 async fn get_action_run(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ActionRun>, ApiError> {
     let run: ActionRunId = path_id(&id, "action run")?;
     Ok(Json(s.plugins.action_run(run).await?))
@@ -1059,8 +1238,8 @@ async fn get_action_run(
 /// refused first, as every route refuses one).
 async fn approve_action_run(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<ActionRun>, ApiError> {
     let run: ActionRunId = path_id(&id, "action run")?;
     let value: serde_json::Value = json_body(&body)?;
@@ -1071,7 +1250,7 @@ async fn approve_action_run(
 /// `POST /v1/action-runs/{id}/cancel`: it takes no body.
 async fn cancel_action_run(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ActionRun>, ApiError> {
     let run: ActionRunId = path_id(&id, "action run")?;
     Ok(Json(s.plugins.cancel_run(run).await?))
@@ -1084,8 +1263,8 @@ async fn cancel_action_run(
 /// approves nothing.
 async fn approve_action_batch(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<ActionBatch>, ApiError> {
     let batch: ActionBatchId = path_id(&id, "action batch")?;
     let value: serde_json::Value = json_body(&body)?;
@@ -1101,7 +1280,7 @@ async fn approve_action_batch(
 /// `POST /v1/action-batches/{id}/cancel`: it takes no body.
 async fn cancel_action_batch(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ActionBatch>, ApiError> {
     let batch: ActionBatchId = path_id(&id, "action batch")?;
     Ok(Json(s.plugins.cancel_batch(batch).await?))
@@ -1205,7 +1384,7 @@ async fn get_secrets(State(s): State<AppState>) -> Json<SecretsOverview> {
 /// is refused with [`CHECK_BODY`].
 async fn check_secrets(
     State(s): State<AppState>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<SecretsOverview>, ApiError> {
     let refused = || ApiError::bad_request(CHECK_BODY);
     let value: serde_json::Value = json_object(&body).ok_or_else(refused)?;
@@ -1229,29 +1408,31 @@ async fn check_secrets(
         (Some(_), true) => return Err(refused()),
     };
     let secrets = s.secrets;
-    detached(async move { secrets.check(scope).await })
+    detached(&s.tasks, async move { secrets.check(scope).await })
         .await
         .map(Json)
 }
 
 async fn put_plugin_secret(
     State(s): State<AppState>,
-    Path((plugin_id, key)): Path<(String, String)>,
-    body: Bytes,
+    ApiPath((plugin_id, key)): ApiPath<(String, String)>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<SecretStatus>, ApiError> {
     let pointer = pointer_body(&body)?;
     let secrets = s.secrets;
-    detached(async move { secrets.set_pointer(&plugin_id, &key, &pointer).await })
-        .await
-        .map(Json)
+    detached(&s.tasks, async move {
+        secrets.set_pointer(&plugin_id, &key, &pointer).await
+    })
+    .await
+    .map(Json)
 }
 
 async fn delete_plugin_secret(
     State(s): State<AppState>,
-    Path((plugin_id, key)): Path<(String, String)>,
+    ApiPath((plugin_id, key)): ApiPath<(String, String)>,
 ) -> Result<Json<SecretStatus>, ApiError> {
     let secrets = s.secrets;
-    detached(async move { secrets.remove_pointer(&plugin_id, &key).await })
+    detached(&s.tasks, async move { secrets.remove_pointer(&plugin_id, &key).await })
         .await
         .map(Json)
 }
@@ -1271,12 +1452,12 @@ async fn delete_plugin_secret(
 /// pasted token.
 async fn put_agent_variable(
     State(s): State<AppState>,
-    Path(name): Path<String>,
-    body: Bytes,
+    ApiPath(name): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<AgentVariable>, ApiError> {
     let pointer = pointer_body(&body)?;
     let secrets = s.secrets;
-    detached(async move { secrets.set_variable(&name, &pointer).await })
+    detached(&s.tasks, async move { secrets.set_variable(&name, &pointer).await })
         .await
         .map(Json)
 }
@@ -1286,10 +1467,10 @@ async fn put_agent_variable(
 /// is also the answer for a name no variable can have.
 async fn delete_agent_variable(
     State(s): State<AppState>,
-    Path(name): Path<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let secrets = s.secrets;
-    detached(async move { secrets.remove_variable(&name).await }).await?;
+    detached(&s.tasks, async move { secrets.remove_variable(&name).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1389,13 +1570,16 @@ async fn health(State(s): State<AppState>) -> Json<Health> {
     })
 }
 
-async fn add_repo(State(s): State<AppState>, body: Bytes) -> Result<Json<Repo>, ApiError> {
+async fn add_repo(
+    State(s): State<AppState>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<Repo>, ApiError> {
     let AddRepoRequest {
         path,
         source_control,
     } = json_body(&body)?;
     let svc = s.service;
-    detached(async move {
+    detached(&s.tasks, async move {
         svc.add_repo(&path, source_control.unwrap_or_default())
             .await
     })
@@ -1405,14 +1589,14 @@ async fn add_repo(State(s): State<AppState>, body: Bytes) -> Result<Json<Repo>, 
 
 async fn set_source_control(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Repo>, ApiError> {
     let id: RepoId = path_id(&id, "repo")?;
     let SetSourceControlRequest { source_control } = json_body(&body)?;
     let on = matches!(source_control, SwitchSourceControl::Git);
     let (svc, feedback) = (s.service, s.feedback);
-    detached(async move {
+    detached(&s.tasks, async move {
         let repo = svc.set_source_control(id, on).await?;
         // A plain folder is never the META repository: the choice is
         // cleared before the answer. Also when it was off already, so a
@@ -1471,14 +1655,17 @@ fn match_param(value: Option<String>, name: &str, max: usize) -> Result<String, 
     }
 }
 
-async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
+async fn create_agent(
+    State(s): State<AppState>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<Agent>, ApiError> {
     let CreateAgentRequest {
         repo_id,
         base,
         program,
     } = json_body(&body)?;
     let svc = s.service;
-    detached(async move {
+    detached(&s.tasks, async move {
         svc.create_agent_with_program(repo_id, base.as_deref(), program)
             .await
     })
@@ -1539,23 +1726,23 @@ async fn list_agents(State(s): State<AppState>, uri: Uri) -> Result<Json<Vec<Age
 
 async fn close_agent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = agent_id(&id)?;
     let svc = s.service;
-    detached(async move { svc.close_agent(id).await }).await?;
+    detached(&s.tasks, async move { svc.close_agent(id).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn send_message(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<(StatusCode, Json<ChatMessage>), ApiError> {
     let id = agent_id(&id)?;
     let text = message_text(&body)?;
     let svc = s.service;
-    let msg = detached(async move { svc.send_message(id, text).await }).await?;
+    let msg = detached(&s.tasks, async move { svc.send_message(id, text).await }).await?;
     Ok((StatusCode::ACCEPTED, Json(msg)))
 }
 
@@ -1577,8 +1764,8 @@ fn message_text(body: &Bytes) -> Result<String, ApiError> {
 /// `send_message` so no delta is missed.
 async fn chat(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Response, ApiError> {
     let id = agent_id(&id)?;
     let text = message_text(&body)?;
@@ -1587,13 +1774,15 @@ async fn chat(
         .bus
         .subscribe(None)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+    let deltas = s.deltas.subscribe(id);
     let svc = s.service.clone();
-    let msg = detached(async move { svc.send_message(id, text).await }).await?;
+    let msg = detached(&s.tasks, async move { svc.send_message(id, text).await }).await?;
     let svc = s.service;
     let stream = chat_stream(ChatStream::new(
         id,
         msg.id,
         sub.live,
+        deltas,
         Box::new(move || svc.turn_in_flight(id)),
     ));
     Ok((
@@ -1613,10 +1802,12 @@ async fn chat(
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_SSE: &str = ": keep-alive\n\n";
 
-/// Observes the bus for one chat turn and yields SSE strings.
+/// Observes the event bus and per-agent delta hub for one chat turn and yields SSE strings.
 struct ChatStream {
     agent: AgentId,
     live: broadcast::Receiver<Event>,
+    deltas: DeltaRx,
+    deltas_closed: bool,
     in_flight: Box<dyn Fn() -> bool + Send>,
     pending: VecDeque<String>,
     text_open: bool,
@@ -1634,11 +1825,14 @@ impl ChatStream {
         agent: AgentId,
         fence: MessageId,
         live: broadcast::Receiver<Event>,
+        deltas: DeltaRx,
         in_flight: Box<dyn Fn() -> bool + Send>,
     ) -> Self {
         let mut me = Self {
             agent,
             live,
+            deltas,
+            deltas_closed: false,
             in_flight,
             pending: VecDeque::new(),
             text_open: false,
@@ -1673,28 +1867,52 @@ impl ChatStream {
         self.finished = true;
     }
 
+    fn on_delta(&mut self, delta: TurnDelta) {
+        if delta.agent_id != self.agent || delta.message_id != self.fence || delta.text.is_empty() {
+            return;
+        }
+        if !self.text_open {
+            self.push(&Chunk::TextStart { id: TEXT_ID.into() });
+            self.text_open = true;
+        }
+        self.push(&Chunk::TextDelta {
+            id: TEXT_ID.into(),
+            delta: delta.text,
+        });
+    }
+
+    fn drain_deltas(&mut self) {
+        loop {
+            match self.deltas.try_recv() {
+                Ok(delta) => self.on_delta(delta),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.finish(Some(LAGGED));
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     fn on_event(&mut self, event: Event) {
         match event.kind {
             EventKind::MessageAppended(m) if m.agent_id == self.agent && m.id == self.fence => {
                 self.fenced = true;
             }
             _ if !self.fenced => {}
-            EventKind::TurnDelta { agent_id, text } if agent_id == self.agent => {
-                if text.is_empty() {
-                    return;
-                }
-                if !self.text_open {
-                    self.push(&Chunk::TextStart { id: TEXT_ID.into() });
-                    self.text_open = true;
-                }
-                self.push(&Chunk::TextDelta {
-                    id: TEXT_ID.into(),
-                    delta: text,
-                });
-            }
             EventKind::AgentUpdated(agent) if agent.id == self.agent => match agent.state {
-                AgentState::Done => self.finish(None),
-                AgentState::Dead => self.finish(Some(STOPPED)),
+                AgentState::Done => {
+                    self.drain_deltas();
+                    if !self.finished {
+                        self.finish(None);
+                    }
+                }
+                AgentState::Dead => {
+                    self.drain_deltas();
+                    if !self.finished {
+                        self.finish(Some(STOPPED));
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -1723,6 +1941,19 @@ fn chat_stream(state: ChatStream) -> impl futures::Stream<Item = Result<Bytes, I
                     Err(RecvError::Lagged(_)) => st.finish(Some(LAGGED)),
                     Err(RecvError::Closed) => st.finish(Some("The event stream closed.")),
                 },
+                received = async {
+                    if st.deltas_closed {
+                        std::future::pending().await
+                    } else {
+                        st.deltas.recv().await
+                    }
+                } => match received {
+                    Ok(delta) => st.on_delta(delta),
+                    Err(RecvError::Lagged(_)) => st.finish(Some(LAGGED)),
+                    Err(RecvError::Closed) => {
+                        st.deltas_closed = true;
+                    }
+                },
                 _ = tick.tick() => {
                     // Safety net: a turn that ended without a terminal event
                     // must not leave the stream open forever. Check the turn
@@ -1731,6 +1962,7 @@ fn chat_stream(state: ChatStream) -> impl futures::Stream<Item = Result<Bytes, I
                     if (st.in_flight)() {
                         st.pending.push_back(KEEP_ALIVE_SSE.to_string());
                     } else {
+                        st.drain_deltas();
                         while !st.finished {
                             match st.live.try_recv() {
                                 Ok(event) => st.on_event(event),
@@ -1752,7 +1984,7 @@ fn chat_stream(state: ChatStream) -> impl futures::Stream<Item = Result<Bytes, I
 
 async fn list_messages(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     uri: Uri,
 ) -> Result<Json<Vec<ChatMessage>>, ApiError> {
     let id = agent_id(&id)?;
@@ -1769,11 +2001,10 @@ async fn list_messages(
 
 async fn create_intent(
     State(s): State<AppState>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<(StatusCode, Json<Intent>), ApiError> {
     let req: CreateIntentRequest = json_body(&body)?;
-    let svc = s.intents;
-    let intent = detached(async move { svc.create(req).await }).await?;
+    let intent = s.intents.create(req).await?;
     Ok((StatusCode::CREATED, Json(intent)))
 }
 
@@ -1808,13 +2039,13 @@ impl From<crate::record_intent::FromRecordError> for ApiError {
 /// Detached, as every route that changes something.
 async fn create_intent_from_record(
     State(s): State<AppState>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<(StatusCode, Json<Intent>), ApiError> {
     let req: smithagents_core::intent::RecordIntentRequest =
         json_object(&body).ok_or_else(|| ApiError::bad_request(RECORD_BODY))?;
     let (plugins, store, intents) = (s.plugins, s.store, s.intents);
     let made = async move { crate::record_intent::create(&plugins, &store, &intents, req).await };
-    let intent = detached(made).await?;
+    let intent = detached(&s.tasks, made).await?;
     Ok((StatusCode::CREATED, Json(intent)))
 }
 
@@ -1861,7 +2092,7 @@ async fn list_intents(State(s): State<AppState>, uri: Uri) -> Result<Json<Vec<In
 
 async fn get_intent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     Ok(Json(s.intents.get(id).await?))
@@ -1869,7 +2100,7 @@ async fn get_intent(
 
 async fn intent_versions(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Vec<IntentVersion>>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     Ok(Json(s.intents.versions(id).await?))
@@ -1877,40 +2108,31 @@ async fn intent_versions(
 
 async fn patch_intent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     let patch: Patch = json_body(&body)?;
-    let svc = s.intents;
-    detached(async move { svc.update(id, patch).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.update(id, patch).await?))
 }
 
 async fn answer_question(
     State(s): State<AppState>,
-    Path((id, qid)): Path<(String, String)>,
-    body: Bytes,
+    ApiPath((id, qid)): ApiPath<(String, String)>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     let qid: QuestionId = path_id(&qid, "question")?;
     let answer: AnswerInput = json_body(&body)?;
-    let svc = s.intents;
-    detached(async move { svc.answer(id, qid, answer).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.answer(id, qid, answer).await?))
 }
 
 async fn retry_polish(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let svc = s.intents;
-    detached(async move { svc.retry_polish(id).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.retry_polish(id).await?))
 }
 
 async fn review_item(
@@ -1921,30 +2143,27 @@ async fn review_item(
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(id, "intent")?;
     let iid: ItemId = path_id(iid, "item")?;
-    let svc = s.intents;
-    detached(async move { svc.review(id, iid, action).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.review(id, iid, action).await?))
 }
 
 async fn accept_item(
     State(s): State<AppState>,
-    Path((id, iid)): Path<(String, String)>,
+    ApiPath((id, iid)): ApiPath<(String, String)>,
 ) -> Result<Json<Intent>, ApiError> {
     review_item(s, &id, &iid, ReviewAction::Accept).await
 }
 
 async fn drop_item(
     State(s): State<AppState>,
-    Path((id, iid)): Path<(String, String)>,
+    ApiPath((id, iid)): ApiPath<(String, String)>,
 ) -> Result<Json<Intent>, ApiError> {
     review_item(s, &id, &iid, ReviewAction::Drop).await
 }
 
 async fn edit_item(
     State(s): State<AppState>,
-    Path((id, iid)): Path<(String, String)>,
-    body: Bytes,
+    ApiPath((id, iid)): ApiPath<(String, String)>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Intent>, ApiError> {
     let EditItemRequest { text } = json_body(&body)?;
     review_item(s, &id, &iid, ReviewAction::Edit(text)).await
@@ -1952,35 +2171,28 @@ async fn edit_item(
 
 async fn send_intent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let svc = s.intents;
-    detached(async move { svc.send(id).await }).await.map(Json)
+    Ok(Json(s.intents.send(id).await?))
 }
 
 async fn resolve_intent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
-    let svc = s.intents;
-    detached(async move { svc.resolve(id).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.resolve(id).await?))
 }
 
 async fn set_intent_program(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     let SetIntentProgramRequest { program } = json_body(&body)?;
-    let svc = s.intents;
-    detached(async move { svc.set_program(id, program).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.set_program(id, program).await?))
 }
 
 /// An idea action's body: none, or `{}`, is not acknowledged; a body that is
@@ -1994,42 +2206,37 @@ fn idea_action_body(body: &Bytes) -> Result<IdeaActionRequest, ApiError> {
 }
 
 /// An idea intent's "Open pull request", with an optional body (no body, or
-/// `{}`: not acknowledged). Detached, so a client that goes away does not
-/// stop a push or `gh` half-way.
+/// `{}`: not acknowledged). Detached inside `FeedbackService`, so a client that
+/// goes away does not stop a push or `gh` half-way.
 async fn open_pull_request(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<Intent>, ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     let IdeaActionRequest {
         public_acknowledged,
     } = idea_action_body(&body)?;
-    let svc = s.feedback;
-    detached(async move { svc.open_pull_request(id, public_acknowledged).await })
-        .await
-        .map(Json)
+    Ok(Json(s.feedback.open_pull_request(id, public_acknowledged).await?))
 }
 
 /// An idea intent's "Create implementation intent", with the same optional
 /// body as "Open pull request": 201 with the intent (also when it was made
-/// before). Detached like the other mutating routes.
+/// before). Detached inside `FeedbackService` like the other mutating routes.
 async fn create_implementation_intent(
     State(s): State<AppState>,
-    Path(id): Path<String>,
-    body: Bytes,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<(StatusCode, Json<Intent>), ApiError> {
     let id: IntentId = path_id(&id, "intent")?;
     let IdeaActionRequest {
         public_acknowledged,
     } = idea_action_body(&body)?;
-    let svc = s.feedback;
-    detached(async move {
-        svc.create_implementation_intent(id, public_acknowledged)
-            .await
-    })
-    .await
-    .map(|intent| (StatusCode::CREATED, Json(intent)))
+    let intent = s
+        .feedback
+        .create_implementation_intent(id, public_acknowledged)
+        .await?;
+    Ok((StatusCode::CREATED, Json(intent)))
 }
 
 async fn get_agent_defaults(State(s): State<AppState>) -> Result<Json<AgentDefaults>, ApiError> {
@@ -2038,13 +2245,10 @@ async fn get_agent_defaults(State(s): State<AppState>) -> Result<Json<AgentDefau
 
 async fn put_agent_defaults(
     State(s): State<AppState>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<AgentDefaults>, ApiError> {
     let request: AgentDefaultsRequest = json_body(&body)?;
-    let svc = s.intents;
-    detached(async move { svc.put_agent_defaults(request).await })
-        .await
-        .map(Json)
+    Ok(Json(s.intents.put_agent_defaults(request).await?))
 }
 
 /// What the limits monitor knows now, built for this request from its last
@@ -2052,7 +2256,7 @@ async fn put_agent_defaults(
 /// moving, so this is where a client reads them. The daemon always connects
 /// a monitor; a router built without one (tests only) answers 503.
 async fn get_limits(State(s): State<AppState>) -> Result<Json<LimitsStatus>, ApiError> {
-    let monitor = s.service.limits().ok_or_else(|| {
+    let monitor = s.limits.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "limits_unavailable",
@@ -2065,7 +2269,7 @@ async fn get_limits(State(s): State<AppState>) -> Result<Json<LimitsStatus>, Api
 /// The program status the daemon connects before it serves; a router built
 /// without one (tests only) answers 503.
 fn program_status(s: &AppState) -> Result<ProgramService, ApiError> {
-    s.service.programs().ok_or_else(|| {
+    s.programs.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "programs_unavailable",
@@ -2083,7 +2287,7 @@ async fn get_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>,
 /// that gives up must not end the checks before their answers are kept.
 async fn check_programs(State(s): State<AppState>) -> Result<Json<ProgramsStatus>, ApiError> {
     let programs = program_status(&s)?;
-    detached(async move { Ok::<_, ApiError>(programs.check().await) })
+    detached(&s.tasks, async move { Ok::<_, ApiError>(programs.check().await) })
         .await
         .map(Json)
 }
@@ -2096,13 +2300,10 @@ async fn get_feedback_settings(
 
 async fn put_feedback_settings(
     State(s): State<AppState>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<Json<FeedbackSettings>, ApiError> {
     let settings: FeedbackSettings = json_body(&body)?;
-    let svc = s.feedback;
-    detached(async move { svc.set_settings(settings).await })
-        .await
-        .map(Json)
+    Ok(Json(s.feedback.set_settings(settings).await?))
 }
 
 async fn feedback_targets(State(s): State<AppState>) -> Result<Json<FeedbackTargets>, ApiError> {
@@ -2111,29 +2312,25 @@ async fn feedback_targets(State(s): State<AppState>) -> Result<Json<FeedbackTarg
 
 /// The upload is staged here, so a request that ends or is dropped while it
 /// streams takes its files with it; the commit and what follows run
-/// detached, so once they start, a client that goes away cannot stop them
-/// half-way.
+/// detached inside `FeedbackService`, so once they start, a client that goes
+/// away cannot stop them half-way.
 async fn submit_feedback(
     State(s): State<AppState>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Json<FeedbackOutcome>, ApiError> {
     let multipart = multipart.map_err(|_| upload::not_multipart())?;
-    let svc = s.feedback;
-    let staged = upload::stage(multipart, &svc.staging_root(), &svc.limits()).await?;
-    detached(async move { svc.submit(staged).await })
-        .await
-        .map(Json)
+    let staged = upload::stage(multipart, &s.feedback.staging_root(), &s.feedback.limits()).await?;
+    Ok(Json(s.feedback.submit(staged).await?))
 }
 
-/// Detached as a submission is: a client that goes away does not stop a
+/// Detached inside `FeedbackService`: a client that goes away does not stop a
 /// push or `gh` half-way.
 async fn retry_feedback(
     State(s): State<AppState>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<FeedbackOutcome>, ApiError> {
     let id: SubmissionId = path_id(&id, "submission")?;
-    let svc = s.feedback;
-    detached(async move { svc.retry(id).await }).await.map(Json)
+    Ok(Json(s.feedback.retry(id).await?))
 }
 
 // ------------------------------------------------------------- websocket
@@ -2141,7 +2338,7 @@ async fn retry_feedback(
 async fn events(
     State(s): State<AppState>,
     uri: Uri,
-    ws: WebSocketUpgrade,
+    ApiWs(ws): ApiWs,
 ) -> Result<Response, ApiError> {
     let q: EventsQuery = query(&uri)?;
     // Subscribing before the upgrade lets TooOld be a plain HTTP 410 and leaves
@@ -2339,10 +2536,11 @@ mod tests {
             IntentError::ProgramUnavailable(_) => "ProgramUnavailable",
             IntentError::Service(_) => "Service",
             IntentError::Store(_) => "Store",
+            IntentError::Panicked => "Panicked",
         }
     }
 
-    const VARIANTS: [&str; 17] = [
+    const VARIANTS: [&str; 18] = [
         "NotFound",
         "RepoNotFound",
         "AgentNotFound",
@@ -2360,6 +2558,7 @@ mod tests {
         "ProgramUnavailable",
         "Service",
         "Store",
+        "Panicked",
     ];
 
     // A feedback error that wraps an intent error answered 5xx is logged as
@@ -2470,6 +2669,11 @@ mod tests {
                 S::INTERNAL_SERVER_ERROR,
                 "store_error",
             ),
+            (
+                IntentError::Panicked,
+                S::INTERNAL_SERVER_ERROR,
+                "internal",
+            ),
         ];
         let covered: std::collections::BTreeSet<&str> =
             cases.iter().map(|(e, ..)| variant(e)).collect();
@@ -2513,6 +2717,7 @@ mod tests {
             FeedbackError::PublicNotAcknowledged(_) => "PublicNotAcknowledged",
             FeedbackError::OriginUnreadable => "OriginUnreadable",
             FeedbackError::NeedsSourceControl => "NeedsSourceControl",
+            FeedbackError::Panicked => "Panicked",
         }
     }
 
@@ -2697,10 +2902,16 @@ mod tests {
                 "needs_source_control",
                 "Feedback needs a repository with source control.",
             ),
+            (
+                FeedbackError::Panicked,
+                S::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            ),
         ];
         let covered: std::collections::BTreeSet<&str> =
             cases.iter().map(|(e, ..)| feedback_variant(e)).collect();
-        assert_eq!(covered.len(), 27, "{covered:?}");
+        assert_eq!(covered.len(), 28, "{covered:?}");
 
         for (e, status, code, message) in cases {
             assert_eq!((e.status(), e.code()), (status, code), "{message}");
@@ -2816,17 +3027,6 @@ mod tests {
         }
     }
 
-    fn delta(agent: AgentId, text: &str) -> Event {
-        Event {
-            seq: 1,
-            at: chrono::Utc::now(),
-            kind: EventKind::TurnDelta {
-                agent_id: agent,
-                text: text.into(),
-            },
-        }
-    }
-
     async fn collect(stream: impl futures::Stream<Item = Result<Bytes, Infallible>>) -> String {
         use futures::StreamExt;
         let parts: Vec<_> = stream.collect().await;
@@ -2840,27 +3040,37 @@ mod tests {
         id: AgentId,
         fence: MessageId,
         rx: broadcast::Receiver<Event>,
+        deltas: DeltaRx,
         in_flight: bool,
     ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
-        chat_stream(ChatStream::new(id, fence, rx, Box::new(move || in_flight)))
+        chat_stream(ChatStream::new(
+            id,
+            fence,
+            rx,
+            deltas,
+            Box::new(move || in_flight),
+        ))
     }
 
     #[tokio::test]
     async fn chat_stream_fences_on_its_own_message() {
         let id = AgentId::new();
         let fence = MessageId::new();
+        let prev = MessageId::new();
         let (tx, rx) = broadcast::channel(16);
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
         // The previous turn's tail, published before our message was appended.
-        tx.send(delta(id, "stale")).unwrap();
+        hub.publish(id, prev, "stale".into());
         tx.send(updated(id, AgentState::Working)).unwrap();
         tx.send(updated(id, AgentState::Done)).unwrap();
         // Another message of this agent is not the fence.
         tx.send(appended(id, MessageId::new())).unwrap();
-        tx.send(delta(id, "stale2")).unwrap();
+        hub.publish(id, MessageId::new(), "stale2".into());
         tx.send(appended(id, fence)).unwrap();
-        tx.send(delta(id, "own")).unwrap();
+        hub.publish(id, fence, "own".into());
         tx.send(updated(id, AgentState::Done)).unwrap();
-        let out = collect(stream_of(id, fence, rx, true)).await;
+        let out = collect(stream_of(id, fence, rx, deltas, true)).await;
         assert!(out.contains(r#""delta":"own""#), "{out}");
         assert!(!out.contains("stale"), "{out}");
         assert!(!out.contains("error"), "{out}");
@@ -2872,9 +3082,11 @@ mod tests {
         let id = AgentId::new();
         let fence = MessageId::new();
         let (tx, rx) = broadcast::channel(16);
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
         tx.send(appended(id, fence)).unwrap();
         tx.send(updated(id, AgentState::Dead)).unwrap();
-        let out = collect(stream_of(id, fence, rx, true)).await;
+        let out = collect(stream_of(id, fence, rx, deltas, true)).await;
         assert!(out.contains("stopped unexpectedly"), "{out}");
         assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
     }
@@ -2884,13 +3096,15 @@ mod tests {
         let id = AgentId::new();
         let fence = MessageId::new();
         let (tx, rx) = broadcast::channel(16);
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
         tx.send(appended(id, fence)).unwrap();
-        tx.send(delta(AgentId::new(), "other")).unwrap();
-        tx.send(delta(id, "")).unwrap();
+        hub.publish(AgentId::new(), fence, "other".into());
+        hub.publish(id, fence, String::new());
         tx.send(updated(AgentId::new(), AgentState::Dead)).unwrap();
-        tx.send(delta(id, "mine")).unwrap();
+        hub.publish(id, fence, "mine".into());
         tx.send(updated(id, AgentState::Done)).unwrap();
-        let out = collect(stream_of(id, fence, rx, true)).await;
+        let out = collect(stream_of(id, fence, rx, deltas, true)).await;
         assert!(out.contains(r#""delta":"mine""#), "{out}");
         assert!(!out.contains("other") && !out.contains("error"), "{out}");
         assert_eq!(out.matches("text-delta").count(), 1, "{out}");
@@ -2901,10 +3115,13 @@ mod tests {
         let id = AgentId::new();
         let fence = MessageId::new();
         let (tx, rx) = broadcast::channel(2);
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
         for i in 0..6 {
-            tx.send(delta(id, &i.to_string())).unwrap();
+            tx.send(appended(id, MessageId::new())).unwrap();
+            let _ = i;
         }
-        let out = collect(stream_of(id, fence, rx, true)).await;
+        let out = collect(stream_of(id, fence, rx, deltas, true)).await;
         assert!(out.contains(LAGGED), "{out}");
         assert!(
             out.contains("finish-step") && out.contains(r#""type":"finish""#),
@@ -2918,7 +3135,9 @@ mod tests {
         use futures::StreamExt;
         let id = AgentId::new();
         let (tx, rx) = broadcast::channel(16);
-        let mut s = Box::pin(stream_of(id, MessageId::new(), rx, true));
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
+        let mut s = Box::pin(stream_of(id, MessageId::new(), rx, deltas, true));
         let _start = s.next().await;
         let _step = s.next().await;
         let next = s.next().await.unwrap().unwrap();
@@ -2930,7 +3149,9 @@ mod tests {
     async fn chat_stream_ends_when_the_turn_vanished_without_a_terminal_event() {
         let id = AgentId::new();
         let (_tx, rx) = broadcast::channel(16);
-        let out = collect(stream_of(id, MessageId::new(), rx, false)).await;
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
+        let out = collect(stream_of(id, MessageId::new(), rx, deltas, false)).await;
         assert!(out.contains("stopped unexpectedly"), "{out}");
         assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
     }
@@ -2940,10 +3161,12 @@ mod tests {
         let id = AgentId::new();
         let fence = MessageId::new();
         let (tx, rx) = broadcast::channel(16);
-        let mut st = ChatStream::new(id, fence, rx, Box::new(|| false));
+        let hub = DeltaHub::new();
+        let deltas = hub.subscribe(id);
+        let mut st = ChatStream::new(id, fence, rx, deltas, Box::new(|| false));
         // Queued but not yet consumed when the tick finds the turn finished.
         tx.send(appended(id, fence)).unwrap();
-        tx.send(delta(id, "ok")).unwrap();
+        hub.publish(id, fence, "ok".into());
         tx.send(updated(id, AgentState::Done)).unwrap();
         st.pending.clear();
         let out = collect(chat_stream(st)).await;

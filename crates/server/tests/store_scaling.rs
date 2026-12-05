@@ -25,19 +25,21 @@ use smithagents_core::palette::palette;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_plugin_protocol::{Item as PluginItem, Manifest, SyncPage};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{
     first_moment, FixedClock, LimitsMonitor, ScriptedProbe, WallClock,
 };
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::queue::Scheduler;
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{RunKind, RunUsageRow, Store};
+use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection, Row};
 use tempfile::TempDir;
@@ -581,25 +583,37 @@ async fn keyset_pagination_for_agents_and_intents_handles_ties_and_http_routes()
     let tmp = TempDir::new().unwrap();
     let store = Store::open_in_memory().await.unwrap();
     let bus = EventBus::new(64);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: tmp.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
     let harness = FakeHarness::scripted(vec![]);
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(60),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(60),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    });
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
@@ -609,15 +623,23 @@ async fn keyset_pagination_for_agents_and_intents_handles_ties_and_http_routes()
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths,
+        tasks.clone(),
     );
-    let _sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
+    let _sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
+        service.clone(),
+        store.clone(),
+        bus.clone(),
+    );
 
     let r1 = make_repo("/repos/p1");
     let r2 = make_repo("/repos/p2");
@@ -723,9 +745,13 @@ async fn keyset_pagination_for_agents_and_intents_handles_ties_and_http_routes()
         intents,
         feedback,
         bus,
+        deltas,
         store: store.clone(),
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from("tok"),
         instance_id: Arc::from("inst"),
         ws_clients: Arc::default(),
@@ -738,6 +764,7 @@ async fn keyset_pagination_for_agents_and_intents_handles_ties_and_http_routes()
             let req = Request::builder()
                 .method(Method::GET)
                 .uri(uri)
+                .header(header::HOST, "127.0.0.1")
                 .header(header::AUTHORIZATION, "Bearer tok")
                 .body(Body::empty())
                 .unwrap();
@@ -971,6 +998,7 @@ async fn run_usage_cache_invalidates_on_insert_midnight_dst_and_30d_pruning() {
         home.clone(),
         Arc::new(probe),
         clock.clone(),
+        None,
     );
 
     let insert_usage = |at: DateTime<Utc>, input: u64| {
@@ -1066,6 +1094,7 @@ async fn run_usage_cache_invalidates_on_insert_midnight_dst_and_30d_pruning() {
         home,
         Arc::new(ScriptedProbe::plenty()),
         dst_clock.clone(),
+        None,
     );
     insert_usage(ts_parse("2026-03-08T04:30:00Z"), 7).await;
     insert_usage(ts_parse("2026-03-08T05:30:00Z"), 11).await;

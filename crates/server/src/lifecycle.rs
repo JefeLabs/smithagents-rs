@@ -4,6 +4,7 @@
 //! Only the process holding the instance lock writes or removes the lockfile,
 //! so two daemons never race on it.
 
+use std::any::Any;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -197,6 +198,29 @@ pub fn write_panic_line(
         None => format!("smithagentsd: a thread panicked: {message}\n"),
     };
     out.write_all(line.as_bytes())
+}
+
+/// Extracts a string message from a caught panic payload, falling back to a
+/// fixed placeholder for non-string payloads.
+pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/// Formats a caught panic payload for turn failure records.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("panic: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("panic: {s}")
+    } else {
+        "panic".into()
+    }
 }
 
 #[cfg(test)]

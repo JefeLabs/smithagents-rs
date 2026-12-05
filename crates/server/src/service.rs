@@ -9,17 +9,16 @@
 //! guard frees it: one such turn runs in a folder at a time.
 //!
 //! A message is kept only once the agent environment resolves: the source
-//! connected with [`AgentService::set_agent_env`] is asked again at each
-//! message. The turn's process is given those variables, and each value is
-//! masked ([`Masker`]) in everything the turn prints before it is kept,
-//! published or logged.
+//! passed in [`AgentServiceConfig`] is asked again at each message. The
+//! turn's process is given those variables, and each value is masked
+//! ([`Masker`]) in everything the turn prints before it is kept, published or
+//! logged.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -30,21 +29,23 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use smithagents_core::agent::{
     next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
-    Repo, Role, SourceControl, PLANETS,
+    Repo, Role, PLANETS,
 };
 use smithagents_core::event::EventKind;
-use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 use smithagents_core::palette::AgentColor;
 
-use crate::events::EventBus;
+use crate::events::{DeltaHub, EventBus};
 use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
 use crate::programs::ProgramService;
+use crate::repo_coord::RepoCoordinator;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
+use crate::tasks::TaskScope;
 
 /// Prefix of the assistant message recorded when a turn fails.
 const FAILURE_PREFIX: &str = "Agent process failed: ";
@@ -242,24 +243,16 @@ enum Slot {
 struct Inner {
     store: Store,
     bus: EventBus,
+    deltas: DeltaHub,
     harness: Arc<dyn Harness>,
     paths: Paths,
     quiet_after: Duration,
-    /// Serializes `create_agent` so concurrent creates never pick the same name or color.
-    create_lock: tokio::sync::Mutex<()>,
-    /// Serializes adding repositories and switching their source control,
-    /// so two cannot both pass the overlap check. Feedback holds it too
-    /// ([`AgentService::hold_repos`]) around its check of a repository's
-    /// source control and the insert of an intent with a feedback origin there, or
-    /// the store of the META choice.
-    repos_lock: tokio::sync::Mutex<()>,
+    tasks: TaskScope,
+    repo_coord: RepoCoordinator,
     reserved: Mutex<Reserved>,
-    /// The limits monitor; `None` until one is connected.
-    limits: Mutex<Option<LimitsMonitor>>,
-    /// The programs' status; `None` until one is connected.
-    programs: Mutex<Option<ProgramService>>,
-    /// The source of agent environments; `None` until one is connected.
-    agent_env: Mutex<Option<Arc<dyn AgentEnvSource>>>,
+    limits: Option<LimitsMonitor>,
+    programs: Option<ProgramService>,
+    agent_env: Option<Arc<dyn AgentEnvSource>>,
     /// A message refused for its environment was logged at `warn`, and no
     /// environment has resolved since: the next refusal is a `debug` line.
     /// One for the service, not one for each agent.
@@ -275,21 +268,22 @@ impl Inner {
         // Map and set operations cannot leave it inconsistent, so a poisoned lock is still usable.
         self.reserved.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
 
-    fn limits(&self) -> MutexGuard<'_, Option<LimitsMonitor>> {
-        // Only ever replaced whole.
-        self.limits.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn programs(&self) -> MutexGuard<'_, Option<ProgramService>> {
-        // Only ever replaced whole.
-        self.programs.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn agent_env(&self) -> MutexGuard<'_, Option<Arc<dyn AgentEnvSource>>> {
-        // Only ever replaced whole.
-        self.agent_env.lock().unwrap_or_else(|e| e.into_inner())
-    }
+/// Configuration for [`AgentService::new`].
+#[derive(Clone)]
+pub struct AgentServiceConfig {
+    pub store: Store,
+    pub bus: EventBus,
+    pub deltas: DeltaHub,
+    pub harness: Arc<dyn Harness>,
+    pub paths: Paths,
+    pub quiet_after: Duration,
+    pub tasks: TaskScope,
+    pub repo_coord: RepoCoordinator,
+    pub limits: Option<LimitsMonitor>,
+    pub programs: Option<ProgramService>,
+    pub agent_env: Option<Arc<dyn AgentEnvSource>>,
 }
 
 /// What is claimed now: agents, and the plain folders their turns work in.
@@ -445,57 +439,55 @@ pub struct AgentService {
 }
 
 impl AgentService {
-    pub fn new(
-        store: Store,
-        bus: EventBus,
-        harness: Arc<dyn Harness>,
-        paths: Paths,
-        quiet_after: Duration,
-    ) -> Self {
+    pub fn new(config: AgentServiceConfig) -> Self {
         AgentService {
             inner: Arc::new(Inner {
-                store,
-                bus,
-                harness,
-                paths,
-                quiet_after,
-                create_lock: tokio::sync::Mutex::new(()),
-                repos_lock: tokio::sync::Mutex::new(()),
+                store: config.store,
+                bus: config.bus,
+                deltas: config.deltas,
+                harness: config.harness,
+                paths: config.paths,
+                quiet_after: config.quiet_after,
+                tasks: config.tasks,
+                repo_coord: config.repo_coord,
                 reserved: Mutex::default(),
-                limits: Mutex::default(),
-                programs: Mutex::default(),
-                agent_env: Mutex::default(),
+                limits: config.limits,
+                programs: config.programs,
+                agent_env: config.agent_env,
                 refusal_warned: AtomicBool::new(false),
                 program_refusal_warned: AtomicBool::new(false),
             }),
         }
     }
 
-    /// Connects the limits monitor, which records usage and which the queue asks
-    /// (the daemon does this before the scheduler starts).
-    pub fn set_limits(&self, monitor: LimitsMonitor) {
-        *self.inner.limits() = Some(monitor);
-    }
-
-    /// The limits monitor, once one is connected.
+    /// The limits monitor, if one was connected at startup.
     pub fn limits(&self) -> Option<LimitsMonitor> {
-        self.inner.limits().clone()
+        self.inner.limits.clone()
     }
 
-    /// Connects the programs' status (the daemon does this before it serves).
-    pub fn set_programs(&self, programs: ProgramService) {
-        *self.inner.programs() = Some(programs);
-    }
-
-    /// The programs' status, once one is connected.
+    /// The programs' status, if one was connected at startup.
     pub fn programs(&self) -> Option<ProgramService> {
-        self.inner.programs().clone()
+        self.inner.programs.clone()
     }
 
-    /// Connects the source of agent environments (the daemon does this before
-    /// the scheduler starts). Without one, every turn is given no variables.
-    pub fn set_agent_env(&self, source: Arc<dyn AgentEnvSource>) {
-        *self.inner.agent_env() = Some(source);
+    /// Per-agent turn delta hub.
+    pub fn deltas(&self) -> &DeltaHub {
+        &self.inner.deltas
+    }
+
+    /// Shared background task scope.
+    pub fn tasks(&self) -> &TaskScope {
+        &self.inner.tasks
+    }
+
+    /// Shared repository mutation coordinator.
+    pub fn repo_coord(&self) -> &RepoCoordinator {
+        &self.inner.repo_coord
+    }
+
+    /// Cancels tracked turns and waits up to `grace` for them to wind down.
+    pub async fn shutdown(&self, grace: Duration) -> bool {
+        self.inner.tasks.shutdown(grace).await
     }
 
     /// The agent environment now, or `AgentEnvUnresolved` with its sentence.
@@ -507,8 +499,7 @@ impl AgentService {
     /// ANOTHER program is not resolved at all (its command or reference
     /// never runs, and its failure refuses nothing here).
     pub(crate) async fn agent_env(&self, program: AgentProgram) -> Result<AgentEnv, ServiceError> {
-        let source = self.inner.agent_env().clone();
-        let Some(source) = source else {
+        let Some(source) = self.inner.agent_env.as_ref() else {
             return Ok(AgentEnv::default());
         };
         let rules = self.programs().map(|programs| programs.rules());
@@ -548,36 +539,7 @@ impl AgentService {
         path: &Path,
         choice: AddSourceControl,
     ) -> Result<Repo, ServiceError> {
-        let _serialized = self.inner.repos_lock.lock().await;
-        let path = canonical(path).await;
-        let (path, source_control) = match choice {
-            AddSourceControl::None => {
-                require_folder(&path).await?;
-                self.refuse_overlap(&path, true, None).await?;
-                (path, None)
-            }
-            AddSourceControl::Git => {
-                require_git().await?;
-                let info = git::validate_repo(&path).await?;
-                self.refuse_overlap(&info.root, false, None).await?;
-                (info.root, Some(git_of(info.default_branch)))
-            }
-            AddSourceControl::NewGit => {
-                require_git().await?;
-                // Before anything is made.
-                self.refuse_overlap(&path, false, None).await?;
-                let info = git::init_repo(&path).await?;
-                (info.root, Some(git_of(info.default_branch)))
-            }
-        };
-        let repo = Repo {
-            id: RepoId::new(),
-            path,
-            source_control,
-            created_at: Utc::now(),
-        };
-        self.inner.store.insert_repo(&repo).await?;
-        Ok(repo)
+        self.inner.repo_coord.add_repo(path, choice).await
     }
 
     /// Turns source control on (`on`) or off for repository `id`, and
@@ -595,82 +557,7 @@ impl AgentService {
     /// ([`crate::feedback::FeedbackService::clear_plain_meta_repo`]). The
     /// worktrees and branches of closed agents stay.
     pub async fn set_source_control(&self, id: RepoId, on: bool) -> Result<Repo, ServiceError> {
-        let _serialized = self.inner.repos_lock.lock().await;
-        // No agent can be made between the check below and the change.
-        let _no_new_agent = self.inner.create_lock.lock().await;
-        let store = &self.inner.store;
-        let repo = store
-            .get_repo(id)
-            .await?
-            .ok_or(ServiceError::RepoNotFound)?;
-        let has_source_control = !repo.is_plain();
-        if has_source_control == on {
-            return Ok(repo);
-        }
-        if store.has_open_agent_in_repo(id).await? {
-            return Err(ServiceError::RepoInUse);
-        }
-        let source_control = if on {
-            require_git().await?;
-            let info = git::validate_repo(&repo.path).await?;
-            if canonical(&info.root).await != canonical(&repo.path).await {
-                return Err(GitError::NotRepoRoot.into());
-            }
-            Some(git_of(info.default_branch))
-        } else {
-            self.refuse_overlap(&repo.path, true, Some(id)).await?;
-            if store.has_open_feedback_intent_in_repo(id).await? {
-                return Err(ServiceError::FeedbackIntentsOpen);
-            }
-            None
-        };
-        store
-            .set_repo_source_control(id, source_control.as_ref())
-            .await?;
-        Ok(Repo {
-            source_control,
-            ..repo
-        })
-    }
-
-    /// Waits until no repository is being added or switched, and keeps it
-    /// so while the guard lives: what a caller finds of a repository's
-    /// source control under it stays true until the guard is dropped. The
-    /// feedback service holds it while it checks a repository and makes an
-    /// intent with a feedback origin there, or stores the META choice.
-    pub(crate) async fn hold_repos(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.inner.repos_lock.lock().await
-    }
-
-    /// Refuses a repository at `path` (`plain`: with no source control) that
-    /// would overlap another one, `except` aside (the repository itself, when
-    /// it is switched). The same folder is `repo_exists`, as it always was.
-    /// A folder inside or around another is `RepoOverlaps` when either of
-    /// the two is plain, and a plain folder inside or around the daemon's
-    /// home is too. Paths are compared as [`canonical`] spells them.
-    async fn refuse_overlap(
-        &self,
-        path: &Path,
-        plain: bool,
-        except: Option<RepoId>,
-    ) -> Result<(), ServiceError> {
-        let path = canonical(path).await;
-        for other in self.inner.store.list_repos().await? {
-            if Some(other.id) == except {
-                continue;
-            }
-            let at = canonical(&other.path).await;
-            if at == path {
-                return Err(StoreError::DuplicateRepoPath.into());
-            }
-            if (plain || other.is_plain()) && overlaps(&path, &at) {
-                return Err(ServiceError::RepoOverlaps);
-            }
-        }
-        if plain && overlaps(&path, &canonical(&self.inner.paths.home).await) {
-            return Err(ServiceError::RepoOverlaps);
-        }
-        Ok(())
+        self.inner.repo_coord.set_source_control(id, on).await
     }
 
     /// Creates an idle agent with the first free planet name and palette color,
@@ -710,11 +597,7 @@ impl AgentService {
     ) -> Result<Agent, ServiceError> {
         let program = match program {
             Some(program) => program,
-            None => {
-                crate::intents::stored_agent_defaults(&self.inner.store)
-                    .await?
-                    .program
-            }
+            None => self.inner.store.agent_defaults().await?.program,
         };
         if let Some(programs) = self.programs() {
             if let Err(unusable) = programs.runnable(program).await {
@@ -750,77 +633,86 @@ impl AgentService {
         commit: Option<String>,
     ) -> Result<Agent, ServiceError> {
         // Held from name/color selection through the insert.
-        let _serialized = self.inner.create_lock.lock().await;
-        let store = &self.inner.store;
-        let repo = store
-            .get_repo(repo_id)
-            .await?
-            .ok_or(ServiceError::RepoNotFound)?;
-        let open = store.list_agents(false).await?;
-        let names: HashSet<String> = open.iter().map(|a| a.name.clone()).collect();
-        let colors: Vec<AgentColor> = open.iter().map(|a| a.color).collect();
-        let name = next_agent_name(&PLANETS, &names);
-        let color = next_color(&colors);
-        let id = AgentId::new();
-        // Where the agent works, its branch, and the branch that one was made
-        // from.
-        let (worktree_path, branch, base) = match repo.default_branch() {
-            // A plain repository: the agent works in the folder itself, and
-            // no git runs.
-            None => {
-                if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
-                    return Err(ServiceError::NeedsSourceControl);
-                }
-                require_folder(&repo.path).await?;
-                (repo.path.clone(), None, None)
-            }
-            Some(default_branch) => {
-                let branch = opts.branch.unwrap_or_else(|| agent_branch(&name, id));
-                let worktrees = self.inner.paths.repo_worktrees_dir(&repo);
-                // Fully qualified, so a tag or remote-tracking ref of the same
-                // name is never taken instead.
-                let base = match (&commit, &opts.base) {
-                    (Some(commit), _) => commit.clone(),
-                    (None, Some(base)) => format!("refs/heads/{base}"),
-                    (None, None) => default_branch.to_owned(),
-                };
-                let checkout = match commit {
-                    Some(_) => git::Checkout::Untrusted,
-                    None => git::Checkout::Configured,
-                };
-                let worktree_path =
-                    git::create_worktree_with(&repo.path, &worktrees, &branch, &base, checkout)
-                        .await?;
-                (worktree_path, Some(branch), Some(base))
-            }
-        };
-        let agent = Agent {
-            id,
-            name,
-            color,
-            repo_id,
-            worktree_path,
-            branch,
-            harness_session_id: None,
-            state: AgentState::Idle,
-            created_at: Utc::now(),
-            closed_at: None,
-            intent_id: opts.intent_id,
-            program: opts.program,
-        };
-        let inserted = store
-            .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
-            .await;
-        if let Err(e) = inserted {
-            if let Some(base) = &base {
-                discard_unsaved(&repo.path, &agent, base).await;
-            }
-            return Err(e.into());
-        }
         self.inner
-            .bus
-            .publish(EventKind::AgentCreated(agent.clone()));
-        Ok(agent)
+            .repo_coord
+            .with_create_lock(|| async {
+                let store = &self.inner.store;
+                let repo = store
+                    .get_repo(repo_id)
+                    .await?
+                    .ok_or(ServiceError::RepoNotFound)?;
+                let open = store.list_agents(false).await?;
+                let names: HashSet<String> = open.iter().map(|a| a.name.clone()).collect();
+                let colors: Vec<AgentColor> = open.iter().map(|a| a.color).collect();
+                let name = next_agent_name(&PLANETS, &names);
+                let color = next_color(&colors);
+                let id = AgentId::new();
+                // Where the agent works, its branch, and the branch that one was made
+                // from.
+                let (worktree_path, branch, base) = match repo.default_branch() {
+                    // A plain repository: the agent works in the folder itself, and
+                    // no git runs.
+                    None => {
+                        if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
+                            return Err(ServiceError::NeedsSourceControl);
+                        }
+                        crate::repo_coord::require_folder(&repo.path).await?;
+                        (repo.path.clone(), None, None)
+                    }
+                    Some(default_branch) => {
+                        let branch = opts.branch.unwrap_or_else(|| agent_branch(&name, id));
+                        let worktrees = self.inner.paths.repo_worktrees_dir(&repo);
+                        // Fully qualified, so a tag or remote-tracking ref of the same
+                        // name is never taken instead.
+                        let base = match (&commit, &opts.base) {
+                            (Some(commit), _) => commit.clone(),
+                            (None, Some(base)) => format!("refs/heads/{base}"),
+                            (None, None) => default_branch.to_owned(),
+                        };
+                        let checkout = match commit {
+                            Some(_) => git::Checkout::Untrusted,
+                            None => git::Checkout::Configured,
+                        };
+                        let worktree_path = git::create_worktree_with(
+                            &repo.path,
+                            &worktrees,
+                            &branch,
+                            &base,
+                            checkout,
+                        )
+                        .await?;
+                        (worktree_path, Some(branch), Some(base))
+                    }
+                };
+                let agent = Agent {
+                    id,
+                    name,
+                    color,
+                    repo_id,
+                    worktree_path,
+                    branch,
+                    harness_session_id: None,
+                    state: AgentState::Idle,
+                    created_at: Utc::now(),
+                    closed_at: None,
+                    intent_id: opts.intent_id,
+                    program: opts.program,
+                };
+                let inserted = store
+                    .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
+                    .await;
+                if let Err(e) = inserted {
+                    if let Some(base) = &base {
+                        discard_unsaved(&repo.path, &agent, base).await;
+                    }
+                    return Err(e.into());
+                }
+                self.inner
+                    .bus
+                    .publish(EventKind::AgentCreated(agent.clone()));
+                Ok(agent)
+            })
+            .await
     }
 
     /// An idle agent on a new branch cut from the local `refs/heads/<base>`, made by
@@ -1000,7 +892,10 @@ impl AgentService {
         // Nothing below awaits before the spawn, so a caller that stops waiting
         // cannot leave a recorded message without a turn. The task sets `Working`.
         let svc = self.clone();
-        tokio::spawn(async move { svc.run_turn(id, text, env, reservation).await });
+        let message_id = message.id;
+        self.inner
+            .tasks
+            .spawn(async move { svc.run_turn(id, message_id, text, env, reservation).await });
         Ok(message)
     }
 
@@ -1113,9 +1008,16 @@ impl AgentService {
     /// The turn has one [`Masker`], made from `env`: it masks the turn's
     /// stream, and each failure that does not come through it, before that
     /// is kept or logged.
-    async fn run_turn(self, id: AgentId, prompt: String, env: AgentEnv, reservation: Reservation) {
+    async fn run_turn(
+        self,
+        id: AgentId,
+        message_id: MessageId,
+        prompt: String,
+        env: AgentEnv,
+        reservation: Reservation,
+    ) {
         let masker = Arc::new(Masker::new(&env));
-        let end = match AssertUnwindSafe(self.drive_turn(id, prompt, env, &masker))
+        let end = match AssertUnwindSafe(self.drive_turn(id, message_id, prompt, env, &masker))
             .catch_unwind()
             .await
         {
@@ -1125,7 +1027,7 @@ impl AgentService {
                     .await
             }
             Err(panic) => {
-                let cause = panic_message(&*panic);
+                let cause = crate::lifecycle::panic_message(&*panic);
                 self.abort_turn(id, &cause, &cause, &masker).await
             }
         };
@@ -1142,11 +1044,13 @@ impl AgentService {
                 masker.mask_for_log(&e.logged())
             ),
         }
+        self.inner.deltas.prune(id);
     }
 
     async fn drive_turn(
         &self,
         id: AgentId,
+        message_id: MessageId,
         prompt: String,
         env: AgentEnv,
         masker: &Arc<Masker>,
@@ -1169,7 +1073,7 @@ impl AgentService {
         // Its program's model and effort, as they are now: a change of the
         // agent defaults reaches the next turn. A stored model that is not
         // a model name is no model, and is logged by its kind alone.
-        let defaults = crate::intents::stored_agent_defaults(&self.inner.store).await?;
+        let defaults = self.inner.store.agent_defaults().await?;
         let settings = defaults.programs.of(agent.program);
         let request = TurnRequest {
             program: agent.program,
@@ -1183,7 +1087,14 @@ impl AgentService {
         };
         // Everything that reads the turn's events reads them masked: the loop
         // below, and `wait_for_exit` after the turn's end.
-        let mut stream = match self.inner.harness.run_turn(request).await {
+        let started = tokio::select! {
+            biased;
+            _ = self.inner.tasks.cancelled() => {
+                return self.record_failure(id, None, "daemon shutting down").await;
+            }
+            res = self.inner.harness.run_turn(request) => res,
+        };
+        let mut stream = match started {
             Ok(stream) => masked_events(stream, Arc::clone(masker)),
             // Before any event: the error's text, masked on its own.
             Err(e) => {
@@ -1194,16 +1105,37 @@ impl AgentService {
         };
         let mut reply = Reply::default();
         let mut quiet = false;
+        let cancel = self.inner.tasks.token();
         loop {
             let next = if quiet {
-                stream.next().await
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(stream);
+                        return self
+                            .record_failure(id, reply.take(), "daemon shutting down")
+                            .await;
+                    }
+                    next = stream.next() => next,
+                }
             } else {
-                match tokio::time::timeout(self.inner.quiet_after, stream.next()).await {
-                    Ok(next) => next,
-                    Err(_silent) => {
-                        quiet = true;
-                        self.set_state(id, AgentState::Quiet).await?;
-                        continue;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        drop(stream);
+                        return self
+                            .record_failure(id, reply.take(), "daemon shutting down")
+                            .await;
+                    }
+                    res = tokio::time::timeout(self.inner.quiet_after, stream.next()) => {
+                        match res {
+                            Ok(next) => next,
+                            Err(_silent) => {
+                                quiet = true;
+                                self.set_state(id, AgentState::Quiet).await?;
+                                continue;
+                            }
+                        }
                     }
                 }
             };
@@ -1221,9 +1153,7 @@ impl AgentService {
                 HarnessEvent::TextBlockStarted => reply.start_block(),
                 HarnessEvent::AssistantText { text } => {
                     reply.push(&text);
-                    self.inner
-                        .bus
-                        .publish(EventKind::TurnDelta { agent_id: id, text });
+                    self.inner.deltas.publish(id, message_id, text);
                 }
                 HarnessEvent::ToolUse { name, summary } => {
                     // The text so far came before this call.
@@ -1246,7 +1176,7 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream, &mut recorder).await;
+                        wait_for_exit(id, stream, &mut recorder, &cancel).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -1258,7 +1188,7 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream, &mut recorder).await {
+                    return match wait_for_exit(id, stream, &mut recorder, &cancel).await {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };
@@ -1345,94 +1275,34 @@ async fn wait_for_exit(
     id: AgentId,
     mut stream: BoxStream<'static, HarnessEvent>,
     recorder: &mut TurnRecorder,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + EXIT_GRACE;
     let mut failure = None;
     loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(HarnessEvent::Failed { message })) => {
-                failure.get_or_insert(message);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::debug!(agent_id = %id, "stopping harness exit drain on shutdown");
+                return failure;
             }
-            Ok(Some(HarnessEvent::Usage(usage))) => recorder.usage(&usage).await,
-            Ok(Some(HarnessEvent::RateLimit(reading))) => recorder.plan(&reading).await,
-            Ok(Some(_)) => {}
-            Ok(None) => return failure,
-            Err(_) => {
-                tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
-                return None;
+            res = tokio::time::timeout_at(deadline, stream.next()) => {
+                match res {
+                    Ok(Some(HarnessEvent::Failed { message })) => {
+                        failure.get_or_insert(message);
+                    }
+                    Ok(Some(HarnessEvent::Usage(usage))) => recorder.usage(&usage).await,
+                    Ok(Some(HarnessEvent::RateLimit(reading))) => recorder.plan(&reading).await,
+                    Ok(Some(_)) => {}
+                    Ok(None) => return failure,
+                    Err(_) => {
+                        tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
+                        return None;
+                    }
+                }
             }
         }
     }
-}
-
-fn git_of(default_branch: String) -> SourceControl {
-    SourceControl::Git { default_branch }
-}
-
-/// Refuses a git choice before anything is made when git cannot be run.
-/// This is the only place git is looked for: asked each time, so git
-/// installed meanwhile is noticed, and the answer is what `GET /v1/health`
-/// reports from then on.
-async fn require_git() -> Result<(), ServiceError> {
-    if git::is_installed().await {
-        Ok(())
-    } else {
-        Err(GitError::NotInstalled.into())
-    }
-}
-
-/// `PathNotFound` unless `path` is a folder, for a repository with no source
-/// control.
-async fn require_folder(path: &Path) -> Result<(), ServiceError> {
-    match tokio::fs::metadata(path).await {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(GitError::PathNotFound(path.to_owned()).into()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Err(GitError::PathNotFound(path.to_owned()).into())
-        }
-        Err(e) => Err(GitError::Io(e).into()),
-    }
-}
-
-/// `path` made absolute with links, `.` and `..` resolved (on macOS also in
-/// the letter case the disk has). The longest leading part the system can
-/// resolve, it resolves. The rest is resolved as written, a `..` there
-/// dropping the part before it: what does not exist cannot be a link. Two
-/// spellings of one folder come out the same, also where some is missing,
-/// and what is checked is what gets made.
-async fn canonical(path: &Path) -> PathBuf {
-    let Ok(path) = std::path::absolute(path) else {
-        return path.to_owned();
-    };
-    let parts: Vec<Component<'_>> = path.components().collect();
-    let (mut at, mut rest) = (PathBuf::new(), &parts[..]);
-    for end in (1..=parts.len()).rev() {
-        let leading: PathBuf = parts[..end].iter().collect();
-        if let Ok(real) = tokio::fs::canonicalize(&leading).await {
-            (at, rest) = (real, &parts[end..]);
-            break;
-        }
-    }
-    for part in rest {
-        match part {
-            Component::ParentDir => {
-                at.pop();
-            }
-            Component::CurDir => {}
-            part => at.push(part),
-        }
-    }
-    at
-}
-
-/// Whether one of two folders is, or lies inside, the other.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
 }
 
 /// `agent/<lowercase name, spaces as dashes>-<first 8 hex digits of the id>`.
@@ -1440,16 +1310,6 @@ fn agent_branch(name: &str, id: AgentId) -> String {
     let slug = name.to_lowercase().replace(' ', "-");
     let hex = id.0.simple().to_string();
     format!("agent/{slug}-{}", &hex[..8])
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("panic: {s}")
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("panic: {s}")
-    } else {
-        "panic".into()
-    }
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1494,6 +1354,9 @@ mod tests {
         svc: AgentService,
         store: Store,
         bus: EventBus,
+        deltas: DeltaHub,
+        tasks: TaskScope,
+        repo_coord: RepoCoordinator,
         harness: FakeHarness,
         paths: Paths,
         repo: Repo,
@@ -1520,6 +1383,32 @@ mod tests {
 
         fn live(&self) -> broadcast::Receiver<Event> {
             self.bus.subscribe(None).unwrap().live
+        }
+
+        fn deltas(&self, id: AgentId) -> crate::events::DeltaRx {
+            self.deltas.subscribe(id)
+        }
+
+        fn svc_with(
+            &self,
+            harness: Arc<dyn Harness>,
+            limits: Option<LimitsMonitor>,
+            programs: Option<ProgramService>,
+            agent_env: Option<Arc<dyn AgentEnvSource>>,
+        ) -> AgentService {
+            AgentService::new(AgentServiceConfig {
+                store: self.store.clone(),
+                bus: self.bus.clone(),
+                deltas: self.deltas.clone(),
+                harness,
+                paths: self.paths.clone(),
+                quiet_after: NEVER_QUIET,
+                tasks: self.tasks.clone(),
+                repo_coord: self.repo_coord.clone(),
+                limits,
+                programs,
+                agent_env,
+            })
         }
     }
 
@@ -1558,27 +1447,37 @@ mod tests {
         git(&repo_dir, &["commit", "--allow-empty", "-m", "init"]);
         let store = Store::open_in_memory().await.unwrap();
         let bus = EventBus::new(1024);
+        let deltas = DeltaHub::new();
+        let tasks = TaskScope::new();
         let paths = Paths {
             home: tmp.path().join("home"),
         };
-        let svc = AgentService::new(
-            store.clone(),
-            bus.clone(),
-            Arc::new(harness.clone()),
-            paths.clone(),
-            quiet_after,
-        );
+        let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
         let clock = Arc::new(FixedClock::new(
             t("2026-11-28T15:04:05Z"),
             FixedOffset::west_opt(5 * 3600).unwrap(),
         ));
-        svc.set_limits(LimitsMonitor::new(
+        let limits = LimitsMonitor::new(
             store.clone(),
             bus.clone(),
             paths.home.clone(),
             Arc::new(ScriptedProbe::plenty()),
             clock.clone(),
-        ));
+            None,
+        );
+        let svc = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            deltas: deltas.clone(),
+            harness: Arc::new(harness.clone()),
+            paths: paths.clone(),
+            quiet_after,
+            tasks: tasks.clone(),
+            repo_coord: repo_coord.clone(),
+            limits: Some(limits),
+            programs: None,
+            agent_env: None,
+        });
         let repo = svc
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -1587,6 +1486,9 @@ mod tests {
             svc,
             store,
             bus,
+            deltas,
+            tasks,
+            repo_coord,
             harness,
             paths,
             repo,
@@ -1893,7 +1795,7 @@ mod tests {
         let mut rx = fx.live();
         fx.store
             .set_setting(
-                crate::intents::AGENT_DEFAULTS_KEY,
+                crate::store::AGENT_DEFAULTS_KEY,
                 &claude_defaults("opus", Effort::High),
             )
             .await
@@ -1902,7 +1804,7 @@ mod tests {
         until_turn_ends(&mut rx, agent.id).await;
         fx.store
             .set_setting(
-                crate::intents::AGENT_DEFAULTS_KEY,
+                crate::store::AGENT_DEFAULTS_KEY,
                 &claude_defaults("sonnet", Effort::Low),
             )
             .await
@@ -1932,7 +1834,7 @@ mod tests {
         let mut rx = fx.live();
         fx.store
             .set_setting(
-                crate::intents::AGENT_DEFAULTS_KEY,
+                crate::store::AGENT_DEFAULTS_KEY,
                 &claude_defaults("--dangerous flag", Effort::Low),
             )
             .await
@@ -1977,7 +1879,7 @@ mod tests {
         ] {
             fx.store
                 .set_setting(
-                    crate::intents::AGENT_DEFAULTS_KEY,
+                    crate::store::AGENT_DEFAULTS_KEY,
                     &claude_defaults(stored, Effort::Low),
                 )
                 .await
@@ -2656,6 +2558,7 @@ mod tests {
         .await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let mut rx = fx.live();
+        let mut drx = fx.deltas(agent.id);
 
         let user = fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
         assert_eq!(
@@ -2670,12 +2573,16 @@ mod tests {
             [
                 "User: hi",
                 "state Working",
-                "delta Hello",
-                "delta , world",
                 "Assistant: Hello, world",
                 "state Done",
             ]
         );
+        let mut deltas = Vec::new();
+        while let Ok(d) = drx.try_recv() {
+            assert_eq!(d.message_id, user.id);
+            deltas.push(d.text);
+        }
+        assert_eq!(deltas, ["Hello", ", world"]);
         assert!(matches!(&events[0], EventKind::MessageAppended(m) if *m == user));
         assert_eq!(
             fx.messages(agent.id).await,
@@ -2767,6 +2674,7 @@ mod tests {
         let fx = fixture(vec![vec![started("s1"), text("partial"), failed("boom")]]).await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let mut rx = fx.live();
+        let mut drx = fx.deltas(agent.id);
 
         fx.svc.send_message(agent.id, "go".into()).await.unwrap();
         let events = until_turn_ends(&mut rx, agent.id).await;
@@ -2775,12 +2683,12 @@ mod tests {
             [
                 "User: go",
                 "state Working",
-                "delta partial",
                 "Assistant: partial",
                 "Assistant: Agent process failed: boom",
                 "state Dead",
             ]
         );
+        assert_eq!(drx.try_recv().unwrap().text, "partial");
         let stored = fx.agent(agent.id).await;
         assert_eq!(stored.state, AgentState::Dead);
         assert_eq!(stored.harness_session_id.as_deref(), Some("s1"));
@@ -2860,7 +2768,6 @@ mod tests {
             [
                 "User: go",
                 "state Working",
-                "delta hi",
                 "Assistant: hi",
                 "Assistant: Agent process failed: claude exited with exit status: 3",
                 "state Dead",
@@ -2893,7 +2800,6 @@ mod tests {
             [
                 "User: two",
                 "state Working",
-                "delta back",
                 "Assistant: back",
                 "state Done"
             ]
@@ -2927,7 +2833,6 @@ mod tests {
                 "state Working",
                 "state Quiet",
                 "state Working",
-                "delta hello",
                 "state Quiet",
                 "state Working",
                 "Assistant: hello",
@@ -3054,10 +2959,8 @@ mod tests {
             [
                 "User: go",
                 "state Working",
-                "delta I'll check.",
                 "Assistant: I'll check.",
                 "Tool: Bash: ls",
-                "delta Done.",
                 "Assistant: Done.",
                 "state Done",
             ]
@@ -3087,6 +2990,7 @@ mod tests {
         .await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let mut rx = fx.live();
+        let mut drx = fx.deltas(agent.id);
 
         fx.svc.send_message(agent.id, "go".into()).await.unwrap();
         let events = until_turn_ends(&mut rx, agent.id).await;
@@ -3096,13 +3000,15 @@ mod tests {
             [
                 "User: go",
                 "state Working",
-                "delta One",
-                "delta  more.",
-                "delta Two.",
                 "Assistant: One more.\n\nTwo.",
                 "state Done",
             ]
         );
+        let mut deltas = Vec::new();
+        while let Ok(d) = drx.try_recv() {
+            deltas.push(d.text);
+        }
+        assert_eq!(deltas, ["One", " more.", "Two."]);
     }
 
     #[tokio::test]
@@ -3200,13 +3106,7 @@ mod tests {
     #[tokio::test]
     async fn panicking_turn_marks_agent_dead_and_frees_the_agent() {
         let fx = fixture(vec![]).await;
-        let svc = AgentService::new(
-            fx.store.clone(),
-            fx.bus.clone(),
-            Arc::new(PanickingHarness),
-            fx.paths.clone(),
-            NEVER_QUIET,
-        );
+        let svc = fx.svc_with(Arc::new(PanickingHarness), None, None, None);
         let agent = svc.create_agent(fx.repo.id).await.unwrap();
         let mut rx = fx.live();
 
@@ -3483,13 +3383,7 @@ mod tests {
             Arc::new(PanickingHarness),
         ];
         for harness in failing {
-            let svc = AgentService::new(
-                fx.store.clone(),
-                fx.bus.clone(),
-                harness,
-                fx.paths.clone(),
-                NEVER_QUIET,
-            );
+            let svc = fx.svc_with(harness, None, None, None);
             let mut rx = fx.live();
             svc.send_message(a, "go".into()).await.unwrap();
             assert!(svc.folder_busy(plain.id));
@@ -3738,14 +3632,12 @@ mod tests {
     #[tokio::test]
     async fn a_rate_limit_line_after_the_result_line_is_recorded() {
         let fx = fixture(vec![]).await;
-        let svc = AgentService::new(
-            fx.store.clone(),
-            fx.bus.clone(),
+        let svc = fx.svc_with(
             Arc::new(fake_claude(fx.tmp.path(), RATE_LIMIT_AFTER_RESULT)),
-            fx.paths.clone(),
-            NEVER_QUIET,
+            fx.svc.limits(),
+            None,
+            None,
         );
-        svc.set_limits(fx.svc.limits().unwrap());
         let agent = svc.create_agent(fx.repo.id).await.unwrap();
 
         svc.send_message(agent.id, "go".into()).await.unwrap();
@@ -3798,13 +3690,7 @@ mod tests {
             completed("s1", Some("Hi")),
         ]])
         .await;
-        let svc = AgentService::new(
-            fx.store.clone(),
-            fx.bus.clone(),
-            Arc::new(fx.harness.clone()),
-            fx.paths.clone(),
-            NEVER_QUIET,
-        );
+        let svc = fx.svc_with(Arc::new(fx.harness.clone()), None, None, None);
         assert!(svc.limits().is_none());
         let agent = svc.create_agent(fx.repo.id).await.unwrap();
 
@@ -3918,12 +3804,16 @@ mod tests {
         let fx = fixture(vec![a_turn()]).await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         source.fail(UNRESOLVED);
         let mut rx = fx.live();
 
-        let err = fx
-            .svc
+        let err = svc
             .send_message(agent.id, "hi".into())
             .await
             .unwrap_err();
@@ -3946,7 +3836,7 @@ mod tests {
             "the refused message is not kept"
         );
         assert!(fx.harness.requests().is_empty());
-        assert!(!fx.svc.turn_in_flight(agent.id));
+        assert!(!svc.turn_in_flight(agent.id));
         assert_eq!(fx.agent(agent.id).await.state, AgentState::Idle);
         assert!(
             matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
@@ -3954,7 +3844,7 @@ mod tests {
         );
 
         source.give(&[("GH_TOKEN", VALUE)]);
-        fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        svc.send_message(agent.id, "hi".into()).await.unwrap();
         until_turn_ends(&mut rx, agent.id).await;
         let reqs = fx.harness.requests();
         assert_eq!(reqs.len(), 1);
@@ -4021,11 +3911,15 @@ mod tests {
         )
         .await
         .unwrap();
-        fx.svc.set_programs(ProgramService::new(manager));
-        fx.svc.set_agent_env(Arc::new(CodexKeyFails::default()));
-        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            Some(ProgramService::new(manager)),
+            Some(Arc::new(CodexKeyFails::default())),
+        );
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
         let mut rx = fx.live();
-        fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        svc.send_message(agent.id, "hi".into()).await.unwrap();
         until_turn_ends(&mut rx, agent.id).await;
         assert!(fx.harness.requests()[0].env.is_empty());
     }
@@ -4039,12 +3933,17 @@ mod tests {
         assert!(fx.harness.requests()[0].env.is_empty());
 
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         source.give(&[("GH_TOKEN", VALUE)]);
-        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Done);
         // Nothing of the last turn's environment is kept for the next.
         source.give(&[("NPM_TOKEN", "npm-5ecret-other")]);
-        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Done);
 
         let reqs = fx.harness.requests();
         assert_eq!(given(&reqs[1].env), given_one("GH_TOKEN", VALUE));
@@ -4064,15 +3963,20 @@ mod tests {
         let a = fx.svc.create_agent(plain.id).await.unwrap();
         let b = fx.svc.create_agent(plain.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         let mut rx = fx.live();
 
-        fx.svc.send_message(a.id, "go".into()).await.unwrap();
+        svc.send_message(a.id, "go".into()).await.unwrap();
         assert_eq!(source.asked(), 1);
         // A message refused for its turn or its folder never asks.
-        let err = fx.svc.send_message(a.id, "again".into()).await.unwrap_err();
+        let err = svc.send_message(a.id, "again".into()).await.unwrap_err();
         assert!(matches!(err, ServiceError::TurnInProgress), "{err:?}");
-        let err = fx.svc.send_message(b.id, "go".into()).await.unwrap_err();
+        let err = svc.send_message(b.id, "go".into()).await.unwrap_err();
         assert!(matches!(err, ServiceError::FolderBusy), "{err:?}");
         assert_eq!(source.asked(), 1);
         until_turn_ends(&mut rx, a.id).await;
@@ -4080,7 +3984,7 @@ mod tests {
         // A message refused for its environment frees the agent and the
         // folder it claimed.
         source.fail(UNRESOLVED);
-        let err = fx.svc.send_message(b.id, "go".into()).await.unwrap_err();
+        let err = svc.send_message(b.id, "go".into()).await.unwrap_err();
         assert!(
             matches!(err, ServiceError::AgentEnvUnresolved(_)),
             "{err:?}"
@@ -4106,13 +4010,17 @@ mod tests {
         .await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         // The source is not asked: the environment was resolved already.
         source.fail(UNRESOLVED);
         let mut rx = fx.live();
 
-        let message = fx
-            .svc
+        let message = svc
             .send_message_with(agent.id, "brief".into(), env_of(&[("GH_TOKEN", VALUE)]))
             .await
             .unwrap();
@@ -4169,30 +4077,31 @@ mod tests {
         .await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         source.give(&[("GH_TOKEN", VALUE)]);
         let mut rx = fx.live();
+        let mut drx = fx.deltas(agent.id);
 
         let mut events = Vec::new();
         for prompt in ["one", "two", "three", "four", "five"] {
-            fx.svc.send_message(agent.id, prompt.into()).await.unwrap();
+            svc.send_message(agent.id, prompt.into()).await.unwrap();
             events.extend(until_turn_ends(&mut rx, agent.id).await);
         }
         for event in &events {
-            if matches!(
-                event,
-                EventKind::TurnDelta { .. } | EventKind::MessageAppended(_)
-            ) {
+            if matches!(event, EventKind::MessageAppended(_)) {
                 assert!(!describe(event).contains("5ecret"), "{event:?}");
             }
         }
-        let deltas: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                EventKind::TurnDelta { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
+        let mut deltas = Vec::new();
+        while let Ok(d) = drx.try_recv() {
+            assert!(!d.text.contains("5ecret"), "{d:?}");
+            deltas.push(d.text);
+        }
         assert_eq!(deltas, ["token ", "[GH_TOKEN]", "done", "half [GH_TOKEN]"]);
         let failure = |text: &str| (Role::Assistant, format!("{FAILURE_PREFIX}{text}"));
         let said = |role: Role, text: &str| (role, text.to_string());
@@ -4234,10 +4143,15 @@ mod tests {
         .await;
         let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         source.give(&[("GH_TOKEN", VALUE)]);
 
-        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Dead);
+        assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Dead);
         assert_eq!(
             fx.messages(agent.id).await[1..],
             [
@@ -4313,14 +4227,7 @@ mod tests {
             ),
         ];
         for (harness, kept) in harnesses {
-            let svc = AgentService::new(
-                fx.store.clone(),
-                fx.bus.clone(),
-                harness,
-                fx.paths.clone(),
-                NEVER_QUIET,
-            );
-            svc.set_agent_env(Arc::new(source.clone()));
+            let svc = fx.svc_with(harness, None, None, Some(Arc::new(source.clone())));
             let agent = svc.create_agent(fx.repo.id).await.unwrap();
             assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Dead);
             assert_eq!(
@@ -4369,17 +4276,20 @@ mod tests {
         )
         .await
         .unwrap();
-        fx.svc.set_programs(ProgramService::new(manager.clone()));
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            Some(ProgramService::new(manager.clone())),
+            Some(Arc::new(source.clone())),
+        );
         source.fail(UNRESOLVED);
-        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
         let (log, _capturing) = Log::capture();
 
         // The program's refusal warns first ...
         manager.set_enabled("claude-code", false).await.unwrap();
-        let err = fx
-            .svc
+        let err = svc
             .send_message(agent.id, "hi".into())
             .await
             .unwrap_err();
@@ -4389,8 +4299,7 @@ mod tests {
         );
         // ... and does not hide the environment's first warning after it.
         manager.set_enabled("claude-code", true).await.unwrap();
-        let err = fx
-            .svc
+        let err = svc
             .send_message(agent.id, "hi".into())
             .await
             .unwrap_err();
@@ -4415,7 +4324,12 @@ mod tests {
         let a = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let b = fx.svc.create_agent(fx.repo.id).await.unwrap();
         let source = SwitchedEnv::new();
-        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
         // A token pasted as a variable's name: the sentence names it, the
         // log never does.
         let pasted = "ghp_fake5ecret0000000000000000000000000000";
@@ -4427,7 +4341,7 @@ mod tests {
 
         // One flag for the service, not one for each agent.
         for id in [a.id, a.id, b.id] {
-            let err = fx.svc.send_message(id, "hi".into()).await.unwrap_err();
+            let err = svc.send_message(id, "hi".into()).await.unwrap_err();
             assert!(err.to_string().contains(pasted), "{err}");
             assert_eq!(err.logged(), CLASS);
         }
@@ -4438,12 +4352,12 @@ mod tests {
 
         // An environment resolves: the next refusal is a warning again.
         source.give(&[]);
-        assert_eq!(run_one_turn(&fx, &fx.svc, a.id).await, AgentState::Done);
+        assert_eq!(run_one_turn(&fx, &svc, a.id).await, AgentState::Done);
         source.fail(&format!(
             "the agent's environment could not be put together: {pasted} (the variable \
              {pasted}_POINTED is not set). See Settings, Secrets."
         ));
-        fx.svc.send_message(b.id, "hi".into()).await.unwrap_err();
+        svc.send_message(b.id, "hi".into()).await.unwrap_err();
         assert_eq!(refusals_warned(&log, b.id), 1);
 
         for line in log.lines("") {
@@ -4536,10 +4450,14 @@ mod tests {
         )
         .await
         .unwrap();
-        fx.svc.set_programs(ProgramService::new(manager));
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            Some(ProgramService::new(manager)),
+            None,
+        );
         for base in [None, Some("main")] {
-            let agent = fx
-                .svc
+            let agent = svc
                 .create_agent_with_program(fx.repo.id, base, Some(AgentProgram::ClaudeCode))
                 .await
                 .unwrap();
@@ -4561,8 +4479,7 @@ mod tests {
         }
         // A program this build cannot run is refused before anything is made.
         let before = fx.store.list_agents(true).await.unwrap().len();
-        let err = fx
-            .svc
+        let err = svc
             .create_agent_with_program(fx.repo.id, None, Some(AgentProgram::Codex))
             .await
             .unwrap_err();

@@ -4,11 +4,12 @@
 //! snapshot and its live receiver are taken atomically with respect to publishing:
 //! every event is in exactly one of the two.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use chrono::Utc;
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::{AgentId, MessageId};
 use tokio::sync::broadcast;
 
 /// Errors from [`EventBus::subscribe`].
@@ -49,6 +50,19 @@ pub struct EventBus {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// Non-owning handle to [`EventBus`] that breaks strong reference cycles
+/// in background subscribers (e.g. [`crate::programs::ProgramService`]).
+#[derive(Clone)]
+pub struct WeakEventBus {
+    inner: Weak<Mutex<Inner>>,
+}
+
+impl WeakEventBus {
+    pub fn upgrade(&self) -> Option<EventBus> {
+        self.inner.upgrade().map(|inner| EventBus { inner })
+    }
+}
+
 impl EventBus {
     /// Creates a bus retaining the last `capacity` events (minimum 1). The live
     /// broadcast channel has the same capacity.
@@ -62,6 +76,12 @@ impl EventBus {
                 ring: VecDeque::with_capacity(capacity),
                 tx,
             })),
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakEventBus {
+        WeakEventBus {
+            inner: Arc::downgrade(&self.inner),
         }
     }
 
@@ -128,6 +148,113 @@ impl EventBus {
     /// Sequence number of the latest published event, or 0 if none.
     pub fn latest_seq(&self) -> u64 {
         self.lock().last_seq
+    }
+}
+
+/// Per-agent `TurnDelta` ring capacity.
+pub const DELTA_CAPACITY: usize = 512;
+
+/// A streamed token delta for one agent turn, isolated from the control-plane [`EventBus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDelta {
+    pub agent_id: AgentId,
+    pub message_id: MessageId,
+    pub text: String,
+}
+
+/// Per-agent broadcast hub for high-frequency `TurnDelta` streaming.
+///
+/// Isolates each agent's token stream so a burst on one agent never lags
+/// another agent's SSE stream or evicts control-plane events on [`EventBus`].
+#[derive(Clone, Default)]
+pub struct DeltaHub {
+    channels: Arc<Mutex<HashMap<AgentId, broadcast::Sender<TurnDelta>>>>,
+}
+
+/// Live receiver for one agent's [`TurnDelta`] stream; prunes its channel
+/// entry on drop when no receivers remain.
+pub struct DeltaRx {
+    hub: Weak<Mutex<HashMap<AgentId, broadcast::Sender<TurnDelta>>>>,
+    agent_id: AgentId,
+    rx: Option<broadcast::Receiver<TurnDelta>>,
+}
+
+impl DeltaRx {
+    pub async fn recv(&mut self) -> Result<TurnDelta, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<TurnDelta, broadcast::error::TryRecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.try_recv(),
+            None => Err(broadcast::error::TryRecvError::Closed),
+        }
+    }
+}
+
+impl Drop for DeltaRx {
+    fn drop(&mut self) {
+        drop(self.rx.take());
+        if let Some(channels) = self.hub.upgrade() {
+            let mut map = channels.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&self.agent_id)
+                .is_some_and(|tx| tx.receiver_count() == 0)
+            {
+                map.remove(&self.agent_id);
+            }
+        }
+    }
+}
+
+impl DeltaHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<AgentId, broadcast::Sender<TurnDelta>>> {
+        self.channels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Subscribes to live deltas for `agent_id`.
+    pub fn subscribe(&self, agent_id: AgentId) -> DeltaRx {
+        let mut map = self.lock();
+        let tx = map
+            .entry(agent_id)
+            .or_insert_with(|| broadcast::channel(DELTA_CAPACITY).0);
+        DeltaRx {
+            hub: Arc::downgrade(&self.channels),
+            agent_id,
+            rx: Some(tx.subscribe()),
+        }
+    }
+
+    /// Publishes a delta to any active subscribers of `agent_id`.
+    pub fn publish(&self, agent_id: AgentId, message_id: MessageId, text: String) {
+        let map = self.lock();
+        if let Some(tx) = map.get(&agent_id) {
+            let _ = tx.send(TurnDelta {
+                agent_id,
+                message_id,
+                text,
+            });
+        }
+    }
+
+    /// Removes `agent_id`'s channel entry if it has no remaining receivers.
+    pub fn prune(&self, agent_id: AgentId) {
+        let mut map = self.lock();
+        if map.get(&agent_id).is_some_and(|tx| tx.receiver_count() == 0) {
+            map.remove(&agent_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_count(&self) -> usize {
+        self.lock().len()
     }
 }
 

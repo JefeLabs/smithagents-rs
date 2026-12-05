@@ -16,19 +16,19 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
 use smithagents_plugin_host::{CommandFinder, CommandOverride, MiseInstaller, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::Harness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
     write_panic_line, IdleMonitor, LockError,
@@ -43,9 +43,11 @@ use smithagents_server::plugins::{
 use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
 use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::Scheduler;
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use smithagents_server::tls::{
     self, make_server_config, TlsLimits, TlsListener, HANDSHAKE_LIMIT, HEAD_LIMIT, MAX_PER_ADDRESS,
     MAX_TLS_CONNECTIONS,
@@ -324,7 +326,11 @@ async fn run(
         None => (None, None),
     };
 
+    let tasks = TaskScope::new();
     let bus = EventBus::new(EVENT_BUFFER);
+    let deltas = DeltaHub::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
     if let Some(line) = guard_notice(no_lookup.as_deref()) {
         tracing::info!("{line}");
@@ -338,16 +344,11 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    // Connected to the program status once the plugins have started, below.
-    let programs = Programs::new();
-    let harness: Arc<dyn Harness> = Arc::new(programs.clone());
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        harness.clone(),
-        paths.clone(),
-        QUIET_AFTER,
-    );
+    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
+    let program_service = ProgramService::new(plugins.clone());
+    let program_handle = program_service.start(bus.clone(), tasks.child_token());
+    let programs = Programs::new(program_service.clone(), tasks.clone());
+    let harness: Arc<dyn Harness> = Arc::new(programs);
     // Connected before anything can run a turn: a turn reads the monitor
     // once, at its start, and one started earlier would record nothing.
     let limits = LimitsMonitor::new(
@@ -356,30 +357,36 @@ async fn run(
         paths.home.clone(),
         Arc::new(SysinfoProbe::new()),
         Arc::new(SystemClock),
+        Some(kicker.clone()),
     );
-    service.set_limits(limits.clone());
     // The gate answers from the last sample and never waits for one, and
     // before the first a memory or disk floor holds nothing: while a limit is
     // on, the scheduler's first pass is judged on this one (a disk read is
     // given up on after its timeout, so it ends). With every limit off none
     // is waited for; the sampler takes the first at once.
     limits.sample_at_start().await;
-    // Connected before anything can start an agent or a polish pass, as the
-    // limits monitor is: every turn, start and pass asks it for the agent's
-    // environment, and the scheduler's first pass may start a queued intent.
-    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
-    service.set_agent_env(Arc::new(secrets.clone()));
-    let program_service = ProgramService::new(plugins.clone());
-    programs.connect(program_service.clone());
-    service.set_programs(program_service.clone());
-    program_service.start(bus.clone());
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: harness.clone(),
+        paths: paths.clone(),
+        quiet_after: QUIET_AFTER,
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: Some(limits.clone()),
+        programs: Some(program_service.clone()),
+        agent_env: Some(Arc::new(secrets.clone())),
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
         harness,
-        service.clone(),
-        paths.clone(),
-    )
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    })
     .with_polish_model(polish_model_from(
         std::env::var("SMITHAGENTS_POLISH_MODEL").ok(),
     ));
@@ -389,17 +396,23 @@ async fn run(
     tracing::info!(count = recovered, "recovered intents left polishing");
     // Runs a first pass at once, so queued intents whose dependencies
     // resolved while the daemon was down start now.
-    let scheduler = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
-    // From here a sample wakes the queue while a limit holds intents.
-    limits.set_kicker(scheduler.kicker());
+    let scheduler = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
+        service.clone(),
+        store.clone(),
+        bus.clone(),
+    );
     let sampler = limits.spawn_sampler();
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths.clone(),
+        tasks.clone(),
     );
     // Uploads and worktrees of submissions a previous daemon did not finish.
     // Only one daemon runs per home, and none is served yet.
@@ -409,9 +422,13 @@ async fn run(
         intents,
         feedback,
         bus,
-        store,
+        deltas,
+        store: store.clone(),
         plugins: plugins.clone(),
         secrets,
+        limits: Some(limits.clone()),
+        programs: Some(program_service),
+        tasks: tasks.clone(),
         token: Arc::from(token.as_str()),
         instance_id: Arc::from(instance_id.as_str()),
         ws_clients: Arc::clone(&ws_clients),
@@ -447,6 +464,8 @@ async fn run(
     // An approved action run is carried out whether a client waits or not.
     let running_actions = plugins.clone();
     let installs = plugins.clone();
+    let active_tasks = tasks.clone();
+    let scheduler_passing = scheduler.busy_flag();
     let idle = opts.idle_exit.then(|| {
         IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
             service.running_agent_count()
@@ -454,6 +473,8 @@ async fn run(
                 + limits.waiting()
                 + running_actions.busy_runs()
                 + usize::from(installs.installing())
+                + usize::from(scheduler_passing.load(Ordering::Acquire))
+                + active_tasks.active_count()
         })
     });
     // With `--no-idle-exit` only a signal stops the daemon.
@@ -471,12 +492,16 @@ async fn run(
     };
     let https = https.map(|(listener, _)| listener);
     let served = serve(listener, https, state, stop).await;
+    // Cancel active turns, polish jobs, and detached service calls, then wait up to SHUTDOWN_GRACE.
+    tasks.shutdown(SHUTDOWN_GRACE).await;
+    program_handle.shutdown().await;
     // No sample wakes the scheduler once it has stopped; a sample in
     // progress is cut short, a disk read that hangs left to its thread.
     sampler.shutdown().await;
     // Let a pass in progress finish before the runtime goes away.
     scheduler.shutdown().await;
     plugins.shutdown().await;
+    store.close().await;
     remove_lockfile(paths);
     Ok(served?)
 }
@@ -595,17 +620,27 @@ async fn start_plugins(
         mise,
         ..ManagerConfig::default()
     };
-    let secrets = SecretsService::new(paths, &plugins, cfg.commands.clone(), bus.clone());
+    let finder = cfg.commands.clone();
+    let bus_for_secrets = bus.clone();
+    let paths_for_secrets = paths.clone();
     tracing::info!(count = plugins.len(), "plugins found");
-    let manager = PluginManager::start(
+    let (manager, secrets) = PluginManager::start_with_secrets(
         store.clone(),
         bus.clone(),
-        Arc::new(secrets.clone()),
         plugins,
         cfg,
+        |view, plugins| {
+            let svc = SecretsService::new(
+                &paths_for_secrets,
+                plugins,
+                finder,
+                bus_for_secrets,
+                Some(view),
+            );
+            (Arc::new(svc.clone()), svc)
+        },
     )
     .await?;
-    secrets.connect(manager.view());
     Ok((manager, secrets))
 }
 

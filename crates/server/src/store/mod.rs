@@ -25,6 +25,7 @@ pub use action_runs::{PlanToSend, RunRecord};
 pub use feedback::Submission;
 pub use limits::{RunKind, RunUsageRow};
 pub use plugins::{Applied, ItemsQuery, PluginConfig, SyncState};
+pub(crate) use settings::AGENT_DEFAULTS_KEY;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -143,7 +144,10 @@ impl Store {
     /// restricted, [`StoreError::Sqlx`] if opening the pool fails, or
     /// [`StoreError::Migrate`] if running migrations fails.
     pub async fn open(path: &Path) -> Result<Store, StoreError> {
-        restrict_db_files(path)?;
+        let path_before = path.to_path_buf();
+        tokio::task::spawn_blocking(move || restrict_db_files(&path_before))
+            .await
+            .map_err(std::io::Error::other)??;
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -156,8 +160,16 @@ impl Store {
             .await?;
         let store = Self::migrated(pool).await?;
         // The -wal and -shm files exist now; tighten any left by an older build.
-        restrict_db_files(path)?;
+        let path_after = path.to_path_buf();
+        tokio::task::spawn_blocking(move || restrict_db_files(&path_after))
+            .await
+            .map_err(std::io::Error::other)??;
         Ok(store)
+    }
+
+    /// Closes the SQLite pool cleanly.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Opens a private in-memory database (single connection, so it is not shared).

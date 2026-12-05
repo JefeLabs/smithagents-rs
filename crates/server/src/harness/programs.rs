@@ -5,8 +5,6 @@
 //! supported) fails the request with [`HarnessError::ProgramUnavailable`]
 //! before anything starts; its sentence is the program state's own.
 
-use std::sync::{Arc, OnceLock};
-
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use smithagents_core::agent::{is_model_name, AgentProgram};
@@ -16,34 +14,24 @@ use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use crate::programs::{ProgramRun, ProgramService, Unusable};
+use crate::tasks::TaskScope;
 
 /// The daemon's harness: each request to the adapter of its `program`, which
 /// runs the file `runnable` names.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Programs {
-    /// Set once, after the plugins start ([`Programs::connect`]).
-    service: Arc<OnceLock<ProgramService>>,
+    service: ProgramService,
+    tasks: TaskScope,
 }
 
 impl Programs {
-    /// A harness that is not yet given the program status: every run answers
-    /// that this daemon cannot run its program yet.
-    pub fn new() -> Programs {
-        Programs::default()
-    }
-
-    /// Gives the harness the program status; the first call wins.
-    pub fn connect(&self, service: ProgramService) {
-        let _ = self.service.set(service);
+    pub fn new(service: ProgramService, tasks: TaskScope) -> Programs {
+        Programs { service, tasks }
     }
 
     /// What a run of `program` runs, or why it does not.
     async fn runnable(&self, program: AgentProgram) -> Result<ProgramRun, Unusable> {
-        match self.service.get() {
-            Some(service) => service.runnable(program).await,
-            // A run before the connection: this daemon cannot run it (yet).
-            None => Err(Unusable::Unsupported { program }),
-        }
+        self.service.runnable(program).await
     }
 }
 
@@ -110,10 +98,10 @@ impl Harness for Programs {
         // the program is checked again in the background.
         if let Err(HarnessError::Spawn(e)) = &started {
             if e.kind() == std::io::ErrorKind::NotFound {
-                if let Some(service) = self.service.get() {
-                    let (service, program, file) = (service.clone(), run.program, run.file.clone());
-                    tokio::spawn(async move { service.found_nothing(program, &file).await });
-                }
+                let (service, program, file) =
+                    (self.service.clone(), run.program, run.file.clone());
+                self.tasks
+                    .spawn(async move { service.found_nothing(program, &file).await });
             }
         }
         started

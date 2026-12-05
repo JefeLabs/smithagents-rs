@@ -213,12 +213,6 @@ impl Fx {
             plugins
         };
         let bus = EventBus::new(4096);
-        let svc = SecretsService::new(
-            &Paths { home: home.clone() },
-            &plugins(),
-            vault.finder(),
-            bus.clone(),
-        );
         let store = Store::open_in_memory().await.unwrap();
         let pair_plug = setup.pair.then_some("pair-plug");
         for consumer in [setup.consumer, "other-plug"].into_iter().chain(pair_plug) {
@@ -233,21 +227,39 @@ impl Fx {
                 .await
                 .unwrap();
         }
-        let m = PluginManager::start(
-            store,
-            bus.clone(),
-            Arc::new(svc.clone()),
-            plugins(),
-            ManagerConfig {
-                commands: vault.finder(),
-                ..ManagerConfig::default()
-            },
-        )
-        .await
-        .unwrap();
-        if setup.connect {
-            svc.connect(m.view());
-        }
+        let cfg = ManagerConfig {
+            commands: vault.finder(),
+            ..ManagerConfig::default()
+        };
+        let (m, svc) = if setup.connect {
+            let paths = Paths { home: home.clone() };
+            let finder = vault.finder();
+            let bus_for_secrets = bus.clone();
+            PluginManager::start_with_secrets(
+                store,
+                bus.clone(),
+                plugins(),
+                cfg,
+                |view, loaded| {
+                    let svc = SecretsService::new(&paths, loaded, finder, bus_for_secrets, Some(view));
+                    (Arc::new(svc.clone()), svc)
+                },
+            )
+            .await
+            .unwrap()
+        } else {
+            let svc = SecretsService::new(
+                &Paths { home: home.clone() },
+                &plugins(),
+                vault.finder(),
+                bus.clone(),
+                None,
+            );
+            let m = PluginManager::start(store, bus.clone(), Arc::new(svc.clone()), plugins(), cfg)
+                .await
+                .unwrap();
+            (m, svc)
+        };
         let fx = Fx {
             dir,
             home,
@@ -974,39 +986,20 @@ async fn a_provider_turned_off_while_its_own_secret_resolves_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_provider_asked_before_the_manager_is_connected_waits_for_it() {
-    let fx = Fx::start(
-        &format!("{CONFIG}{JIRA}"),
-        Setup {
-            connect: false,
-            ..Setup::default()
-        },
-    )
-    .await;
+async fn a_provider_secret_resolves_immediately_at_startup_without_waiting() {
+    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
     fx.vault.set("value", "vault-5ecret\n");
-    assert_eq!(
-        fx.svc.overview().await.providers,
-        [vault_info(false, Some(TURNED_OFF))]
-    );
-    let mut asked = Box::pin(value(&fx, "jira-plug", "token"));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut asked)
-            .await
-            .is_err(),
-        "a resolution before connect waits"
-    );
-    assert!(fx.vault.calls().is_empty());
-    fx.svc.connect(fx.m.view());
-    assert_eq!(asked.await.as_deref(), Some("vault-5ecret"));
+    let began = tokio::time::Instant::now();
+    assert_eq!(value(&fx, "jira-plug", "token").await.as_deref(), Some("vault-5ecret"));
+    assert!(began.elapsed() < Duration::from_secs(2), "startup waited");
     assert_eq!(fx.vault.calls().len(), 1);
     assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);
 }
 
-// A service whose `connect` never comes (a daemon that failed between
-// starting the manager and connecting) does not wait for ever: after 10 s
-// on tokio's clock, which this test moves, the provider is turned off.
+// A service created with no manager view (`None`) reports providers as
+// turned off immediately without any 10-second `CONNECT_WAIT` stall.
 #[tokio::test(start_paused = true)]
-async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
+async fn a_provider_without_a_view_is_turned_off_immediately() {
     logs();
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
@@ -1018,6 +1011,7 @@ async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
         &[vault_plugin(), consumer("jira-plug", &jira)],
         vault.finder(),
         EventBus::new(64),
+        None,
     );
     let file = home.join("secrets.toml");
     fs::write(&file, format!("{CONFIG}{JIRA}")).unwrap();
@@ -1034,7 +1028,7 @@ async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
         (st.state, st.message.as_deref()),
         (Unavailable, Some(TURNED_OFF))
     );
-    assert!(began.elapsed() >= Duration::from_secs(10), "it waited");
+    assert!(began.elapsed() < Duration::from_millis(100), "it waited");
     assert!(vault.calls().is_empty());
 }
 

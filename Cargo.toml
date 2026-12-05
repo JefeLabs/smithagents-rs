@@ -65,6 +65,7 @@ tar = { version = "0.4.46", default-features = false }
 async-trait = "0.1.92"
 futures = "0.3.34"
 tokio-stream = "0.1.19"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 tower = "0.5.3"
 hmac = "0.12.1"

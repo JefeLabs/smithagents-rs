@@ -233,27 +233,62 @@ pub struct StagedFile {
 #[derive(Debug)]
 pub struct StagingDir {
     path: PathBuf,
+    removed: bool,
 }
 
 impl StagingDir {
     /// Creates a new one directly under `root` (made owner-only; a symbolic
     /// link or another user's directory is refused).
-    fn create(root: &Path, id: SubmissionId) -> io::Result<StagingDir> {
-        let dir = StagingDir::scratch(root, id)?;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir.upload_dir())?;
-        Ok(dir)
+    async fn create(root: &Path, id: SubmissionId) -> io::Result<StagingDir> {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let dir = Self::scratch_sync(&root, id)?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.upload_dir())?;
+            Ok(dir)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// An empty one, for files the daemon writes itself (an issue's or a
     /// pull request's body), named after `id` (a submission's, an idea
     /// intent's); made as [`StagingDir::create`] makes one.
-    pub(crate) fn scratch(root: &Path, id: impl std::fmt::Display) -> io::Result<StagingDir> {
+    pub(crate) async fn scratch(
+        root: &Path,
+        id: impl std::fmt::Display,
+    ) -> io::Result<StagingDir> {
+        let root = root.to_path_buf();
+        let name = format!("{id}-{}", uuid::Uuid::new_v4().simple());
+        tokio::task::spawn_blocking(move || {
+            ensure_private_real_dir(&root)?;
+            let path = root.join(name);
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(StagingDir {
+                path,
+                removed: false,
+            })
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    fn scratch_sync(root: &Path, id: impl std::fmt::Display) -> io::Result<StagingDir> {
         ensure_private_real_dir(root)?;
         let path = root.join(format!("{id}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(StagingDir { path })
+        Ok(StagingDir {
+            path,
+            removed: false,
+        })
+    }
+
+    /// Explicitly removes the staging directory asynchronously.
+    pub async fn remove(mut self) {
+        self.removed = true;
+        let path = std::mem::take(&mut self.path);
+        remove_staging_dir(&path).await;
     }
 
     /// The scratch directory itself.
@@ -266,13 +301,34 @@ impl StagingDir {
     }
 }
 
+async fn remove_staging_dir(path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    match tokio::fs::remove_dir_all(path).await {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            tracing::warn!("could not remove a feedback upload directory: {e}");
+        }
+        _ => {}
+    }
+}
+
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        match std::fs::remove_dir_all(&self.path) {
+        if self.removed || self.path.as_os_str().is_empty() {
+            return;
+        }
+        let path = std::mem::take(&mut self.path);
+        let cleanup = move || match std::fs::remove_dir_all(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 tracing::warn!("could not remove a feedback upload directory: {e}");
             }
             _ => {}
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -333,8 +389,9 @@ pub async fn stage(
         .map_err(|_| invalid("the request part is not a valid feedback request"))?;
     let title = check_request(&request, limits)?;
 
-    let dir =
-        StagingDir::create(root, request.submission_id).map_err(FeedbackError::io(STORE_UPLOAD))?;
+    let dir = StagingDir::create(root, request.submission_id)
+        .await
+        .map_err(FeedbackError::io(STORE_UPLOAD))?;
     let upload = dir.upload_dir();
     let mut expected = expected_parts(&request);
     let mut files = Vec::with_capacity(expected.len());
@@ -719,9 +776,19 @@ mod tests {
         assert_ne!(a.dir.path(), b.dir.path());
         let (a_dir, b_dir) = (a.dir.path().to_path_buf(), b.dir.path().to_path_buf());
         drop(a);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while a_dir.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert!(!a_dir.exists());
         assert!(b_dir.exists());
         drop(b);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_dir(&root).unwrap().count() > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
@@ -744,6 +811,12 @@ mod tests {
             "{:?}",
             failed.err()
         );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_dir(&root).unwrap().count() > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 }

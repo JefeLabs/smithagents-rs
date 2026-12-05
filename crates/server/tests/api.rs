@@ -17,19 +17,21 @@ use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::HarnessEvent;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -106,6 +108,8 @@ struct Setup {
     /// its own with no program found. Without it the router is built as a
     /// test builds one by hand, with none.
     programs: bool,
+    /// Optional custom agent env source in place of [`SwitchedEnv`].
+    agent_env: Option<Arc<dyn AgentEnvSource>>,
 }
 
 async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
@@ -122,17 +126,14 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         Store::open_in_memory().await.unwrap()
     };
     let bus = EventBus::new(bus_capacity);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: tmp.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (kicker, sched_rx) = Scheduler::channel();
     let probe = ScriptedProbe::default();
     let clock = Arc::new(FixedClock::new(
         "2026-11-28T15:04:05Z".parse().unwrap(),
@@ -144,13 +145,11 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         paths.home.clone(),
         Arc::new(probe.clone()),
         clock.clone(),
+        Some(kicker.clone()),
     );
-    if !setup.no_limits {
-        service.set_limits(limits.clone());
-    }
     let program_bin = tmp.path().join("program-bin");
     std::fs::create_dir_all(&program_bin).unwrap();
-    let program_plugins = if setup.programs {
+    let (program_plugins, programs) = if setup.programs {
         let manager = PluginManager::start(
             store.clone(),
             bus.clone(),
@@ -163,21 +162,44 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         )
         .await
         .unwrap();
-        service.set_programs(ProgramService::new(manager.clone()));
-        Some(manager)
+        let svc = ProgramService::new(manager.clone());
+        (Some(manager), Some(svc))
     } else {
-        None
+        (None, None)
     };
     let env = SwitchedEnv::new();
-    service.set_agent_env(Arc::new(env.clone()));
-    let intents = IntentService::new(
+    let agent_env: Arc<dyn AgentEnvSource> = setup
+        .agent_env
+        .unwrap_or_else(|| Arc::new(env.clone()));
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: (!setup.no_limits).then(|| limits.clone()),
+        programs: programs.clone(),
+        agent_env: Some(agent_env),
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness.clone()),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: Some(kicker),
+        tasks: tasks.clone(),
+    });
+    let sched = Scheduler::spawn(
+        sched_rx,
+        intents.clone(),
+        service.clone(),
         store.clone(),
         bus.clone(),
-        Arc::new(harness.clone()),
-        service.clone(),
-        paths.clone(),
     );
-    let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
@@ -187,22 +209,28 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     )
     .await
     .unwrap();
-    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths,
+        tasks.clone(),
     );
     let state = AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: (!setup.no_limits).then(|| limits.clone()),
+        programs,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from(INSTANCE_ID),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -284,7 +312,11 @@ impl Fx {
     }
 }
 
-async fn raw(state: &AppState, req: Request<Body>) -> (StatusCode, Value) {
+async fn raw(state: &AppState, mut req: Request<Body>) -> (StatusCode, Value) {
+    if !req.headers().contains_key(header::HOST) {
+        req.headers_mut()
+            .insert(header::HOST, header::HeaderValue::from_static("127.0.0.1"));
+    }
     let resp = router(state.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -893,9 +925,6 @@ async fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_pub
     let published: Vec<String> = backlog
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::TurnDelta { agent_id, text, .. } if *agent_id == agent.id => {
-                Some(text.clone())
-            }
             EventKind::MessageAppended(m) if m.agent_id == agent.id => Some(m.text.clone()),
             _ => None,
         })
@@ -905,9 +934,14 @@ async fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_pub
         [
             "hi",
             "token [secret], other [OTHER]",
-            "token [secret], other [OTHER]",
             "Bash: echo [secret]",
         ]
+    );
+    assert!(
+        !backlog
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnDelta { .. })),
+        "TurnDelta must not be published on the event bus"
     );
     let all = serde_json::to_string(&backlog).unwrap();
     for held in ["5ecret", "ab12cd34ef", "TOKEN_"] {
@@ -1027,9 +1061,16 @@ impl AgentEnvSource for PanickingEnv {
 #[tokio::test]
 async fn a_service_task_that_panics_is_logged_without_its_message() {
     let logs = logs();
-    let fx = fixture(FakeHarness::scripted(vec![]), 1024).await;
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            agent_env: Some(Arc::new(PanickingEnv)),
+            ..Setup::default()
+        },
+    )
+    .await;
     let agent = fx.create_agent(&fx.add_repo().await).await;
-    fx.state.service.set_agent_env(Arc::new(PanickingEnv));
 
     let (status, body) = fx
         .call(
@@ -2747,6 +2788,7 @@ async fn cors_preflight_needs_no_token() {
     let req = Request::builder()
         .method(Method::OPTIONS)
         .uri("/v1/agents")
+        .header(header::HOST, "127.0.0.1")
         .header(header::ORIGIN, "http://localhost:5173")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
         .header(
@@ -2760,7 +2802,10 @@ async fn cors_preflight_needs_no_token() {
     assert!(resp.status().is_success(), "{}", resp.status());
     let h = resp.headers();
     assert!(!h.contains_key("access-control-allow-private-network"));
-    assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(
+        h[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "http://localhost:5173"
+    );
     let allow_headers = h[header::ACCESS_CONTROL_ALLOW_HEADERS]
         .to_str()
         .unwrap()
@@ -2779,22 +2824,30 @@ async fn cors_headers_on_401_and_on_success() {
     let fx = default_fx().await;
     let req = Request::builder()
         .uri("/v1/health")
+        .header(header::HOST, "127.0.0.1")
         .header(header::ORIGIN, "http://localhost:5173")
         .body(Body::empty())
         .unwrap();
     let resp = router(fx.state.clone()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(
+        resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "http://localhost:5173"
+    );
 
     let req = Request::builder()
         .uri("/v1/health")
+        .header(header::HOST, "127.0.0.1")
         .header(header::ORIGIN, "http://localhost:5173")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();
     let resp = router(fx.state.clone()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(
+        resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "http://localhost:5173"
+    );
 }
 
 #[tokio::test]
@@ -2834,6 +2887,7 @@ async fn post_chat(fx: &Fx, id: AgentId, body: Value) -> axum::response::Respons
     let req = Request::builder()
         .method(Method::POST)
         .uri(format!("/v1/agents/{id}/chat"))
+        .header(header::HOST, "127.0.0.1")
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))

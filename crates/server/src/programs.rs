@@ -20,8 +20,10 @@ use smithagents_core::secrets::SignInRules;
 use smithagents_plugin_host::{CommandState, OverrideTo};
 use smithagents_plugin_protocol::CommandDecl;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use crate::events::EventBus;
+use crate::events::{EventBus, WeakEventBus};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
 
 /// An answer of a check is used for a program that is usable only while it is
@@ -216,9 +218,45 @@ pub struct ProgramService {
     warned: Arc<Mutex<HashSet<AgentProgram>>>,
     /// What the last check of git found: `unchecked` until one ends.
     git: Arc<Mutex<GitStatus>>,
-    /// The bus and the status last published, `checked_at` set aside; none
-    /// before [`ProgramService::start`].
-    published: Arc<Mutex<Option<(EventBus, ProgramsStatus)>>>,
+    /// The bus (weak, to avoid an Arc/broadcast cycle) and the status last
+    /// published, `checked_at` set aside; none before [`ProgramService::start`].
+    published: Arc<Mutex<Option<(WeakEventBus, ProgramsStatus)>>>,
+}
+
+/// Owns the background tasks spawned by [`ProgramService::start`].
+pub struct ProgramServiceHandle {
+    cancel: CancellationToken,
+    follower: Option<JoinHandle<()>>,
+    startup_check: Option<JoinHandle<()>>,
+}
+
+impl ProgramServiceHandle {
+    /// Cancels both background tasks and waits for them to exit cleanly.
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        for task in [self.follower.take(), self.startup_check.take()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(e) = task.await {
+                if e.is_panic() {
+                    tracing::error!("program service background task panicked");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProgramServiceHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.follower.take() {
+            task.abort();
+        }
+        if let Some(task) = self.startup_check.take() {
+            task.abort();
+        }
+    }
 }
 
 /// `status` with every `checked_at` set aside: what a change is judged on.
@@ -273,7 +311,7 @@ impl ProgramService {
     /// when the status changes, follows its providers' `plugin_updated`, and
     /// checks once, in the background, each program this build can run. git
     /// is not checked here. Never waits.
-    pub fn start(&self, bus: EventBus) {
+    pub fn start(&self, bus: EventBus, cancel: CancellationToken) -> ProgramServiceHandle {
         // The baseline is derived before any check begins, so a daemon that
         // checks nothing changes nothing and publishes nothing.
         let mut live = bus
@@ -284,35 +322,50 @@ impl ProgramService {
             .published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((bus, without_times(self.current_status())));
+            Some((bus.downgrade(), without_times(self.current_status())));
         let follower = self.clone();
-        tokio::spawn(async move {
+        let follower_cancel = cancel.child_token();
+        let follower_task = tokio::spawn(async move {
             let Some(live) = live.as_mut() else { return };
             loop {
-                match live.recv().await {
-                    Ok(Event {
-                        kind: EventKind::PluginUpdated(plugin),
-                        ..
-                    }) => {
-                        if follower
-                            .providers
-                            .iter()
-                            .any(|(_, provider)| provider.plugin_id == plugin.id)
-                        {
-                            follower.publish_if_changed();
+                tokio::select! {
+                    () = follower_cancel.cancelled() => return,
+                    msg = live.recv() => match msg {
+                        Ok(Event {
+                            kind: EventKind::PluginUpdated(plugin),
+                            ..
+                        }) => {
+                            if follower
+                                .providers
+                                .iter()
+                                .any(|(_, provider)| provider.plugin_id == plugin.id)
+                            {
+                                follower.publish_if_changed();
+                            }
                         }
+                        Ok(_) => {}
+                        Err(RecvError::Lagged(_)) => follower.publish_if_changed(),
+                        Err(RecvError::Closed) => return,
                     }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => follower.publish_if_changed(),
-                    Err(RecvError::Closed) => return,
                 }
             }
         });
         let checker = self.clone();
-        tokio::spawn(async move {
-            checker.check_programs(true, false).await;
-            checker.publish_if_changed();
+        let check_cancel = cancel.child_token();
+        let startup_task = tokio::spawn(async move {
+            tokio::select! {
+                () = check_cancel.cancelled() => {}
+                () = async {
+                    checker.check_programs(true, false).await;
+                    checker.publish_if_changed();
+                } => {}
+            }
         });
+        ProgramServiceHandle {
+            cancel,
+            follower: Some(follower_task),
+            startup_check: Some(startup_task),
+        }
     }
 
     /// Derives the status from the held answers and publishes
@@ -324,7 +377,10 @@ impl ProgramService {
             .published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((bus, last)) = published.as_mut() else {
+        let Some((weak_bus, last)) = published.as_mut() else {
+            return;
+        };
+        let Some(bus) = weak_bus.upgrade() else {
             return;
         };
         let now = without_times(self.current_status());

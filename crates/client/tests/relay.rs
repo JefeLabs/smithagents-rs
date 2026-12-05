@@ -422,7 +422,10 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
     let mut first = sends_tcp(&relay, preflight.as_bytes()).await;
     let (status, headers, _) = read_response(&mut first).await;
     assert_eq!(status, 200, "{headers:?}");
-    for wanted in ["access-control-allow-origin: *", "connection: close"] {
+    for wanted in [
+        "access-control-allow-origin: smithagents://app",
+        "connection: close",
+    ] {
         assert!(headers.iter().any(|h| h == wanted), "{wanted}: {headers:?}");
     }
     assert!(
@@ -444,7 +447,7 @@ async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
     assert!(
         headers
             .iter()
-            .any(|h| h == "access-control-allow-origin: *"),
+            .any(|h| h == "access-control-allow-origin: smithagents://app"),
         "{headers:?}"
     );
     let health: serde_json::Value = serde_json::from_str(&body).unwrap();

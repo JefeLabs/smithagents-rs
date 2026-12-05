@@ -1,6 +1,11 @@
 //! Key-value settings persistence.
 
+use smithagents_core::intent::AgentDefaults;
+
 use super::{corrupt, Store, StoreError};
+
+/// Settings key of [`AgentDefaults`].
+pub(crate) const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
 
 impl Store {
     /// # Errors
@@ -37,6 +42,23 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Reads the stored [`AgentDefaults`], normalizing zero limits/queue_limit to off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] if reading or
+    /// deserializing fails.
+    pub async fn agent_defaults(&self) -> Result<AgentDefaults, StoreError> {
+        let stored: Option<AgentDefaults> = self.get_setting(AGENT_DEFAULTS_KEY).await?;
+        let stored = stored.unwrap_or_default();
+        Ok(AgentDefaults {
+            queue_limit: stored.queue_limit.filter(|&n| n > 0),
+            limits: stored.limits.without_zeros(),
+            program: stored.program,
+            programs: stored.programs,
+        })
     }
 }
 

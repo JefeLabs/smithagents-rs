@@ -106,7 +106,7 @@ pub(super) enum LeftBy {
 /// or run. A run that cannot be read or saved is logged and left as it is
 /// stored, holding its record: the next sweep comes to it again.
 pub(super) async fn end_unfinished(inner: &Inner, id: ActionRunId, left: LeftBy) {
-    let _one_change = inner.actions.transitions.lock().await;
+    let _one_change = inner.actions.transitions.lock(id).await;
     if left == LeftBy::NoTask && inner.actions.is_carried(id) {
         return;
     }
@@ -229,7 +229,7 @@ async fn expire_waiting(inner: &Inner) {
         if inner.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let _one_change = inner.actions.transitions.lock().await;
+        let _one_change = inner.actions.transitions.lock(id).await;
         let mut record = match inner.store.action_run(id).await {
             Ok(Some(record)) => record,
             Ok(None) => continue,

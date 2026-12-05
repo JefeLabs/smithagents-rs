@@ -23,19 +23,25 @@ use smithagents_core::limits::{
 };
 use smithagents_core::plugin::RecordRef;
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
-use smithagents_server::events::{EventBus, Subscription};
+use smithagents_server::events::{DeltaHub, EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
-use smithagents_server::intents::{CreateExtras, IntentError, IntentService, PolishRunner};
+use smithagents_server::intents::{
+    CreateExtras, IntentError, IntentService, IntentServiceConfig, PolishRunner,
+};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::polish::MAX_SEED_BYTES;
-use smithagents_server::service::AgentService;
+use smithagents_server::programs::ProgramServiceHandle;
+use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{RunKind, Store};
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use common::logs::logs;
 
@@ -161,6 +167,8 @@ struct Fx {
     tmp: TempDir,
     store: Store,
     bus: EventBus,
+    deltas: DeltaHub,
+    tasks: TaskScope,
     agents: AgentService,
     paths: Paths,
     svc: IntentService,
@@ -172,6 +180,7 @@ struct Fx {
     probe: ScriptedProbe,
     limits: LimitsMonitor,
     clock: Arc<FixedClock>,
+    _program_handle: Option<ProgramServiceHandle>,
 }
 
 /// Service whose polish runner only records starts (nothing polishes).
@@ -201,18 +210,14 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         Store::open_in_memory().await.unwrap()
     };
     let bus = EventBus::new(1024);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
     let paths = Paths {
         home: tmp.path().join("home"),
     };
     paths.ensure_dirs().unwrap();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let h = Arc::new(TestHarness::new());
-    let agents = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        h.clone(),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
     let probe = ScriptedProbe::starved();
     let clock = Arc::new(FixedClock::new(
         now(),
@@ -224,18 +229,33 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         paths.home.clone(),
         Arc::new(probe.clone()),
         clock.clone(),
+        None,
     );
-    agents.set_limits(limits.clone());
+    let agents = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: h.clone(),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord,
+        limits: Some(limits.clone()),
+        programs: None,
+        agent_env: None,
+    });
     limits.record_plan(&refusing_plan()).await.unwrap();
     limits.sample_now().await;
     let runner = Arc::new(Recorder::default());
-    let mut svc = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        h.clone(),
-        agents.clone(),
-        paths.clone(),
-    );
+    let mut svc = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: h.clone(),
+        agents: agents.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
     if !real_runner {
         svc = svc.with_polish_runner(runner.clone());
     }
@@ -243,6 +263,8 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         tmp,
         store,
         bus,
+        deltas,
+        tasks,
         agents,
         paths,
         svc,
@@ -251,6 +273,7 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         probe,
         limits,
         clock,
+        _program_handle: None,
     }
 }
 
@@ -405,13 +428,15 @@ impl Fx {
     /// A second service over the same store whose runner never polishes, for
     /// seeding other intents without consuming scripted results.
     fn seeder(&self) -> IntentService {
-        IntentService::new(
-            self.store.clone(),
-            self.bus.clone(),
-            self.h.clone(),
-            self.agents.clone(),
-            self.paths.clone(),
-        )
+        IntentService::new(IntentServiceConfig {
+            store: self.store.clone(),
+            bus: self.bus.clone(),
+            harness: self.h.clone(),
+            agents: self.agents.clone(),
+            paths: self.paths.clone(),
+            kicker: None,
+            tasks: self.tasks.clone(),
+        })
         .with_polish_runner(Arc::new(Recorder::default()))
     }
 
@@ -1239,13 +1264,15 @@ async fn slug_is_kept_once_sent() {
 async fn polish_model_is_passed_to_the_harness() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;
-    let svc = IntentService::new(
-        f.store.clone(),
-        f.bus.clone(),
-        f.h.clone(),
-        f.agents.clone(),
-        f.paths.clone(),
-    );
+    let svc = IntentService::new(IntentServiceConfig {
+        store: f.store.clone(),
+        bus: f.bus.clone(),
+        harness: f.h.clone(),
+        agents: f.agents.clone(),
+        paths: f.paths.clone(),
+        kicker: None,
+        tasks: f.tasks.clone(),
+    });
     // A clone taken before the model is set sees it too (shared state).
     let early = svc.clone();
     let _svc = svc.with_polish_model(Some("haiku".into()));
@@ -1270,13 +1297,15 @@ async fn polish_model_is_passed_to_the_harness() {
 async fn a_pass_runs_under_the_default_program_with_its_model_and_effort() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;
-    let svc = IntentService::new(
-        f.store.clone(),
-        f.bus.clone(),
-        f.h.clone(),
-        f.agents.clone(),
-        f.paths.clone(),
-    )
+    let svc = IntentService::new(IntentServiceConfig {
+        store: f.store.clone(),
+        bus: f.bus.clone(),
+        harness: f.h.clone(),
+        agents: f.agents.clone(),
+        paths: f.paths.clone(),
+        kicker: None,
+        tasks: f.tasks.clone(),
+    })
     .with_polish_model(Some("haiku".into()));
     // First: Claude Code with a model and an effort of its own; the polish
     // model wins.
@@ -4162,28 +4191,38 @@ mod agent_env {
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+        let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone(), None);
         let source = Arc::new(Counted {
             secrets: secrets.clone(),
             asked: AtomicUsize::new(0),
         });
         let h = Arc::new(EnvHarness::new());
-        let agents = AgentService::new(
-            store.clone(),
-            bus.clone(),
-            h.clone(),
-            paths.clone(),
-            Duration::from_secs(3600),
-        );
-        agents.set_agent_env(source.clone());
-        let intents = IntentService::new(
-            store.clone(),
-            bus.clone(),
-            h.clone(),
-            agents.clone(),
-            paths.clone(),
-        );
-        let sched = Scheduler::start(intents.clone(), agents.clone(), store.clone(), bus.clone());
+        let deltas = DeltaHub::new();
+        let tasks = TaskScope::new();
+        let (kicker, sched_rx) = Scheduler::channel();
+        let agents = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            deltas,
+            harness: h.clone(),
+            paths: paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks: tasks.clone(),
+            repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+            limits: None,
+            programs: None,
+            agent_env: Some(source.clone()),
+        });
+        let intents = IntentService::new(IntentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            harness: h.clone(),
+            agents: agents.clone(),
+            paths: paths.clone(),
+            kicker: Some(kicker),
+            tasks,
+        });
+        let sched = Scheduler::spawn(sched_rx, intents.clone(), agents.clone(), store.clone(), bus.clone());
         EnvFx {
             tmp,
             store,
@@ -4962,7 +5001,10 @@ mod program {
 
     /// Connects a program status to `f`'s agent service, over a stand-in
     /// `claude` (`--version` prints `2.1.332 (Claude Code)`).
-    async fn connect_programs(f: &Fx) -> PluginManager {
+    async fn connect_programs_with(
+        f: &mut Fx,
+        agent_env: Option<Arc<dyn AgentEnvSource>>,
+    ) -> PluginManager {
         let bin = f.tmp.path().join("program-bin");
         std::fs::create_dir(&bin).unwrap();
         let claude = bin.join("claude");
@@ -4985,9 +5027,35 @@ mod program {
         .await
         .unwrap();
         let service = ProgramService::new(plugins.clone());
-        f.agents.set_programs(service.clone());
-        service.start(f.bus.clone());
+        f._program_handle = Some(service.start(f.bus.clone(), CancellationToken::new()));
+        let agents = AgentService::new(AgentServiceConfig {
+            store: f.store.clone(),
+            bus: f.bus.clone(),
+            deltas: f.deltas.clone(),
+            harness: f.h.clone(),
+            paths: f.paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks: f.tasks.clone(),
+            repo_coord: RepoCoordinator::new(f.store.clone(), f.paths.clone()),
+            limits: Some(f.limits.clone()),
+            programs: Some(service),
+            agent_env,
+        });
+        f.svc = IntentService::new(IntentServiceConfig {
+            store: f.store.clone(),
+            bus: f.bus.clone(),
+            harness: f.h.clone(),
+            agents: agents.clone(),
+            paths: f.paths.clone(),
+            kicker: None,
+            tasks: f.tasks.clone(),
+        });
+        f.agents = agents;
         plugins
+    }
+
+    async fn connect_programs(f: &mut Fx) -> PluginManager {
+        connect_programs_with(f, None).await
     }
 
     /// A `Complete` intent of `repo` that names `program`.
@@ -5009,8 +5077,8 @@ mod program {
 
     #[tokio::test]
     async fn an_intent_naming_agy_is_refused_and_makes_nothing() {
-        let f = real_fx().await;
-        connect_programs(&f).await;
+        let mut f = real_fx().await;
+        connect_programs(&mut f).await;
         let repo = git_repo(&f).await;
         let x = naming(&f, &repo, Some(AgentProgram::Agy)).await;
 
@@ -5032,8 +5100,8 @@ mod program {
 
     #[tokio::test]
     async fn an_intent_starts_under_the_program_it_names() {
-        let f = real_fx().await;
-        connect_programs(&f).await;
+        let mut f = real_fx().await;
+        connect_programs(&mut f).await;
         // The default is another program, which this daemon cannot run.
         f.svc
             .put_agent_defaults(AgentDefaultsRequest {
@@ -5062,8 +5130,8 @@ mod program {
 
     #[tokio::test]
     async fn an_intent_naming_no_program_starts_under_the_default() {
-        let f = real_fx().await;
-        connect_programs(&f).await;
+        let mut f = real_fx().await;
+        connect_programs(&mut f).await;
         let repo = git_repo(&f).await;
         let x = naming(&f, &repo, None).await;
 
@@ -5081,8 +5149,7 @@ mod program {
     #[tokio::test]
     async fn the_plain_folder_check_comes_before_the_program_and_the_program_before_the_environment(
     ) {
-        let f = real_fx().await;
-        let plugins = connect_programs(&f).await;
+        let mut f = real_fx().await;
         // Both intents are polished before the environment stops resolving
         // (a pass needs it too).
         let folder = f.plain_repo("folder").await;
@@ -5092,7 +5159,7 @@ mod program {
         let repo = git_repo(&f).await;
         let x = naming(&f, &repo, None).await;
         let source = Arc::new(Unresolved(AtomicUsize::new(0)));
-        f.agents.set_agent_env(source.clone());
+        let plugins = connect_programs_with(&mut f, Some(source.clone())).await;
         plugins.set_enabled("claude-code", false).await.unwrap();
 
         // A plain folder that needs source control: that error first.

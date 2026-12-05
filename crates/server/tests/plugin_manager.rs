@@ -164,6 +164,7 @@ impl Env {
             &plugins,
             cfg.commands.clone(),
             self.bus.clone(),
+            None,
         );
         let m = self
             .start_cfg(plugins, Arc::new(service.clone()), cfg)

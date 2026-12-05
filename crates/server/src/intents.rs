@@ -62,7 +62,6 @@
 //! message, an agent the owner starts, a polish pass and a turn in flight
 //! are never held.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -90,6 +89,7 @@ use smithagents_core::intent::{
 use smithagents_core::limits::{Limits, TurnUsage};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
@@ -103,10 +103,9 @@ use crate::polish::{
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
 use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, AGENT_DEFAULTS_KEY};
+use crate::tasks::{DetachedError, TaskScope};
 
-/// Settings key of [`AgentDefaults`].
-pub(crate) const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
 /// Highest queue limit accepted (0 or none means no limit).
 const QUEUE_LIMIT_MAX: u32 = 64;
 /// Hex digits of the intent id appended to an intent branch name that is taken.
@@ -196,6 +195,9 @@ pub enum IntentError {
     Service(ServiceError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A detached intent operation panicked or was cancelled.
+    #[error("internal error")]
+    Panicked,
 }
 
 impl From<ServiceError> for IntentError {
@@ -230,6 +232,7 @@ impl IntentError {
             IntentError::ProgramUnavailable(_) => "program_unavailable",
             IntentError::Service(_) => "service_error",
             IntentError::Store(_) => "store_error",
+            IntentError::Panicked => "internal",
         }
     }
 
@@ -242,6 +245,7 @@ impl IntentError {
             IntentError::Service(inner) => inner.logged(),
             // Its sentence can name a file a flag gave: the class only.
             IntentError::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
+            IntentError::Panicked => Cow::Borrowed("service task failed"),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how.
             IntentError::NotFound
@@ -282,7 +286,7 @@ impl IntentError {
             | IntentError::NeedsSourceControl
             | IntentError::ProgramUnavailable(_) => S::CONFLICT,
             IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
-            IntentError::Store(_) => S::INTERNAL_SERVER_ERROR,
+            IntentError::Store(_) | IntentError::Panicked => S::INTERNAL_SERVER_ERROR,
         };
         (status, self.code())
     }
@@ -363,8 +367,9 @@ struct Inner {
     /// Model for polish runs; `None` leaves the CLI's default.
     polish_model: Mutex<Option<String>>,
     locks: Mutex<HashMap<IntentId, Arc<AsyncMutex<()>>>>,
-    /// Wakes the queue scheduler; `None` until one is connected.
-    scheduler: Mutex<Option<Kicker>>,
+    /// Wakes the queue scheduler, when connected.
+    scheduler: Option<Kicker>,
+    tasks: TaskScope,
     /// Held while deciding whether to start intents and starting them (by
     /// `send` and by each scheduler pass). Taken before any reservation.
     starts: AsyncMutex<()>,
@@ -380,6 +385,17 @@ struct Inner {
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     start_hook: Mutex<Option<StartHook>>,
+}
+
+/// Configuration for [`IntentService::new`].
+pub struct IntentServiceConfig {
+    pub store: Store,
+    pub bus: EventBus,
+    pub harness: Arc<dyn Harness>,
+    pub agents: AgentService,
+    pub paths: Paths,
+    pub kicker: Option<Kicker>,
+    pub tasks: TaskScope,
 }
 
 /// A test hook run with the intent's id at the beginning of every start.
@@ -402,24 +418,19 @@ pub struct IntentService {
 }
 
 impl IntentService {
-    pub fn new(
-        store: Store,
-        bus: EventBus,
-        harness: Arc<dyn Harness>,
-        agents: AgentService,
-        paths: Paths,
-    ) -> Self {
+    pub fn new(cfg: IntentServiceConfig) -> Self {
         IntentService {
             inner: Arc::new(Inner {
-                store,
-                bus,
-                harness,
-                agents,
-                paths,
+                store: cfg.store,
+                bus: cfg.bus,
+                harness: cfg.harness,
+                agents: cfg.agents,
+                paths: cfg.paths,
                 polish: Mutex::new(None),
                 polish_model: Mutex::new(None),
                 locks: Mutex::new(HashMap::new()),
-                scheduler: Mutex::new(None),
+                scheduler: cfg.kicker,
+                tasks: cfg.tasks,
                 starts: AsyncMutex::new(()),
                 dependencies: AsyncMutex::new(()),
                 agent_defaults: AsyncMutex::new(()),
@@ -427,6 +438,17 @@ impl IntentService {
                 start_hook: Mutex::new(None),
             }),
         }
+    }
+
+    async fn detached<T, F>(&self, op: F) -> Result<T, IntentError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, IntentError>> + Send + 'static,
+    {
+        self.inner.tasks.run_detached(op).await.map_err(|e| match e {
+            DetachedError::Service(e) => e,
+            DetachedError::Panicked | DetachedError::Cancelled => IntentError::Panicked,
+        })
     }
 
     /// Test hook: `hook` runs at the beginning of every start, before the
@@ -453,25 +475,8 @@ impl IntentService {
         }
     }
 
-    /// Connects the queue scheduler, which `send`, `resolve` and
-    /// `set_agent_defaults` then wake ([`crate::queue::Scheduler::start`]
-    /// does this). Holds only the kick channel, never the scheduler task.
-    pub fn set_scheduler(&self, kicker: Kicker) {
-        *self
-            .inner
-            .scheduler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(kicker);
-    }
-
     fn kick_scheduler(&self) {
-        let kicker = self
-            .inner
-            .scheduler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(kicker) = kicker {
+        if let Some(kicker) = self.inner.scheduler.as_ref() {
             kicker.kick();
         }
     }
@@ -556,7 +561,7 @@ impl IntentService {
         match runner {
             Some(runner) => runner.start(id, pass),
             None => {
-                tokio::spawn(self.clone().polish_job(id, pass));
+                self.inner.tasks.spawn(self.clone().polish_job(id, pass));
             }
         }
     }
@@ -607,7 +612,18 @@ impl IntentService {
         extras: CreateExtras,
     ) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.create_now(req, extras).await }).await
+        self.detached(async move { svc.create_now(req, extras).await })
+            .await
+    }
+
+    /// Runs [`Self::create_with`] inline when the caller already executes inside
+    /// a detached [`TaskScope`] task (avoiding a redundant spawn).
+    pub(crate) async fn create_inline(
+        &self,
+        req: CreateIntentRequest,
+        extras: CreateExtras,
+    ) -> Result<Intent, IntentError> {
+        self.create_now(req, extras).await
     }
 
     /// Body of [`Self::create_with`], run detached from the caller.
@@ -748,6 +764,12 @@ impl IntentService {
     }
 
     pub async fn update(&self, id: IntentId, patch: Patch) -> Result<Intent, IntentError> {
+        let svc = self.clone();
+        self.detached(async move { svc.update_now(id, patch).await })
+            .await
+    }
+
+    async fn update_now(&self, id: IntentId, patch: Patch) -> Result<Intent, IntentError> {
         let _reservation = self.reserve(id).await;
         let store = &self.inner.store;
         let mut intent = self.get(id).await?;
@@ -849,6 +871,16 @@ impl IntentService {
         id: IntentId,
         program: Option<AgentProgram>,
     ) -> Result<Intent, IntentError> {
+        let svc = self.clone();
+        self.detached(async move { svc.set_program_now(id, program).await })
+            .await
+    }
+
+    async fn set_program_now(
+        &self,
+        id: IntentId,
+        program: Option<AgentProgram>,
+    ) -> Result<Intent, IntentError> {
         let reservation = self.reserve(id).await;
         let mut intent = self.get(id).await?;
         match intent.state {
@@ -888,7 +920,8 @@ impl IntentService {
         action: ReviewAction,
     ) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.review_now(id, item_id, action).await }).await
+        self.detached(async move { svc.review_now(id, item_id, action).await })
+            .await
     }
 
     /// Body of [`Self::review`], run detached from the caller.
@@ -1033,7 +1066,8 @@ impl IntentService {
         answer: AnswerInput,
     ) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.answer_now(id, question_id, answer).await }).await
+        self.detached(async move { svc.answer_now(id, question_id, answer).await })
+            .await
     }
 
     /// Body of [`Self::answer`], run detached from the caller.
@@ -1083,7 +1117,8 @@ impl IntentService {
     /// Re-runs the pass recorded in `Phase::Failed`.
     pub async fn retry_polish(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.retry_polish_now(id).await }).await
+        self.detached(async move { svc.retry_polish_now(id).await })
+            .await
     }
 
     /// Body of [`Self::retry_polish`], run detached from the caller.
@@ -1135,7 +1170,7 @@ impl IntentService {
     /// `Complete`, with no start error.
     pub async fn send(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.send_now(id).await }).await
+        self.detached(async move { svc.send_now(id).await }).await
     }
 
     /// Body of [`Self::send`], run detached from the caller.
@@ -1264,24 +1299,27 @@ impl IntentService {
     /// agent's first message is returned `Queued` (a `Complete` one queued
     /// as `send` queues it), with no start error.
     pub async fn start(&self, id: IntentId) -> Result<Intent, IntentError> {
-        self.try_start(id).await.map_err(|failure| failure.error)
+        let svc = self.clone();
+        self.inner
+            .tasks
+            .run_detached(async move { svc.try_start(id).await })
+            .await
+            .map_err(|e| match e {
+                DetachedError::Service(failure) => failure.error,
+                DetachedError::Panicked | DetachedError::Cancelled => IntentError::Panicked,
+            })
     }
 
-    /// [`Self::start`], saying of a failure whether the start recorded it
-    /// as the intent's `last_start_error`, which it then logged itself: the
-    /// queue's scheduler logs the others.
+    /// Runs [`Self::start`] inline (for the queue's scheduler, which already
+    /// runs in its own task and catches panics per pass).
     pub(crate) async fn try_start(&self, id: IntentId) -> Result<Intent, StartFailure> {
-        let svc = self.clone();
-        detached(async move {
-            let _reservation = svc.reserve(id).await;
-            let intent = svc.get(id).await?;
-            match intent.state {
-                IntentState::Sent => Ok(intent),
-                IntentState::Complete | IntentState::Queued => svc.start_reserved(intent).await,
-                _ => Err(wrong_state_or_phase(&intent, "complete or queued").into()),
-            }
-        })
-        .await
+        let _reservation = self.reserve(id).await;
+        let intent = self.get(id).await?;
+        match intent.state {
+            IntentState::Sent => Ok(intent),
+            IntentState::Complete | IntentState::Queued => self.start_reserved(intent).await,
+            _ => Err(wrong_state_or_phase(&intent, "complete or queued").into()),
+        }
     }
 
     /// The start itself; the caller holds the intent's reservation and has
@@ -1409,7 +1447,7 @@ impl IntentService {
         // is refused.
         let program = match intent.program {
             Some(program) => program,
-            None => stored_agent_defaults(&self.inner.store).await?.program,
+            None => self.inner.store.agent_defaults().await?.program,
         };
         if let Some(programs) = self.inner.agents.programs() {
             if let Err(unusable) = programs.runnable(program).await {
@@ -1538,7 +1576,13 @@ impl IntentService {
             Err(ServiceError::TurnInProgress) => match live {
                 Ok(live) => {
                     tracing::warn!(agent_id = %id, "the agent of a failed start is busy; closing it when its turn ends");
-                    tokio::spawn(close_after_turn(self.inner.agents.clone(), id, live));
+                    let cancel = self.inner.tasks.child_token();
+                    self.inner.tasks.spawn(close_after_turn(
+                        self.inner.agents.clone(),
+                        id,
+                        live,
+                        cancel,
+                    ));
                 }
                 Err(e) => {
                     tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
@@ -1595,7 +1639,8 @@ impl IntentService {
     /// may let intents depending on it start.
     pub async fn resolve(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
-        detached(async move { svc.resolve_now(id).await }).await
+        self.detached(async move { svc.resolve_now(id).await })
+            .await
     }
 
     /// Body of [`Self::resolve`], run detached from the caller.
@@ -1615,13 +1660,13 @@ impl IntentService {
         Ok(intent)
     }
 
-    /// The stored agent defaults (see [`stored_agent_defaults`]), with a
+    /// The stored agent defaults (see [`Store::agent_defaults`]), with a
     /// stored model that is not a model name reported as absent: the app's
     /// whole-record save sends it back, which then writes it away instead of
     /// being refused with 400 `invalid_model`. A run still reads the stored
     /// value itself (and logs it once).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        let mut defaults = stored_agent_defaults(&self.inner.store).await?;
+        let mut defaults = self.inner.store.agent_defaults().await?;
         let settings = &mut defaults.programs;
         for model in [
             &mut settings.claude_code.model,
@@ -1661,7 +1706,7 @@ impl IntentService {
         request: AgentDefaultsRequest,
     ) -> Result<AgentDefaults, IntentError> {
         let svc = self.clone();
-        detached(async move {
+        self.detached(async move {
             let queue_limit = request.queue_limit.filter(|&n| n > 0);
             if queue_limit.is_some_and(|n| n > QUEUE_LIMIT_MAX) {
                 return Err(IntentError::Invalid(format!(
@@ -1690,7 +1735,7 @@ impl IntentService {
             let (program, programs) = match (request.program, request.programs) {
                 (Some(program), Some(programs)) => (program, programs),
                 (program, programs) => {
-                    let stored = stored_agent_defaults(&svc.inner.store).await?;
+                    let stored = svc.inner.store.agent_defaults().await?;
                     (
                         program.unwrap_or(stored.program),
                         programs.unwrap_or(stored.programs),
@@ -1744,22 +1789,29 @@ impl IntentService {
         // The pass's program, set once the pass has read the agent defaults;
         // a failure before that names the default program.
         let mut program = AgentProgram::default();
-        let outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker, &mut program))
-            .catch_unwind()
-            .await;
-        let failed = match outcome {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => {
-                let logged = match &masker {
-                    Some(masker) => masker.mask_for_log(&e.logged()),
-                    None => e.logged().into_owned(),
-                };
-                tracing::warn!(intent_id = %id, pass, "polish pass failed: {logged}");
-                Some(e.user_message(pass, program))
-            }
-            Err(_panic) => {
-                tracing::error!(intent_id = %id, pass, "polish pass panicked");
+        let failed = tokio::select! {
+            () = self.inner.tasks.cancelled() => {
+                tracing::info!(intent_id = %id, pass, "polish pass cancelled for shutdown");
                 Some(stopped_message(pass))
+            }
+            outcome = AssertUnwindSafe(self.run_pass(id, pass, &mut masker, &mut program))
+                .catch_unwind() =>
+            {
+                match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => {
+                        let logged = match &masker {
+                            Some(masker) => masker.mask_for_log(&e.logged()),
+                            None => e.logged().into_owned(),
+                        };
+                        tracing::warn!(intent_id = %id, pass, "polish pass failed: {logged}");
+                        Some(e.user_message(pass, program))
+                    }
+                    Err(_panic) => {
+                        tracing::error!(intent_id = %id, pass, "polish pass panicked");
+                        Some(stopped_message(pass))
+                    }
+                }
             }
         };
         if let Some(message) = failed {
@@ -1792,7 +1844,7 @@ impl IntentService {
     async fn pass_program(
         &self,
     ) -> Result<(AgentProgram, Option<String>, Option<Effort>), PassFailure> {
-        let defaults = stored_agent_defaults(&self.inner.store).await?;
+        let defaults = self.inner.store.agent_defaults().await?;
         let program = defaults.program;
         let settings = defaults.programs.of(program);
         let model = match program {
@@ -2108,20 +2160,6 @@ impl IntentService {
     }
 }
 
-/// The stored record: none is the default; a queue limit or a limit of 0
-/// reads as off, and a record stored before the limits existed reads as
-/// every limit off.
-pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults, StoreError> {
-    let stored: Option<AgentDefaults> = store.get_setting(AGENT_DEFAULTS_KEY).await?;
-    let stored = stored.unwrap_or_default();
-    Ok(AgentDefaults {
-        queue_limit: stored.queue_limit.filter(|&n| n > 0),
-        limits: stored.limits.without_zeros(),
-        program: stored.program,
-        programs: stored.programs,
-    })
-}
-
 async fn load_messages(
     store: &Store,
     agent_id: AgentId,
@@ -2171,7 +2209,12 @@ fn snapshot(intent: &Intent, author: VersionAuthor) -> IntentVersion {
 /// Closes an agent whose turn is running once that turn ends. `live` must
 /// have been subscribed before the refused close, so the end of the turn
 /// cannot be missed; without an event it tries again every [`CLOSE_RETRY`].
-async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast::Receiver<Event>) {
+async fn close_after_turn(
+    agents: AgentService,
+    id: AgentId,
+    mut live: broadcast::Receiver<Event>,
+    cancel: CancellationToken,
+) {
     loop {
         let turn_over = async {
             loop {
@@ -2191,7 +2234,10 @@ async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast
                 }
             }
         };
-        let _ = tokio::time::timeout(CLOSE_RETRY, turn_over).await;
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = tokio::time::timeout(CLOSE_RETRY, turn_over) => {}
+        }
         match agents.close_agent(id).await {
             Ok(()) => {
                 tracing::info!(agent_id = %id, "closed the agent of a failed start");
@@ -2204,29 +2250,6 @@ async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast
                 return;
             }
         }
-    }
-}
-
-/// Runs an intent operation on its own task and waits for it, so a caller
-/// that stops waiting (a dropped request) cannot cut it short: between its
-/// store write of `Polishing{pass}` and the start of that pass, which would
-/// leave the intent polishing with no job until a restart, or between
-/// creating an agent and saving the intent that owns it.
-async fn detached<T, E, F>(op: F) -> Result<T, E>
-where
-    T: Send + 'static,
-    E: Send + 'static,
-    F: Future<Output = Result<T, E>> + Send + 'static,
-{
-    match tokio::spawn(op).await {
-        Ok(result) => result,
-        Err(e) => match e.try_into_panic() {
-            // Surface a panic to the caller as if it had run inline.
-            Ok(payload) => std::panic::resume_unwind(payload),
-            // The handle is never aborted, so only a runtime shutdown cancels
-            // the task, and that drops this caller too.
-            Err(e) => panic!("intent operation cancelled: {e}"),
-        },
     }
 }
 
@@ -2425,16 +2448,6 @@ impl PassFailure {
 
 fn stopped_message(pass: u8) -> String {
     format!("polish pass {pass} stopped unexpectedly; retry")
-}
-
-pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s
-    } else {
-        "non-string panic payload"
-    }
 }
 
 /// Armed for the life of a polish job; dropped armed (the job was cancelled,

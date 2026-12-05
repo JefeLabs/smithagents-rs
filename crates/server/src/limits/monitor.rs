@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn};
 use super::rules::{self, Cadence, CpuWindow, Inputs, Readings};
 use super::{day_of, week_of, MachineProbe, Period, StartGate, WallClock};
 use crate::events::EventBus;
-use crate::intents::{panic_text, stored_agent_defaults};
+use crate::lifecycle::panic_text;
 use crate::queue::Kicker;
 use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
@@ -99,8 +99,8 @@ struct Inner {
     /// The disks (`None`: the home's) whose last read has not ended, given
     /// up on or not.
     reading: Arc<Mutex<HashSet<Option<RepoId>>>>,
-    /// Wakes the queue's scheduler; `None` until one is connected.
-    kicker: Mutex<Option<Kicker>>,
+    /// Wakes the queue's scheduler, when connected.
+    kicker: Option<Kicker>,
     /// The intents the scheduler's last pass found a limit keeping waiting.
     waiting: AtomicUsize,
     /// Cached day/week usage sums, valid while `(usage_generation, day_period, week_period)` match.
@@ -161,6 +161,7 @@ impl LimitsMonitor {
         home: PathBuf,
         probe: Arc<dyn MachineProbe>,
         clock: Arc<dyn WallClock>,
+        kicker: Option<Kicker>,
     ) -> Self {
         let started = clock.now();
         Self {
@@ -183,7 +184,7 @@ impl LimitsMonitor {
                 unlisted: AtomicBool::new(false),
                 held_by: Mutex::default(),
                 reading: Arc::default(),
-                kicker: Mutex::default(),
+                kicker,
                 waiting: AtomicUsize::new(0),
                 usage_cache: Mutex::default(),
                 last_pruned_day: Mutex::default(),
@@ -256,7 +257,7 @@ impl LimitsMonitor {
     pub async fn sample_at_start(&self) {
         let now = self.inner.clock.now();
         self.prune_on_day_rollover(now).await;
-        match stored_agent_defaults(&self.inner.store).await {
+        match self.inner.store.agent_defaults().await {
             Ok(defaults) if defaults.limits.is_off() => {}
             _ => self.sample_now().await,
         }
@@ -321,13 +322,6 @@ impl LimitsMonitor {
         SamplerHandle { task: Some(task) }
     }
 
-    /// Connects the queue's scheduler, which a sample wakes while a limit
-    /// keeps intents waiting. The daemon connects it once the scheduler has
-    /// started.
-    pub fn set_kicker(&self, kicker: Kicker) {
-        *lock(&self.inner.kicker) = Some(kicker);
-    }
-
     /// The scheduler's count after a pass (`Startable::waiting`): of the
     /// intents that would have started with no limit set, how many did not.
     pub fn set_waiting(&self, intents: usize) {
@@ -340,7 +334,7 @@ impl LimitsMonitor {
     /// intents a limit may hold, and the next sample runs the pass again.
     /// With every limit off, none does, as before there were limits.
     pub async fn pass_failed(&self) {
-        match stored_agent_defaults(&self.inner.store).await {
+        match self.inner.store.agent_defaults().await {
             Ok(defaults) if defaults.limits.is_off() => self.set_waiting(0),
             _ => {
                 self.inner.waiting.fetch_max(1, Ordering::SeqCst);
@@ -357,8 +351,7 @@ impl LimitsMonitor {
     }
 
     fn kick_queue(&self) {
-        let kicker = lock(&self.inner.kicker).clone();
-        if let Some(kicker) = kicker {
+        if let Some(kicker) = self.inner.kicker.as_ref() {
             kicker.kick();
         }
     }
@@ -367,7 +360,7 @@ impl LimitsMonitor {
     pub async fn status(&self) -> Result<LimitsStatus, StoreError> {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let limits = stored_agent_defaults(&inner.store).await?.limits;
+        let limits = inner.store.agent_defaults().await?.limits;
         let (day_period, week_period) = (day_of(&*inner.clock, now), week_of(&*inner.clock, now));
         let gen = inner.store.usage_generation();
         let cached = lock(&inner.usage_cache)

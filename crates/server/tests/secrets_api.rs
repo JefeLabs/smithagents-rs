@@ -36,15 +36,17 @@ use smithagents_core::secrets::{PointerInput, SecretOrigin, SecretState, SecretS
 use smithagents_plugin_host::{CallPurpose, CommandFinder, HostServices, HttpPolicy};
 use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
 use smithagents_server::api::{router, AppState};
-use smithagents_server::events::EventBus;
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::intents::IntentService;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
-use smithagents_server::service::AgentService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -287,50 +289,68 @@ async fn fixture_with_harness(make: fn() -> Vec<LoadedPlugin>, harness: FakeHarn
         path
     };
     let (bin, scratch) = (dir("bin"), dir("scratch"));
-    let service = AgentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness.clone()),
-        paths.clone(),
-        Duration::from_secs(3600),
-    );
-    let intents = IntentService::new(
-        store.clone(),
-        bus.clone(),
-        Arc::new(harness),
-        service.clone(),
-        paths.clone(),
-    );
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
     let commands = CommandFinder::new(vec![bin.clone()]);
-    let secrets = SecretsService::new(&paths, &make(), commands.clone(), bus.clone());
-    let plugins = PluginManager::start(
+    let (plugins, secrets) = PluginManager::start_with_secrets(
         store.clone(),
         bus.clone(),
-        Arc::new(secrets.clone()),
         make(),
         ManagerConfig {
-            commands,
+            commands: commands.clone(),
             ..ManagerConfig::default()
+        },
+        |view, plugins| {
+            let svc = SecretsService::new(&paths, plugins, commands, bus.clone(), Some(view));
+            (Arc::new(svc.clone()), svc)
         },
     )
     .await
     .unwrap();
-    secrets.connect(plugins.view());
+    let service = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: deltas.clone(),
+        harness: Arc::new(harness.clone()),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: repo_coord.clone(),
+        limits: None,
+        programs: None,
+        agent_env: Some(Arc::new(secrets.clone())),
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness: Arc::new(harness),
+        agents: service.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks: tasks.clone(),
+    });
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
         service.clone(),
+        repo_coord,
         plugins.clone(),
         paths.clone(),
+        tasks.clone(),
     );
     let state = AppState {
         service,
         intents,
         feedback,
         bus,
+        deltas,
         store,
         plugins,
         secrets,
+        limits: None,
+        programs: None,
+        tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),
@@ -352,6 +372,7 @@ impl Fx {
         let req = Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
@@ -1488,6 +1509,7 @@ async fn delete_is_among_the_cors_methods() {
     let req = Request::builder()
         .method(Method::OPTIONS)
         .uri("/v1/secrets/plugins/plain-plug/token")
+        .header(header::HOST, "127.0.0.1")
         .header(header::ORIGIN, "http://localhost:5173")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
         .body(Body::empty())
@@ -2327,12 +2349,9 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     }
     assert!(!fx.read().contains("agent_env"), "{}", fx.read());
 
-    // The agent's environment, given to an agent and to polish passes, as
-    // the daemon connects it: GH_TOKEN, set through PUT, to agent-5ecret.
+    // The agent's environment is connected to the service at startup:
+    // GH_TOKEN, set through PUT, to agent-5ecret.
     let _agent = set_var("A1_API_LEAK_AGENT", "agent-5ecret");
-    fx.state
-        .service
-        .set_agent_env(Arc::new(fx.state.secrets.clone()));
     let (status, body) = fx
         .send(
             Method::PUT,
@@ -2551,10 +2570,10 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             .collect::<Vec<_>>()
     );
     assert!(
-        backlog.iter().any(|e| matches!(&e.kind,
-            EventKind::TurnDelta { agent_id, text, .. }
-                if json!(agent_id) == agent && text.contains("[GH_TOKEN]"))),
-        "no turn's text streamed"
+        !backlog
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::TurnDelta { .. })),
+        "TurnDelta must not be published on the event bus"
     );
 
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
