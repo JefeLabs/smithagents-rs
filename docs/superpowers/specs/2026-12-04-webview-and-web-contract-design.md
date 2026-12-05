@@ -1,6 +1,6 @@
 # Area 9: WebView Embedder Readiness & `web/` ↔ Daemon Contract (Design)
 
-Status: draft for review (2026-12-04).
+Status: implemented (2026-12-05, remed/area-9).
 Audit area: **Area 9 (P1–P2 — Plan 0 CEF Gate)**.
 Legend: **`[decided]`** = confirmed by owner. **`[my call]`** = proposed by designer; owner should check (collected in Section 8).
 
