@@ -113,6 +113,18 @@ fn schema_entry<T: schemars::JsonSchema>() -> Result<Value, String> {
         .map_err(|e| format!("failed to serialize schema: {e}"))
 }
 
+/// Whether `text` calls `name`: `name(` that is not the end of a longer
+/// name (`budget(` and `target(` call no `get`).
+fn calls(text: &str, name: &str) -> bool {
+    let call = format!("{name}(");
+    text.match_indices(&call).any(|(at, _)| {
+        !matches!(
+            text[..at].chars().next_back(),
+            Some(c) if c.is_alphanumeric() || c == '_'
+        )
+    })
+}
+
 fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
     let bytes = api_mod_source.as_bytes();
     let mut routes = Vec::new();
@@ -160,14 +172,14 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
         let path = after_first[..end_quote].to_owned();
         let rest = &after_first[end_quote + 1..];
 
-        for (pattern, method) in [
-            ("get(", "GET"),
-            ("post(", "POST"),
-            ("patch(", "PATCH"),
-            ("put(", "PUT"),
-            ("delete(", "DELETE"),
+        for (name, method) in [
+            ("get", "GET"),
+            ("post", "POST"),
+            ("patch", "PATCH"),
+            ("put", "PUT"),
+            ("delete", "DELETE"),
         ] {
-            if rest.contains(pattern) {
+            if calls(rest, name) {
                 routes.push(RouteSpec {
                     path: path.clone(),
                     method: method.to_owned(),
@@ -791,6 +803,35 @@ mod tests {
             missing.is_empty(),
             "the routes use these core types, but the wire's hash does not cover their \
              schemas; add each to `collect_schemas`: {missing:?}"
+        );
+    }
+
+    /// `budget(` and `target(` end in `get(`: a method is a call of its own
+    /// name only, wherever it falls in the route's call.
+    #[test]
+    fn a_route_method_is_read_only_as_a_whole_word() {
+        let source = r#"
+            Router::new()
+                .route("/v1/budget", post(budget(limits)))
+                .route("/v1/target", put(retarget(runs)).delete(drop_target))
+                .route("/v1/runs", post(target(runs)).get(list_runs))
+                .route("/v1/plain", axum::routing::get(read))
+        "#;
+        let routes = extract_routes(source).unwrap();
+        let read: Vec<(&str, &str)> = routes
+            .iter()
+            .map(|r| (r.path.as_str(), r.method.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("/v1/budget", "POST"),
+                ("/v1/plain", "GET"),
+                ("/v1/runs", "GET"),
+                ("/v1/runs", "POST"),
+                ("/v1/target", "DELETE"),
+                ("/v1/target", "PUT"),
+            ]
         );
     }
 
