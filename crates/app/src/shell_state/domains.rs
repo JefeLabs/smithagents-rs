@@ -16,7 +16,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, Utc};
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
-use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabId};
+use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabEvent, TabId};
 use smithagents_client::remote::PathInUse;
 use smithagents_core::agent::{Agent, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
@@ -1105,11 +1105,21 @@ impl WorkspaceAgentsState {
                 }
             }
             Action::Event(event) => match event.kind {
-                EventKind::AgentCreated(agent) | EventKind::AgentUpdated(agent) => {
+                EventKind::AgentCreated(agent) => {
+                    if agent.closed_at.is_some() {
+                        changed = self.remove_agent(agent.id, &mut effects);
+                    } else if !self.agents.iter().any(|a| a.id == agent.id) {
+                        self.agents.push(agent);
+                        changed = true;
+                    }
+                }
+                EventKind::AgentUpdated(agent) => {
                     if agent.closed_at.is_some() {
                         changed = self.remove_agent(agent.id, &mut effects);
                     } else {
+                        let tab_event = TabEvent::AgentUpdated(agent.clone());
                         let id = agent.id;
+                        self.tabs.push_event(id, &tab_event);
                         match self.agents.iter_mut().find(|a| a.id == id) {
                             Some(existing) if *existing == agent => {}
                             Some(existing) => {
@@ -1126,6 +1136,11 @@ impl WorkspaceAgentsState {
                             }
                         }
                     }
+                }
+                EventKind::MessageAppended(msg) => {
+                    let agent_id = msg.agent_id;
+                    self.tabs
+                        .push_event(agent_id, &TabEvent::MessageAppended(msg));
                 }
                 EventKind::AgentClosed { agent_id } => {
                     changed = self.remove_agent(agent_id, &mut effects);
@@ -2256,7 +2271,8 @@ impl ShellDispatcher {
                 match &event.kind {
                     EventKind::AgentCreated(_)
                     | EventKind::AgentUpdated(_)
-                    | EventKind::AgentClosed { .. } => {
+                    | EventKind::AgentClosed { .. }
+                    | EventKind::MessageAppended(_) => {
                         if services
                             .agents
                             .update(cx, |a, cx| a.apply_action(action, cx))
@@ -2278,8 +2294,7 @@ impl ShellDispatcher {
                             plugins_changed = true;
                         }
                     }
-                    EventKind::MessageAppended(_)
-                    | EventKind::TurnDelta { .. }
+                    EventKind::TurnDelta { .. }
                     | EventKind::SecretsUpdated {}
                     | EventKind::ProgramsUpdated {} => {}
                 }

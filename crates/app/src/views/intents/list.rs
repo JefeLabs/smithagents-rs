@@ -11,7 +11,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -131,19 +131,16 @@ impl IntentsPane {
                     .flex_none()
                     .items_center()
                     .gap_0p5()
-                    .child(
+                    .child(crate::views::overlay::dropdown_menu_with_anchor(
                         Button::new(INTENTS_FILTER_ID)
                             .icon(Icon::new(IconName::ListFilter).text_color(paint.foreground))
                             .ghost()
                             .small()
                             .tooltip(FILTER_LABEL)
-                            .accessibility_label(FILTER_LABEL)
-                            // At the pane's right edge: the menu opens to the
-                            // left.
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                filter_menu(menu, current, &pane)
-                            }),
-                    )
+                            .accessibility_label(FILTER_LABEL),
+                        Anchor::TopRight,
+                        move |menu, _, _| filter_menu(menu, current, &pane),
+                    ))
                     .child(
                         Button::new(INTENTS_NEW_ID)
                             .icon(Icon::new(IconName::Plus).text_color(paint.foreground))

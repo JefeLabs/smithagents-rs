@@ -1,15 +1,17 @@
 import { useChat } from "@ai-sdk/react";
 import type { UIMessage } from "ai";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
-import { ApiError, getAgent, getMessages, type AgentInfo } from "./api";
-import { toUiMessages } from "./history";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
+import { ApiError, decodeTabEvent, getAgent, getMessages, type AgentInfo, type AgentState } from "./api";
+import { maxSeq, mergeMessages } from "./history";
 import type { HostConfig } from "./host";
-import { isSafeHref, Markdown } from "./Markdown";
+import { Markdown } from "./Markdown";
 import { makeTransport } from "./transport";
+import { parseExternalUrl } from "./url";
 
 declare global {
   interface Window {
     __smithagentsOpenExternal?: (href: string) => void;
+    __smithagentsOnEvent?: (event: unknown) => void;
   }
 }
 
@@ -28,27 +30,54 @@ function textOf(m: UIMessage): string {
   return m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
 }
 
-function openExternal(event: MouseEvent) {
-  const anchor = (event.target as Element).closest("a");
-  if (!anchor) return;
-  event.preventDefault();
-  // auxclick also fires for the right button: only the middle button opens the link.
-  if (event.type === "auxclick" && event.button !== 1) return;
-  const href = anchor.getAttribute("href");
-  if (!isSafeHref(href)) return;
-  if (window.__smithagentsOpenExternal) window.__smithagentsOpenExternal(href);
-  else window.open(href, "_blank", "noopener,noreferrer");
+const POLL_MS = 2000;
+const isWorking = (state: AgentState) => state === "working" || state === "quiet";
+const isTerminal = (state: AgentState) => state === "stopped" || state === "dead";
+
+function stateStatusNote(state: AgentState, recovering: boolean): string | null {
+  if (isWorking(state) || recovering) {
+    return "This agent is still working. The reply will appear here when it finishes.";
+  }
+  switch (state) {
+    case "waiting":
+      return "This agent is waiting for input.";
+    case "blocked":
+      return "This agent is blocked.";
+    case "done":
+      return "This agent finished its run.";
+    case "stopped":
+      return "This agent has stopped.";
+    case "dead":
+      return "This agent is closed.";
+    case "idle":
+      return null;
+  }
 }
 
-const POLL_MS = 2000;
-const isWorking = (state: string) => state === "working" || state === "quiet";
-
-export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: AgentInfo; initialMessages: UIMessage[] }) {
+export function Chat({
+  cfg,
+  agent,
+  initialMessages,
+  initialLastSeq = 0,
+}: {
+  cfg: HostConfig;
+  agent: AgentInfo;
+  initialMessages: UIMessage[];
+  initialLastSeq?: number;
+}) {
   const transport = useMemo(() => makeTransport(cfg), [cfg]);
   const [draft, setDraft] = useState("");
   const lastSent = useRef("");
   const pollNow = useRef(false);
   const pendingText = useRef("");
+  const lastSeqRef = useRef(initialLastSeq);
+  const [agentState, setAgentState] = useState<AgentState>(agent.state);
+  useEffect(() => {
+    setAgentState(agent.state);
+  }, [agent.state]);
+  const [recovering, setRecovering] = useState(false);
+  const [pollError, setPollError] = useState<string | null>(null);
+
   const { messages, sendMessage, setMessages, status, error, clearError } = useChat({
     transport,
     messages: initialMessages,
@@ -57,49 +86,117 @@ export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: 
         // The daemon answered with a rejection before any stream: it did not accept the message.
         setMessages((ms) => (ms[ms.length - 1]?.role === "user" ? ms.slice(0, -1) : ms));
         setDraft(lastSent.current);
-        // Another client's turn is running: follow it with the working-agent poll.
+        // Another client's turn is running: follow it with resync / host events.
         if (e.code !== "turn_in_progress") return;
       }
-      // Stream error, dropped connection or a running turn: poll, then resync with the daemon.
+      // Stream error, dropped connection or a running turn: resync with the daemon.
       pollNow.current = true;
-      setAgentWorking(true);
+      setRecovering(true);
     },
   });
   const errorRef = useRef(error);
   errorRef.current = error;
-  const [pollError, setPollError] = useState<string | null>(null);
-  const [agentWorking, setAgentWorking] = useState(isWorking(agent.state));
-  const busy = status === "submitted" || status === "streaming" || agentWorking;
+  const agentWorking = isWorking(agentState) || recovering;
+  const busy = status === "submitted" || status === "streaming" || agentWorking || isTerminal(agentState) || pollError !== null;
+
+  const reconcileHistory = useCallback(async () => {
+    const delta = await getMessages(cfg, lastSeqRef.current);
+    const nextMax = maxSeq(delta);
+    if (nextMax > lastSeqRef.current) lastSeqRef.current = nextMax;
+    const pending = pendingText.current;
+    pendingText.current = "";
+    const pendingConfirmed =
+      pending !== "" && delta.some((m) => m.role === "user" && m.text.trim() === pending);
+    setMessages((cur) => {
+      const base =
+        pending && !pendingConfirmed
+          ? cur.filter((m) => !(m.role === "user" && textOf(m).trim() === pending))
+          : cur;
+      return mergeMessages(base, delta);
+    });
+    if (pending && !pendingConfirmed) {
+      setDraft((d) => d || pending);
+    }
+    const err = errorRef.current;
+    if (err instanceof ApiError && err.code === "turn_in_progress") clearError();
+    setRecovering(false);
+  }, [cfg, setMessages, clearError]);
+
+  useEffect(() => {
+    let live = true;
+    const handler = (raw: unknown) => {
+      if (!live) return;
+      const ev = decodeTabEvent(raw);
+      if (!ev) return;
+      if (ev.type === "agent_closed") {
+        if (ev.data.agent_id === cfg.agentId) {
+          setAgentState("dead");
+          setRecovering(false);
+        }
+        return;
+      }
+      if (ev.type === "message_appended") {
+        const msg = ev.data;
+        if (msg.agent_id !== cfg.agentId) return;
+        if (msg.seq > lastSeqRef.current) lastSeqRef.current = msg.seq;
+        if (msg.role !== "tool") {
+          setMessages((cur) => mergeMessages(cur, [msg]));
+        }
+        if (msg.role === "user" && msg.text.trim() === pendingText.current) {
+          pendingText.current = "";
+        }
+        return;
+      }
+      if (ev.type === "agent_updated") {
+        const next = ev.data;
+        if (next.id !== cfg.agentId) return;
+        setAgentState(next.state);
+        if (!isWorking(next.state)) {
+          void reconcileHistory().catch((e) => {
+            if (!live) return;
+            if (e instanceof ApiError && (e.status === 401 || e.status === 404)) {
+              setPollError(e.message);
+            }
+          });
+        }
+      }
+    };
+    window.__smithagentsOnEvent = handler;
+    return () => {
+      live = false;
+      if (window.__smithagentsOnEvent === handler) {
+        delete window.__smithagentsOnEvent;
+      }
+    };
+  }, [cfg, setMessages, reconcileHistory]);
 
   useEffect(() => {
     if (!agentWorking || pollError !== null) return;
+    if (cfg.pushEvents && !pollNow.current) return;
     let live = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       try {
         const a = await getAgent(cfg);
         if (!live) return;
+        setAgentState(a.state);
         if (!isWorking(a.state)) {
-          const history = toUiMessages(await getMessages(cfg));
-          if (!live) return;
-          setMessages(history);
-          const pending = pendingText.current;
-          pendingText.current = "";
-          if (pending && !history.some((m) => m.role === "user" && textOf(m).trim() === pending)) {
-            setDraft((d) => d || pending);
-          }
-          const err = errorRef.current;
-          if (err instanceof ApiError && err.code === "turn_in_progress") clearError();
-          setAgentWorking(false);
+          await reconcileHistory();
           return;
         }
+        if (cfg.pushEvents) return;
       } catch (e) {
         if (!live) return;
         if (e instanceof ApiError && (e.status === 401 || e.status === 404)) {
           setPollError(e.message);
+          setRecovering(false);
           return;
         }
-        // transient: keep polling
+        if (cfg.pushEvents) {
+          setRecovering(false);
+          return;
+        }
+        // transient in polling fallback mode: keep polling
       }
       timer = setTimeout(() => void tick(), POLL_MS);
     };
@@ -108,9 +205,9 @@ export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: 
     timer = setTimeout(() => void tick(), first);
     return () => {
       live = false;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [agentWorking, pollError, cfg, setMessages, clearError]);
+  }, [agentWorking, pollError, cfg, reconcileHistory]);
 
   const stick = useRef(true);
   const bottom = useRef<HTMLDivElement>(null);
@@ -120,6 +217,19 @@ export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: 
   const onScroll = (e: UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  };
+
+  const openExternal = (event: MouseEvent) => {
+    const anchor = (event.target as Element).closest("a");
+    if (!anchor) return;
+    event.preventDefault();
+    // auxclick also fires for the right button: only the middle button opens the link.
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const safe = parseExternalUrl(anchor.getAttribute("href"));
+    if (!safe) return;
+    if (cfg.bridge?.openExternal) cfg.bridge.openExternal(safe);
+    else if (window.__smithagentsOpenExternal) window.__smithagentsOpenExternal(safe);
+    else window.open(safe, "_blank", "noopener,noreferrer");
   };
 
   const submit = () => {
@@ -139,6 +249,8 @@ export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: 
     }
   };
 
+  const statusNote = stateStatusNote(agentState, recovering);
+
   return (
     <div
       className="bg-center-pane text-center-pane-foreground border-agent flex h-screen flex-col border-l-4"
@@ -157,9 +269,9 @@ export function Chat({ cfg, agent, initialMessages }: { cfg: HostConfig; agent: 
         ))}
         <div ref={bottom} />
       </div>
-      {agentWorking && pollError === null && (
+      {statusNote !== null && pollError === null && (
         <div role="status" className="text-muted-foreground border-border border-t px-4 py-2 text-sm">
-          This agent is still working. The reply will appear here when it finishes.
+          {statusNote}
         </div>
       )}
       {pollError !== null && (

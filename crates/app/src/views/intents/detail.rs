@@ -27,7 +27,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
@@ -264,16 +264,18 @@ impl IntentsPane {
                 .into_any_element();
         }
         let (id, pane) = (intent.id, cx.entity().downgrade());
-        Button::new(DETAIL_KIND_ID)
-            .label(kind_label(current))
-            .outline()
-            .xsmall()
-            .flex_none()
-            .dropdown_caret(true)
-            .disabled(self.busy().is_some())
-            .loading(self.busy() == Some(Busy::Kind))
-            .dropdown_menu(move |menu, _, _| kind_menu(menu, id, current, &pane))
-            .into_any_element()
+        crate::views::overlay::dropdown_menu(
+            Button::new(DETAIL_KIND_ID)
+                .label(kind_label(current))
+                .outline()
+                .xsmall()
+                .flex_none()
+                .dropdown_caret(true)
+                .disabled(self.busy().is_some())
+                .loading(self.busy() == Some(Busy::Kind)),
+            move |menu, _, _| kind_menu(menu, id, current, &pane),
+        )
+        .into_any_element()
     }
 
     /// With `editable`, a button that opens the title input (or the input,

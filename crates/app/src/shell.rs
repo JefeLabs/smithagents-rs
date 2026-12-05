@@ -74,6 +74,7 @@ use smithagents_theme::tokens::ThemeSet;
 
 use crate::app_state::AppStateStore;
 use crate::appearance::AppearanceRuntime;
+use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
 use crate::feedback::draft::AttachmentId;
 use crate::feedback::state::{Feedback, FeedbackEvent, FeedbackOptions};
 use crate::layout_store::{
@@ -380,6 +381,8 @@ pub struct ShellOptions {
     /// Shared background coalescing writer; `None` uses synchronous atomic file
     /// writes (standalone test mode).
     pub persistence: Option<Arc<PersistenceWorker>>,
+    /// The window's shared web engine, used for annotator occlusion guards.
+    pub engine: Option<Engine>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -431,6 +434,8 @@ pub struct Shell {
     hold_button: Entity<HoldButton>,
     /// The overlay on the screenshot being annotated.
     annotator: Option<Entity<Annotator>>,
+    engine: Option<Engine>,
+    annotator_occlusion: Option<OcclusionGuard>,
     layout: Option<LayoutStore>,
     /// The right dock's width the user chose (a drag of its handle, or the
     /// saved layout).
@@ -479,6 +484,7 @@ impl Shell {
             workspace_is_remote,
             runtime_name,
             persistence,
+            engine,
         } = options;
         let link = link.and_then(|cfg| {
             DaemonLink::start(cfg)
@@ -884,6 +890,8 @@ impl Shell {
             feedback,
             hold_button,
             annotator: None,
+            engine,
+            annotator_occlusion: None,
             layout,
             preferred_right,
             applying_layout: false,
@@ -982,12 +990,17 @@ impl Shell {
         let annotator = cx.new(|cx| Annotator::new(feedback, appearance, id, window, cx));
         annotator.read(cx).focus_handle(cx).focus(window, cx);
         self.annotator = Some(annotator);
+        self.annotator_occlusion = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.occlude(OverlayLayer::Annotator));
         cx.notify();
     }
 
     /// Takes the annotator away, its picture out of the window's atlas, and
     /// gives the focus back to the shell.
     fn close_annotator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.annotator_occlusion = None;
         let Some(annotator) = self.annotator.take() else {
             return;
         };
@@ -1006,6 +1019,7 @@ impl Shell {
     /// and the feedback draft's thumbnails. A window that closes takes them
     /// with it, so quitting and closing pass `None`.
     pub fn shut_down(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.annotator_occlusion = None;
         self.pending_save = None;
         self.save_layout(cx);
         self.services
@@ -1862,6 +1876,7 @@ impl Render for Shell {
             let chrome = self.services.chrome.read(cx);
             self.services.connection.read(cx).status_message(chrome, cx)
         };
+        crate::views::overlay::sync_dialog_occlusion(window, cx);
         v_flex()
             .id("shell")
             .key_context(KEY_CONTEXT)

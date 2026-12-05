@@ -406,6 +406,7 @@ impl Connector {
             Ok(health) => Ok(DaemonVersion {
                 version: health.version,
                 protocol: health.protocol,
+                schema_hash: health.schema_hash,
             }),
             Err(why) => {
                 tracing::debug!("the daemon asked what it is did not answer ({why})");
@@ -670,6 +671,7 @@ impl Connector {
         let running = DaemonVersion {
             version: health.version.clone(),
             protocol: health.protocol,
+            schema_hash: health.schema_hash.clone(),
         };
         self.this_apps(running).map_err(Unhealthy::Version)?;
         Ok(health)

@@ -10,6 +10,7 @@ use crate::intent::{Intent, IntentKind};
 pub use crate::ids::SubmissionId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackKind {
     NewFeature,
@@ -30,6 +31,7 @@ impl FeedbackKind {
 
 /// What Submit creates: an intent to work on now, or a GitHub issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SendAs {
     Intent,
@@ -37,6 +39,7 @@ pub enum SendAs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     Screenshot,
@@ -46,6 +49,7 @@ pub enum AttachmentKind {
 
 /// Which parts an idea intent's agent prepares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdeaOptions {
     pub explainer: bool,
     pub diagrams: bool,
@@ -53,6 +57,7 @@ pub struct IdeaOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackBox {
     pub x: f32,
     pub y: f32,
@@ -62,6 +67,7 @@ pub struct FeedbackBox {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackAttachment {
     pub kind: AttachmentKind,
     pub original_name: String,
@@ -70,6 +76,7 @@ pub struct FeedbackAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackRequest {
     pub submission_id: SubmissionId,
     pub main_idea: String,
@@ -92,6 +99,7 @@ pub struct FeedbackRequest {
 
 /// The step of a submission that failed after its files were committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackStep {
     CreateIntent,
@@ -102,6 +110,7 @@ pub enum FeedbackStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackFailure {
     pub step: FeedbackStep,
     pub code: String,
@@ -109,6 +118,7 @@ pub struct FeedbackFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackOutcome {
     pub submission_id: SubmissionId,
     pub repo_id: RepoId,
@@ -123,6 +133,7 @@ pub struct FeedbackOutcome {
 
 /// What an idea intent's agent was asked to prepare, and what became of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdeaPackage {
     pub explainer: bool,
     pub diagrams: bool,
@@ -141,6 +152,7 @@ pub struct IdeaPackage {
 
 /// Where an intent created by Submit came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackOrigin {
     pub folder: String,
     pub branch: String,
@@ -151,6 +163,7 @@ pub struct FeedbackOrigin {
 
 /// The stored feedback setting (settings key `feedback`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackSettings {
     pub meta_repo_id: Option<RepoId>,
 }
@@ -172,12 +185,14 @@ pub fn effective_meta_repo(stored: Option<RepoId>, repos: &[Repo]) -> Option<Rep
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CommandReadiness {
     pub ready: bool,
     pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackTarget {
     pub repo_id: RepoId,
     pub has_github_remote: bool,
@@ -185,6 +200,7 @@ pub struct FeedbackTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FeedbackTargets {
     pub repos: Vec<FeedbackTarget>,
     pub meta_repo_id: Option<RepoId>,

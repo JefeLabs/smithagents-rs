@@ -913,6 +913,7 @@ impl FilterBar {
                         fill_menu(menu, entries, &bar, &menu_key)
                     })
                     .on_open_change(move |open, window, cx| {
+                        crate::views::overlay::set_menu_occluded(*open, window, cx);
                         let _ = opened.update(cx, |bar, cx| {
                             if *open {
                                 bar.menu_opened(&key, editor, window, cx)
@@ -931,22 +932,25 @@ impl FilterBar {
     fn sort_button(&self, name: String, cx: &mut Context<Self>) -> AnyElement {
         let name = SharedString::from(name);
         let bar = cx.entity().downgrade();
-        Button::new(SORT_BUTTON_ID)
-            .label(SORT_LABEL)
-            .accessibility_label(name.clone())
-            .tooltip(name)
-            .outline()
-            .small()
-            .flex_none()
-            .track_focus(&self.sort_focus)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        crate::views::overlay::dropdown_menu_with_anchor(
+            Button::new(SORT_BUTTON_ID)
+                .label(SORT_LABEL)
+                .accessibility_label(name.clone())
+                .tooltip(name)
+                .outline()
+                .small()
+                .flex_none()
+                .track_focus(&self.sort_focus),
+            Anchor::TopRight,
+            move |menu, _, cx| {
                 let entries = bar
                     .upgrade()
                     .map(|bar| bar.read(cx).sort_entries(cx))
                     .unwrap_or_default();
                 fill_sort_menu(menu, entries, &bar)
-            })
-            .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 
     /// The editor line: its input or inputs, `Apply` while what is typed is

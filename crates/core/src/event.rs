@@ -11,14 +11,20 @@ use crate::limits::LimitsStatus;
 use crate::plugin::PluginStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Event {
     pub seq: u64,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
     pub at: DateTime<Utc>,
     pub kind: EventKind,
 }
 
 /// What happened. On the wire: `{"type": "<snake_case kind>", "data": {...}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventKind {
     AgentCreated(Agent),
@@ -45,6 +51,10 @@ pub enum EventKind {
         resource: String,
         upserted: u32,
         deleted: u32,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(schema_with = "crate::schema_helpers::date_time")
+        )]
         at: DateTime<Utc>,
     },
     /// What the daemon knows of the machine, the usage and the plan, and what

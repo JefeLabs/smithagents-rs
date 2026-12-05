@@ -184,6 +184,17 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
         },
         protocol => protocol,
     };
+    let order = match order {
+        Ordering::Equal
+            if matches!(
+                (&running.schema_hash, &needed.schema_hash),
+                (Some(r), Some(n)) if r != n
+            ) =>
+        {
+            Ordering::Less
+        }
+        other => other,
+    };
     match order {
         Ordering::Less => VersionOrder::Older,
         Ordering::Equal => VersionOrder::Same,
@@ -257,7 +268,8 @@ mod tests {
             r.daemon,
             DaemonFound::Found(DaemonVersion {
                 version: "0.1.0".into(),
-                protocol: 2
+                protocol: 2,
+                schema_hash: None,
             })
         );
         assert_eq!(r.running, None);
@@ -303,7 +315,8 @@ mod tests {
             found("daemon=smithagentsd 0.3.0-beta.1 protocol 9"),
             DaemonFound::Found(DaemonVersion {
                 version: "0.3.0-beta.1".into(),
-                protocol: 9
+                protocol: 9,
+                schema_hash: None,
             })
         );
         // A line that is not the version line: a daemon this app cannot use.
@@ -420,7 +433,8 @@ mod tests {
             r.daemon,
             DaemonFound::Found(DaemonVersion {
                 version: "0.1.0".into(),
-                protocol: 2
+                protocol: 2,
+                schema_hash: None,
             })
         );
         assert_eq!(r.running, None);
@@ -489,7 +503,25 @@ mod tests {
         let v = |version: &str, protocol| DaemonVersion {
             version: version.into(),
             protocol,
+            schema_hash: None,
         };
+        let vs = |version: &str, protocol, hash: Option<&str>| DaemonVersion {
+            version: version.into(),
+            protocol,
+            schema_hash: hash.map(str::to_owned),
+        };
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, Some("aaa")), &vs("0.1.0", 2, Some("bbb"))),
+            VersionOrder::Older
+        );
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, Some("aaa")), &vs("0.1.0", 2, Some("aaa"))),
+            VersionOrder::Same
+        );
+        assert_eq!(
+            version_order(&vs("0.1.0", 2, None), &vs("0.1.0", 2, Some("aaa"))),
+            VersionOrder::Same
+        );
         assert_eq!(
             version_order(&v("0.1.0", 2), &v("0.1.0", 2)),
             VersionOrder::Same

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// An OKLCH color.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentColor {
     pub l: f32,
     pub c: f32,

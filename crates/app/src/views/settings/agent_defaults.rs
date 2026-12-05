@@ -3,7 +3,7 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{v_flex, Disableable as _, Sizable as _};
 use gpui_kit::{
     div, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -244,18 +244,16 @@ impl Render for AgentDefaultsSection {
                     .text_color(paint.muted_foreground),
             )
             .child(
-                div().child(
+                div().child(crate::views::overlay::dropdown_menu(
                     Button::new(QUEUE_LIMIT_ID)
                         .label(label)
                         .outline()
                         .small()
                         .dropdown_caret(true)
                         .loading(busy == Some(DefaultsControl::QueueLimit))
-                        .disabled(busy.is_some() || current.is_none())
-                        .dropdown_menu(move |menu, _, _| {
-                            queue_limit_menu(menu, current, &coordinator)
-                        }),
-                ),
+                        .disabled(busy.is_some() || current.is_none()),
+                    move |menu, _, _| queue_limit_menu(menu, current, &coordinator),
+                )),
             )
             .children(error)
             .child(

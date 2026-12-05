@@ -1306,6 +1306,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "contractgen"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smithagents-core",
+ "uuid",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7853,6 +7866,7 @@ dependencies = [
  "smithagents-center-host",
  "smithagents-client",
  "smithagents-core",
+ "smithagents-plugin-host",
  "smithagents-test-support",
  "smithagents-theme",
  "tempfile",
@@ -7885,6 +7899,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "smithagents-core",
  "smithagents-theme",
  "tempfile",
  "thiserror 2.0.21",
@@ -7928,7 +7943,7 @@ name = "smithagents-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "roxmltree 0.21.2",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7990,6 +8005,7 @@ dependencies = [
  "chrono",
  "rand 0.10.4",
  "reqwest",
+ "roxmltree 0.21.2",
  "rustix 1.1.6",
  "semver",
  "serde_json",

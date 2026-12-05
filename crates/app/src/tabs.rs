@@ -16,8 +16,8 @@ use std::rc::Rc;
 
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{
-    external_target, page_boot, CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, TabId,
-    TabKind, TabSpec,
+    external_target, page_boot, CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect,
+    TabEvent, TabId, TabKind, TabSpec,
 };
 use smithagents_core::agent::Agent;
 use smithagents_core::daemon::DaemonToken;
@@ -302,6 +302,16 @@ impl<H: CenterTabHost> TabManager<H> {
         }
     }
 
+    /// Delivers a filtered daemon event to `agent`'s open chat tab, if any.
+    pub fn push_event(&mut self, agent: AgentId, event: &TabEvent) {
+        if self.shut_down {
+            return;
+        }
+        if let Some(id) = self.tab_id(agent) {
+            self.host.push_event(id, event);
+        }
+    }
+
     fn find(&self, agent: AgentId) -> Option<&OpenTab> {
         self.open.iter().find(|tab| tab.agent == agent)
     }
@@ -416,12 +426,24 @@ impl CenterTabHost for PlaceholderHost {
         tracing::debug!(tab = id.0, "placeholder host: show");
     }
 
+    fn set_hidden(&mut self, hidden: bool) {
+        tracing::debug!(hidden, "placeholder host: set_hidden");
+    }
+
+    fn supports_native_hide(&self) -> bool {
+        true
+    }
+
     fn set_bounds(&mut self, rect: PixelRect) {
         tracing::debug!(?rect, "placeholder host: set_bounds");
     }
 
     fn push_theme(&mut self, state: &ThemeState) {
         tracing::debug!(?state, "placeholder host: push_theme");
+    }
+
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        tracing::debug!(tab = id.0, ?event, "placeholder host: push_event");
     }
 
     fn open_external(&mut self, url: &ExternalUrl) {
@@ -464,11 +486,20 @@ impl<H: CenterTabHost> CenterTabHost for SharedHost<H> {
     fn show(&mut self, id: TabId) {
         self.0.borrow_mut().show(id)
     }
+    fn set_hidden(&mut self, hidden: bool) {
+        self.0.borrow_mut().set_hidden(hidden)
+    }
+    fn supports_native_hide(&self) -> bool {
+        self.0.borrow().supports_native_hide()
+    }
     fn set_bounds(&mut self, rect: PixelRect) {
         self.0.borrow_mut().set_bounds(rect)
     }
     fn push_theme(&mut self, state: &ThemeState) {
         self.0.borrow_mut().push_theme(state)
+    }
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        self.0.borrow_mut().push_event(id, event)
     }
     fn open_external(&mut self, url: &ExternalUrl) {
         self.0.borrow_mut().open_external(url)

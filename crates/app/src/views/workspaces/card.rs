@@ -92,6 +92,7 @@ use gpui_kit::{
 };
 
 use crate::app_root::AppRoot;
+use crate::engine::{OcclusionGuard, OverlayLayer};
 use crate::limits_vm::{RuntimeInfoVm, NO_READINGS_TEXT};
 use crate::shell_state::{
     AppearanceState, ChromeState, ConnectionState, IntentsState, ShellServices, WorkspaceMeta,
@@ -188,6 +189,7 @@ pub struct WorkspaceCard {
     /// Where the last frame drew the card's bottom edge: the popover under
     /// it is given the room down to the window's edge, and scrolls beyond.
     card_bottom: Rc<Cell<Pixels>>,
+    popover_occlusion: Option<OcclusionGuard>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -257,6 +259,7 @@ impl WorkspaceCard {
             info_focus: cx.focus_handle().tab_stop(true),
             info: InfoState::default(),
             card_bottom: Rc::default(),
+            popover_occlusion: None,
             root,
             fallback_workspace: workspace,
             _subscriptions: subscriptions,
@@ -308,6 +311,7 @@ impl WorkspaceCard {
         self.info.hovered = false;
         self.info.timer = None;
         self.info.shown_in = None;
+        self.popover_occlusion = None;
         cx.notify();
     }
 
@@ -317,6 +321,7 @@ impl WorkspaceCard {
         if open {
             self.info.hovered = false;
             self.info.timer = None;
+            self.popover_occlusion = None;
         }
         cx.notify();
     }
@@ -324,8 +329,9 @@ impl WorkspaceCard {
     /// What the card's menu tells the card when it opens or closes.
     fn menu_listener(&self, cx: &Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let card = cx.weak_entity();
-        move |open, _, cx| {
+        move |open, window, cx| {
             let open = *open;
+            crate::views::overlay::set_menu_occluded(open, window, cx);
             let _ = card.update(cx, |card, cx| card.menu_changed(open, cx));
         }
     }
@@ -357,6 +363,7 @@ impl Render for WorkspaceCard {
         ) else {
             // Nothing is drawn: Escape is no longer the popover's.
             self.info.shown_in = None;
+            self.popover_occlusion = None;
             return Empty.into_any_element();
         };
         let (vm, info, mode, native) = {
@@ -414,6 +421,16 @@ impl Render for WorkspaceCard {
             && !page_shown
             && !annotating;
         self.info.shown_in = open.then(|| window.window_handle());
+        if open {
+            if self.popover_occlusion.is_none() {
+                self.popover_occlusion = self
+                    .root
+                    .upgrade()
+                    .map(|root| root.read(cx).engine().occlude(OverlayLayer::Popover));
+            }
+        } else {
+            self.popover_occlusion = None;
+        }
 
         let is_compact = mode == LeftPaneMode::Compact;
         let lines = info_lines(&vm, info.as_ref());

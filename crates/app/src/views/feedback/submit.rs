@@ -47,7 +47,7 @@ use std::path::Path;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
@@ -1232,16 +1232,16 @@ impl FeedbackPane {
                 .into_any_element(),
             RepoLine::Menu { label, choices } => {
                 let pane = cx.entity().downgrade();
-                Button::new(SUBMIT_REPO_ID)
-                    .label(label)
-                    .outline()
-                    .small()
-                    .dropdown_caret(true)
-                    .disabled(frozen)
-                    .dropdown_menu(move |menu, window, cx| {
-                        repo_menu(menu, &choices, &pane, window, cx)
-                    })
-                    .into_any_element()
+                crate::views::overlay::dropdown_menu(
+                    Button::new(SUBMIT_REPO_ID)
+                        .label(label)
+                        .outline()
+                        .small()
+                        .dropdown_caret(true)
+                        .disabled(frozen),
+                    move |menu, window, cx| repo_menu(menu, &choices, &pane, window, cx),
+                )
+                .into_any_element()
             }
         };
         v_flex()

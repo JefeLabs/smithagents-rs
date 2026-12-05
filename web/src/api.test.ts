@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, getAgent, getMessages } from "./api";
+import { ApiError, decodeTabEvent, getAgent, getMessages } from "./api";
 import type { HostConfig } from "./host";
 
 const cfg: HostConfig = { baseUrl: "http://127.0.0.1:1", token: "secret", agentId: "a1" };
@@ -23,37 +23,61 @@ const msg = (seq: number) => ({
 });
 
 describe("getAgent", () => {
-  it("picks the agent by id, keeps only hue, sends bearer", async () => {
-    const f = stub(() => json([agent("other"), agent("a1")]));
+  it("fetches GET /v1/agents/{id}, keeps only hue, sends bearer", async () => {
+    const f = stub(() => json(agent("a1")));
     const a = await getAgent(cfg);
     expect(a).toEqual({ id: "a1", name: "n-a1", color: { h: 123 }, state: "idle" });
     const [url, init] = f.mock.calls[0]!;
-    expect(url).toBe("http://127.0.0.1:1/v1/agents?include_closed=true");
+    expect(url).toBe("http://127.0.0.1:1/v1/agents/a1");
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer secret");
   });
 
-  it("throws not_found-style ApiError when the agent is absent", async () => {
-    stub(() => json([agent("other")]));
-    await expect(getAgent(cfg)).rejects.toMatchObject({ status: 404, code: "agent_not_found" });
+  it("propagates 404 not_found ApiError when the agent is absent", async () => {
+    stub(() => json({ error: "not_found", message: "agent not found" }, 404));
+    await expect(getAgent(cfg)).rejects.toMatchObject({ status: 404, code: "not_found" });
+  });
+
+  it("uses bridge.request when bridge is configured", async () => {
+    const f = stub(() => {
+      throw new Error("fetch should not be called");
+    });
+    const request = vi.fn().mockResolvedValue(agent("a1", { state: "waiting" }));
+    const a = await getAgent({
+      baseUrl: "",
+      token: "",
+      agentId: "a1",
+      pushEvents: true,
+      bridge: { request, openChatStream: vi.fn() },
+    });
+    expect(f).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledWith("GET", "/v1/agents/a1");
+    expect(a.state).toBe("waiting");
   });
 });
 
 describe("getAgent validation", () => {
   it("malformed agent becomes bad_response", async () => {
-    stub(() => json([{ id: "a1", name: "x", color: null, state: "idle" }]));
+    stub(() => json({ id: "a1", name: "x", color: null, state: "idle" }));
     await expect(getAgent(cfg)).rejects.toMatchObject({ status: 0, code: "bad_response" });
-    stub(() => json([{ id: "a1", name: "x", color: { h: "1" }, state: "idle" }]));
+    stub(() => json({ id: "a1", name: "x", color: { h: "1" }, state: "idle" }));
+    await expect(getAgent(cfg)).rejects.toMatchObject({ code: "bad_response" });
+    stub(() => json({ id: "a1", name: "x", color: { h: 10 }, state: "bogus_state" }));
     await expect(getAgent(cfg)).rejects.toMatchObject({ code: "bad_response" });
   });
 });
 
 describe("getMessages", () => {
-  it("sends bearer and returns messages", async () => {
-    const f = stub(() => json([msg(1)]));
-    expect(await getMessages(cfg)).toEqual([msg(1)]);
+  it("sends bearer, supports incremental after cursor, and returns messages", async () => {
+    const f = stub(() => json([msg(4)]));
+    expect(await getMessages(cfg, 3)).toEqual([msg(4)]);
     const [url, init] = f.mock.calls[0]!;
-    expect(url).toContain("/v1/agents/a1/messages?");
+    expect(url).toBe("http://127.0.0.1:1/v1/agents/a1/messages?after=3&limit=1000");
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer secret");
+  });
+
+  it("rejects malformed message role", async () => {
+    stub(() => json([{ id: "m1", agent_id: "a1", seq: 1, role: "system", text: "hi", created_at: "t" }]));
+    await expect(getMessages(cfg)).rejects.toMatchObject({ status: 0, code: "bad_response" });
   });
 
   it("pages until a short page", async () => {
@@ -102,5 +126,24 @@ describe("getMessages", () => {
   it("network failure becomes status 0 network", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("failed"))));
     await expect(getMessages(cfg)).rejects.toMatchObject({ status: 0, code: "network" });
+  });
+});
+
+describe("decodeTabEvent", () => {
+  it("decodes agent_updated, message_appended, and agent_closed; rejects unknown", () => {
+    expect(decodeTabEvent({ type: "agent_updated", data: agent("a1", { state: "blocked" }) })).toEqual({
+      type: "agent_updated",
+      data: { id: "a1", name: "n-a1", color: { h: 123 }, state: "blocked" },
+    });
+    expect(decodeTabEvent({ type: "message_appended", data: msg(5) })).toEqual({
+      type: "message_appended",
+      data: msg(5),
+    });
+    expect(decodeTabEvent({ type: "agent_closed", data: { agent_id: "a1" } })).toEqual({
+      type: "agent_closed",
+      data: { agent_id: "a1" },
+    });
+    expect(decodeTabEvent({ type: "agent_updated", data: agent("a1", { state: "nope" }) })).toBeNull();
+    expect(decodeTabEvent({ type: "unknown", data: {} })).toBeNull();
   });
 });

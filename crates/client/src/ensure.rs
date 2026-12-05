@@ -272,6 +272,18 @@ async fn connect(
                 expected: smithagents_core::PROTOCOL,
             })
         }
+        Ok(health)
+            if health
+                .schema_hash
+                .as_deref()
+                .is_some_and(|h| h != smithagents_core::WIRE_SCHEMA_HASH) =>
+        {
+            let running_hash = health.schema_hash.as_deref().unwrap_or("unknown");
+            Err(EnsureError::VersionMismatch {
+                running: format!("{} (schema {running_hash})", health.version),
+                expected: format!("{expected} (schema {})", smithagents_core::WIRE_SCHEMA_HASH),
+            })
+        }
         Ok(_) => Ok(Some(client)),
         Err(e) => {
             tracing::debug!(

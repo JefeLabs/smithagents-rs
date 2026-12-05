@@ -3,6 +3,10 @@
 
 use raw_window_handle::HasWindowHandle;
 use serde_json::json;
+use smithagents_core::agent::{Agent, ChatMessage};
+use smithagents_core::daemon::DaemonToken;
+use smithagents_core::event::EventKind;
+use smithagents_core::ids::AgentId;
 use smithagents_theme::state::ThemeState;
 use url::Url;
 
@@ -50,14 +54,54 @@ pub enum HostError {
     Engine(String),
 }
 
+/// Real-time daemon events delivered to an open chat tab (`window.__smithagentsOnEvent`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum TabEvent {
+    AgentUpdated(Agent),
+    MessageAppended(ChatMessage),
+    AgentClosed { agent_id: AgentId },
+}
+
+impl TabEvent {
+    /// Extracts a tab-targeted event and its target `AgentId` from a daemon event.
+    pub fn from_core_event(kind: &EventKind) -> Option<(AgentId, Self)> {
+        match kind {
+            EventKind::AgentUpdated(agent) => Some((agent.id, Self::AgentUpdated(agent.clone()))),
+            EventKind::MessageAppended(msg) => {
+                Some((msg.agent_id, Self::MessageAppended(msg.clone())))
+            }
+            EventKind::AgentClosed { agent_id } => Some((
+                *agent_id,
+                Self::AgentClosed {
+                    agent_id: *agent_id,
+                },
+            )),
+            _ => None,
+        }
+    }
+}
+
 pub trait CenterTabHost {
     fn attach(&mut self, window: &dyn HasWindowHandle) -> Result<(), HostError>;
     fn open(&mut self, spec: TabSpec, boot: PageBoot) -> Result<(), HostError>;
     fn close(&mut self, id: TabId);
     /// Makes one tab visible and hides the others.
     fn show(&mut self, id: TabId);
+    /// Toggles native visibility without resizing the view to `0×0`.
+    /// Hosts that override this should also return `true` from
+    /// [`CenterTabHost::supports_native_hide`]; otherwise the engine falls
+    /// back to `0×0` bounds.
+    fn set_hidden(&mut self, _hidden: bool) {}
+    /// Whether [`CenterTabHost::set_hidden`] hides the native view directly.
+    fn supports_native_hide(&self) -> bool {
+        false
+    }
     fn set_bounds(&mut self, rect: PixelRect);
     fn push_theme(&mut self, state: &ThemeState);
+    /// Delivers a filtered daemon event (`agent_updated`, `message_appended`,
+    /// `agent_closed`) to an open tab.
+    fn push_event(&mut self, _id: TabId, _event: &TabEvent) {}
     /// Hands a filtered target to the system browser.
     fn open_external(&mut self, url: &ExternalUrl);
     /// The app is quitting or its window is closing: release the engine
@@ -81,11 +125,20 @@ impl<H: CenterTabHost + ?Sized> CenterTabHost for Box<H> {
     fn show(&mut self, id: TabId) {
         (**self).show(id)
     }
+    fn set_hidden(&mut self, hidden: bool) {
+        (**self).set_hidden(hidden)
+    }
+    fn supports_native_hide(&self) -> bool {
+        (**self).supports_native_hide()
+    }
     fn set_bounds(&mut self, rect: PixelRect) {
         (**self).set_bounds(rect)
     }
     fn push_theme(&mut self, state: &ThemeState) {
         (**self).push_theme(state)
+    }
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        (**self).push_event(id, event)
     }
     fn open_external(&mut self, url: &ExternalUrl) {
         (**self).open_external(url)
@@ -97,15 +150,21 @@ impl<H: CenterTabHost + ?Sized> CenterTabHost for Box<H> {
 
 /// What the engine needs to boot a page. Only [`page_boot`] can build one.
 ///
-/// The host script carries the token. The page's Content-Security-Policy blocks
-/// inline scripts, so it must be run through an embedder API at document start
-/// (never injected as an inline script). `Debug` and
-/// [`PageBoot::redacted_host_script`] never show the token.
+/// For the Plan 0 IPC embedder, [`PageBoot::token`], [`PageBoot::daemon_port`],
+/// [`PageBoot::agent_id`], and [`PageBoot::ipc_host_script`] keep the daemon
+/// bearer token completely out of JS/V8 (`window.__SMITH_BRIDGE__` attaches it in
+/// Rust). For the interim direct-HTTP mode, [`PageBoot::host_script`] defines a
+/// non-enumerable, one-shot `window.__SMITH_HOST__` at document start. `Debug`
+/// and [`PageBoot::redacted_host_script`] never show the token.
 #[derive(Clone, PartialEq)]
 pub struct PageBoot {
     page_url: String,
+    daemon_port: u16,
+    token: DaemonToken,
+    agent_id: String,
     host_script: String,
     redacted_script: String,
+    ipc_host_script: String,
 }
 
 impl PageBoot {
@@ -114,14 +173,59 @@ impl PageBoot {
         &self.page_url
     }
 
-    /// The script to run at document start. Contains the token: do not log it.
+    /// Daemon loopback port for Rust-side IPC or pinned CSP.
+    pub fn daemon_port(&self) -> u16 {
+        self.daemon_port
+    }
+
+    /// The daemon bearer token, for the native embedder in Rust only.
+    pub fn token(&self) -> &DaemonToken {
+        &self.token
+    }
+
+    /// The tab's agent id.
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// The script to run at document start in interim direct-HTTP mode.
+    /// Contains the token: do not log it.
     pub fn host_script(&self) -> &str {
         &self.host_script
+    }
+
+    /// The script to run at document start in Plan 0 host-mediated IPC mode.
+    /// Sets only `window.__SMITH_THEME__`; never contains the token.
+    pub fn ipc_host_script(&self) -> &str {
+        &self.ipc_host_script
     }
 
     /// The same script with the token replaced by `REDACTED`, safe to log.
     pub fn redacted_host_script(&self) -> &str {
         &self.redacted_script
+    }
+
+    /// Builds the Content-Security-Policy header value for `smithagents://app`.
+    /// Under `ipc_mode` (`window.__SMITH_BRIDGE__`), `connect-src 'none'`; under
+    /// interim direct-HTTP mode, pinned strictly to `http://127.0.0.1:<daemon_port>`.
+    pub fn content_security_policy(&self, script_sha256: &str, ipc_mode: bool) -> String {
+        let connect_src = if ipc_mode {
+            "connect-src 'none'".to_owned()
+        } else {
+            format!("connect-src http://127.0.0.1:{}", self.daemon_port)
+        };
+        [
+            "default-src 'none'",
+            &format!("script-src 'self' 'sha256-{script_sha256}'"),
+            "style-src 'self'",
+            "style-src-attr 'unsafe-inline'",
+            "img-src 'self' data:",
+            "font-src 'self'",
+            &connect_src,
+            "base-uri 'none'",
+            "form-action 'none'",
+        ]
+        .join("; ")
     }
 }
 
@@ -129,6 +233,8 @@ impl std::fmt::Debug for PageBoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PageBoot")
             .field("page_url", &self.page_url)
+            .field("daemon_port", &self.daemon_port)
+            .field("agent_id", &self.agent_id)
             .field("host_script", &self.redacted_script)
             .finish()
     }
@@ -143,9 +249,14 @@ fn script_json<T: serde::Serialize>(v: &T) -> Result<String, HostError> {
 }
 
 fn script(theme: &str, base_url: &str, token: &str, agent_id: &str) -> Result<String, HostError> {
-    let host = script_json(&json!({"baseUrl": base_url, "token": token, "agentId": agent_id}))?;
+    let host = script_json(&json!({
+        "baseUrl": base_url,
+        "token": token,
+        "agentId": agent_id,
+        "pushEvents": true,
+    }))?;
     Ok(format!(
-        "window.__SMITH_THEME__={theme};window.__SMITH_HOST__={host};"
+        "window.__SMITH_THEME__={theme};Object.defineProperty(window,\"__SMITH_HOST__\",{{value:{host},configurable:true,enumerable:false,writable:false}});"
     ))
 }
 
@@ -201,8 +312,12 @@ pub fn page_boot(
     let base_url = format!("http://127.0.0.1:{daemon_port}");
     Ok(PageBoot {
         page_url: format!("{origin}/index.html"),
+        daemon_port,
+        token: DaemonToken::new(token),
+        agent_id: agent_id.clone(),
         host_script: script(&theme_json, &base_url, token, agent_id)?,
         redacted_script: script(&theme_json, &base_url, "REDACTED", agent_id)?,
+        ipc_host_script: format!("window.__SMITH_THEME__={theme_json};"),
     })
 }
 
@@ -214,6 +329,13 @@ pub fn theme_update_script(state: &ThemeState) -> String {
     format!(
         "window.__SMITH_THEME__={json};if(window.__smithagentsApplyTheme){{window.__smithagentsApplyTheme(window.__SMITH_THEME__);}}"
     )
+}
+
+/// Script for pushing a daemon event to an open chat tab: notifies the page if
+/// it registered `window.__smithagentsOnEvent`.
+pub fn event_push_script(event: &TabEvent) -> String {
+    let json = script_json(event).unwrap_or_else(|_| "null".into());
+    format!("if(window.__smithagentsOnEvent){{window.__smithagentsOnEvent({json});}}")
 }
 
 /// True only for same-document navigation of the app page (query and fragment may
@@ -265,8 +387,10 @@ pub enum HostCall {
     Open { spec: TabSpec, boot: PageBoot },
     Close(TabId),
     Show(TabId),
+    SetHidden(bool),
     SetBounds(PixelRect),
     PushTheme(ThemeState),
+    PushEvent { id: TabId, event: TabEvent },
     OpenExternal(ExternalUrl),
     Shutdown,
 }
@@ -276,9 +400,19 @@ pub enum HostCall {
 #[derive(Debug, Default)]
 pub struct RecordingHost {
     calls: Vec<HostCall>,
+    native_hide: bool,
 }
 
 impl RecordingHost {
+    /// Builds a recording host that advertises native visibility toggling
+    /// ([`CenterTabHost::supports_native_hide`] returns `true`).
+    pub fn with_native_hide() -> Self {
+        Self {
+            calls: Vec::new(),
+            native_hide: true,
+        }
+    }
+
     pub fn calls(&self) -> &[HostCall] {
         &self.calls
     }
@@ -309,11 +443,23 @@ impl CenterTabHost for RecordingHost {
     fn show(&mut self, id: TabId) {
         self.calls.push(HostCall::Show(id));
     }
+    fn set_hidden(&mut self, hidden: bool) {
+        self.calls.push(HostCall::SetHidden(hidden));
+    }
+    fn supports_native_hide(&self) -> bool {
+        self.native_hide
+    }
     fn set_bounds(&mut self, rect: PixelRect) {
         self.calls.push(HostCall::SetBounds(rect));
     }
     fn push_theme(&mut self, state: &ThemeState) {
         self.calls.push(HostCall::PushTheme(state.clone()));
+    }
+    fn push_event(&mut self, id: TabId, event: &TabEvent) {
+        self.calls.push(HostCall::PushEvent {
+            id,
+            event: event.clone(),
+        });
     }
     fn open_external(&mut self, url: &ExternalUrl) {
         self.calls.push(HostCall::OpenExternal(url.clone()));

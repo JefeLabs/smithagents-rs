@@ -9,6 +9,7 @@
 
 mod commands;
 mod http;
+mod icon;
 mod linked;
 mod mise;
 mod runtime;
@@ -40,6 +41,7 @@ pub use services::{
 // An action's command: its output, and the masking of what it printed.
 pub use commands::ActionOutput;
 pub use services::mask_secrets;
-// The icon check is the core crate's; the daemon runs it as it loads a file.
-pub use smithagents_core::icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
+// The icon check runs as the daemon loads a plugin icon file.
+pub use icon::{check_svg, IconError};
+pub use smithagents_core::icon::{icon_version, MAX_ICON_BYTES};
 pub use wasm::{WasmEngine, WasmLimits, WasmRuntime};

@@ -1006,6 +1006,7 @@ impl HealthServer {
         let body = serde_json::json!({
             "version": version.version,
             "protocol": version.protocol,
+            "schema_hash": version.schema_hash,
             "pid": pid,
             "running_agents": 0,
             "ws_clients": 0,
@@ -1185,6 +1186,7 @@ async fn a_health_version_that_is_not_a_version_reaches_no_error() {
             &DaemonVersion {
                 version: version.to_owned(),
                 protocol: PROTOCOL,
+                schema_hash: None,
             },
         );
         let error = connect(&mut c).await.unwrap_err();

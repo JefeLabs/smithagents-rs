@@ -701,9 +701,8 @@ async fn version_prints_the_version_line_and_starts_nothing() {
     assert_eq!(
         stdout,
         format!(
-            "smithagentsd {} protocol {}\n",
-            smithagents_core::VERSION,
-            smithagents_core::PROTOCOL
+            "{}\n",
+            smithagents_core::daemon::DaemonVersion::this_build().line()
         ),
         "stderr:\n{stderr}"
     );
