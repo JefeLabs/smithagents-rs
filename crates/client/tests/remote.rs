@@ -1035,14 +1035,8 @@ async fn the_check_finds_a_tool_only_the_daemon_would_find() {
         "[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n\
          if [ \"$*\" = --version ]; then echo \"codex-cli 0.151.0\"; exit 0; fi\nexit 1",
     );
-    // Its first run, here where nothing is bounded: macOS looks at a new
-    // program the first time it runs, which can take seconds.
-    let warmed = Command::new(&codex)
-        .env_clear()
-        .env("STAND_IN_WARM_UP", "1")
-        .status()
-        .unwrap();
-    assert!(warmed.success(), "{warmed:?}");
+    // Its first run, where nothing is bounded, was `shell_script`'s own
+    // (`warm`).
     let check = SshRemote::new(fake.config(None))
         .check_machine(&|| {})
         .await
