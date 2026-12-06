@@ -336,8 +336,9 @@ impl IntentService {
         }
         // The intent's program, else the runtime's default one. Asked before
         // the environment resolves and before git runs, so a program that
-        // cannot run, or is held, makes nothing. With no program status
-        // connected nothing is refused.
+        // cannot run, or is held, makes nothing, and asked a second time
+        // (`admit_again`) just before the agent is made. With no program
+        // status connected nothing is refused.
         let program = match intent.program {
             Some(program) => program,
             None => self.inner.store.agent_defaults().await?.program,
@@ -350,6 +351,9 @@ impl IntentService {
             self.checked_base_branch(intent, &repo).await?
         };
         let brief = brief::compose(intent, &self.dep_summaries(intent).await?, in_place);
+        // Asked again: a hold made while the environment resolved stops the
+        // start here, before anything is made.
+        self.admit_again(program)?;
         let agents = &self.inner.agents;
         let options = |branch: Option<String>| CreateAgentOptions {
             branch,
@@ -419,6 +423,9 @@ impl IntentService {
     /// `ProgramHeld` with the hold's sentence; a probe's start already in
     /// flight is `ProgramHeld` too, by class (it carries no sentence, and the
     /// start leaves the intent queued as a held program does).
+    ///
+    /// A start asks the hold twice: here, first, and again through
+    /// [`Self::admit_again`] just before its agent is made.
     async fn admit_start(&self, program: AgentProgram) -> Result<Option<ProbeClaim>, IntentError> {
         let Some(programs) = self.inner.agents.programs() else {
             return Ok(None);
@@ -429,6 +436,33 @@ impl IntentService {
         match programs.admit(program, Use::Start) {
             Ok(Admit::Free) => Ok(None),
             Ok(Admit::Probe(claim)) => Ok(Some(claim)),
+            Err(NotAdmitted::Held { sentence, .. }) => Err(IntentError::ProgramHeld(sentence)),
+            Err(NotAdmitted::ProbeBusy) => {
+                Err(IntentError::ProgramHeld(PROGRAM_HELD_CLASS.to_owned()))
+            }
+        }
+    }
+
+    /// The program's hold, asked a second time just before a start makes its
+    /// agent. [`Self::admit_start`] asks first, but the environment then
+    /// resolves (it can wait seconds on a vault or a command) and another
+    /// run's end may hold the program meanwhile; asked again, that hold
+    /// stops the start with nothing made. It asks as a message does
+    /// (`Use::Message`), which takes no claim and changes nothing, so the
+    /// probe's claim from the first ask is untouched (it frees itself when
+    /// the start returns early). Nothing is asked with no program status
+    /// connected.
+    ///
+    /// What still escapes: a hold made after this look, while the worktree
+    /// is made or the first message is sent (`send_message_with` never asks
+    /// the hold). That start goes on, as a running turn does, and only a
+    /// refusal at the end of its run changes the hold.
+    fn admit_again(&self, program: AgentProgram) -> Result<(), IntentError> {
+        let Some(programs) = self.inner.agents.programs() else {
+            return Ok(());
+        };
+        match programs.admit(program, Use::Message) {
+            Ok(_) => Ok(()),
             Err(NotAdmitted::Held { sentence, .. }) => Err(IntentError::ProgramHeld(sentence)),
             Err(NotAdmitted::ProbeBusy) => {
                 Err(IntentError::ProgramHeld(PROGRAM_HELD_CLASS.to_owned()))
