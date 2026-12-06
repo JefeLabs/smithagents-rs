@@ -1,0 +1,1821 @@
+//! The sign-in service: what this daemon knows of each sign-in it holds or
+//! uses, one row each, and how often it looks again.
+//!
+//! A sign-in is a pointer, never a credential: the daemon persists none.
+//! What the service keeps in the database is its own record of settings
+//! ([`record`]), under one key of the `settings` table. The rows themselves
+//! are derived from what the daemon already reads ([`rows`]).
+
+pub mod claude;
+pub mod declared;
+pub mod record;
+pub mod rows;
+pub mod schedule;
+pub mod sources;
+
+use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::future::{join_all, BoxFuture, FutureExt, Shared};
+use smithagents_core::event::{Event, EventKind};
+use smithagents_core::sign_ins::{
+    Account, EndsBy, SignIn, SignInKind, SignInState, SignInsOverview, DEFAULT_INTERVAL_MINS,
+    INTERVAL_CHOICES,
+};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, Notify, Semaphore};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::events::{EventBus, WeakEventBus};
+use crate::store::StoreError;
+use record::SignInsRecord;
+use schedule::{next_check, next_wait, RowTimes, Trigger};
+
+/// How many rows are checked at once.
+const AT_ONCE: usize = 4;
+
+/// The interval before the record is read.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_INTERVAL_MINS as u64 * 60);
+
+/// What one check found: a state, the sentence that goes with it, when it
+/// was made and, for a check that read an answer, what the answer held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    pub state: SignInState,
+    pub message: Option<String>,
+    pub at: DateTime<Utc>,
+    pub readings: Option<Readings>,
+}
+
+/// What a check read beyond the state. The account prints as `Some(..)`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Readings {
+    /// One of Claude Code's six spellings of `authMethod`.
+    pub auth_method: Option<String>,
+    pub account: Option<Account>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub ends_by: Option<EndsBy>,
+}
+
+/// One row of the overview, and what a check of it runs. A plan holds no
+/// manifest and nothing that could put one on the wire: only the row and the
+/// words of a check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowPlan {
+    pub row: SignIn,
+    pub check: RowCheck,
+}
+
+/// What a check of one row runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowCheck {
+    /// Nothing runs: the agents row of a program this daemon cannot run
+    /// (agy and Codex).
+    None,
+    /// `claude auth status --json`.
+    ClaudeCode,
+    /// A1's check of these plugins' secrets, then the declared check, if
+    /// any.
+    Plugin {
+        /// The ids of the plugins whose secrets are checked.
+        secrets_of: Vec<String>,
+        declared: Option<DeclaredCheck>,
+    },
+}
+
+/// The check a built-in plugin declares in `[sign_in.command]`: one of its
+/// commands, run with `args`, whose exit status alone is read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclaredCheck {
+    pub plugin_id: String,
+    /// What the sign-in is called (the row's name).
+    pub name: String,
+    /// The plugin command's name.
+    pub command: String,
+    /// The plugin command's label.
+    pub label: String,
+    pub args: Vec<String>,
+    /// The exit codes that mean signed out.
+    pub signed_out_exit: Vec<i32>,
+}
+
+/// What the service reads of the daemon, and where it keeps its record. The
+/// daemon's own is [`sources::DaemonSources`]; the timing tests give a fake.
+#[async_trait]
+pub trait SignInSources: Send + Sync + 'static {
+    /// Every row now, [`rows::ordered`]; runs nothing.
+    async fn rows(&self) -> Vec<RowPlan>;
+
+    /// Runs `row`'s check. `None` when it has nothing of its own to
+    /// remember (a plugin row with A1's check alone: the next `rows` shows
+    /// it). Never signs in or out.
+    async fn check(&self, row: &RowPlan) -> Option<Checked>;
+
+    /// The record of the service's settings.
+    async fn load(&self) -> SignInsRecord;
+
+    /// Writes the record.
+    ///
+    /// # Errors
+    /// The store's, when the record cannot be written.
+    async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError>;
+}
+
+/// Why a request of the service was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SignInError {
+    #[error("no sign-in by that id")]
+    NotFound,
+    #[error("The interval is 5, 15, 30, 60, 240 or 1440 minutes, or null for only when asked.")]
+    InvalidInterval,
+    #[error("The sign-in settings could not be saved.")]
+    Save(#[source] StoreError),
+}
+
+/// The check of one row that is under way: every asker of it holds a clone.
+type Flight = Shared<BoxFuture<'static, ()>>;
+
+#[derive(Default)]
+struct State {
+    /// The last check of each row.
+    lasts: HashMap<String, Checked>,
+    /// The rows marked `checking`.
+    checking: HashSet<String>,
+    /// The check of each row that is under way.
+    flights: HashMap<String, Flight>,
+    /// The overview last published (or set as the baseline).
+    published: Option<SignInsOverview>,
+    /// The record, once read.
+    record: Option<SignInsRecord>,
+    /// What the schedule remembers of each row.
+    times: HashMap<String, RowTimes>,
+    /// What started the check of each row that is under way.
+    triggers: HashMap<String, Trigger>,
+    /// The rows as the loop last derived them; `None` until it has.
+    plans: Option<Vec<RowPlan>>,
+    /// Something the rows are derived from changed: the loop derives them
+    /// again.
+    stale: bool,
+}
+
+struct Inner {
+    sources: Arc<dyn SignInSources>,
+    bus: WeakEventBus,
+    /// Cancelled by the daemon's token, or by [`SignInServiceHandle::shutdown`]
+    /// (a child of the daemon's: cancelling it never cancels the daemon).
+    cancel: CancellationToken,
+    /// Wakes the loop: a check ended, a change came, the interval was set.
+    wake: Notify,
+    /// Every check runs on it, never on the daemon's own task scope: a check
+    /// never keeps the daemon from its idle exit.
+    tracker: TaskTracker,
+    permits: Semaphore,
+    /// How many checks wait for one of the places.
+    waiting: AtomicUsize,
+    state: Mutex<State>,
+    /// One settings change at a time.
+    settings: tokio::sync::Mutex<()>,
+}
+
+/// The sign-in service: the overview of this daemon's sign-ins, a check of
+/// one row or all, and the interval setting.
+#[derive(Clone)]
+pub struct SignInService {
+    inner: Arc<Inner>,
+}
+
+impl SignInService {
+    /// A service over `sources`, publishing on `bus` and stopping its checks
+    /// when `cancel` is cancelled.
+    pub fn new(
+        sources: Arc<dyn SignInSources>,
+        bus: &EventBus,
+        cancel: CancellationToken,
+    ) -> SignInService {
+        SignInService {
+            inner: Arc::new(Inner {
+                sources,
+                bus: bus.downgrade(),
+                cancel: cancel.child_token(),
+                wake: Notify::new(),
+                tracker: TaskTracker::new(),
+                permits: Semaphore::new(AT_ONCE),
+                waiting: AtomicUsize::new(0),
+                state: Mutex::new(State::default()),
+                settings: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    /// Derives the rows again, merges each with its last check, publishes
+    /// when changed.
+    pub async fn overview(&self) -> SignInsOverview {
+        self.inner.current().await
+    }
+
+    /// Runs the checks of `id`, or of every row with one, and returns when
+    /// they ended; a row already being checked is joined, not checked again.
+    ///
+    /// # Errors
+    /// [`SignInError::NotFound`] for an id the overview does not hold.
+    pub async fn check_now(&self, id: Option<&str>) -> Result<(), SignInError> {
+        let flights = self.inner.begin(id, Trigger::Request).await?;
+        join_all(flights).await;
+        Ok(())
+    }
+
+    /// Marks the rows `checking`, publishes, and returns; the checks run in
+    /// tasks of their own.
+    ///
+    /// # Errors
+    /// [`SignInError::NotFound`], before anything is marked.
+    pub async fn request_check(&self, id: Option<&str>) -> Result<(), SignInError> {
+        self.inner.begin(id, Trigger::Request).await.map(drop)
+    }
+
+    /// Starts the service's own work: the start's checks of the agents rows,
+    /// the interval and change checks of every row, and the follower of
+    /// `bus` that tells it what changed. Everything runs on the service's
+    /// own tracker, never on the daemon's task scope, so none of it keeps
+    /// the daemon from its idle exit.
+    pub fn start(&self, bus: &EventBus) -> SignInServiceHandle {
+        let inner = &self.inner;
+        // Subscribed before the loop's baseline is taken: no change between
+        // the two is missed.
+        match bus.subscribe(None) {
+            Ok(subscription) => {
+                inner
+                    .tracker
+                    .spawn(follow(inner.clone(), subscription.live));
+            }
+            Err(_) => tracing::warn!("the sign-in service cannot follow the daemon's events"),
+        }
+        inner.tracker.spawn(run_loop(inner.clone(), Instant::now()));
+        SignInServiceHandle {
+            cancel: inner.cancel.clone(),
+            tracker: inner.tracker.clone(),
+        }
+    }
+
+    /// How many askers hold the check of `id` that is under way (the
+    /// service's own copy counts); 0 when none is.
+    #[cfg(test)]
+    fn askers(&self, id: &str) -> usize {
+        let state = self.inner.lock();
+        state
+            .flights
+            .get(id)
+            .and_then(Shared::strong_count)
+            .unwrap_or(0)
+    }
+
+    /// How many checks wait for one of the four places.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.inner.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Sets how often the daemon checks, in minutes; `None` is only when
+    /// asked.
+    ///
+    /// # Errors
+    /// [`SignInError::InvalidInterval`] for a number that is not a choice;
+    /// [`SignInError::Save`].
+    pub async fn set_interval(&self, interval_mins: Option<u32>) -> Result<(), SignInError> {
+        if interval_mins.is_some_and(|mins| !INTERVAL_CHOICES.contains(&mins)) {
+            return Err(SignInError::InvalidInterval);
+        }
+        let _one_change = self.inner.settings.lock().await;
+        let mut record = self.inner.record().await;
+        record.interval_mins = interval_mins;
+        self.inner
+            .sources
+            .save(&record)
+            .await
+            .map_err(SignInError::Save)?;
+        {
+            let mut state = self.inner.lock();
+            state.record = Some(record);
+            // Each row's back-off restarts from the new interval.
+            for times in state.times.values_mut() {
+                times.wait = None;
+            }
+        }
+        self.inner.current().await;
+        // Every row's next interval check is due at another time.
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+}
+
+/// What stops the service's own work: [`SignInService::start`] gives it.
+pub struct SignInServiceHandle {
+    cancel: CancellationToken,
+    tracker: TaskTracker,
+}
+
+impl SignInServiceHandle {
+    /// Cancels, closes the service's `TaskTracker` and waits for every task
+    /// on it: the loop, the follower, each `request_check` and each row's
+    /// check in flight (which, cancelled, ends at once and records nothing,
+    /// its process group killed with it), so nothing of the service runs
+    /// once it returns.
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        self.tracker.close();
+        self.tracker.wait().await;
+    }
+}
+
+/// The row as a person reads it: the plan's row with its last check merged
+/// in. An agents row takes the last check's state, sentence, time and
+/// readings. A plugin or provider row is the worse of what its secrets say
+/// and what its check said, with the worse one's sentence (the secrets' on a
+/// tie) and the newer time; secrets nothing has looked at say nothing.
+fn merged(plan: &RowPlan, last: Option<&Checked>, checking: bool) -> SignIn {
+    let mut row = plan.row.clone();
+    row.checking = checking;
+    let Some(last) = last else {
+        return row;
+    };
+    if row.kind == SignInKind::Agents {
+        row.state = last.state;
+        row.message = last.message.clone();
+        row.checked_at = Some(last.at);
+        if let Some(agents) = row.agents.as_mut() {
+            let readings = last.readings.clone().unwrap_or_default();
+            agents.auth_method = readings.auth_method;
+            agents.account = readings.account;
+            agents.ends_at = readings.ends_at;
+            agents.ends_by = readings.ends_by;
+        }
+        return row;
+    }
+    let check_wins = row.state == SignInState::Unchecked
+        || (last.state != row.state && last.state.worse(row.state) == last.state);
+    if check_wins {
+        row.state = last.state;
+        row.message = last.message.clone();
+    }
+    row.checked_at = row.checked_at.max(Some(last.at));
+    row
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The record: the one held, else the one read now.
+    async fn record(&self) -> SignInsRecord {
+        let held = self.lock().record.clone();
+        if let Some(record) = held {
+            return record;
+        }
+        let loaded = self.sources.load().await;
+        self.lock().record.get_or_insert(loaded).clone()
+    }
+
+    /// The overview of `rows`, published when it differs from the one last
+    /// published; the first one only sets the baseline. A row that is no
+    /// longer derived loses its last check.
+    fn publish(&self, rows: &[RowPlan], record: &SignInsRecord) -> SignInsOverview {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let derived = |id: &String| rows.iter().any(|plan| plan.row.id == *id);
+        state.lasts.retain(|id, _| derived(id));
+        state.times.retain(|id, _| derived(id));
+        let overview = SignInsOverview {
+            interval_mins: record.interval_mins(),
+            sign_ins: rows
+                .iter()
+                .map(|plan| {
+                    let id = &plan.row.id;
+                    merged(plan, state.lasts.get(id), state.checking.contains(id))
+                })
+                .collect(),
+        };
+        let changed = state
+            .published
+            .as_ref()
+            .is_some_and(|published| *published != overview);
+        state.published = Some(overview.clone());
+        drop(guard);
+        if changed {
+            if let Some(bus) = self.bus.upgrade() {
+                bus.publish(EventKind::SignInsUpdated {});
+            }
+        }
+        overview
+    }
+
+    /// The overview now.
+    async fn current(&self) -> SignInsOverview {
+        let rows = self.sources.rows().await;
+        let record = self.record().await;
+        self.publish(&rows, &record)
+    }
+
+    /// Marks the rows to check `checking`, publishes, and starts the check
+    /// of each that is not under way; answers what to wait for.
+    async fn begin(
+        self: &Arc<Self>,
+        id: Option<&str>,
+        trigger: Trigger,
+    ) -> Result<Vec<Flight>, SignInError> {
+        let rows = self.sources.rows().await;
+        let targets: Vec<&RowPlan> = match id {
+            Some(id) => vec![rows
+                .iter()
+                .find(|plan| plan.row.id == id)
+                .ok_or(SignInError::NotFound)?],
+            None => rows.iter().collect(),
+        };
+        let record = self.record().await;
+        let targets = targets.into_iter().map(|plan| (plan, trigger)).collect();
+        Ok(self.start_checks(&rows, &record, targets))
+    }
+
+    /// Marks the rows among `rows` that `targets` name (each with what
+    /// starts its check) `checking`, publishes, and starts the check of each
+    /// that has one and is not under way. The baseline is published first,
+    /// so that the marking is a change.
+    fn start_checks(
+        self: &Arc<Self>,
+        rows: &[RowPlan],
+        record: &SignInsRecord,
+        targets: Vec<(&RowPlan, Trigger)>,
+    ) -> Vec<Flight> {
+        self.publish(rows, record);
+        let flights = {
+            let mut state = self.lock();
+            targets
+                .into_iter()
+                .filter(|(plan, _)| plan.check != RowCheck::None)
+                .map(|(plan, trigger)| self.flight(&mut state, plan, trigger))
+                .collect()
+        };
+        self.publish(rows, record);
+        flights
+    }
+
+    /// The check of `plan`'s row that is under way, or a new one, run on
+    /// the tracker so that it ends even when nobody waits for it. A new one
+    /// sees what is there now, so a change that waits for a check is
+    /// answered by it.
+    fn flight(self: &Arc<Self>, state: &mut State, plan: &RowPlan, trigger: Trigger) -> Flight {
+        let id = &plan.row.id;
+        if let Some(flight) = state.flights.get(id) {
+            // A person who joins a check asked for it.
+            if trigger == Trigger::Request {
+                state.triggers.insert(id.clone(), trigger);
+            }
+            return flight.clone();
+        }
+        state.checking.insert(id.clone());
+        state.triggers.insert(id.clone(), trigger);
+        state.times.entry(id.clone()).or_default().changed_at = None;
+        let task = self.tracker.spawn(run_row(self.clone(), plan.clone()));
+        let flight = async move {
+            // A task that panicked has nothing to say; its row is cleared
+            // by `run_row` or not at all.
+            let _ended = task.await;
+        }
+        .boxed()
+        .shared();
+        state.flights.insert(id.clone(), flight.clone());
+        flight
+    }
+
+    /// One check, within one of the four places. `None` when none could be
+    /// had.
+    async fn checked_once(&self, plan: &RowPlan) -> Option<Option<Checked>> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let place = self.permits.acquire().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let _place = place.ok()?;
+        Some(self.sources.check(plan).await)
+    }
+}
+
+/// Clears a row's `checking` and its flight when its check's task ends in
+/// any way: normally through [`Clearing::finish`], else (a panic, a task
+/// dropped) when it is dropped, so a row is never left `checking` with a
+/// dead flight that every later check would join.
+struct Clearing {
+    inner: Arc<Inner>,
+    id: String,
+    done: bool,
+}
+
+impl Clearing {
+    /// Stores `checked` (if any), then clears the row, in one step. A check
+    /// that `ended` (it was not cancelled or lost) is also what the schedule
+    /// counts from, and the loop is woken either way.
+    fn finish(&mut self, checked: Option<Checked>, ended: bool) {
+        let mut state = self.inner.lock();
+        let trigger = state.triggers.remove(&self.id);
+        if ended {
+            let state_found = checked.as_ref().map_or(SignInState::Unchecked, |c| c.state);
+            state.record_end(&self.id, state_found, trigger.unwrap_or(Trigger::Request));
+        }
+        if let Some(checked) = checked {
+            state.lasts.insert(self.id.clone(), checked);
+        }
+        state.checking.remove(&self.id);
+        state.flights.remove(&self.id);
+        self.done = true;
+        drop(state);
+        self.inner.wake.notify_one();
+    }
+}
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(None, false);
+        }
+    }
+}
+
+impl State {
+    /// How often the daemon checks: the record's, the default before the
+    /// record is read; `None` is only when asked.
+    fn interval(&self) -> Option<Duration> {
+        self.record
+            .as_ref()
+            .map_or(Some(DEFAULT_INTERVAL), SignInsRecord::interval)
+    }
+
+    /// Remembers when the row's check ended and how long to wait for the
+    /// next interval check after it.
+    fn record_end(&mut self, id: &str, ended: SignInState, trigger: Trigger) {
+        // With no interval nothing is due by it, and any wait will do.
+        let interval = self.interval().unwrap_or(DEFAULT_INTERVAL);
+        let now = Instant::now();
+        let times = self.times.entry(id.to_owned()).or_default();
+        times.wait = Some(next_wait(interval, times.wait, ended, trigger));
+        times.last_end = Some(now);
+        if trigger == Trigger::Change {
+            times.last_change_check = Some(now);
+        }
+    }
+}
+
+/// One check; a panic in it is an ordinary end with nothing to store (said
+/// by the row's id and one fixed word), so the row is published like any
+/// other end.
+async fn checked_or_crashed(inner: &Inner, plan: &RowPlan) -> Option<Option<Checked>> {
+    let ended = AssertUnwindSafe(inner.checked_once(plan))
+        .catch_unwind()
+        .await;
+    ended.unwrap_or_else(|_| {
+        tracing::warn!(row = %plan.row.id, end = "crashed", "a sign-in was checked");
+        Some(None)
+    })
+}
+
+/// Runs the check of one row, stores its result and clears `checking` in one
+/// step, then publishes. A cancelled check records nothing.
+async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
+    let mut clearing = Clearing {
+        inner: inner.clone(),
+        id: plan.row.id.clone(),
+        done: false,
+    };
+    let ended = tokio::select! {
+        biased;
+        () = inner.cancel.cancelled() => None,
+        ended = checked_or_crashed(&inner, &plan) => ended,
+    };
+    let published = ended.is_some();
+    clearing.finish(ended.flatten(), published);
+    if published {
+        inner.current().await;
+    }
+}
+
+/// The agents rows with a check of their own, by id.
+fn agents_with_checks(rows: &[RowPlan]) -> HashSet<String> {
+    rows.iter()
+        .filter(|plan| plan.row.kind == SignInKind::Agents && plan.check != RowCheck::None)
+        .map(|plan| plan.row.id.clone())
+        .collect()
+}
+
+impl Inner {
+    /// Something the rows are derived from changed: the loop derives them
+    /// again.
+    fn mark_stale(&self) {
+        self.lock().stale = true;
+        self.wake.notify_one();
+    }
+
+    /// What Claude Code is signed in with may have changed: every agents row
+    /// with a check is to be checked after a quiet moment, and the rows are
+    /// derived again.
+    fn changed(&self) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        let agents = state.plans.as_deref().map(agents_with_checks);
+        for id in agents.into_iter().flatten() {
+            state.times.entry(id).or_default().changed_at = Some(now);
+        }
+        drop(state);
+        self.mark_stale();
+    }
+
+    /// What one event of the bus means for the schedule. Only the events
+    /// that change what a row reads count; the service's own is ignored.
+    fn heard(&self, kind: &EventKind) {
+        match kind {
+            EventKind::SecretsUpdated {} => self.changed(),
+            EventKind::PluginUpdated(_)
+            | EventKind::ProgramsUpdated {}
+            | EventKind::AgentCreated(_)
+            | EventKind::AgentUpdated(_)
+            | EventKind::AgentClosed { .. }
+            | EventKind::IntentCreated(_)
+            | EventKind::IntentUpdated(_) => self.mark_stale(),
+            _ => {}
+        }
+    }
+
+    /// Derives the rows, publishes when they changed and remembers them. An
+    /// agents row with a check that was not there before (a first agent of
+    /// another program) counts as a change.
+    async fn rederive(self: &Arc<Self>) -> Vec<RowPlan> {
+        self.lock().stale = false;
+        let rows = self.sources.rows().await;
+        let record = self.record().await;
+        self.publish(&rows, &record);
+        let now = Instant::now();
+        let mut state = self.lock();
+        if let Some(before) = state.plans.replace(rows.clone()) {
+            let known = agents_with_checks(&before);
+            for id in agents_with_checks(&rows).difference(&known) {
+                state.times.entry(id.clone()).or_default().changed_at = Some(now);
+            }
+        }
+        rows
+    }
+
+    /// The rows whose check is due now, each with what starts it, and when
+    /// the next of the others is due. A row whose check is under way is in
+    /// neither: its end wakes the loop.
+    fn due_and_next(&self, started: Instant) -> (Vec<(String, Trigger)>, Option<Instant>) {
+        let now = Instant::now();
+        let state = self.lock();
+        let interval = state.interval();
+        let (mut due, mut next) = (Vec::new(), None::<Instant>);
+        let rows = state.plans.as_deref().unwrap_or_default();
+        for plan in rows.iter().filter(|plan| plan.check != RowCheck::None) {
+            let id = &plan.row.id;
+            if state.flights.contains_key(id) {
+                continue;
+            }
+            let times = state.times.get(id).cloned().unwrap_or_default();
+            match next_check(&times, interval, started) {
+                Some((at, trigger)) if at <= now => due.push((id.clone(), trigger)),
+                Some((at, _)) => next = Some(next.map_or(at, |soonest| soonest.min(at))),
+                None => {}
+            }
+        }
+        (due, next)
+    }
+
+    /// Starts the checks of `due`, as every check starts: the rows read
+    /// `checking`, and the daemon says so.
+    async fn launch(self: &Arc<Self>, due: &[(String, Trigger)]) {
+        if due.is_empty() {
+            return;
+        }
+        let rows = self.lock().plans.clone().unwrap_or_default();
+        let record = self.record().await;
+        let targets = due
+            .iter()
+            .filter_map(|(id, trigger)| {
+                let plan = rows.iter().find(|plan| plan.row.id == *id)?;
+                Some((plan, *trigger))
+            })
+            .collect();
+        self.start_checks(&rows, &record, targets);
+    }
+}
+
+/// Tells the schedule what the daemon's bus says changed. It ends with the
+/// service, or with the bus.
+async fn follow(inner: Arc<Inner>, mut events: broadcast::Receiver<Event>) {
+    loop {
+        let heard = tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return,
+            heard = events.recv() => heard,
+        };
+        match heard {
+            Ok(event) => inner.heard(&event.kind),
+            // Events were missed, and one of them may have been a
+            // `secrets_updated`: a change, as that would be.
+            Err(RecvError::Lagged(_)) => inner.changed(),
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The service's loop: the start's checks of the agents rows, then, until
+/// the service stops, each row's check when its interval or a change
+/// says.
+async fn run_loop(inner: Arc<Inner>, started: Instant) {
+    let rows = inner.rederive().await;
+    let record = inner.record().await;
+    let at_start = rows
+        .iter()
+        .filter(|plan| plan.row.kind == SignInKind::Agents)
+        .map(|plan| (plan, Trigger::Start))
+        .collect();
+    inner.start_checks(&rows, &record, at_start);
+    loop {
+        let stale = inner.lock().stale;
+        if stale {
+            inner.rederive().await;
+        }
+        let (due, next) = inner.due_and_next(started);
+        inner.launch(&due).await;
+        let next = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return,
+            () = inner.wake.notified() => {}
+            () = next => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use smithagents_core::agent::AgentProgram;
+    use smithagents_core::event::EventKind;
+    use smithagents_core::sign_ins::SignInKind;
+    use tokio::sync::{broadcast, watch};
+    use tokio::time::Instant;
+
+    use super::rows::{agents_row, AgentsFacts};
+    use super::*;
+
+    /// A count a test can wait on without a sleep.
+    struct Counter(watch::Sender<usize>);
+
+    impl Counter {
+        fn new() -> Counter {
+            Counter(watch::channel(0).0)
+        }
+
+        fn add(&self) {
+            self.0.send_modify(|n| *n += 1);
+        }
+
+        fn sub(&self) {
+            self.0.send_modify(|n| *n -= 1);
+        }
+
+        fn get(&self) -> usize {
+            *self.0.borrow()
+        }
+
+        async fn until(&self, n: usize) {
+            let mut rx = self.0.subscribe();
+            rx.wait_for(|now| *now >= n)
+                .await
+                .unwrap_or_else(|e| panic!("the counter ended: {e}"));
+        }
+    }
+
+    /// A [`SignInSources`] with no store and no process: its rows are set by
+    /// the test, its check counts calls per id, waits on a gate the test
+    /// opens, tracks the most checks running at once and answers what the
+    /// test set; its record is kept in memory.
+    struct Fake {
+        rows: Mutex<Vec<RowPlan>>,
+        answers: Mutex<HashMap<String, Checked>>,
+        fallback: Mutex<Option<Checked>>,
+        calls: Mutex<HashMap<String, usize>>,
+        rows_asked: Counter,
+        running: Counter,
+        most: Counter,
+        total: Counter,
+        gate: watch::Sender<bool>,
+        record: Mutex<SignInsRecord>,
+        saves_fail: AtomicBool,
+        /// The ids whose check panics when it gets past the gate.
+        panics: Mutex<HashSet<String>>,
+        /// When each check of each row started.
+        starts: Mutex<HashMap<String, Vec<Instant>>>,
+        /// The ids whose check waits for ever (until dropped).
+        held: Mutex<HashSet<String>>,
+        /// The id of every check that started, in order.
+        started: watch::Sender<Vec<String>>,
+        /// The ids whose check's future was dropped before it answered.
+        dropped: Mutex<HashSet<String>>,
+        /// How many checks of each row answered.
+        answered: Mutex<HashMap<String, usize>>,
+    }
+
+    /// Says, when dropped before it is `done`, that a check's future was
+    /// dropped before it answered.
+    struct DropGuard<'a> {
+        dropped: &'a Mutex<HashSet<String>>,
+        id: String,
+        done: bool,
+    }
+
+    impl Drop for DropGuard<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                self.dropped.lock().unwrap().insert(self.id.clone());
+            }
+        }
+    }
+
+    impl Fake {
+        fn new(rows: Vec<RowPlan>, open: bool) -> Arc<Fake> {
+            Arc::new(Fake {
+                rows: Mutex::new(rows),
+                answers: Mutex::default(),
+                fallback: Mutex::new(None),
+                calls: Mutex::default(),
+                rows_asked: Counter::new(),
+                running: Counter::new(),
+                most: Counter::new(),
+                total: Counter::new(),
+                gate: watch::channel(open).0,
+                record: Mutex::new(SignInsRecord::default()),
+                saves_fail: AtomicBool::new(false),
+                panics: Mutex::default(),
+                starts: Mutex::default(),
+                held: Mutex::default(),
+                started: watch::channel(Vec::new()).0,
+                dropped: Mutex::default(),
+                answered: Mutex::default(),
+            })
+        }
+
+        fn calls(&self, id: &str) -> usize {
+            let calls = self.calls.lock().unwrap();
+            calls.get(id).copied().unwrap_or(0)
+        }
+
+        /// The row's check answers `state` from now on.
+        fn answer(&self, id: &str, state: SignInState) {
+            self.answer_with(
+                id,
+                Checked {
+                    state,
+                    message: None,
+                    at: at(),
+                    readings: None,
+                },
+            );
+        }
+
+        /// How long after `t0` each check of the row started.
+        fn since(&self, id: &str, t0: Instant) -> Vec<Duration> {
+            let starts = self.starts.lock().unwrap();
+            let at = starts.get(id).cloned().unwrap_or_default();
+            at.into_iter().map(|at| at - t0).collect()
+        }
+
+        /// [`since`](Self::since) in whole seconds.
+        fn offsets(&self, id: &str, t0: Instant) -> Vec<u64> {
+            let since = self.since(id, t0);
+            since.iter().map(Duration::as_secs).collect()
+        }
+
+        /// The minutes from `t0` to the first check of the row, then from
+        /// each check to the next, whole.
+        fn minutes_between_calls(&self, id: &str, t0: Instant) -> Vec<u64> {
+            let since = self.since(id, t0);
+            let before = std::iter::once(&Duration::ZERO).chain(since.iter());
+            before
+                .zip(since.iter())
+                .map(|(a, b)| (*b - *a).as_secs() / 60)
+                .collect()
+        }
+
+        /// The minutes from `asked` to each check of the row that started at
+        /// or after it, whole.
+        fn minutes_since(&self, asked: Instant, id: &str) -> Vec<u64> {
+            let starts = self.starts.lock().unwrap();
+            let at = starts.get(id).cloned().unwrap_or_default();
+            at.into_iter()
+                .filter(|at| *at >= asked)
+                .map(|at| (at - asked).as_secs() / 60)
+                .collect()
+        }
+
+        /// The row's check waits for ever, until it is dropped.
+        fn hold(&self, id: &str) {
+            self.held.lock().unwrap().insert(id.to_owned());
+        }
+
+        /// Until a check of the row has started.
+        async fn until_started(&self, id: &str) {
+            let mut rx = self.started.subscribe();
+            rx.wait_for(|ids| ids.iter().any(|started| started == id))
+                .await
+                .unwrap_or_else(|e| panic!("the record ended: {e}"));
+        }
+
+        /// Whether a check of the row was dropped before it answered.
+        fn dropped(&self, id: &str) -> bool {
+            self.dropped.lock().unwrap().contains(id)
+        }
+
+        /// How many checks of the row answered.
+        fn answers(&self, id: &str) -> usize {
+            self.answered.lock().unwrap().get(id).copied().unwrap_or(0)
+        }
+
+        fn open_gate(&self) {
+            self.gate.send_replace(true);
+        }
+
+        fn open_gate_with(&self, checked: Checked) {
+            *self.fallback.lock().unwrap() = Some(checked);
+            self.open_gate();
+        }
+
+        fn answer_with(&self, id: &str, checked: Checked) {
+            self.answers.lock().unwrap().insert(id.to_owned(), checked);
+        }
+
+        fn set_rows(&self, rows: Vec<RowPlan>) {
+            *self.rows.lock().unwrap() = rows;
+        }
+
+        fn saved(&self) -> SignInsRecord {
+            self.record.lock().unwrap().clone()
+        }
+
+        fn panic_on(&self, id: &str, yes: bool) {
+            let mut panics = self.panics.lock().unwrap();
+            if yes {
+                panics.insert(id.to_owned());
+            } else {
+                panics.remove(id);
+            }
+        }
+
+        fn fail_saves(&self) {
+            self.saves_fail.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl SignInSources for Fake {
+        async fn rows(&self) -> Vec<RowPlan> {
+            self.rows_asked.add();
+            self.rows.lock().unwrap().clone()
+        }
+
+        async fn check(&self, row: &RowPlan) -> Option<Checked> {
+            let id = row.row.id.clone();
+            *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
+            self.starts
+                .lock()
+                .unwrap()
+                .entry(id.clone())
+                .or_default()
+                .push(Instant::now());
+            self.started.send_modify(|ids| ids.push(id.clone()));
+            let mut guard = DropGuard {
+                dropped: &self.dropped,
+                id: id.clone(),
+                done: false,
+            };
+            let held = self.held.lock().unwrap().contains(&id);
+            if held {
+                std::future::pending::<()>().await;
+            }
+            self.total.add();
+            self.running.add();
+            let now = self.running.get();
+            self.most.0.send_modify(|most| *most = (*most).max(now));
+            let mut gate = self.gate.subscribe();
+            gate.wait_for(|open| *open)
+                .await
+                .unwrap_or_else(|e| panic!("the gate ended: {e}"));
+            self.running.sub();
+            let panics = self.panics.lock().unwrap().contains(&id);
+            assert!(!panics, "a made-up panic of the check of {id}");
+            let answer = self.answers.lock().unwrap().get(&id).cloned();
+            guard.done = true;
+            *self.answered.lock().unwrap().entry(id).or_default() += 1;
+            answer
+                .or_else(|| self.fallback.lock().unwrap().clone())
+                .or_else(|| Some(signed_in(at())))
+        }
+
+        async fn load(&self) -> SignInsRecord {
+            self.record.lock().unwrap().clone()
+        }
+
+        async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError> {
+            if self.saves_fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Corrupt("a made-up failure".into()));
+            }
+            *self.record.lock().unwrap() = record.clone();
+            Ok(())
+        }
+    }
+
+    fn time(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn at() -> DateTime<Utc> {
+        time("2026-12-06T10:00:00Z")
+    }
+
+    fn signed_in(at: DateTime<Utc>) -> Checked {
+        Checked {
+            state: SignInState::SignedIn,
+            message: None,
+            at,
+            readings: None,
+        }
+    }
+
+    fn readings() -> Readings {
+        Readings {
+            auth_method: Some("claude.ai".into()),
+            account: Some(Account {
+                email: Some("owner@example.com".into()),
+                organization: Some("Example Org".into()),
+                subscription: Some("max".into()),
+            }),
+            ends_at: None,
+            ends_by: None,
+        }
+    }
+
+    fn claude_row() -> RowPlan {
+        agents_row(&AgentsFacts {
+            program: AgentProgram::ClaudeCode,
+            label: "Claude Code",
+            command: "claude",
+            variables: Vec::new(),
+        })
+    }
+
+    /// A plugin row whose check is declared, as `rows()` gives it.
+    fn plugin_row_with_check(name: &str) -> RowPlan {
+        let mut plan = claude_row();
+        plan.row.id = format!("plugin:{name}");
+        plan.row.kind = SignInKind::Plugin;
+        plan.row.program = None;
+        plan.row.plugin_id = Some(name.to_owned());
+        plan.row.name = name.to_owned();
+        plan.row.agents = None;
+        plan.check = RowCheck::Plugin {
+            secrets_of: Vec::new(),
+            declared: None,
+        };
+        plan
+    }
+
+    /// The row of plugin `p` as its secrets and manifest say it.
+    fn derived(
+        id: &str,
+        state: SignInState,
+        message: Option<&str>,
+        checked_at: Option<DateTime<Utc>>,
+    ) -> RowPlan {
+        let mut plan = plugin_row_with_check(id.trim_start_matches("plugin:"));
+        plan.row.state = state;
+        plan.row.message = message.map(str::to_owned);
+        plan.row.checked_at = checked_at;
+        plan
+    }
+
+    fn service(rows: Vec<RowPlan>) -> (Arc<Fake>, SignInService, EventBus) {
+        build(rows, true)
+    }
+
+    fn gated(rows: Vec<RowPlan>) -> (Arc<Fake>, SignInService, EventBus) {
+        build(rows, false)
+    }
+
+    fn build(rows: Vec<RowPlan>, open: bool) -> (Arc<Fake>, SignInService, EventBus) {
+        let fake = Fake::new(rows, open);
+        let bus = EventBus::new(64);
+        let svc = SignInService::new(fake.clone(), &bus, CancellationToken::new());
+        (fake, svc, bus)
+    }
+
+    async fn next_kind(
+        events: &mut broadcast::Receiver<smithagents_core::event::Event>,
+    ) -> EventKind {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap_or_else(|e| panic!("no event came: {e}"))
+            .unwrap_or_else(|e| panic!("the bus ended: {e}"))
+            .kind
+    }
+
+    async fn no_event_within(
+        events: &mut broadcast::Receiver<smithagents_core::event::Event>,
+        within: Duration,
+    ) -> bool {
+        tokio::time::timeout(within, events.recv()).await.is_err()
+    }
+
+    async fn until<F, Fut>(mut ready: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..500 {
+            if ready().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the condition never held");
+    }
+
+    #[tokio::test]
+    async fn two_check_nows_run_one_check() {
+        let (fake, svc, _bus) = gated(vec![claude_row()]);
+        let first = svc.check_now(Some("agents:claude_code"));
+        let second = async {
+            fake.running.until(1).await;
+            svc.check_now(Some("agents:claude_code")).await
+        };
+        // The check is held by the service's copy, the first asker's and,
+        // once it has joined, the second's: three.
+        let opener = async {
+            until(|| async { svc.askers("agents:claude_code") >= 3 }).await;
+            fake.open_gate();
+        };
+        let (a, b, ()) = tokio::join!(first, second, opener);
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(fake.calls("agents:claude_code"), 1);
+    }
+
+    fn seven_plugin_rows() -> Vec<RowPlan> {
+        (0..7)
+            .map(|i| plugin_row_with_check(&format!("p{i}")))
+            .collect()
+    }
+
+    /// Until four checks run, the other three wait for a place and no
+    /// place is free.
+    async fn four_run_and_three_wait(fake: &Fake, svc: &SignInService) {
+        until(|| async {
+            fake.running.get() == 4
+                && svc.waiting() == 3
+                && svc.inner.permits.available_permits() == 0
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn seven_rows_run_four_at_a_time() {
+        let (fake, svc, _bus) = gated(seven_plugin_rows());
+        let all = svc.check_now(None);
+        let opener = async {
+            four_run_and_three_wait(&fake, &svc).await;
+            assert_eq!(fake.total.get(), 4, "a fifth waits for a place");
+            fake.open_gate();
+        };
+        let (done, ()) = tokio::join!(all, opener);
+        done.unwrap();
+        assert_eq!((fake.most.get(), fake.total.get()), (4, 7));
+    }
+
+    #[tokio::test]
+    async fn two_checks_of_every_row_at_once_never_run_more_than_four() {
+        let (fake, svc, _bus) = gated(seven_plugin_rows());
+        let (a, b) = (svc.check_now(None), svc.check_now(None));
+        let opener = async {
+            // Every row's check is held by the service, `a` and `b`.
+            until(|| async { (0..7).all(|i| svc.askers(&format!("plugin:p{i}")) >= 3) }).await;
+            four_run_and_three_wait(&fake, &svc).await;
+            fake.open_gate();
+        };
+        let (a, b, ()) = tokio::join!(a, b, opener);
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!((fake.most.get(), fake.total.get()), (4, 7));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_panics_does_not_wedge_its_row() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let mut events = bus.subscribe(None).unwrap().live;
+        svc.overview().await; // the baseline
+        fake.panic_on("agents:claude_code", true);
+        svc.check_now(None).await.unwrap();
+        // One event for the row reading checking, one for its end: a client
+        // that saw `checking` is told it is over, with no overview asked.
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
+        let row = svc.overview().await.sign_ins[0].clone();
+        assert_eq!((row.checking, row.state), (false, SignInState::Unchecked));
+        fake.panic_on("agents:claude_code", false);
+        svc.check_now(None).await.unwrap();
+        assert_eq!(fake.calls("agents:claude_code"), 2, "a new check ran");
+        assert_eq!(
+            svc.overview().await.sign_ins[0].state,
+            SignInState::SignedIn
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_askers_are_all_gone_still_ends_and_is_recorded() {
+        let (fake, svc, _bus) = gated(vec![claude_row()]);
+        let asker = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.check_now(None).await }
+        });
+        fake.running.until(1).await;
+        asker.abort();
+        assert!(asker.await.is_err(), "the asker was aborted");
+        fake.open_gate();
+        until(|| async { svc.overview().await.sign_ins[0].state == SignInState::SignedIn }).await;
+        assert!(!svc.overview().await.sign_ins[0].checking);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_reads_checking_until_its_result_and_each_change_is_announced() {
+        let (fake, svc, bus) = gated(vec![claude_row()]);
+        let mut events = bus.subscribe(None).unwrap().live;
+        svc.overview().await; // the baseline: nothing sent
+        svc.request_check(None).await.unwrap();
+        assert!(svc.overview().await.sign_ins[0].checking);
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
+        fake.open_gate_with(Checked {
+            state: SignInState::SignedIn,
+            message: None,
+            at: at(),
+            readings: Some(readings()),
+        });
+        until(|| async { !svc.overview().await.sign_ins[0].checking }).await;
+        let overview = svc.overview().await;
+        let row = &overview.sign_ins[0];
+        assert_eq!(
+            (row.state, row.agents.as_ref().unwrap().account.clone()),
+            (SignInState::SignedIn, readings().account)
+        );
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
+        svc.overview().await;
+        assert!(
+            no_event_within(&mut events, Duration::from_millis(200)).await,
+            "nothing changed, nothing sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_row_is_the_worse_of_its_secrets_and_its_check() {
+        let (t1, t2, t3) = (
+            time("2026-12-05T10:00:00Z"),
+            time("2026-12-05T10:01:00Z"),
+            time("2026-12-05T10:02:00Z"),
+        );
+        let (fake, svc, _bus) = service(vec![derived(
+            "plugin:p",
+            SignInState::SignedIn,
+            None,
+            Some(t1),
+        )]);
+        fake.answer_with(
+            "plugin:p",
+            Checked {
+                state: SignInState::Unknown,
+                message: Some("P's check failed (exit status 1)".into()),
+                at: t2,
+                readings: None,
+            },
+        );
+        svc.check_now(Some("plugin:p")).await.unwrap();
+        let row = svc.overview().await.sign_ins[0].clone();
+        assert_eq!(
+            (row.state, row.message.as_deref(), row.checked_at),
+            (
+                SignInState::Unknown,
+                Some("P's check failed (exit status 1)"),
+                Some(t2)
+            )
+        );
+        fake.set_rows(vec![derived(
+            "plugin:p",
+            SignInState::SignedOut,
+            Some("token: nothing is set"),
+            Some(t3),
+        )]);
+        let row = svc.overview().await.sign_ins[0].clone();
+        assert_eq!(
+            (row.state, row.message.as_deref(), row.checked_at),
+            (
+                SignInState::SignedOut,
+                Some("token: nothing is set"),
+                Some(t3)
+            )
+        );
+        fake.set_rows(vec![derived(
+            "plugin:p",
+            SignInState::Unknown,
+            Some("its secret could not be read"),
+            Some(t1),
+        )]);
+        let tie = svc.overview().await.sign_ins[0].clone();
+        assert_eq!(
+            (tie.state, tie.message.as_deref(), tie.checked_at),
+            (
+                SignInState::Unknown,
+                Some("its secret could not be read"),
+                Some(t2)
+            ),
+            "a tie: the secrets' message, the newer time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_that_says_signed_in_is_not_held_back_by_secrets_nothing_has_looked_at() {
+        let (_fake, svc, _bus) = service(vec![derived(
+            "plugin:p",
+            SignInState::Unchecked,
+            None,
+            None,
+        )]);
+        svc.check_now(None).await.unwrap();
+        let row = svc.overview().await.sign_ins[0].clone();
+        assert_eq!(
+            (row.state, row.checked_at),
+            (SignInState::SignedIn, Some(at()))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_check_of_a_row_that_is_no_longer_derived_is_dropped() {
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        svc.check_now(None).await.unwrap();
+        assert_eq!(
+            svc.overview().await.sign_ins[0].state,
+            SignInState::SignedIn
+        );
+        fake.set_rows(Vec::new());
+        assert!(svc.overview().await.sign_ins.is_empty());
+        fake.set_rows(vec![claude_row()]);
+        assert_eq!(
+            svc.overview().await.sign_ins[0].state,
+            SignInState::Unchecked
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_id_is_not_found_and_the_interval_is_one_of_the_choices() {
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        assert!(matches!(
+            svc.check_now(Some("plugin:nope")).await,
+            Err(SignInError::NotFound)
+        ));
+        assert!(matches!(
+            svc.request_check(Some("plugin:nope")).await,
+            Err(SignInError::NotFound)
+        ));
+        assert!(matches!(
+            svc.set_interval(Some(7)).await,
+            Err(SignInError::InvalidInterval)
+        ));
+        svc.set_interval(None).await.unwrap();
+        assert_eq!(
+            (
+                svc.overview().await.interval_mins,
+                fake.saved().interval_mins
+            ),
+            (None, None)
+        );
+        fake.fail_saves();
+        assert_eq!(
+            svc.set_interval(Some(60)).await.unwrap_err().to_string(),
+            "The sign-in settings could not be saved."
+        );
+        assert_eq!(
+            svc.overview().await.interval_mins,
+            None,
+            "a failed save changes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_check_records_nothing_and_leaves_no_row_checking() {
+        let fake = Fake::new(vec![claude_row()], false);
+        let cancel = CancellationToken::new();
+        let svc = SignInService::new(fake.clone(), &EventBus::new(8), cancel.clone());
+        svc.request_check(None).await.unwrap();
+        fake.running.until(1).await;
+        cancel.cancel();
+        until(|| async { !svc.overview().await.sign_ins[0].checking }).await;
+        assert_eq!(
+            svc.overview().await.sign_ins[0].state,
+            SignInState::Unchecked
+        );
+    }
+
+    /// The agents row of Codex, as a daemon that cannot run it derives it.
+    fn codex_row() -> RowPlan {
+        let mut plan = agents_row(&AgentsFacts {
+            program: AgentProgram::Codex,
+            label: "Codex",
+            command: "codex",
+            variables: Vec::new(),
+        });
+        plan.check = RowCheck::None;
+        plan.row.state = SignInState::Unknown;
+        plan
+    }
+
+    // Everything below waits on the paused tokio clock: the fake answers at
+    // once and records the instant of each call.
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_row_backs_off_to_four_hours_and_a_person_resets_it() {
+        let (fake, svc, bus) = service(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let handle = svc.start(&bus);
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_secs(
+            (15 + 30 + 60 + 120 + 240 + 240) * 60 + 1,
+        ))
+        .await;
+        assert_eq!(
+            fake.minutes_between_calls("plugin:p", t0),
+            [15, 30, 60, 120, 240, 240]
+        );
+        svc.check_now(Some("plugin:p")).await.unwrap();
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_secs(16 * 60)).await;
+        assert_eq!(fake.minutes_since(asked, "plugin:p"), [0, 15]); // the person's, then one interval later
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_start_checks_the_agents_at_once_and_the_rest_one_interval_later() {
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0], vec![])
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0, 900], vec![900])
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_checks_the_agents_once_after_two_quiet_seconds() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        for at_ms in [70_000, 70_500, 71_000] {
+            tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+            bus.publish(EventKind::SecretsUpdated {});
+        }
+        tokio::time::sleep_until(t0 + Duration::from_secs(74)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73],
+            "one check, two seconds after the last change"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(80)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(132)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73],
+            "within 60 seconds of a check it waits"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(134)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73, 133],
+            "deferred to the 60-second mark, not dropped"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_when_asked_runs_no_interval_check() {
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        svc.set_interval(None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0], vec![])
+        );
+        svc.check_now(Some("plugin:p")).await.unwrap();
+        assert_eq!(
+            fake.offsets("plugin:p", t0),
+            [24 * 60 * 60],
+            "a person's check still runs"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_program_s_row_appears_on_its_event_and_shutdown_stops_everything() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let mut events = bus.subscribe(None).unwrap().live;
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while events.try_recv().is_ok() {}
+        fake.set_rows(vec![claude_row(), codex_row()]); // codex_row: RowCheck::None, unknown
+        bus.publish(EventKind::ProgramsUpdated {});
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // the event first: `overview()` itself re-derives and publishes, so it is read only after
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| e.kind == EventKind::SignInsUpdated {}),
+            "the follower re-derived and announced the new row"
+        );
+        let ids: Vec<String> = svc
+            .overview()
+            .await
+            .sign_ins
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, ["agents:claude_code", "agents:codex"]);
+        handle.shutdown().await;
+        let before = fake.offsets("agents:claude_code", t0);
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            before,
+            "nothing runs after shutdown"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_check_in_flight_and_drops_it() {
+        // `fake.hold(id)`: that row's check waits for ever; `fake.dropped(id)`: its check's
+        // future was dropped before it answered (a guard in the fake's future sets it on drop).
+        // That the check's child process dies with it is proved on a real one, in
+        // `tests/sign_ins.rs` (`shutdown_kills_what_a_check_started`).
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        fake.hold("plugin:p");
+        let handle = svc.start(&bus);
+        svc.request_check(Some("plugin:p")).await.unwrap();
+        fake.until_started("plugin:p").await;
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .unwrap_or_else(|_| panic!("shutdown did not return with a check held"));
+        assert!(fake.dropped("plugin:p"), "the held check was not dropped");
+        assert_eq!(
+            fake.answers("plugin:p"),
+            0,
+            "a cancelled check records nothing"
+        );
+        assert!(
+            !svc.overview().await.sign_ins[1].checking,
+            "no row is left checking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interval_check_comes_at_the_interval_and_not_a_moment_before() {
+        let (fake, svc, bus) = service(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        let ms = Duration::from_millis(10);
+        let calls = || fake.calls("plugin:p");
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60) - ms).await;
+        assert_eq!(calls(), 0, "just before the interval");
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60) + ms).await;
+        assert_eq!(calls(), 1, "just after it");
+        // it ended unknown: the next wait is twice the interval
+        tokio::time::sleep_until(t0 + Duration::from_secs(45 * 60) - ms).await;
+        assert_eq!(calls(), 1, "just before the doubled wait");
+        tokio::time::sleep_until(t0 + Duration::from_secs(45 * 60) + ms).await;
+        assert_eq!(calls(), 2, "just after it");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_waits_for_the_sixty_second_mark_to_the_millisecond() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep_until(t0 + Duration::from_secs(50)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        let ms = Duration::from_millis(10);
+        tokio::time::sleep_until(t0 + Duration::from_secs(60) - ms).await;
+        assert_eq!(fake.calls("agents:claude_code"), 1, "just before the mark");
+        tokio::time::sleep_until(t0 + Duration::from_secs(60) + ms).await;
+        assert_eq!(fake.calls("agents:claude_code"), 2, "just after it");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagged_bus_rederives_and_the_loop_keeps_going() {
+        let fake = Fake::new(vec![claude_row()], true);
+        let bus = EventBus::new(2);
+        let svc = SignInService::new(fake.clone(), &bus, CancellationToken::new());
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = fake.rows_asked.get();
+        // more events than the bus keeps, with no chance to read between them
+        for _ in 0..5 {
+            bus.publish(EventKind::SignInsUpdated {});
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            fake.rows_asked.get() > asked,
+            "a receiver that lagged derived the rows again"
+        );
+        // A lost event may have been a `secrets_updated`: the lag counts as
+        // a change, checked at the 60-second mark.
+        tokio::time::sleep_until(t0 + Duration::from_secs(61)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 60],
+            "a lag is a change"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(100)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(121)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 60, 120],
+            "the follower and the loop still work"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_interval_moves_the_next_check_of_a_row_already_checked() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        svc.set_interval(Some(5)).await.unwrap();
+        tokio::time::sleep_until(t0 + Duration::from_secs(301)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 300],
+            "15 to 5 minutes: five minutes after the last check"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interval_set_after_only_when_asked_counts_from_the_last_check() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        svc.set_interval(None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        svc.set_interval(Some(5)).await.unwrap();
+        tokio::time::sleep_until(t0 + Duration::from_secs(301)).await;
+        assert_eq!(fake.offsets("agents:claude_code", t0), [0, 300]);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_who_joins_a_check_under_way_asked_for_it() {
+        let (fake, svc, bus) = gated(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
+        fake.running.until(1).await; // the interval's check, held
+        let joiner = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.check_now(Some("plugin:p")).await }
+        });
+        until(|| async { svc.askers("plugin:p") >= 2 }).await;
+        fake.open_gate();
+        joiner.await.unwrap().unwrap();
+        let ended = Instant::now();
+        // the interval, not the back-off of an interval check that ended unknown
+        tokio::time::sleep_until(ended + Duration::from_secs(15 * 60) - Duration::from_millis(100))
+            .await;
+        assert_eq!(fake.calls("plugin:p"), 1);
+        tokio::time::sleep_until(ended + Duration::from_secs(15 * 60) + Duration::from_millis(100))
+            .await;
+        assert_eq!(fake.calls("plugin:p"), 2);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_while_a_check_is_under_way_is_checked_after_it() {
+        let (fake, svc, bus) = gated(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep_until(t0 + Duration::from_secs(10)).await;
+        fake.running.until(1).await; // the start's check, held
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        fake.open_gate();
+        tokio::time::sleep_until(t0 + Duration::from_secs(69)).await;
+        assert_eq!(fake.calls("agents:claude_code"), 1);
+        tokio::time::sleep_until(t0 + Duration::from_secs(72)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 71],
+            "a minute after the check that was under way ended"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_agents_row_with_a_check_is_checked_as_after_a_change() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut agy = claude_row();
+        agy.row.id = "agents:agy".into();
+        fake.set_rows(vec![claude_row(), agy]);
+        bus.publish(EventKind::ProgramsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(8)).await;
+        assert_eq!(
+            fake.offsets("agents:agy", t0),
+            [7],
+            "two quiet seconds after it appeared, not a whole interval"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_steady_stream_of_changes_is_checked_once_a_minute() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        for n in 0..20 {
+            tokio::time::sleep_until(t0 + Duration::from_secs(3 + 10 * n)).await;
+            bus.publish(EventKind::SecretsUpdated {});
+        }
+        tokio::time::sleep_until(t0 + Duration::from_secs(200)).await;
+        assert_eq!(fake.offsets("agents:claude_code", t0), [0, 60, 120, 180]);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_bus_ends_the_follower_and_the_loop_goes_on() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(svc.inner.tracker.len(), 2, "the loop and the follower");
+        drop(bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            svc.inner.tracker.len(),
+            1,
+            "the follower ended, the loop did not"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
+        assert_eq!(fake.offsets("agents:claude_code", t0), [0, 900]);
+        handle.shutdown().await;
+    }
+}

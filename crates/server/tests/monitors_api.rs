@@ -276,6 +276,7 @@ async fn fixture_over(store: Store, monitors: bool) -> Fx {
         secrets,
         limits: None,
         programs: None,
+        sign_ins: None,
         monitors,
         tasks,
         token: Arc::from(TOKEN),

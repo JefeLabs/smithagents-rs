@@ -116,6 +116,7 @@ async fn build_state(tmp: &TempDir, harness: FakeHarness) -> AppState {
         secrets,
         limits: None,
         programs: None,
+        sign_ins: None,
         monitors: None,
         tasks,
         token: Arc::from(TOKEN),

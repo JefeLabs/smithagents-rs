@@ -84,13 +84,17 @@ pub enum EventKind {
     /// not notify may want to show: a mute, a level falling, a state, its
     /// notes, an alert opened or recovered in silence.
     MonitorUpdated(Monitor),
+    /// The sign-ins overview changed: a state, a check starting or ending, a
+    /// sentence, a time or the settings. It carries nothing; a client reads
+    /// `GET /v1/sign-ins`.
+    SignInsUpdated {},
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 16] = [
+    pub const TYPES: [&'static str; 17] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -107,6 +111,7 @@ impl EventKind {
         "alert_raised",
         "alert_recovered",
         "monitor_updated",
+        "sign_ins_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -128,6 +133,7 @@ impl EventKind {
             EventKind::AlertRaised(_) => "alert_raised",
             EventKind::AlertRecovered(_) => "alert_recovered",
             EventKind::MonitorUpdated(_) => "monitor_updated",
+            EventKind::SignInsUpdated {} => "sign_ins_updated",
         }
     }
 }
@@ -538,6 +544,10 @@ mod tests {
             (
                 EventKind::MonitorUpdated(monitor()),
                 format!(r#"{{"type":"monitor_updated","data":{MONITOR_JSON}}}"#),
+            ),
+            (
+                EventKind::SignInsUpdated {},
+                r#"{"type":"sign_ins_updated","data":{}}"#.to_owned(),
             ),
         ]
     }

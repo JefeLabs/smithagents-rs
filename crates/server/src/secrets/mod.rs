@@ -63,7 +63,7 @@ use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 /// What the daemon's log gives for an agent environment that could not be
 /// put together: a class that names no variable.
 pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
-pub use self::agent_env::{AgentEnv, AgentEnvSource};
+pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
     MAX_AGENT_VARIABLES,
@@ -531,7 +531,10 @@ impl AgentEnvSource for SecretsService {
     /// gives, never by its name. Each at `warn` when it is new, else at
     /// `debug`.
     async fn agent_env(&self) -> Result<AgentEnv, String> {
-        self.inner.agent_env(&|_| false).await
+        self.inner
+            .agent_env(&|_| false)
+            .await
+            .map_err(|failure| failure.sentence())
     }
 
     /// The same, with the variables `skip` says yes to never resolved.
@@ -539,6 +542,25 @@ impl AgentEnvSource for SecretsService {
         &self,
         skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
     ) -> Result<AgentEnv, String> {
+        self.inner
+            .agent_env(skip)
+            .await
+            .map_err(|failure| failure.sentence())
+    }
+}
+
+impl SecretsService {
+    /// The agents' environment as [`AgentEnvSource::agent_env_except`]
+    /// resolves it, its failure in parts: the sign-in service tells a sign-in
+    /// variable that does not resolve from any other failure.
+    ///
+    /// # Errors
+    /// [`EnvFailure`] when the file cannot be used or a variable does not
+    /// resolve.
+    pub async fn agent_env_parts(
+        &self,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, EnvFailure> {
         self.inner.agent_env(skip).await
     }
 }
@@ -872,11 +894,11 @@ impl Inner {
     async fn agent_env(
         self: &Arc<Self>,
         skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
-    ) -> Result<AgentEnv, String> {
+    ) -> Result<AgentEnv, EnvFailure> {
         let variables = self.variables().await;
         self.env_by_the_file(variables.as_ref().err());
         let mut variables =
-            variables.map_err(|unusable| agent_env::file_unusable(unusable.sentence()))?;
+            variables.map_err(|unusable| EnvFailure::File(unusable.sentence().to_owned()))?;
         variables.retain(|variable| !skip(&variable.name));
         let resolved: Vec<(String, Result<Secret, Unresolved>)> = stream::iter(variables)
             .map(move |variable| async move {
@@ -896,7 +918,8 @@ impl Inner {
         if failed.is_empty() {
             Ok(AgentEnv::new(values))
         } else {
-            Err(agent_env::unresolved(failed))
+            failed.sort();
+            Err(EnvFailure::Variables(failed))
         }
     }
 

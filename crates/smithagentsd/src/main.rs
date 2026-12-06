@@ -47,6 +47,8 @@ use smithagents_server::queue::Scheduler;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::sign_ins::sources::DaemonSources;
+use smithagents_server::sign_ins::{SignInService, SignInServiceHandle};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use smithagents_server::tls::{
@@ -358,6 +360,15 @@ async fn run(
         .await?;
     let held_programs = program_service.clone();
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
+    let (sign_ins, sign_in_handle) = start_sign_ins(
+        &store,
+        &secrets,
+        &plugins,
+        &program_service,
+        paths,
+        &bus,
+        &tasks,
+    );
     let (monitors, monitor_engine) = start_monitors(&store, &bus, &plugins, &tasks);
     let programs = Programs::new(program_service.clone(), tasks.clone());
     let harness: Arc<dyn Harness> = Arc::new(programs);
@@ -440,6 +451,7 @@ async fn run(
         secrets,
         limits: Some(limits.clone()),
         programs: Some(program_service),
+        sign_ins: Some(sign_ins.clone()),
         monitors: Some(monitors.clone()),
         tasks: tasks.clone(),
         token: Arc::from(token.as_str()),
@@ -513,6 +525,9 @@ async fn run(
     tasks.shutdown(SHUTDOWN_GRACE).await;
     program_handle.shutdown().await;
     monitor_engine.shutdown().await;
+    // A check in flight is dropped and its process group killed; none is
+    // waited for, and none outlives the store.
+    sign_in_handle.shutdown().await;
     // No sample wakes the scheduler once it has stopped; a sample in
     // progress is cut short, a disk read that hangs left to its thread.
     sampler.shutdown().await;
@@ -522,6 +537,33 @@ async fn run(
     store.close().await;
     remove_lockfile(paths);
     Ok(served?)
+}
+
+/// Builds the sign-in service over the daemon's own parts and starts it:
+/// its checks of Claude Code at the start, on the interval and after a
+/// change. It runs on a tracker of its own, never on `tasks`, so a check
+/// never keeps the daemon from its idle exit; its token is a child of the
+/// daemon's, so a stopping daemon waits for no check. Nothing here delays
+/// readiness: the start's checks run in the service's own tasks.
+fn start_sign_ins(
+    store: &Store,
+    secrets: &SecretsService,
+    plugins: &PluginManager,
+    programs: &ProgramService,
+    paths: &Paths,
+    bus: &EventBus,
+    tasks: &TaskScope,
+) -> (SignInService, SignInServiceHandle) {
+    let sources = DaemonSources::new(
+        store.clone(),
+        secrets.clone(),
+        plugins.clone(),
+        programs.clone(),
+        paths.home.clone(),
+    );
+    let service = SignInService::new(Arc::new(sources), bus, tasks.child_token());
+    let handle = service.start(bus);
+    (service, handle)
 }
 
 /// `CommandFinder::default()` with the overrides the four flags make:

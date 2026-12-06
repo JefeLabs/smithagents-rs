@@ -928,6 +928,7 @@ async fn github_on(store: Store) -> Github {
         secrets,
         limits: None,
         programs: None,
+        sign_ins: None,
         monitors: None,
         tasks,
         token: Arc::from(DAEMON_TOKEN),

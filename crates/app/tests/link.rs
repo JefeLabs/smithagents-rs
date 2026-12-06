@@ -451,7 +451,16 @@ fn config_with_agent_env(home: &TestHome) -> LinkConfig {
     .unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut cfg = config(home);
-    cfg.spawn_mut().unwrap().env.push((
+    // The daemon's start sign-in check resolves `[agent_env]` for Claude Code
+    // (Decision 6) and would record the variable's state before the app's
+    // first overview, at a moment this test cannot fix. With no Claude Code
+    // to run (`--claude-bin` names a file that is not there), `runnable`
+    // refuses and nothing resolves it, so `Unchecked` stays the state at
+    // connect.
+    let spawn = cfg.spawn_mut().unwrap();
+    assert_eq!(spawn.args[0], "--claude-bin");
+    spawn.args[1] = home.path().join("no-claude").into();
+    spawn.env.push((
         "SMITHAGENTS_SECRET_A1_LINK_ONE".into(),
         "a1-link-fake-5ecret".into(),
     ));

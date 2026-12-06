@@ -52,6 +52,33 @@ if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
   fi
   exit 1
 fi
+# `auth` (the daemon's sign-in check) is answered next, before anything of a
+# run is recorded, so a check never touches what a test reads after a turn.
+#   FAKE_CLAUDE_AUTH_LOG             each `auth` run appends "$*", one line
+#   FAKE_CLAUDE_AUTH_ENV_NAMES_FILE  overwritten with its environment's NAMES, sorted
+#   FAKE_CLAUDE_AUTH_STATUS_FILE     printed on stdout (nothing when unset)
+#   FAKE_CLAUDE_AUTH_STATUS_EXIT     its exit code (default 0)
+#   FAKE_CLAUDE_AUTH_SLEEP           seconds to sleep first, in a background child it waits for
+#   FAKE_CLAUDE_AUTH_CHILD_PID_FILE  receives that sleeping child's pid
+#   FAKE_CLAUDE_AUTH_HOLD_FILE       waits while this file exists (a test removes it)
+# It always writes LEAK-5ecret-stderr on stderr, which the daemon never reads.
+if [ "$1" = "auth" ]; then
+  if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"; fi
+  if [ -n "$FAKE_CLAUDE_AUTH_ENV_NAMES_FILE" ]; then
+    awk 'BEGIN { for (name in ENVIRON) print name }' | LC_ALL=C sort > "$FAKE_CLAUDE_AUTH_ENV_NAMES_FILE"
+  fi
+  echo LEAK-5ecret-stderr >&2
+  if [ -n "$FAKE_CLAUDE_AUTH_SLEEP" ]; then
+    sleep "$FAKE_CLAUDE_AUTH_SLEEP" &
+    if [ -n "$FAKE_CLAUDE_AUTH_CHILD_PID_FILE" ]; then echo $! > "$FAKE_CLAUDE_AUTH_CHILD_PID_FILE"; fi
+    wait $!
+  fi
+  if [ -n "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; then
+    while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; do sleep 0.05; done
+  fi
+  if [ -n "$FAKE_CLAUDE_AUTH_STATUS_FILE" ]; then cat "$FAKE_CLAUDE_AUTH_STATUS_FILE"; fi
+  exit "${FAKE_CLAUDE_AUTH_STATUS_EXIT:-0}"
+fi
 # What the environment holds is written next, before any other branch: one that
 # exits early still has it recorded. awk reads the names and values from its own
 # environment, so no value passes through the shell's words.

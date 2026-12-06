@@ -239,6 +239,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         secrets,
         limits: (!setup.no_limits).then(|| limits.clone()),
         programs,
+        sign_ins: None,
         monitors: None,
         tasks,
         token: Arc::from(TOKEN),
@@ -2406,6 +2407,25 @@ async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_error(&body, "programs_unavailable");
         assert_eq!(body["message"], "the program status is not connected");
+    }
+}
+
+#[tokio::test]
+async fn the_sign_in_routes_answer_503_without_the_service() {
+    let fx = default_fx().await;
+    for (method, path, body) in [
+        (Method::GET, "/v1/sign-ins", None),
+        (Method::POST, "/v1/sign-ins/check", Some(json!({}))),
+        (
+            Method::PUT,
+            "/v1/sign-ins/settings",
+            Some(json!({"interval_mins": 15})),
+        ),
+    ] {
+        let (status, body) = fx.call(method, path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_error(&body, "sign_ins_unavailable");
+        assert_eq!(body["message"], "the sign-in service is not connected");
     }
 }
 

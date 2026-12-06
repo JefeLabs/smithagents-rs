@@ -21,6 +21,12 @@ label = "GitHub sign-in"
 help = "Run: gh auth login"
 from_command = { command = "gh", args = ["auth", "token"] }
 
+# Shown to the owner; never run by the daemon. The secret's gh auth token is the check.
+[sign_in.command]
+command = "gh"
+sign_in = ["auth", "login"]
+sign_out = ["auth", "logout"]
+
 [[settings]]
 key = "repositories"
 label = "Repositories (owner/name)"

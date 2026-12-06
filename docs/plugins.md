@@ -303,6 +303,19 @@ where = { status = ["open"] }                # optional: a preset filter
 # adapter = "codex"                         # one of the daemon's adapters
 # command = "example"                       # one of the manifest's [[commands]]
 # fixed_env = { EXAMPLE_NO_UPDATE = "1" }   # optional: set on every run of the command
+
+# A plugin that signs in may add (see "Sign-in in the manifest" below):
+# [sign_in]
+# label = "Example account"                 # optional: 1 to 64 characters; the plugin's name when left out
+# secrets = ["token"]                       # optional: the secret keys it is made of; every secret with hosts when left out
+# help = "Sign in with the Example CLI."    # optional: at most 300 characters
+#
+# [sign_in.command]                         # optional: how it is signed in and checked
+# command = "example"                       # one of the manifest's [[commands]]
+# sign_in = ["login"]                       # shown, never run by the daemon
+# sign_out = ["logout"]                     # optional: shown, never run by the daemon
+# check = ["status"]                        # optional: run by the daemon; its exit status alone is read
+# signed_out_exit = [4]                     # optional: the exit codes of check that mean signed out
 ```
 
 Names the parser enforces (a manifest that breaks one is refused, and the
@@ -330,6 +343,11 @@ plugin does not load; where the reason goes is said below):
 | `[provides.agent.command] command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
 | `plan_windows_args` | given when `plan_windows` is `own_run`, and only then: 1 to 16 arguments, each 1 to 128 characters with no control character |
 | a `fixed_env` value | 1 to 256 characters, no control character |
+| `[sign_in]` `label`, `help` | `label` 1 to 64 characters, `help` at most 300, each as a label (not blank, no hidden character) |
+| `[sign_in]` `secrets` | each must be a key of the manifest's `[[secrets]]`, and named once |
+| `[sign_in.command]` `command` | must name one of the manifest's `[[commands]]` |
+| the arguments of `[sign_in.command]` (`sign_in`, `sign_out`, `check`) | at most 16, each 1 to 128 characters with no control character |
+| `signed_out_exit` of `[sign_in.command]` | exit codes from 1 to 255, and only with a `check` |
 
 A **hidden character** is a control character, or one that draws nothing
 (or only a blank) or reorders or breaks the text around it: U+00AD,
@@ -462,6 +480,48 @@ the manifest can be judged from its own text.
   keeps it, so an embedded provider wins over a folder's. A provider that
   is not honoured still loads, and its status still lists `agent` in
   `provides`.
+
+### Sign-in in the manifest
+
+`[sign_in]` says that a plugin signs in, which secrets the sign-in is made
+of and how a person signs in and is checked. The daemon lists every sign-in
+and checks them; [sign-ins](sign-ins.md) says how. It is a declaration the
+host reads: no function and no type of the contract changes, and the
+contract version is not raised. A plugin without `[sign_in]` that has a
+secret with hosts still has its row, made of those secrets.
+
+- `label`: what the sign-in is called, 1 to 64 characters; the plugin's
+  name when left out.
+- `secrets`: the keys of the declared secrets the sign-in is made of. Left
+  out, every secret with hosts.
+- `help`: a sentence for the person, at most 300 characters. It is what an
+  installed plugin's row shows in place of a command.
+- `[sign_in.command]`: `command`, one of the manifest's `[[commands]]`, and
+  the arguments of each thing done with it. `sign_in` (required) and
+  `sign_out` are lines **shown to the owner and never run** by the daemon;
+  `check`, when given, is the one line the daemon runs, with its exit
+  status alone read: 0 reads `signed_in` (the command says it is signed in;
+  nothing asks its service), a code listed in `signed_out_exit` is
+  signed out, any other code is a check that could not tell. Only a
+  built-in plugin's `[sign_in.command]` is shown or run: an installed
+  plugin's is checked when the manifest is read, and only its `help` is
+  shown. The command may be one that has `env` (a vault's CLI does).
+
+A manifest that breaks one of these is refused, with one sentence each
+(none quotes the file):
+
+| Rule | Sentence |
+| --- | --- |
+| a secret in `secrets` the plugin does not declare | `a sign-in names a secret the plugin does not declare` |
+| a secret named twice in `secrets` | `a sign-in names a secret twice` |
+| no secrets to check (`secrets = []`, or none with hosts) and no `check` | `a sign-in with no secrets needs a check command` |
+| a `command` that is not one of the manifest's commands | `a sign-in's command is not one the plugin declares` |
+| an argument that is empty, longer than 128 characters or holds a control character, or more than 16 | `a sign-in's command has an argument that is empty, too long or holds a control character, or more than 16` |
+| `signed_out_exit` without a `check` | `a sign-in's signed_out_exit needs a check command` |
+| an exit code outside 1 to 255 | `a sign-in's exit codes must be 1 to 255` |
+
+A `label` or `help` that is blank, too long or holds a hidden character is
+refused with the sentence every label has.
 
 ## Typed fields, roles and shapes
 

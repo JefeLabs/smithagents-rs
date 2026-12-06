@@ -742,6 +742,7 @@ async fn keyset_pagination_for_agents_and_intents_handles_ties_and_http_routes()
         secrets,
         limits: None,
         programs: None,
+        sign_ins: None,
         monitors: None,
         tasks,
         token: Arc::from("tok"),

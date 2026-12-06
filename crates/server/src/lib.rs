@@ -20,6 +20,7 @@ pub mod repo_coord;
 pub mod repo_identity;
 pub mod secrets;
 pub mod service;
+pub mod sign_ins;
 pub mod store;
 pub mod tasks;
 #[cfg(test)]

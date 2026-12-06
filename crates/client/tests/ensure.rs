@@ -31,7 +31,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
 use common::{
-    claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo, shell_script, TestHome,
+    claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo,
+    seq_after_the_start_sign_in_check, shell_script, TestHome, K,
 };
 
 /// Bounds each wait in these tests: a hang is a failure, not a stuck run.
@@ -108,6 +109,8 @@ async fn ensure_starts_daemon_when_none_running() {
         assert_eq!(read_lockfile(home.path()).unwrap(), None);
 
         let client = ensure(&home).await;
+        // The start's sign-in check publishes K events (see `common::K`).
+        seq_after_the_start_sign_in_check(&client, K).await;
         let health = client.health().await.unwrap();
         let info = read_lockfile(home.path())
             .unwrap()
@@ -115,7 +118,7 @@ async fn ensure_starts_daemon_when_none_running() {
         assert_eq!(health.pid, info.pid);
         assert_eq!(health.version, VERSION);
         assert_eq!(health.running_agents, 0);
-        assert_eq!(health.latest_seq, 0);
+        assert_eq!(health.latest_seq, K);
         // Not the whole answer: it holds the home of the user running the test.
         assert_eq!(health.instance_id.len(), 16, "{:?}", health.instance_id);
         assert!(health.instance_id.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1067,8 +1070,13 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
         let client = ready(&home, &with_a_stand_in_claude()).await;
-        let base = base_after_the_start_check(&client).await;
-        assert_eq!(base, 1, "the start's one programs_updated");
+        base_after_the_start_check(&client).await;
+        let base = seq_after_the_start_sign_in_check(&client, 1 + K).await;
+        assert_eq!(
+            base,
+            1 + K,
+            "the start's programs_updated and its sign-in check's two"
+        );
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -1083,12 +1091,13 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
 
         common::stop_daemon(home.path());
         let client = ready(&home, &with_a_stand_in_claude()).await;
-        let new_base = base_after_the_start_check(&client).await;
+        base_after_the_start_check(&client).await;
+        let new_base = seq_after_the_start_sign_in_check(&client, 1 + K).await;
         let after = client.health().await.unwrap();
         assert_ne!(after.pid, before.pid, "the daemon was not restarted");
         assert_ne!(after.instance_id, before.instance_id);
         assert_eq!(after.latest_seq, new_base);
-        assert_eq!(new_base, 1);
+        assert_eq!(new_base, 1 + K);
 
         // Resuming from the old daemon's seq would silently skip events.
         let err = within("events", client.events(Some(before.latest_seq)))
@@ -1116,7 +1125,8 @@ async fn events_stream_yields_agent_created() {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
         let client = ready(&home, &with_a_stand_in_claude()).await;
-        let base = base_after_the_start_check(&client).await;
+        base_after_the_start_check(&client).await;
+        let base = seq_after_the_start_sign_in_check(&client, 1 + K).await;
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await

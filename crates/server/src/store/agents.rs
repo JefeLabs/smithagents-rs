@@ -1,8 +1,11 @@
 //! Agent persistence, keyset pagination, and open-agent checks.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
-use smithagents_core::agent::{Agent, AgentState};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::IntentState;
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 
@@ -44,6 +47,33 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
 }
 
 impl Store {
+    /// The programs in use: the default program, those of the open agents and
+    /// those of the intents not yet resolved (an intent with no program is the
+    /// default's). A spelling this build does not know is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn programs_in_use(&self) -> Result<BTreeSet<AgentProgram>, StoreError> {
+        let mut programs = BTreeSet::from([self.agent_defaults().await?.program]);
+        let open: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT program FROM agents WHERE closed_at IS NULL")
+                .fetch_all(self.state.reader())
+                .await?;
+        let unresolved: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT program FROM intents WHERE state <> ? AND program IS NOT NULL",
+        )
+        .bind(enum_to_str(&IntentState::Resolved)?)
+        .fetch_all(self.state.reader())
+        .await?;
+        programs.extend(
+            open.iter()
+                .chain(&unresolved)
+                .filter_map(|spelling| enum_from_str::<AgentProgram>(spelling).ok()),
+        );
+        Ok(programs)
+    }
+
     /// # Errors
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.

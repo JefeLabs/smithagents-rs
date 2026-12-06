@@ -39,6 +39,7 @@ use smithagents_core::program::{ProgramStatus, ProgramsStatus};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
+use smithagents_core::sign_ins::{SignInCheckRequest, SignInSettingsRequest, SignInsOverview};
 use uuid::Uuid;
 
 const WIRE_SCHEMA_REL: &str = "crates/core/wire-schema.json";
@@ -200,7 +201,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 74] = [
+    let entries: [(&str, Result<Value, String>); 77] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -277,6 +278,12 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
             schema_entry::<SetSourceControlRequest>(),
         ),
         ("ShapeRecords", schema_entry::<ShapeRecords>()),
+        ("SignInCheckRequest", schema_entry::<SignInCheckRequest>()),
+        (
+            "SignInSettingsRequest",
+            schema_entry::<SignInSettingsRequest>(),
+        ),
+        ("SignInsOverview", schema_entry::<SignInsOverview>()),
         ("StartRunsRequest", schema_entry::<StartRunsRequest>()),
         ("ToolInfo", schema_entry::<ToolInfo>()),
         ("ValuesPage", schema_entry::<ValuesPage>()),

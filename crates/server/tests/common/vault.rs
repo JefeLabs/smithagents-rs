@@ -15,7 +15,9 @@ use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::plugins::{LoadedPlugin, Origin, PluginBackend};
 
 /// The vault's manifest: its command, given the vault's own secret `config`
-/// as `FAKE_VAULT_CONFIG`, and the secrets role bound to that command.
+/// as `FAKE_VAULT_CONFIG`, the secrets role bound to that command, and its
+/// `[sign_in]` (the vault's: `login`, `logout` and a `status` check whose
+/// exit 4 means signed out).
 pub const VAULT_MANIFEST: &str = r#"id = "fake-vault"
 name = "Fake Vault"
 version = "0.1.0"
@@ -42,6 +44,18 @@ args = ["get", "{reference}"]
 timeout_secs = 10
 not_found_exit = [3]
 signed_out_exit = [4]
+
+[sign_in]
+label = "Fake Vault"
+secrets = []
+help = "Sign in with the Fake Vault CLI where the daemon runs."
+
+[sign_in.command]
+command = "fake-vault"
+sign_in = ["login"]
+sign_out = ["logout"]
+check = ["status"]
+signed_out_exit = [4]
 "#;
 
 const FAKE_VAULT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-vault");
@@ -65,6 +79,9 @@ impl FakeVault {
         let to = bin.join("fake-vault");
         fs::copy(FAKE_VAULT, &to).unwrap();
         fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
+        // Run once, untimed, writing nothing: a first start of a new file
+        // can be slow or refused under load.
+        smithagents_test_support::warm(&to);
         FakeVault { bin, dir }
     }
 

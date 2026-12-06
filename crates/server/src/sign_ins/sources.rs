@@ -1,0 +1,260 @@
+//! What the sign-in service reads of this daemon: its store, its secrets, its
+//! plugins and its programs. It derives the rows and runs a row's check; it
+//! never signs in or out.
+//!
+//! The daemon's log says of a check its row id and one word, never a
+//! sentence of the row (which can name a variable), an account, or text a
+//! program printed.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+
+use async_trait::async_trait;
+use chrono::Utc;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::SecretsOverview;
+use smithagents_core::sign_ins::SignInState;
+use smithagents_plugin_host::CommandRunError;
+
+use super::claude::{
+    env_outcome, in_effect, outcome, run_auth_status, unusable_outcome, StatusRun,
+};
+use super::declared::{check_secrets, declared_outcome, run_declared};
+use super::record::{self, SignInsRecord};
+use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts};
+use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInSources};
+use crate::plugins::{ManagerError, PluginManager};
+use crate::programs::ProgramService;
+use crate::secrets::SecretsService;
+use crate::store::{Store, StoreError};
+
+/// The words the log says of a check's end.
+const CHECKED: &str = "checked";
+const UNREADABLE: &str = "unreadable";
+const DID_NOT_ANSWER: &str = "did not answer";
+const NOT_FOUND: &str = "not found";
+const NOT_RUN: &str = "not run";
+
+/// The daemon's own sources of the sign-in service.
+pub struct DaemonSources {
+    store: Store,
+    secrets: SecretsService,
+    plugins: PluginManager,
+    programs: ProgramService,
+    home: PathBuf,
+    /// The word each row's check last ended with, to tell a change from a
+    /// repeat.
+    ends: Mutex<HashMap<String, String>>,
+}
+
+impl DaemonSources {
+    /// Sources over the daemon's parts; `home` is where a check runs.
+    pub fn new(
+        store: Store,
+        secrets: SecretsService,
+        plugins: PluginManager,
+        programs: ProgramService,
+        home: PathBuf,
+    ) -> DaemonSources {
+        DaemonSources {
+            store,
+            secrets,
+            plugins,
+            programs,
+            home,
+            ends: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The programs in use: an error is logged and Claude Code alone is
+    /// taken.
+    async fn programs_in_use(&self) -> BTreeSet<AgentProgram> {
+        match self.store.programs_in_use().await {
+            Ok(programs) => programs,
+            Err(_) => {
+                tracing::warn!("the programs in use could not be read; Claude Code alone is used");
+                BTreeSet::from([AgentProgram::ClaudeCode])
+            }
+        }
+    }
+
+    /// The agents row of each program in use.
+    fn agents_rows(
+        &self,
+        programs: &BTreeSet<AgentProgram>,
+        overview: &SecretsOverview,
+    ) -> Vec<RowPlan> {
+        let rules = self.programs.rules();
+        let providers = self.plugins.agent_providers();
+        programs
+            .iter()
+            .map(|program| {
+                let command = providers
+                    .iter()
+                    .find(|provider| provider.program() == Some(*program))
+                    .map(|provider| provider.command());
+                let variables = overview
+                    .agent_env
+                    .iter()
+                    .filter(|variable| rules.program_of(&variable.name) == Some(*program))
+                    .map(|variable| variable.name.clone())
+                    .collect();
+                agents_row(&AgentsFacts {
+                    program: *program,
+                    label: command.map_or(program.name(), |command| command.label.as_str()),
+                    command: command.map_or(program.adapter(), |command| command.name.as_str()),
+                    variables,
+                })
+            })
+            .collect()
+    }
+
+    /// Says how a check ended: its row id and one word.
+    fn log_end(&self, id: &str, word: &str) {
+        let changed = {
+            let mut ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
+            ends.insert(id.to_owned(), word.to_owned()).as_deref() != Some(word)
+        };
+        match (changed, word == CHECKED) {
+            (false, _) => tracing::debug!(row = %id, end = %word, "a sign-in was checked"),
+            (true, true) => tracing::info!(row = %id, end = %word, "a sign-in was checked"),
+            (true, false) => tracing::warn!(row = %id, end = %word, "a sign-in was checked"),
+        }
+    }
+
+    /// `claude auth status --json` as the agents run it, and the word its
+    /// end is logged as.
+    async fn check_claude(&self) -> (Checked, String) {
+        let run = match self.programs.runnable(AgentProgram::ClaudeCode).await {
+            Ok(run) => run,
+            Err(unusable) => return (unusable_outcome(&unusable, Utc::now()), NOT_RUN.into()),
+        };
+        let rules = run.rules.clone();
+        let skip = move |name: &str| {
+            rules
+                .program_of(name)
+                .is_some_and(|owner| owner != AgentProgram::ClaudeCode)
+        };
+        let env = match self.secrets.agent_env_parts(&skip).await {
+            Ok(env) => env,
+            Err(failure) => {
+                let checked = env_outcome(&run.rules, &failure, Utc::now());
+                return (checked, NOT_RUN.into());
+            }
+        };
+        let status = run_auth_status(&run.file, &env, &run.rules, &run.fixed_env, &self.home).await;
+        let ended = Ended::of(&status);
+        let checked = outcome(&in_effect(&env, &run.rules), status, Utc::now());
+        let word = ended.word(checked.state);
+        (checked, word)
+    }
+
+    /// A1's check of the plugins' secrets, then the declared check, if any.
+    async fn check_plugin(
+        &self,
+        id: &str,
+        secrets_of: &[String],
+        declared: Option<&DeclaredCheck>,
+    ) -> Option<Checked> {
+        check_secrets(&self.secrets, secrets_of).await;
+        let declared = declared?;
+        let ended = run_declared(&self.plugins, declared, &self.home).await;
+        self.log_end(id, &declared_word(declared, &ended));
+        Some(declared_outcome(declared, ended, Utc::now()))
+    }
+}
+
+/// How a run of `claude auth status` ended, with nothing of what it
+/// printed: what its log word is made of beside the outcome's state.
+enum Ended {
+    Exit(i32),
+    Unreadable,
+    NotFound,
+    TimedOut,
+}
+
+impl Ended {
+    fn of(run: &StatusRun) -> Ended {
+        match run {
+            StatusRun::Exited { code, .. } => Ended::Exit(*code),
+            StatusRun::NoStatus | StatusRun::TooMuch | StatusRun::NotStarted => Ended::Unreadable,
+            StatusRun::NotFound => Ended::NotFound,
+            StatusRun::TimedOut => Ended::TimedOut,
+        }
+    }
+
+    /// The word the end is logged as, given the state the outcome read from
+    /// it (which has already read the answer: no answer is read again here).
+    /// An answer that says no sign-in is a normal end at any exit status; an
+    /// exit 0 that left `unknown` was unreadable.
+    fn word(&self, state: SignInState) -> String {
+        match self {
+            Ended::Exit(_) if state == SignInState::SignedOut => CHECKED.to_owned(),
+            Ended::Exit(0) if state == SignInState::Unknown => UNREADABLE.to_owned(),
+            Ended::Exit(0 | 1) => CHECKED.to_owned(),
+            Ended::Exit(code) => format!("exit status {code}"),
+            Ended::Unreadable => UNREADABLE.to_owned(),
+            Ended::NotFound => NOT_FOUND.to_owned(),
+            Ended::TimedOut => DID_NOT_ANSWER.to_owned(),
+        }
+    }
+}
+
+/// The word an end of a declared check is logged as.
+fn declared_word(check: &DeclaredCheck, ended: &Result<(), ManagerError>) -> String {
+    match ended {
+        Ok(()) => CHECKED.to_owned(),
+        Err(ManagerError::Command(CommandRunError::Failed { status: Some(n) })) => {
+            if check.signed_out_exit.contains(n) {
+                CHECKED.to_owned()
+            } else {
+                format!("exit status {n}")
+            }
+        }
+        Err(ManagerError::Command(CommandRunError::Failed { status: None })) => {
+            UNREADABLE.to_owned()
+        }
+        Err(ManagerError::Command(CommandRunError::Timeout)) => DID_NOT_ANSWER.to_owned(),
+        Err(ManagerError::Command(CommandRunError::NotFound)) => NOT_FOUND.to_owned(),
+        Err(_) => NOT_RUN.to_owned(),
+    }
+}
+
+#[async_trait]
+impl SignInSources for DaemonSources {
+    async fn rows(&self) -> Vec<RowPlan> {
+        let overview = self.secrets.overview().await;
+        let programs = self.programs_in_use().await;
+        let mut rows = self.agents_rows(&programs, &overview);
+        for plugin in self.plugins.sign_in_plugins().await {
+            rows.extend(provider_row(&plugin, &overview));
+            rows.extend(plugin_row(&plugin, &overview));
+        }
+        ordered(rows)
+    }
+
+    async fn check(&self, row: &RowPlan) -> Option<Checked> {
+        let id = row.row.id.as_str();
+        match &row.check {
+            RowCheck::None => None,
+            RowCheck::ClaudeCode => {
+                let (checked, word) = self.check_claude().await;
+                self.log_end(id, &word);
+                Some(checked)
+            }
+            RowCheck::Plugin {
+                secrets_of,
+                declared,
+            } => self.check_plugin(id, secrets_of, declared.as_ref()).await,
+        }
+    }
+
+    async fn load(&self) -> SignInsRecord {
+        record::load(&self.store).await
+    }
+
+    async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError> {
+        record::save(&self.store, record).await
+    }
+}

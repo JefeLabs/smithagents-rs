@@ -4832,6 +4832,7 @@ fn api_on(store: &Store, bus: &EventBus, manager: &PluginManager) -> Api {
             secrets,
             limits: None,
             programs: None,
+            sign_ins: None,
             monitors: None,
             tasks,
             token: Arc::from(DAEMON_TOKEN),

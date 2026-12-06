@@ -73,6 +73,47 @@ fn workspace_root() -> &'static Path {
         .expect("crates/client sits two levels below the workspace root")
 }
 
+/// How many `sign_ins_updated` events every daemon publishes at its start: its
+/// check of Claude Code marks the row `checking` and publishes, then ends in
+/// a state and publishes again.
+pub const K: u64 = 2;
+
+/// Waits until the start's sign-in check of `client`'s daemon has ended (the
+/// row of `agents:claude_code` is neither `unchecked` nor `checking`) and the
+/// daemon's `latest_seq` is at least `at_least` (the events of the start's
+/// other checks counted with the two of this one), and answers that seq. The
+/// wait is bounded by `READY_PATIENCE`; a failure panics with what it saw.
+pub async fn seq_after_the_start_sign_in_check(client: &Client, at_least: u64) -> u64 {
+    use smithagents_core::sign_ins::SignInState;
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        let overview = client
+            .sign_ins()
+            .await
+            .unwrap_or_else(|e| panic!("the sign-ins could not be read: {e}"));
+        let checked = overview
+            .sign_ins
+            .iter()
+            .find(|row| row.id == "agents:claude_code")
+            .is_some_and(|row| row.state != SignInState::Unchecked && !row.checking);
+        if checked {
+            let seq = client
+                .health()
+                .await
+                .unwrap_or_else(|e| panic!("the health could not be read: {e}"))
+                .latest_seq;
+            if seq >= at_least {
+                return seq;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the start's sign-in check did not end with seq {at_least} within {READY_PATIENCE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// `c.connect()`, asked again while the daemon it started on `fake` is
 /// still starting (as the link asks again), for up to a minute. Panics, with
 /// the daemon's log, on any other failure.
