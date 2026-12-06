@@ -42,9 +42,17 @@ pub(super) async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>>
 pub(super) async fn catalog(State(s): State<AppState>) -> Result<Json<Catalog>, ApiError> {
     detached(&s.tasks, async move {
         let mut catalog = s.plugins.catalog().await;
-        // The monitors of this daemon, when it runs any.
+        // The monitors of this daemon, when it runs any. A failure reading
+        // them leaves the rest of the catalog: `monitors` is then empty,
+        // which says "none, or not readable now", never "none exist".
         if let Some(monitors) = &s.monitors {
-            catalog.monitors = monitors.list(None).await?;
+            match monitors.list(None).await {
+                Ok(list) => catalog.monitors = list,
+                Err(e) => tracing::warn!(
+                    reason = %e.reason(),
+                    "the catalog could not read the monitors"
+                ),
+            }
         }
         Ok::<_, ApiError>(catalog)
     })

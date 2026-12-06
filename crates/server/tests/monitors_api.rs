@@ -4,6 +4,7 @@
 //! status, its code and its fixed sentence, and that none of them quotes a
 //! value the request carried (a marker text is put in each).
 
+mod common;
 #[path = "common/monitors.rs"]
 mod monitors_support;
 
@@ -33,6 +34,8 @@ use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::{Store, StoreError, StoredMonitor};
 use smithagents_server::tasks::TaskScope;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -200,11 +203,16 @@ fn agent_services(
 /// before this answers; `monitors` says whether the service is built. The
 /// runtime's clock is paused for the whole test.
 async fn fixture(monitors: bool) -> Fx {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     // Opened before pausing: the pool's connect has a timer of its own.
     let store = Store::open_in_memory()
         .await
         .unwrap_or_else(|e| panic!("the store did not open: {e}"));
+    fixture_over(store, monitors).await
+}
+
+/// `fixture` over a store the caller opened (before the clock is paused).
+async fn fixture_over(store: Store, monitors: bool) -> Fx {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     tokio::time::pause();
     let frozen = freeze();
     let clock = Arc::new(std::sync::Mutex::new(time("2026-12-05T08:00:00Z")));
@@ -1072,6 +1080,46 @@ async fn records_by_shape_answers_sorted_limited_and_says_what_it_left_out() {
     let (status, none) = fx.get("/v1/records?shape=change&limit=9999").await;
     assert_eq!(status, StatusCode::OK, "{none}");
     assert_eq!(none["records"], json!([]));
+}
+
+#[tokio::test]
+async fn a_failure_reading_the_monitors_leaves_the_rest_of_the_catalog() {
+    let logs = common::logs::logs();
+    // A store in files, so the test can break one table of its own database.
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let db = dir.path().join("s.db");
+    let store = Store::open(&db)
+        .await
+        .unwrap_or_else(|e| panic!("the store did not open: {e}"));
+    let raw = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap_or_else(|e| panic!("a raw connection did not open: {e}"));
+    let fx = fixture_over(store, true).await;
+    let (status, whole) = fx.get("/v1/catalog").await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    assert!(!whole["monitors"].as_array().is_none_or(Vec::is_empty));
+
+    // The open alerts can no longer be read: so the monitors cannot be.
+    sqlx::query("DROP TABLE alerts")
+        .execute(&raw)
+        .await
+        .unwrap_or_else(|e| panic!("the table was not dropped: {e}"));
+    let (status, monitors) = fx.get("/v1/monitors").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{monitors}");
+
+    let (status, catalog) = fx.get("/v1/catalog").await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog["monitors"], json!([]));
+    // Every other part of the catalog is as it was.
+    let mut left = catalog.clone();
+    let mut before = whole.clone();
+    left["monitors"] = Value::Null;
+    before["monitors"] = Value::Null;
+    assert_eq!(left, before);
+    // The failure is logged by its class, never by the store's text.
+    assert!(!logs
+        .lines_with(&["reason=database", "the catalog could not read the monitors"])
+        .is_empty());
 }
 
 #[tokio::test]
