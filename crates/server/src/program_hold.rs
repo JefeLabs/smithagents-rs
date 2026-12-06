@@ -321,9 +321,11 @@ impl HoldState {
     /// the program already has this reason, end and `under`: even while it
     /// probes, since a probe is a person's Try again and a second setter's
     /// re-set must not turn it back into a plain hold. "The same hold" means
-    /// the same reason, `under` and `until` as stored now, so a timed hold
-    /// that Try again moved to its probe is a different one: a setter never
-    /// re-sets a timed hold during a probe.
+    /// the same reason, `under` and `until` as stored now, and the first
+    /// back-off (`backoff_mins == BACKOFF_FIRST_MINS`; `probing` itself is not
+    /// compared). A timed hold that Try again moved to its probe has another
+    /// `until`, so a setter's re-set of it is a different hold: it replaces
+    /// the probing hold with a fresh one that is not probing.
     pub fn set(
         &mut self,
         reason: HoldReason,
