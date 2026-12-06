@@ -36,8 +36,10 @@ pub struct PluginSignIn {
 impl PluginSignIn {
     fn of(plugin: &Managed) -> PluginSignIn {
         let manifest = &plugin.manifest;
-        let enabled = plugin.live().enabled;
-        let state = status::raw_state(plugin, &plugin.live());
+        let (enabled, state) = {
+            let live = plugin.live();
+            (live.enabled, status::raw_state(plugin, &live))
+        };
         let decl = manifest.sign_in().cloned();
         let keys = match &decl {
             Some(decl) => decl.secret_keys(manifest.secrets()),

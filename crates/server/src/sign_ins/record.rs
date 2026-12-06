@@ -152,7 +152,25 @@ mod tests {
             .set_setting(SIGN_INS_KEY, &json!("not a record"))
             .await
             .unwrap();
-        // And one warning naming the key.
         assert_eq!(load(&store).await, SignInsRecord::default());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_logs_one_warning_naming_the_key_and_none_of_its_text() {
+        let (log, _capturing) = crate::test_log::Log::capture();
+        let store = Store::open_in_memory().await.unwrap();
+        store
+            .set_setting(
+                SIGN_INS_KEY,
+                &json!({"version": 2, "interval_mins": "LEAK-5ecret"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load(&store).await, SignInsRecord::default());
+        let lines = log.lines("");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+        assert!(lines[0].contains(SIGN_INS_KEY), "{lines:?}");
+        assert!(!lines[0].contains("LEAK-5ecret"), "{lines:?}");
     }
 }
