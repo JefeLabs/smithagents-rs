@@ -189,6 +189,20 @@ fn a_wrong_declaration_is_refused_with_its_rule() {
             "a brace is only ever part of a whole {key}",
         ),
         (
+            replace(
+                "message = \"{title} has waited since {updated_at}\"",
+                "message = \"\"",
+            ),
+            "and is not blank",
+        ),
+        (
+            replace(
+                "message = \"{title} has waited since {updated_at}\"",
+                "message = \"   \"",
+            ),
+            "and is not blank",
+        ),
+        (
             replace("resource = \"issue\"", "resource = \"nope\""),
             "is not one of the manifest's resources",
         ),

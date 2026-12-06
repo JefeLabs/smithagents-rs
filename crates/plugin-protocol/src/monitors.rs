@@ -165,7 +165,7 @@ impl RuleError {
             RuleError::BadMessage => concat!(
                 "a message is at most ",
                 max_message_chars!(),
-                " characters, with no hidden character, and a brace is only ever part of a whole {key}"
+                " characters, with no hidden character, and a brace is only ever part of a whole {key}, and is not blank"
             ),
             RuleError::CountMessageKeys => "a count monitor's message may only name {count}",
             RuleError::UnknownPlaceholder => "a message names a key the resource does not declare",
@@ -245,6 +245,9 @@ fn span_secs(text: Option<&str>, bad: RuleError) -> Result<Option<u64>, RuleErro
 /// monitor's names only `{count}`, an `each` monitor's only `declared` keys
 /// and the built-ins.
 fn check_message(kind: MonitorKind, template: &str, declared: &[&str]) -> Result<(), RuleError> {
+    if template.trim().is_empty() {
+        return Err(RuleError::BadMessage);
+    }
     let keys = message_keys(template)?;
     let known = |key: &&str| declared.contains(key) || MESSAGE_BUILT_INS.contains(key);
     match kind {
