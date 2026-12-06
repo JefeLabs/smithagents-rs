@@ -14508,7 +14508,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The program's hold, when its sign-in is known to fail."
+              "description": "The sign-in's own hold of the program, when it is filled. Always\n`null` in this build, even while the program hold holds the program:\nthe service neither sets nor reads the program hold yet."
             },
             "label": {
               "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
@@ -14526,7 +14526,7 @@
                   "type": "null"
                 }
               ],
-              "description": "What the last turn showed of the sign-in."
+              "description": "What the last turn showed of the sign-in. Always `null` in this\nbuild: nothing reads a turn into it yet."
             },
             "variables": {
               "description": "The sign-in variables `[agent_env]` names, sorted.",
@@ -14912,7 +14912,7 @@
           "oneOf": [
             {
               "const": "signed_in",
-              "description": "A sign-in is set for it (the last check found one), and its last use,\nif any, was not refused.",
+              "description": "A sign-in is set for it: the last check found one. It does not say\nthe service accepts it, and a program the program hold holds can\nstill read `signed_in`.",
               "type": "string"
             },
             {
@@ -14922,7 +14922,7 @@
             },
             {
               "const": "refused",
-              "description": "It was there, and the service refused it.",
+              "description": "A turn read the service's refusal of it.",
               "type": "string"
             },
             {

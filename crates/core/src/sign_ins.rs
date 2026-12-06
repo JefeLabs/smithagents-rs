@@ -98,12 +98,13 @@ pub enum SignInKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SignInState {
-    /// A sign-in is set for it (the last check found one), and its last use,
-    /// if any, was not refused.
+    /// A sign-in is set for it: the last check found one. It does not say
+    /// the service accepts it, and a program the program hold holds can
+    /// still read `signed_in`.
     SignedIn,
     /// The last check found it not signed in.
     SignedOut,
-    /// It was there, and the service refused it.
+    /// A turn read the service's refusal of it.
     Refused,
     /// The agents run with another credential than the one assigned to them.
     OtherSignIn,
@@ -230,9 +231,12 @@ pub struct AgentsSignIn {
     pub ends_at: Option<DateTime<Utc>>,
     /// What `ends_at` comes from (Claude Code only).
     pub ends_by: Option<EndsBy>,
-    /// What the last turn showed of the sign-in.
+    /// What the last turn showed of the sign-in. Always `null` in this
+    /// build: nothing reads a turn into it yet.
     pub last_turn: Option<LastTurn>,
-    /// The program's hold, when its sign-in is known to fail.
+    /// The sign-in's own hold of the program, when it is filled. Always
+    /// `null` in this build, even while the program hold holds the program:
+    /// the service neither sets nor reads the program hold yet.
     pub hold: Option<SignInHold>,
 }
 
