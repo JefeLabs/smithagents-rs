@@ -7,6 +7,7 @@
 //! are derived from what the daemon already reads ([`rows`]).
 
 pub mod claude;
+pub mod declared;
 pub mod record;
 pub mod rows;
 
