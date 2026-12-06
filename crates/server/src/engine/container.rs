@@ -22,6 +22,8 @@ use smithagents_core::intent::{
 };
 use tokio::sync::Notify;
 
+use super::call::REMOVE_TIMEOUT;
+
 /// Where a container's work is: its volume `sa-<id12>-work` is mounted here.
 pub const WORK_DIR: &str = "/work";
 /// The agent's home in its container: the volume `sa-<id12>-home`.
@@ -422,13 +424,25 @@ pub fn exit_sentence(code: i32) -> Option<&'static str> {
 #[derive(Clone, Default)]
 pub struct InFlight(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
     entries: Mutex<BTreeMap<String, Entry>>,
     /// The last generation given.
     generation: AtomicU64,
     /// Woken whenever an entry is removed or replaced.
     changed: Notify,
+    /// True while the daemon's start sweep holds its gate.
+    sweeping: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Shared {
+    fn default() -> Shared {
+        Shared {
+            entries: Mutex::default(),
+            generation: AtomicU64::default(),
+            changed: Notify::default(),
+            sweeping: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 struct Entry {
@@ -491,6 +505,29 @@ impl InFlight {
                 entry.removing = true;
             }
         }
+    }
+
+    /// Raises the start sweep's gate; the sender drops it again.
+    pub(super) fn begin_sweep(&self) -> tokio::sync::watch::Sender<bool> {
+        self.0.sweeping.send_replace(true);
+        self.0.sweeping.clone()
+    }
+
+    /// Answers at once when no sweep is held, else when its gate drops.
+    pub async fn after_sweep(&self) {
+        let mut gate = self.0.sweeping.subscribe();
+        // The sender lives in `self`: the wait cannot fail.
+        let _ = gate.wait_for(|held| !*held).await;
+    }
+
+    /// What every path that makes a container awaits first: the start's
+    /// sweep (it would remove the new container), then the removal of a
+    /// container of `name` given up a moment ago (the engine refuses a name
+    /// still in use, and the stale `rm -f` would kill the new one). The
+    /// removal wait is at most twice [`REMOVE_TIMEOUT`]; nothing is logged.
+    pub async fn before_start(&self, name: &str) {
+        self.after_sweep().await;
+        let _ = tokio::time::timeout(REMOVE_TIMEOUT * 2, self.removed(name)).await;
     }
 
     /// Answers once no removal of `name` is running (at once when none is).

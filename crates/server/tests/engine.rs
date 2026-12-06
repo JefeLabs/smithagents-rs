@@ -17,12 +17,14 @@ use smithagents_server::engine::container::{
 };
 use smithagents_server::engine::guard::ContainerGuard;
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
-use smithagents_server::engine::{sweep_after_read, sweep_at_start, ContainerEngine, Swept};
+use smithagents_server::engine::{
+    sweep_after_read, sweep_at_start, ContainerEngine, SweepFailed, Swept,
+};
 use smithagents_server::store::{ContainerAgentIds, Store, StoreError};
 use smithagents_test_support::FakeDocker;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What a shell adds to the variables it was given.
@@ -1179,4 +1181,147 @@ async fn the_start_s_sweep_runs_only_when_the_engine_is_wanted() {
         EngineState::Unknown,
         "the sweep keeps no status"
     );
+}
+
+fn ran(fake: &FakeDocker) -> bool {
+    fake.calls().iter().any(|c| c.args[0] == "run")
+}
+
+#[tokio::test]
+async fn a_one_shot_waits_for_the_sweep_before_it_reaches_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let args = one_shot_args(
+        "sa-0123456789ab-status",
+        &labels(),
+        "smithagents-agent:1",
+        &[],
+        "true",
+        &[],
+    );
+    let gate = engine.begin_sweep();
+    let running = tokio::spawn({
+        let (engine, file, cwd) = (
+            engine.clone(),
+            fake.file().to_owned(),
+            tmp.path().to_owned(),
+        );
+        async move {
+            engine
+                .one_shot(
+                    &file,
+                    &cwd,
+                    "sa-0123456789ab-status",
+                    &args,
+                    &[],
+                    Duration::from_secs(30),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!ran(&fake), "the gate is held: no run reached the engine");
+    drop(gate);
+    let answer = running.await.unwrap();
+    assert!(answer.is_ok());
+    assert!(ran(&fake), "the gate dropped: the call went through");
+}
+
+#[tokio::test]
+async fn a_one_shot_retried_after_one_given_up_starts_after_the_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A stand-in whose `rm` takes a second and whose `run` refuses (125) a
+    // name still in use, as the engine does.
+    let marker = tmp.path().join("in-use");
+    std::fs::write(&marker, "").unwrap();
+    let body = format!(
+        "M='{}'\ncase \"$1\" in\nrm) sleep 1; rm -f \"$M\" ;;\nrun) [ ! -e \"$M\" ] || exit 125; : > \"$M\" ;;\nesac",
+        marker.display()
+    );
+    let file = smithagents_test_support::shell_script(&tmp.path().join("docker"), &body);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(&file), store);
+    let name = "sa-0123456789ab-push";
+    // The given-up one: its guard drops while its container still exists.
+    drop(ContainerGuard::arm(&engine.in_flight(), &file, name));
+    let args = vec!["run".to_owned(), "--name".to_owned(), name.to_owned()];
+    let answer = engine
+        .one_shot(&file, tmp.path(), name, &args, &[], Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.status,
+        Some(0),
+        "the engine refused the name still in use"
+    );
+    // Its own container is the one that is there now: the stale removal did not run after it.
+    assert!(marker.exists());
+}
+
+/// A stand-in engine that logs each call's words to `log`, prints `ps_out`
+/// for `ps` (a shell snippet), fails `volume` when `volume_fails`, and
+/// prints the names it is given for `rm`.
+fn listing_engine(dir: &Path, ps_out: &str, volume_fails: bool) -> (ContainerEngine, PathBuf) {
+    let log = dir.join("stand.log");
+    let volume = if volume_fails { "exit 1" } else { "exit 0" };
+    let body = format!(
+        "echo \"$*\" >> '{}'\ncase \"$1\" in\nps) {ps_out} ;;\nrm) shift 2; printf '%s\\n' \"$@\" ;;\nvolume) {volume} ;;\nesac",
+        log.display()
+    );
+    let file = smithagents_test_support::shell_script(&dir.join("docker"), &body);
+    let store = futures::executor::block_on(Store::open_in_memory())
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    (
+        ContainerEngine::new(EngineLookup::flagged(&file), store),
+        log,
+    )
+}
+
+#[tokio::test]
+async fn a_listed_name_that_starts_with_a_dash_is_never_handed_to_rm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, log) = listing_engine(tmp.path(), "printf '%s\\n' -bad sa-aaaaaaaaaaaa", false);
+    let swept = engine
+        .sweep(tmp.path(), &ContainerAgentIds::default())
+        .await
+        .unwrap();
+    assert_eq!(swept.containers, 1);
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("rm -f sa-aaaaaaaaaaaa\n"), "{calls}");
+    assert!(!calls.contains("-bad"), "{calls}");
+}
+
+#[tokio::test]
+async fn a_listing_cut_at_its_cap_drops_its_last_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 18 bytes a line: the 4096-byte cap falls inside the 228th.
+    let (engine, log) = listing_engine(
+        tmp.path(),
+        "i=0; while [ $i -lt 400 ]; do printf 'container-%07d\\n' $i; i=$((i+1)); done",
+        false,
+    );
+    let swept = engine
+        .sweep(tmp.path(), &ContainerAgentIds::default())
+        .await
+        .unwrap();
+    assert_eq!(swept.containers, 227);
+    let calls = std::fs::read_to_string(log).unwrap();
+    let rm = calls.lines().find(|l| l.starts_with("rm -f")).unwrap();
+    assert!(rm.ends_with("container-0000226"), "half a name: {rm}");
+}
+
+#[tokio::test]
+async fn a_volume_listing_that_fails_after_ps_removes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, log) = listing_engine(tmp.path(), "echo sa-aaaaaaaaaaaa", true);
+    let swept = engine
+        .sweep(tmp.path(), &ContainerAgentIds::default())
+        .await;
+    assert_eq!(swept, Err(SweepFailed::Call));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("rm "), "{calls}");
 }

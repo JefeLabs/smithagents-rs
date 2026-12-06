@@ -1828,6 +1828,37 @@ async fn a_turn_sent_at_once_after_one_was_given_up_starts_after_the_removal() {
 }
 
 #[tokio::test]
+async fn a_container_turn_waits_for_the_sweep_before_it_reaches_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store);
+    let gate = engine.begin_sweep();
+    let in_flight = engine.in_flight();
+    let started = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight);
+    tokio::pin!(started);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), &mut started)
+            .await
+            .is_err(),
+        "the gate is held: the turn started"
+    );
+    let ran = |fake: &FakeDocker| fake.calls().iter().any(|c| c.args[0] == "run");
+    assert!(!ran(&fake), "a run reached the engine behind the gate");
+    drop(gate);
+    let stream = started.await.unwrap();
+    wait_until("the turn's run", Duration::from_secs(15), || ran(&fake)).await;
+    drop(stream);
+    wait_until("the in-flight set empty", Duration::from_secs(15), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_container_turn_that_ends_well_is_left_alone_and_one_that_fails_is_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = FakeDocker::new(tmp.path());

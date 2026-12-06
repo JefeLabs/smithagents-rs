@@ -45,8 +45,6 @@ struct Inner {
     checking: tokio::sync::Mutex<()>,
     /// The containers this daemon has running, for the guard and the stop.
     in_flight: InFlight,
-    /// True while the start's sweep holds its gate.
-    sweeping: tokio::sync::watch::Sender<bool>,
 }
 
 /// The engine, ready: what plan 2 runs. `Debug` prints no path.
@@ -94,7 +92,6 @@ impl ContainerEngine {
                 last_state: Mutex::new(None),
                 checking: tokio::sync::Mutex::new(()),
                 in_flight: InFlight::default(),
-                sweeping: tokio::sync::watch::channel(false).0,
             }),
         }
     }
@@ -122,6 +119,7 @@ impl ContainerEngine {
         values: &[(OsString, OsString)],
         timeout: Duration,
     ) -> Result<Called, CallFailed> {
+        self.inner.in_flight.before_start(name).await;
         let guard = ContainerGuard::arm(&self.inner.in_flight, file, name);
         let snapshot: Vec<_> = std::env::vars_os().collect();
         let answer = call(file, cwd, args, values, timeout, &snapshot).await;
@@ -165,16 +163,14 @@ impl ContainerEngine {
     /// (the daemon's start sweep). Every container path waits in
     /// [`Self::after_sweep`].
     pub fn begin_sweep(&self) -> SweepGate {
-        self.inner.sweeping.send_replace(true);
-        SweepGate(self.inner.sweeping.clone())
+        SweepGate(self.inner.in_flight.begin_sweep())
     }
 
     /// Answers at once when no sweep is held, else when the gate is dropped.
+    /// The gate lives with the in-flight set, which every path that makes a
+    /// container holds ([`InFlight::before_start`] waits on it).
     pub async fn after_sweep(&self) {
-        let mut gate = self.inner.sweeping.subscribe();
-        // The sender is `inner`'s own, which `self` keeps alive: the wait
-        // cannot fail, and an error would end it all the same.
-        let _ = gate.wait_for(|held| !*held).await;
+        self.inner.in_flight.after_sweep().await;
     }
 
     /// Removes every container labelled `smithagents.home=<home_label(home)>`
