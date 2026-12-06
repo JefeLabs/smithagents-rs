@@ -11,6 +11,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -730,6 +731,12 @@ async fn a_committed_probe_stays_claimed_through_a_hold_set_and_a_try_again() {
 struct RunHarness {
     fake: FakeHarness,
     before_stream: Mutex<VecDeque<HarnessError>>,
+    store: Store,
+    /// The next turn panics inside the harness.
+    panic_next: AtomicBool,
+    /// The next turn closes the store before its stream, so the turn's own
+    /// store calls fail.
+    close_store_next: AtomicBool,
 }
 
 impl RunHarness {
@@ -756,6 +763,13 @@ impl Harness for RunHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        assert!(
+            !self.panic_next.swap(false, Ordering::SeqCst),
+            "a made-up panic inside the harness"
+        );
+        if self.close_store_next.swap(false, Ordering::SeqCst) {
+            self.store.close().await;
+        }
         match self.next_error() {
             Some(error) => Err(error),
             None => self.fake.run_turn(req).await,
@@ -779,11 +793,16 @@ struct Runs {
     intents: IntentService,
     harness: Arc<RunHarness>,
     fake: FakeHarness,
+    tasks: TaskScope,
     repo: Repo,
     _tmp: TempDir,
 }
 
 async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
+    runs_from(FakeHarness::scripted(turns), with_limits).await
+}
+
+async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("makes a folder: {e}"));
     let clock = fixed_clock(base());
     let store = Store::open_in_memory()
@@ -796,10 +815,12 @@ async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
     paths
         .ensure_dirs()
         .unwrap_or_else(|e| panic!("makes the home: {e}"));
-    let fake = FakeHarness::scripted(turns);
     let harness = Arc::new(RunHarness {
         fake: fake.clone(),
         before_stream: Mutex::default(),
+        store: store.clone(),
+        panic_next: AtomicBool::new(false),
+        close_store_next: AtomicBool::new(false),
     });
     let bus = fx.bus.clone();
     let tasks = TaskScope::new();
@@ -833,7 +854,7 @@ async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
         agents: agents.clone(),
         paths,
         kicker: None,
-        tasks,
+        tasks: tasks.clone(),
     });
     let dir = tmp.path().join("repo");
     common::init_repo(&dir);
@@ -848,6 +869,7 @@ async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
         intents,
         harness,
         fake,
+        tasks,
         repo,
         _tmp: tmp,
     }
@@ -1252,10 +1274,56 @@ async fn runs_that_end_without_the_programs_fault_count_nothing() {
 }
 
 #[tokio::test]
+async fn a_turn_running_when_the_daemon_stops_counts_nothing() {
+    let fake = FakeHarness::scripted(vec![vec![failed("it broke")], vec![failed("it broke")]])
+        .with_delay(Duration::from_millis(300));
+    let r = runs_from(fake, false).await;
+    r.next_turn().await;
+    let agent = r.agent().await;
+    let sent = r.agents.send_message(agent.id, "go".into()).await;
+    sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while r.fake.requests().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the second turn starts within 60 s: {e}"));
+    r.tasks.cancel();
+    r.wait_idle(agent.id).await;
+    assert_eq!(r.state_of(&agent).await, AgentState::Dead);
+    assert!(
+        r.hold(CLAUDE).await.is_none(),
+        "a stop is not the program's fault, and it is not counted"
+    );
+}
+
+#[tokio::test]
+async fn a_panic_and_a_store_error_in_a_turn_count_nothing() {
+    let r = runs(vec![vec![failed("it broke")], vec![failed("it broke")]]).await;
+    r.next_turn().await;
+    let agent = r.agent().await;
+    r.harness.panic_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert!(r.hold(CLAUDE).await.is_none(), "a panic counts nothing");
+    r.harness.close_store_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert!(
+        r.hold(CLAUDE).await.is_none(),
+        "a store error counts nothing (counted, it would be the second run that failed)"
+    );
+}
+
+#[tokio::test]
 async fn a_polish_pass_refused_with_401_holds_the_program() {
+    let logs = common::logs::logs();
+    let marker = "a-made-up-refusal-text-of-the-program";
     let r = runs(vec![]).await;
-    r.polish(Err(HarnessError::Refused("a made-up refusal".into())))
-        .await;
+    r.polish(Err(HarnessError::Refused(marker.into()))).await;
+    assert!(
+        !logs.text().contains(marker),
+        "the refusal's text is logged"
+    );
     let hold = r.hold(CLAUDE).await;
     let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
     assert_eq!(hold.reason, HoldReason::Refused);

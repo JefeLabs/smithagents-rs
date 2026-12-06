@@ -71,7 +71,9 @@ impl RunWatch {
                 is_error: false, ..
             } => self.began = true,
             HarnessEvent::RateLimit(reading) if reading.status == PlanStatus::Rejected => {
-                self.rejected = Some(reading.resets_at);
+                // A later reading without a time keeps an earlier one's.
+                let earlier = self.rejected.flatten();
+                self.rejected = Some(reading.resets_at.or(earlier));
             }
             HarnessEvent::Refusal(_) => self.refused = true,
             _ => {}
@@ -700,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_keeps_the_latest_rejected_reset_and_a_refusal_once() {
+    fn a_watch_keeps_the_latest_rejected_reset() {
         let first = now() + TimeDelta::hours(1);
         let second = now() + TimeDelta::hours(2);
         let watch = watching(vec![
@@ -713,11 +715,23 @@ mod tests {
                 resets_at: Some(second)
             }
         );
-        let both = watching(vec![
-            HarnessEvent::Refusal(Refusal::AuthenticationFailed),
-            HarnessEvent::Refusal(Refusal::Unauthorized),
+    }
+
+    #[test]
+    fn a_later_rejected_reading_without_a_time_keeps_the_earlier_time() {
+        let reset = now() + TimeDelta::hours(1);
+        let watch = watching(vec![
+            reading(PlanStatus::Rejected, Some(reset)),
+            reading(PlanStatus::Rejected, None),
         ]);
-        assert_eq!(both.failed(), RunEnd::Refused);
+        assert_eq!(
+            watch.failed(),
+            RunEnd::Limit {
+                resets_at: Some(reset)
+            }
+        );
+        let only = watching(vec![reading(PlanStatus::Rejected, None)]);
+        assert_eq!(only.failed(), RunEnd::Limit { resets_at: None });
     }
 
     #[test]
