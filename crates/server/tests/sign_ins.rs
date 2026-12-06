@@ -87,11 +87,15 @@ struct Opts {
     vault_id: Option<&'static str>,
     /// An open agent of Codex is in the store.
     codex_agent: bool,
+    /// Claude Code's check starts a child of its own, sleeping, and waits
+    /// for it; both pids are written to the records.
+    child: bool,
 }
 
 struct Fx {
     dir: TempDir,
     svc: SignInService,
+    bus: EventBus,
     vault: FakeVault,
     records: PathBuf,
 }
@@ -161,6 +165,7 @@ impl Fx {
         Ok(Fx {
             dir,
             svc,
+            bus,
             vault,
             records,
         })
@@ -185,6 +190,15 @@ impl Fx {
             script.push_str(&format!(
                 "export FAKE_CLAUDE_AUTH_HOLD_FILE={}\n",
                 sh_quoted(&hold)
+            ));
+        }
+        if opts.child {
+            // The stand-in's own pid (`exec` keeps it) and, through
+            // fake-claude, its sleeping child's.
+            script.push_str(&format!(
+                "echo $$ > {}\nexport FAKE_CLAUDE_AUTH_SLEEP=600\nexport FAKE_CLAUDE_AUTH_CHILD_PID_FILE={}\n",
+                sh_quoted(&records.join("leader-pid")),
+                sh_quoted(&records.join("child-pid")),
             ));
         }
         script.push_str(&format!(
@@ -428,4 +442,77 @@ async fn a_check_is_logged_by_its_row_and_one_word_and_nothing_it_read() {
     ] {
         assert!(!all.contains(secret), "the log holds {secret}");
     }
+}
+
+/// Whether the process still runs: a process that has ended but is not yet
+/// reaped does not, it is looked at without reaping it.
+fn pid_alive(pid: u32) -> bool {
+    use rustix::process::{test_kill_process, waitid, Pid, WaitId, WaitIdOptions};
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .unwrap_or_else(|| panic!("{pid} is not a pid"));
+    let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    match waitid(WaitId::Pid(pid), peek) {
+        Ok(ended) => ended.is_none(),
+        // Not a child of this process: one the check's program started.
+        Err(_) => test_kill_process(pid).is_ok(),
+    }
+}
+
+impl Fx {
+    /// The pid a stand-in wrote to the records, once it has.
+    fn pid(&self, file: &str) -> Option<u32> {
+        let text = fs::read_to_string(self.records.join(file)).ok()?;
+        text.trim().parse().ok()
+    }
+}
+
+#[tokio::test]
+async fn shutdown_kills_what_a_check_started() {
+    // A real process runs, so this waits on real time: the pids are
+    // polled for, up to 30 s. The start's check of Claude Code runs the
+    // stand-in, which starts a sleeping child of its own and waits for it.
+    let fx = must(
+        Fx::start(Opts {
+            child: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let handle = fx.svc.start(&fx.bus);
+    fx.until("the check started its child", |fx| {
+        fx.pid("leader-pid").is_some() && fx.pid("child-pid").is_some()
+    })
+    .await;
+    let pids: Vec<u32> = ["leader-pid", "child-pid"]
+        .iter()
+        .filter_map(|file| fx.pid(file))
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert!(
+        pids.iter().all(|pid| pid_alive(*pid)),
+        "the check and its child run before the shutdown"
+    );
+    must(
+        tokio::time::timeout(Duration::from_secs(30), handle.shutdown()).await,
+        "shutdown with a check running",
+    );
+    // The check's process and the child it started: only killing the whole
+    // group ends the child.
+    for pid in pids {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pid_alive(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the process {pid} outlived the service"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert!(
+        !fx.row("agents:claude_code").await.checking,
+        "no row is left checking"
+    );
 }

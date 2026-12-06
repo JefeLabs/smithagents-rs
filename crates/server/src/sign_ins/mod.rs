@@ -10,30 +10,39 @@ pub mod claude;
 pub mod declared;
 pub mod record;
 pub mod rows;
+pub mod schedule;
 pub mod sources;
 
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture, FutureExt, Shared};
-use smithagents_core::event::EventKind;
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::sign_ins::{
-    Account, EndsBy, SignIn, SignInKind, SignInState, SignInsOverview, INTERVAL_CHOICES,
+    Account, EndsBy, SignIn, SignInKind, SignInState, SignInsOverview, DEFAULT_INTERVAL_MINS,
+    INTERVAL_CHOICES,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, Notify, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
 use crate::store::StoreError;
 use record::SignInsRecord;
+use schedule::{next_check, next_wait, RowTimes, Trigger};
 
 /// How many rows are checked at once.
 const AT_ONCE: usize = 4;
+
+/// The interval before the record is read.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_INTERVAL_MINS as u64 * 60);
 
 /// What one check found: a state, the sentence that goes with it, when it
 /// was made and, for a check that read an answer, what the answer held.
@@ -145,12 +154,25 @@ struct State {
     published: Option<SignInsOverview>,
     /// The record, once read.
     record: Option<SignInsRecord>,
+    /// What the schedule remembers of each row.
+    times: HashMap<String, RowTimes>,
+    /// What started the check of each row that is under way.
+    triggers: HashMap<String, Trigger>,
+    /// The rows as the loop last derived them; `None` until it has.
+    plans: Option<Vec<RowPlan>>,
+    /// Something the rows are derived from changed: the loop derives them
+    /// again.
+    stale: bool,
 }
 
 struct Inner {
     sources: Arc<dyn SignInSources>,
     bus: WeakEventBus,
+    /// Cancelled by the daemon's token, or by [`SignInServiceHandle::shutdown`]
+    /// (a child of the daemon's: cancelling it never cancels the daemon).
     cancel: CancellationToken,
+    /// Wakes the loop: a check ended, a change came, the interval was set.
+    wake: Notify,
     /// Every check runs on it, never on the daemon's own task scope: a check
     /// never keeps the daemon from its idle exit.
     tracker: TaskTracker,
@@ -181,7 +203,8 @@ impl SignInService {
             inner: Arc::new(Inner {
                 sources,
                 bus: bus.downgrade(),
-                cancel,
+                cancel: cancel.child_token(),
+                wake: Notify::new(),
                 tracker: TaskTracker::new(),
                 permits: Semaphore::new(AT_ONCE),
                 waiting: AtomicUsize::new(0),
@@ -203,7 +226,7 @@ impl SignInService {
     /// # Errors
     /// [`SignInError::NotFound`] for an id the overview does not hold.
     pub async fn check_now(&self, id: Option<&str>) -> Result<(), SignInError> {
-        let flights = self.inner.begin(id).await?;
+        let flights = self.inner.begin(id, Trigger::Request).await?;
         join_all(flights).await;
         Ok(())
     }
@@ -214,7 +237,28 @@ impl SignInService {
     /// # Errors
     /// [`SignInError::NotFound`], before anything is marked.
     pub async fn request_check(&self, id: Option<&str>) -> Result<(), SignInError> {
-        self.inner.begin(id).await.map(drop)
+        self.inner.begin(id, Trigger::Request).await.map(drop)
+    }
+
+    /// Starts the service's own work: the start's checks of the agents rows,
+    /// the interval and change checks of every row, and the follower of
+    /// `bus` that tells it what changed. Everything runs on the service's
+    /// own tracker, never on the daemon's task scope, so none of it keeps
+    /// the daemon from its idle exit.
+    pub fn start(&self, bus: &EventBus) -> SignInServiceHandle {
+        let inner = &self.inner;
+        // Subscribed before the loop's baseline is taken: no change between
+        // the two is missed.
+        if let Ok(subscription) = bus.subscribe(None) {
+            inner
+                .tracker
+                .spawn(follow(inner.clone(), subscription.live));
+        }
+        inner.tracker.spawn(run_loop(inner.clone(), Instant::now()));
+        SignInServiceHandle {
+            cancel: inner.cancel.clone(),
+            tracker: inner.tracker.clone(),
+        }
     }
 
     /// How many askers hold the check of `id` that is under way (the
@@ -255,7 +299,28 @@ impl SignInService {
             .map_err(SignInError::Save)?;
         self.inner.lock().record = Some(record);
         self.inner.current().await;
+        // The next interval check is due at another time.
+        self.inner.wake.notify_one();
         Ok(())
+    }
+}
+
+/// What stops the service's own work: [`SignInService::start`] gives it.
+pub struct SignInServiceHandle {
+    cancel: CancellationToken,
+    tracker: TaskTracker,
+}
+
+impl SignInServiceHandle {
+    /// Cancels, closes the service's `TaskTracker` and waits for every task
+    /// on it: the loop, the follower, each `request_check` and each row's
+    /// check in flight (which, cancelled, ends at once and records nothing,
+    /// its process group killed with it), so nothing of the service runs
+    /// once it returns.
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
+        self.tracker.close();
+        self.tracker.wait().await;
     }
 }
 
@@ -314,9 +379,9 @@ impl Inner {
     fn publish(&self, rows: &[RowPlan], record: &SignInsRecord) -> SignInsOverview {
         let mut guard = self.lock();
         let state = &mut *guard;
-        state
-            .lasts
-            .retain(|id, _| rows.iter().any(|plan| plan.row.id == *id));
+        let derived = |id: &String| rows.iter().any(|plan| plan.row.id == *id);
+        state.lasts.retain(|id, _| derived(id));
+        state.times.retain(|id, _| derived(id));
         let overview = SignInsOverview {
             interval_mins: record.interval_mins(),
             sign_ins: rows
@@ -350,7 +415,11 @@ impl Inner {
 
     /// Marks the rows to check `checking`, publishes, and starts the check
     /// of each that is not under way; answers what to wait for.
-    async fn begin(self: &Arc<Self>, id: Option<&str>) -> Result<Vec<Flight>, SignInError> {
+    async fn begin(
+        self: &Arc<Self>,
+        id: Option<&str>,
+        trigger: Trigger,
+    ) -> Result<Vec<Flight>, SignInError> {
         let rows = self.sources.rows().await;
         let targets: Vec<&RowPlan> = match id {
             Some(id) => vec![rows
@@ -360,28 +429,49 @@ impl Inner {
             None => rows.iter().collect(),
         };
         let record = self.record().await;
-        // The baseline, before anything is marked.
-        self.publish(&rows, &record);
+        let targets = targets.into_iter().map(|plan| (plan, trigger)).collect();
+        Ok(self.start_checks(&rows, &record, targets))
+    }
+
+    /// Marks the rows among `rows` that `targets` name (each with what
+    /// starts its check) `checking`, publishes, and starts the check of each
+    /// that has one and is not under way. The baseline is published first,
+    /// so that the marking is a change.
+    fn start_checks(
+        self: &Arc<Self>,
+        rows: &[RowPlan],
+        record: &SignInsRecord,
+        targets: Vec<(&RowPlan, Trigger)>,
+    ) -> Vec<Flight> {
+        self.publish(rows, record);
         let flights = {
             let mut state = self.lock();
             targets
                 .into_iter()
-                .filter(|plan| plan.check != RowCheck::None)
-                .map(|plan| self.flight(&mut state, plan))
+                .filter(|(plan, _)| plan.check != RowCheck::None)
+                .map(|(plan, trigger)| self.flight(&mut state, plan, trigger))
                 .collect()
         };
-        self.publish(&rows, &record);
-        Ok(flights)
+        self.publish(rows, record);
+        flights
     }
 
     /// The check of `plan`'s row that is under way, or a new one, run on
-    /// the tracker so that it ends even when nobody waits for it.
-    fn flight(self: &Arc<Self>, state: &mut State, plan: &RowPlan) -> Flight {
+    /// the tracker so that it ends even when nobody waits for it. A new one
+    /// sees what is there now, so a change that waits for a check is
+    /// answered by it.
+    fn flight(self: &Arc<Self>, state: &mut State, plan: &RowPlan, trigger: Trigger) -> Flight {
         let id = &plan.row.id;
         if let Some(flight) = state.flights.get(id) {
+            // A person who joins a check asked for it.
+            if trigger == Trigger::Request {
+                state.triggers.insert(id.clone(), trigger);
+            }
             return flight.clone();
         }
         state.checking.insert(id.clone());
+        state.triggers.insert(id.clone(), trigger);
+        state.times.entry(id.clone()).or_default().changed_at = None;
         let task = self.tracker.spawn(run_row(self.clone(), plan.clone()));
         let flight = async move {
             // A task that panicked has nothing to say; its row is cleared
@@ -416,22 +506,55 @@ struct Clearing {
 }
 
 impl Clearing {
-    /// Stores `checked` (if any), then clears the row, in one step.
-    fn finish(&mut self, checked: Option<Checked>) {
+    /// Stores `checked` (if any), then clears the row, in one step. A check
+    /// that `ended` (it was not cancelled or lost) is also what the schedule
+    /// counts from, and the loop is woken either way.
+    fn finish(&mut self, checked: Option<Checked>, ended: bool) {
         let mut state = self.inner.lock();
+        let trigger = state.triggers.remove(&self.id);
+        if ended {
+            let state_found = checked.as_ref().map_or(SignInState::Unchecked, |c| c.state);
+            state.record_end(&self.id, state_found, trigger.unwrap_or(Trigger::Request));
+        }
         if let Some(checked) = checked {
             state.lasts.insert(self.id.clone(), checked);
         }
         state.checking.remove(&self.id);
         state.flights.remove(&self.id);
         self.done = true;
+        drop(state);
+        self.inner.wake.notify_one();
     }
 }
 
 impl Drop for Clearing {
     fn drop(&mut self) {
         if !self.done {
-            self.finish(None);
+            self.finish(None, false);
+        }
+    }
+}
+
+impl State {
+    /// How often the daemon checks: the record's, the default before the
+    /// record is read; `None` is only when asked.
+    fn interval(&self) -> Option<Duration> {
+        self.record
+            .as_ref()
+            .map_or(Some(DEFAULT_INTERVAL), SignInsRecord::interval)
+    }
+
+    /// Remembers when the row's check ended and how long to wait for the
+    /// next interval check after it.
+    fn record_end(&mut self, id: &str, ended: SignInState, trigger: Trigger) {
+        // With no interval nothing is due by it, and any wait will do.
+        let interval = self.interval().unwrap_or(DEFAULT_INTERVAL);
+        let now = Instant::now();
+        let times = self.times.entry(id.to_owned()).or_default();
+        times.wait = Some(next_wait(interval, times.wait, ended, trigger));
+        times.last_end = Some(now);
+        if trigger == Trigger::Change {
+            times.last_change_check = Some(now);
         }
     }
 }
@@ -463,9 +586,162 @@ async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
         ended = checked_or_crashed(&inner, &plan) => ended,
     };
     let published = ended.is_some();
-    clearing.finish(ended.flatten());
+    clearing.finish(ended.flatten(), published);
     if published {
         inner.current().await;
+    }
+}
+
+/// The agents rows with a check of their own, by id.
+fn agents_with_checks(rows: &[RowPlan]) -> HashSet<String> {
+    rows.iter()
+        .filter(|plan| plan.row.kind == SignInKind::Agents && plan.check != RowCheck::None)
+        .map(|plan| plan.row.id.clone())
+        .collect()
+}
+
+impl Inner {
+    /// Something the rows are derived from changed: the loop derives them
+    /// again.
+    fn mark_stale(&self) {
+        self.lock().stale = true;
+        self.wake.notify_one();
+    }
+
+    /// What one event of the bus means for the schedule. Only the events
+    /// that change what a row reads count; the service's own is ignored.
+    fn heard(&self, kind: &EventKind) {
+        match kind {
+            EventKind::SecretsUpdated {} => {
+                // What Claude Code is signed in with may have changed.
+                let now = Instant::now();
+                let mut state = self.lock();
+                let agents = state.plans.as_deref().map(agents_with_checks);
+                for id in agents.into_iter().flatten() {
+                    state.times.entry(id).or_default().changed_at = Some(now);
+                }
+                drop(state);
+                self.mark_stale();
+            }
+            EventKind::PluginUpdated(_)
+            | EventKind::ProgramsUpdated {}
+            | EventKind::AgentCreated(_)
+            | EventKind::AgentUpdated(_)
+            | EventKind::AgentClosed { .. }
+            | EventKind::IntentCreated(_)
+            | EventKind::IntentUpdated(_) => self.mark_stale(),
+            _ => {}
+        }
+    }
+
+    /// Derives the rows, publishes when they changed and remembers them. An
+    /// agents row with a check that was not there before (a first agent of
+    /// another program) counts as a change.
+    async fn rederive(self: &Arc<Self>) -> Vec<RowPlan> {
+        self.lock().stale = false;
+        let rows = self.sources.rows().await;
+        let record = self.record().await;
+        self.publish(&rows, &record);
+        let now = Instant::now();
+        let mut state = self.lock();
+        if let Some(before) = state.plans.replace(rows.clone()) {
+            let known = agents_with_checks(&before);
+            for id in agents_with_checks(&rows).difference(&known) {
+                state.times.entry(id.clone()).or_default().changed_at = Some(now);
+            }
+        }
+        rows
+    }
+
+    /// The rows whose check is due now, each with what starts it, and when
+    /// the next of the others is due. A row whose check is under way is in
+    /// neither: its end wakes the loop.
+    fn due_and_next(&self, started: Instant) -> (Vec<(String, Trigger)>, Option<Instant>) {
+        let now = Instant::now();
+        let state = self.lock();
+        let interval = state.interval();
+        let (mut due, mut next) = (Vec::new(), None::<Instant>);
+        let rows = state.plans.as_deref().unwrap_or_default();
+        for plan in rows.iter().filter(|plan| plan.check != RowCheck::None) {
+            let id = &plan.row.id;
+            if state.flights.contains_key(id) {
+                continue;
+            }
+            let times = state.times.get(id).cloned().unwrap_or_default();
+            match next_check(&times, interval, started) {
+                Some((at, trigger)) if at <= now => due.push((id.clone(), trigger)),
+                Some((at, _)) => next = Some(next.map_or(at, |soonest| soonest.min(at))),
+                None => {}
+            }
+        }
+        (due, next)
+    }
+
+    /// Starts the checks of `due`, as every check starts: the rows read
+    /// `checking`, and the daemon says so.
+    async fn launch(self: &Arc<Self>, due: &[(String, Trigger)]) {
+        let rows = self.lock().plans.clone().unwrap_or_default();
+        let record = self.record().await;
+        let targets = due
+            .iter()
+            .filter_map(|(id, trigger)| {
+                let plan = rows.iter().find(|plan| plan.row.id == *id)?;
+                Some((plan, *trigger))
+            })
+            .collect();
+        self.start_checks(&rows, &record, targets);
+    }
+}
+
+/// Tells the schedule what the daemon's bus says changed. It ends with the
+/// service, or with the bus.
+async fn follow(inner: Arc<Inner>, mut events: broadcast::Receiver<Event>) {
+    loop {
+        let heard = tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return,
+            heard = events.recv() => heard,
+        };
+        match heard {
+            Ok(event) => inner.heard(&event.kind),
+            // Events were missed, and any of them may have changed a row.
+            Err(RecvError::Lagged(_)) => inner.mark_stale(),
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The service's loop: the start's checks of the agents rows, then, until
+/// the service stops, each row's check when its interval or a change
+/// says.
+async fn run_loop(inner: Arc<Inner>, started: Instant) {
+    let rows = inner.rederive().await;
+    let record = inner.record().await;
+    let at_start = rows
+        .iter()
+        .filter(|plan| plan.row.kind == SignInKind::Agents)
+        .map(|plan| (plan, Trigger::Start))
+        .collect();
+    inner.start_checks(&rows, &record, at_start);
+    loop {
+        let stale = inner.lock().stale;
+        if stale {
+            inner.rederive().await;
+        }
+        let (due, next) = inner.due_and_next(started);
+        inner.launch(&due).await;
+        let next = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return,
+            () = inner.wake.notified() => {}
+            () = next => {}
+        }
     }
 }
 
@@ -479,6 +755,7 @@ mod tests {
     use smithagents_core::event::EventKind;
     use smithagents_core::sign_ins::SignInKind;
     use tokio::sync::{broadcast, watch};
+    use tokio::time::Instant;
 
     use super::rows::{agents_row, AgentsFacts};
     use super::*;
@@ -529,6 +806,32 @@ mod tests {
         saves_fail: AtomicBool,
         /// The ids whose check panics when it gets past the gate.
         panics: Mutex<HashSet<String>>,
+        /// When each check of each row started.
+        starts: Mutex<HashMap<String, Vec<Instant>>>,
+        /// The ids whose check waits for ever (until dropped).
+        held: Mutex<HashSet<String>>,
+        /// The id of every check that started, in order.
+        started: watch::Sender<Vec<String>>,
+        /// The ids whose check's future was dropped before it answered.
+        dropped: Mutex<HashSet<String>>,
+        /// How many checks of each row answered.
+        answered: Mutex<HashMap<String, usize>>,
+    }
+
+    /// Says, when dropped before it is `done`, that a check's future was
+    /// dropped before it answered.
+    struct DropGuard<'a> {
+        dropped: &'a Mutex<HashSet<String>>,
+        id: String,
+        done: bool,
+    }
+
+    impl Drop for DropGuard<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                self.dropped.lock().unwrap().insert(self.id.clone());
+            }
+        }
     }
 
     impl Fake {
@@ -546,12 +849,88 @@ mod tests {
                 record: Mutex::new(SignInsRecord::default()),
                 saves_fail: AtomicBool::new(false),
                 panics: Mutex::default(),
+                starts: Mutex::default(),
+                held: Mutex::default(),
+                started: watch::channel(Vec::new()).0,
+                dropped: Mutex::default(),
+                answered: Mutex::default(),
             })
         }
 
         fn calls(&self, id: &str) -> usize {
             let calls = self.calls.lock().unwrap();
             calls.get(id).copied().unwrap_or(0)
+        }
+
+        /// The row's check answers `state` from now on.
+        fn answer(&self, id: &str, state: SignInState) {
+            self.answer_with(
+                id,
+                Checked {
+                    state,
+                    message: None,
+                    at: at(),
+                    readings: None,
+                },
+            );
+        }
+
+        /// How long after `t0` each check of the row started.
+        fn since(&self, id: &str, t0: Instant) -> Vec<Duration> {
+            let starts = self.starts.lock().unwrap();
+            let at = starts.get(id).cloned().unwrap_or_default();
+            at.into_iter().map(|at| at - t0).collect()
+        }
+
+        /// [`since`](Self::since) in whole seconds.
+        fn offsets(&self, id: &str, t0: Instant) -> Vec<u64> {
+            let since = self.since(id, t0);
+            since.iter().map(Duration::as_secs).collect()
+        }
+
+        /// The minutes from `t0` to the first check of the row, then from
+        /// each check to the next, whole.
+        fn minutes_between_calls(&self, id: &str, t0: Instant) -> Vec<u64> {
+            let since = self.since(id, t0);
+            let before = std::iter::once(&Duration::ZERO).chain(since.iter());
+            before
+                .zip(since.iter())
+                .map(|(a, b)| (*b - *a).as_secs() / 60)
+                .collect()
+        }
+
+        /// The minutes from `asked` to each check of the row that started at
+        /// or after it, whole.
+        fn minutes_since(&self, asked: Instant, id: &str) -> Vec<u64> {
+            let starts = self.starts.lock().unwrap();
+            let at = starts.get(id).cloned().unwrap_or_default();
+            at.into_iter()
+                .filter(|at| *at >= asked)
+                .map(|at| (at - asked).as_secs() / 60)
+                .collect()
+        }
+
+        /// The row's check waits for ever, until it is dropped.
+        fn hold(&self, id: &str) {
+            self.held.lock().unwrap().insert(id.to_owned());
+        }
+
+        /// Until a check of the row has started.
+        async fn until_started(&self, id: &str) {
+            let mut rx = self.started.subscribe();
+            rx.wait_for(|ids| ids.iter().any(|started| started == id))
+                .await
+                .unwrap_or_else(|e| panic!("the record ended: {e}"));
+        }
+
+        /// Whether a check of the row was dropped before it answered.
+        fn dropped(&self, id: &str) -> bool {
+            self.dropped.lock().unwrap().contains(id)
+        }
+
+        /// How many checks of the row answered.
+        fn answers(&self, id: &str) -> usize {
+            self.answered.lock().unwrap().get(id).copied().unwrap_or(0)
         }
 
         fn open_gate(&self) {
@@ -599,6 +978,22 @@ mod tests {
         async fn check(&self, row: &RowPlan) -> Option<Checked> {
             let id = row.row.id.clone();
             *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
+            self.starts
+                .lock()
+                .unwrap()
+                .entry(id.clone())
+                .or_default()
+                .push(Instant::now());
+            self.started.send_modify(|ids| ids.push(id.clone()));
+            let mut guard = DropGuard {
+                dropped: &self.dropped,
+                id: id.clone(),
+                done: false,
+            };
+            let held = self.held.lock().unwrap().contains(&id);
+            if held {
+                std::future::pending::<()>().await;
+            }
             self.total.add();
             self.running.add();
             let now = self.running.get();
@@ -611,6 +1006,8 @@ mod tests {
             let panics = self.panics.lock().unwrap().contains(&id);
             assert!(!panics, "a made-up panic of the check of {id}");
             let answer = self.answers.lock().unwrap().get(&id).cloned();
+            guard.done = true;
+            *self.answered.lock().unwrap().entry(id).or_default() += 1;
             answer
                 .or_else(|| self.fallback.lock().unwrap().clone())
                 .or_else(|| Some(signed_in(at())))
@@ -1023,5 +1420,266 @@ mod tests {
             svc.overview().await.sign_ins[0].state,
             SignInState::Unchecked
         );
+    }
+
+    /// The agents row of Codex, as a daemon that cannot run it derives it.
+    fn codex_row() -> RowPlan {
+        let mut plan = agents_row(&AgentsFacts {
+            program: AgentProgram::Codex,
+            label: "Codex",
+            command: "codex",
+            variables: Vec::new(),
+        });
+        plan.check = RowCheck::None;
+        plan.row.state = SignInState::Unknown;
+        plan
+    }
+
+    // Everything below waits on the paused tokio clock: the fake answers at
+    // once and records the instant of each call.
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_row_backs_off_to_four_hours_and_a_person_resets_it() {
+        let (fake, svc, bus) = service(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let handle = svc.start(&bus);
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_secs(
+            (15 + 30 + 60 + 120 + 240 + 240) * 60 + 1,
+        ))
+        .await;
+        assert_eq!(
+            fake.minutes_between_calls("plugin:p", t0),
+            [15, 30, 60, 120, 240, 240]
+        );
+        svc.check_now(Some("plugin:p")).await.unwrap();
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_secs(16 * 60)).await;
+        assert_eq!(fake.minutes_since(asked, "plugin:p"), [0, 15]); // the person's, then one interval later
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_start_checks_the_agents_at_once_and_the_rest_one_interval_later() {
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0], vec![])
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0, 900], vec![900])
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_checks_the_agents_once_after_two_quiet_seconds() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        for at_ms in [70_000, 70_500, 71_000] {
+            tokio::time::sleep_until(t0 + Duration::from_millis(at_ms)).await;
+            bus.publish(EventKind::SecretsUpdated {});
+        }
+        tokio::time::sleep_until(t0 + Duration::from_secs(74)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73],
+            "one check, two seconds after the last change"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(80)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(132)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73],
+            "within 60 seconds of a check it waits"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(134)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 73, 133],
+            "deferred to the 60-second mark, not dropped"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_when_asked_runs_no_interval_check() {
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        svc.set_interval(None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(
+            (
+                fake.offsets("agents:claude_code", t0),
+                fake.offsets("plugin:p", t0)
+            ),
+            (vec![0], vec![])
+        );
+        svc.check_now(Some("plugin:p")).await.unwrap();
+        assert_eq!(
+            fake.offsets("plugin:p", t0),
+            [24 * 60 * 60],
+            "a person's check still runs"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_program_s_row_appears_on_its_event_and_shutdown_stops_everything() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let mut events = bus.subscribe(None).unwrap().live;
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while events.try_recv().is_ok() {}
+        fake.set_rows(vec![claude_row(), codex_row()]); // codex_row: RowCheck::None, unknown
+        bus.publish(EventKind::ProgramsUpdated {});
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // the event first: `overview()` itself re-derives and publishes, so it is read only after
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| e.kind == EventKind::SignInsUpdated {}),
+            "the follower re-derived and announced the new row"
+        );
+        let ids: Vec<String> = svc
+            .overview()
+            .await
+            .sign_ins
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, ["agents:claude_code", "agents:codex"]);
+        handle.shutdown().await;
+        let before = fake.offsets("agents:claude_code", t0);
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            before,
+            "nothing runs after shutdown"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_check_in_flight_and_drops_it() {
+        // `fake.hold(id)`: that row's check waits for ever; `fake.dropped(id)`: its check's
+        // future was dropped before it answered (a guard in the fake's future sets it on drop).
+        // That the check's child process dies with it is proved on a real one, in
+        // `tests/sign_ins.rs` (`shutdown_kills_what_a_check_started`).
+        let (fake, svc, bus) = service(vec![claude_row(), plugin_row_with_check("p")]);
+        fake.hold("plugin:p");
+        let handle = svc.start(&bus);
+        svc.request_check(Some("plugin:p")).await.unwrap();
+        fake.until_started("plugin:p").await;
+        tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .unwrap_or_else(|_| panic!("shutdown did not return with a check held"));
+        assert!(fake.dropped("plugin:p"), "the held check was not dropped");
+        assert_eq!(
+            fake.answers("plugin:p"),
+            0,
+            "a cancelled check records nothing"
+        );
+        assert!(
+            !svc.overview().await.sign_ins[1].checking,
+            "no row is left checking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interval_check_comes_at_the_interval_and_not_a_moment_before() {
+        let (fake, svc, bus) = service(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        let ms = Duration::from_millis(10);
+        let calls = || fake.calls("plugin:p");
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60) - ms).await;
+        assert_eq!(calls(), 0, "just before the interval");
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60) + ms).await;
+        assert_eq!(calls(), 1, "just after it");
+        // it ended unknown: the next wait is twice the interval
+        tokio::time::sleep_until(t0 + Duration::from_secs(45 * 60) - ms).await;
+        assert_eq!(calls(), 1, "just before the doubled wait");
+        tokio::time::sleep_until(t0 + Duration::from_secs(45 * 60) + ms).await;
+        assert_eq!(calls(), 2, "just after it");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_waits_for_the_sixty_second_mark_to_the_millisecond() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep_until(t0 + Duration::from_secs(50)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        let ms = Duration::from_millis(10);
+        tokio::time::sleep_until(t0 + Duration::from_secs(60) - ms).await;
+        assert_eq!(fake.calls("agents:claude_code"), 1, "just before the mark");
+        tokio::time::sleep_until(t0 + Duration::from_secs(60) + ms).await;
+        assert_eq!(fake.calls("agents:claude_code"), 2, "just after it");
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagged_bus_rederives_and_the_loop_keeps_going() {
+        let fake = Fake::new(vec![claude_row()], true);
+        let bus = EventBus::new(2);
+        let svc = SignInService::new(fake.clone(), &bus, CancellationToken::new());
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = fake.rows_asked.get();
+        // more events than the bus keeps, with no chance to read between them
+        for _ in 0..5 {
+            bus.publish(EventKind::SignInsUpdated {});
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            fake.rows_asked.get() > asked,
+            "a receiver that lagged derived the rows again"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(70)).await;
+        bus.publish(EventKind::SecretsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(74)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 72],
+            "the follower and the loop still work"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_bus_ends_the_follower_and_the_loop_goes_on() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(svc.inner.tracker.len(), 2, "the loop and the follower");
+        drop(bus);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            svc.inner.tracker.len(),
+            1,
+            "the follower ended, the loop did not"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
+        assert_eq!(fake.offsets("agents:claude_code", t0), [0, 900]);
+        handle.shutdown().await;
     }
 }
