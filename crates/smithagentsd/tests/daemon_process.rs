@@ -3085,3 +3085,107 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     assert!(!no_home.exists(), "nothing was written for a home");
     assert!(daemon.exited().is_none(), "log:\n{log}");
 }
+
+/// A turn that hits the plan's limit, for `FAKE_CLAUDE_FIXTURE`. Its
+/// `resetsAt` is long past for any reading the tests make, so the program's
+/// hold is the first back-off.
+const RATE_LIMITED_TURN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/tests/fixtures/claude_stream_rate_limited.jsonl"
+);
+
+/// Claude Code's hold, read through `client` until it has one, within
+/// `PATIENCE`.
+#[cfg(unix)]
+async fn claude_hold(
+    client: &smithagents_client::Client,
+) -> Result<smithagents_core::program::ProgramHold, String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = client.programs().await.map_err(|e| e.to_string())?;
+        if let Some(hold) = status.programs[0].hold.clone() {
+            return Ok(hold);
+        }
+        if Instant::now() >= deadline {
+            return Err("Claude Code was never held".to_owned());
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// What a message to an agent of a held program is answered with: its status
+/// and code.
+#[cfg(unix)]
+async fn refused_message(
+    client: &smithagents_client::Client,
+    agent: AgentId,
+) -> Result<(u16, String), String> {
+    match client.send_message(agent, "hello again").await {
+        Err(ClientError::Api { status, code, .. }) => Ok((status, code)),
+        other => Err(format!("a message was not refused: {other:?}")),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_programs_hold_and_its_back_off_come_back_after_a_restart_of_a_real_daemon() {
+    use smithagents_core::program::HoldReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let no_git = tmp.path().join("no-such-git");
+    let flags = ["--git-bin", no_git.to_str().unwrap()];
+    // Only `Some` values: a `None` would remove a guard variable the daemon
+    // inherits from cargo, and let it look agy and Codex up on this machine.
+    let env = [("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(RATE_LIMITED_TURN)))];
+    let mut first = Daemon::spawn_with_env(tmp.path(), "first", &home, &flags, None, &env);
+    let info = first.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let repo = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+
+    // The turn hits the plan's limit: Claude Code is held for the first
+    // back-off, since the reset the fixture names is not one to believe.
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &first, agent.id).await;
+    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", first.log_text());
+    let held = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", first.log_text()));
+    assert_eq!(held.reason, HoldReason::Limit);
+    assert!(!held.probing);
+    assert_eq!(held.until, Some(held.since + TimeDelta::minutes(15)));
+
+    // The daemon is stopped by its own handle and started again on the
+    // same home: the hold is the same, and still refuses a message.
+    first.stop_for_its_whole_log().await;
+    let mut second = Daemon::spawn_with_env(tmp.path(), "second", &home, &flags, None, &env);
+    let info = second.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let again = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text()));
+    assert_eq!(again, held, "log:\n{}", second.log_text());
+    assert_eq!(
+        refused_message(&client, agent.id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text())),
+        (409, "program_held".to_owned())
+    );
+
+    // Try again ends the wait at once: the program probes.
+    let status = client
+        .try_again(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text()));
+    let probing = status.programs[0].hold.clone();
+    assert!(
+        probing.is_some_and(|hold| hold.reason == HoldReason::Limit && hold.probing),
+        "log:\n{}",
+        second.log_text()
+    );
+}

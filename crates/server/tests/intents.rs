@@ -5573,6 +5573,29 @@ mod program {
     }
 
     #[tokio::test]
+    async fn another_programs_unresolved_variable_never_refuses_an_intents_start() {
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, None).await;
+        // `CODEX_API_KEY`'s command fails: were it resolved for Claude
+        // Code's agent, the start would be refused for it.
+        let marker = f.tmp.path().join("codex-command-ran");
+        let source = Noting::over(&f, &three_variables(&marker, true));
+        connect_programs_with(&mut f, Some(source.clone())).await;
+
+        f.svc.send(x.id).await.unwrap();
+
+        let turns = turn_requests(&f, 1).await;
+        assert_the_two_given(&turns[0].env, "an intent's start");
+        assert!(!marker.exists(), "another program's command ran");
+        assert!(
+            !source.resolved().iter().any(|n| n == "CODEX_API_KEY"),
+            "{:?}",
+            source.resolved()
+        );
+    }
+
+    #[tokio::test]
     async fn panicking_detached_task_withholds_payload_from_response_and_log() {
         use axum::response::IntoResponse;
         use http_body_util::BodyExt;

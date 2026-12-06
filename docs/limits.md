@@ -33,7 +33,7 @@ The two help lines under the controls:
 
 ## With several runtimes
 
-Each runtime has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new runtime's daemon starts with every limit off. Two runtimes can work at once, each within its own limits; nothing is shared or added up across them. Two runtimes on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one daemon only: three runtimes with a budget of 5M tokens a day can use 15M between them. The app shows the limits, the readings and a held queue of the runtime shown only, and a switch of runtime shows those of the other runtime, from its own daemon ([Workspaces](workspaces.md#the-runtime-selector)).
+Each runtime has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings, its programs' holds ([when a program keeps refusing](agent-programs.md#when-a-program-keeps-refusing)) and **Agents working at once**. A new runtime's daemon starts with every limit off. Two runtimes can work at once, each within its own limits; nothing is shared or added up across them. Two runtimes on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one daemon only: three runtimes with a budget of 5M tokens a day can use 15M between them. The app shows the limits, the readings and a held queue of the runtime shown only, and a switch of runtime shows those of the other runtime, from its own daemon ([Workspaces](workspaces.md#the-runtime-selector)).
 
 ## What holds and what never waits
 
@@ -52,7 +52,9 @@ The daemon asks the limits in both places that decide a start: when the queue lo
 
 A repository held by its disk waits as a busy plain folder does: its intents take no slot, and another repository's intent can start. So does an intent whose program a `plan` hold names: it takes no slot, and an intent of another program can start. An intent's program is its own, or else the default program of the agent defaults. The holds on the machine and the token budgets hold every program's intents: a budget counts the runs of every program together, and the machine's CPU, memory and disk are one machine's.
 
-**Never held:** a turn that is running (it is never stopped, paused or slowed), a chat message, an agent you start yourself, and a polish pass. Only an intent's own start waits. Turns that are running finish, so a day or a week can end above its budget.
+**A program's hold is not one of these.** A program that keeps refusing (a usage limit it reports, a refused sign-in, or two runs in a row that fail before they begin) is held by the daemon whatever the limits are, with every limit off and with no limits monitor connected. It holds that program's queued intents, its messages and its polish passes, ends at its own times, and is listed in the program status (`GET /v1/programs`), never in `holds` below. The `plan` hold above is the plan's own reading, which is a setting; the program hold needs none. Each runtime's daemon keeps its own: [when a program keeps refusing](agent-programs.md#when-a-program-keeps-refusing).
+
+**Never held by a limit:** a turn that is running (it is never stopped, paused or slowed), a chat message, an agent you start yourself, and a polish pass. Only an intent's own start waits. Turns that are running finish, so a day or a week can end above its budget.
 
 **A hold ends by itself.** While a limit keeps intents waiting, the daemon runs the queue again after every sample of the machine, every 5 seconds, so an intent starts within about 5 seconds of its hold ending, whatever ended it (a new day, the plan's reset time, the machine calming down). This happens with the app closed too: a local daemon does not stop as idle while intents wait only for a limit, for as long as they wait.
 
@@ -205,6 +207,8 @@ All routes are on the daemon's loopback port and, for a daemon started with `--l
   ]
 }
 ```
+
+`holds` lists the limits' holds only: a program's hold is in `GET /v1/programs` ([the program hold](agent-programs.md#when-a-program-keeps-refusing)).
 
 - `cpu_percent` is the mean of the last minute. It, `memory`, a disk's numbers, and a window's `utilization` and `resets_at` are `null` when not known, as is a period's `cost_usd` when no run reported one. `disks` lists the home first (`repo_id: null`), then every repository; a disk that cannot be read has `null` numbers. `plan` is empty until a turn has reported, and again once every reading is too old to show ([the plan's windows](#the-plans-windows)); it is sorted by program (Claude Code, agy, Codex) and then by window name. A reading without a `program` (from an older daemon) is Claude Code's.
 - `holds` lists what holds the queue now, in this order: the `plan` holds (one per program, in the order of the programs), `tokens_week`, `tokens_day`, the home's `disk`, `memory`, `cpu`, `spacing`, then the repositories' `disk` holds. The other kinds:
