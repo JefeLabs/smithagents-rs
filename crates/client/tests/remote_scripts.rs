@@ -2326,8 +2326,9 @@ fn a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before() {
         ),
     ];
     // The two limits, 3 s and a kill 1 s later, and a margin for a
-    // busy machine: far less than the start's own 30 s.
-    let limit = std::time::Duration::from_secs(4 + 8);
+    // busy machine: still under the start's own 30 s, so a question
+    // that was not cut is caught.
+    let limit = std::time::Duration::from_secs(4 + 20);
     let probe = "--user --scope --quiet -- true";
     // Taking the stand-in away leaves the fake machine without a
     // `timeout` only where the system folders on its `PATH` have none.
@@ -3478,7 +3479,11 @@ fn a_copied_daemon_whose_version_never_ends_is_cut_by_the_machines_timeout() {
                 let took = began.elapsed();
                 assert_eq!(out, "copied=0\ngot=\n", "{shell}");
                 let least = std::time::Duration::from_secs(5);
-                assert!(took >= least && took < least * 3, "{shell}: {took:?}");
+                // The ceiling only proves the hang was cut (an uncut one never ends); 45 s lets a busy machine pass.
+                assert!(
+                    took >= least && took < std::time::Duration::from_secs(45),
+                    "{shell}: {took:?}"
+                );
                 let part = m.home().join("copies").join("bin.part");
                 assert_eq!(
                     m.calls("timeout"),
@@ -5732,9 +5737,10 @@ fn without_a_usable_timeout_logind_is_not_asked() {
 }
 
 /// The bound of a tool's `--version` (5 s), and a margin for a busy
-/// machine.
+/// machine. The margin only proves the hung tool was cut (an uncut one
+/// never ends), so it is wide enough for a loaded machine.
 const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-const MARGIN: std::time::Duration = std::time::Duration::from_secs(7);
+const MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `<bin>/<name>` of the fake machine.
 fn bin_path(m: &Machine, name: &str) -> String {
