@@ -213,6 +213,80 @@ fn a_long_title_is_cut_in_its_detail_and_sent_whole() {
     assert_eq!(body_of(&plan.requests[0])["title"], json!(title));
 }
 
+/// One character of every range `text::hidden` names.
+const HIDDEN: [char; 23] = [
+    '\u{00AD}',
+    '\u{034F}',
+    '\u{061C}',
+    '\u{115F}',
+    '\u{1160}',
+    '\u{17B4}',
+    '\u{180B}',
+    '\u{200B}',
+    '\u{2028}',
+    '\u{202E}',
+    '\u{2060}',
+    '\u{2800}',
+    '\u{3164}',
+    '\u{FE0F}',
+    '\u{FEFF}',
+    '\u{FFA0}',
+    '\u{FFF0}',
+    '\u{13430}',
+    '\u{16FE4}',
+    '\u{1BCA0}',
+    '\u{1D159}',
+    '\u{1D173}',
+    '\u{E0001}',
+];
+
+/// No text of `plan` holds a hidden character.
+fn assert_no_hidden_text(plan: &ActionPlan) {
+    for text in plan.details.iter().chain([&plan.summary]) {
+        assert!(
+            !text.chars().any(smithagents_plugin_protocol::text::hidden),
+            "hidden character in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_title_past_a_long_description_is_shown_quoted_with_its_hidden_character_escaped() {
+    // The title sorts after the body in the sent request, past what the sheet shows
+    // of a long description: its detail is the owner's only sight of it.
+    let mut req = with("title", json!("Fix parser\u{202E}gnp.exe"));
+    req.inputs["body"] = json!("x".repeat(9_000));
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), req)
+        .unwrap_or_else(|e| panic!("the plan: {e:?}"));
+    plan.validate().unwrap();
+    assert_no_hidden_text(&plan);
+    assert_eq!(plan.details[2], "Titled \"Fix parser\\u{202e}gnp.exe\".");
+    assert_eq!(
+        body_of(&plan.requests[0])["title"],
+        json!("Fix parser\u{202E}gnp.exe")
+    );
+}
+
+#[test]
+fn every_hidden_character_is_escaped_in_a_title() {
+    for c in HIDDEN {
+        let plan = GitHub
+            .plan_action(
+                &github(SHA, &json!([])),
+                with("title", json!(format!("a{c}b"))),
+            )
+            .unwrap_or_else(|e| panic!("the plan: {e:?}"));
+        plan.validate().unwrap();
+        assert_no_hidden_text(&plan);
+        assert_eq!(
+            plan.details[2],
+            format!("Titled \"a\\u{{{:x}}}b\".", u32::from(c)),
+            "{c:?}"
+        );
+    }
+}
+
 #[test]
 fn a_branch_name_is_encoded_in_each_address_and_sent_as_typed() {
     for (head, enc) in [

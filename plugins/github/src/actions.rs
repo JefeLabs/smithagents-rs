@@ -6,19 +6,26 @@
 //! The plugin only plans them and reads GitHub's answer: each plan holds
 //! one write to `https://api.github.com`, which the daemon sends once the
 //! owner has approved the plan, as the account of the GitHub sign-in in use
-//! then. `set_state` reads the issue first (the one request the plugin
-//! makes itself), and the issue's state is the plan's `source_version`, so
-//! an issue changed between the proposal and the approval sends nothing;
-//! the plan's one detail names the state read, so that the new plan of
-//! such a conflict shows what changed.
+//! then. `set_state` reads the issue first, and the issue's state is the
+//! plan's `source_version`, so an issue changed between the proposal and
+//! the approval sends nothing; the plan's one detail names the state read,
+//! so that the new plan of such a conflict shows what changed.
+//! `open_pull_request` makes up to three reads (the head branch, the base
+//! branch, the open pull requests between them) and takes the head's commit
+//! as its `source_version`; `create_issue` reads nothing. A value the owner
+//! typed that a detail shows (a title, a label) is shown [`quoted`], so a
+//! hidden character cannot pass for another.
 //!
 //! A record's `repository` and `number` come from GitHub: each is checked
 //! (the repository as a configured one is) before a path is built of them,
-//! and a body is written only by the JSON encoder. Of an answer, only a
-//! JSON object's string `message` (cut to 200 characters) and its
-//! `html_url` (an `https` address on `github.com`) are read. Any 2xx is
-//! GitHub accepting the write, and so an outcome, never an error: a run
-//! that read `failed` after its write was done would invite a second one.
+//! and a body is written only by the JSON encoder. Of an answer, only these
+//! are read: a JSON object's string `message` (cut to 200 characters) and,
+//! for the two new actions, the first `errors` entry's `message`; the
+//! `html_url` (an `https` address on `github.com`) and `number` of a
+//! written or listed record; a branch's `commit.sha`; and, of an open pull
+//! request, its `head.ref` and `base.ref`. Any 2xx is GitHub accepting the
+//! write, and so an outcome, never an error: a run that read `failed`
+//! after its write was done would invite a second one.
 
 use serde_json::{json, Value};
 use smithagents_plugin_sdk::text::hidden;
@@ -30,6 +37,24 @@ use crate::{checked_url, http, opt_str, valid_repo};
 
 mod create_issue;
 mod open_pull_request;
+
+/// `text` as a detail shows a value the owner typed: written as Rust's `{:?}`
+/// writes a string (quoted, a control character, a quote and a backslash
+/// escaped), then every character [`hidden`] still names written as
+/// `\u{<hex>}`. `{:?}` alone keeps six of them (U+115F, U+1160, U+3164 and
+/// U+FFA0, the Braille blank U+2800 and U+1D159), which the sheet would show
+/// as spaces, so one value could pass for another.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in format!("{text:?}").chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// A record without a repository or a number the plugin can address.
 const NO_REPOSITORY: &str = "this record names no repository or number";
@@ -262,12 +287,16 @@ fn now(n: u64, version: &str) -> String {
 
 /// What came of a run, from GitHub's answer to its one write
 /// ([`Plugin::complete_action`]): 200 or 201 is done, with what was done
-/// and its link; any other 2xx is done too, since GitHub accepted the
-/// write (`GitHub accepted the request for #<n> (status <s>)`, no link);
-/// 401 a rejected token; 403, 404, 410 and 422 a refusal with GitHub's
-/// message; 409 and 412 a conflict; anything else a failure naming the
-/// status. Of the answer, only a refusal's message and a done run's link
-/// are read.
+/// and its link (`Commented on #<n>`, `Closed #<n> as completed`,
+/// `Opened pull request #<n>`, `Opened issue #<n>`, each from the action
+/// that ran); any other 2xx is done too, since GitHub accepted the write
+/// (`GitHub accepted the request for #<n> (status <s>)`, or, for the two
+/// new actions, `GitHub accepted the request to open a pull request` / `an
+/// issue (status <s>)`, no link); 401 a rejected token; 403, 404, 410 and
+/// 422 a refusal with GitHub's message (and, for the two new actions, its
+/// first error); 409 and 412 a conflict; anything else a failure naming
+/// the status. Of the answer, only a refusal's reason and a done run's
+/// number and link are read.
 ///
 /// [`Plugin::complete_action`]: smithagents_plugin_protocol::Plugin::complete_action
 pub fn complete(

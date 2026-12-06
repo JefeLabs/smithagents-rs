@@ -2,8 +2,8 @@
 //!
 //! Nothing is read: the plan holds one `POST` of the issue, which the daemon
 //! sends once the owner has approved it. The title and the labels are typed
-//! by the owner and written only by the JSON encoder; the plan says the
-//! labels as a detail, since a long description can push them out of what the
+//! by the owner and written only by the JSON encoder; the plan says both as
+//! details, quoted, since a long description can push them out of what the
 //! owner sees before approving.
 
 use serde_json::{Map, Value};
@@ -12,8 +12,8 @@ use smithagents_plugin_sdk::{
 };
 
 use super::{
-    accepted, link, message_and_errors, no_input, number, refused, repository_of, NO_REPOSITORY_ID,
-    OPENED_AS,
+    accepted, link, message_and_errors, no_input, number, quoted, refused, repository_of,
+    NO_REPOSITORY_ID, OPENED_AS,
 };
 use crate::{http, opt_str, truncate_title};
 
@@ -38,16 +38,21 @@ pub(super) fn plan(req: &ActionRequest) -> Result<ActionPlan, PluginError> {
         "body".into(),
         opt_str(&req.inputs, "body").unwrap_or("").into(),
     );
-    let mut details = vec![OPENED_AS.to_owned()];
+    // The title is a detail too: the sent members are sorted, so it can fall past
+    // a long description, out of the part of the request the sheet shows.
+    let mut details = vec![
+        OPENED_AS.to_owned(),
+        truncate_title(&format!("Titled {}.", quoted(title))),
+    ];
     if !labels.is_empty() {
         members.insert("labels".into(), labels.clone().into());
         // The count first and each label quoted, so a cut or a label holding ", "
-        // or a control character cannot hide or add a label.
-        let quoted: Vec<String> = labels.iter().map(|l| format!("{l:?}")).collect();
+        // or a hidden character cannot hide or add a label.
+        let shown: Vec<String> = labels.iter().map(|l| quoted(l)).collect();
         details.push(truncate_title(&format!(
             "Labelled ({}): {}.",
             labels.len(),
-            quoted.join(", ")
+            shown.join(", ")
         )));
     }
     let url = format!("{}repos/{owner}/{name}/issues", http::API_PREFIX);

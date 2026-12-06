@@ -12,6 +12,8 @@ use smithagents_plugin_protocol::{
 
 const ISSUES: &str = "https://api.github.com/repos/octo/alpha/issues";
 const OPENED_AS: &str = "Opened as the account of the GitHub sign-in.";
+/// The detail of `issue_inputs()`'s title.
+const TITLED: &str = "Titled \"Parser crashes on an empty file\".";
 
 /// `create_issue` on the resource `issue`, with `inputs`; no target.
 fn new_issue(inputs: Value) -> ActionRequest {
@@ -108,7 +110,7 @@ fn an_issue_is_one_post_of_its_inputs_and_reads_nothing() {
     );
     assert_eq!(
         plan.details,
-        [OPENED_AS, "Labelled (2): \"bug\", \"parser\"."]
+        [OPENED_AS, TITLED, "Labelled (2): \"bug\", \"parser\"."]
     );
     assert_eq!(plan.source_version, None);
     assert_eq!(plan.requests.len(), 1);
@@ -135,7 +137,7 @@ fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
     let plan = planned(with("labels", json!(["parser", "bug"])));
     assert_eq!(
         plan.details,
-        [OPENED_AS, "Labelled (2): \"parser\", \"bug\"."]
+        [OPENED_AS, TITLED, "Labelled (2): \"parser\", \"bug\"."]
     );
     assert_eq!(
         body_of(&plan.requests[0])["labels"],
@@ -145,7 +147,7 @@ fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
     let plan = planned(with("labels", json!(["a, b", "c\nd"])));
     assert_eq!(
         plan.details,
-        [OPENED_AS, "Labelled (2): \"a, b\", \"c\\nd\"."]
+        [OPENED_AS, TITLED, "Labelled (2): \"a, b\", \"c\\nd\"."]
     );
     assert_eq!(
         body_of(&plan.requests[0])["labels"],
@@ -154,7 +156,7 @@ fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
     // No labels: no member, and the one detail.
     for inputs in [with("labels", json!([])), without("labels")] {
         let plan = planned(inputs);
-        assert_eq!(plan.details, [OPENED_AS]);
+        assert_eq!(plan.details, [OPENED_AS, TITLED]);
         assert_eq!(body_of(&plan.requests[0]).get("labels"), None);
     }
     // No description: an empty body.
@@ -169,7 +171,7 @@ fn a_label_that_is_not_a_string_is_skipped() {
     let plan = planned(with("labels", json!(["bug", 7, null, "parser"])));
     assert_eq!(
         plan.details,
-        [OPENED_AS, "Labelled (2): \"bug\", \"parser\"."]
+        [OPENED_AS, TITLED, "Labelled (2): \"bug\", \"parser\"."]
     );
     assert_eq!(
         body_of(&plan.requests[0])["labels"],
@@ -177,7 +179,7 @@ fn a_label_that_is_not_a_string_is_skipped() {
     );
     // Only such entries: no labels at all.
     let plan = planned(with("labels", json!([7, null])));
-    assert_eq!(plan.details, [OPENED_AS]);
+    assert_eq!(plan.details, [OPENED_AS, TITLED]);
     assert_eq!(body_of(&plan.requests[0]).get("labels"), None);
 }
 
@@ -245,6 +247,9 @@ fn a_long_title_is_cut_in_the_summary_and_sent_whole() {
         plan.summary,
         format!("Open an issue in octo/alpha: {}", "t".repeat(512))
     );
+    // The title is also a detail, cut to 512 characters as the others are.
+    assert_eq!(plan.details[1], format!("Titled \"{}", "t".repeat(504)));
+    assert_eq!(plan.details[1].chars().count(), 512);
     assert_eq!(body_of(&plan.requests[0])["title"], json!(title));
 }
 
@@ -258,7 +263,7 @@ fn fifty_long_labels_are_cut_in_their_detail_and_sent_whole() {
     // label 130 and each ", " 2, so three labels whole (15 + 3 × 132 = 411) and, of the
     // fourth, its opening quote and 100 characters.
     assert_eq!(
-        plan.details[1],
+        plan.details[2],
         format!(
             "Labelled (50): {:?}, {:?}, {:?}, \"{}",
             labels[0],
@@ -267,7 +272,7 @@ fn fifty_long_labels_are_cut_in_their_detail_and_sent_whole() {
             &labels[3][..100]
         )
     );
-    assert_eq!(plan.details[1].chars().count(), 512);
+    assert_eq!(plan.details[2].chars().count(), 512);
     assert_eq!(body_of(&plan.requests[0])["labels"], json!(labels));
 }
 
@@ -284,6 +289,78 @@ fn a_label_with_a_hidden_character_is_quoted_so_the_detail_holds_none() {
     }
     // The request carries the labels as typed.
     assert_eq!(body_of(&plan.requests[0])["labels"], json!(labels));
+}
+
+/// One character of every range `text::hidden` names.
+const HIDDEN: [char; 23] = [
+    '\u{00AD}',
+    '\u{034F}',
+    '\u{061C}',
+    '\u{115F}',
+    '\u{1160}',
+    '\u{17B4}',
+    '\u{180B}',
+    '\u{200B}',
+    '\u{2028}',
+    '\u{202E}',
+    '\u{2060}',
+    '\u{2800}',
+    '\u{3164}',
+    '\u{FE0F}',
+    '\u{FEFF}',
+    '\u{FFA0}',
+    '\u{FFF0}',
+    '\u{13430}',
+    '\u{16FE4}',
+    '\u{1BCA0}',
+    '\u{1D159}',
+    '\u{1D173}',
+    '\u{E0001}',
+];
+
+/// No detail of `plan` holds a hidden character. (The summary keeps the title
+/// as typed, as the design says; the daemon shows it as one clean line.)
+fn assert_no_hidden(plan: &ActionPlan) {
+    for text in &plan.details {
+        assert!(
+            !text.chars().any(smithagents_plugin_protocol::text::hidden),
+            "hidden character in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_title_past_a_long_description_is_shown_quoted_with_its_hidden_character_escaped() {
+    // The title is the last member of the sent request, past what the sheet shows
+    // of a long description: its detail is the owner's only sight of it.
+    let mut inputs = with("title", json!("Fix parser\u{202E}gnp.exe"));
+    inputs["body"] = json!("x".repeat(9_000));
+    let plan = planned(inputs);
+    assert_no_hidden(&plan);
+    assert_eq!(plan.details[1], "Titled \"Fix parser\\u{202e}gnp.exe\".");
+    assert_eq!(
+        body_of(&plan.requests[0])["title"],
+        json!("Fix parser\u{202E}gnp.exe")
+    );
+}
+
+#[test]
+fn every_hidden_character_is_escaped_in_a_title_and_in_a_label() {
+    for c in HIDDEN {
+        let typed = format!("a{c}b");
+        let escaped = format!("a\\u{{{:x}}}b", u32::from(c));
+        let plan = planned(with("title", json!(typed)));
+        assert_no_hidden(&plan);
+        assert_eq!(plan.details[1], format!("Titled \"{escaped}\"."), "{c:?}");
+        let plan = planned(with("labels", json!([typed, "ok"])));
+        assert_no_hidden(&plan);
+        assert_eq!(
+            plan.details[2],
+            format!("Labelled (2): \"{escaped}\", \"ok\"."),
+            "{c:?}"
+        );
+        assert_eq!(body_of(&plan.requests[0])["labels"], json!([typed, "ok"]));
+    }
 }
 
 #[test]

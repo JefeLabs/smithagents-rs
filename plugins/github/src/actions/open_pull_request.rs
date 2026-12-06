@@ -28,8 +28,8 @@ use smithagents_plugin_sdk::{
 };
 
 use super::{
-    accepted, github_link, link, message_and_errors, no_input, number, refused, repository_of,
-    NO_REPOSITORY_ID, OPENED_AS,
+    accepted, github_link, link, message_and_errors, no_input, number, quoted, refused,
+    repository_of, NO_REPOSITORY_ID, OPENED_AS,
 };
 use crate::{http, opt_str, truncate_title};
 
@@ -93,7 +93,7 @@ impl<'a> Asked<'a> {
                 sha.chars().take(7).collect::<String>()
             ),
             OPENED_AS.to_owned(),
-            truncate_title(&format!("Titled \"{}\".", self.title)),
+            truncate_title(&format!("Titled {}.", quoted(self.title))),
         ];
         if self.draft {
             details.push("As a draft.".into());
