@@ -1013,7 +1013,7 @@ fn with_hold(status: &mut ProgramStatus, hold: Option<&HoldState>) {
     );
     if !record.probing && record.reason.is_sign_in() && runs {
         status.state = ProgramState::SignedOut;
-        status.message = Some(hold_sentence(status.program, record.reason));
+        status.message = Some(hold_sentence(status.program, record.reason, record.owned()));
     }
 }
 
@@ -1223,7 +1223,7 @@ impl ProgramService {
         if !hold.probing {
             return Err(NotAdmitted::Held {
                 reason: hold.reason,
-                sentence: hold_sentence(program, hold.reason),
+                sentence: hold_sentence(program, hold.reason, hold.owned()),
             });
         }
         if use_ != Use::Start {

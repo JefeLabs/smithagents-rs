@@ -176,7 +176,7 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
 /// above, which they would make longer than a function may be.
 fn program_refusal_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
     use StatusCode as S;
-    let held = hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing);
+    let held = hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing, false);
     vec![
         (
             IntentError::ProgramUnavailable("sentence".into()),

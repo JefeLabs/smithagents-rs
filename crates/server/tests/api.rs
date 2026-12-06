@@ -26,6 +26,7 @@ use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+use smithagents_server::program_hold::HoldRecord;
 use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -109,6 +110,9 @@ struct Setup {
     /// its own with no program found. Without it the router is built as a
     /// test builds one by hand, with none.
     programs: bool,
+    /// Claude Code's stored hold, written before the program status reads the
+    /// store (with `programs`): a row as a newer daemon would leave it.
+    stored_claude_hold: Option<HoldRecord>,
     /// Optional custom agent env source in place of [`SwitchedEnv`].
     agent_env: Option<Arc<dyn AgentEnvSource>>,
 }
@@ -163,6 +167,12 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         )
         .await
         .unwrap();
+        if let Some(record) = &setup.stored_claude_hold {
+            store
+                .save_program_hold(AgentProgram::ClaudeCode, record)
+                .await
+                .unwrap_or_else(|e| panic!("the stored hold could not be written: {e}"));
+        }
         let svc = ProgramService::new(manager.clone())
             .with_holds(store.clone(), clock.clone())
             .await
@@ -2491,8 +2501,21 @@ async fn try_again_on_a_program_that_is_not_held_answers_the_same_status() {
 
 #[tokio::test]
 async fn try_again_leaves_a_reason_it_does_not_lift() {
-    let fx = programs_fx().await;
-    hold_claude(&fx, HoldReason::Unrecognised, None).await;
+    // A newer daemon's word, stored: `set_hold` never writes one.
+    let now: chrono::DateTime<chrono::Utc> = "2026-11-28T15:00:00Z".parse().unwrap();
+    let setup = Setup {
+        programs: true,
+        stored_claude_hold: Some(HoldRecord {
+            reason: HoldReason::Unrecognised,
+            since: now,
+            until: None,
+            backoff_mins: 15,
+            probing: false,
+            under: None,
+        }),
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
     let (_, before) = fx.call(Method::GET, "/v1/programs", None).await;
     let (status, body) = fx
         .call(
@@ -2639,6 +2662,7 @@ async fn a_message_to_an_agent_of_a_held_program_is_refused_on_both_routes_and_n
     let sentence = smithagents_server::program_hold::hold_sentence(
         AgentProgram::ClaudeCode,
         HoldReason::Failing,
+        false,
     );
     for path in [
         format!("/v1/agents/{}/messages", agent.id),

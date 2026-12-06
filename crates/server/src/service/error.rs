@@ -90,7 +90,7 @@ pub(crate) const PROGRAM_HELD_CLASS: &str = "the program is held";
 pub(crate) fn refusal_sentence(program: AgentProgram, refused: NotAdmitted) -> String {
     match refused {
         NotAdmitted::Held { sentence, .. } => sentence,
-        NotAdmitted::ProbeBusy => hold_sentence(program, HoldReason::Unrecognised),
+        NotAdmitted::ProbeBusy => hold_sentence(program, HoldReason::Unrecognised, false),
     }
 }
 

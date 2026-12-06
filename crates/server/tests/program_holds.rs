@@ -229,7 +229,7 @@ async fn a_refused_hold_reads_signed_out_and_try_again_probes() {
     assert_eq!(held.state, ProgramState::SignedOut);
     assert_eq!(
         held.message,
-        Some(hold_sentence(CLAUDE, HoldReason::Refused))
+        Some(hold_sentence(CLAUDE, HoldReason::Refused, false))
     );
     assert_eq!(held.hold.as_ref().map(|h| h.until), Some(None));
     assert_eq!(fx.store.program_holds().await.unwrap().len(), 1);
@@ -511,17 +511,77 @@ async fn set_hold_and_lift_hold_publish_and_replace() {
 
 #[tokio::test]
 async fn try_again_refuses_to_lift_a_reason_it_does_not_lift() {
-    let mut fx = memory_fixture(fixed_clock(base())).await;
-    fx.service
-        .set_hold(CODEX, HoldReason::Unrecognised, None, None)
-        .await
-        .unwrap();
+    // A newer daemon's word is stored by that daemon: `set_hold` never writes one.
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "codex").await.unwrap();
+    let mut fx = fixture(store, fixed_clock(base()), true).await;
     fx.updates();
     let before = fx.hold_of(CODEX).await;
+    assert_eq!(
+        before.as_ref().map(|h| h.reason),
+        Some(HoldReason::Unrecognised)
+    );
     fx.service.try_again(CODEX).await.unwrap();
     let after = fx.hold_of(CODEX).await;
     assert_eq!(after, before);
     assert!(!after.unwrap().probing);
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn setting_a_hold_of_a_word_this_build_does_not_know_writes_and_publishes_nothing() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    fx.updates();
+    fx.service
+        .set_hold(CODEX, HoldReason::Unrecognised, None, None)
+        .await
+        .unwrap();
+    assert!(fx.hold_of(CODEX).await.is_none());
+    assert!(fx.store.program_holds().await.unwrap().is_empty());
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn try_again_lifts_what_the_design_says_it_lifts() {
+    // Held on the program's timed or untimed hold, each in a service of its
+    // own: only `account_on_hold` and `organization` (E1's `refused`, `limit`
+    // and `failing` are covered above) start a probe.
+    for (reason, lifted) in [
+        (HoldReason::AccountOnHold, true),
+        (HoldReason::Organization, true),
+        (HoldReason::SignedOut, false),
+        (HoldReason::OtherSignIn, false),
+        (HoldReason::Gone, false),
+    ] {
+        let mut fx = memory_fixture(fixed_clock(base())).await;
+        fx.service
+            .set_hold(CLAUDE, reason, None, Some("check:abc".into()))
+            .await
+            .unwrap();
+        fx.updates();
+        let before = fx.hold_of(CLAUDE).await;
+        fx.service.try_again(CLAUDE).await.unwrap();
+        let after = fx.hold_of(CLAUDE).await.unwrap();
+        assert_eq!(after.probing, lifted, "{reason:?}");
+        if lifted {
+            assert_eq!(fx.updates(), 1, "{reason:?}");
+        } else {
+            assert_eq!(Some(after), before, "{reason:?}");
+            assert_eq!(fx.updates(), 0, "{reason:?}: nothing is published");
+        }
+    }
+    // A stored word this build does not know is not lifted either.
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "claude_code").await.unwrap();
+    let mut fx = fixture(store, fixed_clock(base()), true).await;
+    fx.updates();
+    let before = fx.hold_of(CLAUDE).await;
+    fx.service.try_again(CLAUDE).await.unwrap();
+    assert_eq!(fx.hold_of(CLAUDE).await, before);
     assert_eq!(fx.updates(), 0);
 }
 
@@ -564,7 +624,7 @@ async fn admit_follows_the_holds_rules() {
         match fx.service.admit(CODEX, use_) {
             Err(NotAdmitted::Held { reason, sentence }) => {
                 assert_eq!(reason, HoldReason::Failing);
-                assert_eq!(sentence, hold_sentence(CODEX, reason));
+                assert_eq!(sentence, hold_sentence(CODEX, reason, false));
             }
             other => panic!("{use_:?} of a held program: {other:?}"),
         }
@@ -813,12 +873,14 @@ async fn a_holds_beginning_and_end_are_logged_without_a_programs_words() {
         !logs.text().contains(marker),
         "nothing of `under` is logged"
     );
-    assert!(
-        !logs
-            .text()
-            .contains(&hold_sentence(agy, HoldReason::Refused)),
-        "no sentence is logged"
-    );
+    for owned in [false, true] {
+        assert!(
+            !logs
+                .text()
+                .contains(&hold_sentence(agy, HoldReason::Refused, owned)),
+            "no sentence is logged"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1655,7 +1717,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 fn held_sentence() -> String {
-    hold_sentence(CLAUDE, HoldReason::Failing)
+    hold_sentence(CLAUDE, HoldReason::Failing, false)
 }
 
 #[tokio::test]
@@ -1921,12 +1983,14 @@ fn every_held_sentence_names_this_runtime_and_no_workspace() {
         HoldReason::Failing,
         HoldReason::Unrecognised,
     ] {
-        let sentence = hold_sentence(CLAUDE, reason);
+        // E1's own sentences (a hold with no `under`).
+        let sentence = hold_sentence(CLAUDE, reason, false);
         assert!(
             !sentence.to_lowercase().contains("workspace"),
             "{reason:?}: {sentence}"
         );
     }
-    // The sign-in refusal says where to sign in again.
-    assert!(hold_sentence(CLAUDE, HoldReason::Refused).contains("this runtime"));
+    // The sign-in refusal says where to sign in again: true of E1's own
+    // sentence only (the service's `refused` points at Sign-ins).
+    assert!(hold_sentence(CLAUDE, HoldReason::Refused, false).contains("this runtime"));
 }

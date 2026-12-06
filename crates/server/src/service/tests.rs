@@ -3108,6 +3108,7 @@ async fn each_programs_held_refusal_warns_on_its_own() {
         ServiceError::ProgramHeld(crate::program_hold::hold_sentence(
             program,
             smithagents_core::program::HoldReason::Failing,
+            false,
         ))
     };
     for program in [

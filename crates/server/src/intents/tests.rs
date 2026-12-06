@@ -35,6 +35,7 @@ fn a_held_pass_is_logged_by_class() {
     let sentence = crate::program_hold::hold_sentence(
         AgentProgram::ClaudeCode,
         smithagents_core::program::HoldReason::Failing,
+        false,
     );
     let held = PassFailure::Held(sentence.clone());
     assert_eq!(held.logged(), "the program is held");
