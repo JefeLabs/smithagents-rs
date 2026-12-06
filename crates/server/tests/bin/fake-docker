@@ -9,15 +9,32 @@
 # Files there:
 #   calls.log  each call, one JSON line: {"args":[...],"env":[names, sorted]}
 #              (the names of its variables, never their values)
-#   state      `version`: ready (also when absent), not_running, too_old
+#   state      ready (also when absent), not_running, too_old. While it holds
+#              not_running EVERY subcommand fails as the real engine does
+#              (exit 1, "Cannot connect to the Docker daemon"), after the call
+#              is recorded; too_old makes `version` print 19.03.12
 #   version    `version` in the ready state prints this file, else 27.3.1
-#   images     the images that are present, one name a line
+#   images     the images that are present, one name a line (`build` adds one;
+#              `run` pulls nothing: an image not listed is exit 125)
 #   hang       holds a subcommand (`version`, `image`, `run`, ...): that call
 #              starts `sleep 600` in the background, writes the sleep's
 #              process id to hang.child.pid, then its own to hang.pid (last,
 #              whole, through a temporary name: when hang.pid is there, both
 #              are), and waits; only a kill of its process group ends both
-#   exit, build, remotes, volumes/, containers/, bin/: see `run` and `build`
+#   exit       a number: `run` exits with it at once and runs nothing
+#   build      a number other than 0: `build` fails with it and adds no image
+#   build.dockerfile  what the last `build` read on its standard input
+#   remotes    `URL LOCAL` a line: a clone and a push of URL inside a `run`
+#              reach the bare repository LOCAL through the file system
+#   volumes/   NAME/ a volume's folder, NAME.labels its labels, one K=V a line
+#   containers/ NAME/ a named container: labels (written first), pid (the
+#              leader of its process group, written whole, last) and nothing
+#              more; `rm -f NAME` kills that whole group and removes the folder
+#   root/      the working folder of a `run` with no -w
+#   bin/       first on the PATH of what a `run` runs. The fake puts a stub
+#              there for each program of the machine that must never run in
+#              a `run` (docker, claude, ...: exit 127) unless a file of that
+#              name is already there; a test puts its own fakes there
 # An argument with a control character fails (97) before anything is
 # recorded. With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
 # (smithagents_test_support::warm, once per copy, untimed).
@@ -49,12 +66,342 @@ if holds hang "$1"; then
   exit 0
 fi
 
+state=$(cat "$dir/state" 2>/dev/null || echo ready)
+if [ "$state" = not_running ]; then
+  echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2
+  exit 1
+fi
+
+LC_ALL=C
+nl=$(printf '\n.'); nl=${nl%.}
+
+fail() { echo "fake-docker: $2" >&2; exit "$1"; }
+
+# A volume's or a container's name: what the real engine allows, and no
+# `.labels` ending (that is a volume's labels file).
+valid_name() {
+  case $1 in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*|*.labels) return 1 ;;
+  esac
+  return 0
+}
+
+# A process id that names a real process or group: never 0 or 1 (`kill -- -1`
+# reaches everything the user owns), never with a sign or a leading zero.
+valid_pid() {
+  case $1 in
+    ''|*[!0-9]*|0*|?) return 1 ;;
+  esac
+  return 0
+}
+
+# `[--filter label=K=V]`: sets `want` to K=V, empty for no filter.
+read_filter() {
+  want=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --filter)
+        [ $# -ge 2 ] || fail 125 "unknown flag: --filter has no value"
+        case $2 in
+          label=?*) want=${2#label=} ;;
+          *) fail 125 "unknown filter" ;;
+        esac
+        shift 2 ;;
+      *) fail 125 "unknown flag" ;;
+    esac
+  done
+}
+
+list_volumes() {
+  for d in "$dir"/volumes/*/; do
+    [ -d "$d" ] || continue
+    n=${d%/}; n=${n##*/}
+    if [ -z "$want" ] || grep -Fxq -- "$want" "$dir/volumes/$n.labels" 2>/dev/null; then
+      echo "$n"
+    fi
+  done | sort
+}
+
+list_containers() {
+  for d in "$dir"/containers/*/; do
+    [ -d "$d" ] || continue
+    n=${d%/}; n=${n##*/}
+    if [ -z "$want" ] || grep -Fxq -- "$want" "$dir/containers/$n/labels" 2>/dev/null; then
+      echo "$n"
+    fi
+  done | sort
+}
+
+volume_command() {
+  [ $# -ge 2 ] || fail 125 "unknown volume command"
+  sub=$2; shift 2
+  case $sub in
+    create)
+      labels=; name=
+      while [ $# -gt 0 ]; do
+        case $1 in
+          --label)
+            [ $# -ge 2 ] || fail 125 "unknown flag: --label has no value"
+            labels="$labels$2$nl"; shift 2 ;;
+          -*) fail 125 "unknown flag" ;;
+          *) [ -z "$name" ] || fail 125 "one volume name"; name=$1; shift ;;
+        esac
+      done
+      valid_name "$name" || fail 125 "not a volume name"
+      mkdir -p "$dir/volumes/$name"
+      printf '%s' "$labels" > "$dir/volumes/$name.labels"
+      echo "$name" ;;
+    inspect)
+      [ $# -ge 1 ] || fail 125 "volume inspect needs a name"
+      missing=0
+      for n in "$@"; do
+        if ! { valid_name "$n" && [ -d "$dir/volumes/$n" ]; }; then
+          echo "Error: No such volume: $n" >&2; missing=1
+        fi
+      done
+      [ $missing = 0 ] || exit 1
+      for n in "$@"; do echo "$n"; done ;;
+    rm)
+      force=0
+      if [ "$1" = -f ]; then force=1; shift; fi
+      status=0
+      for n in "$@"; do
+        if valid_name "$n" && [ -d "$dir/volumes/$n" ]; then
+          rm -rf "$dir/volumes/$n" "$dir/volumes/$n.labels"
+          echo "$n"
+        elif [ $force = 0 ]; then
+          echo "Error: No such volume: $n" >&2; status=1
+        fi
+      done
+      exit $status ;;
+    ls)
+      [ "$1" = -q ] || fail 125 "unknown flag"
+      shift
+      read_filter "$@"
+      list_volumes ;;
+    *) fail 125 "unknown volume command" ;;
+  esac
+}
+
+# `rm -f NAME...`: ends each container's whole process group, then removes it.
+rm_command() {
+  [ "$2" = -f ] || fail 125 "unknown flag"
+  shift 2
+  status=0
+  for n in "$@"; do
+    if valid_name "$n" && [ -d "$dir/containers/$n" ]; then
+      group=$(cat "$dir/containers/$n/pid" 2>/dev/null)
+      # The folder goes first: the `run` that waits sees it gone and exits 137.
+      rm -rf "$dir/containers/$n"
+      if valid_pid "$group"; then kill -9 -- "-$group" 2>/dev/null; fi
+      echo "$n"
+    else
+      echo "Error: No such container: $n" >&2; status=1
+    fi
+  done
+  exit $status
+}
+
+# `build -t NAME [--label K=V]... -`: the Dockerfile is on standard input.
+build_command() {
+  shift
+  name=; dash=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -t)
+        [ $# -ge 2 ] || fail 125 "unknown flag: -t has no value"
+        name=$2; shift 2 ;;
+      --label)
+        [ $# -ge 2 ] || fail 125 "unknown flag: --label has no value"
+        shift 2 ;;
+      -) dash=1; shift ;;
+      *) fail 125 "unknown flag" ;;
+    esac
+  done
+  [ -n "$name" ] && [ $dash = 1 ] || fail 125 "build needs -t NAME and a Dockerfile on standard input (-)"
+  cat > "$dir/build.dockerfile"
+  code=$(cat "$dir/build" 2>/dev/null)
+  case $code in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$code" -ne 0 ]; then
+        echo "fake-docker: the build failed" >&2; exit "$code"
+      fi ;;
+  esac
+  grep -Fxq -- "$name" "$dir/images" 2>/dev/null || echo "$name" >> "$dir/images"
+  echo "naming to $name done"
+}
+
+# The folder of the volume mapped at path $1 (in `maps`, `V:P` a line), or
+# failure when none is.
+mapped() {
+  while IFS= read -r m; do
+    case $m in +*) m=${m#+} ;; *) continue ;; esac
+    if [ "${m#*:}" = "$1" ]; then echo "$dir/volumes/${m%%:*}"; return 0; fi
+  done <<EOF
+$maps
+EOF
+  return 1
+}
+
+# Checks the -v items of `vols` and fills `maps` (V:P a line, each with a +).
+read_volumes() {
+  maps=
+  while IFS= read -r spec; do
+    case $spec in +*) spec=${spec#+} ;; *) continue ;; esac
+    case $spec in *:*) ;; *) fail 125 "-v needs NAME:PATH" ;; esac
+    v=${spec%%:*}; p=${spec#*:}
+    valid_name "$v" || fail 125 "-v names a volume, never a host folder"
+    case $p in
+      *:*|'') fail 125 "-v needs NAME:PATH" ;;
+      /*) ;;
+      *) fail 125 "-v needs an absolute path in the container" ;;
+    esac
+    mkdir -p "$dir/volumes/$v"
+    maps="$maps+$v:$p$nl"
+  done <<EOF
+$vols
+EOF
+}
+
+# Checks the -e items of `envs`: sets `home` (a mapped HOME) and `given`, the
+# names handed, a line each. A name is checked against the identifier pattern
+# BEFORE any eval reads it; a value is never on this command line.
+read_envs() {
+  home=; given=
+  while IFS= read -r e; do
+    case $e in +*) e=${e#+} ;; *) continue ;; esac
+    case $e in
+      *=*)
+        [ "${e%%=*}" = HOME ] && home=$(mapped "${e#*=}") ||
+          fail 97 "-e NAME=VALUE puts a value on the command line" ;;
+      *)
+        case $e in
+          ''|[0-9]*|*[!A-Za-z0-9_]*) fail 97 "-e needs a variable name" ;;
+        esac
+        eval "isset=\${$e+set}"
+        [ "$isset" = set ] || fail 97 "-e $e was handed but is not in its environment"
+        given="$given$e$nl" ;;
+    esac
+  done <<EOF
+$envs
+EOF
+}
+
+# Puts a stub in bin/ for each program of the machine that must not run in a
+# `run`, unless a file of that name is there.
+write_stubs() {
+  mkdir -p "$dir/bin"
+  for p in docker claude agy codex gh mise ssh sbx box node work; do
+    [ -e "$dir/bin/$p" ] && continue
+    printf '#!/bin/sh\necho "fake-docker: %s is not available in a run" >&2\nexit 127\n' "$p" > "$dir/bin/$p.$$" &&
+      chmod 755 "$dir/bin/$p.$$" && mv "$dir/bin/$p.$$" "$dir/bin/$p"
+  done
+}
+
+# `run`: puts the inner command's variables in front of its words and runs it
+# with `env -i`.
+run_command() {
+  shift
+  rm_after=0; name=; labels=; vols=; workdir=; envs=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --rm) rm_after=1; shift ;;
+      -i|--init) shift ;;
+      --name|--label|-v|-w|-e|--user|--cap-drop|--security-opt|--memory|--cpus|--pids-limit|--pull|--tmpfs|--network)
+        [ $# -ge 2 ] || fail 125 "unknown flag: $1 has no value"
+        case $1 in
+          --name) name=$2 ;;
+          --label) labels="$labels+$2$nl" ;;
+          -v) vols="$vols+$2$nl" ;;
+          -w) workdir=$2 ;;
+          -e) envs="$envs+$2$nl" ;;
+        esac
+        shift 2 ;;
+      -*) fail 125 "unknown flag: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ $# -ge 2 ] || fail 125 "run needs an image and a command"
+  image=$1; shift
+
+  code=$(cat "$dir/exit" 2>/dev/null)
+  case $code in
+    ''|*[!0-9]*) ;;
+    *) echo "fake-docker: exit $code was asked for" >&2; exit "$code" ;;
+  esac
+  grep -Fxq -- "$image" "$dir/images" 2>/dev/null || {
+    echo "Unable to find image '$image' locally" >&2; exit 125
+  }
+  if [ -n "$name" ]; then
+    valid_name "$name" || fail 125 "not a container name"
+    [ ! -e "$dir/containers/$name" ] || fail 125 "Conflict. The container name \"$name\" is already in use"
+  fi
+  read_volumes
+  if [ -n "$workdir" ]; then
+    wd=$(mapped "$workdir") || fail 125 "-w must be a mounted folder"
+  else
+    wd=$dir/root; mkdir -p "$wd"
+  fi
+  read_envs
+
+  write_stubs
+  # The first prepended is the last of its name, so it wins in `env`.
+  set -- "PATH=$dir/bin:$PATH" "GIT_CONFIG_NOSYSTEM=1" "$@"
+  i=0
+  if [ -f "$dir/remotes" ]; then
+    while read -r url bare; do
+      [ -n "$url" ] && [ -n "$bare" ] || continue
+      set -- "GIT_CONFIG_KEY_$i=url.file://$bare.insteadOf" "GIT_CONFIG_VALUE_$i=$url" "$@"
+      i=$((i + 1))
+    done < "$dir/remotes"
+  fi
+  if [ $i -gt 0 ]; then set -- "GIT_CONFIG_COUNT=$i" "$@"; fi
+  if [ -n "$home" ]; then set -- "HOME=$home" "$@"; fi
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    eval "value=\$$e"
+    set -- "$e=$value" "$@"
+  done <<EOF
+$given
+EOF
+
+  cd "$wd" || fail 125 "no working folder"
+  if [ -z "$name" ]; then exec env -i "$@"; fi
+
+  cdir=$dir/containers/$name
+  mkdir -p "$dir/containers" && mkdir "$cdir" || fail 125 "no folder for the container"
+  # The labels first, then the pid: a test lists by label as soon as pid is there.
+  : > "$cdir/labels"
+  while IFS= read -r l; do
+    case $l in +*) printf '%s\n' "${l#+}" >> "$cdir/labels" ;; esac
+  done <<EOF
+$labels
+EOF
+  # A group of its own: only `rm -f` (or the end of the command) ends it, not
+  # a kill of this command's group. `set -m` gives no new group under dash.
+  perl -e 'setpgrp(0, 0); exec @ARGV or die' -- env -i "$@" 0<&0 &
+  pid=$!
+  tries=0
+  until kill -0 -- "-$pid" 2>/dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 100 ] || break
+    sleep 0.05
+  done
+  { printf '%s\n' "$pid" > "$cdir/pid.tmp" && mv "$cdir/pid.tmp" "$cdir/pid"; } 2>/dev/null ||
+    kill -9 -- "-$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  status=$?
+  [ -d "$cdir" ] || exit 137
+  if [ $rm_after = 1 ]; then rm -rf "$cdir"; fi
+  exit "$status"
+}
+
 case $1 in
   version)
-    case $(cat "$dir/state" 2>/dev/null || echo ready) in
+    case $state in
       ready) if [ -f "$dir/version" ]; then cat "$dir/version"; else echo 27.3.1; fi ;;
       too_old) echo 19.03.12 ;;
-      not_running) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;;
       *) echo "fake-docker: unknown state" >&2; exit 99 ;;
     esac ;;
   image)
@@ -65,5 +412,14 @@ case $1 in
     else
       echo "Error: No such image: $name" >&2; exit 1
     fi ;;
+  volume) volume_command "$@" ;;
+  ps)
+    [ "$2" = -aq ] || fail 125 "unknown flag"
+    shift 2
+    read_filter "$@"
+    list_containers ;;
+  rm) rm_command "$@" ;;
+  build) build_command "$@" ;;
+  run) run_command "$@" ;;
   *) echo "fake-docker: unknown command" >&2; exit 125 ;;
 esac

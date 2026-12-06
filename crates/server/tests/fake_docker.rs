@@ -1,7 +1,10 @@
 //! The stand-in engine on its own: what it records and answers. A daemon's
 //! use of it is in `tests/engine.rs` and the daemon's process tests.
 use smithagents_test_support::FakeDocker;
-use std::process::{Command, Output, Stdio};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn docker(fake: &FakeDocker, args: &[&str]) -> Output {
     Command::new(fake.file())
@@ -155,16 +158,77 @@ fn running(pid: &str) -> bool {
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
+/// What a test started and must end, also when one of its asserts fails
+/// first: the children it spawned, the processes whose ids files hold and
+/// the process groups whose leaders' ids files hold. It never signals an id
+/// it did not read from a file of the fake: a test that ends what it started
+/// itself calls `disarm` first, so an id that is free again is never signalled.
+#[derive(Default)]
+struct Reaper {
+    children: Vec<Child>,
+    pids: Vec<PathBuf>,
+    groups: Vec<PathBuf>,
+}
+
+impl Reaper {
+    /// Spawns `command` and keeps it; the number says where to find it.
+    fn start(&mut self, command: &mut Command) -> usize {
+        let child = command
+            .spawn()
+            .unwrap_or_else(|e| panic!("fake-docker did not start: {e}"));
+        self.children.push(child);
+        self.children.len() - 1
+    }
+
+    fn child(&mut self, index: usize) -> &mut Child {
+        &mut self.children[index]
+    }
+
+    /// Forgets the files: what they name has ended, and its id may be used again.
+    fn disarm(&mut self) {
+        self.pids.clear();
+        self.groups.clear();
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for (files, group) in [(&self.groups, true), (&self.pids, false)] {
+            for file in files {
+                let Ok(text) = std::fs::read_to_string(file) else {
+                    continue;
+                };
+                let id = text.trim();
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let target = if group {
+                    format!("-{id}")
+                } else {
+                    id.to_owned()
+                };
+                let _ = Command::new("kill").args(["-9", "--", &target]).status();
+            }
+        }
+    }
+}
+
 #[test]
 fn a_hang_records_its_shell_and_its_sleeping_child_and_waits() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let fake = FakeDocker::new(tmp.path());
     fake.set("hang", "version");
-    let mut child = Command::new(fake.file())
-        .arg("version")
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap_or_else(|e| panic!("fake-docker did not start: {e}"));
+    let mut reaper = Reaper::default();
+    let run = reaper.start(
+        Command::new(fake.file())
+            .arg("version")
+            .stdout(Stdio::null()),
+    );
+    reaper.pids.push(fake.dir().join("hang.child.pid"));
     let pid_file = fake.dir().join("hang.pid");
     wait_for_file(&pid_file);
     let pid: u32 = read(&pid_file)
@@ -178,26 +242,29 @@ fn a_hang_records_its_shell_and_its_sleeping_child_and_waits() {
         .output()
         .unwrap_or_else(|e| panic!("ps did not run: {e}"));
     let parent = text(&parent.stdout).trim().to_owned();
+    let child = reaper.child(run);
+    let leader = child.id();
     let waiting = child
         .try_wait()
         .unwrap_or_else(|e| panic!("could not look at the child: {e}"))
         .is_none();
     // The leader first, then its sleep, which a kill of the leader alone
     // leaves running; both are killed before any assert, so no `sleep 600`
-    // is left behind.
+    // is left behind (the reaper does the same when a step above fails).
     let _ = child.kill();
     let _ = child.wait();
     let sleep_still_ran = running(&sleep);
     let _ = Command::new("kill").args(["-9", &sleep]).status();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while running(&sleep) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(&sleep) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    reaper.disarm();
     assert!(
         waiting,
         "the hang's shell had ended instead of waiting on its sleep"
     );
-    assert_eq!(pid, child.id(), "hang.pid is the fake's own shell");
+    assert_eq!(pid, leader, "hang.pid is the fake's own shell");
     assert_eq!(
         parent,
         pid.to_string(),
@@ -208,4 +275,519 @@ fn a_hang_records_its_shell_and_its_sleeping_child_and_waits() {
         "the sleep ended with its leader: the hang no longer needs a group kill"
     );
     assert!(!running(&sleep), "the sleep was left running");
+}
+
+fn with_image(root: &Path) -> FakeDocker {
+    let fake = FakeDocker::new(root);
+    fake.set("images", "smithagents-agent:1\n");
+    fake
+}
+
+#[test]
+fn every_subcommand_fails_while_not_running() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    fake.set("state", "not_running");
+    let calls: [&[&str]; 10] = [
+        &["version", "--format", "{{.Server.Version}}"],
+        &[
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            "smithagents-agent:1",
+        ],
+        &["volume", "create", "sa-1-work"],
+        &["volume", "ls", "-q"],
+        &["volume", "inspect", "sa-1-work"],
+        &["ps", "-aq"],
+        &["rm", "-f", "sa-1"],
+        &["build", "-t", "smithagents-agent:1", "-"],
+        &["run", "--rm", "-i", "smithagents-agent:1", "true"],
+        &[
+            "run",
+            "--rm",
+            "-i",
+            "--name",
+            "sa-1",
+            "smithagents-agent:1",
+            "true",
+        ],
+    ];
+    for args in calls {
+        let out = docker(&fake, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&out.stderr)
+                .contains("Cannot connect to the Docker daemon. Is the docker daemon running?"),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    assert_eq!(fake.calls().len(), calls.len(), "each call was recorded");
+    assert!(!fake.dir().join("volumes/sa-1-work").exists());
+    assert!(!fake.dir().join("containers").exists());
+}
+
+#[test]
+fn volumes_are_folders_made_listed_and_removed() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = FakeDocker::new(tmp.path());
+    let created = docker(
+        &fake,
+        &[
+            "volume",
+            "create",
+            "--label",
+            "smithagents.home=h1",
+            "sa-1-work",
+        ],
+    );
+    assert_eq!(text(&created.stdout), "sa-1-work\n");
+    assert!(docker(&fake, &["volume", "create", "sa-2-work"])
+        .status
+        .success());
+    assert!(fake.dir().join("volumes/sa-1-work").is_dir());
+    assert_eq!(
+        read(&fake.dir().join("volumes/sa-1-work.labels")),
+        "smithagents.home=h1\n"
+    );
+    let inspect = docker(&fake, &["volume", "inspect", "sa-1-work", "sa-2-work"]);
+    assert_eq!(
+        (inspect.status.code(), text(&inspect.stdout)),
+        (Some(0), "sa-1-work\nsa-2-work\n".to_owned())
+    );
+    let missing = docker(&fake, &["volume", "inspect", "sa-1-work", "sa-9-work"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing.stderr).contains("Error: No such volume: sa-9-work"));
+    let by_label = [
+        "volume",
+        "ls",
+        "-q",
+        "--filter",
+        "label=smithagents.home=h1",
+    ];
+    assert_eq!(text(&docker(&fake, &by_label).stdout), "sa-1-work\n");
+    assert_eq!(
+        text(&docker(&fake, &["volume", "ls", "-q"]).stdout),
+        "sa-1-work\nsa-2-work\n"
+    );
+    assert_eq!(
+        docker(&fake, &["volume", "rm", "sa-9-work"]).status.code(),
+        Some(1)
+    );
+    let forced = docker(&fake, &["volume", "rm", "-f", "sa-1-work", "sa-9-work"]);
+    assert!(forced.status.success());
+    assert!(!fake.dir().join("volumes/sa-1-work").exists());
+    assert!(!fake.dir().join("volumes/sa-1-work.labels").exists());
+    assert_eq!(
+        text(&docker(&fake, &["volume", "ls", "-q"]).stdout),
+        "sa-2-work\n"
+    );
+}
+
+#[test]
+fn run_runs_its_command_in_the_work_volume_with_only_the_handed_variables() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let script = "pwd -P; printf '%s|%s|%s\\n' \"$SA_HANDED\" \"${SA_NOT_HANDED-unset}\" \"$HOME\"";
+    let out = Command::new(fake.file())
+        .args([
+            "run",
+            "--rm",
+            "-i",
+            "--pull",
+            "never",
+            "-v",
+            "w:/work",
+            "-v",
+            "h:/home/agent",
+            "-w",
+            "/work",
+            "-e",
+            "HOME=/home/agent",
+            "-e",
+            "SA_HANDED",
+            "smithagents-agent:1",
+            "sh",
+            "-c",
+            script,
+        ])
+        .env("SA_HANDED", "handed value")
+        .env("SA_NOT_HANDED", "not handed")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("fake-docker did not run: {e}"));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let volumes = std::fs::canonicalize(fake.dir())
+        .unwrap_or_else(|e| panic!("no control folder: {e}"))
+        .join("volumes");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}\nhanded value|unset|{}\n",
+            volumes.join("w").display(),
+            volumes.join("h").display()
+        )
+    );
+}
+
+/// The exit status of a `run` of the fake with `extra` after a work volume.
+fn run_with(fake: &FakeDocker, extra: &[&str]) -> Option<i32> {
+    let mut args = vec![
+        "run", "--rm", "-i", "--pull", "never", "-v", "w:/work", "-w", "/work",
+    ];
+    args.extend_from_slice(extra);
+    Command::new(fake.file())
+        .args(&args)
+        .env_remove("SA_UNSET")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("fake-docker did not run: {e}"))
+        .status
+        .code()
+}
+
+#[test]
+fn run_refuses_a_value_on_the_command_line_a_name_it_was_not_given_and_what_it_does_not_know() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let image = "smithagents-agent:1";
+    assert_eq!(
+        run_with(&fake, &["-e", "TOKEN=LEAK-5ecret", image, "true"]),
+        Some(97)
+    );
+    assert_eq!(
+        run_with(&fake, &["-e", "HOME=/somewhere", image, "true"]),
+        Some(97),
+        "not a mount"
+    );
+    assert_eq!(
+        run_with(&fake, &["-e", "SA_UNSET", image, "true"]),
+        Some(97)
+    );
+    assert_eq!(run_with(&fake, &["--privileged", image, "true"]), Some(125));
+    assert_eq!(
+        run_with(&fake, &["-e"]),
+        Some(125),
+        "an option without its value"
+    );
+    assert_eq!(
+        run_with(&fake, &["example/missing:1", "true"]),
+        Some(125),
+        "the fake pulls nothing"
+    );
+    assert_eq!(
+        run_with(&fake, &["-v", "/tmp:/x", image, "true"]),
+        Some(125),
+        "named volumes only"
+    );
+    assert_eq!(
+        run_with(&fake, &["-w", "/elsewhere", image, "true"]),
+        Some(125),
+        "a working folder that is not a mount"
+    );
+    assert_eq!(run_with(&fake, &[image]), Some(125), "no command");
+    assert_eq!(run_with(&fake, &[image, "true"]), Some(0));
+}
+
+#[test]
+fn run_reads_no_name_that_is_not_a_name() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mark = tmp.path().join("evaluated");
+    let mark = mark.display().to_string();
+    for bad in [
+        format!("X;touch {mark}"),
+        format!("X$(touch {mark})"),
+        format!("`touch {mark}`"),
+        "1X".to_owned(),
+        "a b".to_owned(),
+        "a-b".to_owned(),
+        String::new(),
+    ] {
+        let status = run_with(&fake, &["-e", &bad, "smithagents-agent:1", "true"]);
+        assert_eq!(status, Some(97), "{bad:?}");
+    }
+    assert!(
+        !std::path::Path::new(&mark).exists(),
+        "a name was read as code"
+    );
+}
+
+#[test]
+fn run_exits_as_the_exit_file_says_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mark = tmp.path().join("ran");
+    let mark_arg = mark.display().to_string();
+    for code in [125, 126, 127, 137] {
+        fake.set("exit", &code.to_string());
+        let out = docker(
+            &fake,
+            &[
+                "run",
+                "--rm",
+                "-i",
+                "smithagents-agent:1",
+                "touch",
+                &mark_arg,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(code));
+    }
+    assert!(!mark.exists());
+    fake.set("exit", "");
+    let out = docker(&fake, &["run", "--rm", "-i", "smithagents-agent:1", "true"]);
+    assert!(out.status.success());
+}
+
+#[test]
+fn what_run_runs_finds_no_docker_or_agent_program_of_the_machine() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let canaries = tmp.path().join("canaries");
+    std::fs::create_dir_all(&canaries).unwrap_or_else(|e| panic!("no canary folder: {e}"));
+    let mark = tmp.path().join("a-canary-ran");
+    for name in ["docker", "claude", "gh"] {
+        let file = canaries.join(name);
+        let body = format!("#!/bin/sh\n: > '{}'\n", mark.display());
+        std::fs::write(&file, body).unwrap_or_else(|e| panic!("no canary: {e}"));
+        smithagents_test_support::chmod(&file, 0o755);
+    }
+    let path = format!("{}:/usr/bin:/bin", canaries.display());
+    let script = "docker; echo \"docker $?\"; claude; echo \"claude $?\"; gh; echo \"gh $?\"";
+    let out = Command::new(fake.file())
+        .args([
+            "run",
+            "--rm",
+            "-i",
+            "smithagents-agent:1",
+            "sh",
+            "-c",
+            script,
+        ])
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("fake-docker did not run: {e}"));
+    assert!(!mark.exists(), "a program of the machine ran in a run");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "docker 127\nclaude 127\ngh 127\n");
+}
+
+#[test]
+fn run_clones_and_pushes_the_mapped_remote_through_the_file_system() {
+    use smithagents_test_support::git;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let bare = tmp.path().join("alpha.git");
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap_or_else(|e| panic!("no seed folder: {e}"));
+    git(
+        tmp.path(),
+        &["init", "--bare", "-b", "main", &bare.display().to_string()],
+    );
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["commit", "--allow-empty", "-m", "init"]);
+    git(&seed, &["push", &bare.display().to_string(), "main"]);
+    fake.set(
+        "remotes",
+        &format!("https://example.test/octo/alpha.git {}\n", bare.display()),
+    );
+    let base = [
+        "run",
+        "--rm",
+        "-i",
+        "--pull",
+        "never",
+        "-v",
+        "sa-1-work:/work",
+        "-v",
+        "sa-1-home:/home/agent",
+        "-w",
+        "/work",
+        "-e",
+        "HOME=/home/agent",
+        "smithagents-agent:1",
+    ];
+    let url = "https://example.test/octo/alpha.git";
+    let clone = [
+        &base[..],
+        &[
+            "git",
+            "clone",
+            "--single-branch",
+            "--branch",
+            "main",
+            url,
+            ".",
+        ],
+    ]
+    .concat();
+    let out = docker(&fake, &clone);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let script = "git switch -c agent/x && echo hi > f && git add f && \
+        git -c user.name=Test -c user.email=test@example.com commit -m x && \
+        git push origin agent/x";
+    let push = [&base[..], &["sh", "-c", script]].concat();
+    let out = docker(&fake, &push);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fake.dir().join("volumes/sa-1-work/f").is_file());
+    git(&bare, &["rev-parse", "--verify", "agent/x"]);
+}
+
+/// Starts `docker run --name NAME` of `command` in a work volume `w`, in a
+/// process group of its own (so a kill of that group is the end of the
+/// `docker` command alone), and waits until the container's `pid` is there.
+fn start_named(reaper: &mut Reaper, fake: &FakeDocker, name: &str, command: &[&str]) -> usize {
+    let mut args = vec![
+        "run",
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--label",
+        "smithagents.home=h1",
+        "-v",
+        "w:/work",
+        "-w",
+        "/work",
+        "smithagents-agent:1",
+    ];
+    args.extend_from_slice(command);
+    let run = reaper.start(
+        Command::new(fake.file())
+            .args(&args)
+            .stdin(Stdio::null())
+            .process_group(0),
+    );
+    let pid = fake.dir().join("containers").join(name).join("pid");
+    reaper.groups.push(pid.clone());
+    wait_for_file(&pid);
+    run
+}
+
+#[test]
+fn rm_f_stops_a_running_container_and_its_run_ends_137() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mut reaper = Reaper::default();
+    // `sleep 30` itself, not under `sh -c`: the container's own command.
+    let run = start_named(&mut reaper, &fake, "sa-1", &["sleep", "30"]);
+    let by_label = |home: &str| {
+        let filter = format!("label=smithagents.home={home}");
+        text(&docker(&fake, &["ps", "-aq", "--filter", &filter]).stdout)
+    };
+    assert_eq!(by_label("h1"), "sa-1\n");
+    assert_eq!(by_label("h2"), "");
+    assert!(docker(&fake, &["rm", "-f", "sa-1"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let waited = reaper
+            .child(run)
+            .try_wait()
+            .unwrap_or_else(|e| panic!("could not look at the run: {e}"));
+        if let Some(status) = waited {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the run did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    reaper.disarm();
+    assert_eq!(status.code(), Some(137));
+    assert_eq!(text(&docker(&fake, &["ps", "-aq"]).stdout), "");
+    let again = docker(&fake, &["rm", "-f", "sa-1"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("Error: No such container: sa-1"));
+}
+
+#[test]
+fn rm_ends_a_named_container_s_children() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mut reaper = Reaper::default();
+    let script = "sleep 600 & echo $! > child.tmp && mv child.tmp child.pid; wait";
+    let run = start_named(&mut reaper, &fake, "sa-1", &["sh", "-c", script]);
+    let child_file = fake.dir().join("volumes/w/child.pid");
+    reaper.pids.push(child_file.clone());
+    wait_for_file(&child_file);
+    let leader = read(&fake.dir().join("containers/sa-1/pid"))
+        .trim()
+        .to_owned();
+    let child = read(&child_file).trim().to_owned();
+    // The end of the `docker run` command's own group leaves the container.
+    let run_group = reaper.child(run).id().to_string();
+    let _ = Command::new("kill")
+        .args(["-9", "--", &format!("-{run_group}")])
+        .status();
+    let _ = reaper.child(run).wait();
+    let both_run_after_the_run_ended = running(&leader) && running(&child);
+    let removed = docker(&fake, &["rm", "-f", "sa-1"]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (running(&leader) || running(&child)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (leader_ran, child_ran) = (running(&leader), running(&child));
+    reaper.disarm();
+    assert!(
+        both_run_after_the_run_ended,
+        "the container ended with its run"
+    );
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert!(!leader_ran, "the container's command was left running");
+    assert!(!child_ran, "the container's child was left running");
+}
+
+#[test]
+fn build_reads_the_dockerfile_and_adds_the_image_unless_told_to_fail() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = FakeDocker::new(tmp.path());
+    let build = |fake: &FakeDocker| {
+        let mut child = Command::new(fake.file())
+            .args([
+                "build",
+                "-t",
+                "smithagents-agent:1",
+                "--label",
+                "smithagents.image=1",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("fake-docker did not start: {e}"));
+        let mut stdin = child
+            .stdin
+            .take()
+            .unwrap_or_else(|| panic!("the build has no standard input"));
+        stdin
+            .write_all(b"FROM example\n")
+            .unwrap_or_else(|e| panic!("the Dockerfile was not read: {e}"));
+        drop(stdin);
+        child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("the build did not end: {e}"))
+    };
+    fake.set("build", "1");
+    let failed = build(&fake);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("the build failed"));
+    let images = std::fs::read_to_string(fake.dir().join("images")).unwrap_or_default();
+    assert!(!images.contains("smithagents-agent:1"));
+    fake.set("build", "0");
+    let built = build(&fake);
+    assert!(built.status.success());
+    assert!(text(&built.stdout).contains("naming to smithagents-agent:1 done"));
+    assert_eq!(read(&fake.dir().join("build.dockerfile")), "FROM example\n");
+    let inspect = [
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}",
+        "smithagents-agent:1",
+    ];
+    assert!(docker(&fake, &inspect).status.success());
 }
