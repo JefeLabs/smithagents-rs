@@ -638,7 +638,9 @@ fn start_with_hold(
     message: Option<String>,
 ) -> (SignInState, Option<String>) {
     let program = facts.program;
-    let from_gone = facts.gone.then(|| {
+    // A program this daemon cannot run keeps saying so: its row is never
+    // checked, and a pointer that is gone is not what stops it.
+    let from_gone = (facts.gone && can_run(program)).then(|| {
         (
             SignInState::SignedOut,
             hold_sentence(program, HoldReason::Gone, true),
@@ -1033,6 +1035,58 @@ mod tests {
             !codex.row.sign_out.unwrap().by_daemon,
             "no sign-out of Codex runs until its adapter exists"
         );
+    }
+
+    #[test]
+    fn a_token_named_beside_an_own_folder_leaves_the_run_command_and_stays_listed() {
+        let facts = AgentsFacts {
+            variables: vec!["CLAUDE_CODE_OAUTH_TOKEN".into()],
+            ..assigned(
+                AgentProgram::ClaudeCode,
+                SignInChoice::OwnFolder,
+                Some("/path/to/home/claude-config"),
+            )
+        };
+        let row = agents_row(&facts).row;
+        let Some(HowToSignIn::Run { run, env, .. }) = row.sign_in else {
+            panic!("the sign-in line is not the run command: {:?}", row.sign_in)
+        };
+        assert_eq!(run, ["claude", "auth", "login"]);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/path/to/home/claude-config")
+        );
+        assert_eq!(
+            row.agents.map(|agents| agents.variables),
+            Some(vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()]),
+            "the token stays listed in the row's variables"
+        );
+    }
+
+    #[test]
+    fn a_secrets_choice_with_no_variable_keeps_the_cannot_run_sentence_of_a_program_this_daemon_cannot_run(
+    ) {
+        for (program, sentence) in [
+            (AgentProgram::Codex, "This daemon cannot run Codex yet."),
+            (AgentProgram::Agy, "This daemon cannot run agy yet."),
+        ] {
+            let row = agents_row(&AgentsFacts {
+                gone: true,
+                ..assigned(program, SignInChoice::Secrets, None)
+            })
+            .row;
+            assert_eq!(
+                (row.state, row.message.as_deref()),
+                (SignInState::Unknown, Some(sentence))
+            );
+        }
+        // A program that runs still says the pointer is gone.
+        let claude = agents_row(&AgentsFacts {
+            gone: true,
+            ..assigned(AgentProgram::ClaudeCode, SignInChoice::Secrets, None)
+        })
+        .row;
+        assert_eq!(claude.state, SignInState::SignedOut);
     }
 
     #[test]
