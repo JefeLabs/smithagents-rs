@@ -40,8 +40,8 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -331,6 +331,7 @@ pub struct ConnectionState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    monitor_commands: Option<Rc<dyn MonitorCommands>>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
     _pump: Option<Task<()>>,
@@ -364,6 +365,7 @@ impl ConnectionState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            monitor_commands: None,
             clock: None,
             hooks,
             _pump: None,
@@ -496,6 +498,22 @@ impl ConnectionState {
             Some(commands) => Some(commands.as_ref()),
             None => self.link.as_deref().map(|link| link as &dyn SecretCommands),
         }
+    }
+
+    /// The Alerts tool's commands: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
+        match &self.monitor_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn MonitorCommands),
+        }
+    }
+
+    pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
+        self.monitor_commands = Some(commands);
     }
 
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {

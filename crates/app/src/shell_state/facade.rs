@@ -28,8 +28,8 @@ use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -76,6 +76,7 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    monitor_commands: Option<Rc<dyn MonitorCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
     selected_record: Option<SelectedRecord>,
@@ -224,6 +225,7 @@ impl ShellState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            monitor_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -394,6 +396,22 @@ impl ShellState {
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
+    }
+
+    /// The Alerts tool's commands: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
+        match &self.monitor_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn MonitorCommands),
+        }
+    }
+
+    pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
+        self.monitor_commands = Some(commands);
     }
 
     pub fn tool_icons(&self) -> &IconCache {

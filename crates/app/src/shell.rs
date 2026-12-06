@@ -85,8 +85,8 @@ use crate::layout_store::{
     MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -360,6 +360,10 @@ pub struct ShellOptions {
     /// overview read again, Check now, a pointer set or removed); `None`
     /// sends them through the link.
     pub secret_commands: Option<Rc<dyn SecretCommands>>,
+    /// Replaces the daemon link for the Alerts tool's commands (the monitors
+    /// and alerts read, a monitor made, edited, deleted, turned on or off, a
+    /// mute); `None` sends them through the link.
+    pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -478,6 +482,7 @@ impl Shell {
             feedback_commands,
             tool_commands,
             secret_commands,
+            monitor_commands,
             clock,
             feedback,
             workspace_name,
@@ -551,6 +556,7 @@ impl Shell {
         let feedback_compat = feedback_commands.clone();
         let tool_compat = tool_commands.clone();
         let secret_compat = secret_commands.clone();
+        let monitor_compat = monitor_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
                 conn.set_command_timeout(timeout);
@@ -573,6 +579,9 @@ impl Shell {
             if let Some(commands) = secret_commands {
                 conn.set_secret_commands(commands);
             }
+            if let Some(commands) = monitor_commands {
+                conn.set_monitor_commands(commands);
+            }
             if let Some(clock) = clock {
                 conn.set_clock(clock);
             }
@@ -592,6 +601,9 @@ impl Shell {
             }
             if let Some(commands) = secret_compat {
                 compat.set_secret_commands(commands);
+            }
+            if let Some(commands) = monitor_compat {
+                compat.set_monitor_commands(commands);
             }
             if let Some(clock) = clock_compat {
                 compat.set_clock(clock);
