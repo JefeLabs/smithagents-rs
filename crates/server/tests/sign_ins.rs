@@ -34,6 +34,7 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
+use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, Origin, PluginManager};
 use smithagents_server::programs::ProgramService;
@@ -41,7 +42,7 @@ use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::sources::DaemonSources;
-use smithagents_server::sign_ins::SignInService;
+use smithagents_server::sign_ins::{SignInService, SignInSources};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -105,7 +106,30 @@ struct Opts {
     /// Claude Code's check starts a child of its own, sleeping, and waits
     /// for it; both pids are written to the records.
     child: bool,
+    /// The settings row holds a version 1 record: Claude Code's flat
+    /// assignment and a `refused` hold. Written before the service starts.
+    v1_record: bool,
+    /// The program service keeps its holds in the store; `Broken` keeps them
+    /// in another store that is closed, so a hold cannot be written.
+    holds: Holds,
 }
+
+/// Where the fixture's program service keeps its holds.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Holds {
+    /// In memory only (no store given).
+    #[default]
+    Memory,
+    /// In the daemon's store.
+    Kept,
+    /// In a store that is closed.
+    Broken,
+}
+
+/// A version 1 record, as the design wrote it: never written by any build.
+const V1_RECORD: &str = r#"{"version": 1, "interval_mins": 30,
+    "agents": {"choice": "secrets", "label": "API (work)", "assigned_on": "2026-11-29"},
+    "hold": {"reason": "refused", "since": "2026-11-29T10:42:07Z"}}"#;
 
 struct Fx {
     dir: TempDir,
@@ -179,7 +203,14 @@ impl Fx {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let programs = ProgramService::new(manager.clone());
+        if opts.v1_record {
+            let record: Value = must(serde_json::from_str(V1_RECORD), "the version 1 record");
+            must(
+                store.set_setting("sign_ins", &record).await,
+                "the version 1 record is stored",
+            );
+        }
+        let programs = Fx::programs(&manager, &store, dir.path(), opts.holds).await?;
         let sources = DaemonSources::new(
             store.clone(),
             secrets.clone(),
@@ -199,6 +230,32 @@ impl Fx {
             secrets,
             home,
         })
+    }
+
+    /// The program service, keeping its holds as `holds` says.
+    async fn programs(
+        manager: &PluginManager,
+        store: &Store,
+        root: &Path,
+        holds: Holds,
+    ) -> Result<ProgramService, String> {
+        let programs = ProgramService::new(manager.clone());
+        let kept = match holds {
+            Holds::Memory => return Ok(programs),
+            Holds::Kept => store.clone(),
+            Holds::Broken => Store::open(&root.join("other.db"))
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        let programs = programs
+            .with_holds(kept.clone(), Arc::new(SystemClock))
+            .await
+            .map_err(|e| e.to_string())?;
+        if holds == Holds::Broken {
+            // Opened and read once; from now on no hold can be written.
+            kept.close().await;
+        }
+        Ok(programs)
     }
 
     /// `bin/claude`: a guarded wrapper that gives fake-claude its files.
@@ -841,4 +898,85 @@ impl Fx {
             "{asked:?}"
         );
     }
+
+    /// The stored record.
+    async fn stored_record(&self) -> Value {
+        let stored = must(
+            self.store.get_setting::<Value>("sign_ins").await,
+            "the record is read",
+        );
+        stored.unwrap_or_else(|| panic!("no record is stored"))
+    }
+
+    /// Another start over the same store and plugins: sources of its own
+    /// over a program service that keeps its holds in the store.
+    async fn restarted(&self) -> DaemonSources {
+        let programs = must(
+            Fx::programs(&self.manager, &self.store, self.dir.path(), Holds::Kept).await,
+            "the program service",
+        );
+        DaemonSources::new(
+            self.store.clone(),
+            self.secrets.clone(),
+            self.manager.clone(),
+            programs,
+            self.home.clone(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_version_1_record_is_upgraded_at_load_and_its_hold_is_in_the_store() {
+    let fx = must(
+        Fx::start(Opts {
+            v1_record: true,
+            holds: Holds::Kept,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // The first read of the record is the service's first answer.
+    assert_eq!(fx.svc.overview().await.interval_mins, Some(30));
+    let stored = fx.stored_record().await;
+    assert_eq!(stored["version"], 2);
+    assert_eq!(
+        stored["agents"]["claude_code"],
+        json!({"choice": "secrets", "label": "API (work)", "assigned_on": "2026-11-29"})
+    );
+    assert!(stored.get("hold").is_none(), "{stored}");
+    let holds = must(fx.store.program_holds().await, "the holds");
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    let (program, hold) = &holds[0];
+    assert_eq!(*program, AgentProgram::ClaudeCode);
+    assert_eq!(hold.reason.word(), "refused");
+    assert_eq!(hold.under, None);
+    // A second start changes nothing.
+    let again = fx.restarted().await.load().await;
+    assert_eq!(again.version, 2);
+    assert_eq!(fx.stored_record().await, stored);
+    assert_eq!(must(fx.store.program_holds().await, "the holds"), holds);
+}
+
+#[tokio::test]
+async fn a_version_1_record_stays_version_1_while_its_hold_cannot_be_kept() {
+    let fx = must(
+        Fx::start(Opts {
+            v1_record: true,
+            holds: Holds::Broken,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    assert_eq!(fx.svc.overview().await.interval_mins, Some(30));
+    let stored = fx.stored_record().await;
+    assert_eq!(stored["version"], 1, "{stored}");
+    assert_eq!(stored["hold"]["reason"], "refused");
+    assert!(must(fx.store.program_holds().await, "the holds").is_empty());
+    // The next start tries again, and this time the hold is kept.
+    let again = fx.restarted().await.load().await;
+    assert_eq!(again.version, 2);
+    assert_eq!(fx.stored_record().await["version"], 2);
+    assert_eq!(must(fx.store.program_holds().await, "the holds").len(), 1);
 }

@@ -21,7 +21,7 @@ use super::claude::{
     env_outcome, in_effect, outcome, run_auth_status, unusable_outcome, StatusRun,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
-use super::record::{self, SignInsRecord};
+use super::record::{self, upgrade, SignInsRecord};
 use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts};
 use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
@@ -108,6 +108,32 @@ impl DaemonSources {
                 })
             })
             .collect()
+    }
+
+    /// `loaded` brought to this build's version. A hold the old record held
+    /// is given to the program service first, then the record is saved as
+    /// version 2; each failure is logged by kind and the next start tries
+    /// again (a hold set twice is no change). When the hold cannot be kept
+    /// the record is returned as it was read, so no later save drops it.
+    async fn upgraded(&self, loaded: SignInsRecord) -> SignInsRecord {
+        let up = upgrade(loaded.clone());
+        if up.record == loaded {
+            return loaded;
+        }
+        if let Some((reason, _since)) = up.legacy_hold {
+            let set = self
+                .programs
+                .set_hold(AgentProgram::ClaudeCode, reason, None, None)
+                .await;
+            if set.is_err() {
+                tracing::warn!("the hold of an older sign-in record could not be kept; the next start tries again");
+                return loaded;
+            }
+        }
+        if record::save(&self.store, &up.record).await.is_err() {
+            tracing::warn!("the sign-in record could not be upgraded; the next start tries again");
+        }
+        up.record
     }
 
     /// Says how a check ended: its row id and one word.
@@ -251,7 +277,7 @@ impl SignInSources for DaemonSources {
     }
 
     async fn load(&self) -> SignInsRecord {
-        record::load(&self.store).await
+        self.upgraded(record::load(&self.store).await).await
     }
 
     async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError> {
