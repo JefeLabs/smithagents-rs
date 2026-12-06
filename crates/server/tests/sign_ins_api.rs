@@ -23,6 +23,7 @@ use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::sign_ins::assignment::Assignment;
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::rows::{agents_row, AgentsFacts};
 use smithagents_server::sign_ins::{Checked, RowPlan, SignInOptions, SignInService, SignInSources};
@@ -74,13 +75,17 @@ impl FakeSources {
 
 #[async_trait]
 impl SignInSources for FakeSources {
-    async fn rows(&self) -> Vec<RowPlan> {
+    async fn rows(&self, _record: &SignInsRecord) -> Vec<RowPlan> {
         self.rows_asked.fetch_add(1, Ordering::SeqCst);
         vec![agents_row(&AgentsFacts {
             program: AgentProgram::ClaudeCode,
             label: "Claude Code",
             command: "claude",
             variables: Vec::new(),
+            assignment: Assignment::default(),
+            folder: None,
+            hold: None,
+            gone: false,
         })]
     }
 

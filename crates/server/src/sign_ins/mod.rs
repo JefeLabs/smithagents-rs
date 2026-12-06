@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture, FutureExt, Shared};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{
     Account, EndsBy, SignIn, SignInKind, SignInState, SignInsOverview, DEFAULT_INTERVAL_MINS,
     INTERVAL_CHOICES,
@@ -38,6 +39,7 @@ use tokio_util::task::TaskTracker;
 use crate::events::{EventBus, WeakEventBus};
 use crate::store::StoreError;
 use record::SignInsRecord;
+use rows::{hold_state, refusal_sentence};
 use schedule::{next_check, next_wait, RowTimes, Trigger};
 
 /// How many rows are checked at once.
@@ -136,8 +138,9 @@ impl Default for SignInOptions {
 /// daemon's own is [`sources::DaemonSources`]; the timing tests give a fake.
 #[async_trait]
 pub trait SignInSources: Send + Sync + 'static {
-    /// Every row now, [`rows::ordered`]; runs nothing.
-    async fn rows(&self) -> Vec<RowPlan>;
+    /// Every row now, [`rows::ordered`], with what `record` assigns and
+    /// what holds each program; runs nothing.
+    async fn rows(&self, record: &SignInsRecord) -> Vec<RowPlan>;
 
     /// Runs `row`'s check against what `record` assigns, with the service's
     /// `options`. `None` when it has nothing of its own to remember (a plugin
@@ -381,9 +384,44 @@ impl SignInServiceHandle {
     }
 }
 
+/// An agents row with its last check merged in: the worse of what the check
+/// found and what the program's hold says (a hold of a reason that says
+/// nothing of the sign-in changes nothing), the check's time and readings.
+/// The sentence is the check's, unless the hold is the worse: then it is
+/// the program's refusal for a refusal, else the hold's own sentence, which
+/// the plan's row already holds.
+fn merge_agents(row: &mut SignIn, last: &Checked) {
+    let held = row
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.hold.as_ref())
+        .map(|hold| HoldReason::from(hold.reason))
+        .and_then(|reason| Some((reason, hold_state(reason)?)));
+    match held {
+        Some((reason, state)) if state != last.state && state.worse(last.state) == state => {
+            row.state = state;
+            if let Some(sentence) = refusal_sentence(&row.name, reason) {
+                row.message = Some(sentence);
+            }
+        }
+        _ => {
+            row.state = last.state;
+            row.message = last.message.clone();
+        }
+    }
+    row.checked_at = Some(last.at);
+    if let Some(agents) = row.agents.as_mut() {
+        let readings = last.readings.clone().unwrap_or_default();
+        agents.auth_method = readings.auth_method;
+        agents.account = readings.account;
+        agents.ends_at = readings.ends_at;
+        agents.ends_by = readings.ends_by;
+    }
+}
+
 /// The row as a person reads it: the plan's row with its last check merged
-/// in. An agents row takes the last check's state, sentence, time and
-/// readings. A plugin or provider row is the worse of what its secrets say
+/// in. An agents row takes the worse of its last check and its hold
+/// ([`merge_agents`]). A plugin or provider row is the worse of what its secrets say
 /// and what its check said, with the worse one's sentence (the secrets' on a
 /// tie) and the newer time; secrets nothing has looked at say nothing.
 fn merged(plan: &RowPlan, last: Option<&Checked>, checking: bool) -> SignIn {
@@ -393,16 +431,7 @@ fn merged(plan: &RowPlan, last: Option<&Checked>, checking: bool) -> SignIn {
         return row;
     };
     if row.kind == SignInKind::Agents {
-        row.state = last.state;
-        row.message = last.message.clone();
-        row.checked_at = Some(last.at);
-        if let Some(agents) = row.agents.as_mut() {
-            let readings = last.readings.clone().unwrap_or_default();
-            agents.auth_method = readings.auth_method;
-            agents.account = readings.account;
-            agents.ends_at = readings.ends_at;
-            agents.ends_by = readings.ends_by;
-        }
+        merge_agents(&mut row, last);
         return row;
     }
     let check_wins = row.state == SignInState::Unchecked
@@ -465,8 +494,8 @@ impl Inner {
 
     /// The overview now.
     async fn current(&self) -> SignInsOverview {
-        let rows = self.sources.rows().await;
         let record = self.record().await;
+        let rows = self.sources.rows(&record).await;
         self.publish(&rows, &record)
     }
 
@@ -477,7 +506,8 @@ impl Inner {
         id: Option<&str>,
         trigger: Trigger,
     ) -> Result<Vec<Flight>, SignInError> {
-        let rows = self.sources.rows().await;
+        let record = self.record().await;
+        let rows = self.sources.rows(&record).await;
         let targets: Vec<&RowPlan> = match id {
             Some(id) => vec![rows
                 .iter()
@@ -485,7 +515,6 @@ impl Inner {
                 .ok_or(SignInError::NotFound)?],
             None => rows.iter().collect(),
         };
-        let record = self.record().await;
         let targets = targets.into_iter().map(|plan| (plan, trigger)).collect();
         Ok(self.start_checks(&rows, &record, targets))
     }
@@ -701,8 +730,8 @@ impl Inner {
     /// another program) counts as a change.
     async fn rederive(self: &Arc<Self>) -> Vec<RowPlan> {
         self.lock().stale = false;
-        let rows = self.sources.rows().await;
         let record = self.record().await;
+        let rows = self.sources.rows(&record).await;
         self.publish(&rows, &record);
         let now = Instant::now();
         let mut state = self.lock();
@@ -819,11 +848,13 @@ mod tests {
 
     use smithagents_core::agent::AgentProgram;
     use smithagents_core::event::EventKind;
-    use smithagents_core::sign_ins::SignInKind;
+    use smithagents_core::program::HoldReason;
+    use smithagents_core::sign_ins::{SignInHoldReason, SignInKind};
     use tokio::sync::{broadcast, watch};
     use tokio::time::Instant;
 
-    use super::rows::{agents_row, AgentsFacts};
+    use super::assignment::Assignment;
+    use super::rows::{agents_row, AgentsFacts, HoldView};
     use super::*;
 
     /// A count a test can wait on without a sleep.
@@ -1036,7 +1067,7 @@ mod tests {
 
     #[async_trait]
     impl SignInSources for Fake {
-        async fn rows(&self) -> Vec<RowPlan> {
+        async fn rows(&self, _record: &SignInsRecord) -> Vec<RowPlan> {
             self.rows_asked.add();
             self.rows.lock().unwrap().clone()
         }
@@ -1130,12 +1161,100 @@ mod tests {
     }
 
     fn claude_row() -> RowPlan {
-        agents_row(&AgentsFacts {
+        agents_row(&claude_facts())
+    }
+
+    fn claude_facts() -> AgentsFacts<'static> {
+        AgentsFacts {
             program: AgentProgram::ClaudeCode,
             label: "Claude Code",
             command: "claude",
             variables: Vec::new(),
+            assignment: Assignment::default(),
+            folder: None,
+            hold: None,
+            gone: false,
+        }
+    }
+
+    /// The row of Claude Code as the service derives it while the program is
+    /// held for `reason` by the sign-in service itself.
+    fn plan_with_hold(reason: HoldReason) -> RowPlan {
+        agents_row(&AgentsFacts {
+            hold: Some(HoldView {
+                reason,
+                since: at(),
+                owned: true,
+                origin: assignment::Origin::Check,
+                digest: Some("a".repeat(64)),
+            }),
+            ..claude_facts()
         })
+    }
+
+    fn signed_in_check() -> Checked {
+        signed_in(at())
+    }
+
+    #[test]
+    fn a_row_is_the_worse_of_its_check_and_its_hold_and_says_the_holds_design_sentence_when_made_from_it(
+    ) {
+        use SignInState::*;
+        for (reason, state) in [
+            (HoldReason::Refused, Refused),
+            (HoldReason::AccountOnHold, Refused),
+            (HoldReason::Organization, Refused),
+            (HoldReason::SignedOut, SignedOut),
+            (HoldReason::Gone, SignedOut),
+            (HoldReason::OtherSignIn, OtherSignIn),
+        ] {
+            let merged = merged(&plan_with_hold(reason), Some(&signed_in_check()), false);
+            assert_eq!(merged.state, state, "{reason:?}");
+            assert_eq!(
+                merged.agents.unwrap().hold.unwrap().reason,
+                SignInHoldReason::from(reason)
+            );
+        }
+        for reason in [
+            HoldReason::Limit,
+            HoldReason::Failing,
+            HoldReason::Unrecognised,
+        ] {
+            let merged = merged(&plan_with_hold(reason), Some(&signed_in_check()), false);
+            assert_eq!(merged.state, SignedIn, "{reason:?}");
+            assert!(merged.agents.unwrap().hold.is_some(), "{reason:?}");
+        }
+        let said =
+            |reason, last: Option<&Checked>| merged(&plan_with_hold(reason), last, false).message;
+        let check = signed_in_check();
+        assert_eq!(
+            said(HoldReason::Refused, Some(&check)).as_deref(),
+            Some("Claude Code refused the agents' sign-in.")
+        );
+        assert_eq!(
+            said(HoldReason::AccountOnHold, Some(&check)).as_deref(),
+            Some("Claude Code refused the agents' sign-in: the account is on hold.")
+        );
+        assert_eq!(
+            said(HoldReason::Organization, Some(&check)).as_deref(),
+            Some("Claude Code refused the agents' sign-in: its organization does not allow it.")
+        );
+        // Made from the hold alone (no check yet: a restart): the hold's design sentence.
+        assert_eq!(
+            said(HoldReason::OtherSignIn, None).as_deref(),
+            Some("Claude Code runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now.")
+        );
+        // A check that is as bad as the hold keeps its own sentence.
+        let signed_out = Checked {
+            state: SignedOut,
+            message: Some("a check's own sentence".into()),
+            ..signed_in_check()
+        };
+        assert_eq!(
+            said(HoldReason::SignedOut, Some(&signed_out)).as_deref(),
+            Some("a check's own sentence")
+        );
+        assert!(!format!("{:?}", plan_with_hold(HoldReason::Refused)).contains("digest"));
     }
 
     /// A plugin row whose check is declared, as `rows()` gives it.
@@ -1515,7 +1634,7 @@ mod tests {
             program: AgentProgram::Codex,
             label: "Codex",
             command: "codex",
-            variables: Vec::new(),
+            ..claude_facts()
         });
         plan.check = RowCheck::None;
         plan.row.state = SignInState::Unknown;

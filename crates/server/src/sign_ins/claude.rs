@@ -22,6 +22,7 @@ use std::time::Duration;
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use serde_json::Value;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::HoldReason;
 use smithagents_core::secrets::SignInRules;
 use smithagents_core::sign_ins::{Account, EndsBy, SignInState};
 use tokio::io::AsyncReadExt;
@@ -31,6 +32,7 @@ use super::rows::not_assigned;
 use super::{Checked, Readings};
 use crate::child_env::{set_agent_env, set_agent_env_from, GroupKiller};
 use crate::harness::run;
+use crate::program_hold::hold_sentence;
 use crate::programs::{MissingWhy, Unusable};
 use crate::secrets::{AgentEnv, EnvFailure};
 
@@ -669,6 +671,13 @@ pub fn env_outcome(rules: &SignInRules, failure: &EnvFailure, at: DateTime<Utc>)
 /// not asked, and the sentence names no path.
 pub fn folder_not_made_outcome(at: DateTime<Utc>) -> Checked {
     unknown(FOLDER_NOT_MADE, at)
+}
+
+/// The ending of a check of an assignment whose pointer was removed from
+/// Secrets: Claude Code is not asked, and the row says so.
+pub fn gone_outcome(at: DateTime<Utc>) -> Checked {
+    let message = hold_sentence(AgentProgram::ClaudeCode, HoldReason::Gone, true);
+    checked(SignInState::SignedOut, Some(message), at, None)
 }
 
 /// The ending of a check of a program that does not run (Decision 12).

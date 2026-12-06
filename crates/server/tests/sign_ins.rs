@@ -115,6 +115,12 @@ struct Opts {
     /// The settings row holds Claude Code's `own_folder` choice. Written
     /// before the service starts.
     own_folder: bool,
+    /// The settings row holds Claude Code's `secrets` choice, with no
+    /// variable in `[agent_env]`: its pointer is gone. Written before the
+    /// service starts.
+    secrets_choice: bool,
+    /// The exit status of the stand-in's `claude auth status`.
+    auth_exit: Option<u8>,
     /// The service's options (`SignInService::with_options`); the default
     /// holds on both sides.
     options: SignInOptions,
@@ -151,6 +157,8 @@ struct Fx {
     manager: PluginManager,
     secrets: SecretsService,
     home: PathBuf,
+    /// The program service the daemon's sources read the holds of.
+    programs: ProgramService,
 }
 
 impl Fx {
@@ -219,25 +227,13 @@ impl Fx {
                 "the version 1 record is stored",
             );
         }
-        if opts.own_folder {
-            let own = Assignment {
-                choice: SignInChoice::OwnFolder,
-                ..Assignment::default()
-            };
-            let mut record = SignInsRecord::default();
-            record.set_assignment(AgentProgram::ClaudeCode, &own);
-            let record = must(serde_json::to_value(&record), "the own folder record");
-            must(
-                store.set_setting("sign_ins", &record).await,
-                "the own folder record is stored",
-            );
-        }
+        Fx::store_choice(&store, opts).await;
         let programs = Fx::programs(&manager, &store, dir.path(), opts.holds).await?;
         let sources = DaemonSources::new(
             store.clone(),
             secrets.clone(),
             manager.clone(),
-            programs,
+            programs.clone(),
             home.clone(),
         );
         let svc = SignInService::new(Arc::new(sources), &bus, CancellationToken::new())
@@ -252,7 +248,31 @@ impl Fx {
             manager,
             secrets,
             home,
+            programs,
         })
+    }
+
+    /// Writes the settings row Claude Code's assignment of `opts` asks for
+    /// (`own_folder` or `secrets`), if either.
+    async fn store_choice(store: &Store, opts: Opts) {
+        let chosen = [
+            (opts.own_folder, SignInChoice::OwnFolder),
+            (opts.secrets_choice, SignInChoice::Secrets),
+        ];
+        let Some((_, choice)) = chosen.iter().find(|(wanted, _)| *wanted) else {
+            return;
+        };
+        let assigned = Assignment {
+            choice: *choice,
+            ..Assignment::default()
+        };
+        let mut record = SignInsRecord::default();
+        record.set_assignment(AgentProgram::ClaudeCode, &assigned);
+        let record = must(serde_json::to_value(&record), "the choice's record");
+        must(
+            store.set_setting("sign_ins", &record).await,
+            "the choice's record is stored",
+        );
     }
 
     /// The program service, keeping its holds as `holds` says.
@@ -295,6 +315,9 @@ impl Fx {
             sh_quoted(&status),
             sh_quoted(&records.join("auth-env-names")),
         );
+        if let Some(code) = opts.auth_exit {
+            script.push_str(&format!("export FAKE_CLAUDE_AUTH_STATUS_EXIT={code}\n"));
+        }
         if opts.hold {
             let hold = records.join("hold");
             fs::write(&hold, "").map_err(|e| e.to_string())?;
@@ -420,6 +443,54 @@ async fn the_overview_of_a_daemon_lists_claude_code_the_vault_and_github() {
     // below relies on the check having read the organization.
     assert_eq!(account.organization.as_deref(), Some("Example Org"));
     assert_eq!(fx.auth_log(), ["auth status --json"]);
+}
+
+#[tokio::test]
+async fn a_gone_assignment_runs_no_check_and_reads_signed_out_with_the_gone_sentence() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let row = fx.row("agents:claude_code").await;
+    assert_eq!(row.state, SignInState::SignedOut);
+    assert_eq!(
+        row.message.as_deref(),
+        Some("the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.")
+    );
+    assert!(row.checked_at.is_some(), "the check ended");
+    assert!(fx.auth_log().is_empty(), "{:?}", fx.auth_log());
+}
+
+#[tokio::test]
+async fn an_unassigned_machine_row_the_check_finds_signed_out_has_no_hold() {
+    let fx = must(
+        Fx::start(Opts {
+            auth_exit: Some(1),
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let row = fx.row("agents:claude_code").await;
+    assert_eq!(row.state, SignInState::SignedOut);
+    let agents = row.agents.unwrap_or_else(|| panic!("no agents part"));
+    assert!(agents.hold.is_none(), "{:?}", agents.hold);
+    assert!(
+        fx.programs.hold_record(AgentProgram::ClaudeCode).is_none(),
+        "the program holds nothing: the row only says what it found"
+    );
 }
 
 /// The names of the variables the last `claude auth status` ran with.

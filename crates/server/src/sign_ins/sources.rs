@@ -20,13 +20,13 @@ use smithagents_core::sign_ins::{SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandRunError, Secret};
 
 use super::claude::{
-    env_outcome, folder_not_made_outcome, in_effect, outcome, run_auth_status, unusable_outcome,
-    StatusRun,
+    env_outcome, folder_not_made_outcome, gone_outcome, in_effect, outcome, run_auth_status,
+    unusable_outcome, StatusRun,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
 use super::folders::{make_own_folder, own_folder};
 use super::record::{self, upgrade, SignInsRecord};
-use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts};
+use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts, HoldView};
 use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInOptions, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
 use crate::programs::ProgramService;
@@ -120,11 +120,14 @@ impl DaemonSources {
         }
     }
 
-    /// The agents row of each program in use.
+    /// The agents row of each program in use, with what `record` assigns
+    /// it and the hold the program service keeps of it. Reads, never
+    /// makes, the own folder: its path is the only thing used.
     fn agents_rows(
         &self,
         programs: &BTreeSet<AgentProgram>,
         overview: &SecretsOverview,
+        record: &SignInsRecord,
     ) -> Vec<RowPlan> {
         let rules = self.programs.rules();
         let providers = self.plugins.agent_providers();
@@ -135,17 +138,30 @@ impl DaemonSources {
                     .iter()
                     .find(|provider| provider.program() == Some(*program))
                     .map(|provider| provider.command());
-                let variables = overview
+                let variables: Vec<String> = overview
                     .agent_env
                     .iter()
                     .filter(|variable| rules.program_of(&variable.name) == Some(*program))
                     .map(|variable| variable.name.clone())
                     .collect();
+                let assignment = record.assignment(*program);
+                let gone = assignment.choice == SignInChoice::Secrets && variables.is_empty();
+                let folder = (assignment.choice == SignInChoice::OwnFolder)
+                    .then(|| own_folder(&self.home, *program))
+                    .flatten();
                 agents_row(&AgentsFacts {
                     program: *program,
                     label: command.map_or(program.name(), |command| command.label.as_str()),
                     command: command.map_or(program.adapter(), |command| command.name.as_str()),
                     variables,
+                    assignment,
+                    folder,
+                    hold: self
+                        .programs
+                        .hold_record(*program)
+                        .as_ref()
+                        .map(HoldView::of),
+                    gone,
                 })
             })
             .collect()
@@ -226,6 +242,11 @@ impl DaemonSources {
             }
         };
         let assignment = record.assignment(AgentProgram::ClaudeCode);
+        // What was assigned is gone from Secrets: Claude Code is not asked,
+        // for its answer would be the machine's sign-in's.
+        if assignment.choice == SignInChoice::Secrets && in_effect(&env, &run.rules).is_empty() {
+            return (gone_outcome(Utc::now()), NOT_RUN.into());
+        }
         let (env, folder) = if assignment.choice == SignInChoice::OwnFolder {
             match with_own_folder(env, &self.home, AgentProgram::ClaudeCode, &run.rules) {
                 Ok((env, folder)) => (env, Some(folder)),
@@ -325,10 +346,10 @@ fn declared_word(check: &DeclaredCheck, ended: &Result<(), ManagerError>) -> Str
 
 #[async_trait]
 impl SignInSources for DaemonSources {
-    async fn rows(&self) -> Vec<RowPlan> {
+    async fn rows(&self, record: &SignInsRecord) -> Vec<RowPlan> {
         let overview = self.secrets.overview().await;
         let programs = self.programs_in_use().await;
-        let mut rows = self.agents_rows(&programs, &overview);
+        let mut rows = self.agents_rows(&programs, &overview, record);
         for plugin in self.plugins.sign_in_plugins().await {
             rows.extend(provider_row(&plugin, &overview));
             rows.extend(plugin_row(&plugin, &overview));
