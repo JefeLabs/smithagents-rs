@@ -24,9 +24,22 @@
 //! The watch asks the daemon through the monitor commands only (the monitors
 //! and the open alerts), never for a plugin's listing of its resources.
 //!
+//! The watch also tells what the model holds as news (a live, not muted
+//! `alert_raised` seen while the lists are known). The one counter: only a
+//! tell moves `told` (the last serial told) to the model's last serial; a
+//! load never does, since a re-read's answer can land before the tell window
+//! ends and would swallow a live raise. The one other mover is a forget: the
+//! observer sets `told` to the last serial whenever the lists are unknown, so
+//! the next burst never counts what was dropped. On the first untold news one
+//! timer ([`TELL_WINDOW`]) starts, so a burst the link split across
+//! dispatches is one line and one count; when it fires, the burst's total is
+//! the last serial minus `told`, the status bar gets one line (never over a
+//! standing error) and the notifier the first few notices and a count.
+//!
 //! The app's log holds counts and a refusal's status and code, and nothing
 //! of a monitor or an alert.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::future::{join, LocalBoxFuture};
@@ -34,15 +47,19 @@ use gpui_kit::{AsyncApp, Context, Subscription, Task, WeakEntity};
 use smithagents_core::ids::AlertId;
 use smithagents_core::monitor::{Alert, Monitor};
 
+use crate::alert_notice_vm::{notice_of, os_notices, status_line, AlertNotice, MAX_OS_NOTICES};
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
+use crate::notifier::Notifier;
 use crate::shell_state::{ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
-use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT};
+use crate::view_models::{command_error_text, StatusKind, StatusMessage, DAEMON_SILENT_TEXT};
 use crate::views::answered;
 
 /// The least time between the starts of two reads: a pass of the daemon that updates every monitor reads once.
 pub const REREAD_GAP: Duration = Duration::from_secs(2);
+/// How long the first untold news waits for the rest of its burst.
+pub const TELL_WINDOW: Duration = Duration::from_millis(250);
 /// How many open alerts one page asks for, and how many pages are read.
 pub const ALERTS_PAGE: u32 = 500;
 pub const ALERTS_PAGES: usize = 2;
@@ -76,14 +93,25 @@ pub struct AlertsWatch {
     /// The one timer that waits out [`REREAD_GAP`].
     gap: Option<Task<()>>,
     last_start: Option<Instant>,
+    notifier: Rc<dyn Notifier>,
+    /// The model's last serial at the last tell or forget.
+    told: u64,
+    /// The one timer that waits out [`TELL_WINDOW`].
+    tell_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AlertsWatch {
     /// Watches `services.connection` and `services.plugins`, and reads at
-    /// once when it is connected.
-    pub(crate) fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+    /// once when it is connected. A raised alert is told to the status bar
+    /// and, through `notifier`, to the operating system.
+    pub(crate) fn new(
+        services: ShellServices,
+        notifier: Rc<dyn Notifier>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let connected = services.connection.read(cx).connection() == Connection::Connected;
+        let told = services.plugins.read(cx).monitors().last_serial();
         let subscriptions = vec![
             cx.subscribe(
                 &services.connection,
@@ -92,7 +120,10 @@ impl AlertsWatch {
                     ConnectionEvent::Dropped => this.on_connection_dropped(cx),
                 },
             ),
-            cx.observe(&services.plugins, |this, _, cx| this.wake(cx)),
+            cx.observe(&services.plugins, |this, _, cx| {
+                this.watch_news(cx);
+                this.wake(cx);
+            }),
         ];
         let mut watch = Self {
             services,
@@ -100,6 +131,9 @@ impl AlertsWatch {
             task: None,
             gap: None,
             last_start: None,
+            notifier,
+            told,
+            tell_timer: None,
             _subscriptions: subscriptions,
         };
         if connected {
@@ -152,6 +186,84 @@ impl AlertsWatch {
             let _ = this.update(cx, |this, cx| this.answered(monitors, alerts, cx));
         }));
         cx.notify();
+    }
+
+    /// Follows the model's news: a forget (the lists unknown) drops what is
+    /// untold, and untold news starts the one timer that tells it.
+    fn watch_news(&mut self, cx: &mut Context<Self>) {
+        let (known, last) = {
+            let monitors = self.services.plugins.read(cx).monitors();
+            (monitors.known(), monitors.last_serial())
+        };
+        if !known {
+            self.told = last;
+            return;
+        }
+        if last > self.told && self.tell_timer.is_none() {
+            let timer = cx.background_executor().timer(TELL_WINDOW);
+            self.tell_timer = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.tell_timer = None;
+                    this.tell_news(cx);
+                });
+            }));
+        }
+    }
+
+    /// Tells everything above the last serial told, in one go: the status
+    /// line (never over a standing error) and the notifications. Tells
+    /// nothing while the lists are not known.
+    pub(crate) fn tell_news(&mut self, cx: &mut Context<Self>) {
+        let (notices, total, last, told_alerts) = {
+            let monitors = self.services.plugins.read(cx).monitors();
+            if !monitors.known() {
+                return;
+            }
+            let last = monitors.last_serial();
+            let held: Vec<_> = monitors
+                .news()
+                .iter()
+                .filter(|news| news.serial > self.told)
+                .collect();
+            let muted = held.iter().filter(|news| news.alert.muted).count() as u64;
+            let notices: Vec<AlertNotice> = held
+                .iter()
+                .filter(|news| !news.alert.muted)
+                .map(|news| notice_of(&news.alert, monitors.monitor(&news.alert.monitor_id)))
+                .collect();
+            let total = (last - self.told.min(last)).saturating_sub(muted);
+            // The ids and levels of the ones posted: all the log may say.
+            let told_alerts: Vec<_> = held
+                .iter()
+                .filter(|news| !news.alert.muted)
+                .take(MAX_OS_NOTICES)
+                .map(|news| (news.alert.id, news.alert.level))
+                .collect();
+            (notices, total, last, told_alerts)
+        };
+        self.told = last;
+        let Some(line) = status_line(&notices, total) else {
+            return;
+        };
+        tracing::debug!(total, posted = notices.len(), "raised alerts told");
+        for (id, level) in told_alerts {
+            tracing::debug!(alert = %id, level = ?level, "alert told");
+        }
+        let standing_error = self
+            .services
+            .chrome
+            .read(cx)
+            .status()
+            .is_some_and(|status| status.kind == StatusKind::Error);
+        if !standing_error {
+            self.services.chrome.update(cx, |chrome, cx| {
+                chrome.set_status(StatusMessage::info(line), false, cx);
+            });
+        }
+        for notice in os_notices(&notices, total) {
+            self.notifier.notify(notice, cx);
+        }
     }
 
     /// Reads again when the model asks and nothing stands in the way: the

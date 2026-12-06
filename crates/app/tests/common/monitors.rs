@@ -12,8 +12,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
+use gpui_kit::App;
 use smithagents_app::link::{LinkError, MonitorCommands};
 use smithagents_app::model::{Action, ShellModel};
+use smithagents_app::notifier::{Notifier, OsNotice};
 use smithagents_client::ClientError;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AlertId;
@@ -339,5 +341,25 @@ impl MonitorCommands for FakeMonitors {
 
     fn unmute_alert(&self, id: AlertId) -> LocalBoxFuture<'static, Result<Alert, LinkError>> {
         self.reply(MonitorCall::UnmuteAlert(id), |i| &i.alert)
+    }
+}
+
+/// Records every notification the shell asks the operating system for, and
+/// shows none.
+#[derive(Default)]
+pub struct FakeNotifier {
+    posted: RefCell<Vec<OsNotice>>,
+}
+
+impl FakeNotifier {
+    /// What was asked for so far, in order.
+    pub fn posted(&self) -> Vec<OsNotice> {
+        self.posted.borrow().clone()
+    }
+}
+
+impl Notifier for FakeNotifier {
+    fn notify(&self, notice: OsNotice, _cx: &mut App) {
+        self.posted.borrow_mut().push(notice);
     }
 }

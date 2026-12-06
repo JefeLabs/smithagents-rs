@@ -1,9 +1,10 @@
 //! What the app logs of monitors and alerts: ids and counts, a refusal's
 //! status and code, and nothing a monitor or a service said (a monitor's
 //! label, an alert's message, a note, a record's title, a refusal's
-//! sentence). Flows so far: the watch's read that loads them, and a read the
-//! daemon refuses with a sentence that names a value. Later tasks of the
-//! plan add their steps: a raised alert told (Task 4), a change and a
+//! sentence). Flows so far: the watch's read that loads them, a read the
+//! daemon refuses with a sentence that names a value, and a raised alert told
+//! (Task 4: its id and level are logged, its message and its monitor's label
+//! are not). Later tasks of the plan add their steps: a change and a
 //! refusal (Task 7), a saved monitor (Task 10).
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
@@ -20,13 +21,15 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::monitors::{alert, monitor, FakeMonitors};
+use common::monitors::{alert, alert_id, event, monitor, FakeMonitors, FakeNotifier};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
+use smithagents_app::views::alerts_watch::TELL_WINDOW;
+use smithagents_core::event::EventKind;
 use smithagents_core::monitor::{Alert, AlertRecord, Monitor};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
@@ -114,9 +117,11 @@ fn the_log_holds_counts_and_codes_and_nothing_a_monitor_said(cx: &mut TestAppCon
     let fake = Rc::new(FakeMonitors::default());
     fake.answer_monitors(Ok(vec![secret_monitor()]));
     fake.answer_open_alerts(Ok(vec![secret_alert(1), secret_alert(2)]));
+    let notifier = Rc::new(FakeNotifier::default());
     let mut options = ShellOptions {
         monitor_commands: Some(fake.clone()),
         command_timeout: Some(Duration::from_millis(200)),
+        notifier: Some(notifier.clone()),
         ..Default::default()
     };
     options
@@ -149,6 +154,34 @@ fn the_log_holds_counts_and_codes_and_nothing_a_monitor_said(cx: &mut TestAppCon
         log.contains("500 internal"),
         "the refusal's code is not logged"
     );
+
+    // Step 2 (Task 4): a raised alert told. A good read makes the lists
+    // known again, then one raise whose message and monitor's label are
+    // secrets: the status bar and the notification carry them, the log holds
+    // the alert's id and level only.
+    fake.answer_monitors(Ok(vec![secret_monitor()]));
+    fake.answer_open_alerts(Ok(vec![secret_alert(1)]));
+    watch.update(cx, |watch, cx| watch.read_again(cx));
+    frame(cx, window);
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    state.update(cx, |state, cx| {
+        state.dispatch(event(1, EventKind::AlertRaised(secret_alert(9))), cx);
+    });
+    frame(cx, window);
+    cx.executor().advance_clock(TELL_WINDOW);
+    frame(cx, window);
+    let posted = notifier.posted();
+    assert_eq!(posted.len(), 1, "the raised alert was not told");
+    assert!(
+        posted[0].body.contains(NEVER[1]) && posted[0].title.contains(NEVER[0]),
+        "the notification does not carry what the alert said"
+    );
+    let log = captured.text();
+    assert!(
+        log.contains("alert told") && log.contains(&alert_id(9).to_string()),
+        "the told alert's id is not logged"
+    );
+    assert!(log.contains("level=Warn"), "the told level is not logged");
     for value in NEVER {
         assert!(!log.contains(value), "the log holds a value it must not");
     }

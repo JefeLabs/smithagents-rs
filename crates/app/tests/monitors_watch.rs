@@ -471,7 +471,11 @@ fn an_unchanged_monitor_update_reads_again_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_pending_wait_is_given_up_when_the_connection_drops(cx: &mut TestAppContext) {
+fn a_drop_and_a_reconnect_add_no_read(cx: &mut TestAppContext) {
+    // What this pins: a drop and a reconnect together make the connect's one
+    // read and no other. It does not pin that a drop clears the waiting
+    // timer: the timer's own read checks the connection again, so it would
+    // still add none if that clear were removed.
     let fake = answering(vec![monitor("m1")], vec![alert(1, "m1")]);
     fake.answer_monitors(Ok(vec![monitor("m1")]));
     fake.answer_open_alerts(Ok(vec![alert(1, "m1")]));

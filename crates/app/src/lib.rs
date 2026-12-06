@@ -11,6 +11,7 @@
 pub mod action_runs;
 pub mod action_runs_vm;
 pub mod actions_vm;
+pub mod alert_notice_vm;
 pub mod app_lock;
 pub mod app_root;
 pub mod app_state;
@@ -30,6 +31,7 @@ pub mod limits_vm;
 pub mod link;
 pub mod model;
 pub mod monitors;
+pub mod notifier;
 pub mod persistence;
 pub mod plugins_model;
 pub mod record_actions_vm;
@@ -314,6 +316,8 @@ fn open_main_window(
             feedback.capturer = Some(Arc::new(XcapCapturer::new()));
             feedback.picker = Some(native_file_picker());
         }
+        // Also the only place the operating system's notifications are made.
+        options.notifier = Some(Rc::new(crate::notifier::PlatformNotifier));
         options
     });
     gpui_kit::open_window(options, cx, |window, cx| {

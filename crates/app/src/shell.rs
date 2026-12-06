@@ -89,6 +89,7 @@ use crate::link::{
     SecretCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
+use crate::notifier::{NoNotifier, Notifier};
 use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
@@ -365,6 +366,10 @@ pub struct ShellOptions {
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    /// Where a raised alert is also told outside the app; `None` tells no
+    /// one (the status bar still says it). Only the production notifier of
+    /// the shell factory reaches the operating system; tests bring a fake.
+    pub notifier: Option<Rc<dyn Notifier>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -486,6 +491,7 @@ impl Shell {
             tool_commands,
             secret_commands,
             monitor_commands,
+            notifier,
             clock,
             feedback,
             workspace_name,
@@ -653,7 +659,8 @@ impl Shell {
         let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
         let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
-        let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), cx));
+        let notifier: Rc<dyn Notifier> = notifier.unwrap_or_else(|| Rc::new(NoNotifier));
+        let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), notifier, cx));
         let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
