@@ -9,6 +9,10 @@
 //! `POST` of the pull request, which the daemon sends once the owner has
 //! approved it.
 //!
+//! `closes` names an issue of the same repository: the plan says what GitHub
+//! will make of it (it reads a closing word only for a pull request into the
+//! default branch), and the body ends with the word.
+//!
 //! A branch name is typed by the owner: it is checked (no control
 //! character, no empty, `.` or `..` part, so that no address the host
 //! resolves leaves the repository) and percent-encoded in every address,
@@ -40,11 +44,15 @@ struct Asked<'a> {
     title: &'a str,
     body: &'a str,
     draft: bool,
+    /// The issue the pull request closes, a whole number of 1 or more.
+    closes: Option<u64>,
+    /// The record's default branch: a string that is not empty.
+    default_branch: Option<&'a str>,
 }
 
 impl<'a> Asked<'a> {
-    /// The run's repository from its record, then `head`, `base` and
-    /// `title`, each checked, in that order.
+    /// The run's repository from its record, then `head`, `base`, `title`
+    /// and `closes`, each checked, in that order.
     fn of(req: &'a ActionRequest) -> Result<Asked<'a>, PluginError> {
         if req.resource.as_deref() != Some("repository") {
             return Err(refused("the action does not apply to that resource"));
@@ -62,7 +70,34 @@ impl<'a> Asked<'a> {
             title: opt_str(&req.inputs, "title").ok_or_else(|| no_input("title"))?,
             body: opt_str(&req.inputs, "body").unwrap_or(""),
             draft: req.inputs.get("draft") == Some(&Value::Bool(true)),
+            closes: closes(req, owner, name)?,
+            default_branch: req
+                .target
+                .as_ref()
+                .and_then(|item| opt_str(&item.fields, "default_branch"))
+                .filter(|branch| !branch.is_empty()),
         })
+    }
+
+    /// The details the owner reads, in order: where the head is, whose
+    /// account opens it, the title, a draft, and what `closes` will do.
+    fn details(&self, sha: &str) -> Vec<String> {
+        let mut details = vec![
+            format!(
+                "{} is at {} on GitHub now.",
+                self.head,
+                sha.chars().take(7).collect::<String>()
+            ),
+            OPENED_AS.to_owned(),
+            truncate_title(&format!("Titled \"{}\".", self.title)),
+        ];
+        if self.draft {
+            details.push("As a draft.".into());
+        }
+        if let Some(n) = self.closes {
+            details.push(closes_detail(n, self.base, self.default_branch));
+        }
+        details
     }
 
     /// `<owner>/<name>`.
@@ -102,7 +137,11 @@ impl<'a> Asked<'a> {
         members.insert("title".into(), self.title.into());
         members.insert("head".into(), self.head.into());
         members.insert("base".into(), self.base.into());
-        members.insert("body".into(), self.body.into());
+        let body = match self.closes {
+            Some(n) => format!("{}\n\nCloses #{n}", self.body),
+            None => self.body.to_owned(),
+        };
+        members.insert("body".into(), body.into());
         members.insert("draft".into(), self.draft.into());
         http::write(HttpMethod::Post, self.url("pulls"), &Value::Object(members))
     }
@@ -124,18 +163,7 @@ pub(super) fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan
     if let Some(entry) = same_branches(list, asked.head, asked.base) {
         return Err(already_open(entry, asked.head, asked.base));
     }
-    let mut details = vec![
-        format!(
-            "{} is at {} on GitHub now.",
-            asked.head,
-            sha.chars().take(7).collect::<String>()
-        ),
-        OPENED_AS.to_owned(),
-        truncate_title(&format!("Titled \"{}\".", asked.title)),
-    ];
-    if asked.draft {
-        details.push("As a draft.".into());
-    }
+    let details = asked.details(&sha);
     Ok(ActionPlan::new(
         format!(
             "Open a pull request in {repo}: {} into {}",
@@ -159,6 +187,43 @@ fn branch<'a>(inputs: &'a Value, key: &str) -> Result<&'a str, PluginError> {
     } else {
         Err(not_a_branch(name))
     }
+}
+
+/// The `closes` input: absent or null is no closing; else exactly
+/// `github.com/<owner>/<name>#<n>` of the run's own repository, `<n>` ASCII
+/// digits making a whole number of 1 or more.
+fn closes(req: &ActionRequest, owner: &str, name: &str) -> Result<Option<u64>, PluginError> {
+    let value = match req.inputs.get("closes") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    let number = value
+        .as_str()
+        .and_then(|text| text.strip_prefix(&format!("github.com/{owner}/{name}#")))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .filter(|n| *n > 0);
+    match number {
+        Some(n) => Ok(Some(n)),
+        None => Err(refused(format!(
+            "The issue to close is not in {owner}/{name}."
+        ))),
+    }
+}
+
+/// What GitHub will make of the closing word, by the base and the record's
+/// default branch: it reads the word only in a pull request into the default
+/// branch.
+fn closes_detail(n: u64, base: &str, default_branch: Option<&str>) -> String {
+    truncate_title(&match default_branch {
+        Some(default) if default == base => format!("It closes #{n} when it merges."),
+        Some(default) => {
+            format!("GitHub closes #{n} only when a pull request merges into {default}.")
+        }
+        None => format!(
+            "GitHub closes #{n} only if this pull request merges into the repository's default branch."
+        ),
+    })
 }
 
 /// The refusal of a `head` or `base` that is no branch name: `name`'s first

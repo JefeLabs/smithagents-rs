@@ -280,6 +280,21 @@ fn a_name_of_1024_bytes_is_planned() {
             pulls_url(&head, "main")
         ]
     );
+
+    // Both names at the most: the plan is planned and passes `validate`.
+    let base = format!("rel/{}", "y".repeat(1020));
+    assert_eq!(base.len(), 1024);
+    let host = github_with(&head, &base);
+    let plan = GitHub.plan_action(&host, between(&head, &base)).unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        host.urls(),
+        [
+            branch_url(&head),
+            branch_url(&base),
+            pulls_url(&head, &base)
+        ]
+    );
 }
 
 #[test]
@@ -533,4 +548,206 @@ fn the_same_answers_plan_the_same_and_a_new_commit_plans_another() {
         pushed.details[0],
         "agent/mercury-1a2b3c4d is at 6e5b8f4 on GitHub now."
     );
+}
+
+/// `inputs()` with `closes` set to `closes`.
+fn closing(closes: Value) -> ActionRequest {
+    let mut inputs = inputs();
+    inputs["closes"] = closes;
+    open(inputs)
+}
+
+#[test]
+fn closing_an_issue_is_said_and_adds_githubs_word_to_the_body() {
+    let plan = GitHub
+        .plan_action(
+            &github(SHA, &json!([])),
+            closing(json!("github.com/octo/alpha#7")),
+        )
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        plan.details,
+        [
+            "agent/mercury-1a2b3c4d is at 5d4a7e3 on GitHub now.",
+            "Opened as the account of the GitHub sign-in.",
+            "Titled \"Parser reads an empty file\".",
+            "It closes #7 when it merges."
+        ]
+    );
+    assert_eq!(
+        body_of(&plan.requests[0])["body"],
+        json!(format!("{BODY}\n\nCloses #7"))
+    );
+
+    // A draft as well: the draft's detail comes before the closing one, and the
+    // request is, byte for byte, the members in the plugin's order.
+    let mut drafted = inputs();
+    drafted["closes"] = json!("github.com/octo/alpha#7");
+    drafted["draft"] = json!(true);
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), open(drafted))
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        plan.details[3..],
+        ["As a draft.", "It closes #7 when it merges."]
+    );
+    assert_eq!(
+        plan.requests[0].body.as_deref().unwrap(),
+        serde_json::to_vec(&json!({
+            "title": "Parser reads an empty file", "head": HEAD, "base": "main",
+            "body": format!("{BODY}\n\nCloses #7"), "draft": true }))
+        .unwrap()
+    );
+
+    // No description: the body is the closing word alone.
+    let mut bare = inputs();
+    bare["closes"] = json!("github.com/octo/alpha#7");
+    bare.as_object_mut().unwrap().remove("body");
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), open(bare))
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(body_of(&plan.requests[0])["body"], json!("\n\nCloses #7"));
+
+    // The most a number can be.
+    let plan = GitHub
+        .plan_action(
+            &github(SHA, &json!([])),
+            closing(json!("github.com/octo/alpha#18446744073709551615")),
+        )
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        plan.details[3],
+        "It closes #18446744073709551615 when it merges."
+    );
+
+    // `null` is no closing: Task 2's three details, the body as typed.
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), closing(Value::Null))
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(plan.details.len(), 3);
+    assert_eq!(body_of(&plan.requests[0])["body"], json!(BODY));
+}
+
+#[test]
+fn closing_into_another_base_says_github_closes_nothing_then() {
+    let mut req = between(HEAD, "release/1.0");
+    req.inputs["closes"] = json!("github.com/octo/alpha#7");
+    let plan = GitHub
+        .plan_action(&github_with(HEAD, "release/1.0"), req)
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        plan.details[3],
+        "GitHub closes #7 only when a pull request merges into main."
+    );
+    assert_eq!(
+        body_of(&plan.requests[0])["body"],
+        json!(format!("{BODY}\n\nCloses #7"))
+    );
+
+    // A default branch of 1,024 bytes, the most the repository sync stores: the
+    // whole detail is cut to 512 characters, so after the 54 characters of
+    // "GitHub closes #7 only when a pull request merges into " come 458 of the
+    // name, and no full stop.
+    let long = format!("release/{}", "r".repeat(1016));
+    assert_eq!(long.len(), 1024);
+    let mut req = between(HEAD, "release/1.0");
+    req.inputs["closes"] = json!("github.com/octo/alpha#7");
+    let mut record = alpha();
+    record.fields["default_branch"] = json!(long);
+    req.target = Some(record);
+    let plan = GitHub
+        .plan_action(&github_with(HEAD, "release/1.0"), req)
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(
+        plan.details[3],
+        format!(
+            "GitHub closes #7 only when a pull request merges into {}",
+            &long[..458]
+        )
+    );
+    assert_eq!(plan.details[3].chars().count(), 512);
+}
+
+#[test]
+fn closing_on_a_record_without_a_default_branch_says_so() {
+    for fields in [
+        json!({"repository": "github.com/octo/alpha"}),
+        json!({"repository": "github.com/octo/alpha", "default_branch": null}),
+        json!({"repository": "github.com/octo/alpha", "default_branch": 7}),
+        json!({"repository": "github.com/octo/alpha", "default_branch": ""}),
+    ] {
+        let mut req = closing(json!("github.com/octo/alpha#7"));
+        let mut record = alpha();
+        record.fields = fields.clone();
+        req.target = Some(record);
+        let plan = GitHub.plan_action(&github(SHA, &json!([])), req).unwrap();
+        plan.validate().unwrap();
+        assert_eq!(
+            plan.details[3],
+            "GitHub closes #7 only if this pull request merges into \
+             the repository's default branch.",
+            "{fields}"
+        );
+        assert_eq!(
+            body_of(&plan.requests[0])["body"],
+            json!(format!("{BODY}\n\nCloses #7"))
+        );
+    }
+}
+
+#[test]
+fn an_issue_of_another_repository_is_refused_before_anything_is_read() {
+    for closes in [
+        json!("github.com/octo/beta#7"),
+        json!("github.com/octo/alpha"),
+        json!("github.com/octo/alpha#"),
+        json!("github.com/octo/alpha#0"),
+        json!("github.com/octo/alpha#+7"),
+        json!("github.com/octo/alpha#-7"),
+        json!("github.com/octo/alpha#7a"),
+        json!("github.com/octo/alpha#7#8"),
+        json!("github.com/octo/alpha#18446744073709551616"),
+        json!("github.com/octo/alpha/#7"),
+        json!("github.com/Octo/Alpha#7"),
+        json!("#7"),
+        json!("7"),
+        json!(""),
+        json!(7),
+    ] {
+        let host = Scripted::new();
+        assert_eq!(
+            GitHub.plan_action(&host, closing(closes.clone())),
+            Err(refused("The issue to close is not in octo/alpha.")),
+            "{closes}"
+        );
+        assert!(host.urls().is_empty(), "{closes}");
+    }
+}
+
+#[test]
+fn the_plan_adds_no_hidden_character() {
+    let mut inputs = inputs();
+    inputs["closes"] = json!("github.com/octo/alpha#7");
+    inputs["draft"] = json!(true);
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), open(inputs))
+        .unwrap();
+    plan.validate().unwrap();
+    let sent = String::from_utf8(plan.requests[0].body.clone().unwrap()).unwrap();
+    for text in std::iter::once(&plan.summary)
+        .chain(&plan.details)
+        .chain([&sent])
+    {
+        assert!(
+            !text.chars().any(smithagents_plugin_protocol::text::hidden),
+            "{text:?}"
+        );
+    }
 }
