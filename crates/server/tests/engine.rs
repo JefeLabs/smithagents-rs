@@ -8,9 +8,11 @@ use smithagents_core::intent::{AgentDefaults, ContainerSettings, IsolationSettin
 use smithagents_core::palette::palette;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageState, ImageStatus};
 use smithagents_plugin_host::{CommandOverride, OverrideTo};
+use smithagents_server::engine::call::{call, CallFailed, CALL_TIMEOUT};
 use smithagents_server::engine::check::{
     check_engine, image_missing, BUILT_IMAGE, GUARDED, NOT_INSTALLED, NOT_RUNNING,
 };
+use smithagents_server::engine::container::volume_ls_args;
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
 use smithagents_server::engine::ContainerEngine;
 use smithagents_server::store::Store;
@@ -377,32 +379,45 @@ async fn a_hung_engine_is_not_running_within_its_time() {
         "{:?}",
         started.elapsed()
     );
-    // hang.pid is written last, whole: when it is there, hang.child.pid is too.
-    let leader = std::fs::read_to_string(fake.dir().join("hang.pid"))
-        .unwrap_or_else(|e| panic!("the fake never reached its hang within the check's 2 s: {e}"));
-    let child = std::fs::read_to_string(fake.dir().join("hang.child.pid")).unwrap();
     // Both were killed: the leader (the fake's shell) and its `sleep 600`, which only a kill of
-    // the whole process group reaches. Each is gone, or a zombie not reaped yet.
-    for pid in [leader.trim(), child.trim()] {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let out = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", pid])
-                .output()
-                .unwrap();
-            let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if stat.is_empty() || stat.starts_with('Z') {
-                break;
+    // the whole process group reaches.
+    for pid_file in ["hang.pid", "hang.child.pid"] {
+        wait_until_gone(&fake.dir().join(pid_file)).await;
+    }
+}
+
+/// Waits for `pid_file` (the fake writes `hang.pid` last, whole: when it is there,
+/// `hang.child.pid` is too), reads the process id in it and waits, at most 8 s, until that
+/// process is gone or a zombie not reaped yet. A process still running is killed before the
+/// test fails, so no `sleep 600` is left behind.
+async fn wait_until_gone(pid_file: &Path) {
+    let file_deadline = Instant::now() + Duration::from_secs(8);
+    let pid = loop {
+        match std::fs::read_to_string(pid_file) {
+            Ok(text) if !text.trim().is_empty() => break text.trim().to_owned(),
+            _ if Instant::now() >= file_deadline => {
+                panic!("the fake never reached its hang: no process id in time")
             }
-            if Instant::now() >= deadline {
-                // Leave no `sleep 600` behind, then fail.
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", pid])
-                    .status();
-                panic!("process {pid} of the hung engine is still running: {stat}");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap_or_else(|e| panic!("could not run ps: {e}"));
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if stat.is_empty() || stat.starts_with('Z') {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid])
+                .status();
+            panic!("process {pid} of the hung engine is still running: {stat}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -721,4 +736,101 @@ async fn a_check_logs_its_state_word_and_nothing_the_engine_said() {
         !text.contains(&tmp.path().display().to_string()),
         "a path was logged"
     );
+}
+
+/// The test process's own variables, as the daemon's snapshot is.
+fn snap() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|w| (*w).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_call_hands_its_values_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "img\n");
+    let args = words(&[
+        "run",
+        "--rm",
+        "-e",
+        "SA_CALL_VALUE",
+        "img",
+        "sh",
+        "-c",
+        "printf %s \"$SA_CALL_VALUE\"",
+    ]);
+    let values = [("SA_CALL_VALUE".into(), "sa-call-value-7c1e".into())];
+    let called = call(
+        fake.file(),
+        tmp.path(),
+        &args,
+        &values,
+        CALL_TIMEOUT,
+        &snap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (called.status, called.stdout.as_str()),
+        (Some(0), "sa-call-value-7c1e")
+    );
+    let recorded = fake.calls();
+    assert!(recorded[0].env.contains(&"SA_CALL_VALUE".to_owned()));
+    assert!(recorded
+        .iter()
+        .all(|c| c.args.iter().all(|a| !a.contains("sa-call-value-7c1e"))));
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_last_line_of_its_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "img\n");
+    let args = words(&[
+        "run",
+        "--rm",
+        "img",
+        "sh",
+        "-c",
+        "echo one >&2; echo two >&2; echo >&2; exit 3",
+    ]);
+    let called = call(fake.file(), tmp.path(), &args, &[], CALL_TIMEOUT, &snap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (called.status, called.last_line.as_deref()),
+        (Some(3), Some("two"))
+    );
+}
+
+#[tokio::test]
+async fn a_hung_call_is_killed_with_its_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "img\n");
+    fake.set("hang", "volume");
+    let started = Instant::now();
+    // 2 s, as the check's own hang test: the fake records its call before it hangs.
+    let answer = call(
+        fake.file(),
+        tmp.path(),
+        &volume_ls_args("h"),
+        &[],
+        Duration::from_secs(2),
+        &snap(),
+    )
+    .await;
+    assert_eq!(answer.err(), Some(CallFailed::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    // hang.pid is the fake (the group's leader), hang.child.pid its sleep: both gone.
+    for pid_file in ["hang.pid", "hang.child.pid"] {
+        wait_until_gone(&fake.dir().join(pid_file)).await;
+    }
 }

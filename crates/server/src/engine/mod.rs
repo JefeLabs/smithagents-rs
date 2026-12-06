@@ -8,7 +8,9 @@
 //! holds a path, the file's name beyond `docker`, or anything the engine
 //! printed.
 
+pub mod call;
 pub mod check;
+pub mod container;
 pub mod lookup;
 mod service;
 

@@ -203,6 +203,18 @@ pub(crate) fn set_engine_env_from(
     cmd
 }
 
+/// [`set_engine_env_from`], then each of `values` set on `cmd`: the one way a
+/// value reaches the container engine's command. The arguments name a value
+/// (`-e NAME`); they never hold it.
+pub(crate) fn set_engine_env_with(
+    cmd: &mut Command,
+    snapshot: &[(OsString, OsString)],
+    values: &[(OsString, OsString)],
+) {
+    set_engine_env_from(cmd, snapshot.iter().cloned());
+    cmd.envs(values.iter().cloned());
+}
+
 /// Kills the process group led by the process it names when dropped, unless
 /// disarmed first. The process must have been started as the leader of a
 /// group of its own (`process_group(0)`).
@@ -836,6 +848,30 @@ mod tests {
             .as_std()
             .get_envs()
             .all(|(_, v)| v.is_none_or(|v| !v.to_string_lossy().contains("LEAK"))));
+    }
+
+    #[test]
+    fn the_engine_s_command_gets_its_values_and_nothing_else() {
+        let snap = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("DOCKER_HOST", "unix:///run/docker.sock"),
+            ("AWS_SECRET_ACCESS_KEY", "LEAK-7"),
+            ("SMITHAGENTS_SECRET_X__Y", "LEAK-8"),
+        ]);
+        let mut cmd = Command::new("docker");
+        cmd.env("BEFORE", "LEAK-9");
+        set_engine_env_with(&mut cmd, &snap, &[("SA_VALUE".into(), "v-1".into())]);
+        let given = explicit(&cmd);
+        assert_eq!(given.len(), 3, "{given:?}");
+        assert_eq!(
+            given.get(OsStr::new("PATH")),
+            Some(&Some(OsStr::new("/usr/bin")))
+        );
+        assert!(given.contains_key(OsStr::new("DOCKER_HOST")));
+        assert_eq!(
+            given.get(OsStr::new("SA_VALUE")),
+            Some(&Some(OsStr::new("v-1")))
+        );
     }
 
     #[test]
