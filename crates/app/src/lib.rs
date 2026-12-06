@@ -12,6 +12,7 @@ pub mod action_runs;
 pub mod action_runs_vm;
 pub mod actions_vm;
 pub mod alert_notice_vm;
+pub mod alerts_vm;
 pub mod app_lock;
 pub mod app_root;
 pub mod app_state;
