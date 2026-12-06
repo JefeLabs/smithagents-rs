@@ -2881,9 +2881,9 @@ fn every_test_has_installing_mise_taken_away() {
 
 // Every program a test starts inherits cargo's `[env]`, the three switches
 // among them (SMITHAGENTS_NO_PROGRAM_LOOKUP, SMITHAGENTS_NO_MISE_INSTALL and
-// SMITHAGENTS_NO_ENGINE_LOOKUP), unless its environment is cleared. Each file that clears one is named here
-// with, in a word, how the switches still reach a daemon it starts, so that
-// the next one is not missed.
+// SMITHAGENTS_NO_ENGINE_LOOKUP), unless its environment is cleared. Each file
+// that clears one is named here with, in a word, how the three switches still
+// reach a daemon it starts, so that the next one is not missed.
 #[test]
 fn every_cleared_environment_keeps_both_switches() {
     const KEPT: [(&str, &str); 5] = [
@@ -3249,4 +3249,238 @@ async fn an_intent_a_timed_program_hold_keeps_waiting_keeps_an_idle_daemon_up() 
     });
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
     assert_eq!(stored_state(&home, id).await, IntentState::Sent);
+}
+
+/// What a shell adds to the variables it was given.
+const SHELL_S_OWN: [&str; 4] = ["OLDPWD", "PWD", "SHLVL", "_"];
+
+/// The agent defaults with `container` the default isolation, through the
+/// client as the app saves them.
+async fn want_containers(client: &smithagents_client::Client) {
+    let mut defaults = client
+        .agent_defaults()
+        .await
+        .unwrap_or_else(|e| panic!("defaults: {e}"));
+    defaults.isolation.default = smithagents_core::agent::Isolation::Container;
+    client
+        .set_agent_defaults(defaults)
+        .await
+        .unwrap_or_else(|e| panic!("save: {e}"));
+}
+
+// Under the engine guard a daemon given no `--docker-bin` runs no `docker`
+// from its `PATH`: a canary named docker, first on the daemon's `PATH`, is
+// never run (its run would leave the marker).
+#[tokio::test]
+async fn under_the_engine_guard_a_daemon_runs_no_docker_from_its_path() {
+    use smithagents_core::program::EngineState;
+    use smithagents_server::engine::{check::GUARDED, NO_ENGINE_LOOKUP};
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os(NO_ENGINE_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_ENGINE_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("docker.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let docker = bin.join("docker");
+    std::fs::write(
+        &docker,
+        format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n: > '{marker_text}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "engine-guard",
+        &home,
+        &[],
+        None,
+        &[("PATH", Some(path.as_os_str()))],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    assert_eq!(
+        client
+            .check_programs()
+            .await
+            .unwrap()
+            .container_engine
+            .state,
+        EngineState::Unknown,
+        "nothing wants the engine yet"
+    );
+    want_containers(&client).await;
+    assert_eq!(
+        client.programs().await.unwrap().container_engine.state,
+        EngineState::Unknown,
+        "a read runs nothing"
+    );
+    let checked = client.check_programs().await.unwrap().container_engine;
+    assert_eq!(
+        (
+            checked.state,
+            checked.sentence.as_deref(),
+            checked.path,
+            checked.version
+        ),
+        (EngineState::Guarded, Some(GUARDED), None, None)
+    );
+    assert!(
+        !marker.exists(),
+        "the guard let the daemon run a docker from its PATH"
+    );
+    let log = daemon.log_text();
+    let notices: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("SMITHAGENTS_NO_ENGINE_LOOKUP is 1"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{log}");
+    assert!(
+        !notices[0].contains(tmp.path().to_str().unwrap()),
+        "{}",
+        notices[0]
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_with_no_container_agent_never_runs_the_engine() {
+    use smithagents_core::program::EngineState;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let fake = smithagents_test_support::FakeDocker::new(&tmp.path().join("engine"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "no-engine",
+        &home,
+        &["--docker-bin", &file],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    poll_until_checked(&client).await;
+    assert_eq!(
+        client.programs().await.unwrap().container_engine.state,
+        EngineState::Unknown
+    );
+    assert_eq!(
+        client
+            .check_programs()
+            .await
+            .unwrap()
+            .container_engine
+            .state,
+        EngineState::Unknown
+    );
+    assert!(
+        fake.calls().is_empty(),
+        "not at start, not on a read, not on Check"
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_given_docker_bin_checks_the_engine_with_its_own_variables_only() {
+    use smithagents_core::program::{EngineState, ImageState};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let fake = smithagents_test_support::FakeDocker::new(&tmp.path().join("engine"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "engine",
+        &home,
+        &["--docker-bin", &file],
+        None,
+        &[
+            ("DOCKER_PASSWORD", Some(OsStr::new("LEAK-docker-5ecret"))),
+            ("AWS_SECRET_ACCESS_KEY", Some(OsStr::new("LEAK-aws-5ecret"))),
+            (
+                "DOCKER_HOST",
+                Some(OsStr::new("unix:///path/to/docker.sock")),
+            ),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    want_containers(&client).await;
+    let engine = client.check_programs().await.unwrap().container_engine;
+    assert_eq!(
+        (
+            engine.state,
+            engine.version.as_deref(),
+            engine.path.as_deref()
+        ),
+        (EngineState::Ready, Some("27.3.1"), Some(file.as_str()))
+    );
+    assert_eq!(
+        engine.image.map(|i| (i.name, i.state)),
+        Some(("smithagents-agent:1".to_owned(), ImageState::Missing))
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert!(
+            call.env.iter().any(|n| n == "DOCKER_HOST"),
+            "{:?}",
+            call.env
+        );
+        let stray: Vec<&String> = call
+            .env
+            .iter()
+            .filter(|n| !SHELL_S_OWN.contains(&n.as_str()))
+            .filter(|n| {
+                ![
+                    "PATH",
+                    "HOME",
+                    "USER",
+                    "TMPDIR",
+                    "LANG",
+                    "XDG_CONFIG_HOME",
+                    "XDG_RUNTIME_DIR",
+                    "DOCKER_HOST",
+                    "DOCKER_CONTEXT",
+                    "DOCKER_CONFIG",
+                    "DOCKER_CERT_PATH",
+                    "DOCKER_TLS_VERIFY",
+                    "DOCKER_API_VERSION",
+                    "SSH_AUTH_SOCK",
+                    "__CF_USER_TEXT_ENCODING",
+                    "SECURITYSESSIONID",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "GNOME_KEYRING_CONTROL",
+                    "DISPLAY",
+                    "WAYLAND_DISPLAY",
+                ]
+                .contains(&n.as_str())
+            })
+            .collect();
+        assert!(stray.is_empty(), "names the engine must not get: {stray:?}");
+    }
+    let recorded = std::fs::read_to_string(fake.dir().join("calls.log")).unwrap();
+    assert!(!recorded.contains("LEAK-"), "{recorded}");
+    let log = daemon.log_text();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("container engine checked") && l.contains("state=ready")),
+        "{log}"
+    );
+    for kept_out in ["LEAK-", file.as_str(), "27.3.1", "smithagents-agent"] {
+        assert!(
+            !log.contains(kept_out),
+            "the daemon's log holds {kept_out}: {log}"
+        );
+    }
 }
