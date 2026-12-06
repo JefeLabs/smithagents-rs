@@ -25,7 +25,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 9: agent programs: a program's status and its check (GET /v1/programs,
 /// POST /v1/programs/check), the event programs_updated, an agent's and an
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
-pub const PROTOCOL: u32 = 9;
+/// 10: monitors and alerts: their routes, the catalog's monitors and the
+/// events alert_raised, alert_recovered and monitor_updated.
+pub const PROTOCOL: u32 = 10;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
@@ -41,6 +43,7 @@ pub mod icon;
 pub mod ids;
 pub mod intent;
 pub mod limits;
+pub mod monitor;
 pub mod palette;
 pub mod plugin;
 pub mod program;

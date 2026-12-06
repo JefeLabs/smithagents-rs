@@ -8,6 +8,7 @@ use crate::agent::{Agent, ChatMessage};
 use crate::ids::AgentId;
 use crate::intent::Intent;
 use crate::limits::LimitsStatus;
+use crate::monitor::{Alert, Monitor};
 use crate::plugin::PluginStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,13 +74,23 @@ pub enum EventKind {
     ActionRunUpdated(ActionRun),
     /// Some program's status or git's changed: a client reads `GET /v1/programs`.
     ProgramsUpdated {},
+    /// An alert opened, or its level rose, and it is not muted at that
+    /// moment. A client that notifies from it notifies nobody for a muted one.
+    AlertRaised(Alert),
+    /// An alert's condition stopped holding, and it is not muted at that
+    /// moment.
+    AlertRecovered(Alert),
+    /// A monitor, or one of its alerts, changed in a way a client that does
+    /// not notify may want to show: a mute, a level falling, a state, its
+    /// notes, an alert opened or recovered in silence.
+    MonitorUpdated(Monitor),
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 13] = [
+    pub const TYPES: [&'static str; 16] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -93,6 +104,9 @@ impl EventKind {
         "secrets_updated",
         "action_run_updated",
         "programs_updated",
+        "alert_raised",
+        "alert_recovered",
+        "monitor_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -111,6 +125,9 @@ impl EventKind {
             EventKind::SecretsUpdated {} => "secrets_updated",
             EventKind::ActionRunUpdated(_) => "action_run_updated",
             EventKind::ProgramsUpdated {} => "programs_updated",
+            EventKind::AlertRaised(_) => "alert_raised",
+            EventKind::AlertRecovered(_) => "alert_recovered",
+            EventKind::MonitorUpdated(_) => "monitor_updated",
         }
     }
 }
@@ -132,6 +149,10 @@ mod tests {
     use crate::limits::{
         DiskStatus, Hold, MachineStatus, MemoryReading, PeriodUsage, PlanStatus, PlanWindow,
         UsageStatus,
+    };
+    use crate::monitor::{
+        Alert, AlertLevel, AlertRecord, AlertState, Compare, Monitor, MonitorKind, MonitorOrigin,
+        MonitorState, MonitorTarget,
     };
     use crate::palette::AgentColor;
     use crate::plugin::{PluginState, ResourceStatus, SettingField};
@@ -369,6 +390,65 @@ mod tests {
 
     const ACTION_RUN_JSON: &str = r#"{"id":"3c9e1f27-6a4d-4b58-8e02-7d1f5a9c3b64","batch_id":"8f2a6d13-9b7e-4c05-a1d8-2e6c0f4b7a95","plugin_id":"fixture","action":"note","label":"Note","effect":"remote","resource":"items","target":{"id":"item-1","title":"Item item-1"},"state":"done","awaits_decision":false,"plan":{"kind":"requests","summary":"Add a note to Item item-1","details":["5 bytes"],"requests":[{"method":"POST","host":"fixture.invalid","path":"/note","headers":[["Content-Type","text/plain"]],"credential":{"header":"Authorization","secrets":["token"]},"body":{"text":"hello","size":5},"hidden_characters":false}]},"plan_digest":"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","proposed_by":"user","proposed_at":"2026-11-30T09:00:00Z","approved_by":"user","approved_at":"2026-11-30T09:01:00Z","requests_sent":1,"outcome":{"message":"noted (201)","url":"https://fixture.invalid/notes/1"},"error":null,"history":[{"kind":"proposed","at":"2026-11-30T09:00:00Z"},{"kind":"approved","at":"2026-11-30T09:01:00Z"},{"kind":"running","at":"2026-11-30T09:01:00Z"},{"kind":"done","at":"2026-11-30T09:01:02Z"}],"updated_at":"2026-11-30T09:01:02Z"}"#;
 
+    const ALERT_ID: &str = "7d2e4b90-3c1a-4f86-b5e7-9a0c2d4e6f18";
+
+    fn alert() -> Alert {
+        Alert {
+            id: ALERT_ID.parse().unwrap(),
+            monitor_id: "github:review-waiting".into(),
+            level: AlertLevel::Warn,
+            state: AlertState::Open,
+            record: Some(AlertRecord {
+                plugin_id: "github".into(),
+                resource: "pulls".into(),
+                id: "octo/alpha#7".into(),
+                title: "Add a checkout page".into(),
+            }),
+            message: "Add a checkout page".into(),
+            opened_at: time("2026-12-05T08:00:00Z"),
+            recovered_at: None,
+            muted: false,
+            muted_until: None,
+            notified_at: None,
+        }
+    }
+
+    const ALERT_JSON: &str = r#"{"id":"7d2e4b90-3c1a-4f86-b5e7-9a0c2d4e6f18","monitor_id":"github:review-waiting","level":"warn","state":"open","record":{"plugin_id":"github","resource":"pulls","id":"octo/alpha#7","title":"Add a checkout page"},"message":"Add a checkout page","opened_at":"2026-12-05T08:00:00Z","recovered_at":null,"muted":false,"muted_until":null,"notified_at":null}"#;
+
+    fn monitor() -> Monitor {
+        Monitor {
+            id: "github:review-waiting".into(),
+            origin: MonitorOrigin::Plugin {
+                plugin_id: "github".into(),
+            },
+            label: "Reviews waiting".into(),
+            target: MonitorTarget::Resource {
+                plugin_id: "github".into(),
+                resource: "pulls".into(),
+            },
+            filter: serde_json::json!({"state": "open"}),
+            kind: MonitorKind::Each,
+            level: Some(AlertLevel::Warn),
+            warn_at: None,
+            alert_at: None,
+            compare: Compare::AtLeast,
+            hold_secs: Some(600),
+            renotify_secs: None,
+            message: None,
+            enabled: false,
+            muted: false,
+            muted_until: None,
+            state: MonitorState::NoData,
+            state_since: None,
+            stale: true,
+            open_alerts: 0,
+            notes: vec![],
+            evaluated_at: None,
+        }
+    }
+
+    const MONITOR_JSON: &str = r#"{"id":"github:review-waiting","origin":{"kind":"plugin","plugin_id":"github"},"label":"Reviews waiting","target":{"by":"resource","plugin_id":"github","resource":"pulls"},"filter":{"state":"open"},"kind":"each","level":"warn","warn_at":null,"alert_at":null,"compare":"at_least","hold_secs":600,"renotify_secs":null,"message":null,"enabled":false,"muted":false,"muted_until":null,"state":"no_data","state_since":null,"stale":true,"open_alerts":0,"notes":[],"evaluated_at":null}"#;
+
     /// One event of every kind, with the exact JSON the daemon sends for it.
     fn every_kind() -> Vec<(EventKind, String)> {
         let message = ChatMessage {
@@ -446,6 +526,18 @@ mod tests {
             (
                 EventKind::ProgramsUpdated {},
                 r#"{"type":"programs_updated","data":{}}"#.into(),
+            ),
+            (
+                EventKind::AlertRaised(alert()),
+                format!(r#"{{"type":"alert_raised","data":{ALERT_JSON}}}"#),
+            ),
+            (
+                EventKind::AlertRecovered(alert()),
+                format!(r#"{{"type":"alert_recovered","data":{ALERT_JSON}}}"#),
+            ),
+            (
+                EventKind::MonitorUpdated(monitor()),
+                format!(r#"{{"type":"monitor_updated","data":{MONITOR_JSON}}}"#),
             ),
         ]
     }
