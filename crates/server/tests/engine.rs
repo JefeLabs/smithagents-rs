@@ -2,12 +2,18 @@
 //! runs and finds, and (Task 7) when the daemon checks it.
 mod common;
 
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
+use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::{AgentDefaults, ContainerSettings, IsolationSettings};
+use smithagents_core::palette::palette;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageState, ImageStatus};
 use smithagents_plugin_host::{CommandOverride, OverrideTo};
 use smithagents_server::engine::check::{
     check_engine, image_missing, BUILT_IMAGE, GUARDED, NOT_INSTALLED, NOT_RUNNING,
 };
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
+use smithagents_server::engine::ContainerEngine;
+use smithagents_server::store::Store;
 use smithagents_test_support::FakeDocker;
 use std::ffi::OsString;
 use std::path::Path;
@@ -383,4 +389,202 @@ async fn a_hung_engine_is_not_running_within_its_time() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+/// A store and an engine over the stand-in; the store's defaults as `default` says.
+async fn engine_over(
+    fake: &FakeDocker,
+    default: Isolation,
+    image: Option<&str>,
+) -> (Store, ContainerEngine) {
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let defaults = AgentDefaults {
+        isolation: IsolationSettings {
+            default,
+            container: ContainerSettings {
+                image: image.map(Into::into),
+                ..ContainerSettings::default()
+            },
+        },
+        ..AgentDefaults::default()
+    };
+    store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap_or_else(|e| panic!("defaults: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store.clone());
+    (store, engine)
+}
+
+#[tokio::test]
+async fn nothing_wanted_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
+    assert!(!engine.settle().await);
+    assert_eq!(engine.status(), ContainerEngineStatus::default());
+    assert_eq!(engine.check().await, ContainerEngineStatus::default());
+    assert_eq!(engine.status(), ContainerEngineStatus::default());
+    assert!(fake.calls().is_empty(), "nothing wanted: nothing ran");
+}
+
+#[tokio::test]
+async fn a_container_default_wants_the_engine_and_only_a_check_runs_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    assert!(engine.settle().await);
+    assert_eq!(
+        engine.status(),
+        ContainerEngineStatus::default(),
+        "nothing held: unknown"
+    );
+    assert!(fake.calls().is_empty(), "a read runs nothing");
+    let checked = engine.check().await;
+    assert_eq!(
+        (checked.state, checked.version.as_deref()),
+        (EngineState::Ready, Some("27.3.1"))
+    );
+    assert_eq!(engine.status(), checked);
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn an_open_container_agent_wants_the_engine_and_a_closed_one_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
+    let repo = Repo {
+        id: RepoId::new(),
+        path: "/repos/engine".into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: chrono::Utc::now(),
+    };
+    store.insert_repo(&repo).await.unwrap();
+    let agent = Agent {
+        id: AgentId::new(),
+        name: "Mars".into(),
+        color: palette()[0],
+        repo_id: repo.id,
+        worktree_path: "/path/to/home/containers/mars".into(),
+        branch: Some("agent/mars".into()),
+        harness_session_id: None,
+        state: AgentState::Idle,
+        created_at: chrono::Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Container,
+        delivery: None,
+    };
+    store.insert_agent(&agent).await.unwrap();
+    assert!(engine.settle().await);
+    store
+        .close_agent(agent.id, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(!engine.settle().await);
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_image_the_settings_name_is_the_one_inspected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, Some("example/agent:2")).await;
+    let checked = engine.check().await;
+    assert_eq!(
+        checked.image,
+        Some(ImageStatus {
+            name: "example/agent:2".into(),
+            state: ImageState::Missing,
+            sentence: Some(image_missing("example/agent:2")),
+        })
+    );
+    assert_eq!(
+        fake.calls()[1].args.last().map(String::as_str),
+        Some("example/agent:2")
+    );
+}
+
+#[tokio::test]
+async fn ready_uses_an_answer_while_it_is_young_and_checks_again_after() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    // `ready` does not ask whether the engine is wanted: plan 2 calls it as it makes the first
+    // container agent (ruling (c) in the Global Constraints). Nothing in the daemon calls it here.
+    let (_store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
+    let ready = engine.ready().await.unwrap();
+    assert_eq!(
+        (
+            ready.file.as_path(),
+            ready.version.as_str(),
+            ready.image.state
+        ),
+        (fake.file(), "27.3.1", ImageState::Present)
+    );
+    assert!(
+        !format!("{ready:?}").contains(&tmp.path().display().to_string()),
+        "Debug prints no path"
+    );
+    let ran = fake.calls().len();
+    let young = Duration::from_secs(60);
+    let ten = Duration::from_secs(10);
+    engine.ready_with(young, ten).await.unwrap();
+    assert_eq!(fake.calls().len(), ran, "a young answer is used");
+    engine.ready_with(Duration::ZERO, ten).await.unwrap();
+    assert_eq!(fake.calls().len(), ran + 2, "an old one is checked again");
+    fake.set("state", "not_running");
+    let refused = engine.ready_with(Duration::ZERO, ten).await.unwrap_err();
+    assert_eq!(refused.state, EngineState::NotRunning);
+    let ran = fake.calls().len();
+    assert_eq!(
+        engine.ready_with(Duration::ZERO, ten).await.unwrap_err(),
+        refused
+    );
+    assert_eq!(fake.calls().len(), ran, "a young refusal is answered");
+    fake.set("state", "ready");
+    engine
+        .ready_with(Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.calls().len(),
+        ran + 2,
+        "an old refusal is checked again"
+    );
+}
+
+#[tokio::test]
+async fn a_check_logs_its_state_word_and_nothing_the_engine_said() {
+    let logs = common::logs::logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("version", "27.3.1-check-log-marker\n");
+    let (_store, engine) =
+        engine_over(&fake, Isolation::Container, Some("example/log-marker:1")).await;
+    assert_eq!(engine.check().await.state, EngineState::Ready);
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("container engine checked") && l.contains("state=ready")),
+        "{text}"
+    );
+    assert!(
+        !text.contains("check-log-marker"),
+        "what the engine printed was logged"
+    );
+    assert!(
+        !text.contains("example/log-marker"),
+        "the image's name was logged"
+    );
+    assert!(
+        !text.contains(&tmp.path().display().to_string()),
+        "a path was logged"
+    );
 }

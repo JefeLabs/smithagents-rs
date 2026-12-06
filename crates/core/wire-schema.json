@@ -2787,6 +2787,107 @@
       "title": "CheckRequest",
       "type": "object"
     },
+    "ContainerEngineStatus": {
+      "$defs": {
+        "EngineState": {
+          "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+          "oneOf": [
+            {
+              "enum": [
+                "ready",
+                "not_installed",
+                "file_unusable",
+                "not_running",
+                "too_old",
+                "guarded"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the engine, or no check has run.",
+              "type": "string"
+            }
+          ]
+        },
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "ImageStatus": {
+          "description": "The image the engine is asked about.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "sentence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/ImageState"
+            }
+          },
+          "required": [
+            "name",
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The container engine as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); `state`, `version` and `image` as they are.",
+      "properties": {
+        "image": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only when `state` is `ready`."
+        },
+        "path": {
+          "default": null,
+          "description": "The file used (the flag's or the lookup's), when one was run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sentence": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/EngineState",
+          "default": "unknown"
+        },
+        "version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "ContainerEngineStatus",
+      "type": "object"
+    },
     "ContainerSettings": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "What a container an agent runs in is given.",
@@ -3095,6 +3196,29 @@
       ],
       "title": "Effort",
       "type": "string"
+    },
+    "EngineState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+      "oneOf": [
+        {
+          "enum": [
+            "ready",
+            "not_installed",
+            "file_unusable",
+            "not_running",
+            "too_old",
+            "guarded"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not looked at: nothing wants the engine, or no check has run.",
+          "type": "string"
+        }
+      ],
+      "title": "EngineState"
     },
     "ErrorBody": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -9885,6 +10009,54 @@
       "title": "IdentifyResponse",
       "type": "object"
     },
+    "ImageState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the image the agents run in is on the runtime.",
+      "enum": [
+        "present",
+        "missing",
+        "building",
+        "failed"
+      ],
+      "title": "ImageState",
+      "type": "string"
+    },
+    "ImageStatus": {
+      "$defs": {
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The image the engine is asked about.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sentence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ImageState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "title": "ImageStatus",
+      "type": "object"
+    },
     "InstallAnswer": {
       "$defs": {
         "ActionInfo": {
@@ -13475,6 +13647,71 @@
           ],
           "type": "string"
         },
+        "ContainerEngineStatus": {
+          "description": "The container engine as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); `state`, `version` and `image` as they are.",
+          "properties": {
+            "image": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ImageStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Only when `state` is `ready`."
+            },
+            "path": {
+              "default": null,
+              "description": "The file used (the flag's or the lookup's), when one was run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/EngineState",
+              "default": "unknown"
+            },
+            "version": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "EngineState": {
+          "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+          "oneOf": [
+            {
+              "enum": [
+                "ready",
+                "not_installed",
+                "file_unusable",
+                "not_running",
+                "too_old",
+                "guarded"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the engine, or no check has run.",
+              "type": "string"
+            }
+          ]
+        },
         "GitState": {
           "description": "Whether git runs on a runtime.",
           "enum": [
@@ -13539,6 +13776,38 @@
               "type": "string"
             }
           ]
+        },
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "ImageStatus": {
+          "description": "The image the engine is asked about.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "sentence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/ImageState"
+            }
+          },
+          "required": [
+            "name",
+            "state"
+          ],
+          "type": "object"
         },
         "ProgramHold": {
           "description": "A program held on this runtime: new turns of it are refused and its\nqueued intents wait.",
@@ -13678,6 +13947,17 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "The body of `GET /v1/programs` and `POST /v1/programs/check`.",
       "properties": {
+        "container_engine": {
+          "$ref": "#/$defs/ContainerEngineStatus",
+          "default": {
+            "image": null,
+            "path": null,
+            "sentence": null,
+            "state": "unknown",
+            "version": null
+          },
+          "description": "The container engine; `unknown` from a daemon that does not look at it."
+        },
         "git": {
           "$ref": "#/$defs/GitStatus"
         },

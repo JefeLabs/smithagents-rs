@@ -571,6 +571,56 @@ fn no_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) -> 
 }
 
 #[tokio::test]
+async fn a_change_of_the_engine_s_status_is_published_as_any_other_change_is() {
+    use smithagents_core::agent::Isolation;
+    use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+    use smithagents_server::engine::lookup::EngineLookup;
+    use smithagents_server::engine::ContainerEngine;
+    let (bin, engine_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let fake = smithagents_test_support::FakeDocker::new(engine_dir.path());
+    let bus = EventBus::new(64);
+    let store = Store::open_in_memory().await.unwrap();
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await)
+            .with_engine(ContainerEngine::new(
+                EngineLookup::flagged(fake.file()),
+                store.clone(),
+            ));
+    let mut events = bus.subscribe(None).unwrap().live;
+    let _handle = service.start(bus.clone(), CancellationToken::new());
+    next_programs_updated(&mut events).await;
+    // Nothing wanted: a check changes git's state, and the engine stays unknown.
+    checked(&service, bin.path()).await;
+    tokio::task::yield_now().await;
+    while !no_programs_updated(&mut events) {}
+    let defaults = AgentDefaults {
+        isolation: IsolationSettings {
+            default: Isolation::Container,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    };
+    store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap();
+    // A read settles that the engine is wanted and runs nothing: still unknown, no event.
+    service.status().await;
+    assert!(no_programs_updated(&mut events), "unknown stays unknown");
+    assert!(fake.calls().is_empty());
+    let status = checked(&service, bin.path()).await;
+    assert_eq!(
+        status.container_engine.state,
+        smithagents_core::program::EngineState::Ready
+    );
+    next_programs_updated(&mut events).await;
+    // Nothing changed since: the same check publishes nothing.
+    checked(&service, bin.path()).await;
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "no change, no event");
+}
+
+#[tokio::test]
 async fn programs_updated_is_published_on_a_change_only() {
     let bin = TempDir::new().unwrap();
     stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");

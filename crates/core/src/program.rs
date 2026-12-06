@@ -145,10 +145,13 @@ pub struct GitStatus {
 pub struct ProgramsStatus {
     pub programs: Vec<ProgramStatus>,
     pub git: GitStatus,
+    /// The container engine; `unknown` from a daemon that does not look at it.
+    #[serde(default)]
+    pub container_engine: ContainerEngineStatus,
 }
 
 /// Whether the container engine (`docker`) runs on a runtime, and if not,
-/// why. Not in [`ProgramsStatus`] yet.
+/// why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -249,7 +252,10 @@ mod tests {
        "installable": false, "install_url": null,
        "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null}],
      "git": {"state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
-             "checked_at": "2026-11-29T10:00:00Z"}}"#;
+             "checked_at": "2026-11-29T10:00:00Z"},
+     "container_engine": {"state": "ready", "version": "27.3.1", "sentence": null,
+             "path": "/path/to/docker",
+             "image": {"name": "smithagents-agent:1", "state": "present", "sentence": null}}}"#;
 
     /// The design's held Codex: failing, until a quarter of an hour on.
     const HELD_EXAMPLE: &str = r#"{"program": "codex", "plugin_id": "codex", "name": "Codex",
@@ -280,6 +286,14 @@ mod tests {
             wire,
             serde_json::from_str::<serde_json::Value>(EXAMPLE).unwrap()
         );
+    }
+
+    #[test]
+    fn a_status_from_a_daemon_before_the_engine_reads_it_unknown() {
+        let mut old: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+        old.as_object_mut().unwrap().remove("container_engine");
+        let status: ProgramsStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(status.container_engine, ContainerEngineStatus::default());
     }
 
     #[test]

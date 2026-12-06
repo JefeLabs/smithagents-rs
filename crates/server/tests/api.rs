@@ -18,6 +18,8 @@ use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
+use smithagents_server::engine::lookup::EngineLookup;
+use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
@@ -33,6 +35,7 @@ use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
+use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -92,6 +95,8 @@ struct Fx {
     program_plugins: Option<PluginManager>,
     /// The empty folder that manager looks commands up in.
     program_bin: std::path::PathBuf,
+    /// The stand-in container engine (`Setup::docker`).
+    docker: Option<FakeDocker>,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
 }
@@ -109,6 +114,9 @@ struct Setup {
     /// its own with no program found. Without it the router is built as a
     /// test builds one by hand, with none.
     programs: bool,
+    /// A container engine is connected to the program status, over a
+    /// fake-docker of the test's own (implies programs).
+    docker: bool,
     /// Optional custom agent env source in place of [`SwitchedEnv`].
     agent_env: Option<Arc<dyn AgentEnvSource>>,
 }
@@ -150,7 +158,10 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     );
     let program_bin = tmp.path().join("program-bin");
     std::fs::create_dir_all(&program_bin).unwrap();
-    let (program_plugins, programs) = if setup.programs {
+    let docker = setup
+        .docker
+        .then(|| FakeDocker::new(&tmp.path().join("engine")));
+    let (program_plugins, programs) = if setup.programs || setup.docker {
         let manager = PluginManager::start(
             store.clone(),
             bus.clone(),
@@ -163,7 +174,12 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         )
         .await
         .unwrap();
-        let svc = ProgramService::new(manager.clone())
+        let mut svc = ProgramService::new(manager.clone());
+        if let Some(fake) = &docker {
+            let lookup = EngineLookup::flagged(fake.file());
+            svc = svc.with_engine(ContainerEngine::new(lookup, store.clone()));
+        }
+        let svc = svc
             .with_holds(store.clone(), clock.clone())
             .await
             .unwrap_or_else(|e| panic!("the program holds could not be read: {e}"));
@@ -255,6 +271,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         clock,
         program_plugins,
         program_bin,
+        docker,
         _sched: sched,
     }
 }
@@ -2492,6 +2509,81 @@ async fn the_programs_are_read_without_a_check_and_in_order() {
         ]
     );
     assert_eq!(body["git"]["state"], "unchecked");
+    assert_eq!(body["container_engine"]["state"], "unknown");
+}
+
+#[tokio::test]
+async fn the_program_routes_run_no_engine_without_a_container_default() {
+    let setup = Setup {
+        programs: true,
+        docker: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let unknown =
+        json!({"state": "unknown", "version": null, "sentence": null, "path": null, "image": null});
+    let (status, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(
+        (status, body["container_engine"].clone()),
+        (StatusCode::OK, unknown.clone()),
+        "{body}"
+    );
+    let (status, body) = fx
+        .call(Method::POST, "/v1/programs/check", Some(json!({})))
+        .await;
+    assert_eq!(
+        (status, body["container_engine"].clone()),
+        (StatusCode::OK, unknown),
+        "{body}"
+    );
+    let fake = fx.docker.as_ref().unwrap();
+    assert!(
+        fake.calls().is_empty(),
+        "nothing wants the engine: it never ran"
+    );
+}
+
+#[tokio::test]
+async fn with_a_container_default_a_check_reads_the_engine_and_the_image() {
+    let setup = Setup {
+        programs: true,
+        docker: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let fake = fx.docker.as_ref().unwrap();
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": null, "isolation": { "default": "container" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(
+        body["container_engine"]["state"], "unknown",
+        "a read runs nothing"
+    );
+    assert!(fake.calls().is_empty());
+    let (status, body) = fx
+        .call(Method::POST, "/v1/programs/check", Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["container_engine"],
+        json!({
+            "state": "ready", "version": "27.3.1", "sentence": null,
+            "path": fake.file().display().to_string(),
+            "image": { "name": "smithagents-agent:1", "state": "missing",
+                       "sentence": "The image smithagents-agent:1 is not on this runtime. Build one in Settings, or name an image that holds git and the agent program." },
+        })
+    );
+    assert_eq!(
+        fx.call(Method::GET, "/v1/programs", None).await.1["container_engine"],
+        body["container_engine"]
+    );
+    assert_eq!(fake.calls().len(), 2);
 }
 
 #[tokio::test]

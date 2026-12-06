@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::ContainerEngine;
 use crate::events::{EventBus, WeakEventBus};
 use crate::limits::{SystemClock, WallClock};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
@@ -235,6 +236,9 @@ pub struct ProgramService {
     store: Option<Store>,
     /// The time holds are read at.
     clock: Arc<dyn WallClock>,
+    /// The container engine; none until [`ProgramService::with_engine`], and
+    /// then the status shows `unknown`.
+    engine: Option<ContainerEngine>,
 }
 
 /// A probe claim's place in the program's slot: its own number, the agent
@@ -499,7 +503,15 @@ impl ProgramService {
             holds: Arc::default(),
             store: None,
             clock: Arc::new(SystemClock),
+            engine: None,
         }
+    }
+
+    /// This service, its status carrying `engine`'s and its check checking
+    /// it. Called right after `new`, before `start` and before any clone.
+    pub fn with_engine(mut self, engine: ContainerEngine) -> ProgramService {
+        self.engine = Some(engine);
+        self
     }
 
     /// The daemon's start: from now on publishes `programs_updated` on `bus`
@@ -776,6 +788,10 @@ impl ProgramService {
     /// Every program, in [`AgentProgram::ALL`]'s order, and git, from the
     /// held answers: runs nothing and waits for nothing.
     pub async fn status(&self) -> ProgramsStatus {
+        if let Some(engine) = &self.engine {
+            // Reads the store for whether the engine is wanted; runs nothing.
+            engine.settle().await;
+        }
         let status = self.current_status();
         self.publish_if_changed();
         status
@@ -790,6 +806,11 @@ impl ProgramService {
                 .map(|program| self.program_status(program))
                 .collect(),
             git: self.git_status(),
+            container_engine: self
+                .engine
+                .as_ref()
+                .map(ContainerEngine::status)
+                .unwrap_or_default(),
         }
     }
 
@@ -797,7 +818,12 @@ impl ProgramService {
     /// joining a check of its plugin that runs), and git, at once; then
     /// [`Self::status`].
     pub async fn check(&self) -> ProgramsStatus {
-        self.check_programs(false, true).await;
+        let engine = async {
+            if let Some(engine) = &self.engine {
+                engine.check().await;
+            }
+        };
+        futures::future::join(self.check_programs(false, true), engine).await;
         let status = self.current_status();
         self.publish_if_changed();
         status

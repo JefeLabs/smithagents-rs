@@ -34,7 +34,9 @@ use smithagents_core::plugin::{
     Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, ResourceItem,
     ToolInfo, ValuesPage, ValuesQuery,
 };
-use smithagents_core::program::{ProgramStatus, ProgramsStatus};
+use smithagents_core::program::{
+    ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
+};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -199,7 +201,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 73] = [
+    let entries: [(&str, Result<Value, String>); 77] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -215,6 +217,10 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("Catalog", schema_entry::<Catalog>()),
         ("ChatMessage", schema_entry::<ChatMessage>()),
         ("CheckRequest", schema_entry::<CheckRequest>()),
+        (
+            "ContainerEngineStatus",
+            schema_entry::<ContainerEngineStatus>(),
+        ),
         ("ContainerSettings", schema_entry::<ContainerSettings>()),
         ("CreateAgentRequest", schema_entry::<CreateAgentRequest>()),
         ("CreateIntentRequest", schema_entry::<CreateIntentRequest>()),
@@ -222,6 +228,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("Delivery", schema_entry::<Delivery>()),
         ("EditItemRequest", schema_entry::<EditItemRequest>()),
         ("Effort", schema_entry::<Effort>()),
+        ("EngineState", schema_entry::<EngineState>()),
         ("ErrorBody", schema_entry::<ErrorBody>()),
         ("Event", schema_entry::<Event>()),
         ("EventKind", schema_entry::<EventKind>()),
@@ -236,6 +243,8 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("IdeaActionRequest", schema_entry::<IdeaActionRequest>()),
         ("IdentifyQuery", schema_entry::<IdentifyQuery>()),
         ("IdentifyResponse", schema_entry::<IdentifyResponse>()),
+        ("ImageState", schema_entry::<ImageState>()),
+        ("ImageStatus", schema_entry::<ImageStatus>()),
         ("InstallAnswer", schema_entry::<InstallAnswer>()),
         ("InstallPlan", schema_entry::<InstallPlan>()),
         ("Intent", schema_entry::<Intent>()),
