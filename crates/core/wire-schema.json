@@ -16357,7 +16357,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The program hold (E1's) of the program, read when its reason is a\nsign-in's. Always `null` in this build, even while the program hold\nholds the program: the service neither sets nor reads it yet."
+              "description": "The program hold of the program, read when its reason is a\nsign-in's. Always `null` in this build, even while the program hold\nholds the program: the service neither sets nor reads it yet."
             },
             "label": {
               "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
@@ -16687,7 +16687,7 @@
           "type": "object"
         },
         "SignInHoldReason": {
-          "description": "Why a program is held. E1's program hold sets `limit`, `refused` and\n`failing`; the others are this part's, set by a later build.",
+          "description": "Why a program is held. The program hold sets `limit`, `refused` and\n`failing`; the others are set by a later build, for an assigned sign-in.",
           "oneOf": [
             {
               "const": "refused",

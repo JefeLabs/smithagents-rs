@@ -239,7 +239,7 @@ pub struct AgentsSignIn {
     /// What the last turn showed of the sign-in. Always `null` in this
     /// build: nothing reads a turn into it yet.
     pub last_turn: Option<LastTurn>,
-    /// The program hold (E1's) of the program, read when its reason is a
+    /// The program hold of the program, read when its reason is a
     /// sign-in's. Always `null` in this build, even while the program hold
     /// holds the program: the service neither sets nor reads it yet.
     pub hold: Option<SignInHold>,
@@ -343,8 +343,8 @@ pub struct SignInHold {
     pub since: DateTime<Utc>,
 }
 
-/// Why a program is held. E1's program hold sets `limit`, `refused` and
-/// `failing`; the others are this part's, set by a later build.
+/// Why a program is held. The program hold sets `limit`, `refused` and
+/// `failing`; the others are set by a later build, for an assigned sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
