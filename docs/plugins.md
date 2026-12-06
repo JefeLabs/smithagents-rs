@@ -406,7 +406,7 @@ the manifest can be judged from its own text.
   parse the file with `Manifest::parse` in a test of your own, as the
   plugin's tests can (see [checking](#typed-fields-roles-and-shapes)).
   This covers everything wrong within the file:
-  an unknown key in any table; an unknown field `type`, `tone`,
+  an unknown field `type`, `tone`,
   `placement` or sort `dir`; a duplicate; a limit exceeded; a field key that
   every item already has; `values` on a field that is not an `enum`, or
   `to` or `parent` on one that is not a `ref`; a `ref` without `to`, or
@@ -438,7 +438,7 @@ the manifest can be judged from its own text.
 - **Loaded, and reported** in the plugin status's `not_honoured`, one
   sentence each: what depends on the daemon rather than on the file. A role,
   shape or category this build does not know is ignored, so a plugin can use
-  a word a newer daemon knows and still load on an older one; an icon file
+  a word a newer daemon knows and still load on an older one; a key this build does not know, in any table, is ignored and noted (`manifest field "<path>" is not known to this build, so it is ignored`), and the packer's strict parse refuses it; an icon file
   that is missing or fails its check is not shown (see [icons](#icons)).
   For example: `resource "issue": field "mood" has the role "mood", which
   this build does not know, so it is ignored`.
@@ -815,8 +815,8 @@ command; an action fulfilled by its plugin's code under contract 1; a
 command that is not one of `[[commands]]`; and arguments, a directory, a
 timeout or exit codes that break the rules above.
 
-A daemon built before actions refuses any manifest with `[[actions]]`, a
-contract-1 one included, as `plugin.toml is not valid TOML for a plugin
+A daemon built before actions (and before unknown keys were only noted)
+refuses any manifest with `[[actions]]`, a contract-1 one included, as `plugin.toml is not valid TOML for a plugin
 manifest (line <n>)` (an unknown key), not by its contract.
 
 **Runs and approval.** A run is one carrying-out of an action: on one
@@ -1313,7 +1313,7 @@ A monitor's `state` is one of:
 - `warn` or `alert`: the highest level among its open alerts.
 - `no_data`: no open alert, and **every** resource it watches has no data.
 
-`stale` is the mark that every resource it watches has no data. The monitor
+A monitor is **stale** when every resource it watches has no data. It
 is then not evaluated, since stale data must not open or recover anything:
 its open alerts stay open (and while any is open, its state is their level,
 not `no_data`), and its notes give the reason. A resource has no
