@@ -746,6 +746,73 @@ fn assert_volume_w_is_refused(fake: &FakeDocker) {
 }
 
 #[test]
+fn a_named_run_s_command_reads_the_standard_input_it_was_sent() {
+    // Under `dash` an asynchronous command's standard input is /dev/null
+    // unless the script keeps it on another descriptor first. This Mac's
+    // /bin/sh is bash, which keeps it either way: the test cannot go red here.
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mut reaper = Reaper::default();
+    let script = "read line; echo \"$line\" > got.tmp && mv got.tmp got.txt";
+    let run = reaper.start(
+        Command::new(fake.file())
+            .args([
+                "run",
+                "-i",
+                "--name",
+                "sa-1",
+                "-v",
+                "w:/work",
+                "-w",
+                "/work",
+                "smithagents-agent:1",
+                "sh",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::piped()),
+    );
+    reaper.groups.push(fake.dir().join("containers/sa-1/pid"));
+    let mut stdin = reaper
+        .child(run)
+        .stdin
+        .take()
+        .unwrap_or_else(|| panic!("the run has no standard input"));
+    stdin
+        .write_all(b"the prompt\n")
+        .unwrap_or_else(|e| panic!("the prompt was not sent: {e}"));
+    let got = fake.dir().join("volumes/w/got.txt");
+    wait_for_file(&got);
+    assert_eq!(read(&got), "the prompt\n");
+    drop(stdin);
+    let status = reaper
+        .child(run)
+        .wait()
+        .unwrap_or_else(|e| panic!("the run did not end: {e}"));
+    reaper.disarm();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn the_stubs_a_run_gets_are_guarded_stand_ins() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    assert!(docker(&fake, &["run", "--rm", "-i", "smithagents-agent:1", "true"])
+        .status
+        .success());
+    for name in ["docker", "claude", "gh", "mise"] {
+        let stub = read(&fake.dir().join("bin").join(name));
+        let head: Vec<&str> = stub.lines().take(2).collect();
+        assert_eq!(
+            head,
+            ["#!/bin/sh", "[ -z \"$STAND_IN_WARM_UP\" ] || exit 0"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_volume_a_running_container_mounts_is_not_removed() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let fake = with_image(tmp.path());

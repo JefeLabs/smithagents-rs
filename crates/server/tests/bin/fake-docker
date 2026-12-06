@@ -323,7 +323,7 @@ write_stubs() {
   mkdir -p "$dir/bin"
   for p in docker claude agy codex gh mise ssh sbx box node work; do
     [ -e "$dir/bin/$p" ] && continue
-    printf '#!/bin/sh\necho "fake-docker: %s is not available in a run" >&2\nexit 127\n' "$p" > "$dir/bin/$p.$$" &&
+    printf '#!/bin/sh\n[ -z "$STAND_IN_WARM_UP" ] || exit 0\necho "fake-docker: %s is not available in a run" >&2\nexit 127\n' "$p" > "$dir/bin/$p.$$" &&
       chmod 755 "$dir/bin/$p.$$" && mv "$dir/bin/$p.$$" "$dir/bin/$p"
   done
 }
@@ -415,7 +415,10 @@ $labels
 EOF
   # A group of its own: only `rm -f` (or the end of the command) ends it, not
   # a kill of this command's group. `set -m` gives no new group under dash.
-  perl -e 'setpgrp(0, 0); exec @ARGV or die' -- env -i "$@" 0<&0 &
+  # An asynchronous command gets /dev/null as its standard input under dash
+  # (POSIX, before its own redirections), so the real one is kept on 3 first.
+  exec 3<&0
+  perl -e 'setpgrp(0, 0); exec @ARGV or die' -- env -i "$@" 0<&3 3<&- &
   pid=$!
   tries=0
   until kill -0 "-$pid" 2>/dev/null; do
