@@ -468,10 +468,10 @@ fn git_unchecked() -> GitStatus {
     }
 }
 
-/// `git is not installed on this runtime: ...`: git's missing sentence.
 /// The longest the hold timer sleeps before it looks at the calendar again.
 const MAX_TIMER_SLEEP: Duration = Duration::from_secs(60);
 
+/// `git is not installed on this runtime: ...`: git's missing sentence.
 const GIT_MISSING: &str = "git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.";
 
 impl ProgramService {
