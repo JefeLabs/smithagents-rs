@@ -82,6 +82,7 @@ Every sentence a person reads that this plan adds. `<runtime>` is `ShellState::r
 | lists unreadable (before the reason) | `Alerts and monitors could not be read: ` |
 | cap note | `Showing the newest 1,000 open alerts.` |
 | mute marks | `Muted`, `Muted until <time>` (`intent_vm::created_text(at, offset)`: `Dec 6, 2026, 9:15 AM`) |
+| a monitor's row, its open alerts | `<n> open` (also in the row's accessible label, `, <n> open`) |
 | checked | `Checked <age> ago` (`age_text`: `now` shows as `Checked now`) |
 | since | `Open for <age>` (`now` shows as `Just opened`) |
 | row buttons | `Mute`, `Unmute`, `Turn on`, `Turn off`, `Edit…`, `Delete…` |

@@ -154,8 +154,9 @@ pub fn open_not_muted(model: &MonitorsModel) -> (usize, Option<AlertLevel>) {
 fn chip_label(cell: &Cell) -> &str {
     match cell {
         Cell::Chip { label, .. } => label,
-        // Kept because `level` and `state` are `Cell`s, which have other variants;
-        // every row builds chips only, so the public API cannot reach this arm.
+        // Rows built by `alert_rows` and `monitor_rows` hold chips only, but
+        // `Cell`'s fields are `pub`, so a row built by hand could hold another
+        // kind of cell: it has no words to say.
         _ => "",
     }
 }

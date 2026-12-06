@@ -23,7 +23,7 @@ use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
-use smithagents_app::alerts_vm::{NO_ALERTS_TEXT, NO_MONITORS_TEXT, UNREAD_TEXT};
+use smithagents_app::alerts_vm::{CAP_TEXT, NO_ALERTS_TEXT, NO_MONITORS_TEXT, UNREAD_TEXT};
 use smithagents_app::layout_store::BottomPaneLayout;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -539,6 +539,45 @@ fn closing_alerts_gives_the_focus_back_to_where_it_was_before_the_pane(cx: &mut 
     assert!(!drawn(cx, opened.window, ALERTS_VIEW_ID));
     let after = with_window(cx, opened.window, |window, cx| window.focused(cx));
     assert_eq!(after, before);
+}
+
+#[gpui_kit::test]
+fn a_muted_alert_row_is_drawn_muted_and_a_capped_list_shows_the_cap_note(cx: &mut TestAppContext) {
+    let mut muted_until = muted(alert(2, "m1"));
+    muted_until.muted_until = Some(
+        "2026-12-06T10:00:00Z"
+            .parse()
+            .unwrap_or_else(|e| panic!("a time: {e}")),
+    );
+    let alerts = vec![alert(1, "m1"), muted(alert(3, "m1")), muted_until];
+    let opened = open_with(
+        cx,
+        answering(vec![monitor("m1")], alerts),
+        ShellOptions::default(),
+        true,
+    );
+    open_alerts(cx, &opened);
+    let label = |cx: &mut TestAppContext, n: u32| {
+        text(cx, opened.window, alert_row_id(alert_id(n))).unwrap_or_default()
+    };
+    // A muted alert's row says so, as every row's name does; one that is not
+    // muted does not.
+    assert!(!label(cx, 1).contains("Muted"), "{}", label(cx, 1));
+    assert!(label(cx, 3).ends_with(", Muted"), "{}", label(cx, 3));
+    assert!(label(cx, 2).contains(", Muted until "), "{}", label(cx, 2));
+    // Not capped: no note.
+    assert!(!says(cx, opened.window, CAP_TEXT));
+    // A list the read could not finish (a third page may exist) says so.
+    dispatch(
+        cx,
+        &opened,
+        Action::MonitorsLoaded {
+            monitors: vec![monitor("m1")],
+            alerts: vec![alert(1, "m1")],
+            capped: true,
+        },
+    );
+    assert!(says(cx, opened.window, CAP_TEXT));
 }
 
 #[gpui_kit::test]
