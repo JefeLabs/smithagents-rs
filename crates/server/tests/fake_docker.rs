@@ -809,6 +809,51 @@ fn no_kill_of_the_script_takes_a_double_dash() {
 }
 
 #[test]
+fn the_end_of_a_container_s_command_ends_what_it_left_running() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mut reaper = Reaper::default();
+    let script = "sleep 600 & echo $! > child.tmp && mv child.tmp child.pid; exit 0";
+    let run = reaper.start(
+        Command::new(fake.file())
+            .args([
+                "run",
+                "-i",
+                "--name",
+                "sa-1",
+                "-v",
+                "w:/work",
+                "-w",
+                "/work",
+                "smithagents-agent:1",
+                "sh",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::null()),
+    );
+    let child_file = fake.dir().join("volumes/w/child.pid");
+    reaper.pids.push(child_file.clone());
+    wait_for_file(&child_file);
+    let child = read(&child_file).trim().to_owned();
+    let status = reaper
+        .child(run)
+        .wait()
+        .unwrap_or_else(|e| panic!("the run did not end: {e}"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(&child) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The reaper stays armed while an assert can still fail.
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        !running(&child),
+        "the container's command ended and left its child"
+    );
+    reaper.disarm();
+}
+
+#[test]
 fn a_finished_run_keeps_no_pid_and_rm_still_removes_its_folder() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let fake = with_image(tmp.path());

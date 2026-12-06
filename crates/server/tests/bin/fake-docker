@@ -392,8 +392,11 @@ EOF
     kill -9 "-$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   status=$?
-  # The command has ended: its group id may be another group's by now, so a
-  # later `rm -f` must not find it. The folder stays, as a stopped container's.
+  # The command has ended: as with the real engine, whatever it left running
+  # in the container ends too (the group still exists while any member lives,
+  # so its id is not another group's yet). Then no pid stays, so a later
+  # `rm -f` never signals a reused id. The folder stays, as a stopped one's.
+  kill -9 "-$pid" 2>/dev/null
   rm -f "$cdir/pid"
   [ -d "$cdir" ] || exit 137
   if [ $rm_after = 1 ]; then rm -rf "$cdir"; fi
