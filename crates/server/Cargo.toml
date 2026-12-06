@@ -73,7 +73,8 @@ smithagents-plugin-protocol = { path = "../plugin-protocol", features = ["test-u
 smithagents-plugin-workbrokr = { path = "../../plugins/workbrokr" }
 smithagents-client = { path = "../client" }
 # The tripwires' checks of a test daemon's log (`no_program_looked_up`,
-# `no_mise_installed`).
+# `no_mise_installed`), and `warm`, which runs a copied test double once
+# before a test times it.
 smithagents-test-support = { path = "../../tools/test-support" }
 smithagents-plugins-tool = { path = "../../tools/plugins" }
 tempfile.workspace = true

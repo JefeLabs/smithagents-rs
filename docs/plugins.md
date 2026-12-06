@@ -2901,11 +2901,13 @@ HTTPS through the host.
   refused, as is root's, also for a daemon that runs as root. A directory
   is searched only when it, and every directory on its way from `/`, is
   owned by root or the current user and writable by neither others nor its
-  group, the user's private group excepted as for a file: on macOS
-  Homebrew's `/opt/homebrew/bin` and `/usr/local/bin` are `0775` in the
-  group `admin`, so a command installed there is not found until the
-  directory is tightened with `chmod g-w` (the daemon's log names the
-  command and the directory when it passes one over). That holds for
+  group, the user's private group excepted as for a file, and on macOS the
+  groups `admin` and `wheel` too, whose members can already run anything
+  as root: Homebrew's directories (`/opt/homebrew/bin`, `/usr/local/bin`,
+  its `Cellar` and `Caskroom`) and `/Applications` are `0775` in `admin`
+  and pass. A directory writable by another group is skipped, and the
+  daemon's log names the command and the directory when it passes one
+  over. That holds for
   every command the daemon runs, a secrets provider's too. Symbolic links
   are followed (a
   Homebrew or mise command is a link); their target must pass. Every
