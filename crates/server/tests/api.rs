@@ -4760,6 +4760,46 @@ async fn get_agent_returns_single_agent_and_404_when_missing() {
 }
 
 #[tokio::test]
+async fn a_new_agent_says_its_isolation_and_no_delivery() {
+    let fx = default_fx().await;
+    let git = fx.add_repo().await;
+    let plain_dir = fx.tmp.path().join("plain");
+    std::fs::create_dir(&plain_dir).unwrap();
+    let (status, plain) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": plain_dir })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    for (repo_id, isolation) in [(json!(git.id), "worktree"), (plain["id"].clone(), "folder")] {
+        let (status, agent) = fx
+            .call(
+                Method::POST,
+                "/v1/agents",
+                Some(json!({ "repo_id": repo_id })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{agent}");
+        assert_eq!(
+            (agent["isolation"].clone(), agent["delivery"].clone()),
+            (json!(isolation), Value::Null),
+            "{agent}"
+        );
+        let listed = fx.agents().await;
+        let row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == agent["id"])
+            .cloned()
+            .unwrap();
+        assert_eq!(row["isolation"], isolation, "{row}");
+    }
+}
+
+#[tokio::test]
 async fn health_reports_wire_schema_hash() {
     let fx = default_fx().await;
     let (status, body) = fx.call(Method::GET, "/v1/health", None).await;

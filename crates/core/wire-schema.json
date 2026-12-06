@@ -1288,9 +1288,55 @@
           ],
           "type": "string"
         },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
+          ],
+          "type": "object"
+        },
         "IntentId": {
           "description": "Identifies an intent.",
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A worktree inside a container.",
+              "type": "string"
+            }
+          ]
         },
         "RepoId": {
           "description": "Identifies a registered repository.",
@@ -1320,6 +1366,18 @@
           "format": "date-time",
           "type": "string"
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+        },
         "harness_session_id": {
           "type": [
             "string",
@@ -1340,6 +1398,11 @@
           ],
           "default": null,
           "description": "The intent this agent was started for, if any."
+        },
+        "isolation": {
+          "$ref": "#/$defs/Isolation",
+          "default": "worktree",
+          "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
         },
         "name": {
           "type": "string"
@@ -2974,6 +3037,34 @@
       "title": "DaemonInfo",
       "type": "object"
     },
+    "Delivery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "remote": {
+          "description": "No user information.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "branch",
+        "remote",
+        "at"
+      ],
+      "title": "Delivery",
+      "type": "object"
+    },
     "EditItemRequest": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Body of `POST /v1/intents/{id}/items/{iid}/edit`.",
@@ -3250,6 +3341,18 @@
               "format": "date-time",
               "type": "string"
             },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
             "harness_session_id": {
               "type": [
                 "string",
@@ -3270,6 +3373,11 @@
               ],
               "default": null,
               "description": "The intent this agent was started for, if any."
+            },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
             },
             "name": {
               "type": "string"
@@ -3537,6 +3645,32 @@
           "required": [
             "header",
             "secrets"
+          ],
+          "type": "object"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
           ],
           "type": "object"
         },
@@ -4457,6 +4591,26 @@
             "resolved"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A worktree inside a container.",
+              "type": "string"
+            }
+          ]
         },
         "Item": {
           "properties": {
@@ -5952,6 +6106,18 @@
               "format": "date-time",
               "type": "string"
             },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
             "harness_session_id": {
               "type": [
                 "string",
@@ -5972,6 +6138,11 @@
               ],
               "default": null,
               "description": "The intent this agent was started for, if any."
+            },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
             },
             "name": {
               "type": "string"
@@ -6239,6 +6410,32 @@
           "required": [
             "header",
             "secrets"
+          ],
+          "type": "object"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
           ],
           "type": "object"
         },
@@ -6892,6 +7089,26 @@
             "resolved"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A worktree inside a container.",
+              "type": "string"
+            }
+          ]
         },
         "Item": {
           "properties": {

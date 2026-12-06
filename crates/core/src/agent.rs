@@ -110,6 +110,29 @@ pub struct Agent {
     /// without it (made before programs were data) is a Claude Code agent.
     #[serde(default)]
     pub program: AgentProgram,
+    /// How the agent is kept apart, for its whole life; a record without it
+    /// is a worktree agent's.
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// Its last delivery; `null` until it delivers, and for every agent that
+    /// is not a container one.
+    #[serde(default)]
+    pub delivery: Option<Delivery>,
+}
+
+/// The answer of an agent's last delivery (plan 2's Deliver).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Delivery {
+    pub commit: String,
+    pub branch: String,
+    /// No user information.
+    pub remote: String,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub at: DateTime<Utc>,
 }
 
 impl Agent {
@@ -454,6 +477,8 @@ mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: Isolation::Worktree,
+            delivery: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         assert!(json.contains("\"working\""));
@@ -484,7 +509,42 @@ mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: if branch.is_some() {
+                Isolation::Worktree
+            } else {
+                Isolation::Folder
+            },
+            delivery: None,
         }
+    }
+
+    #[test]
+    fn an_agent_from_before_isolation_reads_worktree_and_no_delivery() {
+        let sent = serde_json::to_value(agent(Some("agent/earth"))).unwrap();
+        assert_eq!(
+            (sent["isolation"].clone(), sent["delivery"].clone()),
+            (json!("worktree"), json!(null))
+        );
+        let mut old = sent.clone();
+        let members = old.as_object_mut().unwrap();
+        members.remove("isolation");
+        members.remove("delivery");
+        let back: Agent = serde_json::from_value(old).unwrap();
+        assert_eq!((back.isolation, back.delivery), (Isolation::Worktree, None));
+    }
+
+    #[test]
+    fn a_delivery_is_the_designs_json() {
+        let delivery = Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/mercury-1a2b3c4d".into(),
+            remote: "https://github.com/octo/alpha".into(),
+            at: "2026-12-03T10:00:00Z".parse().unwrap(),
+        };
+        let wire = json!({"commit": "0123456789abcdef0123456789abcdef01234567", "branch": "agent/mercury-1a2b3c4d",
+                          "remote": "https://github.com/octo/alpha", "at": "2026-12-03T10:00:00Z"});
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Delivery>(wire).unwrap(), delivery);
     }
 
     #[test]

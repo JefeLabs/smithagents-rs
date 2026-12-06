@@ -29,7 +29,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use smithagents_core::agent::{
     next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
-    Repo, Role, PLANETS,
+    Isolation, Repo, Role, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};

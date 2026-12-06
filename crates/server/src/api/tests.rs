@@ -73,10 +73,10 @@ fn a_feedback_error_that_wraps_an_intent_error_is_logged_as_that_error_is() {
     assert!(log.lines("a1-model-named").is_empty());
 }
 
-#[test]
-fn every_intent_error_maps_to_a_fixed_status_and_code() {
+/// Every intent error with the status and code it maps to.
+fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
     use StatusCode as S;
-    let cases = [
+    vec![
         (IntentError::NotFound, S::NOT_FOUND, "intent_not_found"),
         (IntentError::RepoNotFound, S::NOT_FOUND, "repo_not_found"),
         (IntentError::AgentNotFound, S::NOT_FOUND, "agent_not_found"),
@@ -173,7 +173,12 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
             "store_error",
         ),
         (IntentError::Panicked, S::INTERNAL_SERVER_ERROR, "internal"),
-    ];
+    ]
+}
+
+#[test]
+fn every_intent_error_maps_to_a_fixed_status_and_code() {
+    let cases = intent_error_cases();
     let covered: std::collections::BTreeSet<&str> =
         cases.iter().map(|(e, ..)| variant(e)).collect();
     assert_eq!(covered, VARIANTS.into_iter().collect());
@@ -503,6 +508,8 @@ fn updated(agent: AgentId, state: AgentState) -> Event {
         closed_at: None,
         intent_id: None,
         program: smithagents_core::agent::AgentProgram::ClaudeCode,
+        isolation: smithagents_core::agent::Isolation::Worktree,
+        delivery: None,
     };
     Event {
         seq: 1,

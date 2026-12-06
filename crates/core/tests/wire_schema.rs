@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
-use smithagents_core::agent::{Agent, ChatMessage};
+use smithagents_core::agent::{Agent, ChatMessage, Isolation};
 use smithagents_core::daemon::{DaemonVersion, ErrorBody, Health};
 use smithagents_core::event::Event;
 
@@ -32,6 +32,27 @@ fn golden_wire_fixtures_deserialize_into_core_types() {
 
     let agents: Vec<Agent> = serde_json::from_value(doc["agents"].clone()).unwrap();
     assert_eq!(agents.len(), 8);
+    let containers: Vec<&Agent> = agents
+        .iter()
+        .filter(|a| a.isolation == Isolation::Container)
+        .collect();
+    assert_eq!(containers.len(), 1);
+    assert!(agents
+        .iter()
+        .filter(|a| a.isolation != Isolation::Container)
+        .all(|a| a.isolation == Isolation::Worktree));
+    let delivery = containers[0].delivery.as_ref().unwrap();
+    assert!(delivery.commit.len() == 40 && delivery.commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(agents
+        .iter()
+        .filter(|a| a.isolation != Isolation::Container)
+        .all(|a| a.delivery.is_none()));
+    for agent in doc["agents"].as_array().unwrap() {
+        assert!(
+            agent.get("isolation").is_some() && agent.get("delivery").is_some(),
+            "{agent}"
+        );
+    }
 
     let messages: Vec<ChatMessage> = serde_json::from_value(doc["messages"].clone()).unwrap();
     assert_eq!(messages.len(), 3);

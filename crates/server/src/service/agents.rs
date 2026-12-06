@@ -121,6 +121,12 @@ impl AgentService {
                         (worktree_path, Some(branch), Some(base))
                     }
                 };
+                // Where plan 2 puts its choice of isolation.
+                let isolation = if branch.is_some() {
+                    Isolation::Worktree
+                } else {
+                    Isolation::Folder
+                };
                 let agent = Agent {
                     id,
                     name,
@@ -134,6 +140,8 @@ impl AgentService {
                     closed_at: None,
                     intent_id: opts.intent_id,
                     program: opts.program,
+                    isolation,
+                    delivery: None,
                 };
                 let inserted = store
                     .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())

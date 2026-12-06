@@ -15,7 +15,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, Repo, SourceControl,
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl,
 };
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
@@ -1447,6 +1447,8 @@ async fn agents_left_running_by_a_previous_daemon_start_dead() {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
     };
     {
         let store = Store::open(&paths.db_path()).await.unwrap();

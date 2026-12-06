@@ -40,6 +40,13 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
             .map(parse_id)
             .transpose()?,
         program: enum_from_str(r.try_get("program")?)?,
+        isolation: enum_from_str(r.try_get("isolation")?)?,
+        delivery: r
+            .try_get::<Option<String>, _>("delivery_json")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(corrupt)?,
     })
 }
 
@@ -64,8 +71,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
              harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append, \
-             program) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             program, isolation, delivery_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id.to_string())
         .bind(&agent.name)
@@ -80,6 +87,15 @@ impl Store {
         .bind(agent.intent_id.map(|i| i.to_string()))
         .bind(system_prompt_append)
         .bind(enum_to_str(&agent.program)?)
+        .bind(enum_to_str(&agent.isolation)?)
+        .bind(
+            agent
+                .delivery
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(corrupt)?,
+        )
         .execute(self.state.writer())
         .await?;
         Ok(())
@@ -168,6 +184,20 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM agents WHERE repo_id = ? AND closed_at IS NULL)",
         )
         .bind(repo_id.to_string())
+        .fetch_one(self.state.reader())
+        .await?;
+        Ok(exists != 0)
+    }
+
+    /// Whether an open agent (`closed_at IS NULL`) is a container agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
+    pub async fn has_open_container_agent(&self) -> Result<bool, StoreError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE isolation = 'container' AND closed_at IS NULL)",
+        )
         .fetch_one(self.state.reader())
         .await?;
         Ok(exists != 0)
@@ -282,7 +312,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use smithagents_core::agent::{Agent, AgentState, Repo};
+    use smithagents_core::agent::{Agent, AgentState, Isolation, Repo};
     use smithagents_core::ids::AgentId;
 
     use super::super::tests::{agent, git, intent, repo, seeded, store_with_repo, version};
@@ -401,6 +431,7 @@ mod tests {
         let a = Agent {
             worktree_path: r.path.clone(),
             branch: None,
+            isolation: Isolation::Folder,
             ..agent(id, "Earth")
         };
         let agent_id = a.id;
