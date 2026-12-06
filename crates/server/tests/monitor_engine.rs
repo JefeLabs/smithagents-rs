@@ -9,6 +9,7 @@
 //! waits by sleeping: a test yields until what it waits for is stored, and
 //! it learns a minute has finished from what only that minute writes.
 
+mod common;
 #[path = "common/monitors.rs"]
 mod monitors_support;
 
@@ -29,6 +30,8 @@ use smithagents_server::events::EventBus;
 use smithagents_server::monitors::{MonitorService, Sources};
 use smithagents_server::plugins::WallClock;
 use smithagents_server::store::{AlertsQuery, MonitorRow, Phase, Store, StoredAlert};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +116,55 @@ async fn env_with(capacity: usize) -> Env {
     let store = Store::open_in_memory()
         .await
         .unwrap_or_else(|e| panic!("the store did not open: {e}"));
+    env_over(store, capacity)
+}
+
+/// What a test that breaks the store on purpose holds: a directory with the
+/// two database files, and a raw connection to each, opened (and used once)
+/// before the clock is paused.
+struct Raw {
+    _dir: tempfile::TempDir,
+    state: SqlitePool,
+    cache: SqlitePool,
+}
+
+async fn raw_pool(path: &std::path::Path) -> SqlitePool {
+    let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(path))
+        .await
+        .unwrap_or_else(|e| panic!("a raw connection did not open: {e}"));
+    sqlx::query("SELECT 1")
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("a raw connection did not answer: {e}"));
+    pool
+}
+
+/// An environment over a store in files, and the raw connections to them.
+async fn env_in_files() -> (Env, Raw) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no directory: {e}"));
+    let db = dir.path().join("s.db");
+    let store = Store::open(&db)
+        .await
+        .unwrap_or_else(|e| panic!("the store did not open: {e}"));
+    let raw = Raw {
+        state: raw_pool(&db).await,
+        cache: raw_pool(&Store::cache_db_path(&db)).await,
+        _dir: dir,
+    };
+    (env_over(store, 4096), raw)
+}
+
+/// Runs `sql` on `pool`.
+async fn run_sql(pool: &SqlitePool, sql: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+}
+
+/// An environment over `store`, which the caller opened before this pauses
+/// the clock.
+fn env_over(store: Store, capacity: usize) -> Env {
     tokio::time::pause();
     let frozen = freeze();
     let bus = EventBus::new(capacity);
@@ -263,7 +315,11 @@ impl Env {
     }
 
     /// Yields until the monitor's row was saved at the clock's now: the
-    /// minute's purge renews it, and runs after every other step.
+    /// minute's purge renews every known monitor's `seen_at`, and runs after
+    /// every other step. The purge runs only when an hour has passed since
+    /// the last one, so a test that waits twice must advance the clock by
+    /// at least an hour (`HOUR`) between the two waits; for a wait that
+    /// needs no such gap, wait on what the minute saves for the monitor.
     async fn until_the_minute_ends(&self, id: &str) {
         let now = self.now();
         until("the minute ends", || async move {
@@ -303,6 +359,14 @@ impl Env {
             .unwrap_or_else(|e| panic!("the alerts were not read: {e}"));
         assert_eq!(live.len(), 1, "one live alert was expected");
         live.remove(0)
+    }
+
+    async fn live_count(&self, monitor: &str) -> usize {
+        self.store
+            .live_alerts(monitor)
+            .await
+            .unwrap_or_else(|e| panic!("the alerts were not read: {e}"))
+            .len()
     }
 
     /// Stores a recovered alert of `monitor`, recovered at `at`.
@@ -764,4 +828,127 @@ async fn a_stopped_engine_ends_its_task() {
         .await
         .unwrap_or_else(|e| panic!("the monitor was not unmuted: {e}"));
     assert!(env.alerts(None).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_monitor_that_keeps_failing_is_logged_once() {
+    let logs = common::logs::logs();
+    let (env, raw) = env_in_files().await;
+    let env = &env;
+    let made = env
+        .create(spec(
+            "issue",
+            json!({ "updated_at": { "older_than": "5d" } }),
+        ))
+        .await;
+    let id = made.id.as_str();
+    // The records can no longer be read: each evaluation of it fails.
+    run_sql(&raw.cache, "DROP TABLE resource_item_values").await;
+    run_sql(&raw.cache, "DROP TABLE resource_items").await;
+    let _engine = env.service.start(env.token.clone());
+    until("the first failure is logged", || async move {
+        !logs
+            .lines_with(&[id, "the store could not be read"])
+            .is_empty()
+    })
+    .await;
+
+    // Two minutes that evaluate it again, and fail again.
+    for _ in 0..2 {
+        env.advance(HOUR).await;
+        env.until_the_minute_ends(id).await;
+    }
+    assert_eq!(
+        logs.lines_with(&[id, "the store could not be read"]).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_mute_that_cannot_be_cleared_does_not_hold_back_the_others() {
+    let (env, raw) = env_in_files().await;
+    let env = &env;
+    let first = env.create(spec("issue", open())).await;
+    let second = env.create(spec("issue", open())).await;
+    let mut ids = [first.id, second.id];
+    ids.sort();
+    let [blocked, free] = ids;
+    let until_when = env.now() + TimeDelta::minutes(10);
+    for id in [&blocked, &free] {
+        env.service
+            .mute(id, Some(until_when))
+            .await
+            .unwrap_or_else(|e| panic!("the monitor was not muted: {e}"));
+    }
+    // The list's order puts the blocked monitor first.
+    run_sql(
+        &raw.state,
+        &format!(
+            "CREATE TRIGGER blocked BEFORE UPDATE ON monitor_state \
+             WHEN NEW.monitor_id = '{blocked}' BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+        ),
+    )
+    .await;
+    let _engine = env.service.start(env.token.clone());
+    env.drain();
+
+    env.advance(Duration::from_secs(11 * 60)).await;
+    let free_id = free.as_str();
+    until("the other monitor's update is published", || async move {
+        env.pull();
+        env.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|kind| matches!(kind, EventKind::MonitorUpdated(m) if m.id == free_id))
+    })
+    .await;
+    assert!(!env.row(&free).await.muted);
+    assert!(env.row(&blocked).await.muted);
+}
+
+#[tokio::test]
+async fn a_reminder_that_cannot_be_saved_does_not_hold_back_the_others() {
+    let (env, raw) = env_in_files().await;
+    let env = &env;
+    env.put("issue", vec![issue("a1"), issue("a2")]).await;
+    let made = env
+        .create(NewMonitor {
+            renotify_secs: Some(3_600),
+            ..spec("issue", open())
+        })
+        .await;
+    let open_alerts = env
+        .store
+        .open_alerts()
+        .await
+        .unwrap_or_else(|e| panic!("the alerts were not read: {e}"));
+    assert_eq!(open_alerts.len(), 2);
+    let blocked = open_alerts[0].alert.id;
+    let free = open_alerts[1].alert.id;
+    let before = open_alerts[0].alert.notified_at;
+    // The order of the open alerts puts the blocked one first.
+    run_sql(
+        &raw.state,
+        &format!(
+            "CREATE TRIGGER blocked BEFORE UPDATE ON alerts \
+             WHEN NEW.id = '{blocked}' BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+        ),
+    )
+    .await;
+    let _engine = env.service.start(env.token.clone());
+
+    env.advance(HOUR).await;
+    let due = env.now();
+    until("the other alert is announced again", || async move {
+        let stored = env.store.alert(free).await;
+        stored.is_ok_and(|s| s.is_some_and(|s| s.alert.notified_at == Some(due)))
+    })
+    .await;
+    let kept = env.store.alert(blocked).await;
+    assert_eq!(
+        kept.ok().flatten().map(|s| s.alert.notified_at),
+        Some(before)
+    );
+    assert_eq!(env.live_count(&made.id).await, 2);
 }

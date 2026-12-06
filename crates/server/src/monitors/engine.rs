@@ -132,6 +132,10 @@ fn wake_of(event: Event) -> Wake {
 }
 
 /// Waits for the next thing to do; a stop wins over everything else.
+///
+/// There is no arm for a call's change (no `Notify`): every call evaluates
+/// its own monitor before it answers, and the dirty set is made here from
+/// the bus alone, so such an arm would have nothing to do.
 async fn next_wake(
     cancel: &CancellationToken,
     live: &mut Receiver<Event>,

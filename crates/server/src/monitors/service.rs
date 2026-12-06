@@ -116,6 +116,9 @@ pub struct MonitorService {
     watching: Arc<AtomicUsize>,
     /// The wall time of the last purge of history; none before the first.
     last_purge: Arc<Mutex<Option<DateTime<Utc>>>>,
+    /// The monitors whose last evaluation by a pass failed, by id, so a
+    /// failure is logged once.
+    failing: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl MonitorService {
@@ -139,6 +142,7 @@ impl MonitorService {
             lock: Arc::new(Mutex::new(())),
             watching: Arc::new(AtomicUsize::new(0)),
             last_purge: Arc::new(Mutex::new(None)),
+            failing: Arc::default(),
         }
     }
 
@@ -475,48 +479,125 @@ impl MonitorService {
     /// One evaluation with the lock held; its update is published when
     /// something changed. A failure is logged by the monitor's id with a
     /// fixed reason, and the caller goes on.
+    ///
+    /// A monitor that keeps failing is logged once when it starts failing
+    /// and once when it can be evaluated again, not on every pass.
     async fn evaluate_logged(&self, id: &str) {
         match self.evaluate_in(id).await {
-            Ok(ran) if ran.changed => self.publish(EventKind::MonitorUpdated(ran.monitor)),
-            Ok(_) | Err(MonitorError::NotFound) => {}
-            Err(_) => tracing::warn!(monitor = %id, "the store could not be read"),
+            Ok(ran) => {
+                self.no_longer_failing(id);
+                if ran.changed {
+                    self.publish(EventKind::MonitorUpdated(ran.monitor));
+                }
+            }
+            Err(MonitorError::NotFound) => self.no_longer_failing(id),
+            Err(_) => {
+                if self.failing_set().insert(id.to_owned()) {
+                    tracing::warn!(monitor = %id, "the store could not be read");
+                }
+            }
+        }
+    }
+
+    /// The ids of the monitors whose last evaluation failed.
+    fn failing_set(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn no_longer_failing(&self, id: &str) {
+        if self.failing_set().remove(id) {
+            tracing::info!(monitor = %id, "the monitor can be evaluated again");
         }
     }
 
     /// Clears every mute whose time has passed, a monitor's and an alert's
-    /// own, and publishes `monitor_updated` for each monitor it touched.
+    /// own, and publishes `monitor_updated` for each monitor it touched. A
+    /// failure for one monitor does not drop the others' events: the first
+    /// is kept, the rest go on, and it is answered at the end.
     async fn end_mutes(&self, loaded: &Loaded, now: DateTime<Utc>) -> Result<(), MonitorError> {
-        let mut touched: Vec<String> = Vec::new();
-        for (id, row) in &loaded.rows {
-            if row.muted && row.muted_until.is_some_and(|end| end <= now) {
-                let mut row = row.clone();
-                row.muted = false;
-                row.muted_until = None;
-                self.store.save_monitor_row(&row).await?;
-                touched.push(id.clone());
-            }
-        }
-        for mut stored in self.store.open_alerts().await? {
-            let alert = &mut stored.alert;
-            if alert.muted && alert.muted_until.is_some_and(|end| end <= now) {
-                alert.muted = false;
-                alert.muted_until = None;
-                self.store.save_alert(&stored).await?;
-                touched.push(stored.alert.monitor_id.clone());
-            }
-        }
+        let mut failed: Option<MonitorError> = None;
+        let mut touched = self.end_monitor_mutes(loaded, now, &mut failed).await;
+        touched.extend(self.end_alert_mutes(now, &mut failed).await);
         touched.sort();
         touched.dedup();
+        if touched.is_empty() {
+            return failed.map_or(Ok(()), Err);
+        }
+        let after = match self.read().await {
+            Ok(after) => after,
+            Err(e) => return Err(failed.unwrap_or(e)),
+        };
         for id in touched {
-            let after = self.read().await?;
             match self.view(&after, &id, now).await {
                 Ok(monitor) => self.publish(EventKind::MonitorUpdated(monitor)),
                 // A monitor no one declares any more.
                 Err(MonitorError::NotFound) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Clears the monitors' own ended mutes, in the list's order; the ids it
+    /// changed.
+    async fn end_monitor_mutes(
+        &self,
+        loaded: &Loaded,
+        now: DateTime<Utc>,
+        failed: &mut Option<MonitorError>,
+    ) -> Vec<String> {
+        let mut touched = Vec::new();
+        for base in loaded.bases() {
+            let Some(row) = loaded.rows.get(&base.id) else {
+                continue;
+            };
+            if row.muted && row.muted_until.is_some_and(|end| end <= now) {
+                let mut row = row.clone();
+                row.muted = false;
+                row.muted_until = None;
+                match self.store.save_monitor_row(&row).await {
+                    Ok(()) => touched.push(base.id),
+                    Err(e) => {
+                        failed.get_or_insert(e.into());
+                    }
+                }
+            }
+        }
+        touched
+    }
+
+    /// Clears the open alerts' own ended mutes; the ids of their monitors.
+    async fn end_alert_mutes(
+        &self,
+        now: DateTime<Utc>,
+        failed: &mut Option<MonitorError>,
+    ) -> Vec<String> {
+        let alerts = match self.store.open_alerts().await {
+            Ok(alerts) => alerts,
+            Err(e) => {
+                failed.get_or_insert(e.into());
+                return Vec::new();
+            }
+        };
+        let mut touched = Vec::new();
+        for mut stored in alerts {
+            let alert = &mut stored.alert;
+            if alert.muted && alert.muted_until.is_some_and(|end| end <= now) {
+                alert.muted = false;
+                alert.muted_until = None;
+                match self.store.save_alert(&stored).await {
+                    Ok(()) => touched.push(stored.alert.monitor_id.clone()),
+                    Err(e) => {
+                        failed.get_or_insert(e.into());
+                    }
+                }
+            }
+        }
+        touched
     }
 
     /// Re-reads `stale` of each enabled monitor, and evaluates the ones
@@ -546,6 +627,9 @@ impl MonitorService {
             .filter(|m| m.renotify_secs.is_some())
             .map(|m| (m.id.clone(), m))
             .collect();
+        // A reminder that fails does not stop the later ones: the first
+        // failure is kept and answered at the end.
+        let mut failed: Option<MonitorError> = None;
         for stored in self.store.open_alerts().await? {
             let Some(monitor) = watching.get(&stored.alert.monitor_id) else {
                 continue;
@@ -557,10 +641,12 @@ impl MonitorService {
             let last = stored.alert.notified_at.unwrap_or(stored.alert.opened_at);
             if every.is_some_and(|every| now.signed_duration_since(last) >= every) {
                 let mute = Mute::of_row(loaded.rows.get(&monitor.id), now);
-                self.raise(&stored.alert, mute, now).await?;
+                if let Err(e) = self.raise(&stored.alert, mute, now).await {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// The history's purge: the first minute after the service starts, then
