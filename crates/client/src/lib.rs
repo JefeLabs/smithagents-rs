@@ -10,8 +10,9 @@ mod error;
 pub mod remote;
 
 pub use api::{
-    Client, EventStream, FeedbackFile, Health, PluginItemsParams, ICON_TIMEOUT, MAX_ANSWER_BYTES,
-    MAX_MESSAGE_PAGES, MESSAGE_PAGE, MUTATION_TIMEOUT, READ_TIMEOUT,
+    AlertFilter, AlertStates, Client, EventStream, FeedbackFile, Health, PluginItemsParams,
+    ShapeQuery, ICON_TIMEOUT, MAX_ANSWER_BYTES, MAX_MESSAGE_PAGES, MESSAGE_PAGE, MUTATION_TIMEOUT,
+    READ_TIMEOUT,
 };
 pub use ensure::{ensure_daemon, ensure_daemon_with, EnsureError, SpawnOptions, UNKNOWN_VERSION};
 pub use error::{ClientError, EventStreamError};

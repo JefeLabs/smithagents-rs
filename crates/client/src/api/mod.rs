@@ -10,6 +10,7 @@ pub mod agents;
 pub mod events;
 pub mod feedback;
 pub mod intents;
+pub mod monitors;
 pub mod plugins;
 pub mod programs;
 pub mod secrets;
@@ -30,6 +31,7 @@ use crate::error::{from_reqwest, ClientError};
 pub use api_types::{Health, PluginItemsParams};
 pub use events::EventStream;
 pub use feedback::FeedbackFile;
+pub use monitors::{AlertFilter, AlertStates, ShapeQuery};
 
 mod api_types {
     pub use smithagents_core::daemon::Health;
