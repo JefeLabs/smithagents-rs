@@ -2,7 +2,8 @@
 //! runtime ([`lookup`]), what a check of it finds ([`check`]), and when the
 //! daemon checks it ([`ContainerEngine`]).
 //!
-//! Nothing here runs at the daemon's start. The lookup runs nothing; a check
+//! No check runs at the daemon's start: only the sweep of what a crash left
+//! (and only when the engine is wanted). The lookup runs nothing; a check
 //! runs the engine with its own list of variables only, for at most its time,
 //! in a process group of its own. No log line and no `Debug` of this module
 //! holds a path, the file's name beyond `docker`, or anything the engine
@@ -22,4 +23,6 @@ mod service;
 /// runs, as it does [`crate::plugins::NO_PROGRAM_LOOKUP`].
 pub const NO_ENGINE_LOOKUP: &str = "SMITHAGENTS_NO_ENGINE_LOOKUP";
 
-pub use service::{ContainerEngine, ReadyEngine};
+pub use service::{
+    sweep_after_read, sweep_at_start, ContainerEngine, ReadyEngine, SweepFailed, SweepGate, Swept,
+};

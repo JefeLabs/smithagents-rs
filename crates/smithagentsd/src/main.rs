@@ -24,7 +24,7 @@ use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN
 use smithagents_plugin_host::{CommandFinder, CommandOverride, MiseInstaller, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::engine::lookup::{engine_dirs, EngineLookup, DOCKER, DOCKER_BIN_FLAG};
-use smithagents_server::engine::{ContainerEngine, NO_ENGINE_LOOKUP};
+use smithagents_server::engine::{sweep_at_start, ContainerEngine, NO_ENGINE_LOOKUP};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
@@ -377,6 +377,16 @@ async fn run(
         .with_engine(engine.clone())
         .with_holds(store.clone(), Arc::new(SystemClock))
         .await?;
+    // After `mark_stale_running_agents_dead`: a crash's agents are open
+    // `Dead` rows by now. Every container path waits behind the gate until
+    // the sweep is done; it runs only when the engine is wanted.
+    let sweep_gate = engine.begin_sweep();
+    tasks.spawn(sweep_at_start(
+        engine.clone(),
+        store.clone(),
+        paths.home.clone(),
+        sweep_gate,
+    ));
     let held_programs = program_service.clone();
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
     let (sign_ins, sign_in_handle) = start_sign_ins(

@@ -13,13 +13,14 @@ use smithagents_server::engine::check::{
     check_engine, image_missing, BUILT_IMAGE, GUARDED, NOT_INSTALLED, NOT_RUNNING,
 };
 use smithagents_server::engine::container::{
-    one_shot_args, volume_ls_args, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
+    home_label, one_shot_args, volume_ls_args, ContainerNames, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::guard::ContainerGuard;
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
-use smithagents_server::engine::ContainerEngine;
-use smithagents_server::store::Store;
+use smithagents_server::engine::{sweep_after_read, sweep_at_start, ContainerEngine, Swept};
+use smithagents_server::store::{ContainerAgentIds, Store, StoreError};
 use smithagents_test_support::FakeDocker;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -975,4 +976,207 @@ async fn a_guard_that_ends_after_a_newer_one_armed_leaves_the_newer_entry() {
     // Its own end takes it out.
     second.disarm();
     assert!(in_flight.names().is_empty());
+}
+
+/// A container of the copy named `name`, labelled with `home_label`, left
+/// running (its command sleeps); waits until the copy has made it. The
+/// child is the `run` command, which the removal of the container ends.
+async fn plant(fake: &FakeDocker, name: &str, home_label: &str) -> std::process::Child {
+    let child = std::process::Command::new(fake.file())
+        .args(["run", "--name", name, "--label"])
+        .arg(format!("smithagents.home={home_label}"))
+        .args(["smithagents-agent:1", "sleep", "600"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("could not start the copy: {e}"));
+    wait_for_file(&fake.dir().join(format!("containers/{name}/pid"))).await;
+    child
+}
+
+/// A volume `name` of the copy, labelled with `home_label`.
+fn volume(fake: &FakeDocker, name: &str, home_label: &str) {
+    let made = fake.docker(&[
+        "volume",
+        "create",
+        "--label",
+        &format!("smithagents.home={home_label}"),
+        name,
+    ]);
+    assert!(made.status.success(), "could not make the volume {name}");
+}
+
+fn ids(open: &[AgentId], closed: &[AgentId]) -> ContainerAgentIds {
+    ContainerAgentIds {
+        open: open.to_vec(),
+        closed: closed.to_vec(),
+    }
+}
+
+/// The names the copy lists as volumes, in a set.
+fn volumes_left(fake: &FakeDocker) -> BTreeSet<String> {
+    let listed = fake.docker(&["volume", "ls", "-q"]);
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_sweep_removes_a_closed_agent_s_volumes_and_keeps_every_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let h = home_label(&home);
+    // a is open (its row may be Dead), b is closed, c has no row at all.
+    let (a, b, c) = (AgentId::new(), AgentId::new(), AgentId::new());
+    let (na, nb, nc) = (
+        ContainerNames::of(a),
+        ContainerNames::of(b),
+        ContainerNames::of(c),
+    );
+    for v in [&na.work, &na.home, &nb.work, &nb.home, &nc.work, &nc.home] {
+        volume(&fake, v, &h);
+    }
+    volume(&fake, "other-volume", &h);
+    volume(&fake, "sa-ffffffffffff-work", "another-home");
+    let mut leftovers = [
+        plant(&fake, &na.turn, &h).await,
+        plant(&fake, &nb.push, &h).await,
+    ];
+    let mut elsewhere = plant(&fake, "sa-eeeeeeeeeeee", "another-home").await;
+    let swept = engine.sweep(&home, &ids(&[a], &[b])).await.unwrap();
+    assert_eq!(
+        swept,
+        Swept {
+            containers: 2,
+            volumes: 2,
+            kept: 2
+        }
+    );
+    let kept: BTreeSet<String> = [
+        na.home.clone(),
+        na.work.clone(),
+        nc.home.clone(),
+        nc.work.clone(),
+        "other-volume".into(),
+        "sa-ffffffffffff-work".into(),
+    ]
+    .into();
+    assert_eq!(
+        volumes_left(&fake),
+        kept,
+        "a volume of no row is a person's work the daemon cannot place: kept (decision 151)"
+    );
+    for name in [&na.turn, &nb.push] {
+        assert!(!fake.dir().join(format!("containers/{name}")).exists());
+    }
+    assert!(
+        fake.dir().join("containers/sa-eeeeeeeeeeee").exists(),
+        "another home's container is not this daemon's"
+    );
+    for child in &mut leftovers {
+        child.wait().unwrap();
+    }
+    // Ends its group: no sleep is left.
+    fake.docker(&["rm", "-f", "sa-eeeeeeeeeeee"]);
+    elsewhere.wait().unwrap();
+}
+
+#[tokio::test]
+async fn the_sweep_removes_nothing_when_the_agents_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let h = home_label(&home);
+    let open = ContainerNames::of(AgentId::new());
+    volume(&fake, &open.work, &h);
+    let mut leftover = plant(&fake, &open.turn, &h).await;
+    let before = fake.calls().len();
+    assert_eq!(
+        sweep_after_read(
+            &engine,
+            &home,
+            Err(StoreError::Conflict("unreadable".into()))
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        fake.calls().len(),
+        before,
+        "nothing ran: no ps, no rm, no volume rm"
+    );
+    assert!(fake.dir().join(format!("volumes/{}", open.work)).is_dir());
+    fake.docker(&["rm", "-f", &open.turn]);
+    leftover.wait().unwrap();
+}
+
+#[tokio::test]
+async fn container_paths_wait_for_the_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    // No sweep begun: at once.
+    engine.after_sweep().await;
+    let gate = engine.begin_sweep();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), engine.after_sweep())
+            .await
+            .is_err(),
+        "it waits while the gate is held"
+    );
+    drop(gate);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), engine.after_sweep())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn the_start_s_sweep_runs_only_when_the_engine_is_wanted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    // Nothing wants the engine: nothing runs.
+    let (store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
+    let gate = engine.begin_sweep();
+    assert_eq!(
+        sweep_at_start(engine.clone(), store, home.clone(), gate).await,
+        None
+    );
+    assert!(fake.calls().is_empty());
+    // A container default: it sweeps, and checks nothing.
+    let (store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let gate = engine.begin_sweep();
+    assert_eq!(
+        sweep_at_start(engine.clone(), store, home.clone(), gate).await,
+        Some(Swept {
+            containers: 0,
+            volumes: 0,
+            kept: 0
+        })
+    );
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| c.args[0] == "ps" || c.args[0] == "volume"),
+        "no check at start: {:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        engine.status().state,
+        EngineState::Unknown,
+        "the sweep keeps no status"
+    );
 }

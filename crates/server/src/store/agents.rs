@@ -53,6 +53,14 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
     })
 }
 
+/// The container agents' ids (`isolation = 'container'`): open
+/// (`closed_at IS NULL`, any state, `Dead` included) and closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerAgentIds {
+    pub open: Vec<AgentId>,
+    pub closed: Vec<AgentId>,
+}
+
 impl Store {
     /// The programs in use: the default program, those of the open agents and
     /// those of the intents not yet resolved (an intent with no program is the
@@ -231,6 +239,30 @@ impl Store {
         .fetch_one(self.state.reader())
         .await?;
         Ok(exists != 0)
+    }
+
+    /// The container agents' ids: the open ones (any state, `Dead`
+    /// included) and the closed ones. One query on the reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn container_agent_ids(&self) -> Result<ContainerAgentIds, StoreError> {
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT id, closed_at IS NOT NULL FROM agents WHERE isolation = 'container'",
+        )
+        .fetch_all(self.state.reader())
+        .await?;
+        let mut ids = ContainerAgentIds::default();
+        for (id, closed) in rows {
+            let id = parse_id(&id)?;
+            if closed {
+                ids.closed.push(id);
+            } else {
+                ids.open.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// # Errors
@@ -506,5 +538,35 @@ mod tests {
 
         store.close_agent(a1.id, Utc::now()).await.unwrap();
         assert!(!store.has_open_agent_in_repo(r1.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn container_agent_ids_are_read_open_and_closed() {
+        let (store, r) = store_with_repo().await;
+        let container = |name: &str| Agent {
+            isolation: Isolation::Container,
+            ..agent(r.id, name)
+        };
+        assert_eq!(
+            store.container_agent_ids().await.unwrap(),
+            ContainerAgentIds::default()
+        );
+        let (open, closed, dead) = (container("Mercury"), container("Venus"), container("Earth"));
+        let worktree = agent(r.id, "Mars");
+        for a in [&open, &closed, &dead, &worktree] {
+            store.insert_agent(a).await.unwrap();
+        }
+        store.close_agent(closed.id, Utc::now()).await.unwrap();
+        store
+            .update_agent_state(dead.id, AgentState::Dead)
+            .await
+            .unwrap();
+        let ids = store.container_agent_ids().await.unwrap();
+        let mut found = ids.open.clone();
+        found.sort_by_key(ToString::to_string);
+        let mut want = vec![open.id, dead.id];
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(found, want, "an open one in any state, Dead included");
+        assert_eq!(ids.closed, [closed.id]);
     }
 }

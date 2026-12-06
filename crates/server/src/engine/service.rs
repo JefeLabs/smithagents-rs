@@ -1,9 +1,10 @@
 //! The container engine of this daemon: the answer of its last check, kept,
 //! and whether anything wants it. `docker` is run from `check` (only when
 //! wanted) and from `ready` (plan 2's first container agent), never from a
-//! read of the status and never at the daemon's start.
+//! read of the status. At the daemon's start it runs no check: only the
+//! sweep (`ps`, `volume ls` and what they find), and only when wanted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,15 +12,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use smithagents_core::agent::Isolation;
+use smithagents_core::ids::AgentId;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageStatus};
 
-use super::call::{call, CallFailed, Called, REMOVE_TIMEOUT};
-use super::check::{check_engine, EngineAnswer, BUILT_IMAGE, CHECK_TIMEOUT};
-use super::container::{rm_args, InFlight};
+use super::call::{call, CallFailed, Called, CALL_TIMEOUT, REMOVE_TIMEOUT};
+use super::check::{check_engine, EngineAnswer, BUILT_IMAGE, CHECK_TIMEOUT, OUTPUT_MAX};
+use super::container::{
+    home_label, id12_of, ps_args, rm_args, volume_ls_args, volume_rm_args, ContainerNames, InFlight,
+};
 use super::guard::ContainerGuard;
-use super::lookup::EngineLookup;
+use super::lookup::{EngineFile, EngineLookup};
 use crate::programs::{REFUSES_FOR, USABLE_FOR};
-use crate::store::Store;
+use crate::store::{ContainerAgentIds, Store, StoreError};
 
 /// The container engine of this daemon: the answer of its last check, kept,
 /// and whether anything wants it (an open container agent, or `container`
@@ -41,6 +45,8 @@ struct Inner {
     checking: tokio::sync::Mutex<()>,
     /// The containers this daemon has running, for the guard and the stop.
     in_flight: InFlight,
+    /// True while the start's sweep holds its gate.
+    sweeping: tokio::sync::watch::Sender<bool>,
 }
 
 /// The engine, ready: what plan 2 runs. `Debug` prints no path.
@@ -88,6 +94,7 @@ impl ContainerEngine {
                 last_state: Mutex::new(None),
                 checking: tokio::sync::Mutex::new(()),
                 in_flight: InFlight::default(),
+                sweeping: tokio::sync::watch::channel(false).0,
             }),
         }
     }
@@ -152,6 +159,68 @@ impl ContainerEngine {
             }
         }
         entries.len()
+    }
+
+    /// Holds every container path back until the returned gate is dropped
+    /// (the daemon's start sweep). Every container path waits in
+    /// [`Self::after_sweep`].
+    pub fn begin_sweep(&self) -> SweepGate {
+        self.inner.sweeping.send_replace(true);
+        SweepGate(self.inner.sweeping.clone())
+    }
+
+    /// Answers at once when no sweep is held, else when the gate is dropped.
+    pub async fn after_sweep(&self) {
+        let mut gate = self.inner.sweeping.subscribe();
+        // The sender is `inner`'s own, which `self` keeps alive: the wait
+        // cannot fail, and an error would end it all the same.
+        let _ = gate.wait_for(|held| !*held).await;
+    }
+
+    /// Removes every container labelled `smithagents.home=<home_label(home)>`
+    /// (they keep nothing), and the volumes so labelled whose `id12_of` is a
+    /// closed agent's and no open agent's (decision 151). A volume of the
+    /// scheme whose `<id12>` is no row's is kept and counted in `kept`, never
+    /// removed by the daemon; a name not of the scheme is left alone and not
+    /// counted. Both listings are read before anything is removed. No check
+    /// runs and no status is kept (plan 1's ruling (c)): the file is the
+    /// lookup's, and the engine's status stays as it was.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when the lookup gives no file (none found, the guard, a
+    /// flag's file not usable); `Call` when a listing cannot run, fails or
+    /// times out (nothing is removed then).
+    pub async fn sweep(
+        &self,
+        home: &Path,
+        agents: &ContainerAgentIds,
+    ) -> Result<Swept, SweepFailed> {
+        let EngineFile::Found { path: file, .. } = self.inner.lookup.file() else {
+            return Err(SweepFailed::Unavailable);
+        };
+        let label = home_label(home);
+        let snapshot: Vec<_> = std::env::vars_os().collect();
+        let ask = |args: Vec<String>| {
+            let (file, snapshot) = (&file, &snapshot);
+            async move { call(file, home, &args, &[], CALL_TIMEOUT, snapshot).await }
+        };
+        let containers = listing(ask(ps_args(&label)).await)?;
+        let volumes = listing(ask(volume_ls_args(&label)).await)?;
+        let (doomed, kept) = volumes_to_remove(&volumes, agents);
+        let mut swept = Swept {
+            kept,
+            ..Swept::default()
+        };
+        if !containers.is_empty() {
+            let names: Vec<&str> = containers.iter().map(String::as_str).collect();
+            swept.containers = removed(ask(rm_args(&names)).await, names.len());
+        }
+        if !doomed.is_empty() {
+            let names: Vec<&str> = doomed.iter().map(String::as_str).collect();
+            swept.volumes = removed(ask(volume_rm_args(&names)).await, names.len());
+        }
+        Ok(swept)
     }
 
     /// Reads from the store whether the engine is wanted and keeps it for
@@ -290,6 +359,153 @@ impl ContainerEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+}
+
+/// Held by the daemon's start sweep: every container path waits in
+/// [`ContainerEngine::after_sweep`] until it is dropped.
+#[must_use]
+pub struct SweepGate(tokio::sync::watch::Sender<bool>);
+
+impl Drop for SweepGate {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+impl std::fmt::Debug for SweepGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepGate").finish()
+    }
+}
+
+/// What a sweep did, in counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Containers removed.
+    pub containers: usize,
+    /// Volumes removed.
+    pub volumes: usize,
+    /// Volumes of the scheme that no agent row names: kept.
+    pub kept: usize,
+}
+
+/// Why a sweep did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepFailed {
+    /// No engine file (none found, the guard, a flag's file not usable).
+    Unavailable,
+    /// A listing could not run, failed or timed out.
+    Call,
+}
+
+/// The daemon's start, holding `gate` until done: nothing when the engine is
+/// not wanted ([`ContainerEngine::settle`]); else the sweep of what the
+/// store's container agents say.
+pub async fn sweep_at_start(
+    engine: ContainerEngine,
+    store: Store,
+    home: PathBuf,
+    gate: SweepGate,
+) -> Option<Swept> {
+    let _gate = gate;
+    if !engine.settle().await {
+        return None;
+    }
+    sweep_after_read(&engine, &home, store.container_agent_ids().await).await
+}
+
+/// The sweep once the agents were read. An `Err` logs `the container sweep
+/// could not read the agents`, runs nothing and answers `None`; else the
+/// sweep, logged `container sweep finished`; one that did not run is logged
+/// `the container sweep did not run` and answers `None`. Nothing logged
+/// holds a name, a path or what the engine printed.
+pub async fn sweep_after_read(
+    engine: &ContainerEngine,
+    home: &Path,
+    agents: Result<ContainerAgentIds, StoreError>,
+) -> Option<Swept> {
+    let Ok(agents) = agents else {
+        // The error is not logged: it can hold text from the store.
+        tracing::warn!("the container sweep could not read the agents");
+        return None;
+    };
+    match engine.sweep(home, &agents).await {
+        Ok(swept) => {
+            tracing::info!(
+                containers = swept.containers,
+                volumes = swept.volumes,
+                kept = swept.kept,
+                "container sweep finished"
+            );
+            Some(swept)
+        }
+        Err(_) => {
+            tracing::warn!("the container sweep did not run");
+            None
+        }
+    }
+}
+
+/// The names a listing printed, one a line. A listing that did not run, or
+/// did not exit 0, is `Call`. A name that starts with `-` is skipped (the
+/// removal would read it as an option), and so is a last line of output cut
+/// at its cap (it may be half a name).
+fn listing(answer: Result<Called, CallFailed>) -> Result<Vec<String>, SweepFailed> {
+    let called = answer.map_err(|_| SweepFailed::Call)?;
+    if called.status != Some(0) {
+        return Err(SweepFailed::Call);
+    }
+    let mut lines: Vec<&str> = called.stdout.lines().collect();
+    if u64::try_from(called.stdout.len()).is_ok_and(|kept| kept >= OUTPUT_MAX) {
+        lines.pop();
+    }
+    Ok(lines
+        .into_iter()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('-'))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// How many of `asked` a removal reports it removed (it prints each name);
+/// none when it did not run.
+fn removed(answer: Result<Called, CallFailed>, asked: usize) -> usize {
+    answer.map_or(0, |called| {
+        called
+            .stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+            .min(asked)
+    })
+}
+
+/// The listed volumes of the scheme whose `<id12>` is a closed agent's and
+/// no open agent's, and how many of the scheme no agent row names (those are
+/// kept). A name not of the scheme is no part of either.
+fn volumes_to_remove(volumes: &[String], agents: &ContainerAgentIds) -> (Vec<String>, usize) {
+    let id12s = |ids: &[AgentId]| -> BTreeSet<String> {
+        ids.iter()
+            .filter_map(|id| id12_of(&ContainerNames::of(*id).turn).map(str::to_owned))
+            .collect()
+    };
+    let (open, closed) = (id12s(&agents.open), id12s(&agents.closed));
+    let mut doomed = Vec::new();
+    let mut kept = 0;
+    for volume in volumes {
+        let Some(id12) = id12_of(volume) else {
+            continue;
+        };
+        if open.contains(id12) {
+            continue;
+        }
+        if closed.contains(id12) {
+            doomed.push(volume.clone());
+        } else {
+            kept += 1;
+        }
+    }
+    (doomed, kept)
 }
 
 /// A ready answer as the engine it is, else the status as the refusal. A
