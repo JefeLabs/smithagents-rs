@@ -381,7 +381,7 @@ async fn a_check_never_signs_in_and_nothing_it_printed_leaves_the_daemon() {
     // row, at info.
     assert!(
         log.lines()
-            .any(|l| l.contains(CLAUDE) && l.contains("checked")),
+            .any(|l| l.contains(CLAUDE) && l.contains("end=checked")),
         "{log}"
     );
 

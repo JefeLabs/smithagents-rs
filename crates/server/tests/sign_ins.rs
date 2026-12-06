@@ -206,7 +206,7 @@ impl Fx {
         let status = records.join("status.json");
         fs::write(
             &status,
-            r#"{"authMethod":"claude.ai","email":"owner@example.com","orgName":"Example Org","subscriptionType":"max"}"#,
+            r#"{"authMethod":"claude.ai","email":"owner@example.com","organization":"Example Org","subscriptionType":"max"}"#,
         )
         .map_err(|e| e.to_string())?;
         let mut script = format!(
@@ -335,6 +335,9 @@ async fn the_overview_of_a_daemon_lists_claude_code_the_vault_and_github() {
         .and_then(|agents| agents.account.clone())
         .unwrap_or_else(|| panic!("no account"));
     assert_eq!(account.email.as_deref(), Some("owner@example.com"));
+    // The overview is the one answer that holds the account; the log test
+    // below relies on the check having read the organization.
+    assert_eq!(account.organization.as_deref(), Some("Example Org"));
     assert_eq!(fx.auth_log(), ["auth status --json"]);
 }
 
@@ -454,7 +457,13 @@ async fn a_check_is_logged_by_its_row_and_one_word_and_nothing_it_read() {
             "the check",
         );
     }
-    let said = logs().lines_with(&["provider:logtest-vault", "checked"]);
+    // Claude Code's check reads the account (`Example Org`) in this fixture,
+    // so its absence from the log below is about something read.
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let said = logs().lines_with(&["provider:logtest-vault", "end=checked"]);
     assert!(
         said.iter().any(|line| line.contains("INFO")),
         "a new end is said at info: {said:?}"

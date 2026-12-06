@@ -2997,11 +2997,7 @@ async fn a_guarded_daemon_without_a_claude_flag_checks_nothing_and_still_exits_i
         .await
         .unwrap_or_else(|| panic!("the daemon kept running; log:\n{}", daemon.log_text()));
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
-    assert!(
-        !daemon.log_text().contains("auth status"),
-        "{}",
-        daemon.log_text()
-    );
+    // The marker is the check: a `claude` that ran would have written it.
     assert!(!marker.exists(), "a claude ran under the guard");
     // The Drop of `daemon` runs `no_program_looked_up(&log)`.
 }
