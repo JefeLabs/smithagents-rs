@@ -79,6 +79,7 @@ struct Env {
     events: broadcast::Receiver<smithagents_core::event::Event>,
     now: Arc<Mutex<DateTime<Utc>>>,
     service: MonitorService,
+    again: Box<dyn Fn(Store) -> MonitorService>,
 }
 
 impl Env {
@@ -111,14 +112,24 @@ impl Env {
             .unwrap_or_else(|e| panic!("the bus did not subscribe: {e}"))
             .live;
         let sources: Arc<dyn Sources> = fake.clone();
-        let service = MonitorService::with_clock(store.clone(), bus, sources, clock);
+        let service =
+            MonitorService::with_clock(store.clone(), bus.clone(), sources.clone(), clock.clone());
         Env {
             _dir: dir,
             store,
             events,
             now,
             service,
+            again: Box::new(move |store| {
+                MonitorService::with_clock(store, bus.clone(), sources.clone(), clock.clone())
+            }),
         }
+    }
+
+    /// A second service over the same store, bus, plugin data and clock, as
+    /// a daemon that starts again has: its count of watched monitors is 0.
+    fn fresh_service(&self) -> MonitorService {
+        (self.again)(self.store.clone())
     }
 
     fn at(&self, text: &str) {
@@ -495,7 +506,7 @@ async fn a_muted_monitor_is_evaluated_and_shows_its_state_but_publishes_no_alert
 }
 
 #[tokio::test]
-async fn an_unmute_announces_nothing_and_an_alerts_own_mute_works_alone() {
+async fn an_unmute_announces_nothing() {
     let mut env = Env::with(false).await;
     let made = env.create(each_spec()).await;
     env.service
@@ -517,56 +528,126 @@ async fn an_unmute_announces_nothing_and_an_alerts_own_mute_works_alone() {
     let open = env.alerts(Some(AlertState::Open), None).await;
     assert_eq!(open.len(), 2);
     assert!(open.iter().all(|a| !a.muted && a.notified_at.is_none()));
+}
 
-    // Two more alerts, announced; one is muted by itself. Only the other's
-    // recovery is announced, and the two opened in silence recover in silence.
-    env.put(vec![issue("a3", "open"), issue("a4", "open")], &[])
+#[tokio::test]
+async fn an_alerts_own_mute_works_alone() {
+    let mut env = Env::with(false).await;
+    let made = env.create(each_spec()).await;
+    env.put(vec![issue("a1", "open"), issue("a2", "open")], &[])
         .await;
     env.evaluate(&made.id).await;
     assert_eq!(
         env.names(),
-        ["alert_raised", "alert_raised", "monitor_updated"]
+        [
+            "monitor_updated",
+            "alert_raised",
+            "alert_raised",
+            "monitor_updated"
+        ]
     );
-    let all = env.alerts(Some(AlertState::Open), None).await;
-    let of = |record: &str| {
-        all.iter()
-            .find(|a| a.record.as_ref().is_some_and(|r| r.id == record))
-            .unwrap_or_else(|| panic!("no alert of {record}"))
-            .clone()
-    };
-    let first = of("a3");
+    let open = env.alerts(Some(AlertState::Open), None).await;
+    assert!(open.iter().all(|a| a.notified_at.is_some()));
+
+    // One alert muted by itself: only the other's recovery is announced.
+    let mine = open[0].id;
     let alert = env
         .service
-        .mute_alert(first.id, None)
+        .mute_alert(mine, None)
         .await
         .unwrap_or_else(|e| panic!("the alert's mute failed: {e}"));
     assert!(alert.muted);
     assert_eq!(env.names(), ["monitor_updated"]);
-    env.put(
-        vec![
-            issue("a1", "closed"),
-            issue("a2", "closed"),
-            issue("a3", "closed"),
-            issue("a4", "closed"),
-        ],
-        &[],
-    )
-    .await;
+    env.put(vec![issue("a1", "closed"), issue("a2", "closed")], &[])
+        .await;
     env.evaluate(&made.id).await;
     let events = env.drain();
     assert_eq!(kinds(&events), ["alert_recovered", "monitor_updated"]);
     let EventKind::AlertRecovered(spoken) = &events[0] else {
         panic!("the first event is an alert's recovery");
     };
-    assert_eq!(spoken.id, of("a4").id);
+    assert_ne!(spoken.id, mine);
 
     let back = env
         .service
-        .unmute_alert(first.id)
+        .unmute_alert(mine)
         .await
         .unwrap_or_else(|e| panic!("the alert's unmute failed: {e}"));
     assert!(!back.muted);
     assert_eq!(env.names(), ["monitor_updated"]);
+}
+
+#[tokio::test]
+async fn an_alert_opened_in_silence_recovers_in_silence() {
+    let mut env = Env::with(false).await;
+    let made = env.create(each_spec()).await;
+    env.service
+        .mute(&made.id, None)
+        .await
+        .unwrap_or_else(|e| panic!("the mute failed: {e}"));
+    env.put(vec![issue("a1", "open")], &[]).await;
+    env.evaluate(&made.id).await;
+    env.service
+        .unmute(&made.id)
+        .await
+        .unwrap_or_else(|e| panic!("the unmute failed: {e}"));
+    env.drain();
+
+    // Nobody was told of it, so nobody is told it is over.
+    env.put(vec![issue("a1", "closed")], &[]).await;
+    env.evaluate(&made.id).await;
+    assert_eq!(env.names(), ["monitor_updated"]);
+    assert_eq!(env.alerts(Some(AlertState::Recovered), None).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_alert_opened_in_silence_that_escalates_is_announced_and_then_recovers_loudly() {
+    let mut env = Env::with(false).await;
+    let made = env.create(count_spec()).await;
+    env.service
+        .mute(&made.id, None)
+        .await
+        .unwrap_or_else(|e| panic!("the mute failed: {e}"));
+    env.put(vec![issue("a1", "open")], &[]).await;
+    env.evaluate(&made.id).await;
+    env.service
+        .unmute(&made.id)
+        .await
+        .unwrap_or_else(|e| panic!("the unmute failed: {e}"));
+    env.drain();
+
+    env.put(vec![issue("a2", "open"), issue("a3", "open")], &[])
+        .await;
+    env.evaluate(&made.id).await;
+    assert_eq!(env.names(), ["alert_raised", "monitor_updated"]);
+    let open = env.alerts(Some(AlertState::Open), None).await;
+    assert_eq!(open[0].notified_at, Some(env.now()));
+
+    env.put(
+        vec![
+            issue("a1", "closed"),
+            issue("a2", "closed"),
+            issue("a3", "closed"),
+        ],
+        &[],
+    )
+    .await;
+    env.evaluate(&made.id).await;
+    assert_eq!(env.names(), ["alert_recovered", "monitor_updated"]);
+}
+
+#[tokio::test]
+async fn an_evaluation_counts_the_watched_monitors_of_a_service_that_just_started() {
+    let env = Env::with(false).await;
+    env.create(each_spec()).await;
+    let fresh = env.fresh_service();
+    assert_eq!(fresh.watching(), 0);
+    let id = env.list(None).await[0].id.clone();
+    fresh
+        .evaluate_one(&id)
+        .await
+        .unwrap_or_else(|e| panic!("the monitor was not evaluated: {e}"));
+    assert_eq!(fresh.watching(), 1);
 }
 
 #[tokio::test]
