@@ -12,4 +12,11 @@ pub mod check;
 pub mod lookup;
 mod service;
 
+/// The environment variable that, when exactly `1`, keeps the daemon from
+/// finding the container engine anywhere but where `--docker-bin` gives it.
+/// Unset, `0`, empty and anything else leave the lookup as it is. The
+/// repository's `.cargo/config.toml` sets it to `1` for every program cargo
+/// runs, as it does [`crate::plugins::NO_PROGRAM_LOOKUP`].
+pub const NO_ENGINE_LOOKUP: &str = "SMITHAGENTS_NO_ENGINE_LOOKUP";
+
 pub use service::{ContainerEngine, ReadyEngine};

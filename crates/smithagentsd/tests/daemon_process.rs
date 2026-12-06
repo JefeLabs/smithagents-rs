@@ -2324,12 +2324,13 @@ impl Daemon {
             .env_clear()
             .envs(env.iter().map(|(name, value)| (*name, value)))
             // Cleared above, so cargo's `[env]` does not reach this daemon:
-            // both switches are set here, after the test's own pairs, so no
-            // list takes them away. Without them its finder would look up
-            // this computer's mise and agent programs, and its installer
-            // would be the published one for a home that exists.
+            // the three switches are set here, after the test's own pairs, so
+            // no list takes them away. Without them its finder would look up
+            // this computer's mise, agent programs and container engine, and
+            // its installer would be the published one for a home that exists.
             .env("SMITHAGENTS_NO_PROGRAM_LOOKUP", "1")
             .env("SMITHAGENTS_NO_MISE_INSTALL", "1")
+            .env("SMITHAGENTS_NO_ENGINE_LOOKUP", "1")
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -2878,9 +2879,9 @@ fn every_test_has_installing_mise_taken_away() {
     );
 }
 
-// Every program a test starts inherits cargo's `[env]`, both switches among
-// them (SMITHAGENTS_NO_PROGRAM_LOOKUP and SMITHAGENTS_NO_MISE_INSTALL),
-// unless its environment is cleared. Each file that clears one is named here
+// Every program a test starts inherits cargo's `[env]`, the three switches
+// among them (SMITHAGENTS_NO_PROGRAM_LOOKUP, SMITHAGENTS_NO_MISE_INSTALL and
+// SMITHAGENTS_NO_ENGINE_LOOKUP), unless its environment is cleared. Each file that clears one is named here
 // with, in a word, how the switches still reach a daemon it starts, so that
 // the next one is not missed.
 #[test]
