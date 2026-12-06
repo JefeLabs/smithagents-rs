@@ -144,12 +144,13 @@ async fn next_wake(
     tokio::select! {
         biased;
         () = cancel.cancelled() => Wake::Stop,
+        // Before the bus: syncs that keep arriving must not starve the minute.
+        _ = tick.tick() => Wake::Minute,
         heard = live.recv() => match heard {
             Ok(event) => wake_of(event),
             Err(RecvError::Lagged(_)) => Wake::Lagged,
             Err(RecvError::Closed) => Wake::Stop,
         },
-        _ = tick.tick() => Wake::Minute,
     }
 }
 
@@ -206,5 +207,41 @@ async fn pass(service: &MonitorService, dirty: &Dirty) -> Result<(), MonitorErro
         service.evaluate_enabled(None).await
     } else {
         service.evaluate_enabled(Some(&dirty.pairs)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use tokio::sync::broadcast;
+
+    /// A due minute is served before a sync that waits, so syncs arriving
+    /// one after another can never starve it. (No paused clock.)
+    #[tokio::test]
+    async fn a_due_minute_wins_over_a_waiting_sync() {
+        let (sender, mut live) = broadcast::channel(8);
+        let sent = sender.send(Event {
+            seq: 1,
+            at: Utc::now(),
+            kind: EventKind::ResourceSynced {
+                plugin_id: "p".into(),
+                resource: "r".into(),
+                upserted: 1,
+                deleted: 0,
+                at: Utc::now(),
+            },
+        });
+        assert!(sent.is_ok(), "the event is held for the receiver");
+        // Due well in the past, so the first poll finds it ready.
+        let mut tick = interval_at(Instant::now() - Duration::from_secs(5), MINUTE);
+        let cancel = CancellationToken::new();
+
+        let wake = next_wake(&cancel, &mut live, &mut tick).await;
+
+        assert!(
+            matches!(wake, Wake::Minute),
+            "the due minute runs before the sync that waits"
+        );
     }
 }
