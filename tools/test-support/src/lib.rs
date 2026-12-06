@@ -243,7 +243,8 @@ pub fn warm(path: &Path) {
 }
 
 /// Why `path` may not be run by [`warm`], or `Ok` when it may: not a
-/// symbolic link, a text with the `STAND_IN_WARM_UP` guard, and under one
+/// symbolic link, a script (`#!` first line) with the `STAND_IN_WARM_UP`
+/// guard in its first five lines, and under one
 /// of `roots` once both are resolved (macOS's `/var` is `/private/var`).
 fn warm_refusal(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot look at it: {e}"))?;
@@ -251,9 +252,20 @@ fn warm_refusal(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
         return Err("it is a symbolic link".to_owned());
     }
     let text = fs::read(path).map_err(|e| format!("cannot read it: {e}"))?;
+    // A stand-in is a script that opens with `#!` and ends at its guard line
+    // within its first lines (`stand_in_text` has it on the second); a
+    // binary, or a file that only mentions the word, is not one.
+    let head: Vec<&[u8]> = text.split(|&b| b == b'\n').take(5).collect();
+    let script = head.first().is_some_and(|line| line.starts_with(b"#!"));
     let guard = b"STAND_IN_WARM_UP";
-    if !text.windows(guard.len()).any(|w| w == guard) {
-        return Err("it holds no STAND_IN_WARM_UP guard, so it is not a stand-in".to_owned());
+    let guarded = head
+        .iter()
+        .any(|line| line.windows(guard.len()).any(|w| w == guard));
+    if !script || !guarded {
+        return Err(
+            "it is not a script with a STAND_IN_WARM_UP guard in its first lines, so it is not a stand-in"
+                .to_owned(),
+        );
     }
     let real = fs::canonicalize(path).map_err(|e| format!("cannot resolve it: {e}"))?;
     let under = roots
@@ -270,16 +282,23 @@ fn warm_refusal(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
 /// Runs `path` as a warm-up, trying again a few times while the system says
 /// the file is busy (ETXTBSY).
 fn warm_status(path: &Path) -> std::io::Result<std::process::ExitStatus> {
-    let busy = rustix::io::Errno::TXTBSY.raw_os_error();
-    let mut tries = 0;
-    loop {
-        let started = Command::new(path)
+    retry_busy(|| {
+        Command::new(path)
             .env("STAND_IN_WARM_UP", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        match started {
+            .status()
+    })
+}
+
+/// `start`, again up to 5 times (50 ms apart) while it fails with ETXTBSY;
+/// any other result, or the sixth ETXTBSY, is returned as it is.
+fn retry_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let busy = rustix::io::Errno::TXTBSY.raw_os_error();
+    let mut tries = 0;
+    loop {
+        match start() {
             Err(e) if e.raw_os_error() == Some(busy) && tries < 5 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -359,8 +378,69 @@ mod tests {
     #[test]
     fn warm_runs_a_script_made_by_shell_script() {
         let dir = tempfile::tempdir().unwrap();
-        let script = shell_script(&dir.path().join("ok"), "exit 7");
+        let mark = dir.path().join("ran");
+        let body = format!(": > '{}'\nexit 7", mark.display());
+        let script = shell_script(&dir.path().join("ok"), &body);
+        // Run again here, it ends at its guard: exit 0 and no mark, though
+        // its body would leave a mark and exit 7.
         warm(&script);
+        assert!(!mark.exists(), "the warm-up ran the body");
+        let plain = Command::new(&script).status().unwrap();
+        assert_eq!(plain.code(), Some(7), "without the variable it runs");
+        assert!(mark.exists());
+    }
+
+    #[test]
+    fn a_busy_start_is_tried_again_a_few_times_then_given_up() {
+        let busy = || std::io::Error::from_raw_os_error(rustix::io::Errno::TXTBSY.raw_os_error());
+        let mut calls = 0;
+        let got = retry_busy(|| {
+            calls += 1;
+            if calls <= 2 {
+                Err(busy())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(got.unwrap(), 3, "two busy starts, then it starts");
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_busy(|| {
+            calls += 1;
+            Err(busy())
+        });
+        assert!(got.is_err());
+        assert_eq!(calls, 6, "the first start and five more");
+        let mut calls = 0;
+        let got: std::io::Result<()> = retry_busy(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(got.is_err());
+        assert_eq!(calls, 1, "another failure is not tried again");
+    }
+
+    #[test]
+    fn a_file_that_only_mentions_the_guard_or_is_a_binary_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().to_owned()];
+        // The word on the sixth line only.
+        let late = dir.path().join("late");
+        fs::write(&late, "#!/bin/sh\n:\n:\n:\n:\n# STAND_IN_WARM_UP\n").unwrap();
+        let why = warm_refusal(&late, &roots).unwrap_err();
+        assert!(why.contains("not a stand-in"), "{why}");
+        // No `#!` line, the word on the first.
+        let bare = dir.path().join("bare");
+        fs::write(&bare, "STAND_IN_WARM_UP\n").unwrap();
+        assert!(warm_refusal(&bare, &roots).is_err());
+        // A compiled binary: this test's own, which holds the word and sits
+        // under `target/`.
+        let exe = std::env::current_exe().unwrap();
+        let in_target = [target_dir()];
+        assert!(warm_refusal(&exe, &in_target).is_err());
+        // The same text with the guard on the second line passes.
+        let good = dir.path().join("good");
+        fs::write(&good, stand_in_text("exit 1")).unwrap();
+        assert_eq!(warm_refusal(&good, &roots), Ok(()));
     }
 
     #[test]
