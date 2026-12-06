@@ -16,8 +16,8 @@ use std::fmt;
 use serde_json::{json, Map, Value};
 use smithagents_core::monitor::{LeftOut, MonitorTarget, ShapeRecord, ShapeRecords};
 use smithagents_plugin_protocol::{
-    filter_shows_as_text, Condition, FieldDecl, Filter, FilterError, ResourceDecl, Role, Shape,
-    SortDir, Tone, MAX_FILTER_BYTES,
+    filter_shows_as_text, Category, Condition, FieldDecl, Filter, FilterError, ResourceDecl, Role,
+    Shape, SortDir, Tone, MAX_FILTER_BYTES,
 };
 
 use chrono::{DateTime, Utc};
@@ -348,6 +348,7 @@ pub fn check_target(target: &MonitorTarget, raw: &Value, all: &[Watched]) -> Res
                 ShapeFilterError::NotARole => NOT_A_ROLE.to_owned(),
                 ShapeFilterError::Condition(e) => invalid(e),
             })?;
+            check_names_and_time(&keys)?;
             translate_all(all, shape, &keys).map_err(invalid)?;
         }
     }
@@ -356,6 +357,45 @@ pub fn check_target(target: &MonitorTarget, raw: &Value, all: &[Watched]) -> Res
     }
     if raw.to_string().len() > MAX_FILTER_BYTES {
         return Err(TOO_LONG.to_owned());
+    }
+    Ok(())
+}
+
+/// What a person's shape filter must hold whatever the resources: known
+/// category and tone names (a typo would never match) and a well-formed
+/// `updated_at`, checked once against the built-in field's rules.
+fn check_names_and_time(keys: &[(Key, &Value)]) -> Result<(), String> {
+    for &(key, value) in keys {
+        match key {
+            Key::UpdatedAt => {
+                let bare: ResourceDecl = serde_json::from_value(
+                    json!({"kind": "bare", "label": "bare", "interval_secs": 60}),
+                )
+                .map_err(|_| BROKEN_FILTER.to_owned())?;
+                Filter::parse(&json!({ UPDATED_AT: value }), &bare).map_err(invalid)?;
+            }
+            Key::Role(role @ (Role::Status | Role::Health)) => {
+                let (known, what) = if role == Role::Status {
+                    (
+                        names_of(value)
+                            .is_some_and(|n| n.iter().all(|c| Category::parse(c).is_some())),
+                        "category",
+                    )
+                } else {
+                    (
+                        names_of(value).is_some_and(|n| n.iter().all(|t| Tone::parse(t).is_some())),
+                        "tone",
+                    )
+                };
+                if !known {
+                    return Err(format!(
+                        "the filter's {} names a {what} this daemon does not know",
+                        role.name()
+                    ));
+                }
+            }
+            Key::Role(_) => {}
+        }
     }
     Ok(())
 }

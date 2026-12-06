@@ -353,6 +353,45 @@ fn check_target_names_each_refusal_by_its_sentence() {
 }
 
 #[test]
+fn a_typo_in_a_category_or_tone_is_refused_without_the_value_and_known_names_pass() {
+    let typo = check_target(&shape("ticket"), &json!({"status": ["todoo"]}), &all());
+    assert_eq!(
+        typo,
+        Err("the filter's status names a category this daemon does not know".to_owned())
+    );
+    let tone = check_target(&shape("monitor"), &json!({"health": ["fine"]}), &all());
+    assert_eq!(
+        tone,
+        Err("the filter's health names a tone this daemon does not know".to_owned())
+    );
+    assert_eq!(
+        check_target(
+            &shape("monitor"),
+            &json!({"health": ["ok", "error"]}),
+            &all()
+        ),
+        Ok(())
+    );
+    // The lenient readers: a name a newer build knows matches nothing here.
+    let r = resolve(&shape("ticket"), &json!({"status": ["todoo"]}), &all());
+    assert_eq!(r.broken, None);
+}
+
+#[test]
+fn a_bad_updated_at_on_a_shape_is_refused_whatever_the_resources() {
+    let bad = json!({"updated_at": {"older_than": "soon"}});
+    // No resource of the shape at all.
+    let refused = check_target(&shape("branch"), &bad, &all());
+    assert!(matches!(&refused, Err(s) if s.starts_with("the filter is not valid: ")));
+    // An earlier key (status runs first) leaves every resource out.
+    let left = json!({"reference": {"contains": "x"}, "updated_at": {"older_than": "soon"}});
+    let refused = check_target(&shape("change"), &left, &all());
+    assert!(matches!(&refused, Err(s) if s.starts_with("the filter is not valid: ")));
+    let good = json!({"updated_at": {"older_than": "3d"}});
+    assert_eq!(check_target(&shape("branch"), &good, &all()), Ok(()));
+}
+
+#[test]
 fn a_persons_filter_with_a_hidden_character_or_over_4096_bytes_is_refused() {
     assert_eq!(
         check_target(
@@ -383,7 +422,11 @@ fn a_persons_filter_with_a_hidden_character_or_over_4096_bytes_is_refused() {
     );
     // A shape's filter is held to the same two limits.
     assert_eq!(
-        check_target(&shape("ticket"), &json!({"status": ["\u{7}"]}), &all()),
+        check_target(
+            &shape("ticket"),
+            &json!({"reference": {"contains": "\u{7}"}}),
+            &all()
+        ),
         Err("the filter holds a text that is blank or has a hidden character".to_owned())
     );
 }
