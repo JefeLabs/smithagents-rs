@@ -38,10 +38,12 @@ use smithagents_core::palette::AgentColor;
 
 use crate::events::{DeltaHub, EventBus};
 use crate::git::{self, GitError};
+use crate::harness::programs::ModelNotes;
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
-use crate::programs::ProgramService;
+use crate::program_hold::{RunEnd, RunWatch};
+use crate::programs::{ProgramService, Use};
 use crate::repo_coord::RepoCoordinator;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
@@ -97,6 +99,14 @@ pub(super) struct Inner {
     /// neither refusal hides the other's first warning. Reset when a program
     /// was usable for a message.
     pub(super) program_refusal_warned: AtomicBool,
+    /// The programs whose refusal for a hold was logged at `warn`, and of
+    /// which no message has been admitted since: the next refusal for one of
+    /// them is a `debug` line. One program's warning never quiets another's.
+    /// Never held across an `.await`.
+    pub(super) held_warned: std::sync::Mutex<HashSet<AgentProgram>>,
+    /// The model warnings this service gave, so another daemon's in the same
+    /// process never silences its own.
+    pub(super) model_notes: ModelNotes,
 }
 
 impl Inner {
@@ -194,6 +204,8 @@ pub(super) enum TurnEnd {
 /// that cannot be saved is logged and the turn goes on.
 pub(super) struct TurnRecorder {
     pub(super) monitor: Option<LimitsMonitor>,
+    /// The program the agent runs, whose run it records.
+    pub(super) program: AgentProgram,
     pub(super) agent_id: AgentId,
     /// The intent the agent was started for, read at the turn's start.
     pub(super) intent_id: Option<IntentId>,
@@ -211,7 +223,7 @@ impl TurnRecorder {
             return;
         };
         if let Err(e) = monitor
-            .record_turn(self.agent_id, self.intent_id, usage)
+            .record_turn(self.program, self.agent_id, self.intent_id, usage)
             .await
         {
             tracing::warn!(agent_id = %self.agent_id, "could not record the usage of a turn: {e}");
@@ -222,7 +234,7 @@ impl TurnRecorder {
         let Some(monitor) = &self.monitor else {
             return;
         };
-        if let Err(e) = monitor.record_plan(reading).await {
+        if let Err(e) = monitor.record_plan(self.program, reading).await {
             tracing::warn!(agent_id = %self.agent_id, "could not record the plan's reading: {e}");
         }
     }
@@ -292,6 +304,8 @@ impl AgentService {
                 agent_env: config.agent_env,
                 refusal_warned: AtomicBool::new(false),
                 program_refusal_warned: AtomicBool::new(false),
+                held_warned: std::sync::Mutex::default(),
+                model_notes: ModelNotes::default(),
             }),
         }
     }
@@ -304,6 +318,15 @@ impl AgentService {
     /// The programs' status, if one was connected at startup.
     pub fn programs(&self) -> Option<ProgramService> {
         self.inner.programs.clone()
+    }
+
+    /// Tells the program status how agent `id`'s run of `program` ended, when
+    /// one is connected. Never fails the turn: a failed write is logged by
+    /// `record_run` itself.
+    pub(super) async fn record_run_end(&self, program: AgentProgram, end: RunEnd, id: AgentId) {
+        if let Some(programs) = self.programs() {
+            programs.record_run(program, end, Some(id)).await;
+        }
     }
 
     /// Per-agent turn delta hub.
@@ -345,7 +368,7 @@ impl AgentService {
                 .and_then(|rules| rules.program_of(name))
                 .is_some_and(|owner| owner != program)
         };
-        match source.agent_env_except(&skip).await {
+        match source.agent_env_for(program, &skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)
@@ -364,6 +387,6 @@ mod turn;
 mod tests;
 
 pub use error::ServiceError;
-pub(crate) use error::PROGRAM_UNAVAILABLE_CLASS;
+pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 #[allow(unused_imports)]
 use repos::discard_unsaved;

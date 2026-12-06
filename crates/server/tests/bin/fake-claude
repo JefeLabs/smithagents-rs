@@ -22,10 +22,11 @@
 #   FAKE_CLAUDE_STRUCTURED_FILE  JSON file; when argv has --json-schema it is printed as the
 #                            `--output-format json` result's structured_output
 #   FAKE_CLAUDE_STDERR       text written to stderr
-#   FAKE_CLAUDE_CONTROL_DIR  if it holds `exit` / `sleep` / `structured` files, their
-#                            trimmed content overrides the values above (re-read per
-#                            run); `structured` holds the path of a JSON file that
-#                            replaces FAKE_CLAUDE_STRUCTURED_FILE
+#   FAKE_CLAUDE_CONTROL_DIR  if it holds `exit` / `sleep` / `structured` / `fixture` files,
+#                            their trimmed content overrides the values above (re-read
+#                            per run); `structured` holds the path of a JSON file that
+#                            replaces FAKE_CLAUDE_STRUCTURED_FILE, and `fixture` the
+#                            path of a file that replaces FAKE_CLAUDE_FIXTURE
 #   FAKE_CLAUDE_ENV_NAMES_FILE  overwritten each run with the NAMES of this process's
 #                            environment, sorted, one per line: never a value. They are
 #                            what /bin/sh hands to awk: the shell adds some of its own
@@ -97,6 +98,9 @@ if [ -n "$FAKE_CLAUDE_CONTROL_DIR" ]; then
   fi
   if [ -f "$FAKE_CLAUDE_CONTROL_DIR/structured" ]; then
     FAKE_CLAUDE_STRUCTURED_FILE=$(tr -d '\n' < "$FAKE_CLAUDE_CONTROL_DIR/structured")
+  fi
+  if [ -f "$FAKE_CLAUDE_CONTROL_DIR/fixture" ]; then
+    FAKE_CLAUDE_FIXTURE=$(tr -d '\n' < "$FAKE_CLAUDE_CONTROL_DIR/fixture")
   fi
 fi
 if [ -n "$FAKE_CLAUDE_GRANDCHILD_SECS" ]; then

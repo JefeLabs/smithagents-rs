@@ -8,6 +8,7 @@ mod intents;
 mod limits;
 mod messages;
 mod plugins;
+mod program_holds;
 mod repos;
 mod settings;
 
@@ -760,6 +761,91 @@ pub(super) mod tests {
             store.get_intent(made.id).await.unwrap().unwrap().program,
             Some(AgentProgram::Codex)
         );
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0013_moves_its_plan_readings_to_claude_code_and_keeps_its_usage(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0013.db");
+        let same = "2026-11-28T14:00:00.000000000Z";
+        let later = "2026-11-28T15:00:00.000000000Z";
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 13)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            for (window, status, seen_at) in [
+                ("seven_day", "allowed", same),
+                ("five_hour", "rejected", same),
+                ("unknown", "allowed_warning", later),
+            ] {
+                sqlx::query(
+                    "INSERT INTO plan_windows (window, status, utilization, resets_at, seen_at) \
+                     VALUES (?, ?, 0.5, NULL, ?)",
+                )
+                .bind(window)
+                .bind(status)
+                .bind(seen_at)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            for (kind, input) in [("turn", 7_i64), ("polish", 9)] {
+                sqlx::query(
+                    "INSERT INTO run_usage (kind, agent_id, intent_id, ended_at, input_tokens, \
+                     output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd) \
+                     VALUES (?, NULL, NULL, ?, ?, 1, 2, 3, NULL)",
+                )
+                .bind(kind)
+                .bind(same)
+                .bind(input)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            // The filter held: this migration's column is not there yet.
+            assert!(sqlx::query("SELECT program FROM plan_windows")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        let windows = store.plan_windows().await.unwrap();
+        assert_eq!(
+            windows
+                .iter()
+                .map(|w| (w.program, w.window.as_str(), w.seen_at))
+                .collect::<Vec<_>>(),
+            [
+                (AgentProgram::ClaudeCode, "seven_day", t(same)),
+                (AgentProgram::ClaudeCode, "five_hour", t(same)),
+                (AgentProgram::ClaudeCode, "unknown", t(later)),
+            ]
+        );
+        let rows = store.run_usage_rows().await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.program, r.kind, r.usage.input_tokens, r.ended_at))
+                .collect::<Vec<_>>(),
+            [
+                (AgentProgram::ClaudeCode, RunKind::Turn, 7, t(same)),
+                (AgentProgram::ClaudeCode, RunKind::Polish, 9, t(same)),
+            ]
+        );
+        assert!(store.program_holds().await.unwrap().is_empty());
     }
 
     #[tokio::test]

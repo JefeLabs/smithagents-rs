@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::FutureExt;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::limits::{
@@ -468,31 +469,50 @@ impl LimitsMonitor {
     }
 
     /// Saves a turn's usage, stamped with the monitor's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be written.
     pub async fn record_turn(
         &self,
+        program: AgentProgram,
         agent_id: AgentId,
         intent_id: Option<IntentId>,
         usage: &TurnUsage,
     ) -> Result<(), StoreError> {
-        self.record_run(RunKind::Turn, Some(agent_id), intent_id, usage)
+        self.record_run(program, RunKind::Turn, Some(agent_id), intent_id, usage)
             .await
     }
 
     /// Saves a polish pass's usage, stamped with the monitor's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be written.
     pub async fn record_polish(
         &self,
+        program: AgentProgram,
         intent_id: IntentId,
         usage: &TurnUsage,
     ) -> Result<(), StoreError> {
-        self.record_run(RunKind::Polish, None, Some(intent_id), usage)
+        self.record_run(program, RunKind::Polish, None, Some(intent_id), usage)
             .await
     }
 
-    /// Saves the reading as its window's newest, `seen_at` the clock's now.
-    pub async fn record_plan(&self, reading: &RateLimitReading) -> Result<(), StoreError> {
+    /// Saves the reading as its program's window's newest, `seen_at` the clock's now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be written.
+    pub async fn record_plan(
+        &self,
+        program: AgentProgram,
+        reading: &RateLimitReading,
+    ) -> Result<(), StoreError> {
         self.inner
             .store
             .save_plan_window(&PlanWindow {
+                program,
                 window: reading.window.clone(),
                 status: reading.status,
                 utilization: reading.utilization,
@@ -504,6 +524,7 @@ impl LimitsMonitor {
 
     async fn record_run(
         &self,
+        program: AgentProgram,
         kind: RunKind,
         agent_id: Option<AgentId>,
         intent_id: Option<IntentId>,
@@ -512,6 +533,7 @@ impl LimitsMonitor {
         self.inner
             .store
             .insert_run_usage(&RunUsageRow {
+                program,
                 kind,
                 agent_id,
                 intent_id,

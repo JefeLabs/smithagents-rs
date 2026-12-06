@@ -2106,6 +2106,7 @@ async fn an_intent_held_only_by_a_limit_keeps_an_idle_daemon_up() {
     // decides.
     let now = Utc::now();
     let refused = PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "five_hour".into(),
         status: PlanStatus::Rejected,
         utilization: Some(1.0),
@@ -2133,6 +2134,7 @@ async fn an_intent_held_until_the_plans_reset_starts_by_itself() {
     let tmp = tempfile::tempdir().unwrap();
     let now = Utc::now();
     let refused = PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "five_hour".into(),
         status: PlanStatus::Rejected,
         utilization: Some(1.0),
@@ -3080,4 +3082,170 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     );
     assert!(!no_home.exists(), "nothing was written for a home");
     assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
+/// A turn that hits the plan's limit, for `FAKE_CLAUDE_FIXTURE`. Its
+/// `resetsAt` is long past for any reading the tests make, so the program's
+/// hold is the first back-off.
+const RATE_LIMITED_TURN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/tests/fixtures/claude_stream_rate_limited.jsonl"
+);
+
+/// Claude Code's hold, read through `client` until it has one, within
+/// `PATIENCE`.
+#[cfg(unix)]
+async fn claude_hold(
+    client: &smithagents_client::Client,
+) -> Result<smithagents_core::program::ProgramHold, String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = client.programs().await.map_err(|e| e.to_string())?;
+        if let Some(hold) = status.programs[0].hold.clone() {
+            return Ok(hold);
+        }
+        if Instant::now() >= deadline {
+            return Err("Claude Code was never held".to_owned());
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// What a message to an agent of a held program is answered with: its status
+/// and code.
+#[cfg(unix)]
+async fn refused_message(
+    client: &smithagents_client::Client,
+    agent: AgentId,
+) -> Result<(u16, String), String> {
+    match client.send_message(agent, "hello again").await {
+        Err(ClientError::Api { status, code, .. }) => Ok((status, code)),
+        other => Err(format!("a message was not refused: {other:?}")),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_programs_hold_comes_back_after_a_restart_of_a_real_daemon() {
+    use smithagents_core::program::HoldReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let no_git = tmp.path().join("no-such-git");
+    let flags = ["--git-bin", no_git.to_str().unwrap()];
+    // Only `Some` values: a `None` would remove a guard variable the daemon
+    // inherits from cargo, and let it look agy and Codex up on this machine.
+    let env = [("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(RATE_LIMITED_TURN)))];
+    let mut first = Daemon::spawn_with_env(tmp.path(), "first", &home, &flags, None, &env);
+    let info = first.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let repo = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+
+    // The turn hits the plan's limit: Claude Code is held for the first
+    // back-off, since the reset the fixture names is not one to believe.
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &first, agent.id).await;
+    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", first.log_text());
+    let held = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", first.log_text()));
+    assert_eq!(held.reason, HoldReason::Limit);
+    assert!(!held.probing);
+    assert_eq!(held.until, Some(held.since + TimeDelta::minutes(15)));
+
+    // The daemon is stopped by its own handle and started again on the
+    // same home: the hold is the same, and still refuses a message.
+    first.stop_for_its_whole_log().await;
+    let mut second = Daemon::spawn_with_env(tmp.path(), "second", &home, &flags, None, &env);
+    let info = second.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let again = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text()));
+    assert_eq!(again, held, "log:\n{}", second.log_text());
+    assert_eq!(
+        refused_message(&client, agent.id)
+            .await
+            .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text())),
+        (409, "program_held".to_owned())
+    );
+
+    // Try again ends the wait at once: the program probes.
+    let status = client
+        .try_again(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text()));
+    let probing = status.programs[0].hold.clone();
+    assert!(
+        probing.is_some_and(|hold| hold.reason == HoldReason::Limit && hold.probing),
+        "log:\n{}",
+        second.log_text()
+    );
+}
+
+/// A queued intent that a program's timed hold keeps waiting keeps an idle
+/// daemon up, as a plan's hold does; once the hold's wait is ended the
+/// intent starts, its turn ends and the daemon exits as idle. The hold is
+/// kept in the database before the daemon starts, so no turn is needed to
+/// make it.
+#[tokio::test]
+async fn an_intent_a_timed_program_hold_keeps_waiting_keeps_an_idle_daemon_up() {
+    use smithagents_core::program::HoldReason;
+    use smithagents_server::program_hold::HoldRecord;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("makes a folder: {e}"));
+    let (home, id) =
+        home_with_a_queued_intent(tmp.path(), json!({"queue_limit": null}), None).await;
+    let now = Utc::now();
+    let held = HoldRecord {
+        reason: HoldReason::Failing,
+        since: now,
+        until: Some(now + TimeDelta::hours(1)),
+        backoff_mins: 15,
+        probing: false,
+        under: None,
+    };
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap_or_else(|e| panic!("opens the database: {e}"));
+    store
+        .save_program_hold(AgentProgram::ClaudeCode, &held)
+        .await
+        .unwrap_or_else(|e| panic!("keeps the hold: {e}"));
+    drop(store);
+
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    let info = daemon.wait_for_lockfile(&home).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        daemon.exited().is_none(),
+        "exited while a timed hold kept an intent waiting; log:\n{}",
+        daemon.log_text()
+    );
+    let client = smithagents_client::Client::new(&info);
+    let waiting = client
+        .get_intent(id)
+        .await
+        .unwrap_or_else(|e| panic!("reads the intent: {e}"));
+    assert_eq!(
+        (waiting.state, waiting.last_start_error),
+        (IntentState::Queued, None),
+        "log:\n{}",
+        daemon.log_text()
+    );
+
+    let again = client.try_again(AgentProgram::ClaudeCode).await;
+    again.unwrap_or_else(|e| panic!("Try again: {e}; log:\n{}", daemon.log_text()));
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the hold's wait ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(stored_state(&home, id).await, IntentState::Sent);
 }

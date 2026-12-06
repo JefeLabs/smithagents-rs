@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 
-use super::HarnessEvent;
+use super::{HarnessEvent, Refusal};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -81,27 +81,38 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
                 _ => Vec::new(),
             }
         }
-        Some("assistant") => v
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-                    .filter_map(|b| {
-                        Some(HarnessEvent::ToolUse {
-                            name: str_at(b, "name")?,
-                            summary: b.get("input").map(summarize_input).unwrap_or_default(),
-                        })
+        // A refusal comes before the line's tool calls (a refused turn has none).
+        Some("assistant") => refusal_of(&v)
+            .map(HarnessEvent::Refusal)
+            .into_iter()
+            .chain(
+                v.get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                            .filter_map(|b| {
+                                Some(HarnessEvent::ToolUse {
+                                    name: str_at(b, "name")?,
+                                    summary: b
+                                        .get("input")
+                                        .map(summarize_input)
+                                        .unwrap_or_default(),
+                                })
+                            })
+                            .collect::<Vec<_>>()
                     })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        // The usage is reported whether or not the turn can complete.
+                    .unwrap_or_default(),
+            )
+            .collect(),
+        // The usage is reported whether or not the turn can complete, and a
+        // refusal comes before the completion it ends.
         Some("result") => usage_of(&v)
             .map(HarnessEvent::Usage)
             .into_iter()
+            .chain(refusal_of(&v).map(HarnessEvent::Refusal))
             .chain(
                 str_at(&v, "session_id").map(|session_id| HarnessEvent::TurnCompleted {
                     session_id,
@@ -128,6 +139,35 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
         _ => Vec::new(),
     };
     Ok(events)
+}
+
+/// What an `assistant` or a `result` line says about the program's sign-in,
+/// by members whose values are fixed words or a number, never the text.
+///
+/// In this order: `api_error` of `no_credential` (the program has no sign-in
+/// at all; it wins over the line's `error` word, so a signed-out turn reads
+/// one category, not two); then an `assistant` line's `error` of
+/// `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`;
+/// then an error `result` line's (`is_error` true) `api_error_status` of the
+/// integer 401. Nothing else is read: `terminal_reason` and the text appear
+/// in a refusal and in other errors alike, and the text is the program's own.
+fn refusal_of(line: &Value) -> Option<Refusal> {
+    if line.get("api_error").and_then(Value::as_str) == Some("no_credential") {
+        return Some(Refusal::NotSignedIn);
+    }
+    match type_of(Some(line)) {
+        Some("assistant") => match line.get("error").and_then(Value::as_str)? {
+            "authentication_failed" => Some(Refusal::AuthenticationFailed),
+            "account_on_hold" => Some(Refusal::AccountOnHold),
+            "oauth_org_not_allowed" => Some(Refusal::OrganizationNotAllowed),
+            _ => None,
+        },
+        // Only an error result: one that is not an error is an answer.
+        Some("result") => (line.get("is_error").and_then(Value::as_bool) == Some(true)
+            && line.get("api_error_status").and_then(Value::as_u64) == Some(401))
+        .then_some(Refusal::Unauthorized),
+        _ => None,
+    }
 }
 
 /// A result object's usage: `usage.input_tokens`, `usage.output_tokens`,
@@ -783,6 +823,192 @@ mod tests {
                 assert_eq!(result_text.as_deref(), Some(text.as_str()));
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// The events of every line of a recorded stream.
+    fn events_of(raw: &str) -> Vec<HarnessEvent> {
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .flat_map(|l| parse_events(l).unwrap_or_else(|e| panic!("{l} does not parse: {e}")))
+            .collect()
+    }
+
+    /// An `assistant` line with `fields` added.
+    fn assistant_with(fields: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"made-up"}}]}},"session_id":"{SID}"{fields}}}"#
+        )
+    }
+
+    #[test]
+    fn an_assistant_error_of_a_sign_in_category_is_a_refusal() {
+        for (word, category) in [
+            ("authentication_failed", Refusal::AuthenticationFailed),
+            ("account_on_hold", Refusal::AccountOnHold),
+            ("oauth_org_not_allowed", Refusal::OrganizationNotAllowed),
+        ] {
+            let line = assistant_with(&format!(r#","error":"{word}""#));
+            assert_eq!(
+                parse_events(&line).unwrap(),
+                [HarnessEvent::Refusal(category)],
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn billing_error_and_rate_limit_are_not_refusals() {
+        for fields in [
+            r#","error":"billing_error""#,
+            r#","error":"rate_limit""#,
+            r#","error":"some_other_word""#,
+            r#","error":401"#,
+            r#","error":{"authentication_failed":true}"#,
+            r#","error":null"#,
+            r#","api_error_status":401"#,
+        ] {
+            assert_eq!(
+                parse_events(&assistant_with(fields)).unwrap(),
+                [],
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_assistant_line_without_error_is_as_before() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.md"}}]}}"#;
+        assert_eq!(
+            parse_events(line).unwrap(),
+            [HarnessEvent::ToolUse {
+                name: "Read".into(),
+                summary: "a.md".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_result_with_api_error_status_401_is_a_refusal_before_its_completion() {
+        let line = format!(
+            r#"{{"type":"result","is_error":true,"api_error_status":401,"result":"made-up","session_id":"{SID}"}}"#
+        );
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [
+                HarnessEvent::Refusal(Refusal::Unauthorized),
+                HarnessEvent::TurnCompleted {
+                    session_id: SID.into(),
+                    is_error: true,
+                    result_text: Some("made-up".into()),
+                },
+            ]
+        );
+        let with_usage = format!(
+            r#"{{"type":"result","is_error":true,"api_error_status":401,"result":"made-up","session_id":"{SID}","total_cost_usd":0}}"#
+        );
+        let events = parse_events(&with_usage).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    HarnessEvent::Usage(_),
+                    HarnessEvent::Refusal(Refusal::Unauthorized),
+                    HarnessEvent::TurnCompleted { is_error: true, .. },
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_401_on_a_result_that_is_not_an_error_is_no_refusal() {
+        let line = result_with(r#","api_error_status":401"#);
+        assert_eq!(parse_events(&line).unwrap(), [completed()]);
+        let no_flag = format!(
+            r#"{{"type":"result","api_error_status":401,"result":"ok","session_id":"{SID}"}}"#
+        );
+        let events = parse_events(&no_flag).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, HarnessEvent::Refusal(_))),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn an_api_error_status_that_is_not_401_is_no_refusal() {
+        for status in ["429", "500", "null", r#""401""#, "401.5", "-401"] {
+            let line = result_with(&format!(r#","api_error_status":{status}"#));
+            assert_eq!(parse_events(&line).unwrap(), [completed()], "{status}");
+        }
+    }
+
+    #[test]
+    fn a_turn_with_no_sign_in_is_a_refusal() {
+        let events = events_of(include_str!(
+            "../../tests/fixtures/claude_stream_not_signed_in.jsonl"
+        ));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    HarnessEvent::SessionStarted { .. },
+                    HarnessEvent::Refusal(Refusal::NotSignedIn),
+                    HarnessEvent::Usage(_),
+                    HarnessEvent::Refusal(Refusal::NotSignedIn),
+                    HarnessEvent::TurnCompleted { is_error: true, .. },
+                ]
+            ),
+            "{events:?}"
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::Refusal(Refusal::AuthenticationFailed))));
+    }
+
+    #[test]
+    fn no_credential_wins_over_the_error_word() {
+        let line =
+            assistant_with(r#","error":"authentication_failed","api_error":"no_credential""#);
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [HarnessEvent::Refusal(Refusal::NotSignedIn)]
+        );
+    }
+
+    #[test]
+    fn a_result_with_api_error_of_another_word_is_not_a_refusal() {
+        let line = result_with(r#","api_error":"rate_limit","api_error_status":null"#);
+        assert_eq!(parse_events(&line).unwrap(), [completed()]);
+    }
+
+    #[test]
+    fn the_auth_failed_fixture_parses_to_a_refusal_and_a_failed_completion() {
+        let events = events_of(include_str!(
+            "../../tests/fixtures/claude_stream_auth_failed.jsonl"
+        ));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    HarnessEvent::SessionStarted { .. },
+                    HarnessEvent::Refusal(Refusal::AuthenticationFailed),
+                    HarnessEvent::Usage(_),
+                    HarnessEvent::Refusal(Refusal::Unauthorized),
+                    HarnessEvent::TurnCompleted { is_error: true, .. },
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_event_has_no_text_to_log() {
+        for (category, shown) in [
+            (Refusal::Unauthorized, "Refusal(Unauthorized)"),
+            (Refusal::NotSignedIn, "Refusal(NotSignedIn)"),
+        ] {
+            assert_eq!(format!("{:?}", HarnessEvent::Refusal(category)), shown);
         }
     }
 }

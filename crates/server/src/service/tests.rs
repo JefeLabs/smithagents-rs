@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 use futures::stream::{self, BoxStream, StreamExt};
-use smithagents_core::agent::{AddSourceControl, AgentState, Role};
+use smithagents_core::agent::{AddSourceControl, AgentProgram, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackOrigin;
 use smithagents_core::intent::{
@@ -2180,6 +2180,7 @@ fn usage(input_tokens: u64) -> TurnUsage {
 
 fn turn_row(fx: &Fx, agent: &Agent, usage: TurnUsage) -> RunUsageRow {
     RunUsageRow {
+        program: agent.program,
         kind: RunKind::Turn,
         agent_id: Some(agent.id),
         intent_id: agent.intent_id,
@@ -2201,6 +2202,7 @@ fn refused() -> RateLimitReading {
 /// `reading` as the store keeps it when the monitor's clock saw it.
 fn window(fx: &Fx, reading: RateLimitReading) -> PlanWindow {
     PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: reading.window,
         status: reading.status,
         utilization: reading.utilization,
@@ -2242,6 +2244,7 @@ async fn a_turn_records_its_usage_and_the_plans_reading() {
     assert_eq!(
         fx.store.run_usage_rows().await.unwrap(),
         [RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: Some(agent.id),
             intent_id: None,
@@ -2252,6 +2255,7 @@ async fn a_turn_records_its_usage_and_the_plans_reading() {
     assert_eq!(
         fx.store.plan_windows().await.unwrap(),
         [PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             status: PlanStatus::AllowedWarning,
             utilization: Some(0.82),
@@ -3090,6 +3094,44 @@ async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
     };
     assert_eq!(warned(PROGRAM_UNAVAILABLE_CLASS), 1);
     assert_eq!(warned(CLASS), 1);
+}
+
+// The same capture: `warn` lines only are seen. One agent id for every call,
+// so only the program can tell the first refusal of Codex from the second of
+// Claude Code.
+#[tokio::test(flavor = "current_thread")]
+async fn each_programs_held_refusal_warns_on_its_own() {
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let (log, _capturing) = Log::capture();
+    let refused = |program| {
+        ServiceError::ProgramHeld(crate::program_hold::hold_sentence(
+            program,
+            smithagents_core::program::HoldReason::Failing,
+        ))
+    };
+    for program in [
+        AgentProgram::ClaudeCode,
+        AgentProgram::Codex,
+        AgentProgram::ClaudeCode,
+    ] {
+        fx.svc
+            .log_held_refusal(agent.id, program, &refused(program));
+    }
+    let id = agent.id.to_string();
+    let lines = log.lines(PROGRAM_HELD_CLASS);
+    let warned = lines
+        .iter()
+        .filter(|line| line.contains("WARN") && line.contains(&id))
+        .count();
+    assert_eq!(warned, 2, "{lines:?}");
+    // By class: no line holds a hold's sentence.
+    for program in [AgentProgram::ClaudeCode, AgentProgram::Codex] {
+        let sentence = refused(program).to_string();
+        for line in log.lines("") {
+            assert!(!line.contains(&sentence), "{line}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

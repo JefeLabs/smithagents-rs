@@ -649,18 +649,8 @@ impl IntentService {
     /// being refused with 400 `invalid_model`. A run still reads the stored
     /// value itself (and logs it once).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        let mut defaults = self.inner.store.agent_defaults().await?;
-        let settings = &mut defaults.programs;
-        for model in [
-            &mut settings.claude_code.model,
-            &mut settings.agy.model,
-            &mut settings.codex.model,
-        ] {
-            if model.as_deref().is_some_and(|m| !is_model_name(m)) {
-                *model = None;
-            }
-        }
-        Ok(defaults)
+        let defaults = self.inner.store.agent_defaults().await?;
+        Ok(reported_without_bad_models(defaults))
     }
 
     /// Stores the agent defaults, has the limits monitor publish its status
@@ -754,7 +744,10 @@ impl IntentService {
                 limits.refresh().await;
             }
             svc.kick_scheduler();
-            Ok(defaults)
+            // What is stored stays as it is (a model kept from before is
+            // written away by a save that carries `programs`); the answer
+            // reports what a read of the defaults reports.
+            Ok(reported_without_bad_models(defaults))
         })
         .await
     }
@@ -764,6 +757,22 @@ impl IntentService {
             .bus
             .publish(EventKind::IntentUpdated(intent.clone()));
     }
+}
+
+/// `defaults` as the API reports them: a program's stored model that is not a
+/// model name is reported as absent. The stored record is not touched.
+fn reported_without_bad_models(mut defaults: AgentDefaults) -> AgentDefaults {
+    let settings = &mut defaults.programs;
+    for model in [
+        &mut settings.claude_code.model,
+        &mut settings.agy.model,
+        &mut settings.codex.model,
+    ] {
+        if model.as_deref().is_some_and(|m| !is_model_name(m)) {
+            *model = None;
+        }
+    }
+    defaults
 }
 
 pub(super) async fn load_messages(

@@ -5,6 +5,11 @@
 //! supported) fails the request with [`HarnessError::ProgramUnavailable`]
 //! before anything starts; its sentence is the program state's own.
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use smithagents_core::agent::{is_model_name, AgentProgram};
@@ -22,16 +27,46 @@ use crate::tasks::TaskScope;
 pub struct Programs {
     service: ProgramService,
     tasks: TaskScope,
+    /// The model warnings this harness gave (its own, not the process's).
+    notes: Arc<ModelNotes>,
 }
 
 impl Programs {
     pub fn new(service: ProgramService, tasks: TaskScope) -> Programs {
-        Programs { service, tasks }
+        Programs {
+            service,
+            tasks,
+            notes: Arc::default(),
+        }
     }
 
     /// What a run of `program` runs, or why it does not.
     async fn runnable(&self, program: AgentProgram) -> Result<ProgramRun, Unusable> {
         self.service.runnable(program).await
+    }
+}
+
+/// Model warnings already given, as hashes of `(what, model)`: at most 64,
+/// then emptied. One for each owner (a harness, an agent service, an intent
+/// service), so one daemon's warning never silences another's in the same
+/// process; an owner that is `Clone` holds it in an `Arc`.
+#[derive(Debug, Default)]
+pub struct ModelNotes {
+    seen: Mutex<HashSet<u64>>,
+}
+
+impl ModelNotes {
+    /// Whether this is the first reading of `model` for `what` since the
+    /// table was last emptied; it is noted. The lock is never held across an
+    /// await.
+    fn first(&self, what: &str, model: &str) -> bool {
+        let mut hasher = DefaultHasher::new();
+        (what, model).hash(&mut hasher);
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= 64 {
+            seen.clear();
+        }
+        seen.insert(hasher.finish())
     }
 }
 
@@ -43,28 +78,12 @@ impl Programs {
 /// `debug` after, so a stored value that stays does not warn at every turn;
 /// a different one warns again. Only a hash of the text is kept, never the
 /// text, and the table is emptied when it holds 64.
-pub(crate) fn read_model(model: Option<String>, what: &str) -> Option<String> {
-    use std::collections::HashSet;
-    use std::hash::{Hash, Hasher};
-    use std::sync::Mutex;
-
-    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-
+pub(crate) fn read_model(model: Option<String>, what: &str, notes: &ModelNotes) -> Option<String> {
     let model = model?;
     if is_model_name(&model) {
         return Some(model);
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (what, &model).hash(&mut hasher);
-    let first = {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = seen.get_or_insert_with(HashSet::new);
-        if seen.len() >= 64 {
-            seen.clear();
-        }
-        seen.insert(hasher.finish())
-    };
-    if first {
+    if notes.first(what, &model) {
         tracing::warn!("a model that is not a model name was left out of {what}'s request");
     } else {
         tracing::debug!("a model that is not a model name was left out of {what}'s request");
@@ -89,6 +108,7 @@ impl Harness for Programs {
         req.model = read_model(
             req.model.take().or_else(|| run.default_model.clone()),
             "a turn",
+            &self.notes,
         );
         let started = match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_turn(req).await,
@@ -120,6 +140,7 @@ impl Harness for Programs {
         req.model = read_model(
             req.model.take().or_else(|| run.default_model.clone()),
             "a polish pass",
+            &self.notes,
         );
         match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_structured(req).await,
@@ -169,17 +190,63 @@ mod tests {
 
     #[test]
     fn only_a_model_name_is_read_as_a_model() {
+        let notes = ModelNotes::default();
         assert_eq!(
-            read_model(Some("example-model".into()), "a turn").as_deref(),
+            read_model(Some("example-model".into()), "a turn", &notes).as_deref(),
             Some("example-model")
         );
-        assert_eq!(read_model(None, "a turn"), None);
+        assert_eq!(read_model(None, "a turn", &notes), None);
         for bad in ["-p rm", "opus plan", "-x", "", "a\nb"] {
             assert_eq!(
-                read_model(Some(bad.into()), "a polish pass"),
+                read_model(Some(bad.into()), "a polish pass", &notes),
                 None,
                 "{bad:?}"
             );
         }
+    }
+
+    /// The lines of `log` that warn of a model left out of a turn's request.
+    fn warned(log: &crate::test_log::Log) -> usize {
+        log.lines("a model that is not a model name was left out of a turn's request")
+            .iter()
+            .filter(|line| line.contains("WARN"))
+            .count()
+    }
+
+    #[test]
+    fn one_daemons_model_warning_does_not_silence_anothers() {
+        let (log, _capturing) = crate::test_log::Log::capture();
+        let (one, another) = (ModelNotes::default(), ModelNotes::default());
+        // Each owner warns for its first reading of the text, then not.
+        for notes in [&one, &one, &another, &another] {
+            assert_eq!(read_model(Some("-p rm".into()), "a turn", notes), None);
+        }
+        assert_eq!(warned(&log), 2, "one warning for each owner");
+        // A third owner, in the same process, warns again; the first, which
+        // has seen the text, does not.
+        read_model(Some("-p rm".into()), "a turn", &ModelNotes::default());
+        assert_eq!(warned(&log), 3);
+        read_model(Some("-p rm".into()), "a turn", &one);
+        assert_eq!(warned(&log), 3);
+        // A different text warns again for the owner that has seen this one.
+        read_model(Some("opus plan".into()), "a turn", &one);
+        assert_eq!(warned(&log), 4);
+    }
+
+    #[test]
+    fn the_table_is_emptied_at_64() {
+        let (log, _capturing) = crate::test_log::Log::capture();
+        let notes = ModelNotes::default();
+        let read = |n: u32| read_model(Some(format!("bad {n}")), "a turn", &notes);
+        for n in 0..65 {
+            read(n);
+        }
+        assert_eq!(warned(&log), 65, "each text warned once");
+        // The 65th reading emptied the table before it was kept: the first
+        // text is new again, the last is not.
+        read(64);
+        assert_eq!(warned(&log), 65);
+        read(0);
+        assert_eq!(warned(&log), 66);
     }
 }

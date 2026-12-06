@@ -1,7 +1,9 @@
 use super::*;
 
 use crate::git::GitError;
+use crate::program_hold::hold_sentence;
 use smithagents_core::intent::Phase;
+use smithagents_core::program::HoldReason;
 
 /// The variant's name. Exhaustive on purpose: a new `IntentError`
 /// variant does not compile here until it is named, and then fails
@@ -25,13 +27,14 @@ fn variant(e: &IntentError) -> &'static str {
         IntentError::BaseBranchFailed => "BaseBranchFailed",
         IntentError::NeedsSourceControl => "NeedsSourceControl",
         IntentError::ProgramUnavailable(_) => "ProgramUnavailable",
+        IntentError::ProgramHeld(_) => "ProgramHeld",
         IntentError::Service(_) => "Service",
         IntentError::Store(_) => "Store",
         IntentError::Panicked => "Panicked",
     }
 }
 
-const VARIANTS: [&str; 20] = [
+const VARIANTS: [&str; 21] = [
     "NotFound",
     "RepoNotFound",
     "AgentNotFound",
@@ -49,6 +52,7 @@ const VARIANTS: [&str; 20] = [
     "BaseBranchFailed",
     "NeedsSourceControl",
     "ProgramUnavailable",
+    "ProgramHeld",
     "Service",
     "Store",
     "Panicked",
@@ -76,7 +80,7 @@ fn a_feedback_error_that_wraps_an_intent_error_is_logged_as_that_error_is() {
 /// Every intent error with the status and code it maps to.
 fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
     use StatusCode as S;
-    vec![
+    let mut cases = vec![
         (IntentError::NotFound, S::NOT_FOUND, "intent_not_found"),
         (IntentError::RepoNotFound, S::NOT_FOUND, "repo_not_found"),
         (IntentError::AgentNotFound, S::NOT_FOUND, "agent_not_found"),
@@ -146,11 +150,6 @@ fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
             S::CONFLICT,
             "needs_source_control",
         ),
-        (
-            IntentError::ProgramUnavailable("sentence".into()),
-            S::CONFLICT,
-            "program_unavailable",
-        ),
         // A wrapped agent-service error keeps that error's own mapping.
         (
             IntentError::Service(ServiceError::TurnInProgress),
@@ -173,7 +172,9 @@ fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
             "store_error",
         ),
         (IntentError::Panicked, S::INTERNAL_SERVER_ERROR, "internal"),
-    ]
+    ];
+    cases.extend(program_refusal_cases());
+    cases
 }
 
 #[test]
@@ -189,6 +190,21 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
         assert_eq!((api.status, api.code.as_ref()), (status, code), "{message}");
         assert_eq!(api.message, message);
     }
+}
+
+/// The cases of the two refusals for a program, apart from the long list
+/// above, which they would make longer than a function may be.
+fn program_refusal_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
+    use StatusCode as S;
+    let held = hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing);
+    vec![
+        (
+            IntentError::ProgramUnavailable("sentence".into()),
+            S::CONFLICT,
+            "program_unavailable",
+        ),
+        (IntentError::ProgramHeld(held), S::CONFLICT, "program_held"),
+    ]
 }
 
 /// Exhaustive on purpose, as [`variant`] is.

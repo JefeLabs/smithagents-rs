@@ -999,6 +999,7 @@ async fn run_usage_cache_invalidates_on_insert_midnight_dst_and_30d_pruning() {
         async move {
             store
                 .insert_run_usage(&RunUsageRow {
+                    program: AgentProgram::ClaudeCode,
                     kind: RunKind::Turn,
                     agent_id: Some(AgentId::new()),
                     intent_id: None,
