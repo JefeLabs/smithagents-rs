@@ -842,19 +842,22 @@ async fn a_muted_monitor_that_escalates_raises_nothing_and_notifies_nobody() {
 }
 
 #[tokio::test]
-async fn the_watching_count_is_right_after_a_list_ran_in_between() {
-    let env = Env::new().await;
+async fn neither_a_list_nor_a_get_stores_the_watching_count() {
+    let env = Env::with(false).await;
     let made = env.create(each_spec()).await;
-    assert_eq!(env.service.watching(), 1);
-    env.list(None).await;
-    env.get(&made.id).await;
-    assert_eq!(env.service.watching(), 1);
-    env.service
-        .delete(&made.id)
+    // A fresh service over the stored, enabled monitor: its count is 0
+    // until an evaluation or a change counts, and a read leaves it so.
+    let fresh = env.fresh_service();
+    assert_eq!(fresh.watching(), 0);
+    fresh
+        .list(None)
         .await
-        .unwrap_or_else(|e| panic!("the monitor was not deleted: {e}"));
-    env.list(None).await;
-    assert_eq!(env.service.watching(), 0);
+        .unwrap_or_else(|e| panic!("the monitors were not listed: {e}"));
+    fresh
+        .get(&made.id)
+        .await
+        .unwrap_or_else(|e| panic!("the monitor was not read: {e}"));
+    assert_eq!(fresh.watching(), 0);
 }
 
 #[tokio::test]
