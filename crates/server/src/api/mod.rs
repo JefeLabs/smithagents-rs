@@ -38,9 +38,9 @@ use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, RunFilter, RunState, StartRunsRequest,
 };
 use smithagents_core::agent::{
-    AddRepoRequest, Agent, AgentState, ChatMessage, CreateAgentRequest, ListAgentsQuery,
-    ListMessagesQuery, Repo, RepoMatchQuery, SendMessageRequest, SetSourceControlRequest,
-    SwitchSourceControl,
+    AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest,
+    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatchQuery, SendMessageRequest,
+    SetSourceControlRequest, SwitchSourceControl,
 };
 use smithagents_core::daemon::{
     ErrorBody, EventsQuery, Health, HostInfo, IdentifyQuery, IdentifyResponse,
@@ -176,6 +176,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/limits", get(get_limits))
         .route("/v1/programs", get(get_programs))
         .route("/v1/programs/check", post(check_programs))
+        .route("/v1/programs/{program}/try-again", post(try_again_program))
         .route(
             "/v1/settings/feedback",
             get(get_feedback_settings).put(put_feedback_settings),

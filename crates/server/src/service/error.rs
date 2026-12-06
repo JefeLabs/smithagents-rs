@@ -1,4 +1,8 @@
+use smithagents_core::program::HoldReason;
+
 use super::*;
+use crate::program_hold::hold_sentence;
+use crate::programs::NotAdmitted;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -62,11 +66,33 @@ pub enum ServiceError {
     /// ([`ServiceError::logged`]).
     #[error("{0}")]
     ProgramUnavailable(String),
+    /// The agent's program is held on this runtime: the message is not kept.
+    /// The hold's sentence, unchanged: it holds the program's name and the
+    /// hold's kind only, and a refusal is logged by its class
+    /// ([`ServiceError::logged`]), never by a sentence.
+    #[error("{0}")]
+    ProgramHeld(String),
 }
 
 /// What the log says of a refusal for a program that is not usable: never
 /// its sentence.
 pub(crate) const PROGRAM_UNAVAILABLE_CLASS: &str = "the program cannot run here";
+
+/// What the log says of a refusal for a program that is held: never its
+/// sentence (which holds the program's name and the hold's kind only).
+pub(crate) const PROGRAM_HELD_CLASS: &str = "the program is held";
+
+/// The sentence a message or a polish pass is refused with when the hold
+/// does not let it through: `Held`'s own. A probe's start in flight
+/// (`ProbeBusy`) is for a start only and cannot meet a message or a pass; the
+/// arm keeps the match total with the sentence of a hold whose reason is not
+/// known.
+pub(crate) fn refusal_sentence(program: AgentProgram, refused: NotAdmitted) -> String {
+    match refused {
+        NotAdmitted::Held { sentence, .. } => sentence,
+        NotAdmitted::ProbeBusy => hold_sentence(program, HoldReason::Unrecognised),
+    }
+}
 
 impl ServiceError {
     /// The error as the daemon's log gives it: its message, but for
@@ -78,6 +104,7 @@ impl ServiceError {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
+            Self::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how: these are fixed texts, and the
@@ -114,6 +141,7 @@ impl ServiceError {
             Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
             Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
             Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
+            Self::ProgramHeld(_) => (S::CONFLICT, "program_held"),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),

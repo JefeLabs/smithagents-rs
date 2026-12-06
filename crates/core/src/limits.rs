@@ -11,6 +11,7 @@ use std::ops::RangeInclusive;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::AgentProgram;
 use crate::ids::RepoId;
 
 /// One gigabyte, as the limits count it: 2^30 bytes, for memory and disk.
@@ -181,6 +182,9 @@ pub struct RateLimitReading {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlanWindow {
+    /// The program whose plan it is; a reading without one is Claude Code's.
+    #[serde(default)]
+    pub program: AgentProgram,
     pub window: String,
     pub status: PlanStatus,
     pub utilization: Option<f64>,
@@ -272,7 +276,10 @@ pub struct UsageStatus {
 pub enum Hold {
     /// The plan refuses requests. `resets_at` is `None` when the reading's
     /// reset time was not believed; `until` is when the queue tries again.
+    /// A hold without `program` is Claude Code's.
     Plan {
+        #[serde(default)]
+        program: AgentProgram,
         window: String,
         #[cfg_attr(
             feature = "schema",
@@ -389,8 +396,9 @@ mod tests {
                  "cache_read_tokens": 402000000, "cost_usd": 212.0, "runs": 301}
       },
       "plan": [
-        {"window": "five_hour", "status": "allowed_warning", "utilization": 0.82,
-         "resets_at": "2026-11-28T17:40:00Z", "seen_at": "2026-11-28T14:52:00Z"}
+        {"program": "claude_code", "window": "five_hour", "status": "allowed_warning",
+         "utilization": 0.82, "resets_at": "2026-11-28T17:40:00Z",
+         "seen_at": "2026-11-28T14:52:00Z"}
       ],
       "holds": [
         {"kind": "cpu", "percent": 91.3, "max_percent": 85}
@@ -399,8 +407,8 @@ mod tests {
 
     /// The design's other hold objects.
     const HOLD_EXAMPLES: [&str; 6] = [
-        r#"{"kind": "plan", "window": "five_hour", "resets_at": "2026-11-28T17:40:00Z",
-            "until": "2026-11-28T17:40:00Z"}"#,
+        r#"{"kind": "plan", "program": "claude_code", "window": "five_hour",
+            "resets_at": "2026-11-28T17:40:00Z", "until": "2026-11-28T17:40:00Z"}"#,
         r#"{"kind": "tokens_week", "used": 50200000, "budget": 50000000,
             "until": "2026-11-30T05:00:00Z"}"#,
         r#"{"kind": "tokens_day", "used": 5100000, "budget": 5000000,
@@ -444,6 +452,65 @@ mod tests {
             min_free_gb: 1,
         };
         assert!(home.on_every_intent() && !repo.on_every_intent());
+    }
+
+    #[test]
+    fn a_reading_without_a_program_is_claude_codes() {
+        let window: PlanWindow = serde_json::from_str(
+            r#"{"window": "five_hour", "status": "rejected", "utilization": null,
+                "resets_at": null, "seen_at": "2026-11-28T14:52:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(window.program, AgentProgram::ClaudeCode);
+        let hold: Hold = serde_json::from_str(
+            r#"{"kind": "plan", "window": "five_hour", "resets_at": null,
+                "until": "2026-11-28T17:40:00Z"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hold,
+            Hold::Plan {
+                program: AgentProgram::ClaudeCode,
+                ..
+            }
+        ));
+
+        let agy_window: Value = serde_json::from_str(
+            r#"{"program": "agy", "window": "gemini_models.five_hour", "status": "allowed",
+                "utilization": 0.01, "resets_at": "2026-11-28T18:10:00Z",
+                "seen_at": "2026-11-28T14:50:00Z"}"#,
+        )
+        .unwrap();
+        let window: PlanWindow = serde_json::from_value(agy_window.clone()).unwrap();
+        assert_eq!(window.program, AgentProgram::Agy);
+        assert_eq!(serde_json::to_value(&window).unwrap(), agy_window);
+        let agy_hold: Value = serde_json::from_str(
+            r#"{"kind": "plan", "program": "agy", "window": "gemini_models.five_hour",
+                "resets_at": null, "until": "2026-11-28T17:40:00Z"}"#,
+        )
+        .unwrap();
+        let hold: Hold = serde_json::from_value(agy_hold.clone()).unwrap();
+        assert!(matches!(
+            hold,
+            Hold::Plan {
+                program: AgentProgram::Agy,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&hold).unwrap(), agy_hold);
+    }
+
+    #[test]
+    fn a_plan_hold_stays_on_every_intent_for_the_app() {
+        // Decision 13: the server routes a plan hold by its program; the
+        // app reads this for its "Queue held:" and "Waiting:" lines.
+        let hold = Hold::Plan {
+            program: AgentProgram::Codex,
+            window: "five_hour".into(),
+            resets_at: None,
+            until: DateTime::UNIX_EPOCH,
+        };
+        assert!(hold.on_every_intent());
     }
 
     #[test]

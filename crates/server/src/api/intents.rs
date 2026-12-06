@@ -309,3 +309,25 @@ pub(super) async fn check_programs(
     .await
     .map(Json)
 }
+
+/// Ends a program's hold and starts its probe, then answers the status; the
+/// same status when the program is not held or its reason is not one Try
+/// again lifts. Reads no body. The answer to an unknown program is a fixed
+/// sentence that never repeats the word. Detached, as the check is: a client
+/// that gives up must not leave the hold half changed.
+pub(super) async fn try_again_program(
+    State(s): State<AppState>,
+    ApiPath(word): ApiPath<String>,
+) -> Result<Json<ProgramsStatus>, ApiError> {
+    let program = AgentProgram::from_adapter(&word).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_program",
+            "The program is claude_code, agy or codex.",
+        )
+    })?;
+    let programs = program_status(&s)?;
+    detached(&s.tasks, async move { programs.try_again(program).await })
+        .await
+        .map(Json)
+}

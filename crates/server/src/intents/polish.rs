@@ -82,8 +82,23 @@ impl IntentService {
             AgentProgram::ClaudeCode => self.polish_model().or_else(|| settings.model.clone()),
             _ => settings.model.clone(),
         };
-        let model = crate::harness::programs::read_model(model, "a polish pass");
+        let model =
+            crate::harness::programs::read_model(model, "a polish pass", &self.inner.model_notes);
         Ok((program, model, settings.effort))
+    }
+
+    /// Whether a pass may start under `program` now: a held program starts
+    /// nothing and the pass fails with the hold's sentence, to be retried
+    /// once the hold is lifted. A probing program lets the pass through (it
+    /// is a probe too). With no program status connected nothing is held.
+    pub(super) fn pass_admitted(&self, program: AgentProgram) -> Result<(), PassFailure> {
+        let Some(programs) = self.inner.agents.programs() else {
+            return Ok(());
+        };
+        match programs.admit(program, Use::Polish) {
+            Ok(_) => Ok(()),
+            Err(refused) => Err(PassFailure::Held(refusal_sentence(program, refused))),
+        }
     }
 
     /// The agent's environment for one pass under `program`, asked for again
@@ -112,12 +127,16 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
         let request = pass1_request(&intent, &root, pass_program, model, effort, env);
-        let result = self.inner.harness.run_structured(request).await?;
-        self.record_polish(id, result.usage.as_ref()).await;
+        let result = self.inner.harness.run_structured(request).await;
+        self.record_pass_end(pass_program, &result).await;
+        let result = result?;
+        self.record_polish(id, pass_program, result.usage.as_ref())
+            .await;
         // The program's output: masked before anything reads it.
         let mut raw = result.value;
         masker.mask_json(&mut raw);
@@ -170,6 +189,7 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
@@ -182,8 +202,11 @@ impl IntentService {
             &ctx.candidates,
             env,
         );
-        let result = self.inner.harness.run_structured(request).await?;
-        self.record_polish(id, result.usage.as_ref()).await;
+        let result = self.inner.harness.run_structured(request).await;
+        self.record_pass_end(pass_program, &result).await;
+        let result = result?;
+        self.record_polish(id, pass_program, result.usage.as_ref())
+            .await;
         // The program's output: masked before anything reads it.
         let mut raw = result.value;
         masker.mask_json(&mut raw);
@@ -229,13 +252,39 @@ impl IntentService {
     /// limits monitor, as soon as its run returns: a pass whose output is
     /// then refused still counts. A record that cannot be saved is logged
     /// and the pass goes on.
-    pub(super) async fn record_polish(&self, id: IntentId, usage: Option<&TurnUsage>) {
+    pub(super) async fn record_polish(
+        &self,
+        id: IntentId,
+        program: AgentProgram,
+        usage: Option<&TurnUsage>,
+    ) {
         let (Some(usage), Some(monitor)) = (usage, self.inner.agents.limits()) else {
             return;
         };
-        if let Err(e) = monitor.record_polish(id, usage).await {
+        if let Err(e) = monitor.record_polish(program, id, usage).await {
             tracing::warn!(intent_id = %id, "could not record the usage of a polish pass: {e}");
         }
+    }
+
+    /// Tells the program status how a pass ended, as soon as its run returns
+    /// and before its output is read. A pass has no stream, so it shows only
+    /// a refusal (`Refused`), a completion (`Answered`) or nothing: every
+    /// other failure counts nothing, as its output cannot show whether the
+    /// program began. No agent is named: the pass is no agent's run.
+    async fn record_pass_end(
+        &self,
+        program: AgentProgram,
+        result: &Result<StructuredResult, HarnessError>,
+    ) {
+        let Some(programs) = self.inner.agents.programs() else {
+            return;
+        };
+        let end = match result {
+            Ok(_) => RunEnd::Answered,
+            Err(HarnessError::Refused(_)) => RunEnd::Refused,
+            Err(_) => RunEnd::NotCounted,
+        };
+        programs.record_run(program, end, None).await;
     }
 
     /// The intent, if it still exists and is in `Polishing{pass}`.
@@ -420,6 +469,11 @@ pub(super) enum PassFailure {
     /// reason than the environment's (none today), so the pass did not start.
     #[error(transparent)]
     Service(ServiceError),
+    /// The pass's program is held on this runtime, so the pass did not
+    /// start: the hold's sentence, which holds the program's name and the
+    /// hold's kind only.
+    #[error("{0}")]
+    Held(String),
 }
 
 impl PassFailure {
@@ -430,10 +484,17 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
+            // By class, as every refusal for a hold is logged: the sentence
+            // holds the program's name and the hold's kind only.
+            PassFailure::Held(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             // The program and its class only: the sentence of a flag's file
             // that is gone names that file.
             PassFailure::Harness(HarnessError::ProgramUnavailable { program, .. }) => {
                 Cow::Owned(format!("{} cannot run here", program.name()))
+            }
+            // By class: the refusal's text is the program's own.
+            PassFailure::Harness(HarnessError::Refused(_)) => {
+                Cow::Borrowed("the program refused its sign-in")
             }
             // By name, so that a new variant is logged only once someone
             // decides how; the caller masks these with the pass's masker.
@@ -459,7 +520,7 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::MissingCwd(_)) => format!(
                 "polish pass {pass} could not find the repository's folder; check that it is still there, then retry"
             ),
-            PassFailure::Harness(HarnessError::Failed(_)) => {
+            PassFailure::Harness(HarnessError::Failed(_) | HarnessError::Refused(_)) => {
                 format!("polish pass {pass} failed in {}; retry", program.name())
             }
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
@@ -485,7 +546,7 @@ impl PassFailure {
                 format!("polish pass {pass} could not find the intent's repository")
             }
             PassFailure::Store(_) => format!("polish pass {pass} could not save its result; retry"),
-            PassFailure::AgentEnv(sentence) => {
+            PassFailure::AgentEnv(sentence) | PassFailure::Held(sentence) => {
                 format!("polish pass {pass} could not start: {sentence}")
             }
             PassFailure::Service(_) => format!("polish pass {pass} could not start; retry"),

@@ -1012,6 +1012,8 @@ impl TurnMasking {
             HarnessEvent::TextBlockStarted => self.beside(HarnessEvent::TextBlockStarted),
             HarnessEvent::Usage(usage) => self.beside(HarnessEvent::Usage(usage)),
             HarnessEvent::RateLimit(reading) => self.beside(HarnessEvent::RateLimit(reading)),
+            // A category word, no text: nothing to mask.
+            HarnessEvent::Refusal(refusal) => self.beside(HarnessEvent::Refusal(refusal)),
         }
     }
 
@@ -1469,6 +1471,21 @@ mod tests {
         // The end, and the end again: the stream is fused.
         assert_eq!(out.next().now_or_never(), Some(None));
         assert_eq!(out.next().now_or_never(), Some(None));
+    }
+
+    #[test]
+    fn a_refusal_passes_through_masking_unchanged() {
+        let (tx, rx) = mpsc::unbounded();
+        let mut out = masked_events(rx.boxed(), masker());
+        let refusal = || HarnessEvent::Refusal(crate::harness::Refusal::NotSignedIn);
+        send(&tx, refusal());
+        assert_eq!(ready_now(&mut out), [refusal()]);
+        // Behind text held for a possible value, it waits and keeps its place.
+        send(&tx, text("see gh"));
+        send(&tx, refusal());
+        assert_eq!(ready_now(&mut out), [text("see ")]);
+        drop(tx);
+        assert_eq!(ready_now(&mut out), [text("gh"), refusal()]);
     }
 
     #[tokio::test]
