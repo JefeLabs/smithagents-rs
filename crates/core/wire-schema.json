@@ -16357,7 +16357,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The sign-in's own hold of the program, when it is filled. Always\n`null` in this build, even while the program hold holds the program:\nthe service neither sets nor reads the program hold yet."
+              "description": "The program hold (E1's) of the program, read when its reason is a\nsign-in's. Always `null` in this build, even while the program hold\nholds the program: the service neither sets nor reads it yet."
             },
             "label": {
               "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
@@ -16452,7 +16452,7 @@
               "type": "object"
             },
             {
-              "description": "A program's token or key, set in `[agent_env]`:\n`CLAUDE_CODE_OAUTH_TOKEN`, Codex's `CODEX_API_KEY`, agy's\n`GEMINI_API_KEY`.",
+              "description": "A program's token or key, set in `[agent_env]`: for Claude Code the\nfirst of `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and\n`CLAUDE_CODE_OAUTH_TOKEN` that is named, Codex's `CODEX_API_KEY`,\nagy's `GEMINI_API_KEY`.",
               "properties": {
                 "how": {
                   "const": "token",
@@ -16469,7 +16469,7 @@
               "type": "object"
             },
             {
-              "description": "Point its secrets in Settings, Secrets; `help` is the secret's own.",
+              "description": "Point its secrets in Settings, Secrets; `help` is the secret's own.\nFor Claude Code with a cloud provider's switch assigned, it is the\nprovider's credentials, and `help` is `null`.",
               "properties": {
                 "help": {
                   "type": [
@@ -16687,7 +16687,7 @@
           "type": "object"
         },
         "SignInHoldReason": {
-          "description": "Why a program is held. The program hold's own reasons are `limit` and\n`failing`; the others are the sign-in's.",
+          "description": "Why a program is held. E1's program hold sets `limit`, `refused` and\n`failing`; the others are this part's, set by a later build.",
           "oneOf": [
             {
               "const": "refused",
@@ -16771,7 +16771,7 @@
             },
             {
               "const": "refused",
-              "description": "A turn read the service's refusal of it.",
+              "description": "The service refused it. In this build only a plugin's row reads it\n(its state `needs_auth` with nothing missing); a turn's refusal is\nread in a later build.",
               "type": "string"
             },
             {

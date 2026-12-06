@@ -104,7 +104,9 @@ pub enum SignInState {
     SignedIn,
     /// The last check found it not signed in.
     SignedOut,
-    /// A turn read the service's refusal of it.
+    /// The service refused it. In this build only a plugin's row reads it
+    /// (its state `needs_auth` with nothing missing); a turn's refusal is
+    /// read in a later build.
     Refused,
     /// The agents run with another credential than the one assigned to them.
     OtherSignIn,
@@ -165,11 +167,14 @@ pub enum HowToSignIn {
         env: BTreeMap<String, String>,
         help: Option<String>,
     },
-    /// A program's token or key, set in `[agent_env]`:
-    /// `CLAUDE_CODE_OAUTH_TOKEN`, Codex's `CODEX_API_KEY`, agy's
-    /// `GEMINI_API_KEY`.
+    /// A program's token or key, set in `[agent_env]`: for Claude Code the
+    /// first of `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and
+    /// `CLAUDE_CODE_OAUTH_TOKEN` that is named, Codex's `CODEX_API_KEY`,
+    /// agy's `GEMINI_API_KEY`.
     Token { variable: String },
     /// Point its secrets in Settings, Secrets; `help` is the secret's own.
+    /// For Claude Code with a cloud provider's switch assigned, it is the
+    /// provider's credentials, and `help` is `null`.
     Secrets { help: Option<String> },
 }
 
@@ -234,9 +239,9 @@ pub struct AgentsSignIn {
     /// What the last turn showed of the sign-in. Always `null` in this
     /// build: nothing reads a turn into it yet.
     pub last_turn: Option<LastTurn>,
-    /// The sign-in's own hold of the program, when it is filled. Always
-    /// `null` in this build, even while the program hold holds the program:
-    /// the service neither sets nor reads the program hold yet.
+    /// The program hold (E1's) of the program, read when its reason is a
+    /// sign-in's. Always `null` in this build, even while the program hold
+    /// holds the program: the service neither sets nor reads it yet.
     pub hold: Option<SignInHold>,
 }
 
@@ -338,8 +343,8 @@ pub struct SignInHold {
     pub since: DateTime<Utc>,
 }
 
-/// Why a program is held. The program hold's own reasons are `limit` and
-/// `failing`; the others are the sign-in's.
+/// Why a program is held. E1's program hold sets `limit`, `refused` and
+/// `failing`; the others are this part's, set by a later build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -398,7 +403,7 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// The agents row of plan 1: the machine's sign-in, nothing assigned,
+    /// The agents row this build sends: the machine's sign-in, nothing assigned,
     /// and what Claude Code's check read.
     fn claude_code_row() -> SignIn {
         SignIn {
@@ -486,7 +491,7 @@ mod tests {
 
     #[test]
     fn an_agents_row_names_every_member() {
-        // the agents row of plan 1: machine, nothing assigned, Claude Code's readings
+        // the agents row this build sends: machine, nothing assigned, Claude Code's readings
         let json = serde_json::to_value(claude_code_row()).unwrap();
         assert_eq!(
             json["agents"],
@@ -517,7 +522,7 @@ mod tests {
             .unwrap(),
             json!({"how": "secrets", "help": "Run: gh auth login"})
         );
-        // plan 2's members read back: an own folder, a label, a date, a turn and a hold
+        // the members a later build fills read back: an own folder, a label, a date, a turn and a hold
         let later: AgentsSignIn = serde_json::from_value(json!({
         "choice": "own_folder", "variables": [], "folder": "/path/to/home/claude-config",
         "label": "Max (personal)", "assigned_on": "2026-11-29", "auth_method": null, "account": null,

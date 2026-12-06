@@ -1,6 +1,7 @@
 //! Claude Code's sign-in check: `claude auth status --json`, run as the
-//! agents run it, its answer read for three fields and the account, and
-//! every way it can end given a state and a sentence.
+//! agents run it, its answer read for `loggedIn`, `authMethod`,
+//! `loginExpiresAt` and the account, and every way it can end given a state
+//! and a sentence.
 //!
 //! The check reads a state and never changes one: nothing but `auth status`
 //! is run. Its answer holds the account and host paths, so it is kept in
@@ -211,8 +212,8 @@ fn account_of(object: &Value) -> Option<Account> {
     (!none).then_some(account)
 }
 
-/// Claude Code's answer read for `authMethod`, `loginExpiresAt` and the
-/// account. `None` when it is not one JSON object. Every other member is
+/// Claude Code's answer read for `loggedIn`, `authMethod`, `loginExpiresAt`
+/// and the account. `None` when it is not one JSON object. Every other member is
 /// ignored, so nothing else of it is kept.
 pub fn parse_status(out: &[u8]) -> Option<StatusReading> {
     let value: Value = serde_json::from_slice(out).ok()?;
