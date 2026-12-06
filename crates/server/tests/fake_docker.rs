@@ -157,7 +157,7 @@ fn an_argument_may_hold_a_newline_and_the_call_stays_one_line() {
     let log = read(&fake.dir().join("calls.log"));
     assert_eq!(log.lines().count(), 2, "one line a call: {log}");
     let calls = fake.calls();
-    assert_eq!(calls[0].args[6],"echo one\necho two");
+    assert_eq!(calls[0].args[6], "echo one\necho two");
     assert_eq!(calls[1].args, sent, "a final newline survives");
 }
 
@@ -833,9 +833,11 @@ fn a_named_run_s_command_reads_the_standard_input_it_was_sent() {
 fn the_stubs_a_run_gets_are_guarded_stand_ins() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let fake = with_image(tmp.path());
-    assert!(docker(&fake, &["run", "--rm", "-i", "smithagents-agent:1", "true"])
-        .status
-        .success());
+    assert!(
+        docker(&fake, &["run", "--rm", "-i", "smithagents-agent:1", "true"])
+            .status
+            .success()
+    );
     for name in ["docker", "claude", "gh", "mise"] {
         let stub = read(&fake.dir().join("bin").join(name));
         let head: Vec<&str> = stub.lines().take(2).collect();

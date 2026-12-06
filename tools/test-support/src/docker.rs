@@ -74,7 +74,9 @@ impl FakeDocker {
             .unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
     }
 
-    /// `calls.log`, one call a line, in order; empty when nothing ran.
+    /// `calls.log`, one call a line, in order; empty when nothing ran. Only
+    /// lines that end in a newline are read: an unterminated last piece is a
+    /// call being written (a test may read while the daemon runs the fake).
     #[must_use]
     pub fn calls(&self) -> Vec<FakeDockerCall> {
         let path = self.dir.join("calls.log");
@@ -83,7 +85,9 @@ impl FakeDocker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(e) => panic!("could not read {}: {e}", path.display()),
         };
-        text.lines()
+        let finished = text.rfind('\n').map_or("", |end| &text[..=end]);
+        finished
+            .lines()
             .map(|line| {
                 let value: serde_json::Value = serde_json::from_str(line)
                     .unwrap_or_else(|e| panic!("a line of calls.log is not JSON: {e}"));
@@ -108,4 +112,28 @@ fn strings(call: &serde_json::Value, key: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_reads_only_finished_lines() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeDocker::new(tmp.path());
+        let first = "{\"args\":[\"version\"],\"env\":[\"PATH\"]}\n";
+        // A partial last line, as while the fake's `printf` is appending.
+        fake.set("calls.log", &format!("{first}{{\"args\":[\"ps\",\"-a"));
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, ["version"]);
+        fake.set("calls.log", "{\"args\":[\"ps");
+        assert!(fake.calls().is_empty(), "only a piece, no finished line");
+        fake.set(
+            "calls.log",
+            &format!("{first}{{\"args\":[\"ps\"],\"env\":[]}}\n"),
+        );
+        assert_eq!(fake.calls().len(), 2, "finished, it is read");
+    }
 }
