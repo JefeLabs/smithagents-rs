@@ -868,6 +868,20 @@ esac
 **Interfaces:**
 - Consumes: Task 3's script and `FakeDocker`; `smithagents_test_support::git`.
 - Produces: what the stand-in answers (plan 2's tests use it; nothing in the daemon calls these in this plan):
+  - **While `state` holds `not_running`, every subcommand fails as the real engine does** (amended 2026-12-06 from plan
+    2's pre-flight, W1): the frame (Task 3's) checks `state` before its `case`: `not_running` prints `Cannot connect to
+    the Docker daemon. Is the docker daemon running?` on stderr and exits 1 for `version`, `image inspect`, `volume …`,
+    `ps`, `rm`, `build` and `run` alike, after the call is recorded. (Task 3's `version` already answers so; this makes
+    the others follow. Nothing in Tasks 3 to 9 assumes another subcommand answers while `not_running`: checked at Task
+    3's review.)
+  - **A named container's command runs in a process group of its own** (amended 2026-12-06 from plan 2's pre-flight,
+    S7): `run --name NAME` starts its command in the background in a NEW process group through
+    `perl -e 'setpgrp(0, 0); exec @ARGV or die' -- COMMAND…` (perl is on every machine these tests run on; `set -m` in a
+    subshell gives no new group under dash; never `set -m` for the whole script, which would take Task 3's hang
+    `sleep 600 &` out of the fake's own group), writes that group's leader to `containers/NAME/pid`, and waits for it;
+    `rm -f NAME` kills the whole group (`kill -9 -- -PGID`), so the program and every child it started end, as with the
+    real engine. Killing the `docker` command's own process group does NOT end a named container's command (as with the
+    real engine, where only `rm -f` or the end of the command does). The `rm -f` item below reads accordingly.
   - `volume create [--label K=V]... NAME`: makes `volumes/NAME/`, writes the labels to `volumes/NAME.labels` (one a line), prints NAME.
   - `volume inspect NAME...`: each name a line, exit 0, when every volume exists; else `Error: No such volume: NAME` on stderr, exit 1.
   - `volume rm [-f] NAME...`: removes each folder and its labels; a missing one is an error (exit 1) without `-f`, nothing with it.
@@ -876,6 +890,17 @@ esac
   - `rm -f NAME...`: for each container in `containers/NAME/`: kills its process (`kill -9` of `containers/NAME/pid`) and removes the folder; a missing one prints `Error: No such container: NAME` on stderr, exit 1.
   - `build -t NAME [--label K=V]... -`: reads the Dockerfile on stdin to `build.dockerfile`; when the file `build` holds a number other than 0, prints `fake-docker: the build failed` and exits with it; else appends NAME to `images`, prints `naming to NAME done`, exits 0.
   - `run`: the options `--rm`, `-i`, `--init` (no value) and `--name`, `--user`, `--cap-drop`, `--security-opt`, `--memory`, `--cpus`, `--pids-limit`, `--label`, `--pull`, `--tmpfs`, `--network`, `-v`, `-w`, `-e` (a value each); any other option, or one missing its value, is exit 125 (`fake-docker: unknown flag`); then the image, then the command (at least a word, else 125). In order: the file `exit`, when it holds a number, is the exit status at once (nothing runs); an image not in `images` is exit 125 (`Unable to find image 'NAME' locally`: the fake pulls nothing); `--name` of a container in `containers/` is exit 125; `-v V:P` (V a name, no `/`; a host folder is exit 125) maps P to `volumes/V/`, made when missing; `-w P` must be a mapped P (else 125) and is the command's working folder (else `root/`, made); `-e NAME` must name a variable the fake has (else exit 97, `fake-docker: -e NAME was handed but is not in its environment`), and is given to the command with its value; NAME is checked against `^[A-Za-z_][A-Za-z0-9_]*$` (else exit 97) before any `eval` reads it; `-e NAME=VALUE` is exit 97 (`fake-docker: -e NAME=VALUE puts a value on the command line`) unless NAME is `HOME` and VALUE a mapped P, which gives the command `HOME` as that volume's folder (Decision 8). The command runs with `env -i` and only: the `-e` variables, `PATH=<dir>/bin:<the fake's PATH>`, `HOME` when given, `GIT_CONFIG_NOSYSTEM=1`, and for each line `URL LOCAL` of `remotes`, `GIT_CONFIG_KEY_<i>=url.file://LOCAL.insteadOf` and `GIT_CONFIG_VALUE_<i>=URL` with `GIT_CONFIG_COUNT` (a clone and a push of URL reach the bare repository LOCAL through the file system). With `--name N` the command runs in the background with its standard input kept (`env -i … "$@" 0<&0 &`), the labels written to `containers/N/labels` BEFORE its process id is written to `containers/N/pid` (a test lists by label as soon as `pid` is there), and `pid` written whole (to `containers/N/pid.tmp`, then `mv`, so `rm -f` never reads an empty file); when it ends, a removed `containers/N/` (an `rm -f`) is exit 137, else its own status, and `--rm` removes `containers/N/`. Without `--name` the command is `exec`ed.
+
+**Tests added by the amendment of 2026-12-06** (in `crates/server/tests/fake_docker.rs`, written failing first with
+the others of Step 1):
+- `every_subcommand_fails_while_not_running`: with `state` `not_running`, `version`, `image inspect`, `volume ls -q`,
+  `volume inspect`, `ps -aq`, `rm -f` and `run` each exit 1 with that sentence on stderr.
+- `rm_ends_a_named_container_s_children`: a named container whose command starts `sleep 600 &`, writes `$!` to a file in
+  its working folder and waits; killing the `docker run` command's own group first leaves both the container's leader
+  and its child alive; after `rm -f NAME` both are gone (polled with a bounded deadline, zombies counted as gone). Its
+  failure path kills what it started (a drop guard), so no `sleep 600` is left behind; the same drop guard is added to
+  Task 3's hang test (Task 3's review).
+- Task 3's hang test still passes unchanged otherwise (its child is in the fake's own group).
 
 - [ ] **Step 1: Write the failing tests** in `crates/server/tests/fake_docker.rs`:
   ```rust
