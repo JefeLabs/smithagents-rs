@@ -28,9 +28,11 @@ mod commands;
 mod page;
 mod run;
 mod schedule;
+mod sign_in;
 mod status;
 
 pub(crate) use commands::missing_command;
+pub use sign_in::PluginSignIn;
 pub(crate) use status::{clean_message, clean_text};
 
 use std::collections::{BTreeMap, HashSet};

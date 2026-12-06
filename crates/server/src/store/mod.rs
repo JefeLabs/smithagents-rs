@@ -993,4 +993,82 @@ pub(super) mod tests {
         assert_eq!(store.list_messages(a.id, 0, 100).await.unwrap().len(), 80);
         store.close().await;
     }
+
+    /// A store on a file in a temporary directory and a second connection to
+    /// the same file, to write what the store's own methods cannot (a
+    /// spelling this build does not know).
+    async fn store_and_raw_pool() -> (Store, SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("raw.db");
+        let store = Store::open(&db).await.unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let raw = SqlitePool::connect_with(opts).await.unwrap();
+        (store, raw, dir)
+    }
+
+    #[tokio::test]
+    async fn the_programs_in_use_are_the_default_and_those_of_open_agents_and_unresolved_intents() {
+        use std::collections::BTreeSet;
+        let (store, raw, _dir) = store_and_raw_pool().await;
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode])
+        );
+        let r = repo("/path/to/repo");
+        store.insert_repo(&r).await.unwrap();
+        let codex = Agent {
+            program: AgentProgram::Codex,
+            ..agent(r.id, "codex-open")
+        };
+        let agy = Agent {
+            program: AgentProgram::Agy,
+            ..agent(r.id, "agy-closed")
+        };
+        store.insert_agent(&codex).await.unwrap();
+        store.insert_agent(&agy).await.unwrap();
+        store.close_agent(agy.id, Utc::now()).await.unwrap();
+        let done = Intent {
+            state: IntentState::Resolved,
+            program: Some(AgentProgram::Agy),
+            ..intent(r.id, "done")
+        };
+        store
+            .insert_intent(&done, &version(&done, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode, AgentProgram::Codex])
+        );
+        let queued = Intent {
+            state: IntentState::Queued,
+            program: Some(AgentProgram::Agy),
+            ..intent(r.id, "queued")
+        };
+        store
+            .insert_intent(&queued, &version(&queued, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([
+                AgentProgram::ClaudeCode,
+                AgentProgram::Agy,
+                AgentProgram::Codex
+            ])
+        );
+        sqlx::query("UPDATE agents SET program = 'future_program' WHERE id = ?")
+            .bind(codex.id.to_string())
+            .execute(&raw)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode, AgentProgram::Agy]),
+            "an unknown spelling is skipped"
+        );
+    }
 }

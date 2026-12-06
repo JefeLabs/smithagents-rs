@@ -27,7 +27,9 @@ use smithagents_plugin_protocol::{Manifest, PluginId};
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, Origin};
-use smithagents_server::secrets::{AgentEnvSource, CheckScope, SecretsError, SecretsService};
+use smithagents_server::secrets::{
+    AgentEnvSource, CheckScope, EnvFailure, SecretsError, SecretsService,
+};
 use tempfile::TempDir;
 use tracing::Instrument;
 
@@ -933,6 +935,74 @@ async fn the_agent_environment_is_every_variable_resolved_or_why_not() {
         "the agent's environment could not be put together: secrets.toml cannot be used: \
          agent_env.GH_TOKEN: a variable's name is a letter or _, then up to 127 letters, \
          digits or _. See Settings, Secrets."
+    );
+}
+
+#[tokio::test]
+async fn the_agent_environment_s_failure_comes_in_parts_and_its_sentence_is_unchanged() {
+    let fx = Fixture::new(&[]);
+    let _good = set_var("A1_AGENT_PARTS_GOOD_V1", "good-5ecret");
+    assert!(
+        fx.svc.agent_env_parts(&|_| false).await.unwrap().is_empty(),
+        "no file: no variables"
+    );
+    fx.write(
+        "[agent_env]\nNPM_TOKEN = { env = \"A1_AGENT_PARTS_UNSET_V1\" }\n\
+         GOOD = { env = \"A1_AGENT_PARTS_GOOD_V1\" }\n\
+         CLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_AGENT_PARTS_UNSET_V2\" }\n",
+        0o600,
+    );
+    let parts = fx.svc.agent_env_parts(&|_| false).await.unwrap_err();
+    let EnvFailure::Variables(failed) = &parts else {
+        panic!("{parts:?}")
+    };
+    assert_eq!(
+        failed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        ["CLAUDE_CODE_OAUTH_TOKEN", "NPM_TOKEN"]
+    );
+    assert_eq!(
+        failed[0].1,
+        "the variable A1_AGENT_PARTS_UNSET_V2 is not set"
+    );
+    assert_eq!(
+        fx.svc.agent_env_except(&|_| false).await.unwrap_err(),
+        parts.sentence()
+    );
+    assert_eq!(
+        parts.sentence(),
+        "the agent's environment could not be put together: CLAUDE_CODE_OAUTH_TOKEN (the \
+         variable A1_AGENT_PARTS_UNSET_V2 is not set); NPM_TOKEN (the variable \
+         A1_AGENT_PARTS_UNSET_V1 is not set). See Settings, Secrets."
+    );
+    // A skipped variable is not resolved, so it is not a failure.
+    let parts = fx
+        .svc
+        .agent_env_parts(&|name| name == "CLAUDE_CODE_OAUTH_TOKEN")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&parts, EnvFailure::Variables(failed) if failed.len() == 1 && failed[0].0 == "NPM_TOKEN"),
+        "{parts:?}"
+    );
+    // A file that cannot be used.
+    fx.write("[agent_env]\nA_ONE = { env = \"X\" }\n", 0o666);
+    let parts = fx.svc.agent_env_parts(&|_| false).await.unwrap_err();
+    let EnvFailure::File(file) = &parts else {
+        panic!("{parts:?}")
+    };
+    assert_eq!(
+        file,
+        "secrets.toml cannot be used: it is writable by group or others"
+    );
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        parts.sentence(),
+        "the sentence is the one the other tests pin"
+    );
+    assert_eq!(
+        parts.sentence(),
+        "the agent's environment could not be put together: secrets.toml cannot be used: \
+         it is writable by group or others. See Settings, Secrets."
     );
 }
 
