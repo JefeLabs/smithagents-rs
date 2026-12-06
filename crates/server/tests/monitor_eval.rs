@@ -139,13 +139,32 @@ fn count(warn_at: Option<u32>, alert_at: Option<u32>, compare: Compare) -> Monit
     }
 }
 
-async fn run(store: &Store, all: &[Watched], m: &Monitor, now: DateTime<Utc>) -> Evaluation {
-    evaluate(store, all, m, now)
-        .await
-        .unwrap_or_else(|e| panic!("the evaluation failed: {e}"))
+/// An evaluation and the changes it pushed into its sink.
+struct Run {
+    evaluation: Evaluation,
+    changes: Vec<Change>,
 }
 
-fn names(ev: &Evaluation) -> Vec<&'static str> {
+impl std::ops::Deref for Run {
+    type Target = Evaluation;
+
+    fn deref(&self) -> &Evaluation {
+        &self.evaluation
+    }
+}
+
+async fn run(store: &Store, all: &[Watched], m: &Monitor, now: DateTime<Utc>) -> Run {
+    let mut changes = Vec::new();
+    let evaluation = evaluate(store, all, m, now, &mut changes)
+        .await
+        .unwrap_or_else(|e| panic!("the evaluation failed: {e}"));
+    Run {
+        evaluation,
+        changes,
+    }
+}
+
+fn names(ev: &Run) -> Vec<&'static str> {
     ev.changes
         .iter()
         .map(|c| match c {

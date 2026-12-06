@@ -25,6 +25,8 @@ use smithagents_server::plugins::WallClock;
 use smithagents_server::store::{
     AlertsQuery, MonitorRow, Phase, Store, StoreError, StoredAlert, StoredMonitor,
 };
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::SqlitePool;
 use tokio::sync::broadcast;
 
 const PLUGIN: &str = "tracker";
@@ -1206,6 +1208,76 @@ async fn a_hidden_monitors_alerts_are_not_listed_unless_asked_for_by_name() {
     // Its plugin loads again: the alert is listed again.
     env.fake.declare_all(PLUGIN, &tracker());
     assert_eq!(env.alerts(Some(AlertState::Open), None).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_evaluation_that_fails_part_way_still_announces_what_it_saved() {
+    // The store refuses the fourth alert (a trigger made by the test): the
+    // three saved before it are open and raised, no other alert is raised,
+    // the evaluation's own error comes back, and the monitor is not
+    // announced as updated.
+    let mut env = Env::with(false).await;
+    let made = env.create(each_spec()).await;
+    let ids = ["a1", "a2", "a3", "a4", "a5"];
+    env.put(ids.iter().map(|id| issue(id, "open")).collect(), &[])
+        .await;
+    env.drain();
+    let raw = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(env._dir.path().join("s.db")),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("a raw connection did not open: {e}"));
+    sqlx::query(
+        "CREATE TRIGGER refuse_the_fourth BEFORE INSERT ON alerts \
+         WHEN (SELECT count(*) FROM alerts) >= 3 \
+         AND NOT EXISTS (SELECT 1 FROM alerts WHERE id = NEW.id) \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&raw)
+    .await
+    .unwrap_or_else(|e| panic!("the trigger was not made: {e}"));
+
+    let failed = env.service.evaluate_one(&made.id).await;
+
+    assert!(matches!(failed, Err(MonitorError::Store(_))), "{failed:?}");
+    let events = env.drain();
+    let mut raised: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::AlertRaised(a) => Some(a.id.to_string()),
+            _ => None,
+        })
+        .collect();
+    raised.sort();
+    let stored = env
+        .store
+        .open_alerts()
+        .await
+        .unwrap_or_else(|e| panic!("the alerts were not read: {e}"));
+    let mut notified: Vec<String> = stored
+        .iter()
+        .filter(|s| s.alert.notified_at.is_some())
+        .map(|s| s.alert.id.to_string())
+        .collect();
+    notified.sort();
+    assert_eq!(
+        stored.len(),
+        3,
+        "three alerts were saved before the refusal"
+    );
+    assert_eq!(raised, notified, "stored open and notified equals raised");
+    // Which three were saved is not fixed; that all three were raised is.
+    assert_eq!(
+        raised.len(),
+        3,
+        "each alert saved before the refusal was raised"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EventKind::MonitorUpdated(_))),
+        "a failed evaluation does not announce the monitor"
+    );
 }
 
 #[tokio::test]

@@ -2,7 +2,8 @@
 //! time, bring its alerts to what the data says.
 //!
 //! It writes alerts and nothing else, and publishes nothing: what it did is
-//! the [`Change`]s it returns. A watched resource with no data is never read
+//! the [`Change`]s it pushes into the caller's sink, each right after its
+//! save. A watched resource with no data is never read
 //! (stale data must not open or recover anything), a resource whose listing is
 //! under way across runs is read but its missing records are not taken as
 //! gone, and a cap of 500 records never recovers an alert by absence.
@@ -12,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde_json::{Number, Value};
@@ -54,7 +56,6 @@ pub struct Evaluation {
     /// cap. At most 8: seven, then `and <n> more` (the store refuses more
     /// than 8).
     pub notes: Vec<String>,
-    pub changes: Vec<Change>,
 }
 
 impl fmt::Debug for Evaluation {
@@ -63,7 +64,6 @@ impl fmt::Debug for Evaluation {
             .field("state", &self.state)
             .field("stale", &self.stale)
             .field("notes", &self.notes.len())
-            .field("changes", &self.changes.len())
             .finish()
     }
 }
@@ -136,17 +136,22 @@ pub fn is_stale(resolved: &Resolved, now: DateTime<Utc>) -> bool {
 ///
 /// The store's error, as it is (a read or a write of an alert failed);
 /// what was written before it stays, and the next evaluation starts from it.
+///
+/// Each [`Change`] is pushed into `sink` right after the save that made it,
+/// so on an error `sink` still holds the changes of what was saved.
 pub async fn evaluate(
     store: &Store,
     all: &[Watched],
     monitor: &Monitor,
     now: DateTime<Utc>,
+    sink: &mut Vec<Change>,
 ) -> Result<Evaluation, StoreError> {
     let cx = Cx {
         store,
         all,
         monitor,
         now,
+        sink: Mutex::new(sink),
     };
     let resolved = resolve(&monitor.target, &monitor.filter, all);
     let found = match resolved.broken {
@@ -162,7 +167,6 @@ pub async fn evaluate(
         state,
         stale: found.stale,
         notes: bound_notes(found.notes),
-        changes: found.changes,
     })
 }
 
@@ -199,7 +203,6 @@ fn bound_notes(mut notes: Vec<String>) -> Vec<String> {
 struct Found {
     notes: Vec<String>,
     stale: bool,
-    changes: Vec<Change>,
 }
 
 /// What one evaluation holds throughout.
@@ -208,6 +211,8 @@ struct Cx<'a> {
     all: &'a [Watched],
     monitor: &'a Monitor,
     now: DateTime<Utc>,
+    /// The caller's: each change goes in right after its save.
+    sink: Mutex<&'a mut Vec<Change>>,
 }
 
 /// What an alert should say now.
@@ -271,6 +276,17 @@ fn split_key(key: &str) -> Option<(&str, &str, &str)> {
 }
 
 impl Cx<'_> {
+    /// Hands the caller what a save just changed (nothing, when the save
+    /// was of an alert that says nothing).
+    fn note(&self, change: Option<Change>) {
+        if let Some(change) = change {
+            self.sink
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(change);
+        }
+    }
+
     /// Splits the sources by whether they have data, and evaluates the
     /// monitor over the ones that do.
     async fn find(&self, resolved: &Resolved) -> Result<Found, StoreError> {
@@ -289,11 +305,7 @@ impl Cx<'_> {
         if let (true, Some(&(_, why))) = (read.is_empty(), stale.first()) {
             let mut notes = vec![format!("no data: {}", why.reason())];
             notes.extend(left_out);
-            return Ok(Found {
-                notes,
-                stale: true,
-                changes: Vec::new(),
-            });
+            return Ok(Found { notes, stale: true });
         }
         let mut notes: Vec<String> = stale
             .iter()
@@ -308,13 +320,12 @@ impl Cx<'_> {
             .collect();
         notes.extend(left_out);
         let live = self.store.live_alerts(&self.monitor.id).await?;
-        let (changes, capped) = match self.monitor.kind {
+        let capped = match self.monitor.kind {
             MonitorKind::Each => self.evaluate_each(&read, live).await?,
             MonitorKind::Count => {
-                let changes = self
-                    .evaluate_count(&resolved.sources, !stale.is_empty(), live)
+                self.evaluate_count(&resolved.sources, !stale.is_empty(), live)
                     .await?;
-                (changes, false)
+                false
             }
         };
         if capped {
@@ -323,7 +334,6 @@ impl Cx<'_> {
         Ok(Found {
             notes,
             stale: false,
-            changes,
         })
     }
 
@@ -334,12 +344,12 @@ impl Cx<'_> {
         &self,
         read: &[&WatchedFilter],
         live: Vec<StoredAlert>,
-    ) -> Result<(Vec<Change>, bool), StoreError> {
+    ) -> Result<bool, StoreError> {
         let matches = self.read_matches(read).await?;
         let level = self.monitor.level.unwrap_or(AlertLevel::Warn);
         let by_key: HashMap<&str, &StoredAlert> =
             live.iter().map(|s| (s.key.as_str(), s)).collect();
-        let (mut changes, retired) = self.retire_gone(read, &live, &matches).await?;
+        let retired = self.retire_gone(read, &live, &matches).await?;
         // A ceiling on the live alerts: none opens while 500 are live.
         let mut room = MAX_EACH_ALERTS.saturating_sub(live.len().saturating_sub(retired));
         let mut capped = matches.capped;
@@ -359,9 +369,9 @@ impl Cx<'_> {
                 message: self.each_message(&w.decl, &m.item),
                 record: Some(alert_record(w, &m.item)),
             };
-            changes.extend(self.settle_alert(existing, want).await?);
+            self.note(self.settle_alert(existing, want).await?);
         }
-        Ok((changes, capped))
+        Ok(capped)
     }
 
     /// The matching records of each source, oldest first, until the cap.
@@ -427,8 +437,7 @@ impl Cx<'_> {
         read: &[&WatchedFilter],
         live: &[StoredAlert],
         matches: &Matches<'_>,
-    ) -> Result<(Vec<Change>, usize), StoreError> {
-        let mut changes = Vec::new();
+    ) -> Result<usize, StoreError> {
         let mut retired = 0;
         let mut asked: Vec<Vec<(&StoredAlert, &str)>> = vec![Vec::new(); read.len()];
         for stored in live.iter().filter(|s| !matches.keys.contains(&s.key)) {
@@ -438,7 +447,7 @@ impl Cx<'_> {
                 no_longer_watched(&self.monitor.target, self.all, plugin, kind)
             });
             let Some((plugin, kind, id)) = parts.filter(|_| !stray) else {
-                changes.extend(self.retire(stored).await?);
+                self.note(self.retire(stored).await?);
                 retired += 1;
                 continue;
             };
@@ -457,12 +466,12 @@ impl Cx<'_> {
             let gone = self.gone_ids(source, &ids, matches.capped).await?;
             for (stored, id) in group {
                 if gone.contains(id) {
-                    changes.extend(self.retire(stored).await?);
+                    self.note(self.retire(stored).await?);
                     retired += 1;
                 }
             }
         }
-        Ok((changes, retired))
+        Ok(retired)
     }
 
     /// Of `ids`, the records of `source` that may be taken as gone. When its
@@ -524,9 +533,9 @@ impl Cx<'_> {
         sources: &[WatchedFilter],
         any_stale: bool,
         live: Vec<StoredAlert>,
-    ) -> Result<Vec<Change>, StoreError> {
+    ) -> Result<(), StoreError> {
         if any_stale || sources.is_empty() || sources.iter().any(|s| s.watched.listing) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut total: u64 = 0;
         for s in sources.iter().filter(|s| s.filter.is_some()) {
@@ -537,20 +546,19 @@ impl Cx<'_> {
                 .await?;
             total = total.saturating_add(n);
         }
-        let mut changes = Vec::new();
         let mut existing: Option<&StoredAlert> = None;
         for stored in &live {
             if stored.key.is_empty() && existing.is_none() {
                 existing = Some(stored);
             } else {
                 // An alert of a record, kept from when this was an `each`.
-                changes.extend(self.retire(stored).await?);
+                self.note(self.retire(stored).await?);
             }
         }
         match count_level(self.monitor, total) {
             None => {
                 if let Some(stored) = existing {
-                    changes.extend(self.retire(stored).await?);
+                    self.note(self.retire(stored).await?);
                 }
             }
             Some(level) => {
@@ -560,10 +568,10 @@ impl Cx<'_> {
                     message: self.count_message(total),
                     record: None,
                 };
-                changes.extend(self.settle_alert(existing, want).await?);
+                self.note(self.settle_alert(existing, want).await?);
             }
         }
-        Ok(changes)
+        Ok(())
     }
 
     /// Brings the alert of `existing` (none: a new one) to `want`: a new one

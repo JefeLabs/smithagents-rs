@@ -810,9 +810,10 @@ impl MonitorService {
         Ok(present(stored.alert, mute, now))
     }
 
-    /// One evaluation of `id`, with the lock held by the caller. Each alert
-    /// event is published right after the alert's own save, so a store
-    /// failure on a later change loses no event already saved as announced.
+    /// One evaluation of `id`, with the lock held by the caller. The alert
+    /// events are published after the evaluation, for every change it saved
+    /// even when it then failed part way, so a store failure on a later
+    /// change loses no event of what was already saved.
     async fn evaluate_in(&self, id: &str) -> Result<Ran, MonitorError> {
         let now = self.now();
         let loaded = self.load().await?;
@@ -824,10 +825,14 @@ impl MonitorService {
             });
         }
         let all = self.sources.watched();
-        let found = evaluate(&self.store, &all, &before, now).await?;
-        for change in &found.changes {
-            self.announce(change, &before, now).await?;
-        }
+        // What the evaluation saved is announced whether it finished or
+        // failed part way: its own error is the one returned, and no monitor
+        // row is saved nor `monitor_updated` sent for it.
+        let mut changes = Vec::new();
+        let evaluated = evaluate(&self.store, &all, &before, now, &mut changes).await;
+        let announced = self.announce_all(&changes, &before, now).await;
+        let found = evaluated?;
+        announced?;
         let mut row = loaded.row_of(&before, now);
         if found.state != before.state || row.state_since.is_none() {
             row.state_since = Some(now);
@@ -840,12 +845,24 @@ impl MonitorService {
         self.store.save_monitor_row(&row).await?;
         let open = self.open_count(id).await?;
         let monitor = show(before.clone(), Some(&row), open, now);
-        let changed = !found.changes.is_empty() || differs(&before, &monitor);
+        let changed = !changes.is_empty() || differs(&before, &monitor);
         Ok(Ran { monitor, changed })
     }
 
-    /// What one change of an evaluation says to the world, published as it
-    /// is made: an alert that opens or rises and is not muted is raised (and
+    /// Announces `changes` in order; stops at the first announce that fails.
+    async fn announce_all(
+        &self,
+        changes: &[Change],
+        monitor: &Monitor,
+        now: DateTime<Utc>,
+    ) -> Result<(), MonitorError> {
+        for change in changes {
+            self.announce(change, monitor, now).await?;
+        }
+        Ok(())
+    }
+
+    /// What one change of an evaluation says to the world: an alert that opens or rises and is not muted is raised (and
     /// marked notified), one that recovers and is not muted is recovered,
     /// and a muted one, or one whose level fell, says nothing here (the
     /// monitor's update tells it).
