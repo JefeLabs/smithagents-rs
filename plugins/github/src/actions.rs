@@ -27,6 +27,7 @@ use smithagents_plugin_sdk::{
 
 use crate::{checked_url, http, opt_str, valid_repo};
 
+mod create_issue;
 mod open_pull_request;
 
 /// A record without a repository or a number the plugin can address.
@@ -179,6 +180,7 @@ pub fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, Plugi
         "comment" => plan_comment(req),
         "set_state" => plan_set_state(host, req),
         "open_pull_request" => open_pull_request::plan(host, req),
+        "create_issue" => create_issue::plan(req),
         other => Err(unknown_action(other)),
     }
 }
@@ -277,6 +279,9 @@ pub fn complete(
     let status = answer.status;
     if req.action == "open_pull_request" {
         return open_pull_request::complete(answer);
+    }
+    if req.action == "create_issue" {
+        return create_issue::complete(answer);
     }
     accepted(answer, message)?;
     let (target, message) = match req.action.as_str() {
