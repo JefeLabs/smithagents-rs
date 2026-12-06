@@ -152,7 +152,8 @@ fn an_argument_may_hold_a_newline_and_the_call_stays_one_line() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "one\ntwo\n");
-    let sent = ["version", "a\nb \"q\" \\ c\n", "\n"];
+    // A real backslash then `n` is not a newline: the escape order decides.
+    let sent = ["version", "a\nb \"q\" \\ c\n", "\n", "a\\nb", "\\\n\\n"];
     assert!(docker(&fake, &sent).status.success());
     let log = read(&fake.dir().join("calls.log"));
     assert_eq!(log.lines().count(), 2, "one line a call: {log}");
@@ -856,9 +857,12 @@ fn a_volume_a_running_container_mounts_is_not_removed() {
     let mut reaper = Reaper::default();
     start_named(&mut reaper, &fake, "sa-1", &["sleep", "30"]);
     assert_volume_w_is_refused(&fake);
-    assert!(docker(&fake, &["volume", "rm", "-f", "other"])
+    assert!(docker(&fake, &["volume", "create", "other"])
         .status
         .success());
+    let removed = docker(&fake, &["volume", "rm", "-f", "other"]);
+    assert_eq!(text(&removed.stdout), "other\n", "an unmounted volume goes");
+    assert!(!fake.dir().join("volumes/other").exists());
     assert!(docker(&fake, &["rm", "-f", "sa-1"]).status.success());
     reaper.disarm();
 }

@@ -2304,7 +2304,7 @@ async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
 #[cfg(unix)]
 impl Daemon {
     /// Starts `smithagentsd --home <home> --claude-bin <fake-claude> <extra>`
-    /// with `env` as its whole environment, and both switches, logging to
+    /// with `env` as its whole environment, and the three switches, logging to
     /// `<dir>/<name>.log`.
     fn spawn_in_env(
         dir: &Path,

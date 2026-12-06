@@ -43,7 +43,8 @@
 #              a `run` (docker, claude, ...: exit 127) unless a file of that
 #              name is already there; a test puts its own fakes there
 # An argument with a control character other than a newline fails (97) before
-# anything is recorded; a newline is recorded as \n (a call is one line). With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
+# anything is recorded; a newline is recorded as \n (a call is one line).
+# With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
 # (smithagents_test_support::warm, once per copy, untimed).
 dir=$(cd "$(dirname "$0")/../docker" 2>/dev/null && pwd -P) || {
   echo "fake-docker: no control folder beside it" >&2; exit 98
