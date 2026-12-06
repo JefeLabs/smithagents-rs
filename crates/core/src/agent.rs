@@ -223,7 +223,8 @@ pub enum Isolation {
     /// A git worktree of the repository.
     #[default]
     Worktree,
-    /// A worktree inside a container.
+    /// A clone of the repository in a volume of its own, worked on in a
+    /// container.
     Container,
 }
 

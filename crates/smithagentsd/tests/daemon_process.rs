@@ -2963,7 +2963,7 @@ fn every_cleared_environment_keeps_both_switches() {
     assert!(
         unlisted.is_empty(),
         "these files clear an environment, so cargo's [env] does not reach what they start: \
-         give a daemon they start both switches, then name each here with how: {unlisted:?}"
+         give a daemon they start the three switches, then name each here with how: {unlisted:?}"
     );
     // A listed file that clears no environment any more (or is gone) is a
     // stale entry: its note would exempt the next file of that name.

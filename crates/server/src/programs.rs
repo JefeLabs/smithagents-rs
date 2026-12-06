@@ -786,7 +786,8 @@ impl ProgramService {
     }
 
     /// Every program, in [`AgentProgram::ALL`]'s order, and git, from the
-    /// held answers: runs nothing and waits for nothing.
+    /// held answers: runs nothing; reads from the store whether the container
+    /// engine is wanted.
     pub async fn status(&self) -> ProgramsStatus {
         if let Some(engine) = &self.engine {
             // Reads the store for whether the engine is wanted; runs nothing.

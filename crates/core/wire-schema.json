@@ -1337,7 +1337,7 @@
             },
             {
               "const": "container",
-              "description": "A worktree inside a container.",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
               "type": "string"
             }
           ]
@@ -1529,7 +1529,7 @@
             },
             {
               "const": "container",
-              "description": "A worktree inside a container.",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
               "type": "string"
             }
           ]
@@ -4739,7 +4739,7 @@
             },
             {
               "const": "container",
-              "description": "A worktree inside a container.",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
               "type": "string"
             }
           ]
@@ -7246,7 +7246,7 @@
             },
             {
               "const": "container",
-              "description": "A worktree inside a container.",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
               "type": "string"
             }
           ]
@@ -11818,7 +11818,7 @@
         },
         {
           "const": "container",
-          "description": "A worktree inside a container.",
+          "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
           "type": "string"
         }
       ],
@@ -11868,7 +11868,7 @@
             },
             {
               "const": "container",
-              "description": "A worktree inside a container.",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
               "type": "string"
             }
           ]
