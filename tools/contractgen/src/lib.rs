@@ -39,7 +39,9 @@ use smithagents_core::program::{ProgramStatus, ProgramsStatus};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
-use smithagents_core::sign_ins::{SignInCheckRequest, SignInSettingsRequest, SignInsOverview};
+use smithagents_core::sign_ins::{
+    SignInAgentsRequest, SignInCheckRequest, SignInSettingsRequest, SignInsOverview,
+};
 use uuid::Uuid;
 
 const WIRE_SCHEMA_REL: &str = "crates/core/wire-schema.json";
@@ -284,6 +286,7 @@ macro_rules! wire_types {
             SetIntentProgramRequest,
             SetSourceControlRequest,
             ShapeRecords,
+            SignInAgentsRequest,
             SignInCheckRequest,
             SignInSettingsRequest,
             SignInsOverview,

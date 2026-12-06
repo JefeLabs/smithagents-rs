@@ -339,6 +339,21 @@ pub fn hold_sentence(program: AgentProgram, reason: HoldReason) -> String {
         HoldReason::Failing => format!(
             "{name}'s last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when {name} is tried again, and has Try again."
         ),
+        HoldReason::AccountOnHold => format!(
+            "the agents' {name} account is on hold, so its agents wait. When it is restored, Check now in Sign-ins."
+        ),
+        HoldReason::Organization => format!(
+            "the agents' {name} sign-in is not allowed by its organization, so its agents wait. Assign another in Sign-ins."
+        ),
+        HoldReason::SignedOut => format!(
+            "{name} is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now."
+        ),
+        HoldReason::OtherSignIn => format!(
+            "{name} runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now."
+        ),
+        HoldReason::Gone => format!(
+            "the sign-in assigned to {name} is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there."
+        ),
         HoldReason::Unrecognised => format!("{name} is held, so its agents wait."),
     }
 }
@@ -364,6 +379,29 @@ mod tests {
         state.run_ended(RunEnd::BeforeBegan, now);
         assert_eq!(state.run_ended(RunEnd::BeforeBegan, now), Change::Held);
         state
+    }
+
+    #[test]
+    fn the_new_reasons_have_the_designs_sentences_and_refused_keeps_e1s() {
+        let p = AgentProgram::ClaudeCode;
+        assert_eq!(hold_sentence(p, HoldReason::Gone),
+            "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.");
+        assert_eq!(
+            hold_sentence(p, HoldReason::SignedOut),
+            "Claude Code is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now."
+        );
+        assert_eq!(
+            hold_sentence(p, HoldReason::AccountOnHold),
+            "the agents' Claude Code account is on hold, so its agents wait. When it is restored, Check now in Sign-ins."
+        );
+        assert_eq!(
+            hold_sentence(p, HoldReason::Organization),
+            "the agents' Claude Code sign-in is not allowed by its organization, so its agents wait. Assign another in Sign-ins."
+        );
+        assert_eq!(hold_sentence(p, HoldReason::OtherSignIn),
+            "Claude Code runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now.");
+        assert!(hold_sentence(p, HoldReason::Refused)
+            .contains("press Try again in Settings, Agent defaults"));
     }
 
     #[test]

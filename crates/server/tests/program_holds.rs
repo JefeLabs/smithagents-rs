@@ -366,7 +366,7 @@ async fn raw_pool(dir: &Path) -> Result<sqlx::SqlitePool, sqlx::Error> {
 async fn write_newer_hold(pool: &sqlx::SqlitePool, program: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO program_holds (program, reason, since, until, backoff_mins, probing, under) \
-         VALUES (?, 'signed_out', '2026-12-05T10:00:00.000000000Z', \
+         VALUES (?, 'next_reason', '2026-12-05T10:00:00.000000000Z', \
          '2026-12-05T10:05:00.000000000Z', 15, 0, 'a-made-up-digest')",
     )
     .bind(program)
@@ -408,7 +408,7 @@ async fn a_hold_with_a_reason_this_build_does_not_know_is_never_rewritten() {
     let pool = raw_pool(dir.path()).await.unwrap();
     write_newer_hold(&pool, "codex").await.unwrap();
     let written = stored_row(&pool, "codex").await.unwrap();
-    assert_eq!(written.as_ref().map(|r| r[0].as_str()), Some("signed_out"));
+    assert_eq!(written.as_ref().map(|r| r[0].as_str()), Some("next_reason"));
 
     let clock = fixed_clock(base());
     let fx = fixture(store, clock.clone(), true).await;

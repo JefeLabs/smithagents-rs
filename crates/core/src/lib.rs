@@ -29,7 +29,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// events alert_raised, alert_recovered and monitor_updated.
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
-pub const PROTOCOL: u32 = 11;
+/// 12: sign-in assignment: PUT /v1/sign-ins/agents/{program}, POST
+/// /v1/sign-ins/agents/{program}/sign-out, and a program hold's reasons
+/// account_on_hold, organization, signed_out, other_sign_in and gone.
+pub const PROTOCOL: u32 = 12;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

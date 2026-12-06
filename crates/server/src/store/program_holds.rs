@@ -170,7 +170,7 @@ mod tests {
                       probing, under) VALUES (?, ?, '2026-12-05T10:00:00.000000000Z', NULL, 15, 0, NULL)";
         sqlx::query(insert)
             .bind("codex")
-            .bind("signed_out")
+            .bind("next_reason")
             .execute(store.state.writer())
             .await
             .unwrap();
