@@ -124,7 +124,7 @@ impl Fx {
     }
 }
 
-/// Task 4's `DeclaredCheck` of the vault.
+/// The `DeclaredCheck` of the vault's `[sign_in]`.
 fn vault_check() -> DeclaredCheck {
     DeclaredCheck {
         plugin_id: "fake-vault".into(),

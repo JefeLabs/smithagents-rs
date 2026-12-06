@@ -16,8 +16,8 @@ use smithagents_server::plugins::{LoadedPlugin, Origin, PluginBackend};
 
 /// The vault's manifest: its command, given the vault's own secret `config`
 /// as `FAKE_VAULT_CONFIG`, the secrets role bound to that command, and its
-/// `[sign_in]` (Task 2 of the sign-in service: `login`, `logout` and a
-/// `status` check whose exit 4 means signed out).
+/// `[sign_in]` (the vault's: `login`, `logout` and a `status` check whose
+/// exit 4 means signed out).
 pub const VAULT_MANIFEST: &str = r#"id = "fake-vault"
 name = "Fake Vault"
 version = "0.1.0"

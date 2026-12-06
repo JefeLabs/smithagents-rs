@@ -553,7 +553,7 @@ mod tests {
     use crate::sign_ins::{DeclaredCheck, RowCheck};
 
     /// A small manifest of the shape of the built-in GitHub plugin: a
-    /// command, a secret taken from it, and the sign-in table of Task 2.
+    /// command, a secret taken from it, and a `[sign_in]` table.
     const GITHUB_LIKE: &str = "id = \"github\"\nname = \"GitHub\"\nversion = \"0.1.0\"\n\
         contract = 1\nhost = \"in-process\"\nhosts = [\"api.github.com\"]\n\n\
         [[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\n\
