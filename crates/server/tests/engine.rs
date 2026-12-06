@@ -79,7 +79,10 @@ fn the_file_is_the_flag_s_else_the_folders_and_under_the_guard_the_flag_s_only()
         flag: "--docker-bin".into(),
         to: OverrideTo::Name("docker-dev".into()),
     });
-    assert!(EngineLookup::new(vec![bin], named, true).file() == EngineFile::NotFound);
+    assert!(
+        EngineLookup::new(vec![bin.clone()], named.clone(), true).file() == EngineFile::Guarded
+    );
+    assert!(EngineLookup::new(vec![bin], named, false).file() == EngineFile::NotFound);
     assert!(EngineLookup::flagged(fake.file()).is_guarded());
     assert!(!format!("{:?}", EngineLookup::flagged(fake.file()))
         .contains(&tmp.path().display().to_string()));
@@ -97,29 +100,41 @@ async fn under_the_guard_docker_named_by_the_flag_is_never_looked_up() {
         &bin.join("docker"),
         &format!("echo ran > '{}'", marker.display()),
     );
-    let named = || {
+    let named = |name: &str| {
         Some(CommandOverride {
             flag: "--docker-bin".into(),
-            to: OverrideTo::Name("docker".into()),
+            to: OverrideTo::Name(name.into()),
         })
     };
-    let guarded = EngineLookup::new(vec![bin.clone()], named(), true);
-    assert!(guarded.file() == EngineFile::Guarded);
-    let answer = check_engine(&guarded, BUILT_IMAGE, Duration::from_secs(10), path_only()).await;
-    assert_eq!(
-        (answer.status.state, answer.file),
-        (EngineState::Guarded, None)
+    // `podman` is another command a flag can name: under the guard it is never looked up either.
+    let podman = smithagents_test_support::shell_script(
+        &bin.join("podman"),
+        &format!("echo ran > '{}'", marker.display()),
     );
-    assert!(!marker.exists(), "the guarded lookup ran a docker");
+    for name in ["docker", "podman"] {
+        let guarded = EngineLookup::new(vec![bin.clone()], named(name), true);
+        assert!(guarded.file() == EngineFile::Guarded, "{name}");
+        let answer =
+            check_engine(&guarded, BUILT_IMAGE, Duration::from_secs(10), path_only()).await;
+        assert_eq!(
+            (answer.status.state, answer.file),
+            (EngineState::Guarded, None),
+            "{name}"
+        );
+        assert!(!marker.exists(), "the guarded lookup ran {name}");
+    }
     // The guard off: the same name is looked up as `docker` itself is (it runs nothing here).
-    let open = EngineLookup::new(vec![bin], named(), false);
-    assert!(
-        open.file()
-            == EngineFile::Found {
-                path: docker,
-                flagged: true
-            }
-    );
+    for (name, path) in [("docker", docker), ("podman", podman)] {
+        let open = EngineLookup::new(vec![bin.clone()], named(name), false);
+        assert!(
+            open.file()
+                == EngineFile::Found {
+                    path,
+                    flagged: true
+                },
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

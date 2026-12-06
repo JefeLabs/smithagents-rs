@@ -72,9 +72,10 @@ impl EngineLookup {
     /// [`EngineFile::FlagUnusable`] (the folders are never searched in its
     /// place); a flag that names a command is looked up under that name; with
     /// no flag and the guard on, [`EngineFile::Guarded`], without a look at
-    /// any folder. Under the guard a flag that names `docker` itself
-    /// (`--docker-bin docker`) is the same as no flag: `Guarded`, since it
-    /// would look `docker` up in the folders; any other name is looked up.
+    /// any folder. Under the guard a flag that names a command
+    /// (`--docker-bin docker`, `--docker-bin podman`) is the same as no flag:
+    /// `Guarded`, since it would look the name up in the folders; only a file
+    /// counts under the guard.
     pub fn file(&self) -> EngineFile {
         match self.flag().map(|over| &over.to) {
             Some(OverrideTo::Path(path)) => match self.finder.find(DOCKER) {
@@ -85,8 +86,9 @@ impl EngineLookup {
                 None => EngineFile::FlagUnusable(path.clone()),
             },
             // The finder's guard is skipped when an override names the
-            // command, so `--docker-bin docker` is answered here.
-            Some(OverrideTo::Name(name)) if self.guarded && name == DOCKER => EngineFile::Guarded,
+            // command, so a name (`docker`, `podman`) is answered here: under
+            // the guard only a file counts.
+            Some(OverrideTo::Name(_)) if self.guarded => EngineFile::Guarded,
             Some(OverrideTo::Name(_)) => self.found(true),
             None if self.guarded => EngineFile::Guarded,
             None => self.found(false),
