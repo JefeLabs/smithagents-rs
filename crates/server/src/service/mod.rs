@@ -45,7 +45,9 @@ use crate::paths::Paths;
 use crate::program_hold::{RunEnd, RunWatch};
 use crate::programs::{ProgramService, Use};
 use crate::repo_coord::RepoCoordinator;
-use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
+use crate::secrets::{
+    masked_events, AgentEnv, AgentEnvSource, EnvRefusal, Masker, AGENT_ENV_CLASS,
+};
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 
@@ -349,7 +351,9 @@ impl AgentService {
         self.inner.tasks.shutdown(grace).await
     }
 
-    /// The agent environment now, or `AgentEnvUnresolved` with its sentence.
+    /// The agent environment now, `AgentEnvUnresolved` with its sentence, or
+    /// `ProgramHeld` with the hold's when the source holds the program (a
+    /// sign-in that is gone).
     ///
     /// The source is asked each time: nothing of an environment is kept from
     /// one call to the next. Without a source, no variables.
@@ -368,12 +372,17 @@ impl AgentService {
                 .and_then(|rules| rules.program_of(name))
                 .is_some_and(|owner| owner != program)
         };
-        match source.agent_env_for(program, &skip).await {
+        match source.agent_env_checked(program, &skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)
             }
-            Err(sentence) => Err(ServiceError::AgentEnvUnresolved(sentence)),
+            Err(EnvRefusal::Unresolved(sentence)) => {
+                Err(ServiceError::AgentEnvUnresolved(sentence))
+            }
+            // A hold, as any other: what asked waits (a message is refused
+            // and not kept, an intent stays queued).
+            Err(EnvRefusal::Held(sentence)) => Err(ServiceError::ProgramHeld(sentence)),
         }
     }
 }

@@ -5100,7 +5100,9 @@ mod program {
     use smithagents_server::intents::AgentDefaultsRequest;
     use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
     use smithagents_server::programs::ProgramService;
-    use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
+    use smithagents_server::secrets::{
+        AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn,
+    };
 
     use super::*;
 
@@ -5380,6 +5382,45 @@ mod program {
         assert_eq!(
             failure(&failed),
             (1, format!("polish pass 1 could not start: {sentence}"))
+        );
+    }
+
+    /// A source that holds every program it is asked for: what the sign-in
+    /// service answers for an assignment whose pointer is gone, with no hold
+    /// in place yet when it is asked.
+    struct Held(&'static str);
+
+    #[async_trait]
+    impl AgentEnvSource for Held {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            Ok(AgentEnv::default())
+        }
+
+        async fn agent_env_checked(
+            &self,
+            _program: AgentProgram,
+            _skip: &SkipFn<'_>,
+        ) -> Result<AgentEnv, EnvRefusal> {
+            Err(EnvRefusal::Held(self.0.to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_polish_pass_under_a_gone_assignment_fails_held_with_the_gone_sentence() {
+        let gone = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. \
+                    Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        connect_programs_with(&mut f, Some(Arc::new(Held(gone)))).await;
+
+        let pass = f.svc.create(text_request(&repo)).await.unwrap();
+
+        // Held, as `pass_admitted` fails a pass: the person's message is the
+        // hold's sentence, never the environment's.
+        let failed = f.wait(pass.id, is_failed).await;
+        assert_eq!(
+            failure(&failed),
+            (1, format!("polish pass 1 could not start: {gone}"))
         );
     }
 

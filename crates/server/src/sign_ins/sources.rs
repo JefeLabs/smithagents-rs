@@ -15,13 +15,15 @@ use std::sync::{Mutex, PoisonError};
 use async_trait::async_trait;
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::HoldReason;
 use smithagents_core::secrets::{SecretsOverview, SignInRules};
 use smithagents_core::sign_ins::{SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandRunError, Secret};
 
+use super::assignment::{digest, under, Origin};
 use super::claude::{
     env_outcome, folder_not_made_outcome, gone_outcome, in_effect, outcome, run_auth_status,
-    unusable_outcome, StatusRun,
+    unusable_outcome, StatusRun, FOLDER_NOT_MADE,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
 use super::folders::{make_own_folder, own_folder};
@@ -29,8 +31,9 @@ use super::record::{self, upgrade, SignInsRecord};
 use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts, HoldView};
 use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInOptions, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
+use crate::program_hold::hold_sentence;
 use crate::programs::ProgramService;
-use crate::secrets::{AgentEnv, SecretsService};
+use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
 use crate::store::{Store, StoreError};
 
 /// The words the log says of a check's end.
@@ -200,6 +203,69 @@ impl DaemonSources {
             tracing::warn!("the sign-in record could not be upgraded; the next start tries again");
         }
         up.record
+    }
+
+    /// `env` with the program's own sign-in folder, which is made first. A
+    /// program that has no folder (agy keeps its login for the whole user)
+    /// is given `env` as it is. The error is logged by its kind alone: its
+    /// text can name a path.
+    fn with_folder(
+        &self,
+        env: AgentEnv,
+        program: AgentProgram,
+        rules: &SignInRules,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        match with_own_folder(env.clone(), &self.home, program, rules) {
+            Ok((env, _folder)) => Ok(env),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(env),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "the daemon's own sign-in folder could not be made");
+                Err(EnvRefusal::Unresolved(FOLDER_NOT_MADE.to_owned()))
+            }
+        }
+    }
+
+    /// `env`, unless the choice is `secrets` and none of the program's
+    /// sign-in variables is in it: what was assigned is gone, and an agent
+    /// started now would run under the machine's sign-in. The program is
+    /// held (`gone`, which keeps E1's `limit` and `failing`: the hold is
+    /// still there to be read) and what asked waits; a store that cannot keep
+    /// the hold is logged by a fixed sentence and refuses all the same.
+    async fn unless_gone(
+        &self,
+        env: AgentEnv,
+        program: AgentProgram,
+        rules: &SignInRules,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        if env
+            .names()
+            .any(|name| rules.program_of(name) == Some(program))
+        {
+            return Ok(env);
+        }
+        let digest = digest(SignInChoice::Secrets, &[]);
+        let kept = self
+            .programs
+            .set_hold_if(
+                program,
+                |held| {
+                    held.is_none_or(|r| {
+                        !matches!(r.reason, HoldReason::Limit | HoldReason::Failing)
+                    })
+                },
+                HoldReason::Gone,
+                None,
+                Some(under(Origin::Check, &digest)),
+            )
+            .await;
+        if kept.is_err() {
+            tracing::warn!("the hold of a sign-in that is gone could not be kept");
+        }
+        Err(EnvRefusal::Held(hold_sentence(
+            program,
+            HoldReason::Gone,
+            true,
+        )))
     }
 
     /// Says how a check ended: its row id and one word.
@@ -376,6 +442,31 @@ impl SignInSources for DaemonSources {
                 declared,
             } => self.check_plugin(id, secrets_of, declared.as_ref()).await,
         }
+    }
+
+    async fn agent_env(
+        &self,
+        record: &SignInsRecord,
+        program: AgentProgram,
+        skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        // The secrets service first: what does not resolve is refused as it
+        // always was, never read as a pointer that is gone.
+        let env = self
+            .secrets
+            .agent_env_except(skip)
+            .await
+            .map_err(EnvRefusal::Unresolved)?;
+        let rules = self.programs.rules();
+        match record.assignment(program).choice {
+            SignInChoice::Machine => Ok(env),
+            SignInChoice::OwnFolder => self.with_folder(env, program, &rules),
+            SignInChoice::Secrets => self.unless_gone(env, program, &rules).await,
+        }
+    }
+
+    async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
+        self.secrets.agent_env_except(skip).await
     }
 
     async fn load(&self) -> SignInsRecord {

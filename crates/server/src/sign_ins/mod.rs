@@ -24,6 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture, FutureExt, Shared};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
+use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
 use crate::store::StoreError;
 use record::SignInsRecord;
 use rows::{hold_state, refusal_sentence};
@@ -152,6 +154,31 @@ pub trait SignInSources: Send + Sync + 'static {
         record: &SignInsRecord,
         options: &SignInOptions,
     ) -> Option<Checked>;
+
+    /// The environment an agent of `program` runs in under what `record`
+    /// assigns it: the secrets service's answer for the program, the
+    /// program's own sign-in folder added for the choice `own_folder`; and,
+    /// for the choice `secrets` with none of the program's variables left in
+    /// `[agent_env]`, no environment at all but a hold ([`EnvRefusal::Held`]).
+    /// Runs no program and waits on nothing of the service's own loop.
+    ///
+    /// # Errors
+    /// [`EnvRefusal::Unresolved`] when the environment cannot be put
+    /// together or the folder cannot be made; [`EnvRefusal::Held`] when what
+    /// was assigned is gone.
+    async fn agent_env(
+        &self,
+        record: &SignInsRecord,
+        program: AgentProgram,
+        skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal>;
+
+    /// The environment of no program in particular, as the secrets service
+    /// answers it: no folder is added and nothing is held.
+    ///
+    /// # Errors
+    /// The sentence that says why the environment could not be put together.
+    async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String>;
 
     /// The record of the service's settings.
     async fn load(&self) -> SignInsRecord;
@@ -365,6 +392,53 @@ impl SignInService {
     }
 }
 
+/// The service is the agents' environment source: every turn, start and
+/// polish pass of every program asks it, and it answers what the secrets
+/// service does for the program, with the daemon's own sign-in folder added
+/// for the choice `own_folder` and a hold for an assignment that has gone.
+/// It reads the record the service holds and never waits on its loop.
+///
+/// B4 adds `container_git` to the trait: this source delegates it to the
+/// secrets service the day it exists, or the push credential of a container
+/// agent vanishes.
+#[async_trait]
+impl AgentEnvSource for SignInService {
+    /// No program asked: the secrets service's answer, no folder, no hold.
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        self.inner.sources.agent_env_plain(&|_| false).await
+    }
+
+    /// No program asked: the secrets service's answer, no folder, no hold.
+    async fn agent_env_except(
+        &self,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
+        self.inner.sources.agent_env_plain(skip).await
+    }
+
+    /// The checked answer with its refusal told as its sentence, so a caller
+    /// of this older method never runs under the machine's sign-in for a
+    /// pointer that is gone.
+    async fn agent_env_for(
+        &self,
+        program: AgentProgram,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
+        self.agent_env_checked(program, skip)
+            .await
+            .map_err(EnvRefusal::into_sentence)
+    }
+
+    async fn agent_env_checked(
+        &self,
+        program: AgentProgram,
+        skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        let record = self.inner.record().await;
+        self.inner.sources.agent_env(&record, program, skip).await
+    }
+}
+
 /// What stops the service's own work: [`SignInService::start`] gives it.
 pub struct SignInServiceHandle {
     cancel: CancellationToken,
@@ -397,6 +471,10 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
         .and_then(|agents| agents.hold.as_ref())
         .map(|hold| HoldReason::from(hold.reason))
         .and_then(|reason| Some((reason, hold_state(reason)?)));
+    // What the plan made of the row before any check: worse than unchecked
+    // only for a hold or a pointer that is gone, which a check made earlier
+    // cannot have seen.
+    let planned = row.state;
     match held {
         Some((reason, state)) if state != last.state && state.worse(last.state) == state => {
             row.state = state;
@@ -404,6 +482,11 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
                 row.message = Some(sentence);
             }
         }
+        // The plan's own state and sentence (a pointer that is gone, told
+        // before any hold stands) stay when they are worse than the check's.
+        _ if planned.counts_as_signed_out()
+            && planned != last.state
+            && planned.worse(last.state) == planned => {}
         _ => {
             row.state = last.state;
             row.message = last.message.clone();
@@ -1115,6 +1198,19 @@ mod tests {
                 .or_else(|| Some(signed_in(at())))
         }
 
+        async fn agent_env(
+            &self,
+            _record: &SignInsRecord,
+            _program: AgentProgram,
+            _skip: &SkipFn<'_>,
+        ) -> Result<AgentEnv, EnvRefusal> {
+            Ok(AgentEnv::default())
+        }
+
+        async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
+            Ok(AgentEnv::default())
+        }
+
         async fn load(&self) -> SignInsRecord {
             self.record.lock().unwrap().clone()
         }
@@ -1255,6 +1351,45 @@ mod tests {
             Some("a check's own sentence")
         );
         assert!(!format!("{:?}", plan_with_hold(HoldReason::Refused)).contains("digest"));
+    }
+
+    #[test]
+    fn a_check_made_before_a_pointer_was_removed_reads_the_gone_state_and_not_the_stale_check() {
+        let gone = agents_row(&AgentsFacts {
+            gone: true,
+            assignment: Assignment {
+                choice: smithagents_core::sign_ins::SignInChoice::Secrets,
+                ..Assignment::default()
+            },
+            ..claude_facts()
+        });
+        // No hold has been set yet (it comes with the next check or the next
+        // start): the row says what is true now.
+        let stale = merged(&gone, Some(&signed_in_check()), false);
+        assert_eq!(stale.state, SignInState::SignedOut);
+        assert!(stale
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code is gone")));
+        // A check that is as bad keeps its own sentence; a worse one wins.
+        let signed_out = Checked {
+            state: SignInState::SignedOut,
+            message: Some("a check's own sentence".into()),
+            ..signed_in_check()
+        };
+        assert_eq!(
+            merged(&gone, Some(&signed_out), false).message.as_deref(),
+            Some("a check's own sentence")
+        );
+        let refused = Checked {
+            state: SignInState::Refused,
+            message: Some("a refusal".into()),
+            ..signed_in_check()
+        };
+        assert_eq!(
+            merged(&gone, Some(&refused), false).state,
+            SignInState::Refused
+        );
     }
 
     /// A plugin row whose check is declared, as `rows()` gives it.

@@ -77,7 +77,7 @@ const OTHER_FOLDER: &str =
 /// The row's sentence when the folder Claude Code printed cannot be matched.
 const FOLDER_NOT_MATCHED: &str = "This daemon could not match the configuration folder Claude Code reported with its own, so it cannot say which login it read.";
 /// The row's sentence when the daemon's own folder could not be made.
-const FOLDER_NOT_MADE: &str = "This daemon's sign-in folder could not be made.";
+pub const FOLDER_NOT_MADE: &str = "This daemon's sign-in folder could not be made.";
 
 /// How Claude Code says it signs in: the six spellings of `authMethod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -47,6 +47,12 @@ impl AgentService {
         }
         let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
+            Err(e @ ServiceError::ProgramHeld(_)) => {
+                // A hold the source made while it resolved: logged as any
+                // refusal for a hold, not as the environment's.
+                self.log_held_refusal(id, agent.program, &e);
+                return Err(e);
+            }
             Err(e) => {
                 self.log_refusal(id, &e);
                 return Err(e);

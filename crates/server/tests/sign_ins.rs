@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +30,7 @@ use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState};
-use smithagents_plugin_host::{CommandOverride, OverrideTo};
+use smithagents_plugin_host::{CommandOverride, OverrideTo, Secret};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
@@ -40,9 +41,10 @@ use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, Origin, PluginManager};
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::secrets::SecretsService;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::assignment::Assignment;
+use smithagents_server::sign_ins::claude::{run_auth_status_from, StatusRun, CHECK_TIMEOUT};
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::sources::DaemonSources;
 use smithagents_server::sign_ins::{SignInOptions, SignInService, SignInSources};
@@ -119,6 +121,9 @@ struct Opts {
     /// variable in `[agent_env]`: its pointer is gone. Written before the
     /// service starts.
     secrets_choice: bool,
+    /// The settings row holds Codex's `own_folder` choice. Written before
+    /// the service starts.
+    codex_own_folder: bool,
     /// The exit status of the stand-in's `claude auth status`.
     auth_exit: Option<u8>,
     /// The service's options (`SignInService::with_options`); the default
@@ -191,7 +196,7 @@ impl Fx {
             .await
             .map_err(|e| e.to_string())?;
         if opts.codex_agent {
-            Fx::open_codex_agent(&store).await?;
+            Fx::open_agent(&store, AgentProgram::Codex).await?;
         }
         let mut plugins: Vec<_> = embedded_plugins()
             .into_iter()
@@ -256,18 +261,35 @@ impl Fx {
     /// (`own_folder` or `secrets`), if either.
     async fn store_choice(store: &Store, opts: Opts) {
         let chosen = [
-            (opts.own_folder, SignInChoice::OwnFolder),
-            (opts.secrets_choice, SignInChoice::Secrets),
+            (
+                AgentProgram::ClaudeCode,
+                opts.own_folder,
+                SignInChoice::OwnFolder,
+            ),
+            (
+                AgentProgram::ClaudeCode,
+                opts.secrets_choice,
+                SignInChoice::Secrets,
+            ),
+            (
+                AgentProgram::Codex,
+                opts.codex_own_folder,
+                SignInChoice::OwnFolder,
+            ),
         ];
-        let Some((_, choice)) = chosen.iter().find(|(wanted, _)| *wanted) else {
-            return;
-        };
-        let assigned = Assignment {
-            choice: *choice,
-            ..Assignment::default()
-        };
         let mut record = SignInsRecord::default();
-        record.set_assignment(AgentProgram::ClaudeCode, &assigned);
+        let mut stored = false;
+        for (program, _, choice) in chosen.iter().filter(|(_, wanted, _)| *wanted) {
+            let assigned = Assignment {
+                choice: *choice,
+                ..Assignment::default()
+            };
+            record.set_assignment(*program, &assigned);
+            stored = true;
+        }
+        if !stored {
+            return;
+        }
         let record = must(serde_json::to_value(&record), "the choice's record");
         must(
             store.set_setting("sign_ins", &record).await,
@@ -347,7 +369,9 @@ impl Fx {
         ))
     }
 
-    async fn open_codex_agent(store: &Store) -> Result<(), String> {
+    /// An open agent of `program` in a repository of its own (a plain
+    /// folder that is not there: nothing runs in it).
+    async fn open_agent(store: &Store, program: AgentProgram) -> Result<AgentId, String> {
         let repo = Repo {
             id: RepoId::new(),
             path: "/path/to/repo".into(),
@@ -357,7 +381,7 @@ impl Fx {
         store.insert_repo(&repo).await.map_err(|e| e.to_string())?;
         let agent = Agent {
             id: AgentId::new(),
-            name: "codex-open".into(),
+            name: format!("{}-open", program.adapter()),
             color: palette()[0],
             repo_id: repo.id,
             worktree_path: "/path/to/repo".into(),
@@ -367,9 +391,13 @@ impl Fx {
             created_at: Utc::now(),
             closed_at: None,
             intent_id: None,
-            program: AgentProgram::Codex,
+            program,
         };
-        store.insert_agent(&agent).await.map_err(|e| e.to_string())
+        store
+            .insert_agent(&agent)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(agent.id)
     }
 
     /// Each run of `claude auth`, its arguments joined by spaces.
@@ -818,6 +846,17 @@ impl Fx {
     /// A router over the daemon's routes, holding this fixture's service
     /// (built as `route_tokens.rs`' `state` builds one).
     fn router(&self) -> Result<Router, String> {
+        self.router_with(None, None)
+    }
+
+    /// [`Self::router`] with the agent service given a program status and an
+    /// environment source: what a daemon connects, and what the routes of
+    /// the agents then ask.
+    fn router_with(
+        &self,
+        programs: Option<ProgramService>,
+        agent_env: Option<Arc<dyn AgentEnvSource>>,
+    ) -> Result<Router, String> {
         let paths = Paths {
             home: self.home.clone(),
         };
@@ -835,8 +874,8 @@ impl Fx {
             tasks: tasks.clone(),
             repo_coord: repo_coord.clone(),
             limits: None,
-            programs: None,
-            agent_env: None,
+            programs,
+            agent_env,
         });
         let intents = IntentService::new(IntentServiceConfig {
             store: store.clone(),
@@ -1236,4 +1275,314 @@ async fn a_legacy_hold_never_replaces_a_hold_that_stands() {
     assert_eq!(holds.len(), 1, "{holds:?}");
     assert_eq!(holds[0].1.reason, HoldReason::Limit);
     assert_eq!(fx.stored_record().await["version"], 2);
+}
+
+// ------------------------------------------- the agents' environment source
+
+/// What the service says of an assignment that is gone.
+const GONE: &str = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+
+impl Fx {
+    /// Replaces `secrets.toml` with the vault's own secret and an
+    /// `[agent_env]` of `variables`, each a command that prints its value (as
+    /// an editor that saves to a new file and renames it does).
+    fn set_agent_env(&self, variables: &[(&str, &str)]) {
+        let mut text = CONFIG.to_owned();
+        if !variables.is_empty() {
+            text.push_str("\n[agent_env]\n");
+            for (name, value) in variables {
+                text.push_str(&format!(
+                    "{name} = {{ command = [\"sh\", \"-c\", \"echo {value}\"] }}\n"
+                ));
+            }
+        }
+        let (new, file) = (
+            self.home.join("secrets.toml.new"),
+            self.home.join("secrets.toml"),
+        );
+        must(fs::write(&new, text), "the new secrets.toml");
+        must(
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o600)),
+            "its mode",
+        );
+        must(fs::rename(&new, &file), "the rename");
+    }
+
+    /// The environment the service gives a start of `program`, which must
+    /// resolve.
+    async fn env_of(&self, program: AgentProgram) -> AgentEnv {
+        let asked = self.svc.agent_env_checked(program, &|_| false).await;
+        asked.unwrap_or_else(|e| panic!("no environment for {program:?}: {e:?}"))
+    }
+
+    /// The names the stand-in `claude` is run with, given `env`, over a
+    /// daemon whose own environment is `daemon` (and a `PATH`): what
+    /// `set_agent_env` builds for a process of the agents.
+    async fn names_the_stand_in_sees(
+        &self,
+        env: &AgentEnv,
+        daemon: &[(&str, &str)],
+    ) -> Vec<String> {
+        let mut snapshot: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        snapshot.extend(
+            daemon
+                .iter()
+                .map(|(name, value)| (OsString::from(*name), OsString::from(*value))),
+        );
+        let run = run_auth_status_from(
+            &self.dir.path().join("bin").join("claude"),
+            snapshot,
+            env,
+            &self.programs.rules(),
+            &[],
+            &self.home,
+            CHECK_TIMEOUT,
+        )
+        .await;
+        assert!(matches!(run, StatusRun::Exited { code: 0, .. }), "{run:?}");
+        auth_env_names(self)
+    }
+
+    /// The answer of `POST /v1/agents/{id}/messages` over an agent service
+    /// that has this fixture's program service and the sign-in service as
+    /// its environment: the status and the answer's `error` and `message`.
+    async fn message_answer(&self, agent: AgentId) -> (u16, String, String) {
+        let source: Arc<dyn AgentEnvSource> = Arc::new(self.svc.clone());
+        let app = must(
+            self.router_with(Some(self.programs.clone()), Some(source)),
+            "the router",
+        );
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &format!("/v1/agents/{agent}/messages"),
+            json!({"text": "hello"}),
+        )
+        .await;
+        let body: Value = must(serde_json::from_str(&body), "the answer");
+        let word = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
+        (status, word("error"), word("message"))
+    }
+}
+
+fn mode_of(path: &Path) -> u32 {
+    let meta = must(fs::metadata(path), "the folder");
+    meta.permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn an_own_folder_agent_gets_its_folder_and_never_the_daemons_own_variables() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            codex_own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let daemon = [
+        ("ANTHROPIC_API_KEY", "daemon-5ecret"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "daemon-tok"),
+    ];
+    let env = fx.env_of(AgentProgram::ClaudeCode).await;
+    let folder = fx.home.join("claude-config");
+    assert_eq!(
+        env.get("CLAUDE_CONFIG_DIR").map(Secret::expose),
+        folder.to_str()
+    );
+    let seen = fx.names_the_stand_in_sees(&env, &daemon).await;
+    assert!(
+        seen.iter().any(|name| name == "CLAUDE_CONFIG_DIR"),
+        "{seen:?}"
+    );
+    for gone in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        assert!(!seen.iter().any(|name| name == gone), "{gone}: {seen:?}");
+    }
+    assert_eq!(mode_of(&folder), 0o700);
+    // Codex: the rule of the embedded `codex.toml` gives its folder variable.
+    let codex = fx.env_of(AgentProgram::Codex).await;
+    assert_eq!(
+        codex.get("CODEX_HOME").map(Secret::expose),
+        fx.home.join("codex-home").to_str()
+    );
+    assert!(codex.get("CLAUDE_CONFIG_DIR").is_none());
+    assert_eq!(mode_of(&fx.home.join("codex-home")), 0o700);
+}
+
+#[tokio::test]
+async fn an_own_folder_that_cannot_be_made_is_an_unresolved_environment_that_names_no_path() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    must(
+        fs::write(fx.home.join("claude-config"), b"x"),
+        "a file in its place",
+    );
+    let refused = fx
+        .svc
+        .agent_env_checked(AgentProgram::ClaudeCode, &|_| false)
+        .await;
+    assert_eq!(
+        refused.unwrap_err(),
+        EnvRefusal::Unresolved("This daemon's sign-in folder could not be made.".into())
+    );
+}
+
+#[tokio::test]
+async fn a_removed_pointer_refuses_the_next_message_with_the_gone_sentence_before_any_check() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let agent = must(
+        Fx::open_agent(&fx.store, AgentProgram::ClaudeCode).await,
+        "an open agent",
+    );
+    assert!(
+        fx.programs.hold_record(AgentProgram::ClaudeCode).is_none(),
+        "no hold stands: the message meets the guard before anything holds"
+    );
+    // A message answers 409 `program_held`, never `agent_env_unresolved`.
+    let (status, code, message) = fx.message_answer(agent).await;
+    assert_eq!(
+        (status, code.as_str(), message.as_str()),
+        (409, "program_held", GONE)
+    );
+    let held = must(
+        fx.programs
+            .hold_record(AgentProgram::ClaudeCode)
+            .ok_or("no hold"),
+        "the hold",
+    );
+    assert_eq!((held.reason, held.owned()), (HoldReason::Gone, true));
+    assert!(fx.auth_log().is_empty(), "no `claude` ran for it");
+    // The same refusal in the two forms a source is asked in.
+    let direct = fx
+        .svc
+        .agent_env_checked(AgentProgram::ClaudeCode, &|_| false)
+        .await;
+    assert_eq!(direct.unwrap_err(), EnvRefusal::Held(GONE.into()));
+    let older = fx
+        .svc
+        .agent_env_for(AgentProgram::ClaudeCode, &|_| false)
+        .await;
+    assert_eq!(older.unwrap_err(), GONE, "never the machine's sign-in");
+    // A pointer comes back.
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    let env = fx.env_of(AgentProgram::ClaudeCode).await;
+    assert_eq!(
+        env.get("CLAUDE_CODE_OAUTH_TOKEN").map(Secret::expose),
+        Some("tok-5ecret")
+    );
+}
+
+#[tokio::test]
+async fn the_gone_guard_leaves_a_limit_hold_alone_and_still_refuses() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let later = Utc::now() + chrono::TimeDelta::hours(1);
+    must(
+        fx.programs
+            .set_hold(
+                AgentProgram::ClaudeCode,
+                HoldReason::Limit,
+                Some(later),
+                None,
+            )
+            .await,
+        "the limit hold",
+    );
+    let refused = fx
+        .svc
+        .agent_env_checked(AgentProgram::ClaudeCode, &|_| false)
+        .await;
+    assert!(matches!(refused, Err(EnvRefusal::Held(_))), "{refused:?}");
+    let held = must(
+        fx.programs
+            .hold_record(AgentProgram::ClaudeCode)
+            .ok_or("no hold"),
+        "the hold",
+    );
+    assert_eq!(held.reason, HoldReason::Limit);
+}
+
+#[tokio::test]
+async fn the_source_delegates_what_it_does_not_know_to_the_secrets_service() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            secrets_choice: false,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.set_agent_env(&[("MY_OWN_VARIABLE", "plain")]);
+    let everything = must(fx.svc.agent_env().await, "the whole environment");
+    let except = must(
+        fx.svc.agent_env_except(&|name| name == "NOPE").await,
+        "the environment except one",
+    );
+    for env in [everything, except] {
+        assert_eq!(
+            env.get("MY_OWN_VARIABLE").map(Secret::expose),
+            Some("plain")
+        );
+        assert!(
+            env.get("CLAUDE_CONFIG_DIR").is_none(),
+            "no program asked: no folder, no gone"
+        );
+    }
+    assert!(fx.programs.hold_record(AgentProgram::ClaudeCode).is_none());
+}
+
+#[tokio::test]
+async fn a_check_made_before_the_pointer_was_removed_reads_the_gone_state_not_the_stale_check() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    must(
+        fs::write(
+            fx.records.join("status.json"),
+            r#"{"authMethod":"oauth_token"}"#,
+        ),
+        "the answer of the stand-in",
+    );
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    assert_eq!(
+        fx.row("agents:claude_code").await.state,
+        SignInState::SignedIn
+    );
+    // The pointer is removed; no hold has been set yet and no check has run.
+    fx.set_agent_env(&[]);
+    let row = fx.row("agents:claude_code").await;
+    assert_eq!(
+        (row.state, row.message.as_deref()),
+        (SignInState::SignedOut, Some(GONE))
+    );
 }

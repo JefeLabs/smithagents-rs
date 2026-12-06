@@ -399,7 +399,10 @@ async fn run(
         repo_coord: repo_coord.clone(),
         limits: Some(limits.clone()),
         programs: Some(program_service.clone()),
-        agent_env: Some(Arc::new(secrets.clone())),
+        // The sign-in service answers for the secrets service: it adds the
+        // program's own sign-in folder and holds an assignment that is gone.
+        // The secrets service stays in `AppState` for its own routes.
+        agent_env: Some(Arc::new(sign_ins.clone())),
     });
     let intents = IntentService::new(IntentServiceConfig {
         store: store.clone(),

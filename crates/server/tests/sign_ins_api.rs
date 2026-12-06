@@ -21,7 +21,7 @@ use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::secrets::SecretsService;
+use smithagents_server::secrets::{AgentEnv, EnvRefusal, SecretsService, SkipFn};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::assignment::Assignment;
 use smithagents_server::sign_ins::record::SignInsRecord;
@@ -98,6 +98,19 @@ impl SignInSources for FakeSources {
         self.checks.fetch_add(1, Ordering::SeqCst);
         std::future::pending::<()>().await;
         None
+    }
+
+    async fn agent_env(
+        &self,
+        _record: &SignInsRecord,
+        _program: AgentProgram,
+        _skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
     }
 
     async fn load(&self) -> SignInsRecord {

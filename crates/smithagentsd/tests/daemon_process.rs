@@ -3382,3 +3382,162 @@ async fn an_intent_a_timed_program_hold_keeps_waiting_keeps_an_idle_daemon_up() 
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
     assert_eq!(stored_state(&home, id).await, IntentState::Sent);
 }
+
+// --------------------------------- the sign-in service is the agents' source
+
+/// A home at `<dir>/<name>-home` (0700) whose stored record assigns Claude
+/// Code `choice`, written before any daemon starts: the service reads the
+/// record once, when it first needs it.
+#[cfg(unix)]
+async fn home_with_a_choice(
+    dir: &Path,
+    name: &str,
+    choice: smithagents_core::sign_ins::SignInChoice,
+) -> PathBuf {
+    use smithagents_server::sign_ins::assignment::Assignment;
+    use smithagents_server::sign_ins::record::SignInsRecord;
+    use std::os::unix::fs::PermissionsExt;
+    let paths = Paths {
+        home: dir.join(format!("{name}-home")),
+    };
+    paths
+        .ensure_dirs()
+        .unwrap_or_else(|e| panic!("makes the home: {e}"));
+    std::fs::set_permissions(&paths.home, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("makes the home private: {e}"));
+    let store = Store::open(&paths.db_path())
+        .await
+        .unwrap_or_else(|e| panic!("opens the store: {e}"));
+    let mut record = SignInsRecord::default();
+    let assigned = Assignment {
+        choice,
+        ..Assignment::default()
+    };
+    record.set_assignment(AgentProgram::ClaudeCode, &assigned);
+    let record = serde_json::to_value(&record).unwrap_or_else(|e| panic!("writes the record: {e}"));
+    store
+        .set_setting("sign_ins", &record)
+        .await
+        .unwrap_or_else(|e| panic!("stores the record: {e}"));
+    paths.home
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_real_daemon_asks_the_sign_in_service_for_each_turns_environment() {
+    use smithagents_core::sign_ins::SignInChoice;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = home_with_a_choice(dir, "own", SignInChoice::OwnFolder).await;
+    let env = sign_in_env(dir, "own");
+    assert!(
+        env.iter()
+            .any(|(name, value)| *name == "ANTHROPIC_API_KEY" && !value.is_empty()),
+        "the daemon is started with a credential of its own"
+    );
+    let no_git = dir.join("no-such-git");
+    let mut daemon = Daemon::spawn_in_env(
+        dir,
+        "own",
+        &home,
+        &["--git-bin", no_git.to_str().unwrap()],
+        &env,
+    );
+
+    one_turn(&mut daemon, &home, &dir.join("own-folder")).await;
+
+    // The agent's process got the daemon's own folder, and none of the
+    // daemon's own sign-in variables.
+    let names = recorded_names(&dir.join("own-names"));
+    assert!(
+        names.iter().any(|n| n == "CLAUDE_CONFIG_DIR"),
+        "no folder in {names:?}; log:\n{}",
+        daemon.log_text()
+    );
+    for held in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"] {
+        assert!(!names.iter().any(|n| n == held), "{held} reached the agent");
+    }
+    let mode = std::fs::metadata(home.join("claude-config"))
+        .unwrap_or_else(|e| panic!("the folder was not made: {e}"))
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // Its path is in no line the daemon logged.
+    let log = daemon.stop_for_its_whole_log().await;
+    assert!(!log.contains("claude-config"), "{log}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_service_sets_a_hold_in_the_store_the_daemon_keeps() {
+    use smithagents_core::program::HoldReason;
+    use smithagents_core::sign_ins::SignInChoice;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // Assigned from Secrets, with no variable in `[agent_env]`: gone.
+    let home = home_with_a_choice(dir, "gone", SignInChoice::Secrets).await;
+    let env = sign_in_env(dir, "gone");
+    let no_git = dir.join("no-such-git");
+    let flags = ["--git-bin", no_git.to_str().unwrap()];
+    let mut first = Daemon::spawn_in_env(dir, "first", &home, &flags, &env);
+    let info = first.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = dir.join("gone-folder");
+    std::fs::create_dir(&folder).unwrap();
+    let repo = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+
+    // The first message meets no hold: the guard makes it, and refuses.
+    match client.send_message(agent.id, "hello").await {
+        Err(ClientError::Api { status, code, .. }) => {
+            assert_eq!((status, code.as_str()), (409, "program_held"));
+        }
+        other => panic!(
+            "expected a refusal, got {other:?}; log:\n{}",
+            first.log_text()
+        ),
+    }
+    assert!(
+        !dir.join("gone-names").exists(),
+        "fake-claude ran; log:\n{}",
+        first.log_text()
+    );
+    let held = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", first.log_text()));
+    assert_eq!(held.reason, HoldReason::Gone);
+    let log = first.stop_for_its_whole_log().await;
+    assert!(
+        !log.contains("gone from Secrets"),
+        "no sentence in the log:\n{log}"
+    );
+
+    // The row is in the store the daemon keeps, and comes back.
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap();
+    let rows = store.program_holds().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|(program, hold)| (*program, hold.reason, hold.under.is_some()))
+            .collect::<Vec<_>>(),
+        [(AgentProgram::ClaudeCode, HoldReason::Gone, true)]
+    );
+    drop(store);
+    let mut second = Daemon::spawn_in_env(dir, "second", &home, &flags, &env);
+    let info = second.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let again = claude_hold(&client)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", second.log_text()));
+    assert_eq!(
+        again.reason,
+        HoldReason::Gone,
+        "log:\n{}",
+        second.log_text()
+    );
+}

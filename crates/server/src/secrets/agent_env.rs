@@ -121,13 +121,51 @@ impl fmt::Debug for AgentEnv {
     }
 }
 
+/// The test a source is given for the variables an agent's program is not
+/// given (another program's sign-in or folder variables): yes for a name to
+/// leave out. The lifetime is the borrow's, so a closure that borrows is
+/// passed as it is.
+pub type SkipFn<'a> = dyn for<'n> Fn(&'n str) -> bool + Send + Sync + 'a;
+
+/// Why a start, a message or a polish pass has no environment to run in.
+/// Each carries one sentence, for the holder of the daemon's token only: the
+/// daemon's log never holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvRefusal {
+    /// The environment could not be put together:
+    /// [`AgentEnvSource::agent_env`]'s sentence.
+    Unresolved(String),
+    /// The program is held for what its agents' sign-in is, so what asked
+    /// waits as it does for any hold: the hold's sentence.
+    Held(String),
+}
+
+impl EnvRefusal {
+    /// The sentence, whichever the kind.
+    pub fn sentence(&self) -> &str {
+        match self {
+            EnvRefusal::Unresolved(sentence) | EnvRefusal::Held(sentence) => sentence,
+        }
+    }
+
+    /// The sentence, whichever the kind, as the one an environment that was
+    /// asked for by [`AgentEnvSource::agent_env_for`] answers with.
+    pub fn into_sentence(self) -> String {
+        match self {
+            EnvRefusal::Unresolved(sentence) | EnvRefusal::Held(sentence) => sentence,
+        }
+    }
+}
+
 /// Where the agent's environment comes from: the daemon's secrets service
-/// ([`SecretsService`](super::SecretsService)), or a test's own.
+/// ([`SecretsService`](super::SecretsService)), the sign-in service over it,
+/// or a test's own.
 ///
 /// What a source answers is everything an agent's process is given beyond
 /// what it inherits from the daemon. A source may add variables of its own
-/// to what it answers ([`AgentEnv::with`]); nothing else adds any: the daemon
-/// sets no variable of its own in an agent's process.
+/// to what it answers ([`AgentEnv::with`]: the sign-in service adds a
+/// program's own sign-in folder); nothing else adds any: the daemon sets no
+/// variable of its own in an agent's process.
 ///
 /// A source answers within a bounded time, and keeps to a bound of its own:
 /// nothing around the call stops it, and what asked waits meanwhile. A
@@ -190,6 +228,27 @@ pub trait AgentEnvSource: Send + Sync {
     ) -> Result<AgentEnv, String> {
         let _ = program;
         self.agent_env_except(skip).await
+    }
+
+    /// What a start, a message or a polish pass asks for an agent of
+    /// `program`: [`agent_env_for`](Self::agent_env_for)'s environment, or
+    /// why there is none, told apart: the environment could not be put
+    /// together ([`EnvRefusal::Unresolved`]), or the program is held for
+    /// what its sign-in is ([`EnvRefusal::Held`]: what asked waits). The
+    /// default wraps `agent_env_for`'s sentence as `Unresolved`, so a source
+    /// that holds nothing overrides nothing.
+    ///
+    /// # Errors
+    ///
+    /// The refusal that says why the environment could not be had.
+    async fn agent_env_checked(
+        &self,
+        program: AgentProgram,
+        skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        self.agent_env_for(program, skip)
+            .await
+            .map_err(EnvRefusal::Unresolved)
     }
 }
 

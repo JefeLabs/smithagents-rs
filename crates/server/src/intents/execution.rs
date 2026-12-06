@@ -344,7 +344,16 @@ impl IntentService {
             None => self.inner.store.agent_defaults().await?.program,
         };
         let mut claim = self.admit_start(program).await?;
-        let env = self.inner.agents.agent_env(program).await?;
+        let env = match self.inner.agents.agent_env(program).await {
+            Ok(env) => env,
+            // A program held for what its sign-in is waits as any held
+            // program does: the intent stays queued, by the kind of the
+            // refusal, and the probe's claim is dropped uncommitted.
+            Err(ServiceError::ProgramHeld(sentence)) => {
+                return Err(IntentError::ProgramHeld(sentence));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let base = if in_place {
             None
         } else {

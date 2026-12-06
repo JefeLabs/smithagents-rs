@@ -110,6 +110,9 @@ impl IntentService {
             .await
             .map_err(|e| match e {
                 ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
+                // A hold the source made while it resolved (a sign-in that is
+                // gone): the pass fails held, as `pass_admitted` does.
+                ServiceError::ProgramHeld(sentence) => PassFailure::Held(sentence),
                 // `agent_env` answers no other error today; one would keep the
                 // pass from starting and be logged as itself.
                 other => PassFailure::Service(other),

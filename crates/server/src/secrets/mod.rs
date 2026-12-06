@@ -63,7 +63,7 @@ use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 /// What the daemon's log gives for an agent environment that could not be
 /// put together: a class that names no variable.
 pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
-pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure};
+pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure, EnvRefusal, SkipFn};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
     MAX_AGENT_VARIABLES,
