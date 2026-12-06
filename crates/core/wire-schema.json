@@ -1,5 +1,5 @@
 {
-  "protocol": 9,
+  "protocol": 10,
   "routes": [
     {
       "method": "POST",
@@ -1409,6 +1409,33 @@
           ],
           "type": "string"
         },
+        "ContainerSettings": {
+          "description": "What a container an agent runs in is given.",
+          "properties": {
+            "cpus": {
+              "default": 2.0,
+              "description": "CPUs, in steps of one half.",
+              "format": "float",
+              "type": "number"
+            },
+            "image": {
+              "default": null,
+              "description": "The image a container runs; `None`: the one SmithAgents builds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "memory_mb": {
+              "default": 4096,
+              "description": "Memory, in MB.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "Effort": {
           "description": "How much effort a program is asked to spend on a run.",
           "enum": [
@@ -1419,6 +1446,46 @@
             "max"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A worktree inside a container.",
+              "type": "string"
+            }
+          ]
+        },
+        "IsolationSettings": {
+          "description": "How the agents of the agent defaults are kept apart.",
+          "properties": {
+            "container": {
+              "$ref": "#/$defs/ContainerSettings",
+              "default": {
+                "cpus": 2.0,
+                "image": null,
+                "memory_mb": 4096
+              },
+              "description": "What a container is given."
+            },
+            "default": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "The isolation of a new agent on a repository with source control."
+            }
+          },
+          "type": "object"
         },
         "Limits": {
           "description": "The limits the owner sets, part of the agent defaults. `None` (or `0` on\nthe wire) and `false` are off; a record without a field reads it as off.",
@@ -1538,6 +1605,18 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "isolation": {
+          "$ref": "#/$defs/IsolationSettings",
+          "default": {
+            "container": {
+              "cpus": 2.0,
+              "image": null,
+              "memory_mb": 4096
+            },
+            "default": "worktree"
+          },
+          "description": "How new agents are kept apart. A record without it (stored before it\nexisted, or sent without it) reads as the defaults."
+        },
         "limits": {
           "$ref": "#/$defs/Limits",
           "default": {
@@ -2639,6 +2718,35 @@
         }
       },
       "title": "CheckRequest",
+      "type": "object"
+    },
+    "ContainerSettings": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "What a container an agent runs in is given.",
+      "properties": {
+        "cpus": {
+          "default": 2.0,
+          "description": "CPUs, in steps of one half.",
+          "format": "float",
+          "type": "number"
+        },
+        "image": {
+          "default": null,
+          "description": "The image a container runs; `None`: the one SmithAgents builds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memory_mb": {
+          "default": 4096,
+          "description": "Memory, in MB.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "title": "ContainerSettings",
       "type": "object"
     },
     "CreateAgentRequest": {
@@ -11281,6 +11389,99 @@
         "at"
       ],
       "title": "IntentVersion",
+      "type": "object"
+    },
+    "Isolation": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+      "oneOf": [
+        {
+          "const": "folder",
+          "description": "The repository's own folder, for a repository without source control.",
+          "type": "string"
+        },
+        {
+          "const": "worktree",
+          "description": "A git worktree of the repository.",
+          "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "A worktree inside a container.",
+          "type": "string"
+        }
+      ],
+      "title": "Isolation"
+    },
+    "IsolationSettings": {
+      "$defs": {
+        "ContainerSettings": {
+          "description": "What a container an agent runs in is given.",
+          "properties": {
+            "cpus": {
+              "default": 2.0,
+              "description": "CPUs, in steps of one half.",
+              "format": "float",
+              "type": "number"
+            },
+            "image": {
+              "default": null,
+              "description": "The image a container runs; `None`: the one SmithAgents builds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "memory_mb": {
+              "default": 4096,
+              "description": "Memory, in MB.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A worktree inside a container.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How the agents of the agent defaults are kept apart.",
+      "properties": {
+        "container": {
+          "$ref": "#/$defs/ContainerSettings",
+          "default": {
+            "cpus": 2.0,
+            "image": null,
+            "memory_mb": 4096
+          },
+          "description": "What a container is given."
+        },
+        "default": {
+          "$ref": "#/$defs/Isolation",
+          "default": "worktree",
+          "description": "The isolation of a new agent on a repository with source control."
+        }
+      },
+      "title": "IsolationSettings",
       "type": "object"
     },
     "ItemsPage": {

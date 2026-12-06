@@ -1853,6 +1853,103 @@ fn programs_own() -> Value {
     })
 }
 
+/// The isolation settings a daemon starts with.
+fn isolation_default() -> Value {
+    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+}
+
+#[tokio::test]
+async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
+    assert_eq!(get().await.1["isolation"], isolation_default());
+    let set = json!({ "default": "container",
+                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 } });
+    let (status, answer) = put(json!({ "queue_limit": null, "isolation": set })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"], set);
+
+    // An app from before the isolation saves without it: it stays.
+    let (status, answer) = put(json!({ "queue_limit": 2, "limits": limits_off(),
+                                       "program": "claude_code", "programs": programs_own() }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"], set);
+    assert_eq!(get().await.1["isolation"], set);
+
+    // Given, it replaces the whole: what it leaves out is the default.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "container": { "cpus": 1.0 } } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["isolation"],
+        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 } })
+    );
+    assert_eq!(get().await.1, answer);
+
+    // A member a later build adds is read past and not kept.
+    let (status, answer) = put(json!({ "queue_limit": 2,
+                                       "isolation": { "default": "container", "sandbox": { "kind": "box" } } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["isolation"],
+        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+    );
+}
+
+#[tokio::test]
+async fn the_isolation_refusals_change_nothing() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, before) = put(json!({ "queue_limit": null,
+                                       "isolation": { "default": "container" } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+
+    let (status, body) = put(json!({ "queue_limit": 5, "isolation": null })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for default in ["sandbox", "Container"] {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "default": default } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{default}: {body}");
+    }
+    let (status, body) =
+        put(json!({ "queue_limit": 5, "isolation": { "default": "folder" } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "invalid_isolation");
+    assert_eq!(
+        body["message"],
+        "A folder is for a repository without source control."
+    );
+    for container in [
+        json!({"memory_mb": 511}),
+        json!({"memory_mb": 65537}),
+        json!({"cpus": 0.25}),
+        json!({"cpus": 64.5}),
+        json!({"cpus": 1.2}),
+        json!({"image": ""}),
+        json!({"image": "-x"}),
+        json!({"image": "agent tag"}),
+        json!({"image": "a".repeat(256)}),
+    ] {
+        let (status, body) = put(json!({ "queue_limit": 5,
+                                         "isolation": { "default": "container", "container": container } }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{container}: {body}");
+        assert_error(&body, "invalid_isolation_settings");
+        assert_eq!(body["message"], "The container settings are not valid: memory is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a name like name:tag.");
+    }
+    // Nothing was stored: not the isolation, not the queue limit beside it.
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        before
+    );
+}
+
 #[tokio::test]
 async fn agent_defaults_round_trip() {
     let fx = default_fx().await;
@@ -1867,6 +1964,7 @@ async fn agent_defaults_round_trip() {
             "limits": limits_off(),
             "program": "claude_code",
             "programs": programs_own(),
+            "isolation": isolation_default(),
         })
     );
     let (status, body) = fx
@@ -1892,6 +1990,7 @@ async fn agent_defaults_round_trip() {
         },
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -1913,6 +2012,7 @@ async fn agent_defaults_round_trip() {
             "limits": limits_off(),
             "program": "claude_code",
             "programs": programs_own(),
+            "isolation": isolation_default(),
         })
     );
     let (status, body) = fx
@@ -1983,6 +2083,7 @@ async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_
             "agy": { "model": "example-model", "effort": null },
             "codex": { "model": null, "effort": null },
         },
+        "isolation": isolation_default(),
     });
     assert_eq!(answer, kept);
     assert_eq!(
@@ -2009,6 +2110,7 @@ async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_
             "agy": { "model": null, "effort": null },
             "codex": { "model": null, "effort": "low" },
         },
+        "isolation": isolation_default(),
     });
     assert_eq!(answer, replaced);
 
@@ -2108,6 +2210,7 @@ async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
         "limits": limits_off(),
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     stored["limits"]["cpu_max_percent"] = json!(80);
     assert_eq!(body, stored);
@@ -2220,6 +2323,7 @@ async fn a_body_without_limits_turns_every_limit_off() {
         "limits": limits_off(),
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -2255,6 +2359,7 @@ async fn a_stored_record_without_limits_reads_as_every_limit_off() {
                 "limits": limits_off(),
                 "program": "claude_code",
                 "programs": programs_own(),
+                "isolation": isolation_default(),
             })
         );
     }

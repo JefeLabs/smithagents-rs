@@ -25,6 +25,12 @@ pub enum IntentError {
     /// A model of the agent defaults is not a model name (HTTP 400).
     #[error("{INVALID_MODEL}")]
     InvalidModel,
+    /// The default isolation of the agent defaults is `folder` (HTTP 400).
+    #[error("{INVALID_ISOLATION}")]
+    InvalidIsolation,
+    /// The container settings of the agent defaults are not valid (HTTP 400).
+    #[error("{INVALID_ISOLATION_SETTINGS}")]
+    InvalidIsolationSettings,
     #[error("dependency would create a cycle")]
     DependencyCycle,
     #[error("dependency is in a different repository")]
@@ -84,6 +90,8 @@ impl IntentError {
             IntentError::AlreadyAnswered => "already_answered",
             IntentError::Invalid(_) => "invalid",
             IntentError::InvalidModel => "invalid_model",
+            IntentError::InvalidIsolation => "invalid_isolation",
+            IntentError::InvalidIsolationSettings => "invalid_isolation_settings",
             IntentError::DependencyCycle => "dependency_cycle",
             IntentError::DependencyCrossRepo => "dependency_cross_repo",
             IntentError::EvidenceInRepo => "evidence_in_repo",
@@ -117,6 +125,8 @@ impl IntentError {
             | IntentError::AlreadyAnswered
             | IntentError::Invalid(_)
             | IntentError::InvalidModel
+            | IntentError::InvalidIsolation
+            | IntentError::InvalidIsolationSettings
             | IntentError::DependencyCycle
             | IntentError::DependencyCrossRepo
             | IntentError::EvidenceInRepo
@@ -146,7 +156,10 @@ impl IntentError {
             | IntentError::BaseBranchFailed
             | IntentError::NeedsSourceControl
             | IntentError::ProgramUnavailable(_) => S::CONFLICT,
-            IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
+            IntentError::Invalid(_)
+            | IntentError::InvalidModel
+            | IntentError::InvalidIsolation
+            | IntentError::InvalidIsolationSettings => S::BAD_REQUEST,
             IntentError::Store(_) | IntentError::Panicked => S::INTERNAL_SERVER_ERROR,
         };
         (status, self.code())

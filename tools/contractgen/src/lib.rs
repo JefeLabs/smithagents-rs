@@ -12,8 +12,8 @@ use smithagents_core::action::{
 };
 use smithagents_core::agent::{
     AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest, Effort,
-    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role, SendMessageRequest,
-    SetSourceControlRequest,
+    Isolation, ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role,
+    SendMessageRequest, SetSourceControlRequest,
 };
 use smithagents_core::daemon::{
     DaemonInfo, ErrorBody, EventsQuery, Health, HostInfo, IdentifyQuery, IdentifyResponse,
@@ -24,9 +24,9 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, AnswerInput, CreateIntentRequest, EditItemRequest, IdeaActionRequest, Intent,
-    IntentKind, IntentState, IntentVersion, ListIntentsQuery, Patch, RecordIntentRequest,
-    ReviewAction, SetIntentProgramRequest,
+    AgentDefaults, AnswerInput, ContainerSettings, CreateIntentRequest, EditItemRequest,
+    IdeaActionRequest, Intent, IntentKind, IntentState, IntentVersion, IsolationSettings,
+    ListIntentsQuery, Patch, RecordIntentRequest, ReviewAction, SetIntentProgramRequest,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
 use smithagents_core::palette::AgentColor;
@@ -199,7 +199,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 69] = [
+    let entries: [(&str, Result<Value, String>); 72] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -215,6 +215,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("Catalog", schema_entry::<Catalog>()),
         ("ChatMessage", schema_entry::<ChatMessage>()),
         ("CheckRequest", schema_entry::<CheckRequest>()),
+        ("ContainerSettings", schema_entry::<ContainerSettings>()),
         ("CreateAgentRequest", schema_entry::<CreateAgentRequest>()),
         ("CreateIntentRequest", schema_entry::<CreateIntentRequest>()),
         ("DaemonInfo", schema_entry::<DaemonInfo>()),
@@ -240,6 +241,8 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("IntentKind", schema_entry::<IntentKind>()),
         ("IntentState", schema_entry::<IntentState>()),
         ("IntentVersion", schema_entry::<IntentVersion>()),
+        ("Isolation", schema_entry::<Isolation>()),
+        ("IsolationSettings", schema_entry::<IsolationSettings>()),
         ("ItemsPage", schema_entry::<ItemsPage>()),
         ("ItemsQuery", schema_entry::<ItemsQuery>()),
         ("Limits", schema_entry::<Limits>()),

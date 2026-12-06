@@ -16,6 +16,8 @@ fn variant(e: &IntentError) -> &'static str {
         IntentError::AlreadyAnswered => "AlreadyAnswered",
         IntentError::Invalid(_) => "Invalid",
         IntentError::InvalidModel => "InvalidModel",
+        IntentError::InvalidIsolation => "InvalidIsolation",
+        IntentError::InvalidIsolationSettings => "InvalidIsolationSettings",
         IntentError::DependencyCycle => "DependencyCycle",
         IntentError::DependencyCrossRepo => "DependencyCrossRepo",
         IntentError::EvidenceInRepo => "EvidenceInRepo",
@@ -29,7 +31,7 @@ fn variant(e: &IntentError) -> &'static str {
     }
 }
 
-const VARIANTS: [&str; 18] = [
+const VARIANTS: [&str; 20] = [
     "NotFound",
     "RepoNotFound",
     "AgentNotFound",
@@ -38,6 +40,8 @@ const VARIANTS: [&str; 18] = [
     "AlreadyAnswered",
     "Invalid",
     "InvalidModel",
+    "InvalidIsolation",
+    "InvalidIsolationSettings",
     "DependencyCycle",
     "DependencyCrossRepo",
     "EvidenceInRepo",
@@ -106,6 +110,16 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
             "invalid",
         ),
         (IntentError::InvalidModel, S::BAD_REQUEST, "invalid_model"),
+        (
+            IntentError::InvalidIsolation,
+            S::BAD_REQUEST,
+            "invalid_isolation",
+        ),
+        (
+            IntentError::InvalidIsolationSettings,
+            S::BAD_REQUEST,
+            "invalid_isolation_settings",
+        ),
         (
             IntentError::DependencyCycle,
             S::CONFLICT,

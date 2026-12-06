@@ -709,27 +709,41 @@ impl IntentService {
                     return Err(IntentError::InvalidModel);
                 }
             }
+            if let Some(isolation) = &request.isolation {
+                if isolation.default == Isolation::Folder {
+                    return Err(IntentError::InvalidIsolation);
+                }
+                if !isolation.container.is_valid() {
+                    return Err(IntentError::InvalidIsolationSettings);
+                }
+            }
             // The read of what is stored and the write are one step: a save
             // that leaves a member out never writes back what another save
             // replaced meanwhile.
             let saving = svc.inner.agent_defaults.lock().await;
-            // The program and each program's model and effort: as given,
-            // and what is stored for the one a request leaves out.
-            let (program, programs) = match (request.program, request.programs) {
-                (Some(program), Some(programs)) => (program, programs),
-                (program, programs) => {
-                    let stored = svc.inner.store.agent_defaults().await?;
-                    (
-                        program.unwrap_or(stored.program),
-                        programs.unwrap_or(stored.programs),
-                    )
-                }
-            };
+            // The program, each program's model and effort and the
+            // isolation: as given, and what is stored for the one a request
+            // leaves out.
+            let (program, programs, isolation) =
+                match (request.program, request.programs, request.isolation) {
+                    (Some(program), Some(programs), Some(isolation)) => {
+                        (program, programs, isolation.into_settings())
+                    }
+                    (program, programs, isolation) => {
+                        let stored = svc.inner.store.agent_defaults().await?;
+                        (
+                            program.unwrap_or(stored.program),
+                            programs.unwrap_or(stored.programs),
+                            isolation.map_or(stored.isolation, IsolationRequest::into_settings),
+                        )
+                    }
+                };
             let defaults = AgentDefaults {
                 queue_limit,
                 limits,
                 program,
                 programs,
+                isolation,
             };
             svc.inner
                 .store

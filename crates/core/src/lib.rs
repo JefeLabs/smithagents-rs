@@ -25,7 +25,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 9: agent programs: a program's status and its check (GET /v1/programs,
 /// POST /v1/programs/check), the event programs_updated, an agent's and an
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
-pub const PROTOCOL: u32 = 9;
+/// 10: agent isolation: the agent defaults' isolation.
+pub const PROTOCOL: u32 = 10;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

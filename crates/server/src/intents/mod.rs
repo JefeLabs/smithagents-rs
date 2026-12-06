@@ -75,16 +75,18 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Deserializer};
 use smithagents_core::agent::{
-    is_model_name, AgentProgram, AgentState, Effort, Repo, Role, INVALID_MODEL,
+    is_model_name, AgentProgram, AgentState, Effort, Isolation, Repo, Role, INVALID_ISOLATION,
+    INVALID_MODEL,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::IntentOrigin;
 use smithagents_core::intent::{
-    slugify, AgentDefaults, Answer, AnswerInput, Content, CreateIntentRequest, Intent,
-    IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Patch, Phase,
-    ProgramSettings, ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
+    slugify, AgentDefaults, Answer, AnswerInput, ContainerSettings, Content, CreateIntentRequest,
+    Intent, IntentFilter, IntentKind, IntentState, IntentVersion, IsolationSettings, Item,
+    ItemStatus, Patch, Phase, ProgramSettings, ReviewAction, Seed, SeedInput, SeedSource,
+    VersionAuthor, INVALID_ISOLATION_SETTINGS,
 };
 use smithagents_core::limits::{Limits, TurnUsage};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -174,6 +176,38 @@ pub struct AgentDefaultsRequest {
     pub program: Option<AgentProgram>,
     #[serde(default, deserialize_with = "present")]
     pub programs: Option<ProgramSettings>,
+    /// Optional as the program is: absent keeps what is stored, present
+    /// replaces it whole, never null.
+    #[serde(default, deserialize_with = "present")]
+    pub isolation: Option<IsolationRequest>,
+}
+
+/// The `isolation` of a `PUT` body: replaces the stored settings whole.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct IsolationRequest {
+    #[serde(default)]
+    pub default: Isolation,
+    #[serde(default)]
+    pub container: ContainerSettings,
+}
+
+impl IsolationRequest {
+    /// The settings to store.
+    pub fn into_settings(self) -> IsolationSettings {
+        IsolationSettings {
+            default: self.default,
+            container: self.container,
+        }
+    }
+}
+
+impl From<IsolationSettings> for IsolationRequest {
+    fn from(settings: IsolationSettings) -> Self {
+        IsolationRequest {
+            default: settings.default,
+            container: settings.container,
+        }
+    }
 }
 
 impl From<AgentDefaults> for AgentDefaultsRequest {
@@ -184,6 +218,7 @@ impl From<AgentDefaults> for AgentDefaultsRequest {
             limits: defaults.limits,
             program: Some(defaults.program),
             programs: Some(defaults.programs),
+            isolation: Some(defaults.isolation.into()),
         }
     }
 }

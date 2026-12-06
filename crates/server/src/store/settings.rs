@@ -58,6 +58,7 @@ impl Store {
             limits: stored.limits.without_zeros(),
             program: stored.program,
             programs: stored.programs,
+            isolation: stored.isolation,
         })
     }
 }

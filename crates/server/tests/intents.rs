@@ -9,14 +9,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Effort, Repo, Role};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, Effort, Isolation, Repo, Role,
+};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, ProgramDefaults, ProgramSettings,
-    Question, QuestionOption, ReviewAction, SeedInput, SeedSource, VersionAuthor,
+    AgentDefaults, Answer, AnswerInput, ContainerSettings, CreateIntentRequest, Intent,
+    IntentFilter, IntentKind, IntentOrigin, IntentState, IsolationSettings, Item, ItemStatus,
+    Patch, Phase, ProgramDefaults, ProgramSettings, Question, QuestionOption, ReviewAction,
+    SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
@@ -1405,6 +1408,38 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
         "one line for each pass"
     );
     assert!(!text.contains("--dangerous flag"), "the value was logged");
+}
+
+#[tokio::test]
+async fn a_whole_save_keeps_the_isolation_it_read() {
+    let f = real_fx().await;
+    let isolation = IsolationSettings {
+        default: Isolation::Container,
+        container: ContainerSettings {
+            image: Some("example/agent:2".into()),
+            ..ContainerSettings::default()
+        },
+    };
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            isolation: isolation.clone(),
+            ..AgentDefaults::default()
+        })
+        .await
+        .unwrap();
+    let read = f.svc.agent_defaults().await.unwrap();
+    assert_eq!(read.isolation, isolation);
+    let saved = f
+        .svc
+        .put_agent_defaults(smithagents_server::intents::AgentDefaultsRequest::from(
+            AgentDefaults {
+                queue_limit: Some(4),
+                ..read
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.isolation, isolation);
 }
 
 #[tokio::test]

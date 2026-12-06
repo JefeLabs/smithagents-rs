@@ -189,6 +189,38 @@ impl Effort {
     }
 }
 
+/// Where an agent's work is kept apart from the others' and from the
+/// repository's own checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// The repository's own folder, for a repository without source control.
+    Folder,
+    /// A git worktree of the repository.
+    #[default]
+    Worktree,
+    /// A worktree inside a container.
+    Container,
+}
+
+impl Isolation {
+    /// Every isolation, in the order the daemon lists them.
+    pub const ALL: [Isolation; 3] = [Isolation::Folder, Isolation::Worktree, Isolation::Container];
+
+    /// "folder", "worktree", "container": the word on the wire.
+    pub fn word(self) -> &'static str {
+        match self {
+            Isolation::Folder => "folder",
+            Isolation::Worktree => "worktree",
+            Isolation::Container => "container",
+        }
+    }
+}
+
+/// What a default isolation of `folder` is refused with.
+pub const INVALID_ISOLATION: &str = "A folder is for a repository without source control.";
+
 /// `AgentRole::is_model_name`: 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-`.
 pub fn is_model_name(text: &str) -> bool {
     smithagents_plugin_protocol::AgentRole::is_model_name(text)
@@ -363,6 +395,27 @@ mod tests {
 
     fn open(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn isolation_has_three_words_and_worktree_is_the_default() {
+        assert_eq!(Isolation::default(), Isolation::Worktree);
+        assert_eq!(
+            Isolation::ALL.map(Isolation::word),
+            ["folder", "worktree", "container"]
+        );
+        for isolation in Isolation::ALL {
+            assert_eq!(serde_json::to_value(isolation).unwrap(), isolation.word());
+            assert_eq!(
+                serde_json::from_value::<Isolation>(isolation.word().into()).unwrap(),
+                isolation
+            );
+        }
+        assert!(serde_json::from_value::<Isolation>("sandbox".into()).is_err());
+        assert_eq!(
+            INVALID_ISOLATION,
+            "A folder is for a repository without source control."
+        );
     }
 
     #[test]
