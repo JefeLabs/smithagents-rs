@@ -64,6 +64,23 @@ pub enum StoreError {
     AlertInconsistent,
 }
 
+impl StoreError {
+    /// A fixed word for the kind of failure, for a log line: never the
+    /// error's text, which can hold a row's text.
+    #[must_use]
+    pub fn class(&self) -> &'static str {
+        match self {
+            StoreError::Sqlx(_) | StoreError::Migrate(_) => "database",
+            StoreError::Io(_) => "io",
+            StoreError::Corrupt(_) => "unreadable",
+            StoreError::OverBound(_) | StoreError::MonitorOverBound(_) => "over_bound",
+            StoreError::AlertInconsistent => "inconsistent",
+            StoreError::DuplicateRepoPath | StoreError::Conflict(_) => "conflict",
+            StoreError::BadCursor | StoreError::BadQuery(_) => "bad_query",
+        }
+    }
+}
+
 pub(super) fn corrupt(e: impl std::fmt::Display) -> StoreError {
     StoreError::Corrupt(e.to_string())
 }

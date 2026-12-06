@@ -52,12 +52,15 @@ impl From<MonitorError> for ApiError {
             MonitorError::Store(_) => S::INTERNAL_SERVER_ERROR,
         };
         match e {
-            MonitorError::Store(StoreError::Corrupt(_)) => {
-                tracing::error!("a request found a stored monitor or alert it cannot read");
+            MonitorError::Store(e @ StoreError::Corrupt(_)) => {
+                tracing::error!(
+                    reason = %e.class(),
+                    "a request found a stored monitor or alert it cannot read"
+                );
                 Self::new(status, "internal", UNREADABLE_ROW)
             }
-            MonitorError::Store(_) => {
-                tracing::error!("a monitor request failed in the store");
+            MonitorError::Store(e) => {
+                tracing::error!(reason = %e.class(), "a monitor request failed in the store");
                 Self::new(status, "internal", "internal error")
             }
             other => Self::new(status, other.code(), other.message()),
@@ -454,6 +457,24 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_store_failure_is_logged_by_a_fixed_class_never_by_its_text() {
+        let classes = [
+            (
+                StoreError::Corrupt("secret-marker".to_owned()),
+                "unreadable",
+            ),
+            (StoreError::Io(std::io::Error::other("secret-marker")), "io"),
+            (StoreError::MonitorOverBound("message"), "over_bound"),
+            (StoreError::AlertInconsistent, "inconsistent"),
+            (StoreError::Sqlx(sqlx::Error::PoolTimedOut), "database"),
+        ];
+        for (e, class) in classes {
+            assert_eq!(MonitorError::Store(e).reason(), class);
+        }
+        assert_eq!(MonitorError::NotFound.reason(), "monitor_not_found");
     }
 
     #[test]

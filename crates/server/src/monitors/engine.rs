@@ -163,9 +163,12 @@ struct Health {
 impl Health {
     fn note(&mut self, result: Result<(), MonitorError>) {
         match (result, self.failing) {
-            (Err(_), false) => {
+            (Err(e), false) => {
                 self.failing = true;
-                tracing::warn!("the monitors could not be read from the store");
+                tracing::warn!(
+                    reason = %e.reason(),
+                    "the monitors could not be read from the store"
+                );
             }
             (Ok(()), true) => {
                 self.failing = false;

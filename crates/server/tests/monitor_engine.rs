@@ -849,10 +849,17 @@ async fn a_monitor_that_keeps_failing_is_logged_once() {
     let _engine = env.service.start(env.token.clone());
     until("the first failure is logged", || async move {
         !logs
-            .lines_with(&[id, "the store could not be read"])
+            .lines_with(&[id, "the monitor could not be evaluated"])
             .is_empty()
     })
     .await;
+    // The line says which kind of failure it was, by a fixed word: the
+    // dropped tables are a failure of the database.
+    assert_eq!(
+        logs.lines_with(&[id, "the monitor could not be evaluated", "reason=database"])
+            .len(),
+        1
+    );
 
     // Two minutes that evaluate it again, and fail again.
     for _ in 0..2 {
@@ -860,7 +867,8 @@ async fn a_monitor_that_keeps_failing_is_logged_once() {
         env.until_the_minute_ends(id).await;
     }
     assert_eq!(
-        logs.lines_with(&[id, "the store could not be read"]).len(),
+        logs.lines_with(&[id, "the monitor could not be evaluated"])
+            .len(),
         1
     );
 }

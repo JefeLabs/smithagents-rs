@@ -66,6 +66,15 @@ impl MonitorError {
         }
     }
 
+    /// A fixed word for a log line: a store failure's class, otherwise the
+    /// error's code. Never the error's text.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            MonitorError::Store(e) => e.class(),
+            other => other.code(),
+        }
+    }
+
     /// The sentence a person reads: quotes nothing a client sent.
     pub fn message(&self) -> String {
         match self {
@@ -502,9 +511,13 @@ impl MonitorService {
                 }
             }
             Err(MonitorError::NotFound) => self.no_longer_failing(id),
-            Err(_) => {
+            Err(e) => {
                 if self.failing_set().insert(id.to_owned()) {
-                    tracing::warn!(monitor = %id, "the store could not be read");
+                    tracing::warn!(
+                        monitor = %id,
+                        reason = %e.reason(),
+                        "the monitor could not be evaluated"
+                    );
                 }
             }
         }
