@@ -398,7 +398,7 @@ pub fn provider_row(plugin: &PluginSignIn, overview: &SecretsOverview) -> Option
 
 /// The variable that is a program's own credential, when it is named: the
 /// ones of the programs this daemon cannot run yet.
-fn own_credential<'a>(program: AgentProgram, variables: &'a [String]) -> Option<&'a String> {
+fn own_credential(program: AgentProgram, variables: &[String]) -> Option<&String> {
     let own = match program {
         AgentProgram::Agy => "GEMINI_API_KEY",
         AgentProgram::Codex => "CODEX_API_KEY",
@@ -1416,7 +1416,8 @@ mod tests {
             variables: names.iter().map(|name| (*name).to_owned()).collect(),
             ..claude_facts()
         });
-        (row.row.sign_in.unwrap(), row.row.sign_out.is_some())
+        let how = row.row.sign_in.unwrap_or_else(|| panic!("no how"));
+        (how, row.row.sign_out.is_some())
     }
 
     #[test]
@@ -1500,7 +1501,7 @@ mod tests {
             })
             .row
             .sign_in
-            .unwrap()
+            .unwrap_or_else(|| panic!("no how"))
         };
         let token = |variable: &str| HowToSignIn::Token {
             variable: variable.into(),

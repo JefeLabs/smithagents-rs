@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn logged_in_false_reads_signed_out_whatever_the_exit_status() {
-        let token = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
+        let token = ["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
         for body in [
             r#"{"loggedIn": false}"#,
             r#"{"loggedIn": false, "authMethod": "claude.ai"}"#,
