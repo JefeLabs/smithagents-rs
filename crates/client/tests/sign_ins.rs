@@ -319,7 +319,7 @@ async fn the_daemon_s_own_check_never_passes_a_smithagents_secret_variable() {
 
 /// What the stand-in prints for a made-up account that is also made to leak:
 /// a token and a folder that must reach nothing.
-const LEAKY_STATUS: &str = r#"{"authMethod":"claude.ai","email":"owner@example.com","organization":"Example Org","subscriptionType":"max","token":"LEAK-5ecret","configDirectory":"/path/to/LEAK-5ecret-dir"}"#;
+const LEAKY_STATUS: &str = r#"{"authMethod":"claude.ai","email":"owner@example.com","orgName":"Example Org","subscriptionType":"max","token":"LEAK-5ecret","configDirectory":"/path/to/LEAK-5ecret-dir"}"#;
 
 /// The text of each of `files`, by path.
 fn texts(files: Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {

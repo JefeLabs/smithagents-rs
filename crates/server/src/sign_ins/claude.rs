@@ -222,6 +222,9 @@ pub struct StatusReading {
     pub account: Option<Account>,
     /// `configDirectory`: the folder Claude Code read its login from.
     pub config_directory: Option<PathBuf>,
+    /// `configDirectory` was printed but could not be read (not text, empty,
+    /// a control character, too long): a failed read, never "not printed".
+    pub folder_unreadable: bool,
 }
 
 /// Written by hand: the folder is a path of the machine, so it prints as
@@ -286,7 +289,11 @@ pub fn parse_status(out: &[u8]) -> Option<StatusReading> {
     if !value.is_object() {
         return None;
     }
+    let config_directory = bounded(&value, "configDirectory", FOLDER_MAX).map(PathBuf::from);
+    let printed = value.get("configDirectory").is_some_and(|v| !v.is_null());
     Some(StatusReading {
+        folder_unreadable: printed && config_directory.is_none(),
+        config_directory,
         logged_in: value.get("loggedIn").and_then(Value::as_bool),
         auth_method: value
             .get("authMethod")
@@ -294,7 +301,6 @@ pub fn parse_status(out: &[u8]) -> Option<StatusReading> {
             .and_then(AuthMethod::parse),
         ends_at: login_expires_at(&value),
         account: account_of(&value),
-        config_directory: bounded(&value, "configDirectory", FOLDER_MAX).map(PathBuf::from),
     })
 }
 
@@ -520,6 +526,11 @@ fn read_outcome(
     hold_on_other_folder: bool,
 ) -> Checked {
     if let Some(own) = own_folder {
+        // A folder printed but unreadable is a failed read, like one that
+        // does not resolve.
+        if reading.folder_unreadable {
+            return unknown(FOLDER_NOT_MATCHED, at);
+        }
         let printed = reading.config_directory.as_deref();
         if let Some(ended) = folder_outcome(own, printed, hold_on_other_folder, at) {
             return ended;
@@ -820,6 +831,8 @@ mod tests {
         }
     }
 
+    // These two repeat (and shadow) the production constants on purpose, to
+    // pin the words.
     const NOT_MATCHED: &str = "This daemon could not match the configuration folder Claude Code reported with its own, so it cannot say which login it read.";
     const OTHER_FOLDER: &str =
         "Claude Code, run as the agents, uses another configuration folder than this daemon's own.";
@@ -898,6 +911,57 @@ mod tests {
         // compares nothing.
         let c = outcome(&n, None, answer_in(&other), at(), None, true);
         assert_eq!(c.state, SignInState::SignedIn);
+    }
+
+    #[test]
+    fn a_folder_printed_but_unreadable_is_a_failed_read_not_a_folder_that_was_not_printed() {
+        let own = Path::new("/path/to/home/claude-config");
+        let n = names(&["CLAUDE_CONFIG_DIR"]);
+        let too_long = format!(
+            r#"{{"loggedIn": true, "authMethod": "claude.ai", "configDirectory": "/{}"}}"#,
+            "a".repeat(FOLDER_MAX)
+        );
+        for body in [
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "configDirectory": ""}"#,
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "configDirectory": "/a\nb"}"#,
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "configDirectory": 5}"#,
+            too_long.as_str(),
+        ] {
+            let run = StatusRun::Exited {
+                code: 0,
+                out: body.as_bytes().to_vec(),
+            };
+            for hold in [true, false] {
+                let c = outcome(&n, Some(own), run_copy(&run), at(), None, hold);
+                assert_eq!(
+                    (c.state, c.message.as_deref()),
+                    (SignInState::Unknown, Some(NOT_MATCHED)),
+                    "{body} hold {hold}"
+                );
+            }
+        }
+        // Not printed, or null: not compared.
+        for body in [
+            r#"{"loggedIn": true, "authMethod": "claude.ai"}"#,
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "configDirectory": null}"#,
+        ] {
+            let run = StatusRun::Exited {
+                code: 0,
+                out: body.as_bytes().to_vec(),
+            };
+            let c = outcome(&n, Some(own), run, at(), None, true);
+            assert_eq!(c.state, SignInState::SignedIn, "{body}");
+        }
+    }
+
+    fn run_copy(run: &StatusRun) -> StatusRun {
+        match run {
+            StatusRun::Exited { code, out } => StatusRun::Exited {
+                code: *code,
+                out: out.clone(),
+            },
+            _ => StatusRun::NotStarted,
+        }
     }
 
     #[test]

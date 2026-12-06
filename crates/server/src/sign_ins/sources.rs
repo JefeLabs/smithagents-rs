@@ -229,7 +229,11 @@ impl DaemonSources {
         let (env, folder) = if assignment.choice == SignInChoice::OwnFolder {
             match with_own_folder(env, &self.home, AgentProgram::ClaudeCode, &run.rules) {
                 Ok((env, folder)) => (env, Some(folder)),
-                Err(_) => return (folder_not_made_outcome(Utc::now()), NOT_RUN.into()),
+                Err(e) => {
+                    // The kind alone: an error's text can name a path.
+                    tracing::warn!(kind = ?e.kind(), "the daemon's own sign-in folder could not be made");
+                    return (folder_not_made_outcome(Utc::now()), NOT_RUN.into());
+                }
             }
         } else {
             (env, None)

@@ -1575,7 +1575,7 @@ What the design's "Worth a test" list needs that only a real process shows. **Co
       let spelled = fx_with_status(r#"{"loggedIn": true, "authMethod": "claude.ai", "orgName": "Example Org", "subscriptionType": "max"}"#).await;
       assert_eq!(spelled.row("agents:claude_code").await.agents.unwrap().account.unwrap().organization.as_deref(), Some("Example Org"));
       let misspelled = fx_with_status(r#"{"loggedIn": true, "authMethod": "claude.ai", "organization": "Example Org"}"#).await;
-      assert!(misspelled.row("agents:claude_code").await.agents.unwrap().account.unwrap().organization.is_none());   // R3 part 2: Claude Code never prints `organization`
+      assert!(misspelled.row("agents:claude_code").await.agents.unwrap().account.and_then(|a| a.organization).is_none());   // R3 part 2: Claude Code never prints `organization`
   }
   #[tokio::test]
   async fn a_removed_pointer_through_the_secrets_route_is_refused_with_the_gone_sentence() {
