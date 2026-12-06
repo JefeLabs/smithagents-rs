@@ -26,6 +26,7 @@ use smithagents_core::intent::{
     ReviewAction, SetIntentProgramRequest,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::monitor::{Alert, Monitor, Mute, NewMonitor, ShapeRecords};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::plugin::{
     Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginStatus, ResourceItem, ValuesPage,
@@ -181,7 +182,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 54] = [
+    let entries: [(&str, Result<Value, String>); 59] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -190,6 +191,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("AgentDefaults", schema_entry::<AgentDefaults>()),
         ("AgentProgram", schema_entry::<AgentProgram>()),
         ("AgentState", schema_entry::<AgentState>()),
+        ("Alert", schema_entry::<Alert>()),
         ("Catalog", schema_entry::<Catalog>()),
         ("ChatMessage", schema_entry::<ChatMessage>()),
         ("CreateAgentRequest", schema_entry::<CreateAgentRequest>()),
@@ -220,6 +222,9 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("ListAgentsQuery", schema_entry::<ListAgentsQuery>()),
         ("ListIntentsQuery", schema_entry::<ListIntentsQuery>()),
         ("ListMessagesQuery", schema_entry::<ListMessagesQuery>()),
+        ("Monitor", schema_entry::<Monitor>()),
+        ("Mute", schema_entry::<Mute>()),
+        ("NewMonitor", schema_entry::<NewMonitor>()),
         ("Patch", schema_entry::<Patch>()),
         ("PluginStatus", schema_entry::<PluginStatus>()),
         ("PointerInput", schema_entry::<PointerInput>()),
@@ -240,6 +245,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
             "SetSourceControlRequest",
             schema_entry::<SetSourceControlRequest>(),
         ),
+        ("ShapeRecords", schema_entry::<ShapeRecords>()),
         ("StartRunsRequest", schema_entry::<StartRunsRequest>()),
         ("ValuesPage", schema_entry::<ValuesPage>()),
     ];

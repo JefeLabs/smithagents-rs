@@ -459,6 +459,10 @@ impl ShellModel {
             EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
             // Nothing in the app shows the programs yet.
             EventKind::ProgramsUpdated {} => false,
+            // The app shows no monitor yet.
+            EventKind::AlertRaised(_)
+            | EventKind::AlertRecovered(_)
+            | EventKind::MonitorUpdated(_) => false,
         }
     }
 

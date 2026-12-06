@@ -2295,7 +2295,10 @@ impl ShellDispatcher {
                     }
                     EventKind::TurnDelta { .. }
                     | EventKind::SecretsUpdated {}
-                    | EventKind::ProgramsUpdated {} => {}
+                    | EventKind::ProgramsUpdated {}
+                    | EventKind::AlertRaised(_)
+                    | EventKind::AlertRecovered(_)
+                    | EventKind::MonitorUpdated(_) => {}
                 }
                 continue;
             }

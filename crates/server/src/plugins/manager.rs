@@ -939,6 +939,7 @@ impl PluginManager {
             filter_grammar: FILTER_GRAMMAR,
             plugins,
             vocabulary: status::vocabulary(),
+            monitors: Vec::new(),
         }
     }
 
