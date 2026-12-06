@@ -403,6 +403,10 @@ fn read_outcome(in_effect: &[String], reading: StatusReading, at: DateTime<Utc>)
 pub fn outcome(in_effect: &[String], run: StatusRun, at: DateTime<Utc>) -> Checked {
     match run {
         StatusRun::Exited { code: 0, out } => match parse_status(&out) {
+            // No sign-in is no sign-in, whatever the exit status says.
+            Some(reading) if reading.auth_method == Some(AuthMethod::Nothing) => {
+                signed_out(in_effect, at)
+            }
             Some(reading) => read_outcome(in_effect, reading, at),
             None => unknown(UNREADABLE, at),
         },
@@ -830,14 +834,37 @@ mod tests {
     }
 
     #[test]
+    fn no_sign_in_reads_signed_out_whatever_the_exit_status() {
+        let token = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
+        let none = r#"{"authMethod": "none"}"#.as_bytes();
+        for code in [0, 1] {
+            let c = outcome(&[], exited(code, NONE), at());
+            assert_eq!(c.state, SignInState::SignedOut, "exit {code}");
+            assert_eq!(
+                c.message.as_deref(),
+                Some("Claude Code is not signed in on the machine the daemon runs on.")
+            );
+            let c = outcome(&token, exited(code, none), at());
+            assert_eq!(c.state, SignInState::SignedOut, "exit {code}");
+            assert_eq!(
+                c.message.as_deref(),
+                Some("Claude Code does not sign in with the variables assigned in Secrets.")
+            );
+        }
+        // an unknown method with nothing expected stays signed in (Decision 10)
+        let c = outcome(&[], exited(0, br#"{"authMethod": "magic"}"#), at());
+        assert_eq!(c.state, SignInState::SignedIn);
+    }
+
+    #[test]
     fn the_paths_of_the_answer_are_never_read() {
         for fixture in [NONE, API_KEY, OAUTH] {
             assert!(String::from_utf8_lossy(fixture).contains("/path/to"));
             let reading = parse_status(fixture).unwrap();
             let shown = format!("{reading:?}");
             assert!(!shown.contains("/path/to"), "{shown}");
-            let readings = outcome(&[], exited(0, fixture), at()).readings.unwrap();
-            let shown = format!("{readings:?}");
+            let checked = outcome(&[], exited(0, fixture), at());
+            let shown = format!("{checked:?}");
             assert!(!shown.contains("/path/to"), "{shown}");
         }
     }

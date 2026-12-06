@@ -98,7 +98,8 @@ pub enum SignInKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SignInState {
-    /// The last check or use found it working.
+    /// A sign-in is set for it (the last check found one), and its last use,
+    /// if any, was not refused.
     SignedIn,
     /// The last check found it not signed in.
     SignedOut,

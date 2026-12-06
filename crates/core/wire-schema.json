@@ -14738,7 +14738,7 @@
           "oneOf": [
             {
               "const": "signed_in",
-              "description": "The last check or use found it working.",
+              "description": "A sign-in is set for it (the last check found one), and its last use,\nif any, was not refused.",
               "type": "string"
             },
             {
