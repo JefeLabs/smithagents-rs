@@ -12,8 +12,8 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use smithagents_app::workspaces::{
-    Place, RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
-    WorkspacesStore, WORKSPACES_FILE,
+    Place, RemoveRefused, RuntimeEntry, RuntimeId, RuntimeRef, SshRuntime, Workspace, WorkspaceId,
+    WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
 use smithagents_client::remote::Destination;
 
@@ -428,7 +428,7 @@ fn an_older_app_keeps_the_shapes_this_version_writes_first() {
         }
         let far_name = list
             .workspace(&id(BUILD_BOX))
-            .and_then(|far| far.runtime())
+            .and_then(|far| far.first_usable())
             .expect("build box opens")
             .name
             .clone();
@@ -466,4 +466,176 @@ fn an_older_app_keeps_the_shapes_this_version_writes_first() {
 
         older_app_removes_studio(home, &again.list, case);
     }
+}
+
+/// The older app reads `written` (what this version saved of `list`), writes
+/// it back, renames Studio when it opens it and edits build box's first
+/// runtime, writes again; this version then finds every runtime, name and id
+/// it had but for those two edits, and the older app removes Studio without
+/// loss of another entry.
+fn older_app_edits_and_removes(written: &[u8], list: &WorkspaceList, case: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join(WORKSPACES_FILE);
+    fs::write(&path, written).unwrap();
+
+    let older = older_app::read(written).expect(case);
+    assert_eq!(
+        String::from_utf8(older_app::write(&older)).unwrap(),
+        String::from_utf8(written.to_vec()).unwrap(),
+        "{case}"
+    );
+    let mut older = older_app::read(written).expect(case);
+    let renamed = older.rename(&older_id(STUDIO), "Lab".into());
+    assert!(
+        older.update(&older_id(BUILD_BOX), "build box".into(), edited_ssh()),
+        "{case}"
+    );
+    fs::write(&path, older_app::write(&older)).unwrap();
+    let again = WorkspacesStore::new(home).load();
+    assert_eq!(again.notice, None, "{case}");
+
+    let mut expected = list.clone();
+    if renamed {
+        assert!(expected.rename(&id(STUDIO), "Lab".into()), "{case}");
+    }
+    let far_name = list
+        .workspace(&id(BUILD_BOX))
+        .and_then(|far| far.first_usable())
+        .expect("build box opens")
+        .name
+        .clone();
+    assert!(
+        expected.update_runtime(
+            &id(BUILD_BOX),
+            &RuntimeId::of_workspace(&id(BUILD_BOX)),
+            far_name,
+            Place::Ssh(SshRuntime {
+                https_port: 8443,
+                ..SshRuntime::new(build_example())
+            }),
+        ),
+        "{case}"
+    );
+    assert_eq!(runtimes_of(&again.list), runtimes_of(&expected), "{case}");
+    older_app_removes_studio(home, &again.list, case);
+}
+
+#[test]
+fn an_older_app_reads_a_list_whose_runtimes_were_added_and_removed() {
+    let today = json!({"version": 1, "last_opened": null, "workspaces": [
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "pinned": true, "name": "Studio", "runtime": {"kind": "local", "nice": 1}},
+        {"id": BUILD_BOX, "name": "build box", "runtime": ssh_json()}]});
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::new(dir.path());
+    fs::write(store.path(), today.to_string()).unwrap();
+    let loaded = store.load();
+    assert_eq!(loaded.notice, None);
+    let mut list = loaded.list;
+
+    // This version adds two runtimes to Studio and saves.
+    for (name, destination) in [
+        ("gpu box", "dev@gpu.example"),
+        ("lab box", "dev@lab.example"),
+    ] {
+        let place = Place::Ssh(SshRuntime::new(Destination::parse(destination).unwrap()));
+        list.add_runtime(&id(STUDIO), Some(name.into()), place)
+            .unwrap();
+    }
+    store.save(&list).unwrap();
+    let written = fs::read(store.path()).unwrap();
+    assert_eq!(
+        read_json(&store.path())["workspaces"][1]["more_runtimes"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    older_app_edits_and_removes(&written, &list, "two runtimes added");
+
+    // Then removes Studio's first runtime and saves.
+    let first = RuntimeRef::Id(RuntimeId::of_workspace(&id(STUDIO)));
+    assert_eq!(list.remove_runtime(&id(STUDIO), &first), Ok(()));
+    store.save(&list).unwrap();
+    let written = fs::read(store.path()).unwrap();
+    let studio = &read_json(&store.path())["workspaces"][1];
+    assert_eq!(studio["runtime"]["name"], "gpu box");
+    assert_eq!(studio["more_runtimes"].as_array().map(Vec::len), Some(1));
+    older_app_edits_and_removes(&written, &list, "the first runtime removed");
+
+    // A kept item after the first, whose first is removed: the older app
+    // lists Studio as a kind it does not know, keeps the entry whole, and
+    // its write is byte for byte this version's.
+    let kept = json!({"id": R3, "kind": "orbital"});
+    let file = json!({"version": 1, "last_opened": null, "workspaces": [
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}, "more_runtimes": [kept]},
+        {"id": BUILD_BOX, "name": "build box", "runtime": ssh_json()}]});
+    let mut list = load(&file);
+    let first = RuntimeRef::Id(RuntimeId::of_workspace(&id(STUDIO)));
+    assert_eq!(list.remove_runtime(&id(STUDIO), &first), Ok(()));
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkspacesStore::new(home.path());
+    store.save(&list).unwrap();
+    let written = fs::read(store.path()).unwrap();
+    assert_eq!(read_json(&store.path())["workspaces"][1]["runtime"], kept);
+    let mut older = older_app::read(&written).unwrap();
+    assert!(
+        !older.rename(&older_id(STUDIO), "Lab".into()),
+        "Studio is a kind it does not know"
+    );
+    assert_eq!(
+        String::from_utf8(older_app::write(&older)).unwrap(),
+        String::from_utf8(written).unwrap()
+    );
+}
+
+#[test]
+fn a_blank_name_never_lets_a_remove_break_the_list_for_an_older_app() {
+    // Studio's name is blank in the file (a hand edit) and its first runtime
+    // is of a kind this version does not know.
+    for next in [
+        ssh("dev@gpu.example", json!({"id": R1})),
+        json!({"id": R1, "kind": "local"}),
+    ] {
+        let file = json!({"version": 1, "last_opened": null, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": STUDIO, "name": " ", "runtime": {"kind": "orbital"}, "more_runtimes": [next]}]});
+        let mut list = load(&file);
+        let first = RuntimeRef::Id(RuntimeId::of_workspace(&id(STUDIO)));
+        let home = tempfile::tempdir().unwrap();
+        let mut store = WorkspacesStore::new(home.path());
+        let save = |store: &WorkspacesStore, list: &WorkspaceList| {
+            store.save(list).unwrap();
+            fs::read(store.path()).unwrap()
+        };
+        // The refusal changes nothing: the older app accepts the file.
+        assert_eq!(
+            list.remove_runtime(&id(STUDIO), &first),
+            Err(RemoveRefused::NextCannotStandFirst)
+        );
+        let after_refusal = save(&store, &list);
+        // The rename lifts it, and the remove then goes through.
+        assert!(list.rename(&id(STUDIO), "Studio".into()));
+        assert_eq!(list.remove_runtime(&id(STUDIO), &first), Ok(()));
+        let after_remove = save(&store, &list);
+        for written in [after_refusal, after_remove] {
+            let older = older_app::read(&written).expect("the older app accepts the file");
+            // Its own write is read back by this version with every runtime
+            // and nothing set aside.
+            fs::write(store.path(), older_app::write(&older)).unwrap();
+            let loaded = store.load();
+            assert_eq!(loaded.notice, None);
+            assert_eq!(runtimes_of(&loaded.list).len(), 2);
+            let studio = loaded.list.get(&id(STUDIO)).unwrap();
+            assert_eq!(studio.runtimes().len(), list_runtime_count(&written));
+        }
+    }
+}
+
+/// The runtimes Studio has in `written`: its `runtime` and `more_runtimes`.
+fn list_runtime_count(written: &[u8]) -> usize {
+    let file: Value = serde_json::from_slice(written).unwrap();
+    let studio = &file["workspaces"][1];
+    1 + studio["more_runtimes"].as_array().map_or(0, Vec::len)
 }

@@ -98,12 +98,13 @@ use smithagents_app::views::workspaces::{
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
 };
-use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, NOT_USED_TEXT, RENAME_LABEL};
+use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABEL};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
-    HTTPS_HELP, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO,
-    PORT_INVALID, REMOVE_LABEL, UNREADABLE_TEXT,
+    HTTPS_HELP, LAST_RUNTIME_TEXT, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT,
+    OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL, SHOW_ANOTHER_FIRST,
+    UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
     workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
@@ -233,8 +234,8 @@ fn missing_daemon_shells(home: &Path) -> ShellFactory {
         version: smithagents_core::VERSION.to_owned(),
         ssh_program: home.join("bin").join("no-ssh"),
     };
-    Box::new(move |workspace: &Workspace, folder: &Path| {
-        let mut options = shell_options(&app, workspace, folder);
+    Box::new(move |workspace, runtime, folder| {
+        let mut options = shell_options(&app, workspace, runtime, folder);
         let link = options.link.as_mut().expect("a Workspace has a link");
         // One failed start, then a long wait: the test never sees a retry.
         link.backoff_min = Duration::from_secs(3600);
@@ -652,9 +653,9 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
     fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1256,7 +1257,7 @@ fn feedback_shells(
 ) -> ShellFactory {
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
-    Box::new(move |workspace: &Workspace, folder: &Path| {
+    Box::new(move |workspace, runtime, folder| {
         let mut model = model_with(vec![], vec![], vec![repo.clone()]);
         model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
             meta_repo_id: Some(repo.id),
@@ -1268,7 +1269,7 @@ fn feedback_shells(
             feedback: Some(feedback),
             feedback_commands: Some(commands.clone()),
             intent_commands: Some(Rc::new(FakeIntents::default())),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     })
 }
@@ -1578,9 +1579,9 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     write_list(&home, Value::Null);
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1683,7 +1684,7 @@ fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Workspace
     let mut texts = Vec::new();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let mut card = window.within(workspace_row_id(id));
+        let card = window.within(workspace_row_id(id));
         let name = card.try_find(ROW_NAME_ID).map(reads);
         texts.extend(name.clone());
         // The button is named "<label> <name>" (`open_buttons_name_their_workspace`):
@@ -1696,15 +1697,14 @@ fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Workspace
                 .unwrap_or_else(|| panic!("{said:?} does not end with {suffix:?}"));
             texts.push(label.to_owned());
         }
-        for index in 0.. {
-            if card.try_find(runtime_row_id(id, index)).is_none() {
-                break;
-            }
-            let row = card.within(runtime_row_id(id, index));
-            for part in [ROW_LINE_ID, ROW_NOTE_ID] {
-                texts.extend(row.try_find(part).map(reads));
-            }
-        }
+        // Rows are found by their runtime's id, which this helper does not
+        // know: the lines and notes of the card, top to bottom, are the rows'.
+        let mut parts: Vec<_> = [ROW_LINE_ID, ROW_NOTE_ID]
+            .into_iter()
+            .flat_map(|part| card.find_all(part))
+            .collect();
+        parts.sort_by(|a, b| a.bounds().top().partial_cmp(&b.bounds().top()).unwrap());
+        texts.extend(parts.into_iter().map(reads));
     })
     .unwrap();
     texts
@@ -2111,10 +2111,10 @@ fn open_on_an_intent_draft(
     let fake = Rc::new(FakeIntents::default());
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: model_with(vec![], vec![], vec![repo.clone()]),
         intent_commands: Some(commands.clone()),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2864,9 +2864,9 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -3037,7 +3037,29 @@ fn open_row_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Works
 /// Opens the menu of Workspace `id`'s first runtime, by its button on the
 /// runtime's row.
 fn open_runtime_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
-    click(cx, window, runtime_menu_id(id, 0));
+    click(cx, window, runtime_menu_id(id, &id.to_string()));
+}
+
+/// The key of each runtime row of Workspace `id`, in order, as the root's
+/// list gives them ([`RuntimeRowVm::key`]).
+fn row_keys_of(
+    root: &Entity<AppRoot>,
+    cx: &mut TestAppContext,
+    home: &Path,
+    id: &WorkspaceId,
+) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        workspace_rows(root.list(), root.open_id(), root.shown_runtime(), home)
+    })
+    .into_iter()
+    .find(|row| &row.id == id)
+    .map(|row| {
+        row.runtimes
+            .into_iter()
+            .map(|runtime| runtime.key)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// What the open menu reads, top to bottom: its line above the items, when
@@ -3316,7 +3338,7 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     open_row_menu(cx, window, &studio());
     assert_eq!(
         menu_lines(cx, window),
-        [OPEN_ANOTHER_FIRST, "Rename…", "Remove…"]
+        [OPEN_ANOTHER_FIRST, "Rename…", "Add runtime…", "Remove…"]
     );
     // Remove… is disabled: choosing it does nothing, and the menu stays.
     choose_in_menu(cx, window, REMOVE_LABEL);
@@ -3333,9 +3355,13 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     click(cx, window, CANCEL_FORM_ID);
     assert!(!drawn(cx, window, FORM_ID));
 
-    // Its runtime's menu: Edit…, which works, under no line.
+    // Its runtime's menu: Edit…, which works, and a Remove… that is
+    // disabled under the line that says it is the Workspace's only runtime.
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        [LAST_RUNTIME_TEXT, "Edit…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(page_shown(cx, &root), "Escape closed the menu only");
@@ -3347,7 +3373,7 @@ fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     // Local's menu: Rename…, which works, and no Remove…; its runtime's
     // Edit… works too.
     open_row_menu(cx, window, &WorkspaceId::local());
-    assert_eq!(menu_lines(cx, window), ["Rename…"]);
+    assert_eq!(menu_lines(cx, window), ["Rename…", "Add runtime…"]);
     choose_in_menu(cx, window, RENAME_LABEL);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Local");
     open_runtime_menu(cx, window, &WorkspaceId::local());
@@ -3687,7 +3713,9 @@ fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut Test
             Some("Studio north menu")
         );
         assert_eq!(
-            window.find(runtime_menu_id(&studio(), 0)).label(),
+            window
+                .find(runtime_menu_id(&studio(), &studio().to_string()))
+                .label(),
             Some("Laptop menu, a runtime of Studio north")
         );
     })
@@ -3711,13 +3739,18 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
         ["build box", "Needs a newer SmithAgents"],
         "no Open"
     );
+    let key = row_keys_of(&root, cx, &home, &newer).remove(0);
+    assert!(drawn(cx, window, runtime_row_id(&newer, &key)), "its row");
     assert!(
-        !drawn(cx, window, runtime_menu_id(&newer, 0)),
-        "its runtime has no menu"
+        drawn(cx, window, runtime_menu_id(&newer, &key)),
+        "its runtime has a menu: Remove… alone"
     );
 
     open_row_menu(cx, window, &newer);
-    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        ["Rename…", "Add runtime…", "Remove…"]
+    );
     choose_in_menu(cx, window, REMOVE_LABEL);
     assert_eq!(
         label(cx, window, REMOVE_TITLE_ID),
@@ -4397,7 +4430,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     let mismatch = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = mismatch.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -4406,7 +4439,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
                     expected: "0.1.0".into(),
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -4528,9 +4561,9 @@ fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
         }
     });
     // No daemon to open a chat on.
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         connection_info: Some(Rc::new(|| None)),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -5083,9 +5116,9 @@ fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext)
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that stay connecting: no link ever connects them.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -5208,7 +5241,7 @@ fn a_new_workspace_whose_runtime_is_another_machine_is_saved_then_opened(cx: &mu
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(opened.id, id);
     assert_eq!(
-        opened.runtime().unwrap().place,
+        opened.first_usable().unwrap().place,
         Place::Ssh(SshRuntime::new(build_example()))
     );
     assert_eq!(workspace_name(cx, &root), "build box");
@@ -5439,7 +5472,10 @@ fn a_new_workspace_can_name_its_first_runtime(cx: &mut TestAppContext) {
     );
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(
-        (opened.id.clone(), opened.runtime().unwrap().name.as_deref()),
+        (
+            opened.id.clone(),
+            opened.first_usable().unwrap().name.as_deref()
+        ),
         (studio.clone(), Some("Laptop"))
     );
     assert_eq!(
@@ -5690,26 +5726,23 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
     let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory =
-        Box::new(move |workspace: &Workspace, folder: &Path| {
-            match &workspace.runtime().unwrap().place {
-                Place::ThisComputer => offline(workspace, folder),
-                Place::Ssh(_) => {
-                    let free = relay_port
-                        .get()
-                        .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
-                    seen.borrow_mut().push((alive(&built), free));
-                    let mut options = shell_options(&app, workspace, folder);
-                    let link = options.link.as_ref().expect("a link");
-                    let DaemonPlace::Remote { remote, .. } = &link.daemon else {
-                        panic!("not a remote link: {:?}", link.daemon);
-                    };
-                    built.borrow_mut().push(Arc::downgrade(remote));
-                    options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
-                    options
-                }
-            }
-        });
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| match &runtime.place {
+        Place::ThisComputer => offline(workspace, runtime, folder),
+        Place::Ssh(_) => {
+            let free = relay_port
+                .get()
+                .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+            seen.borrow_mut().push((alive(&built), free));
+            let mut options = shell_options(&app, workspace, runtime, folder);
+            let link = options.link.as_ref().expect("a link");
+            let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                panic!("not a remote link: {:?}", link.daemon);
+            };
+            built.borrow_mut().push(Arc::downgrade(remote));
+            options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+            options
+        }
+    });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -5873,16 +5906,13 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
         ssh_program: fake.ssh().program().to_owned(),
     };
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory =
-        Box::new(move |workspace: &Workspace, folder: &Path| {
-            match &workspace.runtime().unwrap().place {
-                Place::ThisComputer => offline(workspace, folder),
-                Place::Ssh(_) => ShellOptions {
-                    system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
-                    ..shell_options(&app, workspace, folder)
-                },
-            }
-        });
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| match &runtime.place {
+        Place::ThisComputer => offline(workspace, runtime, folder),
+        Place::Ssh(_) => ShellOptions {
+            system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+            ..shell_options(&app, workspace, runtime, folder)
+        },
+    });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -6050,7 +6080,11 @@ fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppC
     let last = WorkspaceId::parse(ids.last().unwrap()).unwrap();
     let forms: [(OpenForm, ElementId, &'static str); 2] = [
         (rename, workspace_menu_id(&last), NAME_INPUT_ID),
-        (edit, runtime_menu_id(&last, 0), RUNTIME_NAME_INPUT_ID),
+        (
+            edit,
+            runtime_menu_id(&last, &last.to_string()),
+            RUNTIME_NAME_INPUT_ID,
+        ),
     ];
     for (open, menu, first) in forms {
         wheel(cx, window, -100_000.);
@@ -6447,7 +6481,7 @@ fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppCon
     let stopped = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = stopped.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -6456,7 +6490,7 @@ fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppCon
                     kind: LinkErrorKind::NotInstalled,
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -7376,7 +7410,7 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     let stopped = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = stopped.clone();
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -7385,7 +7419,7 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
                     kind: LinkErrorKind::NotInstalled,
                 })
             })),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -7851,18 +7885,26 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         ["Studio", "Open", "Runtime: This computer"]
     );
     open_row_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        ["Rename…", "Add runtime…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     open_runtime_menu(cx, window, &studio());
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(
+        menu_lines(cx, window),
+        [LAST_RUNTIME_TEXT, "Edit…", "Remove…"]
+    );
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(page_shown(cx, &root), "Escape closed the menus only");
 
     // Several: the caption, then every row in the file's order, each note
-    // in words; only the first row, the runtime this version uses, has a
-    // menu button.
+    // in words; every row of a runtime this version uses has a menu
+    // button, the one of a kind it does not know has none.
+    let keys = row_keys_of(&root, cx, &home, &lab);
+    assert_eq!(keys.len(), 3);
     assert_eq!(
         row_texts(cx, window, &lab),
         [
@@ -7870,7 +7912,6 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
             "Open",
             "Laptop · This computer",
             "build box · dev@build.example",
-            NOT_USED_TEXT,
             "Runtime 3",
             NEWER_KIND_TEXT,
         ]
@@ -7887,8 +7928,8 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         let caption = card.find(RUNTIMES_CAPTION_ID);
         assert_eq!(reads(caption.clone()), "Runtimes");
         tops.push(caption.bounds().top());
-        for index in 0..3 {
-            tops.push(card.find(runtime_row_id(&lab, index)).bounds().top());
+        for key in &keys {
+            tops.push(card.find(runtime_row_id(&lab, key)).bounds().top());
         }
     })
     .unwrap();
@@ -7896,11 +7937,14 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         tops.windows(2).all(|pair| pair[0] < pair[1]),
         "top to bottom: {tops:?}"
     );
-    assert!(drawn(cx, window, runtime_menu_id(&lab, 0)));
-    assert!(!drawn(cx, window, runtime_menu_id(&lab, 1)));
-    assert!(!drawn(cx, window, runtime_menu_id(&lab, 2)));
+    assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[0])));
+    assert!(drawn(cx, window, runtime_menu_id(&lab, &keys[1])));
+    assert!(
+        drawn(cx, window, runtime_menu_id(&lab, &keys[2])),
+        "the kind it does not know has a menu: Remove…"
+    );
     open_runtime_menu(cx, window, &lab);
-    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    assert_eq!(menu_lines(cx, window), ["Edit…", "Remove…"]);
     choose_in_menu(cx, window, EDIT_LABEL);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Laptop");
 
@@ -7920,10 +7964,10 @@ fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mu
         NEW_WORKSPACE_ID.into(),
         workspace_open_id(&local),
         workspace_menu_id(&local),
-        runtime_menu_id(&local, 0),
+        runtime_menu_id(&local, &local.to_string()),
         workspace_open_id(&studio()),
         workspace_menu_id(&studio()),
-        runtime_menu_id(&studio(), 0),
+        runtime_menu_id(&studio(), &studio().to_string()),
     ];
     for stop in &stops {
         press(cx, window, "tab");
@@ -7938,13 +7982,21 @@ fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mu
     for _ in 0..4 {
         press(cx, window, "tab");
     }
-    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(
+        cx,
+        window,
+        runtime_menu_id(&local, &local.to_string())
+    ));
     press(cx, window, "enter");
     assert!(menu_open(cx, window));
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
-    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(
+        cx,
+        window,
+        runtime_menu_id(&local, &local.to_string())
+    ));
 }
 
 #[gpui_kit::test]
@@ -8243,7 +8295,13 @@ fn a_runtime_name_another_runtime_shows_is_refused_under_the_field(cx: &mut Test
 
     // The root checks it again.
     let (runtime, place) = root.read_with(cx, |root, _| {
-        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        let first = root
+            .list()
+            .get(&far())
+            .unwrap()
+            .first_usable()
+            .unwrap()
+            .clone();
         (first.id, first.place)
     });
     let edited = root.update(cx, |root, cx| {
@@ -8299,9 +8357,15 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
         (newer.clone(), "Far away", NEWER_KIND_TEXT),
     ] {
         assert_eq!(row_texts(cx, window, &id), [name, line], "no Open");
-        assert!(!drawn(cx, window, runtime_menu_id(&id, 0)), "{name}");
+        let key = row_keys_of(&root, cx, &home, &id).remove(0);
+        assert!(drawn(cx, window, runtime_row_id(&id, &key)), "{name}: row");
+        assert!(drawn(cx, window, runtime_menu_id(&id, &key)), "{name}");
         open_row_menu(cx, window, &id);
-        assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
+        assert_eq!(
+            menu_lines(cx, window),
+            ["Rename…", "Add runtime…", "Remove…"],
+            "{name}"
+        );
         press(cx, window, "escape");
     }
 
@@ -8391,15 +8455,19 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         let file = json!({"version": 1, "workspaces": all});
         fs::write(other.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
         let list = WorkspacesStore::new(other.path()).load().list;
-        let rows = workspace_rows(&list, &WorkspaceId::local(), &home);
+        let local = WorkspaceId::local();
+        let rows = workspace_rows(&list, &local, &RuntimeId::of_workspace(&local), &home);
         page.update(cx, |page, cx| page.set_list(rows, "Local".into(), cx));
         frame(cx, window);
     };
     let studio_with = |first: &Value, more: Value| json!([{"id": STUDIO, "name": "Studio", "runtime": first, "more_runtimes": more}]);
 
     // The other runtimes change: the Edit form stays, with what was typed,
-    // and checks its name against them as they are now.
-    edit(cx, window, &studio());
+    // and checks its name against them as they are now. Laptop is the first
+    // row, found by the id it has.
+    click(cx, window, runtime_menu_id(&studio(), LAPTOP_RUNTIME));
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
     type_text(cx, window, "laptop");
     let mut renamed = build_box_runtime();
     renamed["name"] = json!("Laptop");
@@ -8414,18 +8482,26 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
         "Another runtime of this Workspace is shown as Laptop. Give this one another name."
     );
 
-    // The runtime it edits is listed, but no longer the one Studio uses
-    // (build box came first): the form closes.
+    // The runtime it edits is listed and one this version can use, though no
+    // longer the first (build box came first): every usable runtime carries
+    // its runtime now, so the form stays, with what was typed. (It closed
+    // when only the first runtime was one this version used.)
     give(
         cx,
         studio_with(&build_box_runtime(), json!([laptop.clone()])),
     );
-    assert!(!drawn(cx, window, FORM_ID), "the form closed");
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("laptop".to_owned(), true)
+    );
     assert!(page_shown(cx, &root));
 
     // The runtime it edits is gone, Studio staying: the same. Here the
-    // Edit form of build box, the runtime the cards say Studio uses.
-    edit(cx, window, &studio());
+    // Edit form of build box, the first row now, found by its id.
+    click(cx, window, runtime_menu_id(&studio(), BUILD_BOX_RUNTIME));
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
     give(cx, studio_with(&laptop, json!([])));
     assert!(!drawn(cx, window, FORM_ID), "the form closed");
@@ -8583,11 +8659,11 @@ fn open_far_failing(
 ) -> (WindowHandle<Root>, Entity<AppRoot>, Asked<PathBuf>) {
     write_list_with_far(home, far_runtime(), json!(FAR));
     let (mut offline, folders) = offline_shells(home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let failure = failure.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || Some(failure.clone()))),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -8674,7 +8750,7 @@ fn a_runtime_renamed_while_its_link_fails_shows_its_new_name_where_it_is_a_label
         let reason = node(cx, window, SSH_FIELDS_REASON_ID);
         assert_eq!(
             (reason.role(), reason.value()),
-            (Some(Role::Label), Some(OPEN_ANOTHER_FIRST))
+            (Some(Role::Label), Some(SHOW_ANOTHER_FIRST))
         );
         assert!(top(cx, window, SSH_FIELDS_REASON_ID) < top(cx, window, DESTINATION_INPUT_ID));
         for id in [CONNECTION_HTTPS_ID, CONNECTION_FORWARD_ID] {
@@ -8811,7 +8887,13 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
     let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     let before = root.read_with(cx, |root, _| root.list().clone());
     let (runtime, place) = root.read_with(cx, |root, _| {
-        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        let first = root
+            .list()
+            .get(&far())
+            .unwrap()
+            .first_usable()
+            .unwrap()
+            .clone();
         (first.id, first.place)
     });
     let Place::Ssh(ssh) = place.clone() else {
@@ -8863,7 +8945,7 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
         let edited = root.update(cx, |root, cx| {
             root.edit_runtime(&far(), &runtime, Some("gpu box".into()), other.clone(), cx)
         });
-        assert_eq!(edited, Err(OPEN_ANOTHER_FIRST.to_owned()), "{other:?}");
+        assert_eq!(edited, Err(SHOW_ANOTHER_FIRST.to_owned()), "{other:?}");
         assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
         assert_eq!(
             fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
@@ -8946,7 +9028,7 @@ fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut 
         (
             Some(Role::Group),
             Some(ANOTHER_MACHINE),
-            Some(OPEN_ANOTHER_FIRST)
+            Some(SHOW_ANOTHER_FIRST)
         )
     );
     for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {

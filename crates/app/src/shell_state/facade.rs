@@ -23,7 +23,7 @@ use smithagents_theme::state::{AppearanceSettings, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 use tokio::sync::mpsc;
 
-use crate::app_state::{AppState, AppStateStore};
+use crate::app_state::{AppState, AppStateKey, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
@@ -436,7 +436,7 @@ impl ShellState {
             return;
         }
         holder.state.last_repo_id = Some(id);
-        holder.save();
+        holder.save(AppStateKey::LastRepoId);
         self.app_state.last_repo_id = Some(id);
     }
 

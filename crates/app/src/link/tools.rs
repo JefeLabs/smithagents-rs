@@ -33,6 +33,17 @@ pub(super) enum ReadFailed {
     TimedOut(Duration),
 }
 
+impl ReadFailed {
+    /// The failure as the app's log gives it: [`super::logged_client_error`]'s
+    /// line, or "no answer in" the time limit. Never the daemon's message.
+    pub(super) fn logged(&self) -> String {
+        match self {
+            ReadFailed::Client(error) => super::logged_client_error(error),
+            ReadFailed::TimedOut(limit) => format!("no answer in {limit:?}"),
+        }
+    }
+}
+
 /// The commands a tool's view and a record's detail send to the daemon.
 /// [`DaemonLink`] is the production implementation; headless tests inject a
 /// fake through `ShellOptions::tool_commands`. The reads (the records, a
@@ -326,7 +337,8 @@ pub(super) fn plugins_at_connect(
         (Ok(plugins), Ok(tools)) => Action::PluginsLoaded { plugins, tools },
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(
-                "cannot read the plugins or their tools at connect, connecting without them: {e}"
+                "cannot read the plugins or their tools at connect, connecting without them: {}",
+                e.logged()
             );
             Action::PluginsUnknown
         }
@@ -349,7 +361,10 @@ pub(super) async fn reread(client: Client, known: bool) -> Option<Action> {
     match read.await {
         Ok(action) => Some(action),
         Err(e) => {
-            tracing::debug!("cannot read the tools after a plugin event: {e}");
+            tracing::debug!(
+                "cannot read the tools after a plugin event: {}",
+                super::logged_client_error(&e)
+            );
             None
         }
     }

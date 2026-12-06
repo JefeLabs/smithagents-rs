@@ -147,7 +147,11 @@ impl DefaultsCoordinator {
                         tracing::debug!(?stored, "agent defaults stored");
                     }
                     CommandOutcome::Error(e) => {
-                        tracing::warn!(?control, "cannot set the agent defaults: {e}");
+                        tracing::warn!(
+                            ?control,
+                            error = %e.logged(),
+                            "cannot set the agent defaults"
+                        );
                         this.error = Some((control, intent_error_text(&e)));
                     }
                     CommandOutcome::TimedOut => {
@@ -170,6 +174,8 @@ impl DefaultsCoordinator {
         );
     }
 
+    /// The line under `control` that says why its last change failed, if it
+    /// is the one that failed: a status that announces itself.
     pub(super) fn error_line(
         &self,
         control: DefaultsControl,
