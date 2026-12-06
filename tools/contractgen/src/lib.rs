@@ -207,25 +207,97 @@ macro_rules! schema_entries {
     };
 }
 
+/// Hands every wire type's name to the macro `$then`. This is the one list of
+/// the wire's types. Keep it in name order, one name a line (so two branches
+/// that add types merge cleanly). Rustfmt does not format a macro body: keep
+/// the indentation by hand.
+macro_rules! wire_types {
+    ($then:ident) => {
+        $then! {
+            ActionBatch,
+            ActionRun,
+            AddRepoRequest,
+            Agent,
+            AgentColor,
+            AgentDefaults,
+            AgentProgram,
+            AgentState,
+            AgentVariable,
+            Alert,
+            AnswerInput,
+            ApproveBatch,
+            ApproveRun,
+            Catalog,
+            ChatMessage,
+            CheckRequest,
+            CreateAgentRequest,
+            CreateIntentRequest,
+            DaemonInfo,
+            EditItemRequest,
+            Effort,
+            ErrorBody,
+            Event,
+            EventKind,
+            EventsQuery,
+            FeedbackAttachment,
+            FeedbackOutcome,
+            FeedbackRequest,
+            FeedbackSettings,
+            FeedbackTargets,
+            Health,
+            HostInfo,
+            IdeaActionRequest,
+            IdentifyQuery,
+            IdentifyResponse,
+            InstallAnswer,
+            InstallPlan,
+            Intent,
+            IntentKind,
+            IntentState,
+            IntentVersion,
+            ItemsPage,
+            ItemsQuery,
+            Limits,
+            LimitsStatus,
+            ListAgentsQuery,
+            ListIntentsQuery,
+            ListMessagesQuery,
+            Monitor,
+            Mute,
+            NewMonitor,
+            Patch,
+            PluginStatus,
+            PointerInput,
+            ProgramStatus,
+            ProgramsStatus,
+            RecordIntentRequest,
+            Repo,
+            RepoMatch,
+            RepoMatchQuery,
+            ResourceItem,
+            ReviewAction,
+            Role,
+            RunFilter,
+            SecretStatus,
+            SecretsOverview,
+            SendMessageRequest,
+            SetIntentProgramRequest,
+            SetSourceControlRequest,
+            ShapeRecords,
+            SignInCheckRequest,
+            SignInSettingsRequest,
+            SignInsOverview,
+            StartRunsRequest,
+            ToolInfo,
+            ValuesPage,
+            ValuesQuery,
+        }
+    };
+}
+
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    // The names are in name order. Rustfmt does not format this list (the
-    // macro takes braces), so keep several names to a line, within 100 columns.
-    let entries = schema_entries! {
-        ActionBatch, ActionRun, AddRepoRequest, Agent, AgentColor, AgentDefaults, AgentProgram,
-        AgentState, AgentVariable, Alert, AnswerInput, ApproveBatch, ApproveRun, Catalog,
-        ChatMessage, CheckRequest, CreateAgentRequest, CreateIntentRequest, DaemonInfo,
-        EditItemRequest, Effort, ErrorBody, Event, EventKind, EventsQuery, FeedbackAttachment,
-        FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, Health, HostInfo,
-        IdeaActionRequest, IdentifyQuery, IdentifyResponse, InstallAnswer, InstallPlan, Intent,
-        IntentKind, IntentState, IntentVersion, ItemsPage, ItemsQuery, Limits, LimitsStatus,
-        ListAgentsQuery, ListIntentsQuery, ListMessagesQuery, Monitor, Mute, NewMonitor, Patch,
-        PluginStatus, PointerInput, ProgramStatus, ProgramsStatus, RecordIntentRequest, Repo,
-        RepoMatch, RepoMatchQuery, ResourceItem, ReviewAction, Role, RunFilter, SecretStatus,
-        SecretsOverview, SendMessageRequest, SetIntentProgramRequest, SetSourceControlRequest,
-        ShapeRecords, SignInCheckRequest, SignInSettingsRequest, SignInsOverview, StartRunsRequest,
-        ToolInfo, ValuesPage, ValuesQuery,
-    };
+    let entries = wire_types!(schema_entries);
     for (name, schema) in entries {
         if schemas.insert(name.to_owned(), schema?).is_some() {
             return Err(format!("{name} is in the wire's schemas twice"));
