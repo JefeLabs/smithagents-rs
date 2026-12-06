@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_ENUM_VALUES};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
+use crate::monitors::{MonitorDecl, RuleError, MAX_MONITORS_PER_PLUGIN};
 use crate::resource_command::{self, ResourceCommand};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
 use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
@@ -691,6 +692,7 @@ pub struct Manifest {
     views: Vec<ViewDecl>,
     provides: Provides,
     actions: Vec<ActionDecl>,
+    monitors: Vec<MonitorDecl>,
     #[serde(skip)]
     notes: Vec<ManifestNote>,
 }
@@ -730,6 +732,8 @@ struct RawManifest {
     provides: Provides,
     #[serde(default)]
     actions: Vec<ActionDecl>,
+    #[serde(default)]
+    monitors: Vec<MonitorDecl>,
 }
 
 /// The most unknown-field notes retained on one [`Manifest`].
@@ -1059,6 +1063,27 @@ pub enum ManifestError {
     ActionTimeout { action: String, secs: u32 },
     #[error("action {action:?}: [actions.command] refused_exit codes must be 1 to 255, each listed once")]
     ActionExitCodes { action: String },
+    #[error("the manifest declares more than {max} monitors", max = MAX_MONITORS_PER_PLUGIN)]
+    TooManyMonitors,
+    #[error("monitor id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadMonitorId(String),
+    #[error("duplicate monitor id {0:?}")]
+    DuplicateMonitorId(String),
+    /// `monitor` here and in the variants below is the monitor's id, already
+    /// checked.
+    #[error("monitor {monitor:?}: its resource is not one of the manifest's resources")]
+    MonitorResource { monitor: String },
+    /// The filter error names the field key, never a value.
+    #[error("monitor {monitor:?}: where: {why}")]
+    MonitorFilter { monitor: String, why: FilterError },
+    /// Names the monitor only: the refused text is file text.
+    #[error("monitor {monitor:?}: where holds a text that is blank or has a hidden character")]
+    MonitorFilterText { monitor: String },
+    #[error("monitor {monitor:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
+    MonitorFilterTooLong { monitor: String },
+    /// `why` is a fixed sentence that quotes nothing from the file.
+    #[error("monitor {monitor:?}: {why}")]
+    BadMonitor { monitor: String, why: RuleError },
     #[error("a plugin whose host is command has no entry file")]
     CommandHostEntry,
     #[error("a plugin whose host is command makes no HTTP requests, so it declares no hosts")]
@@ -1277,6 +1302,22 @@ impl ManifestError {
             ManifestError::ActionExitCodes { .. } => {
                 "an action's refused exit codes must be 1 to 255, each once"
             }
+            ManifestError::TooManyMonitors => "a manifest declares more than 16 monitors",
+            ManifestError::BadMonitorId(_) => {
+                "a monitor id is a lower-case letter, then up to 31 lower-case letters, digits or single '-'"
+            }
+            ManifestError::DuplicateMonitorId(_) => "two monitors of a manifest share an id",
+            ManifestError::MonitorResource { .. } => {
+                "a monitor's resource is not one of the manifest's resources"
+            }
+            ManifestError::MonitorFilter { .. } => "a monitor's filter is not valid",
+            ManifestError::MonitorFilterText { .. } => {
+                "a monitor's filter holds blank text or hidden characters"
+            }
+            ManifestError::MonitorFilterTooLong { .. } => {
+                "a monitor's filter is longer than 4096 bytes as compact JSON"
+            }
+            ManifestError::BadMonitor { why, .. } => why.rule(),
             ManifestError::CommandHostEntry => "a plugin whose host is command has no entry file",
             ManifestError::CommandHostHosts => {
                 "a plugin whose host is command makes no HTTP requests, so it declares no hosts"
@@ -1451,7 +1492,8 @@ impl Manifest {
     /// view, a tool or an icon breaks, each rule a command's `env` breaks, a
     /// `from_command` naming a command that has `env`, and each rule
     /// `[provides.secrets]`, `[provides.agent]` and their bindings break.
-    /// So has each rule `[[actions]]`, their inputs and bindings break.
+    /// So has each rule `[[actions]]`, their inputs and bindings break, and
+    /// each rule `[[monitors]]` breaks.
     ///
     /// A role, shape, category or `plan_windows` word this build does not
     /// know is not an error: the manifest loads, and [`Manifest::notes`]
@@ -1523,6 +1565,7 @@ impl Manifest {
             views: raw.views,
             provides: raw.provides,
             actions: raw.actions,
+            monitors: raw.monitors,
             notes: Vec::new(),
         };
         if !(MIN_CONTRACT_VERSION..=CONTRACT_VERSION).contains(&m.contract) {
@@ -1725,6 +1768,7 @@ impl Manifest {
             }
         }
         actions::check_actions(&m)?;
+        crate::monitors::check_monitors(&m)?;
         if let Ok(table) = toml::from_str::<toml::Table>(toml_text) {
             let mut unknown = Vec::new();
             collect_unknown_fields(&table, &mut unknown);
@@ -1809,6 +1853,10 @@ impl Manifest {
 
     pub fn actions(&self) -> &[ActionDecl] {
         &self.actions
+    }
+
+    pub fn monitors(&self) -> &[MonitorDecl] {
+        &self.monitors
     }
 
     pub fn notes(&self) -> &[ManifestNote] {
@@ -2368,6 +2416,23 @@ fn inspect_enum_values(value: &toml::Value, prefix: &str, out: &mut Vec<String>)
     });
 }
 
+/// `[[monitors]]`' own keys. `where` is not read into: its keys are field
+/// keys.
+fn inspect_monitors(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    inspect_array(value, prefix, out, |t, p, out| {
+        inspect_table(
+            t,
+            p,
+            &[
+                "id", "label", "resource", "where", "kind", "level", "warn_at", "alert_at",
+                "compare", "for", "renotify", "message",
+            ],
+            out,
+            |_, _, _, _| {},
+        );
+    });
+}
+
 fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
     const TOP_KEYS: &[&str] = &[
         "id",
@@ -2389,6 +2454,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
         "views",
         "provides",
         "actions",
+        "monitors",
     ];
     inspect_table(table, "", TOP_KEYS, out, |key, path, val, out| match key {
         "icon" => inspect_icon(val, path, out),
@@ -2676,6 +2742,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                 },
             );
         }),
+        "monitors" => inspect_monitors(val, path, out),
         _ => {}
     });
 }

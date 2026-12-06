@@ -231,7 +231,7 @@ pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
 /// the app may show a preset's values as they are written. Its keys (field
 /// keys and condition names) and each text's length are checked by
 /// [`Filter::parse`].
-fn shows_as_text(value: &Value) -> bool {
+pub(crate) fn shows_as_text(value: &Value) -> bool {
     match value {
         Value::String(text) => is_shown_text(text, usize::MAX),
         Value::Array(items) => items.iter().all(shows_as_text),
