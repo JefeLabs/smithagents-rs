@@ -275,31 +275,10 @@ pub fn complete(
         message: "GitHub's answer is missing".into(),
     })?;
     let status = answer.status;
-    let returned = || format!("GitHub returned status {status}");
-    match status {
-        200..=299 => {}
-        401 => {
-            return Err(PluginError::Auth {
-                message: "GitHub rejected the token".into(),
-            })
-        }
-        403 | 404 | 410 | 422 => {
-            return Err(refused(match message(&answer.body) {
-                Some(message) => format!("GitHub refused: {message}"),
-                None => returned(),
-            }))
-        }
-        409 | 412 => {
-            return Err(PluginError::Conflict {
-                message: returned(),
-            })
-        }
-        _ => {
-            return Err(PluginError::Http {
-                message: returned(),
-            })
-        }
+    if req.action == "open_pull_request" {
+        return open_pull_request::complete(answer);
     }
+    accepted(answer, message)?;
     let (target, message) = match req.action.as_str() {
         "comment" => {
             let target = Target::of(req, &["issue", "pull_request"])?;
@@ -335,6 +314,32 @@ pub fn complete(
         .with_sync(vec![target.resource.to_owned()]))
 }
 
+/// GitHub's answer to a write, by its status: Ok for any 2xx; 401 Auth
+/// `GitHub rejected the token`; 403, 404, 410 and 422 Refused `GitHub
+/// refused: <reason>`, or `GitHub returned status <n>` when `reason` gives
+/// none; 409 and 412 Conflict `GitHub returned status <n>`; anything else
+/// Http `GitHub returned status <n>`.
+fn accepted(answer: &HttpResponse, reason: fn(&[u8]) -> Option<String>) -> Result<(), PluginError> {
+    let status = answer.status;
+    let returned = || format!("GitHub returned status {status}");
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(PluginError::Auth {
+            message: "GitHub rejected the token".into(),
+        }),
+        403 | 404 | 410 | 422 => Err(refused(match reason(&answer.body) {
+            Some(reason) => format!("GitHub refused: {reason}"),
+            None => returned(),
+        })),
+        409 | 412 => Err(PluginError::Conflict {
+            message: returned(),
+        }),
+        _ => Err(PluginError::Http {
+            message: returned(),
+        }),
+    }
+}
+
 fn unknown_action(action: &str) -> PluginError {
     PluginError::Other {
         message: format!("unknown action {action:?}"),
@@ -363,6 +368,36 @@ fn message(body: &[u8]) -> Option<String> {
         .collect();
     let seen = text.chars().any(|c| !c.is_whitespace() && !hidden(c));
     seen.then_some(text)
+}
+
+/// GitHub's `message` as [`message`] reads it, then `: ` and the first
+/// entry of its `errors` array when that is an object whose string `message`
+/// shows something, the two cut to 200 characters together. GitHub often
+/// says only `Validation Failed` in `message` and the reason in `errors`.
+fn message_and_errors(body: &[u8]) -> Option<String> {
+    let text = message(body)?;
+    let first = |object: serde_json::Map<String, Value>| {
+        let errors = object.get("errors")?.as_array()?;
+        Some(errors.first()?.get("message")?.as_str()?.to_owned())
+    };
+    let detail = object(body)
+        .and_then(first)
+        .filter(|detail| detail.chars().any(|c| !c.is_whitespace() && !hidden(c)));
+    Some(match detail {
+        Some(detail) => format!("{text}: {detail}")
+            .chars()
+            .take(MAX_MESSAGE_CHARS)
+            .collect(),
+        None => text,
+    })
+}
+
+/// The answer's `number`: a whole number of 1 or more.
+fn number(body: &[u8]) -> Option<u64> {
+    object(body)?
+        .get("number")?
+        .as_u64()
+        .filter(|number| *number > 0)
 }
 
 /// The answer's `html_url`, kept only when it is a plain `https` address

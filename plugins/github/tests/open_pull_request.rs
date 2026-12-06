@@ -6,7 +6,10 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use smithagents_plugin_github::GitHub;
-use smithagents_plugin_protocol::{ActionRequest, HttpMethod, Item, Plugin, PluginError};
+use smithagents_plugin_protocol::{
+    ActionOutcome, ActionPlan, ActionRequest, HttpMethod, HttpRequest, HttpResponse, Item, Plugin,
+    PluginError,
+};
 
 const REPO: &str = "https://api.github.com/repos/octo/alpha";
 const HEAD: &str = "agent/mercury-1a2b3c4d";
@@ -731,16 +734,16 @@ fn an_issue_of_another_repository_is_refused_before_anything_is_read() {
     }
 }
 
-#[test]
-fn the_plan_adds_no_hidden_character() {
-    let mut inputs = inputs();
-    inputs["closes"] = json!("github.com/octo/alpha#7");
-    inputs["draft"] = json!(true);
-    let plan = GitHub
-        .plan_action(&github(SHA, &json!([])), open(inputs))
-        .unwrap();
-    plan.validate().unwrap();
-    let sent = String::from_utf8(plan.requests[0].body.clone().unwrap()).unwrap();
+/// The bytes a write sends.
+fn body_bytes(req: &HttpRequest) -> Vec<u8> {
+    req.body
+        .clone()
+        .unwrap_or_else(|| panic!("a write has a body"))
+}
+
+/// Every text of `plan`, and the body it sends, holds no hidden character.
+fn assert_no_hidden(plan: &ActionPlan) {
+    let sent = String::from_utf8_lossy(&body_bytes(&plan.requests[0])).into_owned();
     for text in std::iter::once(&plan.summary)
         .chain(&plan.details)
         .chain([&sent])
@@ -748,6 +751,212 @@ fn the_plan_adds_no_hidden_character() {
         assert!(
             !text.chars().any(smithagents_plugin_protocol::text::hidden),
             "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn the_plan_adds_no_hidden_character() {
+    // Into the default branch.
+    let mut inputs = inputs();
+    inputs["closes"] = json!("github.com/octo/alpha#7");
+    inputs["draft"] = json!(true);
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), open(inputs))
+        .unwrap();
+    plan.validate().unwrap();
+    assert_no_hidden(&plan);
+
+    // Into another base.
+    let mut req = between(HEAD, "release/1.0");
+    req.inputs["closes"] = json!("github.com/octo/alpha#7");
+    let plan = GitHub
+        .plan_action(&github_with(HEAD, "release/1.0"), req)
+        .unwrap();
+    plan.validate().unwrap();
+    assert_no_hidden(&plan);
+
+    // On a record with no default branch.
+    let mut req = closing(json!("github.com/octo/alpha#7"));
+    let mut record = alpha();
+    record.fields = json!({"repository": "github.com/octo/alpha"});
+    req.target = Some(record);
+    let plan = GitHub.plan_action(&github(SHA, &json!([])), req).unwrap();
+    plan.validate().unwrap();
+    assert_no_hidden(&plan);
+}
+
+#[test]
+fn an_issue_number_with_leading_zeros_is_planned_and_sent_as_a_number() {
+    let plan = GitHub
+        .plan_action(
+            &github(SHA, &json!([])),
+            closing(json!("github.com/octo/alpha#007")),
+        )
+        .unwrap();
+    plan.validate().unwrap();
+    assert_eq!(plan.details[3], "It closes #7 when it merges.");
+    assert_eq!(
+        body_of(&plan.requests[0])["body"],
+        json!(format!("{BODY}\n\nCloses #7"))
+    );
+}
+
+/// What the plugin makes of GitHub answering `status` with `body` to the
+/// planned POST. Completing reads nothing: the host given knows no address.
+fn answered(status: u16, body: &[u8]) -> Result<ActionOutcome, PluginError> {
+    let plan = GitHub
+        .plan_action(&github(SHA, &json!([])), open(inputs()))
+        .unwrap_or_else(|e| panic!("the plan: {e:?}"));
+    plan.validate()
+        .unwrap_or_else(|e| panic!("the plan breaks the contract: {e:?}"));
+    let answer = HttpResponse::new(
+        status,
+        vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body.to_vec(),
+    );
+    GitHub.complete_action(&Scripted::new(), open(inputs()), plan, vec![answer])
+}
+
+/// `answered` with `body` written as JSON.
+fn answered_json(status: u16, body: &Value) -> Result<ActionOutcome, PluginError> {
+    answered(
+        status,
+        &serde_json::to_vec(body).unwrap_or_else(|e| panic!("{e}")),
+    )
+}
+
+/// The outcome of a pull request opened as number 12.
+fn opened(message: &str, url: Option<&str>) -> Result<ActionOutcome, PluginError> {
+    Ok(ActionOutcome::new(message)
+        .with_url(url.map(str::to_owned))
+        .with_sync(vec!["pull_request".into()]))
+}
+
+#[test]
+fn an_opened_pull_request_is_done_with_its_number_and_link() {
+    let link = "https://github.com/octo/alpha/pull/12";
+    for status in [200, 201] {
+        assert_eq!(
+            answered_json(status, &json!({"number": 12, "html_url": link})),
+            opened("Opened pull request #12", Some(link))
+        );
+        // No number, or none the plugin keeps: the link stays.
+        for body in [
+            json!({"html_url": link}),
+            json!({"number": 0, "html_url": link}),
+            json!({"number": "12", "html_url": link}),
+        ] {
+            assert_eq!(
+                answered_json(status, &body),
+                opened("Opened a pull request", Some(link)),
+                "{body}"
+            );
+        }
+        // A link off github.com, or none, is no link.
+        for body in [
+            json!({"number": 12, "html_url": "https://example.com/octo/alpha/pull/12"}),
+            json!({"number": 12, "html_url": "http://github.com/octo/alpha/pull/12"}),
+            json!({"number": 12}),
+        ] {
+            assert_eq!(
+                answered_json(status, &body),
+                opened("Opened pull request #12", None),
+                "{body}"
+            );
+        }
+        // An answer that is no JSON.
+        assert_eq!(
+            answered(status, b"not json"),
+            opened("Opened a pull request", None)
+        );
+    }
+    // Any other 2xx: GitHub accepted the request, and nothing else is read.
+    for status in [202, 204, 299] {
+        assert_eq!(
+            answered_json(
+                status,
+                &json!({"number": 12, "html_url": "https://github.com/octo/alpha/pull/12"})
+            ),
+            opened(
+                &format!("GitHub accepted the request to open a pull request (status {status})"),
+                None
+            )
+        );
+    }
+}
+
+#[test]
+fn githubs_refusal_names_its_first_error() {
+    let no_commits = json!({"message": "Validation Failed", "errors": [{"resource": "PullRequest",
+        "code": "custom", "message": "No commits between main and agent/mercury-1a2b3c4d"}]});
+    for status in [403, 404, 410, 422] {
+        assert_eq!(
+            answered_json(status, &no_commits),
+            Err(refused(
+                "GitHub refused: Validation Failed: No commits between main and agent/mercury-1a2b3c4d"
+            )),
+            "{status}"
+        );
+    }
+    // An `errors` that shows nothing leaves the message alone.
+    for errors in [
+        json!([]),
+        json!([{"code": "invalid"}]),
+        json!([{"message": 7}]),
+        json!([{"message": " \u{200b} "}]),
+        json!({"message": "x"}),
+    ] {
+        assert_eq!(
+            answered_json(
+                422,
+                &json!({"message": "Validation Failed", "errors": errors})
+            ),
+            Err(refused("GitHub refused: Validation Failed")),
+            "{errors}"
+        );
+    }
+    // `errors` without a message is no reason.
+    assert_eq!(
+        answered_json(422, &json!({"errors": [{"message": "hidden"}]})),
+        Err(refused("GitHub returned status 422"))
+    );
+    // The two are cut to 200 characters together.
+    assert_eq!(
+        answered_json(
+            422,
+            &json!({"message": "m".repeat(150), "errors": [{"message": "e".repeat(100)}]})
+        ),
+        Err(refused(&format!(
+            "GitHub refused: {}: {}",
+            "m".repeat(150),
+            "e".repeat(48)
+        )))
+    );
+}
+
+#[test]
+fn the_other_answers_are_read_as_a_comments() {
+    assert_eq!(
+        answered(401, b"{}"),
+        Err(PluginError::Auth {
+            message: "GitHub rejected the token".into()
+        })
+    );
+    for status in [409, 412] {
+        assert_eq!(
+            answered(status, b"{}"),
+            Err(PluginError::Conflict {
+                message: format!("GitHub returned status {status}")
+            })
+        );
+    }
+    for status in [400, 429, 500] {
+        assert_eq!(
+            answered(status, b"{}"),
+            Err(PluginError::Http {
+                message: format!("GitHub returned status {status}")
+            })
         );
     }
 }

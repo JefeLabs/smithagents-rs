@@ -23,10 +23,14 @@
 
 use serde_json::{Map, Value};
 use smithagents_plugin_sdk::{
-    ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, PluginError,
+    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, HttpResponse,
+    PluginError,
 };
 
-use super::{github_link, no_input, refused, repository_of, NO_REPOSITORY_ID, OPENED_AS};
+use super::{
+    accepted, github_link, link, message_and_errors, no_input, number, refused, repository_of,
+    NO_REPOSITORY_ID, OPENED_AS,
+};
 use crate::{http, opt_str, truncate_title};
 
 /// The most bytes of a branch name GitHub takes.
@@ -173,6 +177,27 @@ pub(super) fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan
     )
     .with_details(details)
     .with_source_version(Some(sha)))
+}
+
+/// What came of the run from GitHub's answer to the `POST`: a refusal or
+/// failure as the writes' mapping makes it, with GitHub's reason read from its
+/// `message` and the first of its `errors`; done on any 2xx, since GitHub
+/// accepted the write. A 200 or 201 names the pull request and links it; any
+/// other 2xx says only that GitHub accepted the request.
+pub(super) fn complete(answer: &HttpResponse) -> Result<ActionOutcome, PluginError> {
+    accepted(answer, message_and_errors)?;
+    let sync = vec!["pull_request".to_owned()];
+    Ok(match answer.status {
+        200 | 201 => ActionOutcome::new(match number(&answer.body) {
+            Some(n) => format!("Opened pull request #{n}"),
+            None => "Opened a pull request".to_owned(),
+        })
+        .with_url(link(&answer.body)),
+        status => ActionOutcome::new(format!(
+            "GitHub accepted the request to open a pull request (status {status})"
+        )),
+    }
+    .with_sync(sync))
 }
 
 /// The value of `key`, a branch name: 1 to 1,024 bytes, no control
