@@ -384,7 +384,8 @@ async fn stored_row(
     pool: &sqlx::SqlitePool,
     program: &str,
 ) -> Result<Option<Vec<String>>, sqlx::Error> {
-    let row: Option<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(
+    type Row = (String, String, Option<String>, i64, i64, Option<String>);
+    let row: Option<Row> = sqlx::query_as(
         "SELECT reason, since, until, backoff_mins, probing, under FROM program_holds \
          WHERE program = ?",
     )
