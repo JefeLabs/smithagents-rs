@@ -17,6 +17,7 @@ use smithagents_core::sign_ins::{
 };
 use smithagents_plugin_protocol::SignInCommand;
 
+use super::claude::{self, Credential};
 use super::{DeclaredCheck, RowCheck, RowPlan};
 use crate::plugins::{clean_message, PluginSignIn};
 use crate::programs::{can_run, Unusable};
@@ -395,15 +396,36 @@ pub fn provider_row(plugin: &PluginSignIn, overview: &SecretsOverview) -> Option
     Some(RowPlan { row, check })
 }
 
-/// How a person signs in and out of a program's own sign-in: the program's
-/// command lines (Decision 20), or its token when a sign-in variable is in
-/// effect, which is not signed out.
+/// The variable that is a program's own credential, when it is named: the
+/// ones of the programs this daemon cannot run yet.
+fn own_credential<'a>(program: AgentProgram, variables: &'a [String]) -> Option<&'a String> {
+    let own = match program {
+        AgentProgram::Agy => "GEMINI_API_KEY",
+        AgentProgram::Codex => "CODEX_API_KEY",
+        AgentProgram::ClaudeCode => return None,
+    };
+    variables.iter().find(|variable| *variable == own)
+}
+
+/// How a person signs in and out of a program's own sign-in: what is
+/// assigned when it is a credential (Claude Code: a provider switch is the
+/// cloud provider's secrets, else the first token variable, by the list the
+/// expected method reads; agy and Codex: their own variable), which is not
+/// signed out, else the program's command lines (Decision 20). A folder, a
+/// switch or a routing variable is never a token's variable.
 fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
-    if let Some(variable) = facts.variables.iter().min() {
-        let token = HowToSignIn::Token {
-            variable: variable.clone(),
-        };
-        return (token, None);
+    let credential = if facts.program == AgentProgram::ClaudeCode {
+        let names: Vec<&str> = facts.variables.iter().map(String::as_str).collect();
+        match claude::credential(&names) {
+            Credential::Provider => return (HowToSignIn::Secrets { help: None }, None),
+            Credential::Token(name) => Some(name.to_owned()),
+            Credential::None => None,
+        }
+    } else {
+        own_credential(facts.program, &facts.variables).cloned()
+    };
+    if let Some(variable) = credential {
+        return (HowToSignIn::Token { variable }, None);
     }
     let line = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -1387,22 +1409,135 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_token_variable_does_not_depend_on_the_order() {
+    /// The row of Claude Code with these variables assigned, its `how` and
+    /// whether it has a sign-out line.
+    fn claude_how_with(names: &[&str]) -> (HowToSignIn, bool) {
         let row = agents_row(&AgentsFacts {
-            variables: vec![
-                "CLAUDE_CODE_OAUTH_TOKEN".into(),
-                "ANTHROPIC_API_KEY".into(),
-                "CLAUDE_CONFIG_DIR".into(),
-            ],
+            variables: names.iter().map(|name| (*name).to_owned()).collect(),
             ..claude_facts()
         });
+        (row.row.sign_in.unwrap(), row.row.sign_out.is_some())
+    }
+
+    #[test]
+    fn the_token_variable_does_not_depend_on_the_order() {
+        let token = |variable: &str| {
+            (
+                HowToSignIn::Token {
+                    variable: variable.into(),
+                },
+                false,
+            )
+        };
         assert_eq!(
-            row.row.sign_in,
-            Some(HowToSignIn::Token {
-                variable: "ANTHROPIC_API_KEY".into()
-            })
+            claude_how_with(&[
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CONFIG_DIR"
+            ]),
+            token("ANTHROPIC_API_KEY")
         );
+        assert_eq!(
+            claude_how_with(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]),
+            token("ANTHROPIC_AUTH_TOKEN")
+        );
+    }
+
+    #[test]
+    fn a_claude_row_and_its_expected_method_agree_for_each_assigned_set() {
+        use crate::sign_ins::claude::{expected_method, AuthMethod, Expected};
+        let switch = "CLAUDE_CODE_USE_BEDROCK";
+        let sets: [(&[&str], &str); 10] = [
+            (&[switch, "ANTHROPIC_API_KEY"], "secrets"),
+            (&[switch], "secrets"),
+            (&["ANTHROPIC_AUTH_TOKEN", switch], "secrets"),
+            (&["ANTHROPIC_AUTH_TOKEN"], "ANTHROPIC_AUTH_TOKEN"),
+            (&["ANTHROPIC_API_KEY"], "ANTHROPIC_API_KEY"),
+            (&["CLAUDE_CODE_OAUTH_TOKEN"], "CLAUDE_CODE_OAUTH_TOKEN"),
+            (&["CLAUDE_CONFIG_DIR"], "run"),
+            (&["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"], "run"),
+            (&["ANTHROPIC_BASE_URL"], "run"),
+            (&[], "run"),
+        ];
+        for (names, how) in sets {
+            let (shown, signed_out) = claude_how_with(names);
+            let expected = expected_method(names.iter().copied());
+            let agreed = match (&shown, expected) {
+                (HowToSignIn::Secrets { help: None }, Expected::Method(AuthMethod::ThirdParty)) => {
+                    how == "secrets"
+                }
+                (HowToSignIn::Token { variable }, Expected::Any) => {
+                    variable == how && variable == "ANTHROPIC_AUTH_TOKEN"
+                }
+                (HowToSignIn::Token { variable }, Expected::Method(AuthMethod::ApiKey)) => {
+                    variable == how && variable == "ANTHROPIC_API_KEY"
+                }
+                (HowToSignIn::Token { variable }, Expected::Method(AuthMethod::OauthToken)) => {
+                    variable == how && variable == "CLAUDE_CODE_OAUTH_TOKEN"
+                }
+                (
+                    HowToSignIn::Run { run, .. },
+                    Expected::Method(AuthMethod::ClaudeAi) | Expected::Any,
+                ) => how == "run" && run == &["claude", "auth", "login"],
+                _ => false,
+            };
+            assert!(
+                agreed,
+                "{names:?}: row says {shown:?}, expected {expected:?}"
+            );
+            assert_eq!(signed_out, how == "run", "{names:?}: the sign-out line");
+        }
+    }
+
+    #[test]
+    fn agy_and_codex_name_only_their_own_credential_variable() {
+        let row = |program, label, command, names: &[&str]| {
+            agents_row(&AgentsFacts {
+                program,
+                label,
+                command,
+                variables: names.iter().map(|name| (*name).to_owned()).collect(),
+            })
+            .row
+            .sign_in
+            .unwrap()
+        };
+        let token = |variable: &str| HowToSignIn::Token {
+            variable: variable.into(),
+        };
+        let agy = AgentProgram::Agy;
+        let codex = AgentProgram::Codex;
+        assert_eq!(
+            row(agy, "agy", "agy", &["AGY_ADC_AUTH", "GEMINI_API_KEY"]),
+            token("GEMINI_API_KEY")
+        );
+        assert!(matches!(
+            row(
+                agy,
+                "agy",
+                "agy",
+                &["GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"]
+            ),
+            HowToSignIn::Run { .. }
+        ));
+        assert_eq!(
+            row(
+                codex,
+                "Codex",
+                "codex",
+                &["OPENAI_BASE_URL", "CODEX_API_KEY"]
+            ),
+            token("CODEX_API_KEY")
+        );
+        assert!(matches!(
+            row(
+                codex,
+                "Codex",
+                "codex",
+                &["OPENAI_API_KEY", "OPENAI_BASE_URL"]
+            ),
+            HowToSignIn::Run { .. }
+        ));
     }
 
     #[test]

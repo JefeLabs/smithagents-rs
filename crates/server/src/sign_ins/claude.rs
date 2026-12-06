@@ -112,28 +112,56 @@ pub enum Expected {
     Method(AuthMethod),
 }
 
+/// The credentials a token variable carries, in the order Claude Code uses
+/// them.
+const TOKEN_VARIABLES: [&str; 3] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// The credential the variables in effect give Claude Code: the ONE list
+/// [`expected_method`] and a sign-in row's `how` both read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential<'a> {
+    /// A provider switch (it outranks every token): the cloud provider's
+    /// own credentials.
+    Provider,
+    /// The first token variable named, in Claude Code's order.
+    Token(&'a str),
+    /// No credential: nothing, the folder alone, or a routing variable.
+    None,
+}
+
+/// The credential the variables in effect give Claude Code, the first that
+/// applies: a provider switch; `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+/// `CLAUDE_CODE_OAUTH_TOKEN`; else none.
+pub fn credential<'a>(names: &[&'a str]) -> Credential<'a> {
+    if names.iter().any(|name| PROVIDER_SWITCHES.contains(name)) {
+        return Credential::Provider;
+    }
+    TOKEN_VARIABLES
+        .iter()
+        .find_map(|token| names.iter().find(|name| *name == token))
+        .map_or(Credential::None, |name| Credential::Token(name))
+}
+
 /// What the variables in effect (Claude Code's names the agents are given)
-/// make Claude Code sign in with, the first that applies: nothing in effect,
-/// `Any`; a provider switch, a cloud provider (it outranks every token);
-/// `ANTHROPIC_AUTH_TOKEN`, `Any`; an API key; a token; the config folder
-/// alone, a Claude login; anything else, `Any`.
+/// make Claude Code sign in with, by [`credential`]: nothing in effect,
+/// `Any`; a provider switch, a cloud provider; `ANTHROPIC_AUTH_TOKEN`,
+/// `Any`; an API key; a token; else the config folder alone, a Claude login;
+/// anything else, `Any`.
 pub fn expected_method<'a>(in_effect: impl IntoIterator<Item = &'a str>) -> Expected {
     let names: Vec<&str> = in_effect.into_iter().collect();
-    let has = |name: &str| names.contains(&name);
-    if names.is_empty() {
-        Expected::Any
-    } else if names.iter().any(|name| PROVIDER_SWITCHES.contains(name)) {
-        Expected::Method(AuthMethod::ThirdParty)
-    } else if has("ANTHROPIC_AUTH_TOKEN") {
-        Expected::Any
-    } else if has("ANTHROPIC_API_KEY") {
-        Expected::Method(AuthMethod::ApiKey)
-    } else if has("CLAUDE_CODE_OAUTH_TOKEN") {
-        Expected::Method(AuthMethod::OauthToken)
-    } else if names == ["CLAUDE_CONFIG_DIR"] {
-        Expected::Method(AuthMethod::ClaudeAi)
-    } else {
-        Expected::Any
+    match credential(&names) {
+        Credential::Provider => Expected::Method(AuthMethod::ThirdParty),
+        Credential::Token("ANTHROPIC_API_KEY") => Expected::Method(AuthMethod::ApiKey),
+        Credential::Token("CLAUDE_CODE_OAUTH_TOKEN") => Expected::Method(AuthMethod::OauthToken),
+        Credential::Token(_) => Expected::Any,
+        Credential::None if names == ["CLAUDE_CONFIG_DIR"] => {
+            Expected::Method(AuthMethod::ClaudeAi)
+        }
+        Credential::None => Expected::Any,
     }
 }
 
