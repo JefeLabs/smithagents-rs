@@ -27,7 +27,8 @@ use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
-use smithagents_core::sign_ins::{SignIn, SignInState};
+use smithagents_core::program::HoldReason;
+use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandOverride, OverrideTo};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -41,6 +42,7 @@ use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::sign_ins::assignment::Assignment;
 use smithagents_server::sign_ins::sources::DaemonSources;
 use smithagents_server::sign_ins::{SignInService, SignInSources};
 use smithagents_server::store::Store;
@@ -911,8 +913,14 @@ impl Fx {
     /// Another start over the same store and plugins: sources of its own
     /// over a program service that keeps its holds in the store.
     async fn restarted(&self) -> DaemonSources {
+        self.sources_over(Holds::Kept).await
+    }
+
+    /// Sources over the same store and plugins and a program service that
+    /// keeps its holds as `holds` says.
+    async fn sources_over(&self, holds: Holds) -> DaemonSources {
         let programs = must(
-            Fx::programs(&self.manager, &self.store, self.dir.path(), Holds::Kept).await,
+            Fx::programs(&self.manager, &self.store, self.dir.path(), holds).await,
             "the program service",
         );
         DaemonSources::new(
@@ -973,10 +981,62 @@ async fn a_version_1_record_stays_version_1_while_its_hold_cannot_be_kept() {
     let stored = fx.stored_record().await;
     assert_eq!(stored["version"], 1, "{stored}");
     assert_eq!(stored["hold"]["reason"], "refused");
-    assert!(must(fx.store.program_holds().await, "the holds").is_empty());
+    // A start whose holds cannot be written: the record in memory answers the
+    // stored choice, and no save of the run can drop the hold.
+    let broken = fx.sources_over(Holds::Broken).await;
+    let mut record = broken.load().await;
+    assert_eq!(
+        record.assignment(AgentProgram::ClaudeCode).choice,
+        SignInChoice::Secrets
+    );
+    record.interval_mins = Some(60);
+    record.set_assignment(
+        AgentProgram::ClaudeCode,
+        &Assignment {
+            choice: SignInChoice::Machine,
+            label: None,
+            assigned_on: None,
+        },
+    );
+    assert!(broken.save(&record).await.is_err());
+    assert_eq!(fx.stored_record().await, stored);
     // The next start tries again, and this time the hold is kept.
     let again = fx.restarted().await.load().await;
     assert_eq!(again.version, 2);
     assert_eq!(fx.stored_record().await["version"], 2);
     assert_eq!(must(fx.store.program_holds().await, "the holds").len(), 1);
+}
+
+#[tokio::test]
+async fn a_legacy_hold_never_replaces_a_hold_that_stands() {
+    let fx = must(
+        Fx::start(Opts {
+            v1_record: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let programs = must(
+        Fx::programs(&fx.manager, &fx.store, fx.dir.path(), Holds::Kept).await,
+        "the program service",
+    );
+    must(
+        programs
+            .set_hold(AgentProgram::ClaudeCode, HoldReason::Limit, None, None)
+            .await,
+        "the standing hold",
+    );
+    let sources = DaemonSources::new(
+        fx.store.clone(),
+        fx.secrets.clone(),
+        fx.manager.clone(),
+        programs,
+        fx.home.clone(),
+    );
+    assert_eq!(sources.load().await.version, 2);
+    let holds = must(fx.store.program_holds().await, "the holds");
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0].1.reason, HoldReason::Limit);
+    assert_eq!(fx.stored_record().await["version"], 2);
 }

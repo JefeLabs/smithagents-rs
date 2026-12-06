@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -46,6 +47,9 @@ pub struct DaemonSources {
     /// The word each row's check last ended with, to tell a change from a
     /// repeat.
     ends: Mutex<HashMap<String, String>>,
+    /// Set when an older record's hold could not be kept: the stored record
+    /// stays as it is for this run, so the next start can try again.
+    saves_refused: AtomicBool,
 }
 
 impl DaemonSources {
@@ -64,6 +68,7 @@ impl DaemonSources {
             programs,
             home,
             ends: Mutex::new(HashMap::new()),
+            saves_refused: AtomicBool::new(false),
         }
     }
 
@@ -111,10 +116,12 @@ impl DaemonSources {
     }
 
     /// `loaded` brought to this build's version. A hold the old record held
-    /// is given to the program service first, then the record is saved as
+    /// is given to the program service first (only when the program has no
+    /// hold now: a hold that stands is newer), then the record is saved as
     /// version 2; each failure is logged by kind and the next start tries
-    /// again (a hold set twice is no change). When the hold cannot be kept
-    /// the record is returned as it was read, so no later save drops it.
+    /// again. When the hold cannot be kept, the upgraded record is the one
+    /// in memory but every save of this run is refused, so none drops the
+    /// hold from the stored version 1 record.
     async fn upgraded(&self, loaded: SignInsRecord) -> SignInsRecord {
         let up = upgrade(loaded.clone());
         if up.record == loaded {
@@ -123,11 +130,18 @@ impl DaemonSources {
         if let Some((reason, _since)) = up.legacy_hold {
             let set = self
                 .programs
-                .set_hold(AgentProgram::ClaudeCode, reason, None, None)
+                .set_hold_if(
+                    AgentProgram::ClaudeCode,
+                    |hold| hold.is_none(),
+                    reason,
+                    None,
+                    None,
+                )
                 .await;
             if set.is_err() {
                 tracing::warn!("the hold of an older sign-in record could not be kept; the next start tries again");
-                return loaded;
+                self.saves_refused.store(true, Ordering::Release);
+                return up.record;
             }
         }
         if record::save(&self.store, &up.record).await.is_err() {
@@ -281,6 +295,11 @@ impl SignInSources for DaemonSources {
     }
 
     async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError> {
+        if self.saves_refused.load(Ordering::Acquire) {
+            return Err(StoreError::Conflict(
+                "the sign-in record waits for its older hold to be kept".into(),
+            ));
+        }
         record::save(&self.store, record).await
     }
 }

@@ -41,10 +41,23 @@ pub fn make_own_folder(path: &Path) -> io::Result<()> {
             ));
         }
         Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_private(path)?,
         Err(e) => return Err(e),
     }
     private(path)
+}
+
+/// Makes the folder and its parents; on unix the folder itself is born 0700,
+/// so there is no moment it has the umask's mode.
+fn create_private(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 #[cfg(unix)]

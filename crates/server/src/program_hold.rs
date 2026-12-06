@@ -318,7 +318,7 @@ impl HoldState {
     /// From outside (the sign-in service): replaces any hold; first back-off,
     /// not probing. False, and nothing changes, when the reason is one this
     /// build does not know (a newer daemon's word is never written), or when
-    /// the program already has this reason, end and `under`: even while it
+    /// the program already has the same hold (below): even while it
     /// probes, since a probe is a person's Try again and a second setter's
     /// re-set must not turn it back into a plain hold. "The same hold" means
     /// the same reason, `under` and `until` as stored now, and the first
