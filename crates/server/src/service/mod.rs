@@ -42,7 +42,7 @@ use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
 use crate::program_hold::{RunEnd, RunWatch};
-use crate::programs::ProgramService;
+use crate::programs::{ProgramService, Use};
 use crate::repo_coord::RepoCoordinator;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
@@ -98,6 +98,11 @@ pub(super) struct Inner {
     /// neither refusal hides the other's first warning. Reset when a program
     /// was usable for a message.
     pub(super) program_refusal_warned: AtomicBool,
+    /// The programs whose refusal for a hold was logged at `warn`, and of
+    /// which no message has been admitted since: the next refusal for one of
+    /// them is a `debug` line. One program's warning never quiets another's.
+    /// Never held across an `.await`.
+    pub(super) held_warned: std::sync::Mutex<HashSet<AgentProgram>>,
 }
 
 impl Inner {
@@ -295,6 +300,7 @@ impl AgentService {
                 agent_env: config.agent_env,
                 refusal_warned: AtomicBool::new(false),
                 program_refusal_warned: AtomicBool::new(false),
+                held_warned: std::sync::Mutex::default(),
             }),
         }
     }
@@ -376,6 +382,6 @@ mod turn;
 mod tests;
 
 pub use error::ServiceError;
-pub(crate) use error::PROGRAM_UNAVAILABLE_CLASS;
+pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 #[allow(unused_imports)]
 use repos::discard_unsaved;

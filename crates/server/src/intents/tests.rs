@@ -31,6 +31,28 @@ fn a_refused_pass_is_logged_by_class() {
 }
 
 #[test]
+fn a_held_pass_is_logged_by_class() {
+    // The sentence holds the hold's time and the program's name.
+    let sentence = crate::program_hold::hold_sentence(
+        AgentProgram::ClaudeCode,
+        smithagents_core::program::HoldReason::Failing,
+    );
+    let held = PassFailure::Held(sentence.clone());
+    assert_eq!(held.logged(), "the program is held");
+    for word in sentence.split_whitespace() {
+        assert!(
+            !held.logged().contains(word) || "the program is held".contains(word),
+            "{word} is in the logged class"
+        );
+    }
+    // The person's message is the sentence.
+    assert_eq!(
+        held.user_message(1, AgentProgram::ClaudeCode),
+        format!("polish pass 1 could not start: {sentence}")
+    );
+}
+
+#[test]
 fn a_program_that_cannot_run_is_logged_by_class_and_never_with_its_sentence() {
     // The sentence of a flag's file that is gone names that file.
     let sentence = "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, \

@@ -86,6 +86,20 @@ impl IntentService {
         Ok((program, model, settings.effort))
     }
 
+    /// Whether a pass may start under `program` now: a held program starts
+    /// nothing and the pass fails with the hold's sentence, to be retried
+    /// once the hold is lifted. A probing program lets the pass through (it
+    /// is a probe too). With no program status connected nothing is held.
+    pub(super) fn pass_admitted(&self, program: AgentProgram) -> Result<(), PassFailure> {
+        let Some(programs) = self.inner.agents.programs() else {
+            return Ok(());
+        };
+        match programs.admit(program, Use::Polish) {
+            Ok(_) => Ok(()),
+            Err(refused) => Err(PassFailure::Held(refusal_sentence(program, refused))),
+        }
+    }
+
     /// The agent's environment for one pass under `program`, asked for again
     /// for each.
     pub(super) async fn pass_env(&self, program: AgentProgram) -> Result<AgentEnv, PassFailure> {
@@ -112,6 +126,7 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
@@ -173,6 +188,7 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
@@ -452,6 +468,10 @@ pub(super) enum PassFailure {
     /// reason than the environment's (none today), so the pass did not start.
     #[error(transparent)]
     Service(ServiceError),
+    /// The pass's program is held on this runtime, so the pass did not
+    /// start: the hold's sentence, which holds the hold's time.
+    #[error("{0}")]
+    Held(String),
 }
 
 impl PassFailure {
@@ -462,6 +482,8 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
+            // By class: the sentence holds the hold's time.
+            PassFailure::Held(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             // The program and its class only: the sentence of a flag's file
             // that is gone names that file.
             PassFailure::Harness(HarnessError::ProgramUnavailable { program, .. }) => {
@@ -521,7 +543,7 @@ impl PassFailure {
                 format!("polish pass {pass} could not find the intent's repository")
             }
             PassFailure::Store(_) => format!("polish pass {pass} could not save its result; retry"),
-            PassFailure::AgentEnv(sentence) => {
+            PassFailure::AgentEnv(sentence) | PassFailure::Held(sentence) => {
                 format!("polish pass {pass} could not start: {sentence}")
             }
             PassFailure::Service(_) => format!("polish pass {pass} could not start; retry"),

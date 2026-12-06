@@ -11,14 +11,14 @@ mod common;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use futures::stream::BoxStream;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Repo};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{CreateIntentRequest, Phase, SeedInput};
@@ -40,7 +40,9 @@ use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager
 use smithagents_server::program_hold::{hold_sentence, HoldRecord, RunEnd};
 use smithagents_server::programs::{Admit, NotAdmitted, ProgramService, ProgramServiceHandle, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::service::{
+    AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
+};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -737,9 +739,25 @@ struct RunHarness {
     /// The next turn closes the store before its stream, so the turn's own
     /// store calls fail.
     close_store_next: AtomicBool,
+    /// While set, a turn waits at the gate before anything else, until the
+    /// test lets it through.
+    gated: AtomicBool,
+    gate: tokio::sync::Semaphore,
+    /// Turns that reached the harness, counted on entry.
+    entered: AtomicUsize,
 }
 
 impl RunHarness {
+    /// From now on a turn waits at the gate.
+    fn close_gate(&self) {
+        self.gated.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets one waiting turn through.
+    fn let_one_through(&self) {
+        self.gate.add_permits(1);
+    }
+
     fn fail_next(&self, error: HarnessError) {
         let mut queue = self
             .before_stream
@@ -763,6 +781,12 @@ impl Harness for RunHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        if self.gated.load(Ordering::SeqCst) {
+            if let Ok(permit) = self.gate.acquire().await {
+                permit.forget();
+            }
+        }
         assert!(
             !self.panic_next.swap(false, Ordering::SeqCst),
             "a made-up panic inside the harness"
@@ -821,6 +845,9 @@ async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
         store: store.clone(),
         panic_next: AtomicBool::new(false),
         close_store_next: AtomicBool::new(false),
+        gated: AtomicBool::new(false),
+        gate: tokio::sync::Semaphore::new(0),
+        entered: AtomicUsize::new(0),
     });
     let bus = fx.bus.clone();
     let tasks = TaskScope::new();
@@ -1399,4 +1426,299 @@ async fn a_probes_own_uncounted_end_frees_its_claim() {
         matches!(r.fx.service.admit(CLAUDE, Use::Start), Ok(Admit::Probe(_))),
         "the probe's own run ended without counting"
     );
+}
+
+// ---------------------------------------------------------------------------
+// What a hold refuses
+
+const NOT_YET: &str = "This daemon cannot run Codex yet.";
+
+impl Runs {
+    /// Holds Claude Code as two failed runs do, with 15 minutes to go.
+    async fn hold_failing(&self) {
+        let until = Some(base() + minutes(15));
+        let held = self
+            .fx
+            .service
+            .set_hold(CLAUDE, HoldReason::Failing, until, None);
+        held.await.unwrap_or_else(|e| panic!("sets the hold: {e}"));
+    }
+
+    async fn lift(&self) {
+        let lifted = self.fx.service.lift_hold(CLAUDE);
+        lifted
+            .await
+            .unwrap_or_else(|e| panic!("lifts the hold: {e}"));
+    }
+
+    async fn messages_of(&self, agent: &Agent) -> Vec<(Role, String)> {
+        let kept = self.fx.store.list_messages(agent.id, 0, 1000).await;
+        let kept = kept.unwrap_or_else(|e| panic!("reads the messages: {e}"));
+        kept.into_iter().map(|m| (m.role, m.text)).collect()
+    }
+
+    /// What `hello` to `agent` is refused with.
+    async fn refused(&self, agent: &Agent) -> ServiceError {
+        match self.agents.send_message(agent.id, "hello".into()).await {
+            Ok(_) => panic!("the message was accepted"),
+            Err(refused) => refused,
+        }
+    }
+
+    /// An agent of Codex, made as a store that knew another daemon's
+    /// agents would hold it: the status refuses Codex on this runtime.
+    async fn codex_agent(&self) -> Agent {
+        let options = CreateAgentOptions {
+            program: CODEX,
+            ..CreateAgentOptions::default()
+        };
+        let made = self.agents.create_agent_with(self.repo.id, options).await;
+        made.unwrap_or_else(|e| panic!("makes a Codex agent: {e}"))
+    }
+
+    async fn turns_entered(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.harness.entered.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the turn reaches the harness within 60 s: {e}"));
+    }
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("reads the folder: {e}"));
+    let mut names: Vec<String> = entries
+        .map(|e| {
+            let e = e.unwrap_or_else(|e| panic!("reads an entry: {e}"));
+            e.file_name().to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn held_sentence() -> String {
+    hold_sentence(CLAUDE, HoldReason::Failing)
+}
+
+#[tokio::test]
+async fn a_message_to_an_agent_of_a_held_program_is_refused_and_not_kept() {
+    let r = runs(vec![vec![text("hello back"), completed()]]).await;
+    let agent = r.agent().await;
+    r.hold_failing().await;
+    let (state, folder) = (r.state_of(&agent).await, names_in(&agent.worktree_path));
+
+    let refused = r.refused(&agent).await;
+    assert!(
+        matches!(&refused, ServiceError::ProgramHeld(sentence) if *sentence == held_sentence()),
+        "{refused:?}"
+    );
+    let (status, code) = refused.status_and_code();
+    assert_eq!((status.as_u16(), code), (409, "program_held"));
+    assert_eq!(r.messages_of(&agent).await, vec![]);
+    assert_eq!(r.state_of(&agent).await, state);
+    assert_eq!(names_in(&agent.worktree_path), folder);
+    assert!(r.fake.requests().is_empty(), "the harness was asked");
+    assert!(!r.agents.turn_in_flight(agent.id), "the agent is claimed");
+    assert!(!r.agents.folder_busy(r.repo.id), "the folder is claimed");
+
+    // The agent is free: once the hold is lifted its message goes through.
+    r.lift().await;
+    r.turn(&agent).await;
+    assert_eq!(r.state_of(&agent).await, AgentState::Done);
+    assert_eq!(r.messages_of(&agent).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_running_turn_finishes_when_its_program_becomes_held() {
+    let r = runs(vec![vec![text("the whole reply"), completed()]]).await;
+    r.harness.close_gate();
+    let agent = r.agent().await;
+    let sent = r.agents.send_message(agent.id, "go".into()).await;
+    sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+    r.turns_entered(1).await;
+
+    r.hold_failing().await;
+    assert!(r.agents.turn_in_flight(agent.id), "the turn is running");
+    r.harness.let_one_through();
+    r.wait_idle(agent.id).await;
+
+    assert_eq!(r.state_of(&agent).await, AgentState::Done);
+    let kept = r.messages_of(&agent).await;
+    assert_eq!(
+        kept,
+        vec![
+            (Role::User, "go".to_string()),
+            (Role::Assistant, "the whole reply".to_string())
+        ]
+    );
+    // The hold stands: the run's answer lifts nothing.
+    assert!(r.hold(CLAUDE).await.is_some_and(|h| !h.probing));
+}
+
+#[tokio::test]
+async fn a_message_is_let_through_while_probing_and_decides_the_probe() {
+    let r = runs(vec![
+        vec![failed("it broke")],
+        vec![text("hi"), completed()],
+    ])
+    .await;
+    r.probing().await;
+    let agent = r.agent().await;
+
+    // Accepted, and its failing turn holds again with the next back-off.
+    r.turn(&agent).await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held again"));
+    assert!(!hold.probing);
+    assert_eq!(hold.until, Some(base() + minutes(15 + 30)));
+    assert!(matches!(
+        r.refused(&agent).await,
+        ServiceError::ProgramHeld(_)
+    ));
+
+    // The next probe's message completes: the hold is lifted.
+    r.clock.advance(minutes(30));
+    r.fx.service.expire_due().await;
+    assert!(r.hold(CLAUDE).await.is_some_and(|h| h.probing));
+    r.turn(&agent).await;
+    assert!(r.hold(CLAUDE).await.is_none());
+    assert_eq!(r.state_of(&agent).await, AgentState::Done);
+}
+
+#[tokio::test]
+async fn a_polish_pass_under_a_held_program_does_not_start() {
+    let r = runs(vec![]).await;
+    r.hold_failing().await;
+    r.fake.script_structured(vec![Ok(serde_json::json!({
+        "title": "Faster builds",
+        "kind": "enhancement",
+        "current_behavior": "Builds take ten minutes.",
+        "questions": [{
+            "text": "Which builds?",
+            "options": [{"label": "All"}, {"label": "Some"}]
+        }],
+    }))]);
+    let request = CreateIntentRequest {
+        kind: None,
+        repo_id: Some(r.repo.id),
+        seed: SeedInput::Text("make it faster".into()),
+    };
+    let made = r.intents.create(request).await;
+    let id = made.unwrap_or_else(|e| panic!("makes an intent: {e}")).id;
+    r.wait_pass_ended(id).await;
+
+    let phase = r.phase_of(id).await;
+    let message = format!("polish pass 1 could not start: {}", held_sentence());
+    assert_eq!(phase, Phase::Failed { pass: 1, message });
+    assert!(r.fake.structured_calls().is_empty(), "the pass was started");
+
+    // Retried once the hold is lifted.
+    r.lift().await;
+    let retried = r.intents.retry_polish(id).await;
+    retried.unwrap_or_else(|e| panic!("retries the pass: {e}"));
+    r.wait_pass_ended(id).await;
+    assert_eq!(r.phase_of(id).await, Phase::Questions);
+    assert_eq!(r.fake.structured_calls().len(), 1);
+}
+
+impl Runs {
+    async fn phase_of(&self, id: IntentId) -> Phase {
+        let intent = self.fx.store.get_intent(id).await;
+        let intent = intent.unwrap_or_else(|e| panic!("reads the intent: {e}"));
+        intent.unwrap_or_else(|| panic!("the intent is kept")).phase
+    }
+}
+
+#[tokio::test]
+async fn new_agent_with_a_held_program_is_allowed() {
+    let r = runs(vec![]).await;
+    r.hold_failing().await;
+    let made = r
+        .agents
+        .create_agent_with_program(r.repo.id, None, Some(CLAUDE))
+        .await;
+    let agent = made.unwrap_or_else(|e| panic!("New agent is allowed: {e}"));
+    assert_eq!(agent.program, CLAUDE);
+    assert_eq!(r.state_of(&agent).await, AgentState::Idle);
+    assert!(r.fake.requests().is_empty(), "New agent sent nothing");
+    assert!(r.messages_of(&agent).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_held_program_does_not_hold_another_programs_agents() {
+    let r = runs(vec![]).await;
+    let (claude, codex) = (r.agent().await, r.codex_agent().await);
+    r.hold_failing().await;
+
+    assert!(matches!(
+        r.refused(&claude).await,
+        ServiceError::ProgramHeld(_)
+    ));
+    // Codex is refused by the first half's check, in its words: the hold
+    // is not what refused it.
+    let refused = r.refused(&codex).await;
+    assert!(
+        matches!(&refused, ServiceError::ProgramUnavailable(sentence) if sentence == NOT_YET),
+        "{refused:?}"
+    );
+    assert_eq!(refused.status_and_code().1, "program_unavailable");
+    assert!(r.hold(CODEX).await.is_none());
+    // And the other way: with Claude Code not held, its message goes through.
+    r.lift().await;
+    r.turn(&claude).await;
+}
+
+#[tokio::test]
+async fn a_refusal_for_a_hold_is_logged_by_class_only() {
+    let logs = common::logs::logs();
+    let r = runs(vec![vec![text("ok"), completed()]]).await;
+    let agent = r.agent().await;
+    let id = agent.id.to_string();
+    let class_lines = || logs.lines_with(&[id.as_str(), "the program is held"]);
+    r.hold_failing().await;
+
+    let _ = r.refused(&agent).await;
+    let _ = r.refused(&agent).await;
+    let lines = class_lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "the first: {}", lines[0]);
+    assert!(lines[1].contains("DEBUG"), "the second: {}", lines[1]);
+
+    // Once a message of the program is admitted, the next refusal warns.
+    r.lift().await;
+    r.turn(&agent).await;
+    r.hold_failing().await;
+    let _ = r.refused(&agent).await;
+    let lines = class_lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[2].contains("WARN"), "the third: {}", lines[2]);
+
+    // The class only: nothing of the sentence, which holds the time.
+    for line in logs.lines_with(&[id.as_str()]) {
+        for fragment in ["its agents wait", "Try again", "failed before they began"] {
+            assert!(!line.contains(fragment), "{fragment} is logged: {line}");
+        }
+    }
+}
+
+#[test]
+fn every_held_sentence_names_this_runtime_and_no_workspace() {
+    for reason in [
+        HoldReason::Limit,
+        HoldReason::Refused,
+        HoldReason::Failing,
+        HoldReason::Unrecognised,
+    ] {
+        let sentence = hold_sentence(CLAUDE, reason);
+        assert!(
+            !sentence.to_lowercase().contains("workspace"),
+            "{reason:?}: {sentence}"
+        );
+    }
+    // The sign-in refusal says where to sign in again.
+    assert!(hold_sentence(CLAUDE, HoldReason::Refused).contains("this runtime"));
 }

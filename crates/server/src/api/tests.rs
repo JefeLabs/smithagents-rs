@@ -1,7 +1,9 @@
 use super::*;
 
 use crate::git::GitError;
+use crate::program_hold::hold_sentence;
 use smithagents_core::intent::Phase;
+use smithagents_core::program::HoldReason;
 
 /// The variant's name. Exhaustive on purpose: a new `IntentError`
 /// variant does not compile here until it is named, and then fails
@@ -23,13 +25,14 @@ fn variant(e: &IntentError) -> &'static str {
         IntentError::BaseBranchFailed => "BaseBranchFailed",
         IntentError::NeedsSourceControl => "NeedsSourceControl",
         IntentError::ProgramUnavailable(_) => "ProgramUnavailable",
+        IntentError::ProgramHeld(_) => "ProgramHeld",
         IntentError::Service(_) => "Service",
         IntentError::Store(_) => "Store",
         IntentError::Panicked => "Panicked",
     }
 }
 
-const VARIANTS: [&str; 18] = [
+const VARIANTS: [&str; 19] = [
     "NotFound",
     "RepoNotFound",
     "AgentNotFound",
@@ -45,6 +48,7 @@ const VARIANTS: [&str; 18] = [
     "BaseBranchFailed",
     "NeedsSourceControl",
     "ProgramUnavailable",
+    "ProgramHeld",
     "Service",
     "Store",
     "Panicked",
@@ -136,6 +140,11 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
             IntentError::ProgramUnavailable("sentence".into()),
             S::CONFLICT,
             "program_unavailable",
+        ),
+        (
+            IntentError::ProgramHeld(hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing)),
+            S::CONFLICT,
+            "program_held",
         ),
         // A wrapped agent-service error keeps that error's own mapping.
         (

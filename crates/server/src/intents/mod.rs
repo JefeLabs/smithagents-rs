@@ -101,9 +101,13 @@ use crate::polish::{
     would_create_cycle, Candidate, DepContext, PolishError, SeedError, MAX_SEED_BYTES,
 };
 use crate::program_hold::RunEnd;
+use crate::programs::Use;
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
-use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};
+use crate::service::{
+    refusal_sentence, AgentService, CreateAgentOptions, ServiceError, PROGRAM_HELD_CLASS,
+    PROGRAM_UNAVAILABLE_CLASS,
+};
 use crate::store::{Store, StoreError, AGENT_DEFAULTS_KEY};
 use crate::tasks::{DetachedError, TaskScope};
 

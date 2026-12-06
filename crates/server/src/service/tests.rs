@@ -3096,6 +3096,44 @@ async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
     assert_eq!(warned(CLASS), 1);
 }
 
+// The same capture: `warn` lines only are seen. One agent id for every call,
+// so only the program can tell the first refusal of Codex from the second of
+// Claude Code.
+#[tokio::test(flavor = "current_thread")]
+async fn each_programs_held_refusal_warns_on_its_own() {
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let (log, _capturing) = Log::capture();
+    let refused = |program| {
+        ServiceError::ProgramHeld(crate::program_hold::hold_sentence(
+            program,
+            smithagents_core::program::HoldReason::Failing,
+        ))
+    };
+    for program in [
+        AgentProgram::ClaudeCode,
+        AgentProgram::Codex,
+        AgentProgram::ClaudeCode,
+    ] {
+        fx.svc
+            .log_held_refusal(agent.id, program, &refused(program));
+    }
+    let id = agent.id.to_string();
+    let lines = log.lines(PROGRAM_HELD_CLASS);
+    let warned = lines
+        .iter()
+        .filter(|line| line.contains("WARN") && line.contains(&id))
+        .count();
+    assert_eq!(warned, 2, "{lines:?}");
+    // The class only: nothing of the sentence, no time.
+    let sentence = crate::program_hold::hold_sentence(
+        AgentProgram::ClaudeCode,
+        smithagents_core::program::HoldReason::Failing,
+    );
+    assert!(lines.iter().all(|line| !line.contains(&sentence)));
+    assert!(lines.iter().all(|line| !line.contains("minutes")));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_refusal_is_logged_by_its_class_at_warn_once_until_the_environment_resolves() {
     let fx = fixture(vec![a_turn()]).await;

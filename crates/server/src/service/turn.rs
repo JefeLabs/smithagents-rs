@@ -7,6 +7,9 @@ impl AgentService {
     /// the agents that work in place in one plain folder: while another's
     /// runs, the message is refused with `FolderBusy` and not kept.
     ///
+    /// A message to an agent whose program is held is refused with
+    /// `ProgramHeld` and not kept (a probing program lets it through).
+    ///
     /// Once the agent (and its folder) is claimed, the agent environment is
     /// resolved ([`Self::agent_env`]); while it does not resolve, the message
     /// is refused with `AgentEnvUnresolved` and not kept. The turn is given
@@ -29,6 +32,18 @@ impl AgentService {
             self.inner
                 .program_refusal_warned
                 .store(false, Ordering::Relaxed);
+            // A held program keeps nothing: refused before the message is
+            // kept and before the environment resolves.
+            if let Err(held) = programs.admit(agent.program, Use::Message) {
+                let refused = ServiceError::ProgramHeld(refusal_sentence(agent.program, held));
+                self.log_held_refusal(id, agent.program, &refused);
+                return Err(refused);
+            }
+            self.inner
+                .held_warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&agent.program);
         }
         let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
@@ -105,6 +120,27 @@ impl AgentService {
             tracing::debug!(agent_id = %id, "{logged}");
         } else {
             tracing::warn!(agent_id = %id, "{logged}");
+        }
+    }
+
+    /// Logs a message refused for its program's hold by the class and the
+    /// agent, never the sentence (it holds the hold's time): at `warn` the
+    /// first time for `program` since a message of it was last admitted,
+    /// else at `debug`. Not [`Self::log_refusal`]: its flags are the
+    /// environment's and the program's, and a held program has a set of its
+    /// own.
+    pub(super) fn log_held_refusal(&self, id: AgentId, program: AgentProgram, e: &ServiceError) {
+        let logged = e.logged();
+        let first = self
+            .inner
+            .held_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(program);
+        if first {
+            tracing::warn!(agent_id = %id, "{logged}");
+        } else {
+            tracing::debug!(agent_id = %id, "{logged}");
         }
     }
 

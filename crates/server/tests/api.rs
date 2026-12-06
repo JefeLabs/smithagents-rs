@@ -2601,6 +2601,55 @@ async fn a_message_to_an_agent_whose_program_is_not_usable_is_refused_and_not_ke
 }
 
 #[tokio::test]
+async fn a_message_to_an_agent_of_a_held_program_is_refused_on_both_routes_and_not_kept() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    write_stand_in_claude(&fx.program_bin);
+    let repo = fx.add_repo().await;
+    let agent = fx.state.service.create_agent(repo.id).await.unwrap();
+    let until = fx.clock.now() + chrono::Duration::minutes(15);
+    hold_claude(&fx, HoldReason::Failing, Some(until)).await;
+    let (_, before) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    let sentence = smithagents_server::program_hold::hold_sentence(
+        AgentProgram::ClaudeCode,
+        HoldReason::Failing,
+    );
+    for path in [
+        format!("/v1/agents/{}/messages", agent.id),
+        format!("/v1/agents/{}/chat", agent.id),
+    ] {
+        let (status, body) = fx
+            .call(Method::POST, &path, Some(json!({"text": "hello"})))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(
+            body,
+            json!({"error": "program_held", "message": sentence}),
+            "{path}"
+        );
+    }
+    let (_, kept) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(kept, json!([]));
+    assert!(fx.harness.requests().is_empty());
+    let (_, after) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    assert_eq!(after, before);
+    assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
 async fn new_agent_takes_the_program_named_or_the_default_and_refuses_one_not_usable() {
     let setup = Setup {
         programs: true,
