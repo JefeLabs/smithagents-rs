@@ -579,6 +579,12 @@ impl WorkspacesPage {
     }
 
     fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
+        // A form whose change waits for the root's answer is not replaced:
+        // the answer is for it.
+        if self.form.as_ref().is_some_and(WorkspaceForm::is_saving) {
+            tracing::debug!("not opening a form: another form's change is being saved");
+            return;
+        }
         form.focus(window, cx);
         self.form = Some(form);
         self.reveal_shown_form = true;
