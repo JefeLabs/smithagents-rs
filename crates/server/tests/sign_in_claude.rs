@@ -88,6 +88,10 @@ impl Fx {
                 "FAKE_CLAUDE_AUTH_STATUS_FILE",
                 text(&records.join("status.json")),
             ),
+            (
+                "FAKE_CLAUDE_AUTH_CHILD_PID_FILE",
+                text(&records.join("auth-child-pid")),
+            ),
             ("FAKE_CLAUDE_ARGS_FILE", text(&records.join("args"))),
             (
                 "FAKE_CLAUDE_ENV_NAMES_FILE",
@@ -281,14 +285,18 @@ async fn a_check_that_hangs_is_stopped_at_its_timeout() {
         "{:?}",
         started.elapsed()
     );
-    let pid = fx.read("auth-pid");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while pid_alive(pid.trim()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the check's process {pid} outlived its timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // The leader, and the sleeping child it started: only the group's kill
+    // ends the child.
+    for file in ["auth-pid", "auth-child-pid"] {
+        let pid = fx.read(file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pid_alive(pid.trim()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the process {pid} ({file}) outlived the check's timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 

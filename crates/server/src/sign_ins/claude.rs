@@ -149,7 +149,8 @@ pub struct StatusReading {
 /// control character; anything else is not there.
 fn bounded(object: &Value, key: &str, max: usize) -> Option<String> {
     let text = object.get(key)?.as_str()?;
-    let fits = text.chars().count() <= max && !text.chars().any(char::is_control);
+    let fits =
+        !text.is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control);
     fits.then(|| text.to_owned())
 }
 
@@ -401,12 +402,17 @@ fn read_outcome(in_effect: &[String], reading: StatusReading, at: DateTime<Utc>)
 
 /// The state and the sentence of a run's ending, given the names in effect.
 pub fn outcome(in_effect: &[String], run: StatusRun, at: DateTime<Utc>) -> Checked {
+    // No sign-in is no sign-in: an answer that says `none` is signed out at
+    // any exit status.
+    if let StatusRun::Exited { out, .. } = &run {
+        let says_none =
+            parse_status(out).is_some_and(|r| r.auth_method == Some(AuthMethod::Nothing));
+        if says_none {
+            return signed_out(in_effect, at);
+        }
+    }
     match run {
         StatusRun::Exited { code: 0, out } => match parse_status(&out) {
-            // No sign-in is no sign-in, whatever the exit status says.
-            Some(reading) if reading.auth_method == Some(AuthMethod::Nothing) => {
-                signed_out(in_effect, at)
-            }
             Some(reading) => read_outcome(in_effect, reading, at),
             None => unknown(UNREADABLE, at),
         },
@@ -837,7 +843,7 @@ mod tests {
     fn no_sign_in_reads_signed_out_whatever_the_exit_status() {
         let token = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
         let none = r#"{"authMethod": "none"}"#.as_bytes();
-        for code in [0, 1] {
+        for code in [0, 1, 3] {
             let c = outcome(&[], exited(code, NONE), at());
             assert_eq!(c.state, SignInState::SignedOut, "exit {code}");
             assert_eq!(
@@ -851,9 +857,36 @@ mod tests {
                 Some("Claude Code does not sign in with the variables assigned in Secrets.")
             );
         }
+        // an exit of 2 or more with no such answer stays the plan's unknown
+        let c = outcome(&[], exited(3, b""), at());
+        assert_eq!(
+            c.message.as_deref(),
+            Some("Claude Code's sign-in status failed (exit status 3).")
+        );
         // an unknown method with nothing expected stays signed in (Decision 10)
         let c = outcome(&[], exited(0, br#"{"authMethod": "magic"}"#), at());
         assert_eq!(c.state, SignInState::SignedIn);
+    }
+
+    #[test]
+    fn an_empty_field_is_absent_and_the_email_bound_holds_at_its_edge() {
+        let email = |n: usize| {
+            let text = format!(r#"{{"email": "{}"}}"#, "a".repeat(n));
+            parse_status(text.as_bytes()).unwrap().account
+        };
+        assert_eq!(email(254).and_then(|a| a.email).map(|e| e.len()), Some(254));
+        assert_eq!(email(255), None);
+        let empty = br#"{"email": "", "organization": "", "subscriptionType": ""}"#;
+        assert_eq!(parse_status(empty).unwrap().account, None);
+        let some = br#"{"email": "", "organization": "Example Org"}"#;
+        assert_eq!(
+            parse_status(some).unwrap().account,
+            Some(Account {
+                email: None,
+                organization: Some("Example Org".into()),
+                subscription: None
+            })
+        );
     }
 
     #[test]
