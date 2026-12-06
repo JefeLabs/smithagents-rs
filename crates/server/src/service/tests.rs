@@ -2180,6 +2180,7 @@ fn usage(input_tokens: u64) -> TurnUsage {
 
 fn turn_row(fx: &Fx, agent: &Agent, usage: TurnUsage) -> RunUsageRow {
     RunUsageRow {
+        program: agent.program,
         kind: RunKind::Turn,
         agent_id: Some(agent.id),
         intent_id: agent.intent_id,
@@ -2243,6 +2244,7 @@ async fn a_turn_records_its_usage_and_the_plans_reading() {
     assert_eq!(
         fx.store.run_usage_rows().await.unwrap(),
         [RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: Some(agent.id),
             intent_id: None,

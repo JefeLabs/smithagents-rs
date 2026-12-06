@@ -151,6 +151,7 @@ impl Fx {
     async fn turn_at(&self, ended_at: &str) {
         self.store
             .insert_run_usage(&RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(AgentId::new()),
                 intent_id: None,

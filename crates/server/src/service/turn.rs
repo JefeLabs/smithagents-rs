@@ -249,6 +249,7 @@ impl AgentService {
         let mut session = agent.harness_session_id.clone();
         let mut recorder = TurnRecorder {
             monitor: self.limits(),
+            program: agent.program,
             agent_id: id,
             intent_id: agent.intent_id,
             usage_reported: false,

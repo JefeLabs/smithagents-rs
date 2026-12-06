@@ -117,7 +117,8 @@ impl IntentService {
         *program = pass_program;
         let request = pass1_request(&intent, &root, pass_program, model, effort, env);
         let result = self.inner.harness.run_structured(request).await?;
-        self.record_polish(id, result.usage.as_ref()).await;
+        self.record_polish(id, pass_program, result.usage.as_ref())
+            .await;
         // The program's output: masked before anything reads it.
         let mut raw = result.value;
         masker.mask_json(&mut raw);
@@ -183,7 +184,8 @@ impl IntentService {
             env,
         );
         let result = self.inner.harness.run_structured(request).await?;
-        self.record_polish(id, result.usage.as_ref()).await;
+        self.record_polish(id, pass_program, result.usage.as_ref())
+            .await;
         // The program's output: masked before anything reads it.
         let mut raw = result.value;
         masker.mask_json(&mut raw);
@@ -229,11 +231,16 @@ impl IntentService {
     /// limits monitor, as soon as its run returns: a pass whose output is
     /// then refused still counts. A record that cannot be saved is logged
     /// and the pass goes on.
-    pub(super) async fn record_polish(&self, id: IntentId, usage: Option<&TurnUsage>) {
+    pub(super) async fn record_polish(
+        &self,
+        id: IntentId,
+        program: AgentProgram,
+        usage: Option<&TurnUsage>,
+    ) {
         let (Some(usage), Some(monitor)) = (usage, self.inner.agents.limits()) else {
             return;
         };
-        if let Err(e) = monitor.record_polish(id, usage).await {
+        if let Err(e) = monitor.record_polish(program, id, usage).await {
             tracing::warn!(intent_id = %id, "could not record the usage of a polish pass: {e}");
         }
     }

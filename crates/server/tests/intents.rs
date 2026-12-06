@@ -244,7 +244,10 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         programs: None,
         agent_env: None,
     });
-    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits
+        .record_plan(AgentProgram::ClaudeCode, &refusing_plan())
+        .await
+        .unwrap();
     limits.sample_now().await;
     let runner = Arc::new(Recorder::default());
     let mut svc = IntentService::new(IntentServiceConfig {

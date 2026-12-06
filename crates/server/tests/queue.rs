@@ -273,7 +273,10 @@ async fn fx_build(quiet_after: Duration, programs: Option<ProgramService>) -> Fx
         tasks: tasks.clone(),
     })
     .with_polish_runner(Arc::new(NoPolish));
-    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits
+        .record_plan(AgentProgram::ClaudeCode, &refusing_plan())
+        .await
+        .unwrap();
     limits.sample_now().await;
     let sched = Scheduler::spawn(
         sched_rx,
@@ -1684,6 +1687,7 @@ impl Fx {
     /// `chat`'s usage row for [`a_usage`], stamped by the monitor's clock.
     fn usage_row(&self, chat: &Agent) -> RunUsageRow {
         RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: Some(chat.id),
             intent_id: None,

@@ -194,6 +194,8 @@ pub(super) enum TurnEnd {
 /// that cannot be saved is logged and the turn goes on.
 pub(super) struct TurnRecorder {
     pub(super) monitor: Option<LimitsMonitor>,
+    /// The program the agent runs, whose run it records.
+    pub(super) program: AgentProgram,
     pub(super) agent_id: AgentId,
     /// The intent the agent was started for, read at the turn's start.
     pub(super) intent_id: Option<IntentId>,
@@ -211,7 +213,7 @@ impl TurnRecorder {
             return;
         };
         if let Err(e) = monitor
-            .record_turn(self.agent_id, self.intent_id, usage)
+            .record_turn(self.program, self.agent_id, self.intent_id, usage)
             .await
         {
             tracing::warn!(agent_id = %self.agent_id, "could not record the usage of a turn: {e}");
@@ -222,7 +224,7 @@ impl TurnRecorder {
         let Some(monitor) = &self.monitor else {
             return;
         };
-        if let Err(e) = monitor.record_plan(reading).await {
+        if let Err(e) = monitor.record_plan(self.program, reading).await {
             tracing::warn!(agent_id = %self.agent_id, "could not record the plan's reading: {e}");
         }
     }
