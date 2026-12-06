@@ -2104,6 +2104,7 @@ async fn an_intent_held_only_by_a_limit_keeps_an_idle_daemon_up() {
     // decides.
     let now = Utc::now();
     let refused = PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "five_hour".into(),
         status: PlanStatus::Rejected,
         utilization: Some(1.0),
@@ -2131,6 +2132,7 @@ async fn an_intent_held_until_the_plans_reset_starts_by_itself() {
     let tmp = tempfile::tempdir().unwrap();
     let now = Utc::now();
     let refused = PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "five_hour".into(),
         status: PlanStatus::Rejected,
         utilization: Some(1.0),

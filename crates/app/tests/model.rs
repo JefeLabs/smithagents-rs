@@ -710,6 +710,7 @@ fn a_status_read_again_unchanged_is_kept_without_a_redraw() {
         },
         LimitsStatus {
             plan: vec![PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: "five_hour".into(),
                 status: PlanStatus::Allowed,
                 utilization: Some(0.5),

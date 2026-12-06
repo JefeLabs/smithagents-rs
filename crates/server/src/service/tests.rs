@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset};
 use futures::stream::{self, BoxStream, StreamExt};
-use smithagents_core::agent::{AddSourceControl, AgentState, Role};
+use smithagents_core::agent::{AddSourceControl, AgentProgram, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackOrigin;
 use smithagents_core::intent::{
@@ -2201,6 +2201,7 @@ fn refused() -> RateLimitReading {
 /// `reading` as the store keeps it when the monitor's clock saw it.
 fn window(fx: &Fx, reading: RateLimitReading) -> PlanWindow {
     PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: reading.window,
         status: reading.status,
         utilization: reading.utilization,
@@ -2252,6 +2253,7 @@ async fn a_turn_records_its_usage_and_the_plans_reading() {
     assert_eq!(
         fx.store.plan_windows().await.unwrap(),
         [PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             status: PlanStatus::AllowedWarning,
             utilization: Some(0.82),

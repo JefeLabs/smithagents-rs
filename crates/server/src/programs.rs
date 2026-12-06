@@ -706,6 +706,7 @@ impl ProgramService {
             install_url: decl.as_ref().and_then(|d| d.install_url.clone()),
             message: None,
             checked_at: held.as_ref().map(|h| h.checked_at),
+            hold: None,
         };
         if let Some(decl) = &decl {
             let finder = self.plugins.finder();

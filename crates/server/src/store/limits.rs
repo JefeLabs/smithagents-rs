@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::limits::{PeriodUsage, PlanWindow, TurnUsage};
 use sqlx::sqlite::SqliteRow;
@@ -88,6 +89,7 @@ fn run_usage_from_row(r: &SqliteRow) -> Result<RunUsageRow, StoreError> {
 
 fn plan_window_from_row(r: &SqliteRow) -> Result<PlanWindow, StoreError> {
     Ok(PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: r.try_get("window")?,
         status: enum_from_str(r.try_get("status")?)?,
         utilization: r.try_get("utilization")?,
@@ -437,6 +439,7 @@ mod tests {
         seen_at: &str,
     ) -> PlanWindow {
         PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: window.into(),
             status,
             utilization,
@@ -520,6 +523,7 @@ mod tests {
             });
             let reading = crate::harness::claude_parser::rate_limit_of(&line).unwrap();
             let window = PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: reading.window,
                 status: reading.status,
                 utilization: reading.utilization,

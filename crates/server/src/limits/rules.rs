@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::RepoId;
 use smithagents_core::limits::{
     DiskReading, Hold, Limits, MemoryReading, PeriodUsage, PlanStatus, PlanWindow, GIB,
@@ -183,6 +184,7 @@ pub fn plan_hold(plan: &[PlanWindow], now: DateTime<Utc>) -> Option<Hold> {
     let resets_at = believed_reset(newest);
     let until = resets_at.unwrap_or(newest.seen_at + PLAN_RETRY_AFTER);
     (now < until).then(|| Hold::Plan {
+        program: AgentProgram::ClaudeCode,
         window: newest.window.clone(),
         resets_at,
         until,
@@ -305,6 +307,7 @@ mod tests {
         resets_at: Option<&str>,
     ) -> PlanWindow {
         PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: window.into(),
             status,
             utilization: None,
@@ -457,6 +460,7 @@ mod tests {
         };
         let expected = vec![
             Hold::Plan {
+                program: AgentProgram::ClaudeCode,
                 window: "five_hour".into(),
                 resets_at: Some(t("2026-11-28T17:40:00Z")),
                 until: t("2026-11-28T17:40:00Z"),
@@ -693,6 +697,7 @@ mod tests {
         let five_hour_rejected =
             |seen: &str| reading("five_hour", Rejected, seen, Some("2026-11-28T17:40:00Z"));
         let held = Some(Hold::Plan {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             resets_at: Some(t("2026-11-28T17:40:00Z")),
             until: t("2026-11-28T17:40:00Z"),
@@ -775,6 +780,7 @@ mod tests {
         let seen = t("2026-11-28T14:52:00Z");
         let rejected = |resets_at: Option<DateTime<Utc>>| {
             vec![PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: "five_hour".into(),
                 status: PlanStatus::Rejected,
                 utilization: None,
@@ -783,6 +789,7 @@ mod tests {
             }]
         };
         let retry = Some(Hold::Plan {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             resets_at: None,
             until: t("2026-11-28T15:22:00Z"),
@@ -814,6 +821,7 @@ mod tests {
         assert_eq!(
             plan_hold(&plan, reset - secs(1)),
             Some(Hold::Plan {
+                program: AgentProgram::ClaudeCode,
                 window: "five_hour".into(),
                 resets_at: Some(reset),
                 until: reset,
@@ -918,6 +926,7 @@ mod tests {
             Some(seen + TimeDelta::days(30)),
         ] {
             let plan = vec![PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: "five_hour".into(),
                 status: PlanStatus::Rejected,
                 utilization: None,

@@ -1672,6 +1672,7 @@ impl Fx {
     /// `reading` as the store keeps it when the monitor's clock saw it.
     fn window(&self, reading: RateLimitReading) -> PlanWindow {
         PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: reading.window,
             status: reading.status,
             utilization: reading.utilization,
@@ -1934,6 +1935,7 @@ async fn the_plans_reset_time_ends_its_hold() {
     assert_eq!(
         f.limits.status().await.unwrap().holds,
         [Hold::Plan {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             resets_at: Some(reset),
             until: reset

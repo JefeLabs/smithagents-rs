@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::FutureExt;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::limits::{
@@ -493,6 +494,7 @@ impl LimitsMonitor {
         self.inner
             .store
             .save_plan_window(&PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: reading.window.clone(),
                 status: reading.status,
                 utilization: reading.utilization,
