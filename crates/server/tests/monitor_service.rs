@@ -518,8 +518,23 @@ async fn an_unmute_announces_nothing_and_an_alerts_own_mute_works_alone() {
     assert_eq!(open.len(), 2);
     assert!(open.iter().all(|a| !a.muted && a.notified_at.is_none()));
 
-    // One alert muted by itself: only the other's recovery is announced.
-    let first = &open[0];
+    // Two more alerts, announced; one is muted by itself. Only the other's
+    // recovery is announced, and the two opened in silence recover in silence.
+    env.put(vec![issue("a3", "open"), issue("a4", "open")], &[])
+        .await;
+    env.evaluate(&made.id).await;
+    assert_eq!(
+        env.names(),
+        ["alert_raised", "alert_raised", "monitor_updated"]
+    );
+    let all = env.alerts(Some(AlertState::Open), None).await;
+    let of = |record: &str| {
+        all.iter()
+            .find(|a| a.record.as_ref().is_some_and(|r| r.id == record))
+            .unwrap_or_else(|| panic!("no alert of {record}"))
+            .clone()
+    };
+    let first = of("a3");
     let alert = env
         .service
         .mute_alert(first.id, None)
@@ -527,15 +542,23 @@ async fn an_unmute_announces_nothing_and_an_alerts_own_mute_works_alone() {
         .unwrap_or_else(|e| panic!("the alert's mute failed: {e}"));
     assert!(alert.muted);
     assert_eq!(env.names(), ["monitor_updated"]);
-    env.put(vec![issue("a1", "closed"), issue("a2", "closed")], &[])
-        .await;
+    env.put(
+        vec![
+            issue("a1", "closed"),
+            issue("a2", "closed"),
+            issue("a3", "closed"),
+            issue("a4", "closed"),
+        ],
+        &[],
+    )
+    .await;
     env.evaluate(&made.id).await;
     let events = env.drain();
     assert_eq!(kinds(&events), ["alert_recovered", "monitor_updated"]);
     let EventKind::AlertRecovered(spoken) = &events[0] else {
         panic!("the first event is an alert's recovery");
     };
-    assert_ne!(spoken.id, first.id);
+    assert_eq!(spoken.id, of("a4").id);
 
     let back = env
         .service
@@ -688,6 +711,52 @@ async fn a_level_that_rises_announces_again_and_one_that_falls_does_not() {
     env.evaluate(&made.id).await;
     assert_eq!(env.get(&made.id).await.state, MonitorState::Warn);
     assert_eq!(env.names(), ["monitor_updated"]);
+}
+
+#[tokio::test]
+async fn a_muted_monitor_that_escalates_raises_nothing_and_notifies_nobody() {
+    let mut env = Env::with(false).await;
+    let made = env.create(count_spec()).await;
+    env.service
+        .mute(&made.id, None)
+        .await
+        .unwrap_or_else(|e| panic!("the mute failed: {e}"));
+    env.put(vec![issue("a1", "open")], &[]).await;
+    env.evaluate(&made.id).await;
+    env.put(vec![issue("a2", "open"), issue("a3", "open")], &[])
+        .await;
+    env.evaluate(&made.id).await;
+    assert_eq!(env.get(&made.id).await.state, MonitorState::Alert);
+    // The create, the mute and the two evaluations: nothing but updates.
+    assert_eq!(
+        env.names(),
+        [
+            "monitor_updated",
+            "monitor_updated",
+            "monitor_updated",
+            "monitor_updated"
+        ]
+    );
+    let open = env.alerts(Some(AlertState::Open), None).await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].level, AlertLevel::Alert);
+    assert_eq!(open[0].notified_at, None);
+}
+
+#[tokio::test]
+async fn the_watching_count_is_right_after_a_list_ran_in_between() {
+    let env = Env::new().await;
+    let made = env.create(each_spec()).await;
+    assert_eq!(env.service.watching(), 1);
+    env.list(None).await;
+    env.get(&made.id).await;
+    assert_eq!(env.service.watching(), 1);
+    env.service
+        .delete(&made.id)
+        .await
+        .unwrap_or_else(|e| panic!("the monitor was not deleted: {e}"));
+    env.list(None).await;
+    assert_eq!(env.service.watching(), 0);
 }
 
 #[tokio::test]
@@ -955,7 +1024,7 @@ async fn debug_and_log_hold_ids_and_counts_only() {
 }
 
 #[tokio::test]
-async fn an_alerts_state_is_kept_by_the_store_beside_the_service() {
+async fn an_alert_the_service_did_not_make_is_listed_with_its_monitors_mute() {
     // A stored alert the service did not make (as a restart leaves one) is
     // listed with the monitor's mute.
     let env = Env::with(false).await;

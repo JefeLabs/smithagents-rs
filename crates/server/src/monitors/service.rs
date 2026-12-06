@@ -149,7 +149,7 @@ impl MonitorService {
     /// [`MonitorError::Store`] when the store fails.
     pub async fn list(&self, plugin: Option<&str>) -> Result<Vec<Monitor>, MonitorError> {
         let now = self.now();
-        let loaded = self.load().await?;
+        let loaded = self.read().await?;
         let mut open: HashMap<String, u32> = HashMap::new();
         for stored in self.store.open_alerts().await? {
             *open.entry(stored.alert.monitor_id).or_default() += 1;
@@ -171,7 +171,7 @@ impl MonitorService {
     /// [`MonitorError::Store`] when the store fails.
     pub async fn get(&self, id: &str) -> Result<Monitor, MonitorError> {
         let now = self.now();
-        let loaded = self.load().await?;
+        let loaded = self.read().await?;
         self.view(&loaded, id, now).await
     }
 
@@ -401,40 +401,51 @@ impl MonitorService {
     /// One monitor's evaluation: brings its alerts to what the data says,
     /// announces what changed, keeps its state, and publishes
     /// `monitor_updated` once when anything but the time of the look
-    /// changed. A monitor that is off is left as it is.
+    /// changed. A monitor that is off is left as it is. The engine (the
+    /// next task) is its caller; it is `pub` so tests can reach it.
     ///
     /// # Errors
     ///
     /// [`MonitorError::NotFound`], [`MonitorError::Store`] when the store
     /// fails.
     pub async fn evaluate_one(&self, id: &str) -> Result<(), MonitorError> {
-        let ran = {
-            let _held = self.lock.lock().await;
-            self.evaluate_in(id).await?
-        };
-        // Published once the lock is let go: nothing is held across the bus.
-        for event in ran.events {
-            self.publish(event);
-        }
+        let _held = self.lock.lock().await;
+        let ran = self.evaluate_in(id).await?;
+        self.publish_ran(&ran);
         if ran.changed {
             self.publish(EventKind::MonitorUpdated(ran.monitor));
         }
         Ok(())
     }
 
+    /// Publishes an evaluation's alert events. Called with the evaluation
+    /// lock held, so the events of one alert keep their order across
+    /// evaluations; `publish` is synchronous and never waits for a listener.
+    fn publish_ran(&self, ran: &Ran) {
+        for event in &ran.events {
+            self.publish(event.clone());
+        }
+    }
+
     fn publish(&self, kind: EventKind) {
         self.bus.publish(kind);
     }
 
-    /// Reads what makes the list, and refreshes the count of enabled
-    /// monitors from it.
-    async fn load(&self) -> Result<Loaded, MonitorError> {
+    /// Reads what makes the list. It does not touch the count of enabled
+    /// monitors: a read with no lock could set a stale one.
+    async fn read(&self) -> Result<Loaded, MonitorError> {
         let rows = self.store.monitor_rows().await?;
-        let loaded = Loaded {
+        Ok(Loaded {
             declared: self.sources.declared(),
             users: self.store.user_monitors().await?,
             rows: rows.into_iter().map(|r| (r.id.clone(), r)).collect(),
-        };
+        })
+    }
+
+    /// [`read`](Self::read), and refreshes the count of enabled monitors
+    /// from it. Only a call that holds the evaluation lock uses it.
+    async fn load(&self) -> Result<Loaded, MonitorError> {
+        let loaded = self.read().await?;
         self.watching.store(loaded.enabled(), Ordering::Relaxed);
         Ok(loaded)
     }
@@ -489,13 +500,9 @@ impl MonitorService {
     /// Evaluates `id` (the lock is taken here) and publishes the monitor's
     /// update, whether or not the evaluation found anything.
     async fn evaluated_and_published(&self, id: &str) -> Result<Monitor, MonitorError> {
-        let ran = {
-            let _held = self.lock.lock().await;
-            self.evaluate_in(id).await?
-        };
-        for event in ran.events {
-            self.publish(event);
-        }
+        let _held = self.lock.lock().await;
+        let ran = self.evaluate_in(id).await?;
+        self.publish_ran(&ran);
         self.publish(EventKind::MonitorUpdated(ran.monitor.clone()));
         Ok(ran.monitor)
     }
@@ -544,7 +551,12 @@ impl MonitorService {
             self.store.save_alert(&stored).await?;
             let loaded = self.load().await?;
             let monitor_id = stored.alert.monitor_id.clone();
-            let monitor = self.view(&loaded, &monitor_id, now).await.ok();
+            let monitor = match self.view(&loaded, &monitor_id, now).await {
+                Ok(monitor) => Some(monitor),
+                // An alert of a monitor no one declares any more.
+                Err(MonitorError::NotFound) => None,
+                Err(e) => return Err(e),
+            };
             let mute = Mute::of_row(loaded.rows.get(&monitor_id), now);
             (present(stored.alert, mute, now), monitor)
         };
@@ -555,8 +567,8 @@ impl MonitorService {
     }
 
     /// One evaluation of `id`, with the lock held by the caller. The events
-    /// it makes are returned, not published: the caller lets the lock go
-    /// first.
+    /// it makes are returned, not published: the caller publishes them
+    /// before it lets the lock go.
     async fn evaluate_in(&self, id: &str) -> Result<Ran, MonitorError> {
         let now = self.now();
         let loaded = self.load().await?;
@@ -613,8 +625,10 @@ impl MonitorService {
             Change::Escalated(alert) => self.raise(alert, mute, now).await,
             Change::Recovered(alert) => {
                 tracing::info!(monitor = %monitor.id, kind = monitor.kind.as_str(), "alert recovered");
+                // Only an alert that was announced is announced as recovered.
+                let told = alert.notified_at.is_some();
                 let alert = present(alert.clone(), mute, now);
-                Ok((!alert.muted).then_some(EventKind::AlertRecovered(alert)))
+                Ok((told && !alert.muted).then_some(EventKind::AlertRecovered(alert)))
             }
             Change::Updated(_) => Ok(None),
         }
