@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_failure_is_logged_by_a_fixed_class_never_by_its_text() {
+    fn a_store_failure_has_a_fixed_class_never_its_text() {
         let classes = [
             (
                 StoreError::Corrupt("secret-marker".to_owned()),

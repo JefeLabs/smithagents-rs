@@ -1106,6 +1106,13 @@ async fn a_failure_reading_the_monitors_leaves_the_rest_of_the_catalog() {
         .unwrap_or_else(|e| panic!("the table was not dropped: {e}"));
     let (status, monitors) = fx.get("/v1/monitors").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{monitors}");
+    // The route's own line has the class, and nothing of the store's text.
+    assert!(!logs
+        .lines_with(&["reason=database", "a monitor request failed in the store"])
+        .is_empty());
+    assert!(logs
+        .lines_with(&["a monitor request failed in the store", "no such table"])
+        .is_empty());
 
     let (status, catalog) = fx.get("/v1/catalog").await;
     assert_eq!(status, StatusCode::OK, "{catalog}");

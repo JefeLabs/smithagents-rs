@@ -474,6 +474,54 @@ async fn listing_is_newest_first_filtered_by_state_and_monitor_and_pages_by_befo
 }
 
 #[tokio::test]
+async fn the_shown_monitors_filter_keeps_pages_full_and_an_empty_list_lists_nothing() {
+    let store = memory().await;
+    // Alternating, oldest first: a, b, a, b, a, b; the hidden `b` is newest.
+    let made: Vec<StoredAlert> = ["08", "09", "10", "11", "12", "13"]
+        .iter()
+        .enumerate()
+        .map(|(i, hour)| {
+            let monitor = if i % 2 == 0 { "a" } else { "b" };
+            alert_at(
+                monitor,
+                &format!("#{i}"),
+                Phase::Open,
+                &format!("2026-12-05T{hour}:00:00Z"),
+            )
+        })
+        .collect();
+    for a in &made {
+        store.save_alert(a).await.unwrap();
+    }
+    let shown = ["a".to_owned()];
+    let query = |monitors, before, limit| AlertsQuery {
+        state: None,
+        monitor: None,
+        monitors,
+        before,
+        limit,
+    };
+    let ids = |alerts: &[Alert]| alerts.iter().map(|a| a.id).collect::<Vec<_>>();
+
+    // Newest first the shown ones are the 5th, the 3rd and the 1st made.
+    let first = store
+        .list_alerts(&query(Some(&shown), None, 2))
+        .await
+        .unwrap();
+    assert_eq!(ids(&first), [made[4].alert.id, made[2].alert.id]);
+    let next = store
+        .list_alerts(&query(Some(&shown), Some(made[2].alert.id), 2))
+        .await
+        .unwrap();
+    assert_eq!(ids(&next), [made[0].alert.id]);
+    let none = store
+        .list_alerts(&query(Some(&[]), None, 50))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
 async fn a_persons_monitor_round_trips_and_an_unknown_one_is_not_updated() {
     let store = memory().await;
     let mut m = monitor(

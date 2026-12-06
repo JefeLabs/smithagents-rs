@@ -874,6 +874,32 @@ async fn a_monitor_that_keeps_failing_is_logged_once() {
 }
 
 #[tokio::test]
+async fn monitors_that_cannot_be_read_are_logged_once_with_their_class() {
+    let logs = common::logs::logs();
+    let (env, raw) = env_in_files().await;
+    let env = &env;
+    env.create(spec("issue", open())).await;
+    // The monitors' state can no longer be read: the engine's first pass fails.
+    run_sql(&raw.state, "DROP TABLE monitor_state").await;
+    let _engine = env.service.start(env.token.clone());
+    let line = [
+        "the monitors could not be read from the store",
+        "reason=database",
+    ];
+    until("the failure is logged", || async move {
+        !logs.lines_with(&line).is_empty()
+    })
+    .await;
+    // The store's own text is never in the line.
+    assert!(logs
+        .lines_with(&[
+            "the monitors could not be read from the store",
+            "no such table"
+        ])
+        .is_empty());
+}
+
+#[tokio::test]
 async fn a_mute_that_cannot_be_cleared_does_not_hold_back_the_others() {
     let (env, raw) = env_in_files().await;
     let env = &env;
