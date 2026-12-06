@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn the_strongest_refusal_is_kept_whatever_the_order() {
+    fn the_strongest_refusal_is_kept_whatever_the_order_and_a_tie_keeps_the_first_seen() {
         let signal = |refusals: &[Refusal]| {
             let events = refusals.iter().map(|r| HarnessEvent::Refusal(*r)).collect();
             watching(events).signal().unwrap().refusal
@@ -1127,6 +1127,15 @@ mod tests {
         );
         assert_eq!(
             signal(&[Unauthorized, OrganizationNotAllowed, Unauthorized]),
+            Some(TurnRefusal::Organization)
+        );
+        // Two of equal strength: the first seen stays.
+        assert_eq!(
+            signal(&[AccountOnHold, OrganizationNotAllowed]),
+            Some(TurnRefusal::AccountOnHold)
+        );
+        assert_eq!(
+            signal(&[OrganizationNotAllowed, AccountOnHold]),
             Some(TurnRefusal::Organization)
         );
     }

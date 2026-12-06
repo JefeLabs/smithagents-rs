@@ -478,7 +478,8 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
     let planned = row.state;
     // A row whose sign-in is gone names no account: the readings of a check
     // that could not have seen the pointer go are not copied onto it.
-    let mut readings_apply = true;
+    // A `gone` hold says so whichever arm wins below.
+    let mut readings_apply = !matches!(held, Some((HoldReason::Gone, _)));
     match held {
         Some((reason, state)) if state != last.state && state.worse(last.state) == state => {
             row.state = state;
@@ -1418,6 +1419,36 @@ mod tests {
             ..signed_in_check()
         };
         let row = merged(&gone, Some(&stale), false);
+        assert_eq!(row.state, SignInState::SignedOut);
+        let agents = row.agents.expect("an agents row");
+        assert_eq!(
+            (agents.auth_method, agents.account, agents.ends_at),
+            (None, None, None)
+        );
+        assert!(agents.ends_by.is_none());
+    }
+
+    #[test]
+    fn a_gone_hold_beating_a_stale_signed_in_check_names_no_account_either() {
+        let held = agents_row(&AgentsFacts {
+            hold: Some(HoldView {
+                reason: HoldReason::Gone,
+                since: at(),
+                owned: true,
+                origin: assignment::Origin::Check,
+                digest: Some("a".repeat(64)),
+            }),
+            assignment: Assignment {
+                choice: smithagents_core::sign_ins::SignInChoice::Secrets,
+                ..Assignment::default()
+            },
+            ..claude_facts()
+        });
+        let stale = Checked {
+            readings: Some(readings()),
+            ..signed_in_check()
+        };
+        let row = merged(&held, Some(&stale), false);
         assert_eq!(row.state, SignInState::SignedOut);
         let agents = row.agents.expect("an agents row");
         assert_eq!(
