@@ -6,7 +6,10 @@ use super::claude_parser::usage_of;
 use super::{HarnessError, StructuredResult};
 
 /// Parse the CLI's stdout: the last JSON object wins, noise lines before it
-/// are ignored. `is_error: true` is `Failed`; success needs `structured_output`.
+/// are ignored. `is_error: true` is `Failed`, or `Refused` when the result
+/// shows a sign-in refusal (`api_error_status` 401, or `api_error` of
+/// `no_credential`: a pass prints no assistant line to show it); success needs
+/// `structured_output`.
 pub fn parse_cli_result(stdout: &str) -> Result<StructuredResult, HarnessError> {
     let obj = last_json_object(stdout)
         .ok_or_else(|| HarnessError::InvalidOutput("no JSON object in claude output".into()))?;
@@ -16,7 +19,13 @@ pub fn parse_cli_result(stdout: &str) -> Result<StructuredResult, HarnessError> 
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("claude reported an error");
-        return Err(HarnessError::Failed(msg.to_owned()));
+        let refused = obj.get("api_error_status").and_then(Value::as_u64) == Some(401)
+            || obj.get("api_error").and_then(Value::as_str) == Some("no_credential");
+        return Err(if refused {
+            HarnessError::Refused(msg.to_owned())
+        } else {
+            HarnessError::Failed(msg.to_owned())
+        });
     }
     match obj.get("structured_output") {
         Some(v) if !v.is_null() => Ok(StructuredResult {
@@ -82,6 +91,44 @@ mod tests {
     fn is_error_is_failed_with_result_text() {
         let out = r#"{"is_error":true,"result":"boom","structured_output":{"a":1}}"#;
         assert!(matches!(parse_cli_result(out), Err(HarnessError::Failed(m)) if m == "boom"));
+    }
+
+    #[test]
+    fn an_error_result_with_401_is_refused() {
+        let out = r#"{"is_error":true,"api_error_status":401,"result":"made-up text"}"#;
+        assert!(
+            matches!(parse_cli_result(out), Err(HarnessError::Refused(m)) if m == "made-up text")
+        );
+    }
+
+    #[test]
+    fn an_error_result_with_no_credential_is_refused() {
+        let out = r#"{"is_error":true,"api_error_status":null,"api_error":"no_credential","result":"made-up text"}"#;
+        assert!(
+            matches!(parse_cli_result(out), Err(HarnessError::Refused(m)) if m == "made-up text")
+        );
+    }
+
+    #[test]
+    fn an_error_result_with_another_status_is_failed() {
+        for fields in [
+            r#""api_error_status":429"#,
+            r#""api_error_status":null"#,
+            r#""api_error_status":"401""#,
+            r#""api_error":"rate_limit","api_error_status":null"#,
+        ] {
+            let out = format!(r#"{{"is_error":true,{fields},"result":"boom"}}"#);
+            assert!(
+                matches!(parse_cli_result(&out), Err(HarnessError::Failed(m)) if m == "boom"),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_401_on_a_result_that_is_not_an_error_is_not_a_refusal() {
+        let out = r#"{"is_error":false,"api_error_status":401,"structured_output":{"a":1}}"#;
+        assert!(parse_cli_result(out).is_ok());
     }
 
     #[test]

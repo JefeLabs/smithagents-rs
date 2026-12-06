@@ -354,7 +354,10 @@ async fn run(
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
-    let program_service = ProgramService::new(plugins.clone());
+    let program_service = ProgramService::new(plugins.clone())
+        .with_holds(store.clone(), Arc::new(SystemClock))
+        .await?;
+    let held_programs = program_service.clone();
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
     let (sign_ins, sign_in_handle) = start_sign_ins(
         &store,
@@ -490,6 +493,7 @@ async fn run(
             service.running_agent_count()
                 + running_submissions.running_submissions()
                 + limits.waiting()
+                + held_programs.waiting()
                 + running_actions.busy_runs()
                 + usize::from(installs.installing())
                 + usize::from(scheduler_passing.load(Ordering::Acquire))

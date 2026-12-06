@@ -214,6 +214,10 @@
       "path": "/v1/programs/check"
     },
     {
+      "method": "POST",
+      "path": "/v1/programs/{program}/try-again"
+    },
+    {
       "method": "GET",
       "path": "/v1/repos"
     },
@@ -3881,11 +3885,15 @@
           "description": "A limit crossed now. On the wire: `{\"kind\": \"<snake_case hold>\", ...}`.",
           "oneOf": [
             {
-              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.",
+              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.\nA hold without `program` is Claude Code's.",
               "properties": {
                 "kind": {
                   "const": "plan",
                   "type": "string"
+                },
+                "program": {
+                  "$ref": "#/$defs/AgentProgram",
+                  "default": "claude_code"
                 },
                 "resets_at": {
                   "format": "date-time",
@@ -4704,6 +4712,11 @@
         "PlanWindow": {
           "description": "The newest reading of one plan window, with when it was read.",
           "properties": {
+            "program": {
+              "$ref": "#/$defs/AgentProgram",
+              "default": "claude_code",
+              "description": "The program whose plan it is; a reading without one is Claude Code's."
+            },
             "resets_at": {
               "format": "date-time",
               "type": [
@@ -6316,11 +6329,15 @@
           "description": "A limit crossed now. On the wire: `{\"kind\": \"<snake_case hold>\", ...}`.",
           "oneOf": [
             {
-              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.",
+              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.\nA hold without `program` is Claude Code's.",
               "properties": {
                 "kind": {
                   "const": "plan",
                   "type": "string"
+                },
+                "program": {
+                  "$ref": "#/$defs/AgentProgram",
+                  "default": "claude_code"
                 },
                 "resets_at": {
                   "format": "date-time",
@@ -7139,6 +7156,11 @@
         "PlanWindow": {
           "description": "The newest reading of one plan window, with when it was read.",
           "properties": {
+            "program": {
+              "$ref": "#/$defs/AgentProgram",
+              "default": "claude_code",
+              "description": "The program whose plan it is; a reading without one is Claude Code's."
+            },
             "resets_at": {
               "format": "date-time",
               "type": [
@@ -11508,6 +11530,15 @@
     },
     "LimitsStatus": {
       "$defs": {
+        "AgentProgram": {
+          "description": "An agent program: what an agent runs as.",
+          "enum": [
+            "claude_code",
+            "agy",
+            "codex"
+          ],
+          "type": "string"
+        },
         "DiskStatus": {
           "description": "One disk the daemon watches: the home (`repo_id: None`) or a\nrepository's folder. The numbers are `None` while they cannot be read.",
           "properties": {
@@ -11544,11 +11575,15 @@
           "description": "A limit crossed now. On the wire: `{\"kind\": \"<snake_case hold>\", ...}`.",
           "oneOf": [
             {
-              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.",
+              "description": "The plan refuses requests. `resets_at` is `None` when the reading's\nreset time was not believed; `until` is when the queue tries again.\nA hold without `program` is Claude Code's.",
               "properties": {
                 "kind": {
                   "const": "plan",
                   "type": "string"
+                },
+                "program": {
+                  "$ref": "#/$defs/AgentProgram",
+                  "default": "claude_code"
                 },
                 "resets_at": {
                   "format": "date-time",
@@ -11862,6 +11897,11 @@
         "PlanWindow": {
           "description": "The newest reading of one plan window, with when it was read.",
           "properties": {
+            "program": {
+              "$ref": "#/$defs/AgentProgram",
+              "default": "claude_code",
+              "description": "The program whose plan it is; a reading without one is Claude Code's."
+            },
             "resets_at": {
               "format": "date-time",
               "type": [
@@ -12898,6 +12938,55 @@
           ],
           "type": "string"
         },
+        "HoldReason": {
+          "description": "Why a program is held.",
+          "oneOf": [
+            {
+              "enum": [
+                "limit",
+                "refused",
+                "failing"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unrecognised",
+              "description": "A word this build does not know (a newer daemon's reason).",
+              "type": "string"
+            }
+          ]
+        },
+        "ProgramHold": {
+          "description": "A program held on this runtime: new turns of it are refused and its\nqueued intents wait.",
+          "properties": {
+            "probing": {
+              "description": "From `until` on, until the probe's run ends.",
+              "type": "boolean"
+            },
+            "reason": {
+              "$ref": "#/$defs/HoldReason"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "until": {
+              "description": "`None`: a person must clear it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "since",
+            "until",
+            "probing"
+          ],
+          "type": "object"
+        },
         "ProgramState": {
           "description": "Whether a program runs on a runtime, and if not, why.",
           "enum": [
@@ -12928,6 +13017,18 @@
             "string",
             "null"
           ]
+        },
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramHold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The program's hold on this runtime; `None` when it is not held (and\nfrom a daemon that does not hold programs)."
         },
         "install_url": {
           "type": [
@@ -13049,6 +13150,55 @@
           ],
           "type": "object"
         },
+        "HoldReason": {
+          "description": "Why a program is held.",
+          "oneOf": [
+            {
+              "enum": [
+                "limit",
+                "refused",
+                "failing"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unrecognised",
+              "description": "A word this build does not know (a newer daemon's reason).",
+              "type": "string"
+            }
+          ]
+        },
+        "ProgramHold": {
+          "description": "A program held on this runtime: new turns of it are refused and its\nqueued intents wait.",
+          "properties": {
+            "probing": {
+              "description": "From `until` on, until the probe's run ends.",
+              "type": "boolean"
+            },
+            "reason": {
+              "$ref": "#/$defs/HoldReason"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "until": {
+              "description": "`None`: a person must clear it.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "since",
+            "until",
+            "probing"
+          ],
+          "type": "object"
+        },
         "ProgramState": {
           "description": "Whether a program runs on a runtime, and if not, why.",
           "enum": [
@@ -13078,6 +13228,18 @@
                 "string",
                 "null"
               ]
+            },
+            "hold": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProgramHold"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The program's hold on this runtime; `None` when it is not held (and\nfrom a daemon that does not hold programs)."
             },
             "install_url": {
               "type": [

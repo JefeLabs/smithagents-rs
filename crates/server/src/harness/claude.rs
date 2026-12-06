@@ -329,7 +329,7 @@ impl Harness for ClaudeCodeHarness {
         if status.success() || result.is_ok() {
             return result;
         }
-        if let Err(HarnessError::Failed(_)) = &result {
+        if let Err(HarnessError::Failed(_) | HarnessError::Refused(_)) = &result {
             return result;
         }
         // Non-zero exit and nothing usable on stdout.

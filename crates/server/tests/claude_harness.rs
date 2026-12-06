@@ -929,6 +929,57 @@ async fn structured_nonzero_exit_without_output_is_failed() {
     );
 }
 
+/// What a polish pass answers when the program prints `printed` (one
+/// `--output-format json` result, from a file in the test's own folder) and
+/// exits with a failure.
+async fn polish_pass_printing(printed: &str) -> HarnessError {
+    let files = tempfile::tempdir().unwrap_or_else(|e| panic!("no folder: {e}"));
+    let fixture = files.path().join("printed.json");
+    std::fs::write(&fixture, printed).unwrap_or_else(|e| panic!("no fixture written: {e}"));
+    let env = setup(&[
+        ("FAKE_CLAUDE_FIXTURE", &fixture.to_string_lossy()),
+        ("FAKE_CLAUDE_EXIT", "1"),
+    ]);
+    match env
+        .harness
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+        .await
+    {
+        Err(err) => err,
+        Ok(done) => panic!("the pass answered {done:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_polish_pass_refused_with_401_and_a_failed_exit_is_refused() {
+    let err = polish_pass_printing(include_str!("fixtures/claude_polish_refused_401.json")).await;
+    assert!(matches!(&err, HarnessError::Refused(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_polish_pass_with_no_sign_in_is_refused() {
+    let err = polish_pass_printing(include_str!("fixtures/claude_polish_not_signed_in.json")).await;
+    assert!(matches!(&err, HarnessError::Refused(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn the_control_folder_can_change_the_fixture_between_runs() {
+    let ctl = tempfile::tempdir().unwrap();
+    let env = setup(&[
+        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
+        ("FAKE_CLAUDE_CONTROL_DIR", ctl.path().to_str().unwrap()),
+    ]);
+    let first = collect(&env, req(env.dir.path(), None)).await;
+    std::fs::write(ctl.path().join("fixture"), format!("{RATE_LIMITED}\n")).unwrap();
+    let changed = collect(&env, req(env.dir.path(), None)).await;
+    assert_ne!(first, changed);
+    assert!(changed
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::RateLimit(_))));
+    std::fs::remove_file(ctl.path().join("fixture")).unwrap();
+    assert_eq!(collect(&env, req(env.dir.path(), None)).await, first);
+}
+
 /// `env`'s program behind a wrapper that adds a line to the returned file
 /// each time it is started: `version` for `--version` alone, which starts no
 /// run, else `run`.

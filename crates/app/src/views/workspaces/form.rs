@@ -124,8 +124,8 @@ use crate::workspace_vm::{
     DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FIRST_RUNTIME_CAPTION, FORWARD_CHOICE,
     FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL,
     MORE_RUNTIMES_LATER_TEXT, NAME_LABEL, NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL,
-    RUNTIME_NAME_LABEL, SAVE_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL, THIS_COMPUTER,
-    THIS_COMPUTER_TAKEN_TEXT,
+    RUNTIME_NAME_LABEL, SAVE_LABEL, SAVING_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL,
+    THIS_COMPUTER, THIS_COMPUTER_TAKEN_TEXT,
 };
 use crate::workspaces::{
     DataPathChoice, Place, Runtime, RuntimeId, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN,
@@ -457,6 +457,11 @@ pub(super) struct WorkspaceForm {
     started: (u16, IpAddr, Option<String>),
     /// Why the last create or save failed.
     error: Option<String>,
+    /// The form's change was said to the root and not answered yet: the
+    /// buttons are disabled, Enter does nothing and the form cannot be
+    /// closed, so the answer (which closes the form or marks it) is for the
+    /// form that asked.
+    saving: bool,
     /// Why the root refused this computer as the runtime's place, under its
     /// choice, until the choice changes: the Add form's.
     local_refusal: Option<SharedString>,
@@ -642,6 +647,7 @@ impl WorkspaceForm {
             ),
             started,
             error: None,
+            saving: false,
             local_refusal: None,
             check_asked: false,
             check: None,
@@ -698,6 +704,7 @@ impl WorkspaceForm {
     /// Shows `text` under `field` until it changes: a refusal of the root.
     /// Under the form's buttons for [`FormField::Buttons`].
     pub(super) fn refuse(&mut self, field: FormField, text: String) {
+        self.saving = false;
         match field {
             FormField::RuntimeName => self.runtime_name.error = Some(text.into()),
             FormField::Where => self.local_refusal = Some(text.into()),
@@ -791,7 +798,13 @@ impl WorkspaceForm {
     }
 
     pub(super) fn set_error(&mut self, text: String) {
+        self.saving = false;
         self.error = Some(text);
+    }
+
+    /// Whether the form's change waits for the root's answer.
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving
     }
 
     /// Shows `state` when this form asked for the check and nothing changed
@@ -1062,6 +1075,8 @@ impl WorkspaceForm {
                 (title.clone().into(), ADD_RUNTIME_ID, ADD_RUNTIME_BUTTON)
             }
         };
+        let saving = self.saving;
+        let primary_label = if saving { SAVING_LABEL } else { primary_label };
         let is_new = self.is_new();
         let has_group = self.has_runtime_group();
         let is_rename = matches!(self.kind, FormKind::Rename { .. });
@@ -1169,7 +1184,7 @@ impl WorkspaceForm {
             .test_support()
             .aria_label(title.clone())
             .key_context(FORM_KEY_CONTEXT)
-            .on_action(cx.listener(|page, _: &CloseForm, _, cx| page.close_form(cx)))
+            .on_action(cx.listener(|page, _: &CloseForm, _, cx| page.cancel_form(cx)))
             .w_full()
             .gap_3()
             .p_4()
@@ -1199,8 +1214,9 @@ impl WorkspaceForm {
                                         .label(CANCEL_LABEL)
                                         .outline()
                                         .small()
+                                        .disabled(saving)
                                         .on_click(
-                                            cx.listener(|page, _, _, cx| page.close_form(cx)),
+                                            cx.listener(|page, _, _, cx| page.cancel_form(cx)),
                                         ),
                                 )
                                 .children(check_button)
@@ -1213,7 +1229,7 @@ impl WorkspaceForm {
                                         // Install's question next, which no
                                         // operation under way would let run:
                                         // the line under the buttons says so.
-                                        .disabled(checks && running)
+                                        .disabled((checks && running) || saving)
                                         .on_click(cx.listener(|page, _, window, cx| {
                                             page.submit_form(window, cx)
                                         })),
@@ -1433,6 +1449,10 @@ impl WorkspacesPage {
         let Some(form) = self.form.as_mut() else {
             return;
         };
+        if form.saving {
+            tracing::debug!("not sending the change again: the first is being saved");
+            return;
+        }
         if running && form.has_runtime_group() && form.ssh {
             tracing::debug!("not creating or adding: another operation runs");
             return;
@@ -1461,9 +1481,22 @@ impl WorkspacesPage {
             self.reveal(drawn, REFUSAL_ROOM, cx);
         }
         if let Some(event) = event {
+            if let Some(form) = self.form.as_mut() {
+                form.saving = true;
+            }
             cx.emit(event);
         }
         cx.notify();
+    }
+
+    /// The form's Cancel and Escape: closes the form unless its change
+    /// waits for the root's answer.
+    pub fn cancel_form(&mut self, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_some_and(WorkspaceForm::is_saving) {
+            tracing::debug!("not closing the form: its change is being saved");
+            return;
+        }
+        self.close_form(cx);
     }
 
     /// The New form's `Check the machine`: the runtime's fields are checked
@@ -1472,7 +1505,11 @@ impl WorkspacesPage {
     /// left from a Create), and nothing is asked. Else the page says
     /// [`PageEvent::Check`], and the list shows what the root says of it.
     pub(super) fn check_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.form.as_mut().filter(|form| form.has_runtime_group()) else {
+        let Some(form) = self
+            .form
+            .as_mut()
+            .filter(|form| form.has_runtime_group() && !form.saving)
+        else {
             return;
         };
         match form.check_target(cx) {

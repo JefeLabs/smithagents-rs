@@ -11,6 +11,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::SecretOrigin;
 use smithagents_plugin_host::Secret;
 
@@ -172,6 +173,23 @@ pub trait AgentEnvSource: Send + Sync {
                 .map(|(name, value)| (name.to_owned(), value.clone()))
                 .collect(),
         ))
+    }
+
+    /// [`agent_env_except`](Self::agent_env_except) for an agent of
+    /// `program`. A source that keeps something per program (a sign-in
+    /// folder) overrides it; the default ignores `program`.
+    ///
+    /// # Errors
+    ///
+    /// The sentence that says why the environment could not be put together,
+    /// as [`agent_env`](Self::agent_env) gives it.
+    async fn agent_env_for(
+        &self,
+        program: AgentProgram,
+        skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<AgentEnv, String> {
+        let _ = program;
+        self.agent_env_except(skip).await
     }
 }
 

@@ -163,6 +163,8 @@ pub const SHOW_ANOTHER_FIRST: &str =
     "Show another runtime of this Workspace first, or open another Workspace.";
 /// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";
+/// The form's primary button while its change waits to be saved.
+pub const SAVING_LABEL: &str = "Saving…";
 /// The Edit form's field of the runtime's own name, which may be blank.
 pub const RUNTIME_NAME_LABEL: &str = "Runtime name";
 /// The question's button that removes the Workspace from the list.

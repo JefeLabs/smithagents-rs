@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, FixedOffset, Utc};
 use common::intents::{intent, model_with};
 use smithagents_app::limits_vm::*;
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
 use smithagents_core::limits::{
@@ -114,6 +115,7 @@ fn texts(lines: Vec<NowLine>) -> Vec<String> {
 /// The design's other holds, with its numbers.
 fn plan_hold(resets_at: Option<&str>, until: &str) -> Hold {
     Hold::Plan {
+        program: AgentProgram::ClaudeCode,
         window: "five_hour".to_owned(),
         resets_at: resets_at.map(t),
         until: t(until),
@@ -427,6 +429,7 @@ fn a_time_across_a_clock_change_reads_its_own_hour() {
     );
     let model = connected_with(
         Some(holding(vec![Hold::Plan {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".to_owned(),
             resets_at: None,
             until: t("2026-03-09T04:00:00Z"),
@@ -504,6 +507,7 @@ fn the_now_block_of_the_designs_example() {
     // One line per window, in the status's order.
     let mut two = example();
     two.plan.push(PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "seven_day_opus".to_owned(),
         status: PlanStatus::Allowed,
         utilization: Some(0.4),
@@ -595,6 +599,7 @@ fn what_is_not_known_is_said_or_left_out() {
 
     // A window says only what it knows, and always when it was read.
     let window = |status, utilization, resets_at: Option<&str>, ago| PlanWindow {
+        program: AgentProgram::ClaudeCode,
         window: "seven_day".to_owned(),
         status,
         utilization,

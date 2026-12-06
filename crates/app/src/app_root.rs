@@ -87,6 +87,7 @@
 
 mod runs;
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -274,6 +275,15 @@ pub struct AppRoot {
     runs: runs::Runs,
     /// Pending async confirmed save of `app-workspaces.json`, when `persistence` is active.
     list_save_task: Option<gpui_kit::Task<()>>,
+    /// Changes of the list the page asked for while a save of it was in
+    /// flight, in order: each is handled again when that save completes.
+    held_events: VecDeque<PageEvent>,
+    /// A Workspace was opened while a save of the list was in flight: the
+    /// one open then is made `last_opened`, and saved, once that save
+    /// completes.
+    last_opened_waits: bool,
+    /// The removal whose save is in flight, to drop its repeat.
+    saving_removal: Option<PageEvent>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -451,6 +461,9 @@ impl AppRoot {
             runner_shutdown: None,
             runs: runs::Runs::default(),
             list_save_task: None,
+            held_events: VecDeque::new(),
+            last_opened_waits: false,
+            saving_removal: None,
             _subscriptions: subscriptions,
         }
     }
@@ -609,7 +622,9 @@ impl AppRoot {
     pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
-        self.page.update(cx, |page, cx| page.close_form(cx));
+        // A form whose change waits for its answer stays: the answer is for
+        // it, and the page shows it still saving when it is shown again.
+        self.page.update(cx, |page, cx| page.cancel_form(cx));
         // A daemon's log is kept only while the page shows it.
         self.log_hidden(cx);
         self.page_occlusion = None;
@@ -646,7 +661,12 @@ impl AppRoot {
     /// of a runtime's daemon and shows it ([`AppRoot::show_daemon_log`]),
     /// the page saying why when it is refused; `StepsLog` does so for the
     /// runtime the steps shown are of.
-    fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_page_event(
+        &mut self,
+        event: &PageEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             PageEvent::Open(id) => {
                 let before = self.open_id.clone();
@@ -893,6 +913,8 @@ impl AppRoot {
         }
         self.open_workspace(&id, window, cx);
         self.focus_before_page = None;
+        // The Create's own answer closes its form, saving or not.
+        self.page.update(cx, |page, cx| page.close_form(cx));
         self.hide_page(window, cx);
         Ok(id)
     }
@@ -1500,6 +1522,90 @@ impl AppRoot {
         meta.update(cx, |meta, cx| meta.set_workspace(open, &shown, cx));
     }
 
+    /// What the page said: held while a save of the list is in flight when
+    /// it changes the list ([`AppRoot::holds_for_save`]), else handled
+    /// ([`AppRoot::handle_page_event`]); a removal that started a save is
+    /// remembered while that save is in flight, to drop its repeat.
+    fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.holds_for_save(event) {
+            return;
+        }
+        self.handle_page_event(event, window, cx);
+        if is_removal(event) {
+            self.saving_removal = self.list_save_task.is_some().then(|| event.clone());
+        }
+    }
+
+    /// Holds a change of the list while a save of it is in flight: one save
+    /// is in flight at a time, so a save's bytes never carry a change that
+    /// another save is still to write, and a failed save puts back exactly
+    /// the list it began with. True when `event` is held.
+    fn holds_for_save(&mut self, event: &PageEvent) -> bool {
+        let changes_the_list = matches!(
+            event,
+            PageEvent::Create { .. }
+                | PageEvent::Rename { .. }
+                | PageEvent::EditRuntime { .. }
+                | PageEvent::AddRuntime { .. }
+                | PageEvent::Remove(_)
+                | PageEvent::RemoveRuntime { .. }
+        );
+        if changes_the_list && self.list_save_task.is_some() {
+            // The same removal again, while the first is held or in flight,
+            // is dropped: it would only say the entry is not listed.
+            let repeat = is_removal(event)
+                && (self.saving_removal.as_ref() == Some(event)
+                    || self.held_events.contains(event));
+            if repeat {
+                tracing::debug!("a removal that is already waiting is not held again");
+            } else {
+                self.held_events.push_back(event.clone());
+            }
+            return true;
+        }
+        false
+    }
+
+    /// What follows a save of the list that completed, whether it was
+    /// written or not (the list is then as the file is): a Workspace opened
+    /// meanwhile is made `last_opened` and saved, then the changes held
+    /// meanwhile are handled in order, each from the list as it is, until
+    /// one starts a save of its own.
+    fn after_list_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.saving_removal = None;
+        // The Workspace open now, not the one opened first: a Create's
+        // completion may have opened another since.
+        if std::mem::take(&mut self.last_opened_waits) {
+            let open = self.open_id.clone();
+            if let Some(text) = self.save_last_opened(&open) {
+                say_lasting(&self.shell, text, cx);
+            }
+        }
+        while self.list_save_task.is_none() {
+            let Some(event) = self.held_events.pop_front() else {
+                break;
+            };
+            self.on_page_event(&event, window, cx);
+        }
+    }
+
+    /// Makes `id` the Workspace opened at launch and saves the list (not
+    /// waited for), as the switch to it does; the sentence to say when the
+    /// list cannot be saved.
+    fn save_last_opened(&mut self, id: &WorkspaceId) -> Option<String> {
+        self.list.set_last_opened(id);
+        if let Some(worker) = &self.persistence {
+            save_for_switch_async(
+                &self.store,
+                &self.list,
+                self.unsaved_notice.as_deref(),
+                worker,
+            )
+        } else {
+            save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref())
+        }
+    }
+
     fn save_change_async(
         &mut self,
         worker: Arc<PersistenceWorker>,
@@ -1540,7 +1646,7 @@ impl AppRoot {
         let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
         let task = cx.spawn_in(window, async move |root, cx| {
             let res = fut.await;
-            let _ = root.update(cx, |root, cx| {
+            let _ = root.update_in(cx, |root, window, cx| {
                 root.list_save_task = None;
                 match res {
                     Ok(()) => {
@@ -1566,6 +1672,7 @@ impl AppRoot {
                         });
                     }
                 }
+                root.after_list_save(window, cx);
             });
         });
         self.list_save_task = Some(task);
@@ -1609,6 +1716,8 @@ impl AppRoot {
                     Ok(()) => {
                         root.open_workspace(&id, window, cx);
                         root.focus_before_page = None;
+                        // The Create's own answer closes its form.
+                        root.page.update(cx, |page, cx| page.close_form(cx));
                         root.hide_page(window, cx);
                         if ask_ssh {
                             root.ask_install(&id, window, cx);
@@ -1626,6 +1735,7 @@ impl AppRoot {
                             .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
                     }
                 }
+                root.after_list_save(window, cx);
             });
         });
         self.list_save_task = Some(task);
@@ -1753,6 +1863,7 @@ impl AppRoot {
                             .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
                     }
                 }
+                root.after_list_save(window, cx);
             });
         });
         self.list_save_task = Some(task);
@@ -1836,16 +1947,13 @@ impl AppRoot {
             return;
         };
         tracing::info!(workspace = %id, runtime = %runtime.id, "opening the Workspace");
-        self.list.set_last_opened(id);
-        let status = if let Some(worker) = &self.persistence {
-            save_for_switch_async(
-                &self.store,
-                &self.list,
-                self.unsaved_notice.as_deref(),
-                worker,
-            )
+        // While a save of the list is in flight, the list holds a change the
+        // file does not: `last_opened` is set and saved after that save.
+        let status = if self.list_save_task.is_some() {
+            self.last_opened_waits = true;
+            None
         } else {
-            save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref())
+            self.save_last_opened(id)
         };
 
         self.replace_shell(
@@ -2001,6 +2109,14 @@ impl AppRoot {
         self.runs_end_with_the_window();
         self.runner.take()
     }
+}
+
+/// Whether `event` removes a Workspace or a runtime.
+fn is_removal(event: &PageEvent) -> bool {
+    matches!(
+        event,
+        PageEvent::Remove(_) | PageEvent::RemoveRuntime { .. }
+    )
 }
 
 /// A runtime an Add put in the list, before the list is saved

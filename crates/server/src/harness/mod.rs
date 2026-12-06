@@ -66,6 +66,26 @@ pub enum HarnessEvent {
     Usage(TurnUsage),
     /// What the CLI said about one of the plan's windows.
     RateLimit(RateLimitReading),
+    /// The program refused the run's sign-in: the category only, never the
+    /// program's own sentence, so the event has no text to log or mask.
+    Refusal(Refusal),
+}
+
+/// What kind of sign-in refusal a program's output showed. A run's output can
+/// show one in two lines (the turn's message and its result); each reads as
+/// the same category or as another, and a later reading tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The program's own `authentication_failed`: a key or token it refused.
+    AuthenticationFailed,
+    /// The account is on hold (`account_on_hold`).
+    AccountOnHold,
+    /// The account's organization does not allow it (`oauth_org_not_allowed`).
+    OrganizationNotAllowed,
+    /// A result with HTTP status 401 and no category of its own.
+    Unauthorized,
+    /// The program has no sign-in at all (`api_error` of `no_credential`).
+    NotSignedIn,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +102,11 @@ pub enum HarnessError {
     Timeout,
     #[error("harness run failed: {0}")]
     Failed(String),
+    /// The program refused its sign-in: a result that is an error with HTTP
+    /// status 401, or with no sign-in at all. The text is the program's own,
+    /// kept as [`HarnessError::Failed`] keeps it.
+    #[error("harness run failed: {0}")]
+    Refused(String),
     #[error("invalid harness output: {0}")]
     InvalidOutput(String),
     /// The program refused `option`, an option of its command line, as

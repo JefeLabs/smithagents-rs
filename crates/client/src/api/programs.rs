@@ -1,5 +1,6 @@
 //! Agent program endpoints.
 
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
 
 use super::Client;
@@ -19,6 +20,23 @@ impl Client {
         self.fetch_mutation(
             self.http
                 .post(self.url("/v1/programs/check"))
+                .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    /// Ends `program`'s hold on the daemon and starts its probe, then
+    /// answers the status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when the daemon cannot be reached or refuses:
+    /// `unknown_program` for a program it does not know. A hold Try again
+    /// does not lift is no error: the status comes back with it unchanged.
+    pub async fn try_again(&self, program: AgentProgram) -> Result<ProgramsStatus, ClientError> {
+        self.fetch_mutation(
+            self.http
+                .post(self.url(&format!("/v1/programs/{}/try-again", program.adapter())))
                 .json(&serde_json::json!({})),
         )
         .await
