@@ -148,3 +148,42 @@ pub fn assert_all_standard(host: &Scripted) {
 pub fn cursor_json(page: &SyncPage) -> Value {
     serde_json::from_str(page.next_cursor.as_deref().expect("a cursor")).unwrap()
 }
+
+/// The value of the header `name` of `req`.
+pub fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// A write: the plugin's three headers, `Content-Type: application/json`,
+/// the `token` named by key, nothing else.
+pub fn assert_write(req: &HttpRequest) {
+    assert_eq!(header(req, "Accept"), Some("application/vnd.github+json"));
+    assert_eq!(header(req, "X-GitHub-Api-Version"), Some("2022-11-28"));
+    assert_eq!(header(req, "User-Agent"), Some("smithagents"));
+    assert_eq!(header(req, "Content-Type"), Some("application/json"));
+    assert_eq!(req.headers.len(), 4, "{:?}", req.headers);
+    assert_eq!(
+        req.auth,
+        Some(Auth::Bearer {
+            secret: "token".into()
+        })
+    );
+}
+
+/// The JSON body of a write.
+pub fn body_of(req: &HttpRequest) -> Value {
+    let bytes = req
+        .body
+        .as_deref()
+        .unwrap_or_else(|| panic!("a write has a body"));
+    serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("the body is not JSON: {e}"))
+}
+
+pub fn refused(message: &str) -> PluginError {
+    PluginError::Refused {
+        message: message.into(),
+    }
+}

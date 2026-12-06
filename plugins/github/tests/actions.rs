@@ -10,8 +10,8 @@ use common::*;
 use serde_json::{json, Value};
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, Auth, Effect, HttpMethod, HttpRequest, HttpResponse,
-    Item, Manifest, Plugin, PluginError, Scope,
+    ActionOutcome, ActionPlan, ActionRequest, Effect, HttpMethod, HttpResponse, Item, Manifest,
+    Plugin, PluginError, Scope,
 };
 
 const ISSUE_7: &str = "https://api.github.com/repos/octo-org/widgets/issues/7";
@@ -63,30 +63,6 @@ fn set_state_of(n: u64, state: &str) -> ActionRequest {
     )
 }
 
-/// The value of the header `name` of `req`.
-fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
-    req.headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
-/// A write: the plugin's three headers, `Content-Type: application/json`,
-/// the `token` named by key, nothing else.
-fn assert_write(req: &HttpRequest) {
-    assert_eq!(header(req, "Accept"), Some("application/vnd.github+json"));
-    assert_eq!(header(req, "X-GitHub-Api-Version"), Some("2022-11-28"));
-    assert_eq!(header(req, "User-Agent"), Some("smithagents"));
-    assert_eq!(header(req, "Content-Type"), Some("application/json"));
-    assert_eq!(req.headers.len(), 4, "{:?}", req.headers);
-    assert_eq!(
-        req.auth,
-        Some(Auth::Bearer {
-            secret: "token".into()
-        })
-    );
-}
-
 /// The plan, checked against the contract, every request on GitHub's API.
 fn plan(host: &Scripted, req: ActionRequest) -> Result<ActionPlan, PluginError> {
     let plan = GitHub.plan_action(host, req)?;
@@ -100,16 +76,6 @@ fn plan(host: &Scripted, req: ActionRequest) -> Result<ActionPlan, PluginError> 
         );
     }
     Ok(plan)
-}
-
-fn body_of(req: &HttpRequest) -> Value {
-    serde_json::from_slice(req.body.as_deref().unwrap()).unwrap()
-}
-
-fn refused(message: &str) -> PluginError {
-    PluginError::Refused {
-        message: message.into(),
-    }
 }
 
 #[test]
