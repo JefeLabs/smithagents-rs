@@ -32,19 +32,12 @@ fn a_refused_pass_is_logged_by_class() {
 
 #[test]
 fn a_held_pass_is_logged_by_class() {
-    // The sentence holds the hold's time and the program's name.
     let sentence = crate::program_hold::hold_sentence(
         AgentProgram::ClaudeCode,
         smithagents_core::program::HoldReason::Failing,
     );
     let held = PassFailure::Held(sentence.clone());
     assert_eq!(held.logged(), "the program is held");
-    for word in sentence.split_whitespace() {
-        assert!(
-            !held.logged().contains(word) || "the program is held".contains(word),
-            "{word} is in the logged class"
-        );
-    }
     // The person's message is the sentence.
     assert_eq!(
         held.user_message(1, AgentProgram::ClaudeCode),

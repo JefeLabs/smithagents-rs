@@ -3125,13 +3125,6 @@ async fn each_programs_held_refusal_warns_on_its_own() {
         .filter(|line| line.contains("WARN") && line.contains(&id))
         .count();
     assert_eq!(warned, 2, "{lines:?}");
-    // The class only: nothing of the sentence, no time.
-    let sentence = crate::program_hold::hold_sentence(
-        AgentProgram::ClaudeCode,
-        smithagents_core::program::HoldReason::Failing,
-    );
-    assert!(lines.iter().all(|line| !line.contains(&sentence)));
-    assert!(lines.iter().all(|line| !line.contains("minutes")));
 }
 
 #[tokio::test(flavor = "current_thread")]

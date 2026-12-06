@@ -67,16 +67,21 @@ impl IntentService {
     }
 
     /// Which of `queued` may start now, as both the scheduler and Send decide
-    /// it: `next_startable` with the held folders (no limits); with every
-    /// limit off (or no monitor) that is all, and `waiting` is 0: the gate is
-    /// not asked, so nothing in the limits can fail or hold a start. Else,
-    /// when the gate has no hold on every intent, `next_startable` with the
-    /// held folders, the gate's repositories and the intents of the programs
-    /// the gate names (a plan hold: they take no slot), of which only the first
-    /// while starts are spaced (so Send and the scheduler start the same,
-    /// oldest intent); with a hold on every intent, none. `waiting` counts
-    /// the ids of the first list that are not in the second. A gate that
-    /// cannot read the store is the store's error, and nothing starts.
+    /// it: first the program holds (`queue::apply_program_holds`: a held
+    /// program's intents wait and take no slot, a probing program lets its
+    /// oldest ready intent through), asked of no limit, so they hold with
+    /// every limit off and with no monitor; `program_waiting` counts the
+    /// intents a timed hold keeps waiting. Then `next_startable` with the
+    /// held folders (no limits); with every limit off (or no monitor) that is
+    /// all, and `waiting` is 0: the gate is not asked, so nothing in the
+    /// limits can fail or hold a start. Else, when the gate has no hold on
+    /// every intent, `next_startable` with the held folders, the gate's
+    /// repositories and the intents of the programs the gate names (a plan
+    /// hold: they take no slot), of which only the first while starts are
+    /// spaced (so Send and the scheduler start the same, oldest intent); with
+    /// a hold on every intent, none. `waiting` counts the ids of the first
+    /// list that are not in the second. A gate that cannot read the store is
+    /// the store's error, and nothing starts.
     pub(crate) async fn startable(
         &self,
         queued: &[Intent],
@@ -90,11 +95,24 @@ impl IntentService {
             ..
         } = self.agent_defaults().await?;
         let mut held = self.held_folders().await?;
-        let free = queue::next_startable(queued, resolved, running, limit, &held);
+        let programs = self
+            .inner
+            .agents
+            .programs()
+            .map(|programs| programs.held_programs())
+            .unwrap_or_default();
+        let (open, program_waiting) = queue::apply_program_holds(
+            queued,
+            default_program,
+            &programs,
+            ready_to_start(resolved, &held),
+        );
+        let free = queue::next_startable(&open, resolved, running, limit, &held);
         let Some(monitor) = self.inner.agents.limits().filter(|_| !limits.is_off()) else {
             return Ok(Startable {
                 now: free,
                 waiting: 0,
+                program_waiting,
             });
         };
         let gate = monitor.gate().await?;
@@ -104,22 +122,18 @@ impl IntentService {
             held.extend(gate.repos);
             // The same for a program a plan hold keeps waiting: its intents
             // (under the intent's own program, else the default) take no slot.
-            let open: Vec<Intent>;
-            let queued = if gate.programs.is_empty() {
-                queued
-            } else {
-                open = queued
-                    .iter()
-                    .filter(|i| {
-                        !gate
-                            .programs
-                            .contains(&i.program.unwrap_or(default_program))
-                    })
-                    .cloned()
-                    .collect();
-                &open
-            };
-            queue::next_startable(queued, resolved, running, limit, &held)
+            let (mut open, _) = queue::apply_program_holds(
+                queued,
+                default_program,
+                &programs,
+                ready_to_start(resolved, &held),
+            );
+            open.retain(|i| {
+                !gate
+                    .programs
+                    .contains(&i.program.unwrap_or(default_program))
+            });
+            queue::next_startable(&open, resolved, running, limit, &held)
         } else {
             Vec::new()
         };
@@ -129,7 +143,11 @@ impl IntentService {
             now.truncate(1);
         }
         let waiting = free.iter().filter(|id| !now.contains(id)).count();
-        Ok(Startable { now, waiting })
+        Ok(Startable {
+            now,
+            waiting,
+            program_waiting,
+        })
     }
 
     /// Plain repositories the queue may not start an intent on now. Their
@@ -200,6 +218,9 @@ impl IntentService {
     /// agent's turn took the plain folder after the decision to start, so the
     /// folder is held. The agent is closed, and the intent waits `Queued`
     /// with no start error for the scheduler, which that turn's end wakes.
+    /// So it does when the intent's program was held after the decision to
+    /// start (or its probe is claimed by another start): nothing is made, and
+    /// the hold's end wakes the scheduler.
     ///
     /// An open agent already attached to the intent (left by a start that
     /// stopped between creating it and saving `Sent`, or by a failed start
@@ -224,8 +245,17 @@ impl IntentService {
         }
         let agent_id = match self.launch_agent(&intent).await {
             Ok(id) => id,
-            Err(IntentError::Service(ServiceError::FolderBusy)) => {
-                tracing::debug!(intent_id = %intent.id, "another agent's turn took the folder; the intent waits");
+            Err(
+                waits @ (IntentError::Service(ServiceError::FolderBusy)
+                | IntentError::ProgramHeld(_)),
+            ) => {
+                // By cause and class: a hold's sentence holds the program's
+                // words, and the intent starts when the cause ends.
+                let cause = match waits {
+                    IntentError::ProgramHeld(_) => PROGRAM_HELD_CLASS,
+                    _ => "another agent's turn took the folder",
+                };
+                tracing::debug!(intent_id = %intent.id, "{cause}; the intent waits");
                 if intent.state == IntentState::Complete {
                     self.save_queued(&mut intent, Utc::now()).await?;
                     self.kick_scheduler();
@@ -305,17 +335,13 @@ impl IntentService {
         }
         // The intent's program, else the runtime's default one. Asked before
         // the environment resolves and before git runs, so a program that
-        // cannot run makes nothing. With no program status connected nothing
-        // is refused.
+        // cannot run, or is held, makes nothing. With no program status
+        // connected nothing is refused.
         let program = match intent.program {
             Some(program) => program,
             None => self.inner.store.agent_defaults().await?.program,
         };
-        if let Some(programs) = self.inner.agents.programs() {
-            if let Err(unusable) = programs.runnable(program).await {
-                return Err(IntentError::ProgramUnavailable(unusable.for_start()));
-            }
-        }
+        let mut claim = self.admit_start(program).await?;
         let env = self.inner.agents.agent_env(program).await?;
         let base = if in_place {
             None
@@ -364,6 +390,11 @@ impl IntentService {
             }
             Err(e) => return Err(e.into()),
         };
+        // A probe's claim is bound to the agent it made, so another run's end
+        // that counts nothing never frees it.
+        if let Some(claim) = claim.as_mut() {
+            claim.bind(agent.id);
+        }
         if let Err(e) = agents
             .send_message_with(agent.id, brief.first_message, env)
             .await
@@ -371,7 +402,37 @@ impl IntentService {
             self.discard_agent(agent.id).await;
             return Err(e.into());
         }
+        // The first message is accepted: the claim stays until the agent's
+        // run ends. Any earlier return drops it.
+        if let Some(claim) = claim {
+            claim.commit();
+        }
         Ok(agent.id)
+    }
+
+    /// What starting an intent of `program` asks of the program: the first
+    /// half's check that it can run, then its hold. `None`: no program
+    /// status is connected, or the program is not probing; a probing
+    /// program lets one start through, and its claim is returned, to be kept
+    /// until the first message is accepted. A held program is
+    /// `ProgramHeld` with the hold's sentence; a probe's start already in
+    /// flight is `ProgramHeld` too, by class (it carries no sentence, and the
+    /// start leaves the intent queued as a held program does).
+    async fn admit_start(&self, program: AgentProgram) -> Result<Option<ProbeClaim>, IntentError> {
+        let Some(programs) = self.inner.agents.programs() else {
+            return Ok(None);
+        };
+        if let Err(unusable) = programs.runnable(program).await {
+            return Err(IntentError::ProgramUnavailable(unusable.for_start()));
+        }
+        match programs.admit(program, Use::Start) {
+            Ok(Admit::Free) => Ok(None),
+            Ok(Admit::Probe(claim)) => Ok(Some(claim)),
+            Err(NotAdmitted::Held { sentence, .. }) => Err(IntentError::ProgramHeld(sentence)),
+            Err(NotAdmitted::ProbeBusy) => {
+                Err(IntentError::ProgramHeld(PROGRAM_HELD_CLASS.to_owned()))
+            }
+        }
     }
 
     /// The intent's base branch, once it is known to be a valid branch name
@@ -565,6 +626,15 @@ pub(super) fn agent_start_error(e: &IntentError) -> String {
 /// Whether `message` is the start error `intent` has recorded already.
 pub(super) fn repeats_start_error(intent: &Intent, message: &str) -> bool {
     intent.last_start_error.as_deref() == Some(message)
+}
+
+/// What `next_startable` accepts of an intent besides the program holds: its
+/// accepted dependencies are resolved and its folder is not held.
+fn ready_to_start<'a>(
+    resolved: &'a HashSet<IntentId>,
+    held: &'a HashSet<RepoId>,
+) -> impl Fn(&Intent) -> bool + 'a {
+    move |i| queue::dependencies_resolved(i, resolved) && !held.contains(&i.repo_id)
 }
 
 /// `InvalidState` for an intent outside `expected_phase`: names the phase

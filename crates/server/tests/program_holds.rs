@@ -21,7 +21,7 @@ use futures::stream::BoxStream;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, IntentId};
-use smithagents_core::intent::{CreateIntentRequest, Phase, SeedInput};
+use smithagents_core::intent::{AnswerInput, CreateIntentRequest, Phase, SeedInput};
 use smithagents_core::limits::{PlanStatus, RateLimitReading};
 use smithagents_core::program::{
     HoldReason, ProgramHold, ProgramState, ProgramStatus, ProgramsStatus,
@@ -479,6 +479,14 @@ async fn admit_follows_the_holds_rules() {
         fx.service.admit(CODEX, Use::Start),
         Err(NotAdmitted::ProbeBusy)
     ));
+    // A probe's claim stops a second start only: a person's message and a
+    // polish pass are still let through (each is a probe too).
+    for use_ in [Use::Message, Use::Polish] {
+        assert!(
+            matches!(fx.service.admit(CODEX, use_), Ok(Admit::Free)),
+            "{use_:?} while a probe's claim is in flight"
+        );
+    }
     assert_eq!(
         fx.service.held_programs().blocked,
         [CODEX].into_iter().collect()
@@ -1623,6 +1631,60 @@ async fn a_polish_pass_under_a_held_program_does_not_start() {
     r.wait_pass_ended(id).await;
     assert_eq!(r.phase_of(id).await, Phase::Questions);
     assert_eq!(r.fake.structured_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pass_2_under_a_held_program_does_not_start() {
+    let r = runs(vec![]).await;
+    r.fake.script_structured(vec![Ok(serde_json::json!({
+        "title": "Faster builds",
+        "kind": "enhancement",
+        "current_behavior": "Builds take ten minutes.",
+        "questions": [{
+            "text": "Which builds?",
+            "options": [{"label": "All"}, {"label": "Some"}]
+        }],
+    }))]);
+    let request = CreateIntentRequest {
+        kind: None,
+        repo_id: Some(r.repo.id),
+        seed: SeedInput::Text("make it faster".into()),
+    };
+    let made = r.intents.create(request).await;
+    let id = made.unwrap_or_else(|e| panic!("makes an intent: {e}")).id;
+    r.wait_pass_ended(id).await;
+    assert_eq!(r.phase_of(id).await, Phase::Questions);
+
+    // The program is held when the last answer starts pass 2.
+    r.hold_failing().await;
+    let asked = r.intents.get(id).await;
+    let asked = asked.unwrap_or_else(|e| panic!("reads the intent: {e}"));
+    let question = asked.content.questions[0].id;
+    let answered = r.intents.answer(id, question, AnswerInput::Skip).await;
+    answered.unwrap_or_else(|e| panic!("answers the question: {e}"));
+    r.wait_pass_ended(id).await;
+
+    let message = format!("polish pass 2 could not start: {}", held_sentence());
+    assert_eq!(r.phase_of(id).await, Phase::Failed { pass: 2, message });
+    assert_eq!(
+        r.fake.structured_calls().len(),
+        1,
+        "pass 2 was asked of the program"
+    );
+
+    // Retried once the hold is lifted.
+    r.lift().await;
+    r.fake.script_structured(vec![Ok(serde_json::json!({
+        "preconditions": [],
+        "acceptance_criteria": [],
+        "stories": [],
+        "depends_on": [],
+    }))]);
+    let retried = r.intents.retry_polish(id).await;
+    retried.unwrap_or_else(|e| panic!("retries the pass: {e}"));
+    r.wait_pass_ended(id).await;
+    assert_eq!(r.phase_of(id).await, Phase::Review);
+    assert_eq!(r.fake.structured_calls().len(), 2);
 }
 
 impl Runs {

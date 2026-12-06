@@ -76,7 +76,7 @@ fn a_feedback_error_that_wraps_an_intent_error_is_logged_as_that_error_is() {
 #[test]
 fn every_intent_error_maps_to_a_fixed_status_and_code() {
     use StatusCode as S;
-    let cases = [
+    let mut cases = vec![
         (IntentError::NotFound, S::NOT_FOUND, "intent_not_found"),
         (IntentError::RepoNotFound, S::NOT_FOUND, "repo_not_found"),
         (IntentError::AgentNotFound, S::NOT_FOUND, "agent_not_found"),
@@ -136,16 +136,6 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
             S::CONFLICT,
             "needs_source_control",
         ),
-        (
-            IntentError::ProgramUnavailable("sentence".into()),
-            S::CONFLICT,
-            "program_unavailable",
-        ),
-        (
-            IntentError::ProgramHeld(hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing)),
-            S::CONFLICT,
-            "program_held",
-        ),
         // A wrapped agent-service error keeps that error's own mapping.
         (
             IntentError::Service(ServiceError::TurnInProgress),
@@ -169,6 +159,7 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
         ),
         (IntentError::Panicked, S::INTERNAL_SERVER_ERROR, "internal"),
     ];
+    cases.extend(program_refusal_cases());
     let covered: std::collections::BTreeSet<&str> =
         cases.iter().map(|(e, ..)| variant(e)).collect();
     assert_eq!(covered, VARIANTS.into_iter().collect());
@@ -179,6 +170,21 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
         assert_eq!((api.status, api.code.as_ref()), (status, code), "{message}");
         assert_eq!(api.message, message);
     }
+}
+
+/// The cases of the two refusals for a program, apart from the long list
+/// above, which they would make longer than a function may be.
+fn program_refusal_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
+    use StatusCode as S;
+    let held = hold_sentence(AgentProgram::ClaudeCode, HoldReason::Failing);
+    vec![
+        (
+            IntentError::ProgramUnavailable("sentence".into()),
+            S::CONFLICT,
+            "program_unavailable",
+        ),
+        (IntentError::ProgramHeld(held), S::CONFLICT, "program_held"),
+    ]
 }
 
 /// Exhaustive on purpose, as [`variant`] is.

@@ -101,7 +101,7 @@ use crate::polish::{
     would_create_cycle, Candidate, DepContext, PolishError, SeedError, MAX_SEED_BYTES,
 };
 use crate::program_hold::RunEnd;
-use crate::programs::Use;
+use crate::programs::{Admit, NotAdmitted, ProbeClaim, Use};
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
 use crate::service::{
@@ -262,6 +262,9 @@ pub(crate) struct Startable {
     /// Of the intents that would start now if no limit were set, how many
     /// may not.
     pub waiting: usize,
+    /// How many queued intents a timed program hold keeps waiting (the
+    /// daemon does not exit idle while any do).
+    pub program_waiting: usize,
 }
 
 #[derive(Clone)]
