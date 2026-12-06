@@ -37,7 +37,8 @@ impl AgentService {
                 return Err(e);
             }
         };
-        self.start_turn(id, text, env, reservation).await
+        self.start_turn(id, agent.program, text, env, reservation)
+            .await
     }
 
     /// `send_message` with an environment resolved already: an intent's
@@ -49,8 +50,9 @@ impl AgentService {
         text: String,
         env: AgentEnv,
     ) -> Result<ChatMessage, ServiceError> {
-        let (_, reservation) = self.reserve_turn(id).await?;
-        self.start_turn(id, text, env, reservation).await
+        let (agent, reservation) = self.reserve_turn(id).await?;
+        self.start_turn(id, agent.program, text, env, reservation)
+            .await
     }
 
     /// Claims open agent `id` for a turn, and the folder too for an agent
@@ -73,6 +75,7 @@ impl AgentService {
     pub(super) async fn start_turn(
         &self,
         id: AgentId,
+        program: AgentProgram,
         text: String,
         env: AgentEnv,
         reservation: Reservation,
@@ -82,9 +85,10 @@ impl AgentService {
         // cannot leave a recorded message without a turn. The task sets `Working`.
         let svc = self.clone();
         let message_id = message.id;
-        self.inner
-            .tasks
-            .spawn(async move { svc.run_turn(id, message_id, text, env, reservation).await });
+        self.inner.tasks.spawn(async move {
+            svc.run_turn(id, program, message_id, text, env, reservation)
+                .await
+        });
         Ok(message)
     }
 
@@ -194,26 +198,41 @@ impl AgentService {
     pub(super) async fn run_turn(
         self,
         id: AgentId,
+        program: AgentProgram,
         message_id: MessageId,
         prompt: String,
         env: AgentEnv,
         reservation: Reservation,
     ) {
         let masker = Arc::new(Masker::new(&env));
-        let end = match AssertUnwindSafe(self.drive_turn(id, message_id, prompt, env, &masker))
-            .catch_unwind()
-            .await
-        {
-            Ok(Ok(end)) => end,
+        let mut watch = RunWatch::default();
+        let outcome =
+            AssertUnwindSafe(self.drive_turn(id, message_id, prompt, env, &masker, &mut watch))
+                .catch_unwind()
+                .await;
+        // What the run's end says is read before anything below can wake the
+        // scheduler, and a store error or a panic counts nothing.
+        let (end, run_end) = match outcome {
+            Ok(Ok(end)) => {
+                let run_end = self.run_end_of(&end, &watch);
+                (end, run_end)
+            }
             Ok(Err(e)) => {
-                self.abort_turn(id, &e.to_string(), &e.logged(), &masker)
-                    .await
+                let end = self
+                    .abort_turn(id, &e.to_string(), &e.logged(), &masker)
+                    .await;
+                (end, RunEnd::NotCounted)
             }
             Err(panic) => {
                 let cause = crate::lifecycle::panic_message(&*panic);
-                self.abort_turn(id, &cause, &cause, &masker).await
+                let end = self.abort_turn(id, &cause, &cause, &masker).await;
+                (end, RunEnd::NotCounted)
             }
         };
+        // Before the agent is released: the release wakes the scheduler,
+        // which must not start another intent into a program that this end
+        // just held.
+        self.record_run_end(program, run_end, id).await;
         let state = match end {
             TurnEnd::Done => AgentState::Done,
             TurnEnd::Dead => AgentState::Dead,
@@ -230,6 +249,17 @@ impl AgentService {
         self.inner.deltas.prune(id);
     }
 
+    /// How a turn's end reads for its program's hold: a turn that completed
+    /// answered; one that died is read from what its events said, unless the
+    /// daemon was stopping (a stop is not the program's fault).
+    fn run_end_of(&self, end: &TurnEnd, watch: &RunWatch) -> RunEnd {
+        match end {
+            TurnEnd::Done => watch.completed(),
+            TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => RunEnd::NotCounted,
+            TurnEnd::Dead => watch.failed(),
+        }
+    }
+
     pub(super) async fn drive_turn(
         &self,
         id: AgentId,
@@ -237,6 +267,7 @@ impl AgentService {
         prompt: String,
         env: AgentEnv,
         masker: &Arc<Masker>,
+        watch: &mut RunWatch,
     ) -> Result<TurnEnd, ServiceError> {
         self.set_state(id, AgentState::Working).await?;
         // Read fresh: the previous turn may have recorded a new session id.
@@ -279,7 +310,10 @@ impl AgentService {
             res = self.inner.harness.run_turn(request) => res,
         };
         let mut stream = match started {
-            Ok(stream) => masked_events(stream, Arc::clone(masker)),
+            Ok(stream) => {
+                watch.streaming();
+                masked_events(stream, Arc::clone(masker))
+            }
             // Before any event: the error's text, masked on its own.
             Err(e) => {
                 return self
@@ -330,6 +364,7 @@ impl AgentService {
                 quiet = false;
                 self.set_state(id, AgentState::Working).await?;
             }
+            watch.see(&event);
             match event {
                 HarnessEvent::SessionStarted { session_id } => {
                     self.save_session(id, &mut session, session_id).await?;
@@ -360,7 +395,7 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream, &mut recorder, cancel).await;
+                        wait_for_exit(id, stream, &mut recorder, watch, cancel).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -372,7 +407,7 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream, &mut recorder, cancel).await {
+                    return match wait_for_exit(id, stream, &mut recorder, watch, cancel).await {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };
@@ -382,7 +417,7 @@ impl AgentService {
                 }
                 HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
                 HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
-                // Nothing reads a refusal yet.
+                // The watch read it above.
                 HarnessEvent::Refusal(_) => {}
             }
         }
@@ -471,6 +506,7 @@ pub(super) async fn wait_for_exit(
     id: AgentId,
     mut stream: BoxStream<'static, HarnessEvent>,
     recorder: &mut TurnRecorder,
+    watch: &mut RunWatch,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + EXIT_GRACE;
@@ -484,12 +520,17 @@ pub(super) async fn wait_for_exit(
             }
             res = tokio::time::timeout_at(deadline, stream.next()) => {
                 match res {
-                    Ok(Some(HarnessEvent::Failed { message })) => {
-                        failure.get_or_insert(message);
+                    Ok(Some(event)) => {
+                        watch.see(&event);
+                        match event {
+                            HarnessEvent::Failed { message } => {
+                                failure.get_or_insert(message);
+                            }
+                            HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
+                            HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
+                            _ => {}
+                        }
                     }
-                    Ok(Some(HarnessEvent::Usage(usage))) => recorder.usage(&usage).await,
-                    Ok(Some(HarnessEvent::RateLimit(reading))) => recorder.plan(&reading).await,
-                    Ok(Some(_)) => {}
                     Ok(None) => return failure,
                     Err(_) => {
                         tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");

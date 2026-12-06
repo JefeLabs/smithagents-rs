@@ -9,24 +9,39 @@
 
 mod common;
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
-use smithagents_core::agent::AgentProgram;
+use futures::stream::BoxStream;
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Repo};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::AgentId;
+use smithagents_core::ids::{AgentId, IntentId};
+use smithagents_core::intent::{CreateIntentRequest, Phase, SeedInput};
+use smithagents_core::limits::{PlanStatus, RateLimitReading};
 use smithagents_core::program::{
     HoldReason, ProgramHold, ProgramState, ProgramStatus, ProgramsStatus,
 };
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
-use smithagents_server::events::EventBus;
-use smithagents_server::limits::{FixedClock, WallClock};
+use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::harness::claude_parser::parse_events;
+use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::harness::{
+    Harness, HarnessError, HarnessEvent, Refusal, StructuredRequest, StructuredResult, TurnRequest,
+};
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
+use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::program_hold::{hold_sentence, HoldRecord, RunEnd};
 use smithagents_server::programs::{Admit, NotAdmitted, ProgramService, ProgramServiceHandle, Use};
+use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
@@ -71,6 +86,7 @@ struct Fx {
     service: ProgramService,
     store: Store,
     events: Receiver<Event>,
+    bus: EventBus,
     _bin: TempDir,
     _handle: ProgramServiceHandle,
 }
@@ -151,7 +167,7 @@ async fn fixture(store: Store, clock: Arc<dyn WallClock>, claude: bool) -> Fx {
         .subscribe(None)
         .unwrap_or_else(|e| panic!("subscribes: {e:?}"))
         .live;
-    let handle = service.start(bus, CancellationToken::new());
+    let handle = service.start(bus.clone(), CancellationToken::new());
     // The start's own check ends in a change; then git's, which only a
     // person's check asks for, with a stand-in of the test's own.
     wait_for_update(&mut events).await;
@@ -161,6 +177,7 @@ async fn fixture(store: Store, clock: Arc<dyn WallClock>, claude: bool) -> Fx {
         service,
         store,
         events,
+        bus,
         _bin: bin,
         _handle: handle,
     };
@@ -703,4 +720,615 @@ async fn a_committed_probe_stays_claimed_through_a_hold_set_and_a_try_again() {
         fx.service.admit(CODEX, Use::Start),
         Ok(Admit::Probe(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// A run's end reaches the hold
+
+/// A harness whose turns fail before their stream as a test says, and are
+/// otherwise the scripted fake's; a structured run is the fake's too.
+struct RunHarness {
+    fake: FakeHarness,
+    before_stream: Mutex<VecDeque<HarnessError>>,
+}
+
+impl RunHarness {
+    fn fail_next(&self, error: HarnessError) {
+        let mut queue = self
+            .before_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.push_back(error);
+    }
+
+    fn next_error(&self) -> Option<HarnessError> {
+        let mut queue = self
+            .before_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.pop_front()
+    }
+}
+
+#[async_trait]
+impl Harness for RunHarness {
+    async fn run_turn(
+        &self,
+        req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        match self.next_error() {
+            Some(error) => Err(error),
+            None => self.fake.run_turn(req).await,
+        }
+    }
+
+    async fn run_structured(
+        &self,
+        req: StructuredRequest,
+    ) -> Result<StructuredResult, HarnessError> {
+        self.fake.run_structured(req).await
+    }
+}
+
+/// Real agent and intent services over [`RunHarness`], connected to the
+/// program service of `fx`; no limits monitor unless asked for.
+struct Runs {
+    fx: Fx,
+    clock: Arc<FixedClock>,
+    agents: AgentService,
+    intents: IntentService,
+    harness: Arc<RunHarness>,
+    fake: FakeHarness,
+    repo: Repo,
+    _tmp: TempDir,
+}
+
+async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("makes a folder: {e}"));
+    let clock = fixed_clock(base());
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("opens a store: {e}"));
+    let fx = fixture(store.clone(), clock.clone(), true).await;
+    let paths = Paths {
+        home: tmp.path().join("home"),
+    };
+    paths
+        .ensure_dirs()
+        .unwrap_or_else(|e| panic!("makes the home: {e}"));
+    let fake = FakeHarness::scripted(turns);
+    let harness = Arc::new(RunHarness {
+        fake: fake.clone(),
+        before_stream: Mutex::default(),
+    });
+    let bus = fx.bus.clone();
+    let tasks = TaskScope::new();
+    let limits = with_limits.then(|| {
+        LimitsMonitor::new(
+            store.clone(),
+            bus.clone(),
+            paths.home.clone(),
+            Arc::new(ScriptedProbe::plenty()),
+            clock.clone(),
+            None,
+        )
+    });
+    let agents = AgentService::new(AgentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        deltas: DeltaHub::new(),
+        harness: harness.clone(),
+        paths: paths.clone(),
+        quiet_after: Duration::from_secs(3600),
+        tasks: tasks.clone(),
+        repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+        limits,
+        programs: Some(fx.service.clone()),
+        agent_env: None,
+    });
+    let intents = IntentService::new(IntentServiceConfig {
+        store,
+        bus,
+        harness: harness.clone(),
+        agents: agents.clone(),
+        paths,
+        kicker: None,
+        tasks,
+    });
+    let dir = tmp.path().join("repo");
+    common::init_repo(&dir);
+    let repo = agents
+        .add_repo(&dir, AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("adds the repository: {e}"));
+    Runs {
+        fx,
+        clock,
+        agents,
+        intents,
+        harness,
+        fake,
+        repo,
+        _tmp: tmp,
+    }
+}
+
+async fn runs(turns: Vec<Vec<HarnessEvent>>) -> Runs {
+    runs_with(turns, false).await
+}
+
+fn text(words: &str) -> HarnessEvent {
+    HarnessEvent::AssistantText { text: words.into() }
+}
+
+fn tool() -> HarnessEvent {
+    HarnessEvent::ToolUse {
+        name: "Read".into(),
+        summary: "a file".into(),
+    }
+}
+
+fn failed(message: &str) -> HarnessEvent {
+    HarnessEvent::Failed {
+        message: message.into(),
+    }
+}
+
+fn errored() -> HarnessEvent {
+    HarnessEvent::TurnCompleted {
+        session_id: "s1".into(),
+        is_error: true,
+        result_text: Some("the run failed".into()),
+    }
+}
+
+fn completed() -> HarnessEvent {
+    HarnessEvent::TurnCompleted {
+        session_id: "s1".into(),
+        is_error: false,
+        result_text: Some("done".into()),
+    }
+}
+
+fn reading(status: PlanStatus, resets_at: Option<DateTime<Utc>>) -> HarnessEvent {
+    HarnessEvent::RateLimit(RateLimitReading {
+        status,
+        window: "five_hour".into(),
+        resets_at,
+        utilization: Some(1.0),
+    })
+}
+
+impl Runs {
+    async fn agent(&self) -> Agent {
+        self.agents
+            .create_agent(self.repo.id)
+            .await
+            .unwrap_or_else(|e| panic!("makes an agent: {e}"))
+    }
+
+    async fn wait_idle(&self, id: AgentId) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.agents.turn_in_flight(id) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the turn ends within 60 s: {e}"));
+    }
+
+    /// Sends a message to `agent` and waits until its turn has ended and the
+    /// agent is released.
+    async fn turn(&self, agent: &Agent) {
+        let sent = self.agents.send_message(agent.id, "go".into()).await;
+        sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+        self.wait_idle(agent.id).await;
+    }
+
+    /// The next scripted turn, on an agent of its own.
+    async fn next_turn(&self) -> Agent {
+        let agent = self.agent().await;
+        self.turn(&agent).await;
+        agent
+    }
+
+    async fn state_of(&self, agent: &Agent) -> AgentState {
+        let kept = self.fx.store.get_agent(agent.id).await;
+        let kept = kept.unwrap_or_else(|e| panic!("reads the agent: {e}"));
+        kept.unwrap_or_else(|| panic!("the agent is kept")).state
+    }
+
+    /// One polish pass over a new intent whose structured result is
+    /// `result`, waited for until the intent leaves its first pass.
+    async fn polish(&self, result: Result<serde_json::Value, HarnessError>) {
+        self.fake.script_structured(vec![result]);
+        let request = CreateIntentRequest {
+            kind: None,
+            repo_id: Some(self.repo.id),
+            seed: SeedInput::Text("make it faster".into()),
+        };
+        let made = self.intents.create(request).await;
+        let id = made.unwrap_or_else(|e| panic!("makes an intent: {e}")).id;
+        self.wait_pass_ended(id).await;
+    }
+
+    async fn wait_pass_ended(&self, id: IntentId) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let intent = self.fx.store.get_intent(id).await;
+                let intent = intent.unwrap_or_else(|e| panic!("reads the intent: {e}"));
+                let polishing = intent
+                    .as_ref()
+                    .is_some_and(|i| matches!(i.phase, Phase::Polishing { .. }));
+                if !polishing {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the pass ends within 60 s: {e}"));
+    }
+
+    /// A pass that completes: the first pass's answer, with one question.
+    async fn polish_completes(&self) {
+        self.polish(Ok(serde_json::json!({
+            "title": "Faster builds",
+            "kind": "enhancement",
+            "current_behavior": "Builds take ten minutes.",
+            "questions": [{
+                "text": "Which builds?",
+                "options": [{"label": "All"}, {"label": "Some"}]
+            }],
+        })))
+        .await;
+    }
+
+    async fn hold(&self, program: AgentProgram) -> Option<ProgramHold> {
+        self.fx.hold_of(program).await
+    }
+
+    /// Holds Claude Code for 15 minutes as two failed runs do, then lets the
+    /// hold end so the program probes.
+    async fn probing(&self) {
+        let until = Some(base() + minutes(15));
+        let held = self
+            .fx
+            .service
+            .set_hold(CLAUDE, HoldReason::Failing, until, None);
+        held.await.unwrap_or_else(|e| panic!("sets the hold: {e}"));
+        self.clock.advance(minutes(15));
+        self.fx.service.expire_due().await;
+    }
+}
+
+fn is_dead(event: &Event, agent: AgentId) -> bool {
+    matches!(
+        &event.kind,
+        EventKind::AgentUpdated(a) if a.id == agent && a.state == AgentState::Dead
+    )
+}
+
+#[tokio::test]
+async fn the_hold_is_recorded_before_the_agent_is_released() {
+    let r = runs(vec![vec![
+        reading(PlanStatus::Rejected, Some(base() + TimeDelta::hours(3))),
+        errored(),
+    ]])
+    .await;
+    let agent = r.agent().await;
+    let mut events =
+        r.fx.bus
+            .subscribe(None)
+            .unwrap_or_else(|e| panic!("subscribes: {e:?}"))
+            .live;
+    let sent = r.agents.send_message(agent.id, "go".into()).await;
+    sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+    let mut order = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Ok(event) = events.recv().await {
+            let end = is_dead(&event, agent.id);
+            order.push(event.kind);
+            if end {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the agent ends within 60 s: {e}"));
+    let held = order
+        .iter()
+        .position(|kind| matches!(kind, EventKind::ProgramsUpdated {}));
+    let released = order.len() - 1;
+    assert!(
+        held.is_some_and(|at| at < released),
+        "programs_updated comes before the agent's end: {order:?}"
+    );
+    assert!(r.hold(CLAUDE).await.is_some());
+}
+
+#[tokio::test]
+async fn a_failed_run_with_a_rejected_reading_holds_the_program() {
+    let reset = base() + TimeDelta::hours(3);
+    let r = runs(vec![vec![
+        reading(PlanStatus::Rejected, Some(reset)),
+        errored(),
+    ]])
+    .await;
+    let agent = r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Limit);
+    assert_eq!(hold.until, Some(reset));
+    assert_eq!(r.state_of(&agent).await, AgentState::Dead);
+}
+
+#[tokio::test]
+async fn the_limits_record_of_a_reading_is_unchanged_when_a_monitor_is_connected() {
+    let reset = base() + TimeDelta::hours(3);
+    let turns = vec![vec![reading(PlanStatus::Rejected, Some(reset)), errored()]];
+    let r = runs_with(turns, true).await;
+    r.next_turn().await;
+    assert_eq!(
+        r.hold(CLAUDE).await.map(|h| h.reason),
+        Some(HoldReason::Limit)
+    );
+    let windows = r.fx.store.plan_windows().await;
+    let windows = windows.unwrap_or_else(|e| panic!("reads the windows: {e}"));
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0].program, CLAUDE);
+    assert_eq!(windows[0].status, PlanStatus::Rejected);
+}
+
+#[tokio::test]
+async fn a_refusal_reading_in_a_failed_run_holds_until_a_person_clears_it() {
+    let refusal = HarnessEvent::Refusal(Refusal::AuthenticationFailed);
+    let r = runs(vec![vec![refusal, errored()]]).await;
+    r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Refused);
+    assert_eq!(hold.until, None);
+}
+
+#[tokio::test]
+async fn a_reading_that_arrives_after_the_result_still_counts() {
+    let refusal = HarnessEvent::Refusal(Refusal::Unauthorized);
+    let r = runs(vec![vec![errored(), refusal]]).await;
+    r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Refused);
+    assert_eq!(hold.until, None);
+}
+
+/// The events a real recording of a refused turn parses to.
+fn fixture_events(raw: &str) -> Vec<HarnessEvent> {
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .flat_map(|line| {
+            parse_events(line).unwrap_or_else(|e| panic!("{line} does not parse: {e}"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refused_turn_of_the_fixtures_is_one_refusal_and_one_hold() {
+    let streams = [
+        include_str!("fixtures/claude_stream_not_signed_in.jsonl"),
+        include_str!("fixtures/claude_stream_auth_failed.jsonl"),
+    ];
+    for raw in streams {
+        let events = fixture_events(raw);
+        let refusals = events
+            .iter()
+            .filter(|e| matches!(e, HarnessEvent::Refusal(_)))
+            .count();
+        assert_eq!(refusals, 2, "the turn's message and its result both read");
+        let mut r = runs(vec![events]).await;
+        r.next_turn().await;
+        let hold = r.hold(CLAUDE).await;
+        let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+        assert_eq!(hold.reason, HoldReason::Refused);
+        assert_eq!(hold.since, base());
+        assert_eq!(r.fx.updates(), 1, "one end, one change");
+        assert_eq!(
+            r.fx.store.program_holds().await.map(|h| h.len()).ok(),
+            Some(1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_then_a_completion_without_an_error_is_not_refused() {
+    let refusal = HarnessEvent::Refusal(Refusal::Unauthorized);
+    let r = runs(vec![vec![refusal, text("hello"), completed()]]).await;
+    let agent = r.next_turn().await;
+    assert_eq!(r.state_of(&agent).await, AgentState::Done);
+    assert!(r.hold(CLAUDE).await.is_none(), "the completion wins");
+}
+
+#[tokio::test]
+async fn two_runs_in_a_row_that_fail_before_they_began_hold_the_program() {
+    let r = runs(vec![
+        vec![failed("it broke")],
+        vec![failed("it broke again")],
+    ])
+    .await;
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_none(), "one run does not hold");
+    r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Failing);
+    assert_eq!(hold.until, Some(base() + minutes(15)));
+}
+
+#[tokio::test]
+async fn a_run_that_printed_text_and_then_failed_holds_nothing_and_resets_the_count() {
+    let r = runs(vec![
+        vec![failed("it broke")],
+        vec![text("I began"), failed("then it broke")],
+        vec![failed("it broke")],
+    ])
+    .await;
+    for _ in 0..3 {
+        r.next_turn().await;
+    }
+    assert!(r.hold(CLAUDE).await.is_none());
+}
+
+#[tokio::test]
+async fn a_run_that_used_a_tool_and_hit_the_limit_holds_the_program() {
+    let reset = base() + TimeDelta::hours(2);
+    let r = runs(vec![vec![
+        tool(),
+        reading(PlanStatus::Rejected, Some(reset)),
+        failed("limit reached"),
+    ]])
+    .await;
+    r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Limit);
+    assert_eq!(hold.until, Some(reset));
+}
+
+#[tokio::test]
+async fn a_completed_run_is_answered_and_lifts_a_probing_hold() {
+    let r = runs(vec![vec![text("hello"), completed()]]).await;
+    r.probing().await;
+    assert!(r.hold(CLAUDE).await.is_some_and(|h| h.probing));
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_probe_holds_again_with_the_next_back_off() {
+    let r = runs(vec![vec![failed("it broke")]]).await;
+    r.probing().await;
+    r.next_turn().await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held again"));
+    assert!(!hold.probing);
+    assert_eq!(hold.reason, HoldReason::Failing);
+    assert_eq!(hold.until, Some(base() + minutes(15 + 30)));
+}
+
+#[tokio::test]
+async fn runs_that_end_without_the_programs_fault_count_nothing() {
+    let r = runs(vec![vec![failed("it broke")], vec![failed("it broke")]]).await;
+    r.next_turn().await;
+    let agent = r.agent().await;
+    let unavailable = || HarnessError::ProgramUnavailable {
+        program: CLAUDE,
+        sentence: "a made-up sentence".into(),
+    };
+    for _ in 0..2 {
+        r.harness
+            .fail_next(HarnessError::Spawn(std::io::Error::other("gone")));
+        r.harness
+            .fail_next(HarnessError::MissingCwd(PathBuf::from("/path/to/gone")));
+        r.harness.fail_next(unavailable());
+        for _ in 0..3 {
+            r.turn(&agent).await;
+        }
+    }
+    for _ in 0..2 {
+        r.polish(Err(HarnessError::Timeout)).await;
+        r.polish(Err(HarnessError::Failed("it failed".into())))
+            .await;
+        r.polish(Err(HarnessError::InvalidOutput("not asked for".into())))
+            .await;
+    }
+    assert!(
+        r.hold(CLAUDE).await.is_none(),
+        "none of these changed the count"
+    );
+    r.turn(&agent).await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("the second run that failed before it began holds"));
+    assert_eq!(hold.reason, HoldReason::Failing);
+}
+
+#[tokio::test]
+async fn a_polish_pass_refused_with_401_holds_the_program() {
+    let r = runs(vec![]).await;
+    r.polish(Err(HarnessError::Refused("a made-up refusal".into())))
+        .await;
+    let hold = r.hold(CLAUDE).await;
+    let hold = hold.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(hold.reason, HoldReason::Refused);
+    assert_eq!(hold.until, None);
+}
+
+#[tokio::test]
+async fn a_polish_pass_that_completes_resets_the_count() {
+    let r = runs(vec![vec![failed("it broke")], vec![failed("it broke")]]).await;
+    r.next_turn().await;
+    r.polish_completes().await;
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_none());
+}
+
+#[tokio::test]
+async fn a_polish_pass_that_completes_lifts_a_probing_hold() {
+    let r = runs(vec![]).await;
+    r.probing().await;
+    r.polish_completes().await;
+    assert!(r.hold(CLAUDE).await.is_none());
+}
+
+#[tokio::test]
+async fn a_hold_needs_no_limits_monitor_for_a_turns_end() {
+    let r = runs(vec![vec![failed("it broke")], vec![failed("it broke")]]).await;
+    assert!(r.agents.limits().is_none());
+    r.next_turn().await;
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_some());
+}
+
+#[tokio::test]
+async fn nothing_a_program_printed_reaches_the_log_through_the_hold() {
+    let logs = common::logs::logs();
+    let marker = "a-made-up-marker-the-program-printed";
+    let message = format!("it broke: {marker}");
+    let r = runs(vec![vec![failed(&message)], vec![failed(&message)]]).await;
+    r.next_turn().await;
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_some());
+    assert!(
+        !logs
+            .lines_with(&["WARN", CLAUDE.name(), "failing", "a program is held"])
+            .is_empty(),
+        "the hold's beginning is logged by the program's name and the reason's word"
+    );
+    assert!(!logs.text().contains(marker), "the marker is in the log");
+}
+
+#[tokio::test]
+async fn a_probes_own_uncounted_end_frees_its_claim() {
+    let r = runs(vec![]).await;
+    r.probing().await;
+    let (own, other) = (r.agent().await, r.agent().await);
+    let mut claim = probe(r.fx.service.admit(CLAUDE, Use::Start));
+    claim.bind(own.id);
+    claim.commit();
+
+    let gone = || HarnessError::Spawn(std::io::Error::other("gone"));
+    r.harness.fail_next(gone());
+    r.turn(&other).await;
+    assert!(
+        matches!(
+            r.fx.service.admit(CLAUDE, Use::Start),
+            Err(NotAdmitted::ProbeBusy)
+        ),
+        "another run's end frees nothing"
+    );
+    r.harness.fail_next(gone());
+    r.turn(&own).await;
+    assert!(
+        matches!(r.fx.service.admit(CLAUDE, Use::Start), Ok(Admit::Probe(_))),
+        "the probe's own run ended without counting"
+    );
 }

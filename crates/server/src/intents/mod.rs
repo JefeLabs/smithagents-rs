@@ -94,12 +94,13 @@ use tokio_util::sync::CancellationToken;
 use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
-use crate::harness::{Harness, HarnessError};
+use crate::harness::{Harness, HarnessError, StructuredResult};
 use crate::paths::Paths;
 use crate::polish::{
     apply_pass1, apply_pass2, pass1_request, pass2_request, seed_from_transcript,
     would_create_cycle, Candidate, DepContext, PolishError, SeedError, MAX_SEED_BYTES,
 };
+use crate::program_hold::RunEnd;
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
 use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};

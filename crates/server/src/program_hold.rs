@@ -4,8 +4,10 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::limits::PlanStatus;
 use smithagents_core::program::HoldReason;
 
+use crate::harness::HarnessEvent;
 use crate::limits::rules::believed_reset_at;
 
 /// The first back-off, in minutes.
@@ -38,6 +40,66 @@ pub enum RunEnd {
     /// Ended without the program's fault (a stop, a timeout, a missing folder,
     /// a program that would not start).
     NotCounted,
+}
+
+/// What one run's events say, kept as they pass: whether its stream started,
+/// a refusal reading, a `rejected` plan reading, whether the run began
+/// (non-blank assistant text, a tool use, or a result without an error).
+/// Nothing of the events' text is kept.
+#[derive(Debug, Default)]
+pub struct RunWatch {
+    streaming: bool,
+    refused: bool,
+    /// The newest `rejected` reading's `resets_at`, once one was seen.
+    rejected: Option<Option<DateTime<Utc>>>,
+    began: bool,
+}
+
+impl RunWatch {
+    /// The harness gave the run's stream: the program started.
+    pub fn streaming(&mut self) {
+        self.streaming = true;
+    }
+
+    /// Reads one event of the run. A turn's refusal shows in two lines (the
+    /// message's and the result's): the watch keeps it once.
+    pub fn see(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::AssistantText { text } if !text.trim().is_empty() => self.began = true,
+            HarnessEvent::ToolUse { .. }
+            | HarnessEvent::TurnCompleted {
+                is_error: false, ..
+            } => self.began = true,
+            HarnessEvent::RateLimit(reading) if reading.status == PlanStatus::Rejected => {
+                self.rejected = Some(reading.resets_at);
+            }
+            HarnessEvent::Refusal(_) => self.refused = true,
+            _ => {}
+        }
+    }
+
+    /// The run completed without an error result: it answered, whatever it
+    /// read on the way (the completion wins over a refusal reading).
+    pub fn completed(&self) -> RunEnd {
+        RunEnd::Answered
+    }
+
+    /// The run failed (an error result, `Failed`, a stream that ended):
+    /// readings first, then whether it began, else `BeforeBegan`;
+    /// `NotCounted` when its stream never started.
+    pub fn failed(&self) -> RunEnd {
+        if !self.streaming {
+            return RunEnd::NotCounted;
+        }
+        if self.refused {
+            return RunEnd::Refused;
+        }
+        match self.rejected {
+            Some(resets_at) => RunEnd::Limit { resets_at },
+            None if self.began => RunEnd::Answered,
+            None => RunEnd::BeforeBegan,
+        }
+    }
 }
 
 /// What the store keeps of one program's hold.
@@ -271,7 +333,11 @@ pub fn hold_sentence(program: AgentProgram, reason: HoldReason) -> String {
 
 #[cfg(test)]
 mod tests {
+    use smithagents_core::limits::{PlanStatus, RateLimitReading};
+
     use super::*;
+    use crate::harness::claude_parser::parse_events;
+    use crate::harness::Refusal;
 
     fn now() -> DateTime<Utc> {
         "2026-12-03T10:00:00Z".parse().unwrap()
@@ -548,6 +614,147 @@ mod tests {
             .map(next_backoff)
             .collect();
         assert_eq!(got, [30, 60, 120, 240, 240, 240]);
+    }
+
+    fn watching(events: Vec<HarnessEvent>) -> RunWatch {
+        let mut watch = RunWatch::default();
+        watch.streaming();
+        for event in &events {
+            watch.see(event);
+        }
+        watch
+    }
+
+    fn text(words: &str) -> HarnessEvent {
+        HarnessEvent::AssistantText { text: words.into() }
+    }
+
+    fn reading(status: PlanStatus, resets_at: Option<DateTime<Utc>>) -> HarnessEvent {
+        HarnessEvent::RateLimit(RateLimitReading {
+            status,
+            window: "five_hour".into(),
+            resets_at,
+            utilization: None,
+        })
+    }
+
+    fn result(is_error: bool) -> HarnessEvent {
+        HarnessEvent::TurnCompleted {
+            session_id: "s1".into(),
+            is_error,
+            result_text: None,
+        }
+    }
+
+    #[test]
+    fn a_watch_reads_readings_before_whether_the_run_began() {
+        let reset = now() + TimeDelta::hours(3);
+        let limit = watching(vec![
+            text("I began"),
+            reading(PlanStatus::Rejected, Some(reset)),
+        ]);
+        assert_eq!(
+            limit.failed(),
+            RunEnd::Limit {
+                resets_at: Some(reset)
+            }
+        );
+
+        let refused = watching(vec![
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+            text("I began"),
+        ]);
+        assert_eq!(refused.failed(), RunEnd::Refused);
+
+        assert_eq!(watching(vec![text("I began")]).failed(), RunEnd::Answered);
+        let tool = HarnessEvent::ToolUse {
+            name: "Read".into(),
+            summary: String::new(),
+        };
+        assert_eq!(watching(vec![tool]).failed(), RunEnd::Answered);
+        assert_eq!(
+            watching(vec![result(false)]).failed(),
+            RunEnd::Answered,
+            "a result without an error began the run"
+        );
+        assert_eq!(watching(vec![]).failed(), RunEnd::BeforeBegan);
+        assert_eq!(
+            watching(vec![result(true)]).failed(),
+            RunEnd::BeforeBegan,
+            "a result with an error did not"
+        );
+        assert_eq!(
+            watching(vec![text(" \n\t"), HarnessEvent::TextBlockStarted]).failed(),
+            RunEnd::BeforeBegan,
+            "a blank block does not count as beginning"
+        );
+    }
+
+    #[test]
+    fn a_watch_ignores_a_reading_that_is_not_rejected() {
+        let ok = watching(vec![
+            reading(PlanStatus::Allowed, None),
+            reading(PlanStatus::AllowedWarning, Some(now())),
+        ]);
+        assert_eq!(ok.failed(), RunEnd::BeforeBegan);
+    }
+
+    #[test]
+    fn a_watch_keeps_the_latest_rejected_reset_and_a_refusal_once() {
+        let first = now() + TimeDelta::hours(1);
+        let second = now() + TimeDelta::hours(2);
+        let watch = watching(vec![
+            reading(PlanStatus::Rejected, Some(first)),
+            reading(PlanStatus::Rejected, Some(second)),
+        ]);
+        assert_eq!(
+            watch.failed(),
+            RunEnd::Limit {
+                resets_at: Some(second)
+            }
+        );
+        let both = watching(vec![
+            HarnessEvent::Refusal(Refusal::AuthenticationFailed),
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+        ]);
+        assert_eq!(both.failed(), RunEnd::Refused);
+    }
+
+    #[test]
+    fn a_watch_that_completed_is_answered() {
+        let watch = watching(vec![HarnessEvent::Refusal(Refusal::Unauthorized)]);
+        assert_eq!(
+            watch.completed(),
+            RunEnd::Answered,
+            "a completion without an error wins over a refusal reading"
+        );
+    }
+
+    #[test]
+    fn a_watch_whose_stream_never_started_counts_nothing() {
+        let mut watch = RunWatch::default();
+        assert_eq!(watch.failed(), RunEnd::NotCounted);
+        watch.see(&text("late"));
+        assert_eq!(watch.failed(), RunEnd::NotCounted);
+    }
+
+    #[test]
+    fn a_refused_fixture_turn_reads_as_one_refusal() {
+        let fixtures = [
+            include_str!("../tests/fixtures/claude_stream_not_signed_in.jsonl"),
+            include_str!("../tests/fixtures/claude_stream_auth_failed.jsonl"),
+        ];
+        for raw in fixtures {
+            let mut events = Vec::new();
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                events.extend(parse_events(line).unwrap());
+            }
+            let mut state = HoldState::default();
+            let end = watching(events).failed();
+            assert_eq!(end, RunEnd::Refused);
+            assert_eq!(state.run_ended(end, now()), Change::Held);
+            assert_eq!(state.hold().unwrap().reason, HoldReason::Refused);
+        }
     }
 
     #[test]

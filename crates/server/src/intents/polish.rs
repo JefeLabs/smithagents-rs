@@ -116,7 +116,9 @@ impl IntentService {
         let masker = masker.insert(Masker::new(&env));
         *program = pass_program;
         let request = pass1_request(&intent, &root, pass_program, model, effort, env);
-        let result = self.inner.harness.run_structured(request).await?;
+        let result = self.inner.harness.run_structured(request).await;
+        self.record_pass_end(pass_program, &result).await;
+        let result = result?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;
         // The program's output: masked before anything reads it.
@@ -183,7 +185,9 @@ impl IntentService {
             &ctx.candidates,
             env,
         );
-        let result = self.inner.harness.run_structured(request).await?;
+        let result = self.inner.harness.run_structured(request).await;
+        self.record_pass_end(pass_program, &result).await;
+        let result = result?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;
         // The program's output: masked before anything reads it.
@@ -243,6 +247,27 @@ impl IntentService {
         if let Err(e) = monitor.record_polish(program, id, usage).await {
             tracing::warn!(intent_id = %id, "could not record the usage of a polish pass: {e}");
         }
+    }
+
+    /// Tells the program status how a pass ended, as soon as its run returns
+    /// and before its output is read. A pass has no stream, so it shows only
+    /// a refusal (`Refused`), a completion (`Answered`) or nothing: every
+    /// other failure counts nothing, as its output cannot show whether the
+    /// program began. No agent is named: the pass is no agent's run.
+    async fn record_pass_end(
+        &self,
+        program: AgentProgram,
+        result: &Result<StructuredResult, HarnessError>,
+    ) {
+        let Some(programs) = self.inner.agents.programs() else {
+            return;
+        };
+        let end = match result {
+            Ok(_) => RunEnd::Answered,
+            Err(HarnessError::Refused(_)) => RunEnd::Refused,
+            Err(_) => RunEnd::NotCounted,
+        };
+        programs.record_run(program, end, None).await;
     }
 
     /// The intent, if it still exists and is in `Polishing{pass}`.

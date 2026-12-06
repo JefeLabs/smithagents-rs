@@ -41,6 +41,7 @@ use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
+use crate::program_hold::{RunEnd, RunWatch};
 use crate::programs::ProgramService;
 use crate::repo_coord::RepoCoordinator;
 use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
@@ -306,6 +307,15 @@ impl AgentService {
     /// The programs' status, if one was connected at startup.
     pub fn programs(&self) -> Option<ProgramService> {
         self.inner.programs.clone()
+    }
+
+    /// Tells the program status how agent `id`'s run of `program` ended, when
+    /// one is connected. Never fails the turn: a failed write is logged by
+    /// `record_run` itself.
+    pub(super) async fn record_run_end(&self, program: AgentProgram, end: RunEnd, id: AgentId) {
+        if let Some(programs) = self.programs() {
+            programs.record_run(program, end, Some(id)).await;
+        }
     }
 
     /// Per-agent turn delta hub.
