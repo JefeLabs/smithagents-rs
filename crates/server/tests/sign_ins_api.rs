@@ -25,7 +25,7 @@ use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::rows::{agents_row, AgentsFacts};
-use smithagents_server::sign_ins::{Checked, RowPlan, SignInService, SignInSources};
+use smithagents_server::sign_ins::{Checked, RowPlan, SignInOptions, SignInService, SignInSources};
 use smithagents_server::store::{Store, StoreError};
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -84,7 +84,12 @@ impl SignInSources for FakeSources {
         })]
     }
 
-    async fn check(&self, _row: &RowPlan) -> Option<Checked> {
+    async fn check(
+        &self,
+        _row: &RowPlan,
+        _record: &SignInsRecord,
+        _options: &SignInOptions,
+    ) -> Option<Checked> {
         self.checks.fetch_add(1, Ordering::SeqCst);
         std::future::pending::<()>().await;
         None

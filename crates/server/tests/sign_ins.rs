@@ -43,8 +43,9 @@ use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::assignment::Assignment;
+use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::sources::DaemonSources;
-use smithagents_server::sign_ins::{SignInService, SignInSources};
+use smithagents_server::sign_ins::{SignInOptions, SignInService, SignInSources};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -111,6 +112,12 @@ struct Opts {
     /// The settings row holds a version 1 record: Claude Code's flat
     /// assignment and a `refused` hold. Written before the service starts.
     v1_record: bool,
+    /// The settings row holds Claude Code's `own_folder` choice. Written
+    /// before the service starts.
+    own_folder: bool,
+    /// The service's options (`SignInService::with_options`); the default
+    /// holds on both sides.
+    options: SignInOptions,
     /// The program service keeps its holds in the store; `Broken` keeps them
     /// in another store that is closed, so a hold cannot be written.
     holds: Holds,
@@ -212,6 +219,19 @@ impl Fx {
                 "the version 1 record is stored",
             );
         }
+        if opts.own_folder {
+            let own = Assignment {
+                choice: SignInChoice::OwnFolder,
+                ..Assignment::default()
+            };
+            let mut record = SignInsRecord::default();
+            record.set_assignment(AgentProgram::ClaudeCode, &own);
+            let record = must(serde_json::to_value(&record), "the own folder record");
+            must(
+                store.set_setting("sign_ins", &record).await,
+                "the own folder record is stored",
+            );
+        }
         let programs = Fx::programs(&manager, &store, dir.path(), opts.holds).await?;
         let sources = DaemonSources::new(
             store.clone(),
@@ -220,7 +240,8 @@ impl Fx {
             programs,
             home.clone(),
         );
-        let svc = SignInService::new(Arc::new(sources), &bus, CancellationToken::new());
+        let svc = SignInService::new(Arc::new(sources), &bus, CancellationToken::new())
+            .with_options(opts.options);
         Ok(Fx {
             dir,
             svc,
@@ -265,13 +286,14 @@ impl Fx {
         let status = records.join("status.json");
         fs::write(
             &status,
-            r#"{"authMethod":"claude.ai","email":"owner@example.com","organization":"Example Org","subscriptionType":"max"}"#,
+            r#"{"authMethod":"claude.ai","email":"owner@example.com","orgName":"Example Org","subscriptionType":"max"}"#,
         )
         .map_err(|e| e.to_string())?;
         let mut script = format!(
-            "export FAKE_CLAUDE_VERSION='2.1.332 (Claude Code)'\nexport FAKE_CLAUDE_AUTH_LOG={}\nexport FAKE_CLAUDE_AUTH_STATUS_FILE={}\n",
+            "export FAKE_CLAUDE_VERSION='2.1.332 (Claude Code)'\nexport FAKE_CLAUDE_AUTH_LOG={}\nexport FAKE_CLAUDE_AUTH_STATUS_FILE={}\nexport FAKE_CLAUDE_AUTH_ENV_NAMES_FILE={}\n",
             sh_quoted(&records.join("auth.log")),
             sh_quoted(&status),
+            sh_quoted(&records.join("auth-env-names")),
         );
         if opts.hold {
             let hold = records.join("hold");
@@ -398,6 +420,110 @@ async fn the_overview_of_a_daemon_lists_claude_code_the_vault_and_github() {
     // below relies on the check having read the organization.
     assert_eq!(account.organization.as_deref(), Some("Example Org"));
     assert_eq!(fx.auth_log(), ["auth status --json"]);
+}
+
+/// The names of the variables the last `claude auth status` ran with.
+fn auth_env_names(fx: &Fx) -> Vec<String> {
+    fs::read_to_string(fx.records.join("auth-env-names"))
+        .map(|names| names.lines().map(str::to_owned).collect())
+        .unwrap_or_else(|e| panic!("the stand-in's names file: {e}"))
+}
+
+#[tokio::test]
+async fn a_check_under_own_folder_runs_auth_status_with_the_folder() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let names = auth_env_names(&fx);
+    assert!(names.iter().any(|n| n == "CLAUDE_CONFIG_DIR"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "ANTHROPIC_API_KEY"), "{names:?}");
+    // The daemon made its own folder, private; nothing is read in it.
+    let own = fx.home.join("claude-config");
+    let mode = must(fs::metadata(&own), "the own folder")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(must(fs::read_dir(&own), "reading the folder").count(), 0);
+    let claude = fx.row("agents:claude_code").await;
+    assert_eq!(claude.state, SignInState::SignedIn);
+
+    // With `machine`, the same check has no folder variable and makes none.
+    let machine = must(Fx::start(Opts::default()).await, "the fixture");
+    must(
+        machine.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let names = auth_env_names(&machine);
+    assert!(!names.iter().any(|n| n == "CLAUDE_CONFIG_DIR"), "{names:?}");
+    assert!(!machine.home.join("claude-config").exists());
+}
+
+/// What the stand-in prints when it is signed in, naming `folder`.
+fn status_in(folder: &Path) -> String {
+    format!(
+        r#"{{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"{}"}}"#,
+        folder.display()
+    )
+}
+
+#[tokio::test]
+async fn an_own_folder_check_holds_another_folder_by_default_and_the_options_say_otherwise() {
+    let other_folder =
+        "Claude Code, run as the agents, uses another configuration folder than this daemon's own.";
+    let not_matched = "This daemon could not match the configuration folder Claude Code reported with its own, so it cannot say which login it read.";
+    for (hold_on_other_folder, state, message) in [
+        (true, SignInState::OtherSignIn, other_folder),
+        (false, SignInState::Unknown, not_matched),
+    ] {
+        let fx = must(
+            Fx::start(Opts {
+                own_folder: true,
+                options: SignInOptions {
+                    hold_on_other_folder,
+                    ..SignInOptions::default()
+                },
+                ..Opts::default()
+            })
+            .await,
+            "the fixture",
+        );
+        let elsewhere = fx.dir.path().join("elsewhere");
+        must(fs::create_dir(&elsewhere), "the other folder");
+        let status = fx.records.join("status.json");
+        must(fs::write(&status, status_in(&elsewhere)), "the answer");
+        must(
+            fx.svc.check_now(Some("agents:claude_code")).await,
+            "the check",
+        );
+        let claude = fx.row("agents:claude_code").await;
+        assert_eq!(
+            (claude.state, claude.message.as_deref()),
+            (state, Some(message)),
+            "hold_on_other_folder {hold_on_other_folder}"
+        );
+        // The daemon's own folder, spelled as it is on disk, is the folder.
+        must(
+            fs::write(&status, status_in(&fx.home.join("claude-config"))),
+            "the answer",
+        );
+        must(
+            fx.svc.check_now(Some("agents:claude_code")).await,
+            "the check",
+        );
+        assert_eq!(
+            fx.row("agents:claude_code").await.state,
+            SignInState::SignedIn
+        );
+    }
 }
 
 #[tokio::test]

@@ -7,27 +7,30 @@
 //! program printed.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
-use smithagents_core::secrets::SecretsOverview;
-use smithagents_core::sign_ins::SignInState;
-use smithagents_plugin_host::CommandRunError;
+use smithagents_core::secrets::{SecretsOverview, SignInRules};
+use smithagents_core::sign_ins::{SignInChoice, SignInState};
+use smithagents_plugin_host::{CommandRunError, Secret};
 
 use super::claude::{
-    env_outcome, in_effect, outcome, run_auth_status, unusable_outcome, StatusRun,
+    env_outcome, folder_not_made_outcome, in_effect, outcome, run_auth_status, unusable_outcome,
+    StatusRun,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
+use super::folders::{make_own_folder, own_folder};
 use super::record::{self, upgrade, SignInsRecord};
 use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts};
-use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInSources};
+use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInOptions, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
 use crate::programs::ProgramService;
-use crate::secrets::SecretsService;
+use crate::secrets::{AgentEnv, SecretsService};
 use crate::store::{Store, StoreError};
 
 /// The words the log says of a check's end.
@@ -36,6 +39,39 @@ const UNREADABLE: &str = "unreadable";
 const DID_NOT_ANSWER: &str = "did not answer";
 const NOT_FOUND: &str = "not found";
 const NOT_RUN: &str = "not run";
+
+/// `env` with the program's folder variable set to the daemon's own folder
+/// of that program, which is made (private) first: the one place an
+/// environment gets its own folder. A folder variable `env` already holds
+/// (one in `[agent_env]`) is replaced. Answers the environment and the
+/// folder, canonical, to read an answer against; nothing inside the folder
+/// is read, written or removed.
+///
+/// # Errors
+/// An error that names no path, when the program has no folder or no folder
+/// variable, or when the folder cannot be made or resolved.
+pub fn with_own_folder(
+    env: AgentEnv,
+    home: &Path,
+    program: AgentProgram,
+    rules: &SignInRules,
+) -> io::Result<(AgentEnv, PathBuf)> {
+    let unsupported = || io::Error::new(io::ErrorKind::Unsupported, "no own folder");
+    let variable = rules
+        .rule(program)
+        .and_then(|rule| rule.folder.as_deref())
+        .ok_or_else(unsupported)?;
+    let folder = own_folder(home, program).ok_or_else(unsupported)?;
+    make_own_folder(&folder)?;
+    let text = folder.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the sign-in folder is not text",
+        )
+    })?;
+    let env = env.with(variable, Secret::new(text));
+    Ok((env, std::fs::canonicalize(&folder)?))
+}
 
 /// The daemon's own sources of the sign-in service.
 pub struct DaemonSources {
@@ -163,9 +199,15 @@ impl DaemonSources {
         }
     }
 
-    /// `claude auth status --json` as the agents run it, and the word its
-    /// end is logged as.
-    async fn check_claude(&self) -> (Checked, String) {
+    /// `claude auth status --json` as the agents run it under what `record`
+    /// assigns, and the word its end is logged as. With the choice
+    /// `own_folder` the daemon's own folder is made and given, and the answer
+    /// is read against it.
+    async fn check_claude(
+        &self,
+        record: &SignInsRecord,
+        options: &SignInOptions,
+    ) -> (Checked, String) {
         let run = match self.programs.runnable(AgentProgram::ClaudeCode).await {
             Ok(run) => run,
             Err(unusable) => return (unusable_outcome(&unusable, Utc::now()), NOT_RUN.into()),
@@ -183,9 +225,25 @@ impl DaemonSources {
                 return (checked, NOT_RUN.into());
             }
         };
+        let assignment = record.assignment(AgentProgram::ClaudeCode);
+        let (env, folder) = if assignment.choice == SignInChoice::OwnFolder {
+            match with_own_folder(env, &self.home, AgentProgram::ClaudeCode, &run.rules) {
+                Ok((env, folder)) => (env, Some(folder)),
+                Err(_) => return (folder_not_made_outcome(Utc::now()), NOT_RUN.into()),
+            }
+        } else {
+            (env, None)
+        };
         let status = run_auth_status(&run.file, &env, &run.rules, &run.fixed_env, &self.home).await;
         let ended = Ended::of(&status);
-        let checked = outcome(&in_effect(&env, &run.rules), status, Utc::now());
+        let checked = outcome(
+            &in_effect(&env, &run.rules),
+            folder.as_deref(),
+            status,
+            Utc::now(),
+            assignment.assigned_on,
+            options.hold_on_other_folder,
+        );
         let word = ended.word(checked.state);
         (checked, word)
     }
@@ -274,12 +332,17 @@ impl SignInSources for DaemonSources {
         ordered(rows)
     }
 
-    async fn check(&self, row: &RowPlan) -> Option<Checked> {
+    async fn check(
+        &self,
+        row: &RowPlan,
+        record: &SignInsRecord,
+        options: &SignInOptions,
+    ) -> Option<Checked> {
         let id = row.row.id.as_str();
         match &row.check {
             RowCheck::None => None,
             RowCheck::ClaudeCode => {
-                let (checked, word) = self.check_claude().await;
+                let (checked, word) = self.check_claude(record, options).await;
                 self.log_end(id, &word);
                 Some(checked)
             }

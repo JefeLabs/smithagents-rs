@@ -417,7 +417,11 @@ fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
     let credential = if facts.program == AgentProgram::ClaudeCode {
         let names: Vec<&str> = facts.variables.iter().map(String::as_str).collect();
         match claude::credential(&names) {
-            Credential::Provider => return (HowToSignIn::Secrets { help: None }, None),
+            // Credentials Claude Code resolves with its own flow (Decision
+            // 11): signed in through Secrets, with no help and no sign-out.
+            Credential::Provider | Credential::Resolved(_) => {
+                return (HowToSignIn::Secrets { help: None }, None)
+            }
             Credential::Token(name) => Some(name.to_owned()),
             Credential::None => None,
         }
@@ -1448,7 +1452,11 @@ mod tests {
     fn a_claude_row_and_its_expected_method_agree_for_each_assigned_set() {
         use crate::sign_ins::claude::{expected_method, AuthMethod, Expected};
         let switch = "CLAUDE_CODE_USE_BEDROCK";
-        let sets: [(&[&str], &str); 10] = [
+        let sets: [(&[&str], &str); 14] = [
+            (&["ANTHROPIC_PROFILE"], "secrets"),
+            (&["ANTHROPIC_FEDERATION_RULE_ID"], "secrets"),
+            (&["ANTHROPIC_IDENTITY_TOKEN_FILE"], "secrets"),
+            (&["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"], "secrets"),
             (&[switch, "ANTHROPIC_API_KEY"], "secrets"),
             (&[switch], "secrets"),
             (&["ANTHROPIC_AUTH_TOKEN", switch], "secrets"),
@@ -1462,8 +1470,10 @@ mod tests {
         ];
         for (names, how) in sets {
             let (shown, signed_out) = claude_how_with(names);
-            let expected = expected_method(names.iter().copied());
+            let expected = expected_method(names.iter().copied(), false);
             let agreed = match (&shown, expected) {
+                // A credential Claude Code resolves itself (Decision 11).
+                (HowToSignIn::Secrets { help: None }, Expected::Any) => how == "secrets",
                 (HowToSignIn::Secrets { help: None }, Expected::Method(AuthMethod::ThirdParty)) => {
                     how == "secrets"
                 }

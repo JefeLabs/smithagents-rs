@@ -108,6 +108,30 @@ pub struct DeclaredCheck {
     pub signed_out_exit: Vec<i32>,
 }
 
+/// Two readings a real run can still change, each a switch of the service
+/// rather than a constant, so a test runs both sides and a run's findings
+/// flip one default. Both default to holding (real runs R3 and R6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInOptions {
+    /// Claude Code printed a `configDirectory` that resolves to another
+    /// folder than the daemon's own: another login was read, so the row reads
+    /// `other_sign_in` and holds. Off, it reads `unknown` and holds nothing.
+    pub hold_on_other_folder: bool,
+    /// A turn under the daemon's own folder printed an `apiKeySource` other
+    /// than `none`: a subscription login under the folder reports `none`, so
+    /// another source means another credential was used.
+    pub hold_on_other_key_under_own_folder: bool,
+}
+
+impl Default for SignInOptions {
+    fn default() -> SignInOptions {
+        SignInOptions {
+            hold_on_other_folder: true,
+            hold_on_other_key_under_own_folder: true,
+        }
+    }
+}
+
 /// What the service reads of the daemon, and where it keeps its record. The
 /// daemon's own is [`sources::DaemonSources`]; the timing tests give a fake.
 #[async_trait]
@@ -115,10 +139,16 @@ pub trait SignInSources: Send + Sync + 'static {
     /// Every row now, [`rows::ordered`]; runs nothing.
     async fn rows(&self) -> Vec<RowPlan>;
 
-    /// Runs `row`'s check. `None` when it has nothing of its own to
-    /// remember (a plugin row with A1's check alone: the next `rows` shows
-    /// it). Never signs in or out.
-    async fn check(&self, row: &RowPlan) -> Option<Checked>;
+    /// Runs `row`'s check against what `record` assigns, with the service's
+    /// `options`. `None` when it has nothing of its own to remember (a plugin
+    /// row with A1's check alone: the next `rows` shows it). Never signs in
+    /// or out.
+    async fn check(
+        &self,
+        row: &RowPlan,
+        record: &SignInsRecord,
+        options: &SignInOptions,
+    ) -> Option<Checked>;
 
     /// The record of the service's settings.
     async fn load(&self) -> SignInsRecord;
@@ -169,6 +199,7 @@ struct State {
 
 struct Inner {
     sources: Arc<dyn SignInSources>,
+    options: SignInOptions,
     bus: WeakEventBus,
     /// Cancelled by the daemon's token, or by [`SignInServiceHandle::shutdown`]
     /// (a child of the daemon's: cancelling it never cancels the daemon).
@@ -204,6 +235,7 @@ impl SignInService {
         SignInService {
             inner: Arc::new(Inner {
                 sources,
+                options: SignInOptions::default(),
                 bus: bus.downgrade(),
                 cancel: cancel.child_token(),
                 wake: Notify::new(),
@@ -214,6 +246,19 @@ impl SignInService {
                 settings: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    /// This service with `options` (the default when this is not called).
+    /// Called on a service no one else holds yet: before [`start`](Self::start)
+    /// and before the service is cloned; a service that is shared keeps the
+    /// options it has.
+    pub fn with_options(mut self, options: SignInOptions) -> SignInService {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.options = options;
+        } else {
+            tracing::warn!("the sign-in service's options were set after it was shared");
+        }
+        self
     }
 
     /// Derives the rows again, merges each with its last check, publishes
@@ -503,7 +548,8 @@ impl Inner {
         let place = self.permits.acquire().await;
         self.waiting.fetch_sub(1, Ordering::SeqCst);
         let _place = place.ok()?;
-        Some(self.sources.check(plan).await)
+        let record = self.record().await;
+        Some(self.sources.check(plan, &record, &self.options).await)
     }
 }
 
@@ -995,7 +1041,12 @@ mod tests {
             self.rows.lock().unwrap().clone()
         }
 
-        async fn check(&self, row: &RowPlan) -> Option<Checked> {
+        async fn check(
+            &self,
+            row: &RowPlan,
+            _record: &SignInsRecord,
+            _options: &SignInOptions,
+        ) -> Option<Checked> {
             let id = row.row.id.clone();
             *self.calls.lock().unwrap().entry(id.clone()).or_default() += 1;
             self.starts
@@ -1161,6 +1212,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the condition never held");
+    }
+
+    #[test]
+    fn the_options_hold_on_both_switches_by_default_and_each_switch_is_its_own() {
+        let held = SignInOptions::default();
+        assert!(held.hold_on_other_folder && held.hold_on_other_key_under_own_folder);
+        let folder_off = SignInOptions {
+            hold_on_other_folder: false,
+            ..held
+        };
+        let key_off = SignInOptions {
+            hold_on_other_key_under_own_folder: false,
+            ..held
+        };
+        assert!(!folder_off.hold_on_other_folder && folder_off.hold_on_other_key_under_own_folder);
+        assert!(key_off.hold_on_other_folder && !key_off.hold_on_other_key_under_own_folder);
     }
 
     #[tokio::test]
