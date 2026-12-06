@@ -70,8 +70,13 @@ pub fn unknown_version_sentence(program: AgentProgram) -> String {
     )
 }
 
-/// What a run of a program runs.
-#[derive(Debug, Clone)]
+/// The names of fixed variables, for a `Debug` that never prints a value.
+fn names_of(fixed: &[(String, String)]) -> Vec<&str> {
+    fixed.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// What a run of a program runs. `Debug` prints no path and no value.
+#[derive(Clone)]
 pub struct ProgramRun {
     pub program: AgentProgram,
     /// The file the check found: a flag's, or the lookup's.
@@ -83,14 +88,35 @@ pub struct ProgramRun {
     pub rules: Arc<SignInRules>,
 }
 
-/// What a container needs of a program: no file of this computer. Holds no
-/// path and no value, so `Debug` derives.
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for ProgramRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramRun")
+            .field("program", &self.program)
+            .field("version", &self.version)
+            .field("fixed_env", &names_of(&self.fixed_env))
+            .field("default_model", &self.default_model)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a container needs of a program: no file of this computer. `Debug`
+/// prints the names of the fixed variables, never a value.
+#[derive(Clone)]
 pub struct ProgramBinding {
     pub program: AgentProgram,
     pub fixed_env: Vec<(String, String)>,
     pub default_model: Option<String>,
     pub rules: Arc<SignInRules>,
+}
+
+impl std::fmt::Debug for ProgramBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramBinding")
+            .field("program", &self.program)
+            .field("fixed_env", &names_of(&self.fixed_env))
+            .field("default_model", &self.default_model)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a program does not run.
@@ -654,17 +680,16 @@ impl ProgramService {
             .map(|(_, provider)| provider)
     }
 
-    /// The state of `program` from `held`, the answer of a check of its
-    /// plugin's commands (`None`: no check has ended). Runs nothing, checks
-    /// nothing, logs nothing: the one place a held answer becomes a state.
-    fn derive(&self, program: AgentProgram, held: Option<&CommandsChecked>) -> Derived {
+    /// The provider of `program` when its plugin's commands may be used: the
+    /// first refusals of `derive` and of `binding`, in one place.
+    fn usable_provider(&self, program: AgentProgram) -> Result<&AgentProvider, Unusable> {
         let Some(provider) = self.provider(program) else {
-            return Derived::Refused(Unusable::Unsupported { program });
+            return Err(Unusable::Unsupported { program });
         };
         let plugin_id = provider.plugin_id.as_str();
         let view = self.plugins.view();
         if !view.commands_usable(plugin_id) {
-            return Derived::Refused(if view.disabled(plugin_id) {
+            return Err(if view.disabled(plugin_id) {
                 Unusable::TurnedOff {
                     program,
                     plugin_id: plugin_id.to_owned(),
@@ -673,6 +698,17 @@ impl ProgramService {
                 Unusable::Unsupported { program }
             });
         }
+        Ok(provider)
+    }
+
+    /// The state of `program` from `held`, the answer of a check of its
+    /// plugin's commands (`None`: no check has ended). Runs nothing, checks
+    /// nothing, logs nothing: the one place a held answer becomes a state.
+    fn derive(&self, program: AgentProgram, held: Option<&CommandsChecked>) -> Derived {
+        let provider = match self.usable_provider(program) {
+            Ok(provider) => provider,
+            Err(unusable) => return Derived::Refused(unusable),
+        };
         if !can_run(program) {
             return Derived::Refused(Unusable::Unsupported { program });
         }
@@ -749,21 +785,7 @@ impl ProgramService {
     /// not be used (as `runnable` refuses). Never `Missing` or `TooOld`, and
     /// it does not ask whether an adapter exists: the container check does.
     pub fn binding(&self, program: AgentProgram) -> Result<ProgramBinding, Unusable> {
-        let Some(provider) = self.provider(program) else {
-            return Err(Unusable::Unsupported { program });
-        };
-        let plugin_id = provider.plugin_id.as_str();
-        let view = self.plugins.view();
-        if !view.commands_usable(plugin_id) {
-            return Err(if view.disabled(plugin_id) {
-                Unusable::TurnedOff {
-                    program,
-                    plugin_id: plugin_id.to_owned(),
-                }
-            } else {
-                Unusable::Unsupported { program }
-            });
-        }
+        let provider = self.usable_provider(program)?;
         Ok(ProgramBinding {
             program,
             fixed_env: provider.fixed_env(),
@@ -1460,5 +1482,32 @@ mod tests {
             bus.subscribe(None).unwrap().live.try_recv().is_err(),
             "bus stays healthy after program service handle shutdown"
         );
+    }
+
+    #[test]
+    fn a_program_s_debug_prints_the_names_of_its_variables_and_never_a_value() {
+        let fixed = vec![("SA_FIXED_NAME".to_owned(), "fixed-value-7c1e".to_owned())];
+        let binding = ProgramBinding {
+            program: AgentProgram::ClaudeCode,
+            fixed_env: fixed.clone(),
+            default_model: Some("a-model".to_owned()),
+            rules: Arc::new(SignInRules::default()),
+        };
+        let run = ProgramRun {
+            program: AgentProgram::ClaudeCode,
+            file: PathBuf::from("/path/to/claude"),
+            version: None,
+            fixed_env: fixed,
+            default_model: Some("a-model".to_owned()),
+            rules: Arc::new(SignInRules::default()),
+        };
+        for text in [format!("{binding:?}"), format!("{run:?}")] {
+            assert!(
+                text.contains("SA_FIXED_NAME") && text.contains("a-model"),
+                "{text}"
+            );
+            assert!(!text.contains("fixed-value-7c1e"), "{text}");
+        }
+        assert!(!format!("{run:?}").contains("/path/to/claude"));
     }
 }

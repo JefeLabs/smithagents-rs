@@ -74,7 +74,19 @@ impl ContainerCode {
     pub fn status(self) -> StatusCode {
         match self {
             Self::CloneFailed | Self::DeliveryFailed => StatusCode::BAD_GATEWAY,
-            _ => StatusCode::CONFLICT,
+            Self::Unavailable
+            | Self::ImageMissing
+            | Self::FromBranch
+            | Self::ProgramUnsupported
+            | Self::SignInNeedsToken
+            | Self::EnvCollision
+            | Self::WorkMissing
+            | Self::NeedsRemote
+            | Self::RemoteNotHttps
+            | Self::UndeliveredWork
+            | Self::NeedsContainer
+            | Self::NothingToDeliver
+            | Self::DeliveryCredentialMissing => StatusCode::CONFLICT,
         }
     }
 }
@@ -205,9 +217,8 @@ mod tests {
             e.to_string(),
             "The variable SA_SECRET_NAME is one the container engine's command needs here, so an agent in a container cannot be given it. Use another name."
         );
-        assert!(
-            !e.logged().contains("SA_SECRET_NAME") && !format!("{e:?}").contains("SA_SECRET_NAME")
-        );
+        assert_eq!(e.logged(), "refused: container_env_collision");
+        assert!(!format!("{e:?}").contains("SA_SECRET_NAME"));
         assert_eq!(
             program_unsupported(AgentProgram::Agy),
             "agy does not run in a container yet. Choose Claude Code, or a worktree."
