@@ -189,19 +189,21 @@ fn plugin_or_provider_row(
     }
 }
 
-/// The statuses of the plugin's sign-in keys, in the manifest's order.
-fn key_statuses<'a>(plugin: &PluginSignIn, overview: &'a SecretsOverview) -> Vec<&'a SecretStatus> {
-    let Some(of) = overview
+/// The status of each of the plugin's sign-in keys, in the manifest's
+/// order; `None` for a key the overview has no status for, which counts as
+/// `unchecked`.
+fn key_statuses<'a>(
+    plugin: &PluginSignIn,
+    overview: &'a SecretsOverview,
+) -> Vec<Option<&'a SecretStatus>> {
+    let of = overview
         .plugins
         .iter()
-        .find(|of| of.plugin_id == plugin.plugin_id)
-    else {
-        return Vec::new();
-    };
+        .find(|of| of.plugin_id == plugin.plugin_id);
     plugin
         .keys
         .iter()
-        .filter_map(|key| of.secrets.iter().find(|secret| secret.key == *key))
+        .map(|key| of?.secrets.iter().find(|secret| secret.key == *key))
         .collect()
 }
 
@@ -237,7 +239,7 @@ fn refusal(state: &PluginState) -> Option<&str> {
 /// What a plugin row's secrets say: the worst of its keys, or a refusal.
 fn plugin_reading(plugin: &PluginSignIn, name: &str, overview: &SecretsOverview) -> Reading {
     let statuses = key_statuses(plugin, overview);
-    let checked_at = newest(statuses.iter().map(|secret| secret.checked_at));
+    let checked_at = newest(statuses.iter().map(|s| s.and_then(|s| s.checked_at)));
     if let Some(message) = refusal(&plugin.state) {
         return Reading {
             state: SignInState::Refused,
@@ -245,10 +247,13 @@ fn plugin_reading(plugin: &PluginSignIn, name: &str, overview: &SecretsOverview)
             checked_at,
         };
     }
-    let states = statuses.iter().map(|secret| sign_in_state(secret.state));
+    let states = statuses
+        .iter()
+        .map(|s| s.map_or(SignInState::Unchecked, |s| sign_in_state(s.state)));
+    let present: Vec<&SecretStatus> = statuses.iter().flatten().copied().collect();
     Reading {
         state: worst(states).unwrap_or(SignInState::Unchecked),
-        message: secrets_message(&statuses),
+        message: secrets_message(&present),
         checked_at,
     }
 }
@@ -394,7 +399,7 @@ pub fn provider_row(plugin: &PluginSignIn, overview: &SecretsOverview) -> Option
 /// command lines (Decision 20), or its token when a sign-in variable is in
 /// effect, which is not signed out.
 fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
-    if let Some(variable) = facts.variables.first() {
+    if let Some(variable) = facts.variables.iter().min() {
         let token = HowToSignIn::Token {
             variable: variable.clone(),
         };
@@ -1354,5 +1359,79 @@ mod tests {
                 "plugin:zeta"
             ]
         );
+    }
+
+    #[test]
+    fn an_app_row_comes_last() {
+        let app = plan_of("app:coder", SignInKind::App, "Coder", None);
+        let plugin = plan_of("plugin:zeta", SignInKind::Plugin, "zeta", None);
+        let ids: Vec<String> = ordered(vec![app, plugin])
+            .into_iter()
+            .map(|p| p.row.id)
+            .collect();
+        assert_eq!(ids, ["plugin:zeta", "app:coder"]);
+    }
+
+    #[test]
+    fn a_key_with_no_status_counts_as_unchecked() {
+        let two = facts("jira", "Jira", None, &["a", "b"], &[]);
+        let o = overview(&[("jira", &[secret("a", SecretState::Ok, None)])]);
+        assert_eq!(
+            plugin_row(&two, &o).unwrap().row.state,
+            SignInState::Unchecked
+        );
+        let none = overview(&[]);
+        assert_eq!(
+            plugin_row(&two, &none).unwrap().row.state,
+            SignInState::Unchecked
+        );
+    }
+
+    #[test]
+    fn the_token_variable_does_not_depend_on_the_order() {
+        let row = agents_row(&AgentsFacts {
+            variables: vec![
+                "CLAUDE_CODE_OAUTH_TOKEN".into(),
+                "ANTHROPIC_API_KEY".into(),
+                "CLAUDE_CONFIG_DIR".into(),
+            ],
+            ..claude_facts()
+        });
+        assert_eq!(
+            row.row.sign_in,
+            Some(HowToSignIn::Token {
+                variable: "ANTHROPIC_API_KEY".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_unusable_provider_with_a_check_is_unknown_and_keeps_its_check() {
+        let sentence = "Fake Vault needs Fake Vault CLI (fake-vault): not installed";
+        let o = overview_with_provider(false, Some(sentence));
+        let plan = provider_row(&vault_facts(), &o).unwrap();
+        assert_eq!(
+            (plan.row.state, plan.row.message.as_deref()),
+            (SignInState::Unknown, Some(sentence))
+        );
+        assert!(matches!(
+            plan.check,
+            RowCheck::Plugin {
+                declared: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_manifest_refuses_a_control_character_in_the_text_a_row_shows() {
+        let with_label =
+            VAULT_LIKE.replace("label = \"Fake Vault\"", "label = \"Fake\\u0007 Vault\"");
+        assert!(with_label.contains("u0007"));
+        assert!(Manifest::parse(&with_label).is_err());
+        let with_help = VAULT_LIKE.replace("where the daemon runs", "where\\nthe daemon runs");
+        assert!(Manifest::parse(&with_help).is_err());
+        let secret_help = GITHUB_LIKE.replace("Run: gh auth login", "Run:\\u0007 gh");
+        assert!(Manifest::parse(&secret_help).is_err());
     }
 }

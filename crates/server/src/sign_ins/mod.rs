@@ -23,8 +23,8 @@ pub struct RowPlan {
 /// What a check of one row runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowCheck {
-    /// Nothing runs: agy, Codex, an installed plugin, a plugin with nothing
-    /// to run.
+    /// Nothing runs: the agents row of a program this daemon cannot run
+    /// (agy and Codex).
     None,
     /// `claude auth status --json`.
     ClaudeCode,
