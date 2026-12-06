@@ -165,11 +165,13 @@ pub fn expected_method<'a>(in_effect: impl IntoIterator<Item = &'a str>) -> Expe
     }
 }
 
-/// What is read of Claude Code's answer: three fields and the account.
+/// What is read of Claude Code's answer: four fields and the account.
 /// Nothing else of the answer (its paths, say) is kept. Its `Debug` prints
 /// the account as `Some(..)`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatusReading {
+    /// `loggedIn`, when it is a boolean.
+    pub logged_in: Option<bool>,
     pub auth_method: Option<AuthMethod>,
     pub ends_at: Option<DateTime<Utc>>,
     pub account: Option<Account>,
@@ -218,6 +220,7 @@ pub fn parse_status(out: &[u8]) -> Option<StatusReading> {
         return None;
     }
     Some(StatusReading {
+        logged_in: value.get("loggedIn").and_then(Value::as_bool),
         auth_method: value
             .get("authMethod")
             .and_then(Value::as_str)
@@ -432,11 +435,12 @@ fn read_outcome(in_effect: &[String], reading: StatusReading, at: DateTime<Utc>)
 
 /// The state and the sentence of a run's ending, given the names in effect.
 pub fn outcome(in_effect: &[String], run: StatusRun, at: DateTime<Utc>) -> Checked {
-    // No sign-in is no sign-in: an answer that says `none` is signed out at
-    // any exit status.
+    // No sign-in is no sign-in: an answer that says `none`, or `loggedIn:
+    // false`, is signed out at any exit status.
     if let StatusRun::Exited { out, .. } = &run {
-        let says_none =
-            parse_status(out).is_some_and(|r| r.auth_method == Some(AuthMethod::Nothing));
+        let says_none = parse_status(out).is_some_and(|r| {
+            r.auth_method == Some(AuthMethod::Nothing) || r.logged_in == Some(false)
+        });
         if says_none {
             return signed_out(in_effect, at);
         }
@@ -871,6 +875,29 @@ mod tests {
             assert_eq!(readings.ends_by, None);
             assert_eq!(readings.account, None);
         }
+    }
+
+    #[test]
+    fn logged_in_false_reads_signed_out_whatever_the_exit_status() {
+        let token = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
+        for body in [
+            r#"{"loggedIn": false}"#,
+            r#"{"loggedIn": false, "authMethod": "claude.ai"}"#,
+        ] {
+            for code in [0, 1, 3] {
+                for in_effect in [&[][..], &token[..]] {
+                    let c = outcome(in_effect, exited(code, body.as_bytes()), at());
+                    assert_eq!(c.state, SignInState::SignedOut, "{body} exit {code}");
+                }
+            }
+        }
+        // `loggedIn: true`, or no `loggedIn`, changes nothing
+        let c = outcome(
+            &[],
+            exited(0, br#"{"loggedIn": true, "authMethod": "claude.ai"}"#),
+            at(),
+        );
+        assert_eq!(c.state, SignInState::SignedIn);
     }
 
     #[test]
