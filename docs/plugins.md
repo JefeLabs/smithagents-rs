@@ -1419,8 +1419,9 @@ sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
 ### Limits
 
 16 monitors in a plugin, 200 in a daemon, a message of at most 256
-characters, 500 open alerts for one `each` monitor, and 30 days of recovered
-alerts. A manifest's `[[monitors]]` is checked when the plugin loads; a
+characters, 500 open alerts for one `each` monitor, and recovered alerts kept
+for 30 days and, beside that, at most 5,000 a monitor: each purge keeps the
+newest 5,000 by when they were first seen and removes the rest. A manifest's `[[monitors]]` is checked when the plugin loads; a
 person's monitor, when it is made or replaced.
 
 ### The data this daemon keeps
@@ -1436,9 +1437,10 @@ record is not back yet stays open. A person's monitors are in the database
 and never in a file.
 
 A monitor that no loaded manifest declares and no person made, such as one of
-a plugin that stopped loading, is hidden and keeps its state and alerts. Both
-are removed when the daemon has not seen it for 30 days; every monitor it still
-knows is seen again by each purge.
+a plugin that stopped loading, is hidden and keeps its state and alerts; its
+alerts are not listed until its plugin loads again. Both are removed when the
+daemon has not seen it for 30 days; every monitor it still knows is seen again
+by each purge.
 
 ### What is not built
 
@@ -4146,7 +4148,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/monitors/{id}/enable`, `.../disable` | Turns a monitor on, evaluating it at once, or off, recovering the alerts it holds: 200 and the monitor. |
 | `POST /v1/monitors/{id}/mute` with `{"until": "<time>"}` or `{}` | Mutes a monitor, a plugin's too, until a time in RFC 3339 that is in the future, or for ever when the body is `{}` or empty: 200 and the monitor. |
 | `POST /v1/monitors/{id}/unmute` | Ends a monitor's mute, announcing nothing: 200 and the monitor. It takes no body. |
-| `GET /v1/alerts?state=&monitor=&before=&limit=` | Alerts, newest opened first: `state` is `open` (the default), `recovered` or `all`; `monitor`, a monitor's id; `before`, an alert's id, the alerts listed after it; `limit`, 1 to 500 (100 when left out; others are brought into that range). An alert still waiting out its `for` is not listed. |
+| `GET /v1/alerts?state=&monitor=&before=&limit=` | Alerts, newest opened first: `state` is `open` (the default), `recovered` or `all`; `monitor`, a monitor's id; `before`, an alert's id, the alerts listed after it; `limit`, 1 to 500 (100 when left out; others are brought into that range). An alert still waiting out its `for` is not listed. A query without `monitor=` lists only the alerts of the monitors `GET /v1/monitors` lists; `monitor=` still lists a hidden monitor's. |
 | `POST /v1/alerts/{id}/mute`, `.../unmute` | Mutes one alert, as a monitor's mute does, or ends its own mute: 200 and the alert. |
 | `GET /v1/records?shape=&filter=&sort=&limit=` | The first records of one shape over every resource of it, the records of [monitors over a shape](#where-monitors-come-from) (below). |
 
@@ -4370,7 +4372,9 @@ with their routes.
   give `muted` as it applies now: its own mute or its monitor's.
 - **The catalog's `monitors`** is the list `GET /v1/monitors` gives, in
   `GET /v1/catalog` beside `plugins` and `vocabulary`; a daemon that runs no
-  monitors gives `[]`, and an older client ignores the member.
+  monitors gives `[]`, and an older client ignores the member. The member is
+  also `[]` when the daemon cannot read its monitors just now (the rest of the
+  catalog stands): read `GET /v1/monitors` to know that none exist.
 - **Records by shape.** `GET /v1/records` answers `{"records": [...],
   "more": <bool>, "left_out": [...]}`: each record is `{"plugin_id",
   "resource", "item"}`, and each `left_out` entry `{"plugin_id", "resource",
@@ -4412,8 +4416,11 @@ with their routes.
   monitor a plugin ships cannot be changed or deleted: turn it on or off, or
   mute it`); `monitor_limit` (409, `this daemon already has 200 monitors`);
   for records, `invalid_shape` (400, `no such shape`), `invalid_filter` (400,
-  `the filter is not valid JSON`, `the filter is longer than 4096 bytes`, or
-  a sentence that names a role or a field of the resource, never a value)
+  `the filter is not valid JSON`, `the filter is longer than 4096 bytes`,
+  `the filter's status names a category this daemon does not know`, `the
+  filter's health names a tone this daemon does not know`, `the filter is
+  not valid: it names a field this resource does not have`, or another
+  sentence that names a role or a field of the resource, never a value)
   and `invalid_sort` (400, `sort is title, title:desc, updated_at or
   updated_at:desc`); and `bad_request` (400): `the body is not JSON`, `shape
   is required`, `unknown alert state`, `invalid alert id`, `limit must be a
@@ -5015,7 +5022,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
 | Monitors per plugin; monitors per daemon; a monitor's message | 16; 200; 256 characters |
-| Alerts open for one `each` monitor; recovered alerts kept | 500; 30 days |
+| Alerts open for one `each` monitor; recovered alerts kept | 500; 30 days, and at most 5,000 a monitor |
 | A person's monitor, as a request body | 16 KiB |
 | A listing of alerts: `limit`; records by shape: `limit` | 1 to 500 (default 100); 1 to 200 (default 50) |
 | Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
