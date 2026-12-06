@@ -77,7 +77,7 @@ pub fn holds(inputs: &Inputs<'_>) -> Vec<Hold> {
     } = *inputs;
     let mut holds = Vec::new();
     if limits.hold_on_plan_limit {
-        holds.extend(plan_hold(plan, now));
+        holds.extend(plan_holds(plan, now));
     }
     if let Some(budget) = reached(limits.tokens_per_week, week) {
         holds.push(Hold::TokensWeek {
@@ -177,29 +177,40 @@ pub fn believed_reset_at(
     resets_at.filter(|&reset| reset > seen_at && reset - seen_at <= PLAN_RESET_MAX)
 }
 
-/// The plan hold the newest reading makes (the later in `plan` of equal
-/// `seen_at`): none unless it is `rejected`, and none from its end on. Its
-/// end is its reset time; a reset time that is missing, not after the
-/// reading or more than [`PLAN_RESET_MAX`] after it is not believed, and the
-/// hold then ends [`PLAN_RETRY_AFTER`] after the reading.
-pub fn plan_hold(plan: &[PlanWindow], now: DateTime<Utc>) -> Option<Hold> {
-    // `max_by_key` gives the last of equal keys: the later in `plan`.
-    let newest = plan.iter().max_by_key(|w| w.seen_at)?;
-    if newest.status != PlanStatus::Rejected {
-        return None;
-    }
-    let resets_at = believed_reset(newest);
-    let until = resets_at.unwrap_or(newest.seen_at + PLAN_RETRY_AFTER);
-    (now < until).then(|| Hold::Plan {
-        program: AgentProgram::ClaudeCode,
-        window: newest.window.clone(),
-        resets_at,
-        until,
-    })
+/// One plan hold per program whose newest reading (the later in `plan` of
+/// equal `seen_at`, among that program's windows) is `rejected` and not
+/// ended, in the order of [`AgentProgram::ALL`]. A program's reading never
+/// decides for another program. A hold ends at its reset time; a reset time
+/// that is missing, not after the reading or more than [`PLAN_RESET_MAX`]
+/// after it is not believed, and the hold then ends [`PLAN_RETRY_AFTER`]
+/// after the reading.
+pub fn plan_holds(plan: &[PlanWindow], now: DateTime<Utc>) -> Vec<Hold> {
+    AgentProgram::ALL
+        .into_iter()
+        .filter_map(|program| {
+            // `max_by_key` gives the last of equal keys: the later in `plan`.
+            let newest = plan
+                .iter()
+                .filter(|w| w.program == program)
+                .max_by_key(|w| w.seen_at)?;
+            if newest.status != PlanStatus::Rejected {
+                return None;
+            }
+            let resets_at = believed_reset(newest);
+            let until = resets_at.unwrap_or(newest.seen_at + PLAN_RETRY_AFTER);
+            (now < until).then(|| Hold::Plan {
+                program,
+                window: newest.window.clone(),
+                resets_at,
+                until,
+            })
+        })
+        .collect()
 }
 
-/// The readings the status shows, by window name: each until its reset time
-/// passes when that is believed (as [`plan_hold`] believes it), else for
+/// The readings the status shows, sorted by program (in the order of
+/// [`AgentProgram::ALL`]) and then window name: each until its reset time
+/// passes when that is believed (as [`plan_holds`] believes it), else for
 /// [`PLAN_SHOWN_MAX`] after it was read. So a `plan` hold always names a
 /// window the status shows.
 pub fn shown_plan(plan: &[PlanWindow], now: DateTime<Utc>) -> Vec<PlanWindow> {
@@ -211,23 +222,28 @@ pub fn shown_plan(plan: &[PlanWindow], now: DateTime<Utc>) -> Vec<PlanWindow> {
         })
         .cloned()
         .collect();
-    shown.sort_by(|a, b| a.window.cmp(&b.window));
+    shown.sort_by(|a, b| (a.program, &a.window).cmp(&(b.program, &b.window)));
     shown
 }
 
-/// The holds on every intent, and the repositories a `disk` hold keeps
-/// waiting.
+/// The holds on every intent, the programs a `plan` hold keeps waiting and
+/// the repositories a `disk` hold keeps waiting. A plan hold is its
+/// program's, whatever [`Hold::on_every_intent`] says for the app.
 pub fn split(holds: &[Hold]) -> StartGate {
     let mut gate = StartGate::default();
     for hold in holds {
-        if hold.on_every_intent() {
-            gate.all.push(hold.clone());
-        } else if let Hold::Disk {
-            repo_id: Some(repo_id),
-            ..
-        } = hold
-        {
-            gate.repos.insert(*repo_id);
+        match hold {
+            Hold::Plan { program, .. } => {
+                gate.programs.insert(*program);
+            }
+            Hold::Disk {
+                repo_id: Some(repo_id),
+                ..
+            } => {
+                gate.repos.insert(*repo_id);
+            }
+            _ if hold.on_every_intent() => gate.all.push(hold.clone()),
+            _ => {}
         }
     }
     gate
@@ -321,6 +337,26 @@ mod tests {
             resets_at: resets_at.map(t),
             seen_at: t(seen_at),
         }
+    }
+
+    fn reading_of(
+        program: AgentProgram,
+        window: &str,
+        status: PlanStatus,
+        seen_at: &str,
+        resets_at: Option<&str>,
+    ) -> PlanWindow {
+        PlanWindow {
+            program,
+            ..reading(window, status, seen_at, resets_at)
+        }
+    }
+
+    /// The one plan hold of a table that has at most one program's readings.
+    fn plan_hold(plan: &[PlanWindow], now: DateTime<Utc>) -> Option<Hold> {
+        let mut holds = plan_holds(plan, now);
+        assert!(holds.len() <= 1, "one program's readings, one hold");
+        holds.pop()
     }
 
     /// A period with `counted_tokens` used; the rules read only those and
@@ -506,7 +542,9 @@ mod tests {
         ];
         assert_eq!(case.holds(), expected);
         let gate = split(&case.holds());
-        assert_eq!(gate.all, expected[..7]);
+        // The plan hold is its program's: it is in `programs`, not in `all`.
+        assert_eq!(gate.all, expected[1..7]);
+        assert_eq!(gate.programs, HashSet::from([AgentProgram::ClaudeCode]));
         assert_eq!(gate.repos, HashSet::from([r]));
 
         // The same inputs with every limit off: no hold at all.
@@ -783,6 +821,171 @@ mod tests {
     }
 
     #[test]
+    fn each_program_has_its_own_plan_hold() {
+        use AgentProgram::{ClaudeCode, Codex};
+        use PlanStatus::{Allowed, Rejected};
+        let reset = "2026-11-28T17:40:00Z";
+        let held = |program| Hold::Plan {
+            program,
+            window: "five_hour".into(),
+            resets_at: Some(t(reset)),
+            until: t(reset),
+        };
+        let rejected =
+            |program, seen| reading_of(program, "five_hour", Rejected, seen, Some(reset));
+        let allowed = |program, seen| reading_of(program, "five_hour", Allowed, seen, None);
+
+        // One program rejected, another allowed: one hold, the rejected one's.
+        let plan = vec![
+            rejected(ClaudeCode, "2026-11-28T14:10:00Z"),
+            allowed(Codex, "2026-11-28T14:20:00Z"),
+        ];
+        assert_eq!(plan_holds(&plan, now()), [held(ClaudeCode)]);
+
+        // Both rejected: two holds, in the order of `AgentProgram::ALL`,
+        // whatever the order of the readings.
+        let plan = vec![
+            rejected(Codex, "2026-11-28T14:10:00Z"),
+            rejected(ClaudeCode, "2026-11-28T14:20:00Z"),
+        ];
+        assert_eq!(plan_holds(&plan, now()), [held(ClaudeCode), held(Codex)]);
+
+        // The newest reading of a program decides for that program only: a
+        // newer allowed reading of Codex ends Codex's hold, not Claude Code's.
+        let plan = vec![
+            rejected(ClaudeCode, "2026-11-28T14:00:00Z"),
+            rejected(Codex, "2026-11-28T14:05:00Z"),
+            allowed(Codex, "2026-11-28T14:30:00Z"),
+        ];
+        assert_eq!(plan_holds(&plan, now()), [held(ClaudeCode)]);
+
+        // A program's rejected reading is not ended by another program's
+        // newer one, and nothing holds from the end on.
+        let plan = vec![
+            rejected(ClaudeCode, "2026-11-28T14:00:00Z"),
+            allowed(Codex, "2026-11-28T14:59:00Z"),
+        ];
+        assert_eq!(plan_holds(&plan, t("2026-11-28T17:40:00Z")), []);
+        assert_eq!(plan_holds(&[], now()), []);
+    }
+
+    #[test]
+    fn a_plan_hold_keeps_its_reset_rule() {
+        use AgentProgram::{ClaudeCode, Codex};
+        let seen = t("2026-11-28T14:52:00Z");
+        let rejected = |program, resets_at| PlanWindow {
+            program,
+            window: "five_hour".into(),
+            status: PlanStatus::Rejected,
+            utilization: None,
+            resets_at,
+            seen_at: seen,
+        };
+        // Claude Code's reset is believed; Codex's is not (30 days ahead), so
+        // its hold ends PLAN_RETRY_AFTER after its reading.
+        let plan = vec![
+            rejected(ClaudeCode, Some(seen + TimeDelta::hours(3))),
+            rejected(Codex, Some(seen + TimeDelta::days(30))),
+        ];
+        let holds = plan_holds(&plan, now());
+        assert_eq!(
+            holds,
+            [
+                Hold::Plan {
+                    program: ClaudeCode,
+                    window: "five_hour".into(),
+                    resets_at: Some(seen + TimeDelta::hours(3)),
+                    until: seen + TimeDelta::hours(3),
+                },
+                Hold::Plan {
+                    program: Codex,
+                    window: "five_hour".into(),
+                    resets_at: None,
+                    until: seen + PLAN_RETRY_AFTER,
+                },
+            ]
+        );
+        // Thirty minutes after the reading only Claude Code's hold stands.
+        let later = plan_holds(&plan, seen + PLAN_RETRY_AFTER);
+        assert_eq!(later, holds[..1]);
+    }
+
+    #[test]
+    fn the_gate_names_the_held_programs() {
+        let plan_hold = Hold::Plan {
+            program: AgentProgram::ClaudeCode,
+            window: "five_hour".into(),
+            resets_at: None,
+            until: t("2026-11-28T17:40:00Z"),
+        };
+        let gate = split(std::slice::from_ref(&plan_hold));
+        assert_eq!(
+            gate.programs,
+            HashSet::from([AgentProgram::ClaudeCode]),
+            "the plan hold names its program"
+        );
+        assert!(gate.all.is_empty(), "and holds no intent of another");
+        assert!(gate.repos.is_empty());
+
+        // A hold of the machine still holds every intent.
+        let cpu = Hold::Cpu {
+            percent: 91.3,
+            max_percent: 85,
+        };
+        let gate = split(&[plan_hold, cpu.clone()]);
+        assert_eq!(gate.all, [cpu]);
+        assert_eq!(gate.programs, HashSet::from([AgentProgram::ClaudeCode]));
+
+        // Two programs' plan holds name both.
+        let plan = vec![
+            reading_of(
+                AgentProgram::Codex,
+                "five_hour",
+                PlanStatus::Rejected,
+                "2026-11-28T14:10:00Z",
+                Some("2026-11-28T17:40:00Z"),
+            ),
+            reading(
+                "five_hour",
+                PlanStatus::Rejected,
+                "2026-11-28T14:20:00Z",
+                Some("2026-11-28T17:40:00Z"),
+            ),
+        ];
+        assert_eq!(
+            split(&plan_holds(&plan, now())).programs,
+            HashSet::from([AgentProgram::ClaudeCode, AgentProgram::Codex])
+        );
+    }
+
+    #[test]
+    fn shown_plan_is_sorted_by_program_then_window() {
+        use AgentProgram::{ClaudeCode, Codex};
+        use PlanStatus::Allowed;
+        let read =
+            |program, window| reading_of(program, window, Allowed, "2026-11-28T14:00:00Z", None);
+        let plan = vec![
+            read(Codex, "five_hour"),
+            read(ClaudeCode, "seven_day"),
+            read(Codex, "weekly"),
+            read(ClaudeCode, "five_hour"),
+        ];
+        let shown: Vec<(AgentProgram, String)> = shown_plan(&plan, now())
+            .into_iter()
+            .map(|w| (w.program, w.window))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (ClaudeCode, "five_hour".to_owned()),
+                (ClaudeCode, "seven_day".to_owned()),
+                (Codex, "five_hour".to_owned()),
+                (Codex, "weekly".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn an_unbelievable_reset_holds_thirty_minutes() {
         let seen = t("2026-11-28T14:52:00Z");
         let rejected = |resets_at: Option<DateTime<Utc>>| {
@@ -941,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_hold_always_names_a_window_that_is_shown() {
+    fn a_plan_hold_names_a_window_the_status_shows() {
         let seen = t("2026-11-28T14:52:00Z");
         let mut held = 0;
         for reset in [
@@ -953,14 +1156,19 @@ mod tests {
             Some(seen + TimeDelta::days(8) + secs(1)),
             Some(seen + TimeDelta::days(30)),
         ] {
-            let plan = vec![PlanWindow {
-                program: AgentProgram::ClaudeCode,
-                window: "five_hour".into(),
-                status: PlanStatus::Rejected,
-                utilization: None,
-                resets_at: reset,
-                seen_at: seen,
-            }];
+            // Both programs' readings at once: each hold names a window of
+            // its own program that the status shows.
+            let plan: Vec<PlanWindow> = [AgentProgram::ClaudeCode, AgentProgram::Codex]
+                .into_iter()
+                .map(|program| PlanWindow {
+                    program,
+                    window: "five_hour".into(),
+                    status: PlanStatus::Rejected,
+                    utilization: None,
+                    resets_at: reset,
+                    seen_at: seen,
+                })
+                .collect();
             for at in [
                 seen,
                 seen + TimeDelta::minutes(29),
@@ -968,17 +1176,25 @@ mod tests {
                 seen + TimeDelta::hours(3) - secs(1),
                 seen + TimeDelta::days(8) - secs(1),
             ] {
-                if let Some(Hold::Plan { window, .. }) = plan_hold(&plan, at) {
+                for hold in plan_holds(&plan, at) {
+                    let Hold::Plan {
+                        program, window, ..
+                    } = hold
+                    else {
+                        panic!("a plan hold is a Hold::Plan");
+                    };
                     held += 1;
                     let shown = shown_plan(&plan, at);
                     assert!(
-                        shown.iter().any(|w| w.window == window),
+                        shown
+                            .iter()
+                            .any(|w| w.program == program && w.window == window),
                         "reset {reset:?}, at {at}: held by a window not shown"
                     );
                 }
             }
         }
-        assert!(held > 10, "the table holds often enough to mean something");
+        assert!(held > 20, "the table holds often enough to mean something");
     }
 
     #[test]

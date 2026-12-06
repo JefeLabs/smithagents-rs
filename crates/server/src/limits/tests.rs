@@ -580,18 +580,17 @@ async fn a_rejected_reading_holds_until_its_reset_also_after_a_restart() {
         })
         .await
         .unwrap();
-    let held = [Hold::Plan {
-        program: AgentProgram::ClaudeCode,
-        window: "five_hour".into(),
-        resets_at: Some(t("2026-11-28T17:40:00Z")),
-        until: t("2026-11-28T17:40:00Z"),
-    }];
-    assert_eq!(f.m.gate().await.unwrap().all, held);
+    // The plan hold is its program's: the gate names the program, and no
+    // intent of another program is held by it.
+    let held = HashSet::from([AgentProgram::ClaudeCode]);
+    let gate = f.m.gate().await.unwrap();
+    assert_eq!((gate.all.is_empty(), gate.programs), (true, held.clone()));
 
     let again = f.monitor();
-    assert_eq!(again.gate().await.unwrap().all, held);
+    assert_eq!(again.gate().await.unwrap().programs, held);
     f.clock.set(t("2026-11-28T17:40:00Z"));
-    assert!(again.gate().await.unwrap().all.is_empty());
+    let gate = again.gate().await.unwrap();
+    assert!(gate.all.is_empty() && gate.programs.is_empty());
 }
 
 #[tokio::test]

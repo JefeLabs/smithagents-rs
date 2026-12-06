@@ -71,7 +71,8 @@ impl IntentService {
     /// limit off (or no monitor) that is all, and `waiting` is 0: the gate is
     /// not asked, so nothing in the limits can fail or hold a start. Else,
     /// when the gate has no hold on every intent, `next_startable` with the
-    /// held folders and the gate's repositories, of which only the first
+    /// held folders, the gate's repositories and the intents of the programs
+    /// the gate names (a plan hold: they take no slot), of which only the first
     /// while starts are spaced (so Send and the scheduler start the same,
     /// oldest intent); with a hold on every intent, none. `waiting` counts
     /// the ids of the first list that are not in the second. A gate that
@@ -85,6 +86,7 @@ impl IntentService {
         let AgentDefaults {
             queue_limit: limit,
             limits,
+            program: default_program,
             ..
         } = self.agent_defaults().await?;
         let mut held = self.held_folders().await?;
@@ -100,6 +102,23 @@ impl IntentService {
             // A repository whose disk is under the floor waits as a held
             // folder does: its intents take no slot.
             held.extend(gate.repos);
+            // The same for a program a plan hold keeps waiting: its intents
+            // (under the intent's own program, else the default) take no slot.
+            let open: Vec<Intent>;
+            let queued = if gate.programs.is_empty() {
+                queued
+            } else {
+                open = queued
+                    .iter()
+                    .filter(|i| {
+                        !gate
+                            .programs
+                            .contains(&i.program.unwrap_or(default_program))
+                    })
+                    .cloned()
+                    .collect();
+                &open
+            };
             queue::next_startable(queued, resolved, running, limit, &held)
         } else {
             Vec::new()

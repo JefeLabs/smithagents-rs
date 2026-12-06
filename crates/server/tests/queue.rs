@@ -1952,6 +1952,175 @@ async fn the_plans_reset_time_ends_its_hold() {
     f.wait_sent(x.id).await;
 }
 
+impl Fx {
+    /// Gives a stored intent its own program.
+    async fn set_intent_program(&self, id: IntentId, program: AgentProgram) {
+        let mut intent = self.get(id).await;
+        intent.program = Some(program);
+        self.store
+            .save_intent(&intent)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the intent: {e}"));
+    }
+
+    /// A reading of `program`'s plan, as a turn of its agent reports it.
+    async fn plan_of(&self, program: AgentProgram, resets_in: TimeDelta) {
+        let reading = RateLimitReading {
+            resets_at: Some(now() + resets_in),
+            ..refusing_plan()
+        };
+        self.limits
+            .record_plan(program, &reading)
+            .await
+            .unwrap_or_else(|e| panic!("could not record the reading: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_claude_code_reading_holds_a_claude_code_intent_and_not_a_codex_one() {
+    let (f, _plugins) = fx_with_programs().await;
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    // Two queued intents, one under the default program (Claude Code), one
+    // under Codex; both wait on a dependency so Send starts neither.
+    let base = f.intent("base", &[]).await;
+    let held = f.intent("held", &[base.id]).await;
+    let other = f.intent("other", &[base.id]).await;
+    for id in [held.id, other.id] {
+        assert_eq!(f.svc.send(id).await.unwrap().state, IntentState::Queued);
+    }
+    f.set_intent_program(other.id, AgentProgram::Codex).await;
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+
+    // The Claude Code intent waits: nothing tried, no error, no agent.
+    let stored = f.get(held.id).await;
+    assert_eq!(
+        (stored.state, stored.last_start_error),
+        (IntentState::Queued, None)
+    );
+    assert!(f.agents_for(held.id).await.is_empty());
+    // The Codex intent was tried: the first half's program check refused it.
+    let stored = f.get(other.id).await;
+    assert_eq!(stored.state, IntentState::Queued);
+    assert!(
+        stored
+            .last_start_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("could not start the agent:")),
+        "{:?}",
+        stored.last_start_error
+    );
+    assert!(f.agents_for(other.id).await.is_empty());
+    assert_eq!(f.limits.waiting(), 1, "the held intent counts as waiting");
+}
+
+#[tokio::test]
+async fn the_default_program_decides_for_an_intent_that_names_none() {
+    let f = fx().await;
+    // Claude Code's plan refuses (the reading every test starts with), and
+    // the daemon's default program is Codex: an intent that names none is
+    // Codex's, and nothing holds it.
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            program: AgentProgram::Codex,
+            queue_limit: None,
+            limits: Limits {
+                hold_on_plan_limit: true,
+                ..Limits::default()
+            },
+            ..AgentDefaults::default()
+        })
+        .await
+        .unwrap();
+    // An older intent that names Claude Code is held by its plan hold, and
+    // (a plan hold spaces starts) it does not keep the newer one waiting.
+    let y = f.intent("y", &[]).await;
+    f.set_intent_program(y.id, AgentProgram::ClaudeCode).await;
+    assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+    assert_eq!(f.state(y.id).await, IntentState::Queued);
+    assert!(f.agents_for(y.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_plan_hold_ends_at_its_reset_and_the_intent_starts() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    // Claude Code's window resets in an hour (the reading every test starts
+    // with), Codex's in half an hour.
+    f.plan_of(AgentProgram::Codex, TimeDelta::minutes(30)).await;
+    let claude = f.intent("claude", &[]).await;
+    let codex = f.intent("codex", &[]).await;
+    f.set_intent_program(codex.id, AgentProgram::Codex).await;
+    for id in [claude.id, codex.id] {
+        assert_eq!(f.svc.send(id).await.unwrap().state, IntentState::Queued);
+    }
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 2);
+
+    // Codex's reset passes: its intent starts, with no other call, and
+    // Claude Code's still waits.
+    f.clock.set(now() + TimeDelta::minutes(31));
+    f.limits.sample_now().await;
+    f.wait_sent(codex.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(claude.id).await, IntentState::Queued);
+    assert_eq!(f.limits.waiting(), 1);
+
+    f.clock
+        .set(now() + TimeDelta::hours(1) + TimeDelta::seconds(1));
+    f.limits.sample_now().await;
+    f.wait_sent(claude.id).await;
+}
+
+#[tokio::test]
+async fn budgets_add_up_every_program() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        tokens_per_day: Some(1_000),
+        ..Limits::default()
+    })
+    .await;
+    let usage = TurnUsage {
+        input_tokens: 300,
+        output_tokens: 300,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+    };
+    let (a, b) = (f.intent("a", &[]).await, f.intent("b", &[]).await);
+    f.limits
+        .record_polish(AgentProgram::ClaudeCode, a.id, &usage)
+        .await
+        .unwrap();
+    assert!(f.limits.status().await.unwrap().holds.is_empty());
+    f.limits
+        .record_polish(AgentProgram::Codex, b.id, &usage)
+        .await
+        .unwrap();
+    // Neither program's 600 reaches the budget; the two together do, and the
+    // hold is on every intent, whatever its program.
+    assert_eq!(
+        f.limits.status().await.unwrap().holds,
+        [Hold::TokensDay {
+            used: 1_200,
+            budget: 1_000,
+            until: t("2026-11-29T05:00:00Z")
+        }]
+    );
+}
+
 #[tokio::test]
 async fn send_under_a_hold_queues_and_the_intent_starts_when_it_ends() {
     let f = fx().await;
