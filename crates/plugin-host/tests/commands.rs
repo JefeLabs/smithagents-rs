@@ -608,9 +608,11 @@ async fn claude_where_its_installers_put_it_is_found_and_run() {
     )
     .unwrap();
     found_and_run(&r.join("npm/bin"), &target).await;
-    // Homebrew's /opt/homebrew/bin and /usr/local/bin: a 0775 folder on a
-    // shared group (e.g. macOS staff) is refused until tightened (`chmod g-w`),
-    // while private-group Linux keeps it.
+    // Folders laid out as Homebrew's /opt/homebrew/bin and /usr/local/bin, but
+    // 0775 in the test's own group: on a shared group (macOS staff) refused
+    // until tightened (`chmod g-w`), while private-group Linux keeps it. (The
+    // real ones are in `admin`, which the rule keeps on macOS: see the unit
+    // test of `dir_mode_ok`.)
     for prefix in ["opt-homebrew", "usr-local"] {
         let target = claude_at(&r.join(format!("{prefix}/Caskroom/claude-code/2.1.332/claude")));
         let bin = r.join(format!("{prefix}/bin"));

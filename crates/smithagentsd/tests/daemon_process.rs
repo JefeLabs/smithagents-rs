@@ -2883,7 +2883,7 @@ fn every_test_has_installing_mise_taken_away() {
 // the next one is not missed.
 #[test]
 fn every_cleared_environment_keeps_both_switches() {
-    const KEPT: [(&str, &str); 7] = [
+    const KEPT: [(&str, &str); 6] = [
         (
             "crates/smithagentsd/tests/daemon_process.rs",
             "spawn_in_env sets them",
@@ -2907,10 +2907,6 @@ fn every_cleared_environment_keeps_both_switches() {
         (
             "tools/fake-ssh/src/main.rs",
             "the fake remote's wrapper exports them",
-        ),
-        (
-            "tools/test-support/src/remote.rs",
-            "its wrapper exports them",
         ),
     ];
     fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {

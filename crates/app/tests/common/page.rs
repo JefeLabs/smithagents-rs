@@ -5,7 +5,9 @@
 //! Written after `app_root.rs`'s own helpers of the same names, which stay
 //! where they are.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
@@ -19,8 +21,10 @@ use smithagents_app::app_root::{AppRoot, AppRootOptions, RemoteOptions, ShellFac
 use smithagents_app::shell::Shell;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::status_bar::STATUS_MESSAGE_ID;
 use smithagents_app::views::workspaces::runtime_menu_id;
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
+use smithagents_center_host::RecordingHost;
 
 use super::remote::READY_PATIENCE;
 use super::root::{open_root_sized, recording_engine};
@@ -38,10 +42,27 @@ pub fn open_with(
     shells: ShellFactory,
     list_read_only: bool,
 ) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    let (window, root, _) = open_with_host(cx, home, list, remote, shells, list_read_only);
+    (window, root)
+}
+
+/// [`open_with`], and the recording engine the shells' tabs are opened on.
+pub fn open_with_host(
+    cx: &mut TestAppContext,
+    home: &Path,
+    list: Value,
+    remote: RemoteOptions,
+    shells: ShellFactory,
+    list_read_only: bool,
+) -> (
+    WindowHandle<Root>,
+    Entity<AppRoot>,
+    Rc<RefCell<RecordingHost>>,
+) {
     if !list.is_null() {
         std::fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     }
-    let (tab_host, _, _) = recording_engine();
+    let (tab_host, host, _) = recording_engine();
     let (window, root) = open_root_sized(
         cx,
         AppRootOptions {
@@ -59,7 +80,7 @@ pub fn open_with(
         .unwrap();
     cx.run_until_parked();
     frame(cx, window);
-    (window, root)
+    (window, root, host)
 }
 
 /// Draws a frame.
@@ -220,9 +241,19 @@ pub fn choose_in_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, label
 }
 
 /// Opens the menu of Workspace `id`'s first runtime, by its button on the
-/// runtime's row.
+/// runtime's row (its key is the Workspace's id while it has that id).
 pub fn open_runtime_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
-    click(cx, window, runtime_menu_id(id, 0));
+    open_menu_of(cx, window, id, &id.to_string());
+}
+
+/// Opens the menu of the row `key` of Workspace `id`, by its button.
+pub fn open_menu_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &WorkspaceId,
+    key: &str,
+) {
+    click(cx, window, runtime_menu_id(id, key));
 }
 
 /// Whether a dialog is open over the window, on a fresh frame.
@@ -249,6 +280,28 @@ pub fn shell_state(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<Sh
 /// The open shell.
 pub fn current_shell(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<Shell> {
     root.read_with(cx, |root, _| root.shell().clone())
+}
+
+/// The JSON file at `path`.
+pub fn read_json(path: &Path) -> Value {
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read the file: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("the file is not JSON: {e}"))
+}
+
+/// The status bar's message as the last frame drew it.
+pub fn status_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .find(STATUS_MESSAGE_ID)
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    text
 }
 
 /// The banner's text as a new frame draws it; empty when there is none.

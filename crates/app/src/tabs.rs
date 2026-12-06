@@ -410,7 +410,6 @@ impl CenterTabHost for PlaceholderHost {
         tracing::debug!(
             tab = spec.id.0,
             agent = %agent_id,
-            title = %spec.title,
             page_url = boot.page_url(),
             host_script = boot.redacted_host_script(),
             "placeholder host: open"
@@ -443,7 +442,14 @@ impl CenterTabHost for PlaceholderHost {
     }
 
     fn push_event(&mut self, id: TabId, event: &TabEvent) {
-        tracing::debug!(tab = id.0, ?event, "placeholder host: push_event");
+        // The event's kind only: an agent and a message hold names, paths
+        // and the chat's text.
+        let kind = match event {
+            TabEvent::AgentUpdated(_) => "agent updated",
+            TabEvent::MessageAppended(_) => "message appended",
+            TabEvent::AgentClosed { .. } => "agent closed",
+        };
+        tracing::debug!(tab = id.0, kind, "placeholder host: push_event");
     }
 
     fn open_external(&mut self, url: &ExternalUrl) {

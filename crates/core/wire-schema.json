@@ -1611,6 +1611,293 @@
       "title": "AgentState",
       "type": "string"
     },
+    "AgentVariable": {
+      "$defs": {
+        "SecretOrigin": {
+          "description": "What a secret's value is taken from.",
+          "oneOf": [
+            {
+              "description": "Nothing is configured.",
+              "properties": {
+                "kind": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` naming a variable of the daemon.",
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` with a command; its arguments are counted,\nnever sent.",
+              "properties": {
+                "args": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "command",
+                  "type": "string"
+                },
+                "program": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "program",
+                "args"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` naming a provider plugin and a reference.",
+              "properties": {
+                "kind": {
+                  "const": "provider",
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "reference": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "provider",
+                "reference"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The daemon's variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`.",
+              "properties": {
+                "kind": {
+                  "const": "daemon_variable",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The command a built-in plugin declares for the secret.",
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "plugin_command",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "command",
+                "label"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretState": {
+          "description": "Where a secret stands, as the last check or use found it. Kept in memory\nonly.",
+          "oneOf": [
+            {
+              "const": "unchecked",
+              "description": "Nothing has asked for it yet.",
+              "type": "string"
+            },
+            {
+              "const": "ok",
+              "description": "It resolved to a value.",
+              "type": "string"
+            },
+            {
+              "const": "not_set",
+              "description": "Nothing points anywhere for it.",
+              "type": "string"
+            },
+            {
+              "const": "empty",
+              "description": "It points somewhere, and the place holds nothing.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "The program it needs is installed, and not signed in.",
+              "type": "string"
+            },
+            {
+              "const": "unavailable",
+              "description": "The program or the provider it needs cannot be used.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "Resolving it went wrong.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A variable of `[agent_env]`: where it points and how it was last found.\nNever its value.",
+      "properties": {
+        "checked_at": {
+          "description": "When the resolution that found `state` ended, as\n[`SecretStatus::checked_at`]; `None` while `unchecked`.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The variable's name, the entry's key.",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/SecretOrigin"
+        },
+        "state": {
+          "$ref": "#/$defs/SecretState"
+        },
+        "warning": {
+          "description": "What the owner should know about the entry, as one fixed sentence\nthat names nothing; `None` when there is nothing. Today it is set for\nan `env` pointer whose variable every agent inherits. Always on the\nwire, `null` when there is none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "origin",
+        "state",
+        "checked_at"
+      ],
+      "title": "AgentVariable",
+      "type": "object"
+    },
+    "AnswerInput": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "properties": {
+            "option_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "option_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "skip": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "skip"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Answer to a question. Wire: `{\"option_id\":\"..\"}` or `{\"skip\":true}`.",
+      "title": "AnswerInput"
+    },
+    "ApproveBatch": {
+      "$defs": {
+        "ActionRunId": {
+          "description": "Identifies one run of a plugin's action.",
+          "type": "string"
+        },
+        "RunApproval": {
+          "description": "A run of a batch to approve, and the digest of the plan that was shown.",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/ActionRunId"
+            },
+            "plan_digest": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "plan_digest"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The body of `POST /v1/action-batches/{id}/approve`.",
+      "properties": {
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RunApproval"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "runs"
+      ],
+      "title": "ApproveBatch",
+      "type": "object"
+    },
+    "ApproveRun": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The body of `POST /v1/action-runs/{id}/approve`; a missing digest is\n`plan_changed`.",
+      "properties": {
+        "plan_digest": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "ApproveRun",
+      "type": "object"
+    },
     "Catalog": {
       "$defs": {
         "ActionInfo": {
@@ -2335,6 +2622,25 @@
       "title": "ChatMessage",
       "type": "object"
     },
+    "CheckRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `POST /v1/secrets/check`: one plugin's secrets\n(`plugin_id`), the agent's environment (`agent_env`), or everything when\nneither is asked for.",
+      "properties": {
+        "agent_env": {
+          "description": "The variables of `[agent_env]`; `false` is the same as absent.",
+          "type": "boolean"
+        },
+        "plugin_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "CheckRequest",
+      "type": "object"
+    },
     "CreateAgentRequest": {
       "$defs": {
         "AgentProgram": {
@@ -2558,6 +2864,20 @@
         "version"
       ],
       "title": "DaemonInfo",
+      "type": "object"
+    },
+    "EditItemRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Body of `POST /v1/intents/{id}/items/{iid}/edit`.",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "EditItemRequest",
       "type": "object"
     },
     "Effort": {
@@ -9190,6 +9510,18 @@
       "title": "HostInfo",
       "type": "object"
     },
+    "IdeaActionRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Body of `POST /v1/intents/{id}/pull-request` and\n`POST /v1/intents/{id}/implementation`.",
+      "properties": {
+        "public_acknowledged": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "title": "IdeaActionRequest",
+      "type": "object"
+    },
     "IdentifyQuery": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Query parameters for `GET /v1/identify`.",
@@ -10731,6 +11063,244 @@
       "title": "IntentState",
       "type": "string"
     },
+    "IntentVersion": {
+      "$defs": {
+        "Answer": {
+          "oneOf": [
+            {
+              "enum": [
+                "unanswered",
+                "skipped"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "option": {
+                  "properties": {
+                    "option_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "option_id"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "option"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Content": {
+          "properties": {
+            "criteria": {
+              "items": {
+                "$ref": "#/$defs/Item"
+              },
+              "type": "array"
+            },
+            "current_behavior": {
+              "type": "string"
+            },
+            "depends_on": {
+              "items": {
+                "$ref": "#/$defs/Item"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/IntentKind"
+            },
+            "preconditions": {
+              "items": {
+                "$ref": "#/$defs/Item"
+              },
+              "type": "array"
+            },
+            "questions": {
+              "items": {
+                "$ref": "#/$defs/Question"
+              },
+              "type": "array"
+            },
+            "stories": {
+              "items": {
+                "$ref": "#/$defs/Item"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "kind",
+            "current_behavior",
+            "questions",
+            "preconditions",
+            "criteria",
+            "stories",
+            "depends_on"
+          ],
+          "type": "object"
+        },
+        "IntentId": {
+          "description": "Identifies an intent.",
+          "type": "string"
+        },
+        "IntentKind": {
+          "enum": [
+            "new_feature",
+            "enhancement",
+            "bug",
+            "refactor",
+            "maintenance",
+            "task"
+          ],
+          "type": "string"
+        },
+        "Item": {
+          "properties": {
+            "edited": {
+              "type": "boolean"
+            },
+            "fixed": {
+              "description": "A fixed item is kept first and unchanged by polish pass 2.",
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "intent_ref": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IntentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Set only on depends-on items."
+            },
+            "status": {
+              "$ref": "#/$defs/ItemStatus"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "text",
+            "status",
+            "edited"
+          ],
+          "type": "object"
+        },
+        "ItemId": {
+          "description": "Identifies a precondition, criterion, story or dependency item.",
+          "type": "string"
+        },
+        "ItemStatus": {
+          "enum": [
+            "pending",
+            "accepted",
+            "dropped"
+          ],
+          "type": "string"
+        },
+        "Question": {
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/Answer"
+            },
+            "id": {
+              "$ref": "#/$defs/QuestionId"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/QuestionOption"
+              },
+              "type": "array"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "text",
+            "options",
+            "answer"
+          ],
+          "type": "object"
+        },
+        "QuestionId": {
+          "description": "Identifies a question inside an intent.",
+          "type": "string"
+        },
+        "QuestionOption": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "label"
+          ],
+          "type": "object"
+        },
+        "VersionAuthor": {
+          "enum": [
+            "seed",
+            "polish1",
+            "polish2",
+            "send"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "author": {
+          "$ref": "#/$defs/VersionAuthor"
+        },
+        "content": {
+          "$ref": "#/$defs/Content"
+        },
+        "intent_id": {
+          "$ref": "#/$defs/IntentId"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "intent_id",
+        "version",
+        "author",
+        "content",
+        "at"
+      ],
+      "title": "IntentVersion",
+      "type": "object"
+    },
     "ItemsPage": {
       "$defs": {
         "ResourceItem": {
@@ -10795,6 +11365,53 @@
         "items"
       ],
       "title": "ItemsPage",
+      "type": "object"
+    },
+    "ItemsQuery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Query parameters for `GET /v1/plugins/{id}/resources/{kind}/items`.",
+      "properties": {
+        "after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": {
+          "description": "A JSON object, as text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "q": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "ItemsQuery",
       "type": "object"
     },
     "Limits": {
@@ -12656,6 +13273,58 @@
       "title": "ProgramsStatus",
       "type": "object"
     },
+    "RecordIntentRequest": {
+      "$defs": {
+        "RecordRef": {
+          "description": "A record of a plugin, by its address.\n\nThe three members are a plugin's text, and this type neither bounds nor\ncleans them: they are checked where they enter the daemon and shown\nonly through [`crate::text::line`].",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "id"
+          ],
+          "type": "object"
+        },
+        "RepoId": {
+          "description": "Identifies a registered repository.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The body of `POST /v1/intents/from-record`: an intent made from a\nplugin's ticket record. The daemon reads the seed from the record it\nstores, so the request carries only the record's address.",
+      "properties": {
+        "record": {
+          "$ref": "#/$defs/RecordRef"
+        },
+        "repo_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Used when no source repository is the record's own."
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "title": "RecordIntentRequest",
+      "type": "object"
+    },
     "Repo": {
       "$defs": {
         "RepoId": {
@@ -12752,6 +13421,26 @@
       "title": "RepoMatch",
       "type": "object"
     },
+    "RepoMatchQuery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Query parameters for `GET /v1/repos/match`.",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "RepoMatchQuery",
+      "type": "object"
+    },
     "ResourceItem": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -12830,6 +13519,333 @@
       ],
       "title": "Role",
       "type": "string"
+    },
+    "RunFilter": {
+      "$defs": {
+        "ActionBatchId": {
+          "description": "Identifies the runs one start of an action made.",
+          "type": "string"
+        },
+        "ActionRunId": {
+          "description": "Identifies one run of a plugin's action.",
+          "type": "string"
+        },
+        "RunState": {
+          "description": "Where a run stands. On the wire in snake case (`proposed`, ...).",
+          "oneOf": [
+            {
+              "enum": [
+                "done",
+                "failed",
+                "cancelled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "proposed",
+              "description": "Planned and shown; awaiting a decision, or approved and waiting for\none of its plugin's places to run.",
+              "type": "string"
+            },
+            {
+              "const": "running",
+              "description": "Being carried out.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The plugin refused it, in its plan or on reading the answer. A\nservice's refusal is `failed` unless the plugin's completion refuses\nit.",
+              "type": "string"
+            },
+            {
+              "const": "conflict",
+              "description": "The plan changed since it was approved (awaiting a decision on the\nnew plan, nothing sent), or the plugin reported a conflict after\nsomething was sent (final).",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A listing's query; `limit` is clamped to 1 to 200, 50 when absent.\n`approved: Some(false)` is the runs that await a decision; `Some(true)`\nthose with an approval recorded. `before` is a run's id: the runs listed\nafter it (proposed earlier, or at the same time with a smaller id).",
+      "properties": {
+        "action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionBatchId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "before": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionRunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plugin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resource": {
+          "description": "The resource a `target` belongs to: a record is named by its\nplugin, its resource and its id together.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target": {
+          "description": "A record's id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "RunFilter",
+      "type": "object"
+    },
+    "SecretStatus": {
+      "$defs": {
+        "SecretOrigin": {
+          "description": "What a secret's value is taken from.",
+          "oneOf": [
+            {
+              "description": "Nothing is configured.",
+              "properties": {
+                "kind": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` naming a variable of the daemon.",
+              "properties": {
+                "kind": {
+                  "const": "env",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` with a command; its arguments are counted,\nnever sent.",
+              "properties": {
+                "args": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "command",
+                  "type": "string"
+                },
+                "program": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "program",
+                "args"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An entry of `secrets.toml` naming a provider plugin and a reference.",
+              "properties": {
+                "kind": {
+                  "const": "provider",
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "reference": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "provider",
+                "reference"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The daemon's variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`.",
+              "properties": {
+                "kind": {
+                  "const": "daemon_variable",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The command a built-in plugin declares for the secret.",
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "plugin_command",
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "command",
+                "label"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SecretState": {
+          "description": "Where a secret stands, as the last check or use found it. Kept in memory\nonly.",
+          "oneOf": [
+            {
+              "const": "unchecked",
+              "description": "Nothing has asked for it yet.",
+              "type": "string"
+            },
+            {
+              "const": "ok",
+              "description": "It resolved to a value.",
+              "type": "string"
+            },
+            {
+              "const": "not_set",
+              "description": "Nothing points anywhere for it.",
+              "type": "string"
+            },
+            {
+              "const": "empty",
+              "description": "It points somewhere, and the place holds nothing.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "The program it needs is installed, and not signed in.",
+              "type": "string"
+            },
+            {
+              "const": "unavailable",
+              "description": "The program or the provider it needs cannot be used.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "Resolving it went wrong.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One secret a plugin declares: where it points and how the last check or\nuse found it. Never its value.",
+      "properties": {
+        "checked_at": {
+          "description": "When the resolution that found `state` ended. A command's answer is\nremembered (a value for five minutes, a failure for 30 seconds), so\nfor an answer taken from memory this is when it was asked for again,\nnot when the command ran. `None` while `unchecked`.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "help": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/SecretOrigin"
+        },
+        "state": {
+          "$ref": "#/$defs/SecretState"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "origin",
+        "state",
+        "checked_at"
+      ],
+      "title": "SecretStatus",
+      "type": "object"
     },
     "SecretsOverview": {
       "$defs": {
@@ -13331,6 +14347,354 @@
       "title": "StartRunsRequest",
       "type": "object"
     },
+    "ToolInfo": {
+      "$defs": {
+        "ChildrenInfo": {
+          "description": "The records a view's row expands to: those of `resource` whose parent is\nthe row.",
+          "properties": {
+            "columns": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "sort": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SortInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "resource",
+            "columns"
+          ],
+          "type": "object"
+        },
+        "IconRef": {
+          "description": "An icon: a name from the app's catalog, which the app draws (or its\nfallback for a name it does not have), or a file the daemon serves, by a\nversion that changes when its bytes do. On the wire:\n`{\"kind\": \"name\", \"name\": ...}` or `{\"kind\": \"file\", \"version\": ...}`.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "name",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "version"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MissingCommand": {
+          "description": "A command a plugin needs, and how the user can get it.",
+          "properties": {
+            "install": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Installer name to package spec, such as `brew` to `gh`. The daemon can\ninstall a command with a `mise` entry when asked to.",
+              "type": "object"
+            },
+            "install_url": {
+              "description": "A page that explains how to install it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "name": {
+              "description": "The executable's name, such as `gh`.",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why it cannot be used, such as `not installed`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "label",
+            "reason",
+            "install"
+          ],
+          "type": "object"
+        },
+        "PluginState": {
+          "description": "Where a plugin stands. On the wire: `{\"kind\": \"<snake_case state>\", ...}`.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "disabled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "ready",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "needs_auth",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "missing": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "missing",
+                "message"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "needs_settings",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "message"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A command-line program the plugin depends on is missing or too old,\nor (for an installed plugin) its commands are not approved.",
+              "properties": {
+                "commands": {
+                  "items": {
+                    "$ref": "#/$defs/MissingCommand"
+                  },
+                  "type": "array"
+                },
+                "kind": {
+                  "const": "needs_setup",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "commands",
+                "message"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "failed",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "message"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "load_failed",
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "message"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "SortInfo": {
+          "description": "A sort: a field key, `title` or `updated_at`, and `asc` or `desc`.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "dir": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "dir"
+          ],
+          "type": "object"
+        },
+        "ViewInfo": {
+          "description": "How a tool shows one resource.",
+          "properties": {
+            "children": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ChildrenInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "columns": {
+              "description": "Field keys, `title`, `url` or `updated_at`, in order.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "filters": {
+              "description": "The filters the view offers.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "A declared view's id, or for a resource's default view its kind.",
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "sort": {
+              "$ref": "#/$defs/SortInfo",
+              "description": "The default sort, filled in when the view declares none."
+            },
+            "where": {
+              "description": "A preset filter, in the filter grammar of `Catalog::filter_grammar`."
+            }
+          },
+          "required": [
+            "id",
+            "resource",
+            "columns",
+            "sort",
+            "filters"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "An entry a plugin puts on the app's icon rail.",
+      "properties": {
+        "icon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IconRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tool's own icon, else the plugin's, else none (the app's generic\none). A file that was refused counts as none named. A file shown\nhere is the one `GET /v1/plugins/{id}/tools/{tool}/icon` serves."
+        },
+        "id": {
+          "description": "`<plugin id>:<tool id>`, which never changes once shipped.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "placement": {
+          "description": "`bottom` or `right`.",
+          "type": "string"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/PluginState",
+          "description": "The plugin's state."
+        },
+        "tool_id": {
+          "type": "string"
+        },
+        "view": {
+          "$ref": "#/$defs/ViewInfo"
+        }
+      },
+      "required": [
+        "id",
+        "plugin_id",
+        "tool_id",
+        "label",
+        "placement",
+        "view",
+        "state"
+      ],
+      "title": "ToolInfo",
+      "type": "object"
+    },
     "ValuesPage": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "The distinct values of a field, for a filter's menu.",
@@ -13351,6 +14715,20 @@
         "more"
       ],
       "title": "ValuesPage",
+      "type": "object"
+    },
+    "ValuesQuery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Query parameters for `GET /v1/plugins/{id}/resources/{kind}/values`.",
+      "properties": {
+        "field": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "field"
+      ],
+      "title": "ValuesQuery",
       "type": "object"
     }
   }

@@ -446,7 +446,7 @@ impl FilterBar {
                 }
             }
             Some(Err(error)) => {
-                tracing::debug!("a filter menu's values could not be read: {error}");
+                tracing::debug!(error = %error.logged(), "a filter menu's values could not be read");
                 Values::Failed
             }
             None => {

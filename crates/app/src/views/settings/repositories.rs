@@ -237,7 +237,7 @@ impl RepositoriesSection {
                         tracing::debug!(?stored, "feedback settings stored");
                     }
                     CommandOutcome::Error(e) => {
-                        tracing::warn!("cannot set the meta repository: {e}");
+                        tracing::warn!(error = %e.logged(), "cannot set the meta repository");
                         this.meta_error = Some(repo_error_text(&e));
                     }
                     CommandOutcome::TimedOut => {
@@ -258,6 +258,8 @@ impl RepositoriesSection {
         );
     }
 
+    /// The add form's choice `ix` of [`ADD_CHOICES`] is selected; nothing
+    /// while an add runs.
     fn choose_add_choice(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
         if self.add_slot.is_busy() {
             return;
@@ -343,7 +345,11 @@ impl RepositoriesSection {
                         tracing::debug!(repo = %repo.id, plain = repo.is_plain(), "source control switched");
                     }
                     CommandOutcome::Error(e) => {
-                        tracing::warn!(repo = %id, "cannot switch the source control: {e}");
+                        tracing::warn!(
+                            repo = %id,
+                            error = %e.logged(),
+                            "cannot switch the source control"
+                        );
                         this.switch_error = Some((id, repo_error_text(&e)));
                     }
                     CommandOutcome::TimedOut => {
@@ -360,6 +366,7 @@ impl RepositoriesSection {
         );
     }
 
+    /// Validates the typed path and, if it is acceptable, sends the add.
     fn submit_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.add_slot.is_busy() {
             tracing::debug!("an add is already in flight");
@@ -370,7 +377,7 @@ impl RepositoriesSection {
         let path = match validate_repo_path_input_in(&raw, home.as_deref()) {
             Ok(path) => path,
             Err(text) => {
-                tracing::debug!(%text, "repository path refused");
+                tracing::debug!("repository path refused");
                 self.path_error = Some(text.to_owned());
                 cx.notify();
                 return;
@@ -439,7 +446,7 @@ impl RepositoriesSection {
             }
             CommandOutcome::Error(e) => {
                 self.sent = None;
-                tracing::warn!("cannot add the repository: {e}");
+                tracing::warn!(error = %e.logged(), "cannot add the repository");
                 self.path_error = Some(repo_error_text(&e));
             }
         }
@@ -511,7 +518,7 @@ impl RepositoriesSection {
                     }
                     Ok(Ok(None)) | Err(_) => {}
                     Ok(Err(e)) => {
-                        tracing::warn!("the folder picker failed: {e:#}");
+                        tracing::warn!("the folder picker failed");
                         this.path_error = Some(format!("Could not open the folder picker: {e}"));
                     }
                 }

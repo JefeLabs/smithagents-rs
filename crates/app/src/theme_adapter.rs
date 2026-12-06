@@ -353,13 +353,17 @@ fn register_themes(set: &ThemeSet, cx: &mut App) {
     }
     let json = match theme_set_json(set) {
         Ok(json) => json,
-        Err(e) => {
-            tracing::error!("cannot serialize the Smith themes: {e:#}");
+        // Fixed sentences: an error's text is not logged.
+        Err(_) => {
+            tracing::error!("cannot serialize the Smith themes");
             return;
         }
     };
-    if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(&json) {
-        tracing::error!("cannot register the Smith themes: {e:#}");
+    if ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(&json)
+        .is_err()
+    {
+        tracing::error!("cannot register the Smith themes");
         return;
     }
     cx.set_global(ThemesRegistered);
