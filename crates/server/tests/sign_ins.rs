@@ -735,6 +735,19 @@ async fn a_plugin_s_check_never_signs_in_and_nothing_it_printed_leaves_the_servi
         202
     );
     fx.until_state(id, SignInState::SignedOut).await;
+    // The service is not started, so the first request ran every row's check
+    // once: wait for Claude Code's and the GitHub-like row's to end too,
+    // before anything is read.
+    fx.until_row("agents:claude_code", "Claude Code was checked", |row| {
+        !row.checking && row.state == SignInState::SignedIn
+    })
+    .await;
+    fx.until_row(
+        "plugin:github-like",
+        "the GitHub-like row was checked",
+        |row| !row.checking && row.state != SignInState::Unchecked,
+    )
+    .await;
 
     let get = call(&app, Method::GET, "/v1/sign-ins", Value::Null).await.1;
     let sent = heard(events);
@@ -787,26 +800,35 @@ async fn a_plugin_s_check_never_signs_in_and_nothing_it_printed_leaves_the_servi
         said("end=checked").iter().any(|l| l.contains("INFO")),
         "{log}"
     );
-    let calls = fx.vault.calls();
-    assert!(
-        !calls
-            .iter()
-            .any(|c| c.contains("login") || c.contains("logout")),
-        "{calls:?}"
-    );
-    let gh = fx.gh_calls();
-    assert!(
-        gh.iter().any(|c| c == "auth token"),
-        "the GitHub-like row was checked: {gh:?}"
-    );
-    assert!(
-        !gh.iter()
-            .any(|c| c.starts_with("auth login") || c.starts_with("auth logout")),
-        "{gh:?}"
-    );
-    let asked = fx.auth_log();
-    assert!(
-        asked.iter().all(|line| line == "auth status --json"),
-        "{asked:?}"
-    );
+    fx.assert_nothing_signed_in();
+}
+
+impl Fx {
+    /// The stand-ins were only asked for a state: the vault never `login` or
+    /// `logout`, the fake `gh` never `auth login` or `auth logout`, and
+    /// Claude Code's `auth` only `status --json`.
+    fn assert_nothing_signed_in(&self) {
+        let calls = self.vault.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("login") || c.contains("logout")),
+            "{calls:?}"
+        );
+        let gh = self.gh_calls();
+        assert!(
+            gh.iter().any(|c| c == "auth token"),
+            "the GitHub-like row was checked: {gh:?}"
+        );
+        assert!(
+            !gh.iter()
+                .any(|c| c.starts_with("auth login") || c.starts_with("auth logout")),
+            "{gh:?}"
+        );
+        let asked = self.auth_log();
+        assert!(
+            !asked.is_empty() && asked.iter().all(|line| line == "auth status --json"),
+            "{asked:?}"
+        );
+    }
 }
