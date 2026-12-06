@@ -791,3 +791,37 @@ fn build_reads_the_dockerfile_and_adds_the_image_unless_told_to_fail() {
     ];
     assert!(docker(&fake, &inspect).status.success());
 }
+
+#[test]
+fn no_kill_of_the_script_takes_a_double_dash() {
+    // dash's `kill` builtin refuses `--` ("Illegal number"); macOS's sh
+    // (bash) accepts it, so only the script's text can guard this here.
+    let source = read(&FakeDocker::source());
+    for (number, line) in source.lines().enumerate() {
+        if let Some(at) = line.find("kill") {
+            assert!(
+                !line[at..].contains("--"),
+                "line {} has a kill with --: {line}",
+                number + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn a_finished_run_keeps_no_pid_and_rm_still_removes_its_folder() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let out = docker(
+        &fake,
+        &["run", "-i", "--name", "sa-1", "smithagents-agent:1", "true"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fake.dir().join("containers/sa-1").is_dir());
+    assert!(
+        !fake.dir().join("containers/sa-1/pid").exists(),
+        "a stopped container's group id may be another process group's now"
+    );
+    assert!(docker(&fake, &["rm", "-f", "sa-1"]).status.success());
+    assert!(!fake.dir().join("containers/sa-1").exists());
+}

@@ -86,7 +86,7 @@ valid_name() {
   return 0
 }
 
-# A process id that names a real process or group: never 0 or 1 (`kill -- -1`
+# A process id that names a real process or group: never 0 or 1 (a group of -1
 # reaches everything the user owns), never with a sign or a leading zero.
 valid_pid() {
   case $1 in
@@ -193,7 +193,7 @@ rm_command() {
       group=$(cat "$dir/containers/$n/pid" 2>/dev/null)
       # The folder goes first: the `run` that waits sees it gone and exits 137.
       rm -rf "$dir/containers/$n"
-      if valid_pid "$group"; then kill -9 -- "-$group" 2>/dev/null; fi
+      if valid_pid "$group"; then kill -9 "-$group" 2>/dev/null; fi
       echo "$n"
     else
       echo "Error: No such container: $n" >&2; status=1
@@ -383,15 +383,18 @@ EOF
   perl -e 'setpgrp(0, 0); exec @ARGV or die' -- env -i "$@" 0<&0 &
   pid=$!
   tries=0
-  until kill -0 -- "-$pid" 2>/dev/null; do
+  until kill -0 "-$pid" 2>/dev/null; do
     tries=$((tries + 1))
     [ $tries -lt 100 ] || break
     sleep 0.05
   done
   { printf '%s\n' "$pid" > "$cdir/pid.tmp" && mv "$cdir/pid.tmp" "$cdir/pid"; } 2>/dev/null ||
-    kill -9 -- "-$pid" 2>/dev/null
+    kill -9 "-$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   status=$?
+  # The command has ended: its group id may be another group's by now, so a
+  # later `rm -f` must not find it. The folder stays, as a stopped container's.
+  rm -f "$cdir/pid"
   [ -d "$cdir" ] || exit 137
   if [ $rm_after = 1 ]; then rm -rf "$cdir"; fi
   exit "$status"
