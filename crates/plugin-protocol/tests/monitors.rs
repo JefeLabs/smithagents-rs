@@ -254,6 +254,98 @@ fn a_filter_text_that_is_not_shown_text_is_refused() {
     }
 }
 
+/// The manifest the guide's monitor examples are appended to: the two
+/// resources they name, with the fields they use, and no monitor.
+const GUIDE_BASE: &str = r#"
+id = "tracker"
+name = "Tracker"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[resources]]
+kind = "pull_request"
+label = "Pull requests"
+interval_secs = 300
+
+[[resources.fields]]
+key = "status"
+label = "Status"
+type = "enum"
+role = "status"
+values = [
+  { value = "open", label = "Open", tone = "ok", category = "doing" },
+  { value = "merged", label = "Merged", tone = "info", category = "done" },
+]
+
+[[resources]]
+kind = "runner"
+label = "Runners"
+interval_secs = 300
+
+[[resources.fields]]
+key = "state"
+label = "State"
+type = "enum"
+filterable = true
+values = [
+  { value = "online", label = "Online", tone = "ok" },
+  { value = "offline", label = "Offline", tone = "error" },
+]
+"#;
+
+/// The fenced `toml` blocks of the guide's `## Monitors and alerts`
+/// section: from its heading to the next `## ` heading.
+fn guide_monitor_blocks() -> Vec<&'static str> {
+    let guide = include_str!("../../../docs/plugins.md");
+    let Some((_, after)) = guide.split_once("\n## Monitors and alerts\n") else {
+        panic!("the guide has no section `## Monitors and alerts`");
+    };
+    let section = after.split("\n## ").next().unwrap_or(after);
+    section
+        .split("```toml\n")
+        .skip(1)
+        .filter_map(|rest| rest.split("```").next())
+        .collect()
+}
+
+/// Every manifest example of the guide's monitors section holds only
+/// `[[monitors]]` tables and, appended to a manifest that declares the
+/// resources it names, passes the packer's strict parse with no note.
+#[test]
+fn the_guides_monitor_examples_parse() {
+    let blocks = guide_monitor_blocks();
+    assert!(blocks.len() >= 2, "{} example blocks", blocks.len());
+    let mut kinds = Vec::new();
+    for block in blocks {
+        assert!(
+            block.contains("[[monitors]]"),
+            "an example without a monitor"
+        );
+        assert!(
+            !block.contains("host = \"command\""),
+            "an example is monitors only"
+        );
+        let text = format!("{GUIDE_BASE}\n{block}");
+        let manifest = Manifest::parse_strict(&text)
+            .unwrap_or_else(|e| panic!("an example of the guide does not parse: {e}"));
+        assert_eq!(
+            manifest.monitors().len(),
+            block.matches("[[monitors]]").count()
+        );
+        assert!(manifest.notes().is_empty(), "{:?}", manifest.notes());
+        kinds.extend(manifest.monitors().iter().map(|d| (d.kind, d.compare)));
+    }
+    assert!(
+        kinds.contains(&(MonitorKind::Each, None)),
+        "an each example"
+    );
+    assert!(
+        kinds.contains(&(MonitorKind::Count, Some(Compare::AtMost))),
+        "a count example with at_most"
+    );
+}
+
 #[test]
 fn a_message_is_rendered_cleaned_and_cut() {
     let value = |k: &str| match k {

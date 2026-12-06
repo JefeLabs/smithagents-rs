@@ -325,6 +325,12 @@ async fn a_parked_effort_raises_an_alert_and_finishing_it_recovers_it_with_no_cl
     // 4. No client stays open: the event stream is dropped and a fresh client
     // asks for the sync of the page where the effort is finished. The sync is
     // the only cause; the evaluation needs no one.
+    //
+    // What this cannot show: a daemon that evaluated only when a read came
+    // would pass too. HTTP holds no session, and the sync is asked by a
+    // request, so a daemon that waited for the next read of its alerts
+    // before it evaluated could not be told from one that evaluates by
+    // itself after a sync.
     drop(events);
     let before = last_ok_at(&d.client, "effort")
         .await
@@ -348,13 +354,16 @@ async fn a_parked_effort_raises_an_alert_and_finishing_it_recovers_it_with_no_cl
         alerts(&fresh, &id, AlertStates::Open).await.is_empty(),
         "no alert is left open"
     );
-    let after = last_ok_at(&fresh, "effort")
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        after > before,
-        "the listing ran again: {before:?} {after:?}"
-    );
+    // The listing ran again: its last good time moves past the one read before
+    // the sync. The status may show it a moment after the alert recovers, so
+    // it is asked until it does, not once.
+    poll(&d, "the listing's last good time moves", || async {
+        let after = last_ok_at(&fresh, "effort")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        after.filter(|after| Some(*after) > before)
+    })
+    .await;
     let monitor = monitor_of(&fresh, &id).await;
     assert_eq!(monitor.state, MonitorState::Ok, "{monitor:?}");
     assert_eq!(monitor.open_alerts, 0, "{monitor:?}");

@@ -189,7 +189,11 @@ impl Client {
         .filter_map(|(key, value)| Some((key, value?)))
         .collect::<Vec<_>>();
         let mut url = self.parse_url("/v1/alerts")?;
-        url.query_pairs_mut().extend_pairs(&params);
+        // `query_pairs_mut` always adds a `?`, so an unfiltered call would
+        // ask `/v1/alerts?`.
+        if !params.is_empty() {
+            url.query_pairs_mut().extend_pairs(&params);
+        }
         self.fetch_read(self.http.get(url)).await
     }
 
