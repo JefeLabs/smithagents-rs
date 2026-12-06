@@ -17,13 +17,14 @@ use tokio::process::{Child, Command};
 use super::claude_parser::parse_events;
 use super::run::{self, RunParser, STDERR_TAIL};
 use super::structured::parse_cli_result;
+use super::ContainerRun;
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
     TurnRequest,
 };
-use crate::child_env::{container_env, set_agent_env_from, set_engine_env_with};
+use crate::child_env::{colliding_name, container_env, set_agent_env_from, set_engine_env_with};
 use crate::engine::container::{self, turn_args};
-use crate::programs::{ProgramBinding, ProgramRun};
+use crate::programs::{names_of, ProgramBinding, ProgramRun};
 use crate::secrets::AgentEnv;
 
 /// Claude Code's sign-in rule alone, from the built constant: what
@@ -62,8 +63,9 @@ impl RunParser for ClaudeLines {
     }
 }
 
-/// Runs turns by spawning the Claude Code CLI at `bin`.
-#[derive(Debug, Clone)]
+/// Runs turns by spawning the Claude Code CLI at `bin`. `Debug` prints the
+/// names of the fixed variables, never a value.
+#[derive(Clone)]
 pub struct ClaudeCodeHarness {
     /// The file to run.
     pub bin: PathBuf,
@@ -73,6 +75,17 @@ pub struct ClaudeCodeHarness {
     pub rules: Arc<SignInRules>,
     /// The variables its binding fixes, set over the agent's own.
     pub fixed_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ClaudeCodeHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeCodeHarness")
+            .field("bin", &self.bin)
+            .field("version", &self.version)
+            .field("rules", &self.rules)
+            .field("fixed_env", &names_of(&self.fixed_env))
+            .finish()
+    }
 }
 
 impl ClaudeCodeHarness {
@@ -313,19 +326,30 @@ impl ClaudeCodeHarness {
     /// [`turn_args`], in `req.cwd`. Its environment is the engine's from
     /// `snapshot` plus the program's variables ([`container_env`]); the
     /// arguments name those and never hold a value.
+    ///
+    /// The floor beneath the service's own refusal: a variable that is one
+    /// the engine's command is given (`HOME`, `PATH`, `DOCKER_HOST`, ...) is
+    /// refused here, since its value would replace the engine's own.
     fn container_command_from(
         &self,
         req: &TurnRequest,
+        place: &ContainerRun,
         snapshot: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Command {
-        let TurnPlace::Container(place) = &req.place else {
-            unreachable!("a container command is made for a container turn");
-        };
+    ) -> Result<Command, HarnessError> {
         let env = container_env(
             &req.env,
             AgentProgram::ClaudeCode,
             &self.rules,
             &self.fixed_env,
+        );
+        if let Some(name) = colliding_name(&env) {
+            return Err(HarnessError::Failed(format!(
+                "the container's environment may not set {name}: the container engine's command needs it"
+            )));
+        }
+        debug_assert!(
+            env.names().iter().all(|name| !name.contains('=')),
+            "a variable's name holds `=`, which `-e NAME` cannot carry"
         );
         let args = turn_args(
             &place.labels,
@@ -338,7 +362,7 @@ impl ClaudeCodeHarness {
         let snapshot: Vec<_> = snapshot.into_iter().collect();
         let mut cmd = run::command(&place.file, args, &req.cwd);
         set_engine_env_with(&mut cmd, &snapshot, env.values());
-        cmd
+        Ok(cmd)
     }
 
     /// Starts [`Self::command`] ([`run::spawn`]: a folder that is not there
@@ -360,8 +384,8 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        if matches!(req.place, TurnPlace::Container(_)) {
-            let cmd = self.container_command_from(&req, std::env::vars_os());
+        if let TurnPlace::Container(place) = &req.place {
+            let cmd = self.container_command_from(&req, place, std::env::vars_os())?;
             let child = run::spawn(cmd, &req.cwd, WORD).await?;
             return Ok(run::turn_events_with(
                 child,
@@ -802,16 +826,16 @@ mod tests {
             ("DOCKER_PASSWORD", "leak-1"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "host-token"),
         ];
-        let cmd = harness.container_command_from(&req, os(&snapshot));
+        let run = container_run();
+        let cmd = harness
+            .container_command_from(&req, &run, os(&snapshot))
+            .unwrap();
         assert_eq!(cmd.as_std().get_program(), "/path/to/docker");
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let TurnPlace::Container(run) = &req.place else {
-            unreachable!()
-        };
         assert_eq!(
             args,
             turn_args(
@@ -844,6 +868,56 @@ mod tests {
             ])
         );
         assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new(".")));
+    }
+
+    #[test]
+    fn a_container_never_overrides_the_engine_s_own_variables() {
+        for name in ["HOME", "DOCKER_HOST", "PATH"] {
+            let harness = ClaudeCodeHarness::for_binding(&ProgramBinding {
+                program: AgentProgram::ClaudeCode,
+                fixed_env: vec![(name.to_owned(), "fixed-5ecret-value".to_owned())],
+                default_model: None,
+                rules: Arc::new(claude_rules()),
+            });
+            let req = TurnRequest {
+                place: TurnPlace::Container(container_run()),
+                ..turn(None, None, None)
+            };
+            let refused = harness
+                .container_command_from(&req, &container_run(), os(&[("PATH", "/usr/bin")]))
+                .unwrap_err();
+            assert!(matches!(refused, HarnessError::Failed(_)), "{name}");
+            assert!(!refused.to_string().contains("fixed-5ecret-value"));
+        }
+        // A given variable of the same kind is refused alike.
+        let harness = ClaudeCodeHarness::for_binding(&ProgramBinding {
+            program: AgentProgram::ClaudeCode,
+            fixed_env: Vec::new(),
+            default_model: None,
+            rules: Arc::new(claude_rules()),
+        });
+        let req = TurnRequest {
+            env: given(&[("DOCKER_HOST", "tcp://other.invalid:2375")]),
+            place: TurnPlace::Container(container_run()),
+            ..turn(None, None, None)
+        };
+        let refused = harness
+            .container_command_from(&req, &container_run(), os(&[]))
+            .unwrap_err();
+        assert!(!refused.to_string().contains("other.invalid"));
+    }
+
+    #[test]
+    fn a_harness_prints_the_names_of_its_fixed_variables_and_never_a_value() {
+        let harness = ClaudeCodeHarness::for_binding(&ProgramBinding {
+            program: AgentProgram::ClaudeCode,
+            fixed_env: vec![("SA_FIXED_NAME".to_owned(), "fixed-5ecret-value".to_owned())],
+            default_model: None,
+            rules: Arc::new(claude_rules()),
+        });
+        let text = format!("{harness:?}");
+        assert!(text.contains("SA_FIXED_NAME"), "{text}");
+        assert!(!text.contains("fixed-5ecret-value"), "{text}");
     }
 
     #[test]

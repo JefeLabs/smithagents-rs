@@ -1461,6 +1461,17 @@ async fn container_turn(
     given: &[(&str, &str)],
     turned_off: bool,
 ) -> Result<Vec<HarnessEvent>, HarnessError> {
+    container_turn_of(AgentProgram::ClaudeCode, fake, root, given, turned_off).await
+}
+
+/// [`container_turn`] of `program`.
+async fn container_turn_of(
+    program: AgentProgram,
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
     let none = root.join("no-programs");
     std::fs::create_dir_all(&none).unwrap_or_else(|e| panic!("no empty folder: {e}"));
     let cwd = root.join("cwd");
@@ -1499,9 +1510,41 @@ async fn container_turn(
         }),
         prompt: "hello".into(),
         cwd,
-        ..turn(AgentProgram::ClaudeCode, root)
+        ..turn(program, root)
     };
     Ok(programs.run_turn(req).await?.collect().await)
+}
+
+#[tokio::test]
+async fn a_container_turn_of_another_program_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        let started = container_turn_of(program, &fake, tmp.path(), &[], false).await;
+        assert!(
+            matches!(started, Err(HarnessError::ProgramUnavailable { .. })),
+            "{program:?}"
+        );
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_container_turn_given_a_variable_the_engine_needs_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for name in ["DOCKER_HOST", "HOME", "PATH"] {
+        let started =
+            container_turn(&fake, tmp.path(), &[(name, "tcp://other.invalid:1")], false).await;
+        let Err(refused) = started else {
+            panic!("{name} was not refused")
+        };
+        assert!(matches!(refused, HarnessError::Failed(_)), "{name}");
+        assert!(!refused.to_string().contains("other.invalid"));
+    }
+    assert!(fake.calls().is_empty());
 }
 
 /// A fake engine holding the image, and a `claude` in its containers that

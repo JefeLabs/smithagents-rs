@@ -71,7 +71,7 @@ pub fn unknown_version_sentence(program: AgentProgram) -> String {
 }
 
 /// The names of fixed variables, for a `Debug` that never prints a value.
-fn names_of(fixed: &[(String, String)]) -> Vec<&str> {
+pub(crate) fn names_of(fixed: &[(String, String)]) -> Vec<&str> {
     fixed.iter().map(|(name, _)| name.as_str()).collect()
 }
 

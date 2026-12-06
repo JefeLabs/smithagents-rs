@@ -268,7 +268,6 @@ pub(crate) fn container_env(
 
 /// A name the engine's own command is given: one of [`ENGINE_ENV_ALLOWLIST`]
 /// or the plugin host's `PLATFORM_ENV_ALLOWLIST`.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
 pub(crate) fn is_engine_name(name: &str) -> bool {
     ENGINE_ENV_ALLOWLIST
         .iter()
@@ -277,7 +276,6 @@ pub(crate) fn is_engine_name(name: &str) -> bool {
 }
 
 /// The first of `env`'s names, sorted, that is an engine's name.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
 pub(crate) fn colliding_name(env: &ContainerEnv) -> Option<&str> {
     env.names()
         .iter()
