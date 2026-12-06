@@ -475,6 +475,9 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
     // only for a hold or a pointer that is gone, which a check made earlier
     // cannot have seen.
     let planned = row.state;
+    // A row whose sign-in is gone names no account: the readings of a check
+    // that could not have seen the pointer go are not copied onto it.
+    let mut readings_apply = true;
     match held {
         Some((reason, state)) if state != last.state && state.worse(last.state) == state => {
             row.state = state;
@@ -486,7 +489,10 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
         // before any hold stands) stay when they are worse than the check's.
         _ if planned.counts_as_signed_out()
             && planned != last.state
-            && planned.worse(last.state) == planned => {}
+            && planned.worse(last.state) == planned =>
+        {
+            readings_apply = false;
+        }
         _ => {
             row.state = last.state;
             row.message = last.message.clone();
@@ -494,7 +500,11 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
     }
     row.checked_at = Some(last.at);
     if let Some(agents) = row.agents.as_mut() {
-        let readings = last.readings.clone().unwrap_or_default();
+        let readings = if readings_apply {
+            last.readings.clone().unwrap_or_default()
+        } else {
+            Readings::default()
+        };
         agents.auth_method = readings.auth_method;
         agents.account = readings.account;
         agents.ends_at = readings.ends_at;
@@ -1390,6 +1400,30 @@ mod tests {
             merged(&gone, Some(&refused), false).state,
             SignInState::Refused
         );
+    }
+
+    #[test]
+    fn a_row_whose_sign_in_is_gone_names_no_account_from_a_stale_check() {
+        let gone = agents_row(&AgentsFacts {
+            gone: true,
+            assignment: Assignment {
+                choice: smithagents_core::sign_ins::SignInChoice::Secrets,
+                ..Assignment::default()
+            },
+            ..claude_facts()
+        });
+        let stale = Checked {
+            readings: Some(readings()),
+            ..signed_in_check()
+        };
+        let row = merged(&gone, Some(&stale), false);
+        assert_eq!(row.state, SignInState::SignedOut);
+        let agents = row.agents.expect("an agents row");
+        assert_eq!(
+            (agents.auth_method, agents.account, agents.ends_at),
+            (None, None, None)
+        );
+        assert!(agents.ends_by.is_none());
     }
 
     /// A plugin row whose check is declared, as `rows()` gives it.

@@ -130,7 +130,10 @@ pub type SkipFn<'a> = dyn for<'n> Fn(&'n str) -> bool + Send + Sync + 'a;
 /// Why a start, a message or a polish pass has no environment to run in.
 /// Each carries one sentence, for the holder of the daemon's token only: the
 /// daemon's log never holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+//
+// `Debug` is written by hand: a sentence may name a variable, so only the
+// kind prints.
+#[derive(Clone, PartialEq, Eq)]
 pub enum EnvRefusal {
     /// The environment could not be put together:
     /// [`AgentEnvSource::agent_env`]'s sentence.
@@ -138,6 +141,15 @@ pub enum EnvRefusal {
     /// The program is held for what its agents' sign-in is, so what asked
     /// waits as it does for any hold: the hold's sentence.
     Held(String),
+}
+
+impl fmt::Debug for EnvRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EnvRefusal::Unresolved(_) => "Unresolved",
+            EnvRefusal::Held(_) => "Held",
+        })
+    }
 }
 
 impl EnvRefusal {
@@ -309,6 +321,29 @@ mod tests {
         env.iter()
             .map(|(name, value)| (name, value.expose()))
             .collect()
+    }
+
+    #[test]
+    fn a_refusal_prints_its_kind_and_never_its_sentence() {
+        let sentence = "the agent's environment could not be put together: LEAK_5ECRET_NAME (x)";
+        for refusal in [
+            EnvRefusal::Unresolved(sentence.to_owned()),
+            EnvRefusal::Held(sentence.to_owned()),
+        ] {
+            let printed = format!("{refusal:?}");
+            assert!(!printed.contains("LEAK_5ECRET_NAME"), "{printed}");
+            assert!(!printed.contains("environment"), "{printed}");
+            let printed = format!("{refusal:#?}");
+            assert!(!printed.contains("LEAK_5ECRET_NAME"), "{printed}");
+        }
+        assert_eq!(
+            format!("{:?}", EnvRefusal::Held(sentence.to_owned())),
+            "Held"
+        );
+        assert_eq!(
+            format!("{:?}", EnvRefusal::Unresolved(sentence.to_owned())),
+            "Unresolved"
+        );
     }
 
     #[test]

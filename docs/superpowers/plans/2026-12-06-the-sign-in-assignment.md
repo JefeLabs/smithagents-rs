@@ -73,7 +73,7 @@
     | --- | --- |
     | The record, the label and date, the assignment route (`machine`, `own_folder`, `secrets`), the own folder `codex-home` made 0700, `own_folder_not_offered` for agy | **This plan** (Tasks 4, 11): they run nothing |
     | `agent_env_checked` adding `CODEX_HOME`, and `gone`, for either program | **This plan** (Task 7): the same code as Claude Code's, tested with the rules of the embedded `codex.toml` and a stand-in source |
-    | Codex's and agy's rows: choice, variables, folder, `run` lines with `env` and `-c cli_auth_credentials_store=file`, hold and the worse-of rule | **This plan** (Task 6): data only; their row still says `This daemon cannot run Codex yet.` while `can_run` is false |
+    | Codex's and agy's rows: choice, variables, folder, `run` lines with `env` and `-c cli_auth_credentials_store=file`, hold and the worse-of rule | **This plan** (Task 6): data only; their row still says `This daemon cannot run Codex yet.` while `can_run` is false, whatever its hold says (every reason; the hold stays on the row) |
     | `gone` on their rows | **This plan**: reconciled on `secrets_updated` and after a `PUT` for every agents row, though their rows are never checked (Task 10) |
     | `PUT` for a program the daemon cannot run | accepted (it only keeps the record and makes the folder) |
     | The sign-out of Codex or agy | **refused with E1's 409 `program_unavailable`** until A2 plan 4; `by_daemon` is `false` for Codex's `sign_out` until then |

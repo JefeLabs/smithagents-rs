@@ -648,9 +648,9 @@ fn start_with_hold(
         )
     });
     let from_hold = facts.hold.as_ref().and_then(|hold| {
-        // The hold of a pointer that is gone says nothing a program that
-        // cannot run does not say already (the hold itself stays on the row).
-        if hold.reason == HoldReason::Gone && !runs {
+        // Whatever its hold says, a program that cannot run says so (the
+        // hold itself stays on the row).
+        if !runs {
             return None;
         }
         let state = hold_state(hold.reason)?;
@@ -2046,5 +2046,45 @@ mod tests {
         assert!(Manifest::parse(&with_help).is_err());
         let secret_help = GITHUB_LIKE.replace("Run: gh auth login", "Run:\\u0007 gh");
         assert!(Manifest::parse(&secret_help).is_err());
+    }
+
+    #[test]
+    fn a_program_this_daemon_cannot_run_keeps_the_cannot_run_sentence_whatever_its_hold_says() {
+        for (program, sentence) in [
+            (AgentProgram::Codex, "This daemon cannot run Codex yet."),
+            (AgentProgram::Agy, "This daemon cannot run agy yet."),
+        ] {
+            for reason in [
+                HoldReason::SignedOut,
+                HoldReason::Refused,
+                HoldReason::AccountOnHold,
+                HoldReason::Organization,
+                HoldReason::OtherSignIn,
+                HoldReason::Gone,
+                HoldReason::Limit,
+                HoldReason::Failing,
+            ] {
+                let row = agents_row(&AgentsFacts {
+                    hold: Some(HoldView {
+                        reason,
+                        since: "2026-12-06T10:00:00Z".parse().unwrap(),
+                        owned: true,
+                        origin: Origin::Turn,
+                        digest: Some("a".repeat(64)),
+                    }),
+                    ..assigned(program, SignInChoice::Secrets, None)
+                })
+                .row;
+                assert_eq!(
+                    (row.state, row.message.as_deref()),
+                    (SignInState::Unknown, Some(sentence)),
+                    "{program:?} held for {reason:?}"
+                );
+                assert!(
+                    row.agents.is_some_and(|agents| agents.hold.is_some()),
+                    "the hold stays on the row"
+                );
+            }
+        }
     }
 }
