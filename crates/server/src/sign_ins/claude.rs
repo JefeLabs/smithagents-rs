@@ -114,16 +114,18 @@ pub enum Expected {
 
 /// What the variables in effect (Claude Code's names the agents are given)
 /// make Claude Code sign in with, the first that applies: nothing in effect,
-/// `Any`; a provider switch, a cloud provider; `ANTHROPIC_AUTH_TOKEN`,
-/// `Any`; an API key; a token; the config folder alone, a Claude login;
-/// anything else, `Any`.
+/// `Any`; a provider switch, a cloud provider (it outranks every token);
+/// `ANTHROPIC_AUTH_TOKEN`, `Any`; an API key; a token; the config folder
+/// alone, a Claude login; anything else, `Any`.
 pub fn expected_method<'a>(in_effect: impl IntoIterator<Item = &'a str>) -> Expected {
     let names: Vec<&str> = in_effect.into_iter().collect();
     let has = |name: &str| names.contains(&name);
-    if names.is_empty() || has("ANTHROPIC_AUTH_TOKEN") {
+    if names.is_empty() {
         Expected::Any
     } else if names.iter().any(|name| PROVIDER_SWITCHES.contains(name)) {
         Expected::Method(AuthMethod::ThirdParty)
+    } else if has("ANTHROPIC_AUTH_TOKEN") {
+        Expected::Any
     } else if has("ANTHROPIC_API_KEY") {
         Expected::Method(AuthMethod::ApiKey)
     } else if has("CLAUDE_CODE_OAUTH_TOKEN") {
@@ -529,6 +531,10 @@ mod tests {
         );
         assert_eq!(
             expected_method(["ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"]),
+            Expected::Method(ThirdParty)
+        );
+        assert_eq!(
+            expected_method(["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]),
             Expected::Method(ThirdParty)
         );
         assert_eq!(expected_method(["ANTHROPIC_BASE_URL"]), Expected::Any);
