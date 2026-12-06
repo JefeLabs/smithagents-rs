@@ -53,17 +53,32 @@ impl Store {
         Ok(())
     }
 
-    /// Every stored hold, with its program.
+    /// Every stored hold of a program this build knows, with its program. A row
+    /// of a program this build does not know (a newer daemon's) is skipped and
+    /// logged by its key only.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlx`], or [`StoreError::Corrupt`] for a row whose program,
-    /// time or back-off cannot be read (an unknown reason word is not one: it reads `Unrecognised`).
+    /// Returns [`StoreError::Sqlx`], or [`StoreError::Corrupt`] for a row whose
+    /// time or back-off cannot be read (an unknown reason word is not one: it
+    /// reads `Unrecognised`).
     pub async fn program_holds(&self) -> Result<Vec<(AgentProgram, HoldRecord)>, StoreError> {
         let rows = sqlx::query("SELECT * FROM program_holds ORDER BY program")
             .fetch_all(self.state.reader())
             .await?;
-        rows.iter().map(hold_from_row).collect()
+        let mut holds = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let key: &str = row.try_get("program")?;
+            if enum_from_str::<AgentProgram>(key).is_err() {
+                tracing::warn!(
+                    program = key,
+                    "a stored program hold names a program this build does not know; it is skipped"
+                );
+                continue;
+            }
+            holds.push(hold_from_row(row)?);
+        }
+        Ok(holds)
     }
 
     /// Removes `program`'s hold; no row is no error.
@@ -164,10 +179,20 @@ mod tests {
         assert_eq!(read[0].0, AgentProgram::Codex);
         assert_eq!(read[0].1.reason, HoldReason::Unrecognised);
 
-        // A program word this build does not know is a corrupt row, not a panic.
+        // A program word this build does not know is skipped, not an error:
+        // the daemon starts, and the row stays for the daemon that wrote it.
         sqlx::query(insert)
             .bind("some_future_program")
             .bind("limit")
+            .execute(store.state.writer())
+            .await
+            .unwrap();
+        let read = store.program_holds().await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].0, AgentProgram::Codex);
+
+        // A time that cannot be read is still a corrupt row.
+        sqlx::query("UPDATE program_holds SET since = 'never' WHERE program = 'codex'")
             .execute(store.state.writer())
             .await
             .unwrap();

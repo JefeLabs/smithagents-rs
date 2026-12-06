@@ -7,24 +7,32 @@
 //! a run the file the check found, or the reason it does not run. The
 //! sentences a person reads are written here, once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::program::{GitState, GitStatus, ProgramState, ProgramStatus, ProgramsStatus};
+use smithagents_core::ids::AgentId;
+use smithagents_core::program::{
+    GitState, GitStatus, HoldReason, ProgramHold, ProgramState, ProgramStatus, ProgramsStatus,
+};
 use smithagents_core::secrets::SignInRules;
 use smithagents_plugin_host::{CommandState, OverrideTo};
 use smithagents_plugin_protocol::CommandDecl;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{EventBus, WeakEventBus};
+use crate::limits::{SystemClock, WallClock};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
+use crate::program_hold::{hold_sentence, Change, HoldState, RunEnd};
+use crate::store::{Store, StoreError};
 
 /// An answer of a check is used for a program that is usable only while it is
 /// younger than this: one exactly this old is not used, and the program is
@@ -221,6 +229,166 @@ pub struct ProgramService {
     /// The bus (weak, to avoid an Arc/broadcast cycle) and the status last
     /// published, `checked_at` set aside; none before [`ProgramService::start`].
     published: Arc<Mutex<Option<(WeakEventBus, ProgramsStatus)>>>,
+    /// Each program's hold and probe claim.
+    holds: Arc<Holds>,
+    /// Where holds are kept; none until [`ProgramService::with_holds`].
+    store: Option<Store>,
+    /// The time holds are read at.
+    clock: Arc<dyn WallClock>,
+}
+
+/// A probe claim's place in the program's slot: its own number, the agent
+/// its start made, and whether the start went through.
+#[derive(Debug, Clone, Copy)]
+struct ClaimSlot {
+    number: u64,
+    agent: Option<AgentId>,
+    committed: bool,
+}
+
+/// Every program's hold and probe claim, under one lock.
+#[derive(Default)]
+struct HoldBook {
+    states: HashMap<AgentProgram, HoldState>,
+    claims: HashMap<AgentProgram, ClaimSlot>,
+}
+
+impl HoldBook {
+    /// A run of `program` ended as `end`: any ending that counts decides
+    /// the probe and frees its claim; one that counts nothing frees it only
+    /// for the run the claim is bound to.
+    fn release_claim(&mut self, program: AgentProgram, end: RunEnd, agent: Option<AgentId>) {
+        let Some(slot) = self.claims.get(&program) else {
+            return;
+        };
+        let own = agent.is_some() && slot.agent == agent;
+        if end != RunEnd::NotCounted || own {
+            self.claims.remove(&program);
+        }
+    }
+}
+
+/// The holds' state, shared by the service's clones.
+#[derive(Default)]
+struct Holds {
+    /// Serves the reads (`admit`, the status): never held across an await.
+    book: Mutex<HoldBook>,
+    /// Taken before any change of a hold and held across its store write, so
+    /// two changes of one program never write their rows out of order.
+    write: tokio::sync::Mutex<()>,
+    /// Wakes the timer when a hold changes.
+    wake: Notify,
+    claim_numbers: AtomicU64,
+    waiting: AtomicUsize,
+}
+
+impl Holds {
+    fn book(&self) -> MutexGuard<'_, HoldBook> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a use of a program asks of its hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// A person's message to an agent.
+    Message,
+    /// A polish pass.
+    Polish,
+    /// The queue starting an intent.
+    Start,
+}
+
+/// A use the hold lets through.
+#[derive(Debug)]
+pub enum Admit {
+    Free,
+    /// The one start a probing program lets through.
+    Probe(ProbeClaim),
+}
+
+/// A use the hold does not let through.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotAdmitted {
+    /// Held (not probing): the hold's sentence.
+    Held {
+        reason: HoldReason,
+        sentence: String,
+    },
+    /// Probing, and a probe's start is in flight already (`Use::Start` only).
+    ProbeBusy,
+}
+
+/// What the queue may start now. `blocked`: held, or probing with a start
+/// claimed; `probing`: probing with none claimed (one intent may start);
+/// `timed`: those of `blocked` held until a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldPrograms {
+    pub blocked: HashSet<AgentProgram>,
+    pub probing: HashSet<AgentProgram>,
+    pub timed: HashSet<AgentProgram>,
+}
+
+/// A probe's claim: dropped, it is released; [`Self::bind`] ties it to the
+/// agent the start made; [`Self::commit`] keeps it until that agent's run
+/// ends (or any run's counted ending decides the probe).
+pub struct ProbeClaim {
+    holds: Arc<Holds>,
+    program: AgentProgram,
+    number: u64,
+    kept: bool,
+}
+
+impl std::fmt::Debug for ProbeClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeClaim")
+            .field("program", &self.program.name())
+            .field("kept", &self.kept)
+            .finish()
+    }
+}
+
+impl ProbeClaim {
+    /// Acts on the program's slot only while it still holds this claim's
+    /// number: a run that ended first has cleared it.
+    fn with_slot(&self, act: impl FnOnce(&mut ClaimSlot)) {
+        if let Some(slot) = self
+            .holds
+            .book()
+            .claims
+            .get_mut(&self.program)
+            .filter(|slot| slot.number == self.number)
+        {
+            act(slot);
+        }
+    }
+
+    /// The agent the start made.
+    pub fn bind(&mut self, agent: AgentId) {
+        self.with_slot(|slot| slot.agent = Some(agent));
+    }
+
+    /// The start went through: the claim stays until the agent's run ends.
+    pub fn commit(mut self) {
+        self.with_slot(|slot| slot.committed = true);
+        self.kept = true;
+    }
+}
+
+impl Drop for ProbeClaim {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let mut book = self.holds.book();
+        if book
+            .claims
+            .get(&self.program)
+            .is_some_and(|slot| slot.number == self.number)
+        {
+            book.claims.remove(&self.program);
+        }
+    }
 }
 
 /// Owns the background tasks spawned by [`ProgramService::start`].
@@ -228,15 +396,20 @@ pub struct ProgramServiceHandle {
     cancel: CancellationToken,
     follower: Option<JoinHandle<()>>,
     startup_check: Option<JoinHandle<()>>,
+    timer: Option<JoinHandle<()>>,
 }
 
 impl ProgramServiceHandle {
-    /// Cancels both background tasks and waits for them to exit cleanly.
+    /// Cancels the background tasks and waits for them to exit cleanly.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for task in [self.follower.take(), self.startup_check.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.follower.take(),
+            self.startup_check.take(),
+            self.timer.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Err(e) = task.await {
                 if e.is_panic() {
@@ -254,6 +427,9 @@ impl Drop for ProgramServiceHandle {
             task.abort();
         }
         if let Some(task) = self.startup_check.take() {
+            task.abort();
+        }
+        if let Some(task) = self.timer.take() {
             task.abort();
         }
     }
@@ -304,6 +480,9 @@ impl ProgramService {
             warned: Arc::default(),
             git: Arc::new(Mutex::new(git_unchecked())),
             published: Arc::default(),
+            holds: Arc::default(),
+            store: None,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -361,10 +540,14 @@ impl ProgramService {
                 } => {}
             }
         });
+        let timer = self.clone();
+        let timer_cancel = cancel.child_token();
+        let timer_task = tokio::spawn(async move { timer.run_timer(timer_cancel).await });
         ProgramServiceHandle {
             cancel,
             follower: Some(follower_task),
             startup_check: Some(startup_task),
+            timer: Some(timer_task),
         }
     }
 
@@ -773,6 +956,7 @@ impl ProgramService {
                 }
             }
         }
+        with_hold(&mut status, self.state_of(program).as_ref());
         status
     }
 
@@ -790,6 +974,325 @@ impl ProgramService {
                 .map(|provider| provider.plugin_id.as_str())
                 .unwrap_or_default();
             tracing::warn!(program = program.name(), plugin = %plugin, "{}", unknown_version_sentence(program));
+        }
+    }
+}
+
+/// Fills `status.hold` from `hold` and, while the hold stands on a sign-in's
+/// reason and nothing worse is wrong with the program, reads it `signed_out`
+/// with the hold's sentence as its message.
+fn with_hold(status: &mut ProgramStatus, hold: Option<&HoldState>) {
+    let Some(record) = hold.and_then(HoldState::hold) else {
+        return;
+    };
+    status.hold = Some(ProgramHold {
+        reason: record.reason,
+        since: record.since,
+        until: record.until,
+        probing: record.probing,
+    });
+    let runs = matches!(
+        status.state,
+        ProgramState::Ok | ProgramState::UnknownVersion
+    );
+    if !record.probing && record.reason.is_sign_in() && runs {
+        status.state = ProgramState::SignedOut;
+        status.message = Some(hold_sentence(status.program, record.reason));
+    }
+}
+
+/// A program's hold: set by a run's end, kept in the store, asked about by
+/// whatever starts a run.
+impl ProgramService {
+    /// Keeps holds in `store` and reads time from `clock`; loads the stored
+    /// rows (a timed hold whose end has passed loads probing). Without it
+    /// holds live in memory only. Called right after `new`, before `start`
+    /// and before any clone.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the stored holds cannot be read.
+    pub async fn with_holds(
+        mut self,
+        store: Store,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<ProgramService, StoreError> {
+        let now = clock.now();
+        let states = store
+            .program_holds()
+            .await?
+            .into_iter()
+            .map(|(program, record)| (program, HoldState::load(Some(record), now)))
+            .collect();
+        *self.holds.book() = HoldBook {
+            states,
+            claims: HashMap::new(),
+        };
+        self.store = Some(store);
+        self.clock = clock;
+        Ok(self)
+    }
+
+    /// `program`'s hold and its count, as they are now.
+    fn state_of(&self, program: AgentProgram) -> Option<HoldState> {
+        self.holds.book().states.get(&program).cloned()
+    }
+
+    /// Puts `state` in place and wakes the timer.
+    fn put(&self, program: AgentProgram, state: HoldState) {
+        self.holds.book().states.insert(program, state);
+        self.holds.wake.notify_one();
+    }
+
+    /// Keeps `state`'s hold as `program`'s row; no hold removes the row.
+    async fn save(&self, program: AgentProgram, state: &HoldState) -> Result<(), StoreError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        match state.hold() {
+            Some(record) => store.save_program_hold(program, record).await,
+            None => store.delete_program_hold(program).await,
+        }
+    }
+
+    /// [`Self::save`] for a change already in place: a failed write is
+    /// logged and the hold stands in memory.
+    async fn save_or_warn(&self, program: AgentProgram, state: &HoldState) {
+        if let Err(e) = self.save(program, state).await {
+            tracing::warn!(program = program.name(), error = %e, "a program's hold could not be kept");
+        }
+    }
+
+    /// From outside (the sign-in service): replaces any hold of `program`
+    /// with this one, at the first back-off and not probing. `under` is kept
+    /// with the row and never put on the wire. Nothing changes, and nothing
+    /// is published, when the program already has exactly this hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be written; the hold is
+    /// not changed then.
+    pub async fn set_hold(
+        &self,
+        program: AgentProgram,
+        reason: HoldReason,
+        until: Option<chrono::DateTime<Utc>>,
+        under: Option<String>,
+    ) -> Result<(), StoreError> {
+        let _write = self.holds.write.lock().await;
+        let mut state = self.state_of(program).unwrap_or_default();
+        if !state.set(reason, until, under, self.clock.now()) {
+            return Ok(());
+        }
+        self.save(program, &state).await?;
+        self.put(program, state);
+        self.holds.book().claims.remove(&program);
+        tracing::warn!(
+            program = program.name(),
+            reason = reason.word(),
+            "a program is held"
+        );
+        self.publish_if_changed();
+        Ok(())
+    }
+
+    /// Ends `program`'s hold; nothing is published when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be removed; the hold
+    /// stands then.
+    pub async fn lift_hold(&self, program: AgentProgram) -> Result<(), StoreError> {
+        let _write = self.holds.write.lock().await;
+        let Some(mut state) = self.state_of(program) else {
+            return Ok(());
+        };
+        if !state.lift() {
+            return Ok(());
+        }
+        self.save(program, &state).await?;
+        self.put(program, state);
+        self.holds.book().claims.remove(&program);
+        tracing::info!(program = program.name(), "a program is no longer held");
+        self.publish_if_changed();
+        Ok(())
+    }
+
+    /// The status after ending `program`'s hold and starting its probe; the
+    /// same status when it is not held or its reason is not lifted by Try
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the probing row cannot be written; the
+    /// hold stands then.
+    pub async fn try_again(&self, program: AgentProgram) -> Result<ProgramsStatus, StoreError> {
+        let _write = self.holds.write.lock().await;
+        if let Some(mut state) = self.state_of(program) {
+            if state.try_again(self.clock.now()) {
+                self.save(program, &state).await?;
+                self.put(program, state);
+            }
+        }
+        Ok(self.status().await)
+    }
+
+    /// How a run of `program` ended; `end` is read by `HoldState::run_ended`
+    /// at the clock's now. `agent` is the run's agent (`None` for a polish
+    /// pass): a `NotCounted` ending releases a committed probe claim only
+    /// when the claim is bound to that agent. Never fails a run.
+    pub async fn record_run(&self, program: AgentProgram, end: RunEnd, agent: Option<AgentId>) {
+        let _write = self.holds.write.lock().await;
+        let now = self.clock.now();
+        let (change, state) = {
+            let mut book = self.holds.book();
+            let state = book.states.entry(program).or_default();
+            let change = state.run_ended(end, now);
+            let state = state.clone();
+            book.release_claim(program, end, agent);
+            (change, state)
+        };
+        match (change, state.hold()) {
+            (Change::Held, Some(hold)) => tracing::warn!(
+                program = program.name(),
+                reason = hold.reason.word(),
+                "a program is held"
+            ),
+            (Change::Lifted, _) => {
+                tracing::info!(program = program.name(), "a program is no longer held");
+            }
+            _ => return,
+        }
+        self.save_or_warn(program, &state).await;
+        self.holds.wake.notify_one();
+        self.publish_if_changed();
+    }
+
+    /// The programs the queue may not start an intent of, and the one it may
+    /// start one of.
+    pub fn held_programs(&self) -> HeldPrograms {
+        let book = self.holds.book();
+        let mut held = HeldPrograms::default();
+        for (program, state) in &book.states {
+            let Some(hold) = state.hold() else { continue };
+            if hold.probing && !book.claims.contains_key(program) {
+                held.probing.insert(*program);
+                continue;
+            }
+            held.blocked.insert(*program);
+            if !hold.probing && hold.until.is_some() {
+                held.timed.insert(*program);
+            }
+        }
+        held
+    }
+
+    /// Whether `program` may be used as `use_` now. Held (not probing): no,
+    /// with the hold's sentence. Probing: a message and a polish pass pass
+    /// (each is a probe too); a start passes once, claiming the probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotAdmitted`] while the program is held, or while its probe's
+    /// start is in flight.
+    pub fn admit(&self, program: AgentProgram, use_: Use) -> Result<Admit, NotAdmitted> {
+        let mut book = self.holds.book();
+        let Some(hold) = book.states.get(&program).and_then(HoldState::hold) else {
+            return Ok(Admit::Free);
+        };
+        if !hold.probing {
+            return Err(NotAdmitted::Held {
+                reason: hold.reason,
+                sentence: hold_sentence(program, hold.reason),
+            });
+        }
+        if use_ != Use::Start {
+            return Ok(Admit::Free);
+        }
+        if book.claims.contains_key(&program) {
+            return Err(NotAdmitted::ProbeBusy);
+        }
+        let number = self.holds.claim_numbers.fetch_add(1, Ordering::Relaxed);
+        book.claims.insert(
+            program,
+            ClaimSlot {
+                number,
+                agent: None,
+                committed: false,
+            },
+        );
+        Ok(Admit::Probe(ProbeClaim {
+            holds: self.holds.clone(),
+            program,
+            number,
+            kept: false,
+        }))
+    }
+
+    /// Turns every hold whose end has passed into a probing one (the timer
+    /// calls it).
+    pub async fn expire_due(&self) {
+        let _write = self.holds.write.lock().await;
+        let now = self.clock.now();
+        let due: Vec<(AgentProgram, HoldState)> = self
+            .holds
+            .book()
+            .states
+            .iter_mut()
+            .filter_map(|(program, state)| state.expire(now).then(|| (*program, state.clone())))
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for (program, state) in &due {
+            self.save_or_warn(*program, state).await;
+        }
+        self.holds.wake.notify_one();
+        self.publish_if_changed();
+    }
+
+    /// Queued intents a timed hold keeps waiting, as the scheduler last
+    /// reported.
+    pub fn waiting(&self) -> usize {
+        self.holds.waiting.load(Ordering::Acquire)
+    }
+
+    /// The scheduler's report of the queued intents a timed hold keeps
+    /// waiting.
+    pub fn set_waiting(&self, intents: usize) {
+        self.holds.waiting.store(intents, Ordering::Release);
+    }
+
+    /// The earliest end of a hold that is not probing.
+    fn next_wake(&self) -> Option<chrono::DateTime<Utc>> {
+        self.holds
+            .book()
+            .states
+            .values()
+            .filter_map(HoldState::next_wake)
+            .min()
+    }
+
+    /// The timer: sleeps to the earliest end of a hold, then calls
+    /// [`Self::expire_due`]; a change of a hold wakes it to look again. Ends
+    /// with `cancel`.
+    async fn run_timer(self, cancel: CancellationToken) {
+        loop {
+            let changed = self.holds.wake.notified();
+            match self.next_wake() {
+                None => tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = changed => {}
+                },
+                Some(at) => {
+                    let wait = (at - self.clock.now()).to_std().unwrap_or(Duration::ZERO);
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = changed => {}
+                        () = tokio::time::sleep(wait) => self.expire_due().await,
+                    }
+                }
+            }
         }
     }
 }

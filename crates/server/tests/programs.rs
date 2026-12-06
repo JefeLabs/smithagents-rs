@@ -1309,3 +1309,47 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_turn_and_a_pa
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A service with holds
+
+/// How many `programs_updated` a service publishes from its start until its
+/// start's check has ended and a few turns of the runtime passed: with
+/// holds kept in an empty store when `with_holds`.
+async fn updates_at_start(with_holds: bool) -> usize {
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("makes a folder: {e}"));
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    let bus = EventBus::new(64);
+    let m = manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await;
+    let mut service = ProgramService::new(m);
+    if with_holds {
+        let clock = Arc::new(smithagents_server::limits::SystemClock);
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("opens a store: {e}"));
+        service = service
+            .with_holds(store, clock)
+            .await
+            .unwrap_or_else(|e| panic!("opens the holds: {e}"));
+    }
+    let mut events = bus
+        .subscribe(None)
+        .unwrap_or_else(|e| panic!("subscribes: {e:?}"))
+        .live;
+    let _handle = service.start(bus.clone(), CancellationToken::new());
+    next_programs_updated(&mut events).await;
+    let mut count = 1;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        while !no_programs_updated(&mut events) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn a_service_with_no_holds_publishes_nothing_more_at_its_start() {
+    let plain = updates_at_start(false).await;
+    assert_eq!(updates_at_start(true).await, plain);
+}
