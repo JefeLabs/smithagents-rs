@@ -254,6 +254,19 @@ struct HoldBook {
 }
 
 impl HoldBook {
+    /// A hold set or lifted from outside drops a start still in flight, but
+    /// never a committed claim: that belongs to the run that probes and ends
+    /// only with it, so no second probe can start meanwhile.
+    fn drop_uncommitted_claim(&mut self, program: AgentProgram) {
+        if self
+            .claims
+            .get(&program)
+            .is_some_and(|slot| !slot.committed)
+        {
+            self.claims.remove(&program);
+        }
+    }
+
     /// A run of `program` ended as `end`: any ending that counts decides
     /// the probe and frees its claim; one that counts nothing frees it only
     /// for the run the claim is bound to.
@@ -1086,7 +1099,7 @@ impl ProgramService {
         }
         self.save(program, &state).await?;
         self.put(program, state);
-        self.holds.book().claims.remove(&program);
+        self.holds.book().drop_uncommitted_claim(program);
         tracing::warn!(
             program = program.name(),
             reason = reason.word(),
@@ -1112,7 +1125,7 @@ impl ProgramService {
         }
         self.save(program, &state).await?;
         self.put(program, state);
-        self.holds.book().claims.remove(&program);
+        self.holds.book().drop_uncommitted_claim(program);
         tracing::info!(program = program.name(), "a program is no longer held");
         self.publish_if_changed();
         Ok(())

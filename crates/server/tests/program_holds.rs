@@ -644,17 +644,24 @@ async fn a_holds_beginning_and_end_are_logged_without_a_programs_words() {
     let logs = common::logs::logs();
     let fx = memory_fixture(fixed_clock(base())).await;
     let marker = "a-made-up-marker-for-the-log-test";
+    // No other test holds agy, so the shared capture's lines naming it are
+    // this test's own.
+    let agy = AgentProgram::Agy;
     let held = fx
         .service
-        .set_hold(CODEX, HoldReason::Refused, None, Some(marker.into()));
+        .set_hold(agy, HoldReason::Refused, None, Some(marker.into()));
     held.await.unwrap();
     assert!(
-        !logs.lines_with(&["WARN", "Codex", "refused"]).is_empty(),
+        !logs
+            .lines_with(&["WARN", agy.name(), "refused", "a program is held"])
+            .is_empty(),
         "the beginning is a warn naming the program and the reason"
     );
-    fx.service.lift_hold(CODEX).await.unwrap();
+    fx.service.lift_hold(agy).await.unwrap();
     assert!(
-        !logs.lines_with(&["INFO", "no longer held"]).is_empty(),
+        !logs
+            .lines_with(&["INFO", agy.name(), "no longer held"])
+            .is_empty(),
         "the end is an info"
     );
     assert!(
@@ -665,4 +672,35 @@ async fn a_holds_beginning_and_end_are_logged_without_a_programs_words() {
         !logs.text().contains("refused its sign-in"),
         "no sentence is logged"
     );
+}
+
+#[tokio::test]
+async fn a_committed_probe_stays_claimed_through_a_hold_set_and_a_try_again() {
+    let clock = fixed_clock(base());
+    let fx = fixture(Store::open_in_memory().await.unwrap(), clock.clone(), true).await;
+    let until = Some(base() + minutes(15));
+    let held = fx.service.set_hold(CODEX, HoldReason::Failing, until, None);
+    held.await.unwrap();
+    clock.advance(minutes(15));
+    fx.service.expire_due().await;
+    let a = AgentId::new();
+    let mut claim = probe(fx.service.admit(CODEX, Use::Start));
+    claim.bind(a);
+    claim.commit();
+
+    // A hold set from outside while the probe's run goes, then Try again.
+    let held = fx.service.set_hold(CODEX, HoldReason::Refused, None, None);
+    held.await.unwrap();
+    fx.service.try_again(CODEX).await.unwrap();
+    assert!(matches!(
+        fx.service.admit(CODEX, Use::Start),
+        Err(NotAdmitted::ProbeBusy)
+    ));
+
+    let end = RunEnd::NotCounted;
+    fx.service.record_run(CODEX, end, Some(a)).await;
+    assert!(matches!(
+        fx.service.admit(CODEX, Use::Start),
+        Ok(Admit::Probe(_))
+    ));
 }
