@@ -226,7 +226,7 @@ Without a hold, a queue of intents would start one after another into a usage li
 - A **polish pass** under it does not start: `polish pass N could not start: ` and the hold's sentence.
 - **Send** on a Complete intent of the program queues it (200, Queued).
 
-A start that is already past its check when a hold is made goes on, as a running turn does; when its run ends, only a refusal changes the hold (it becomes `refused`).
+A start asks the hold twice: when it begins, and again just before its worktree is made. A hold made while its environment resolves therefore stops it, and nothing is made: the intent stays Queued, with no start error. A hold made while the worktree is being made does not stop that start, which goes on as a running turn does; when its run ends, only a refusal changes the hold (it becomes `refused`).
 
 **What is never held.** A turn that is running finishes as it would have. The hold never stops, closes or edits an agent, and starts nothing by itself. **New agent** still works, since it sends nothing. The other programs' agents, messages and passes go on.
 

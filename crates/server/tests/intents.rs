@@ -5095,6 +5095,7 @@ mod program {
     use std::os::unix::fs::PermissionsExt;
 
     use axum::http::StatusCode;
+    use smithagents_core::program::HoldReason;
     use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
     use smithagents_server::intents::AgentDefaultsRequest;
     use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
@@ -5380,6 +5381,97 @@ mod program {
             failure(&failed),
             (1, format!("polish pass 1 could not start: {sentence}"))
         );
+    }
+
+    /// An environment that holds Claude Code (a person's refusal, which no
+    /// time ends) while it resolves, as another run's end would in that
+    /// window, and counts its asks. It holds nothing until `programs` is set.
+    #[derive(Default)]
+    struct HoldsWhileResolving {
+        programs: Mutex<Option<ProgramService>>,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for HoldsWhileResolving {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let programs = self
+                .programs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(programs) = programs {
+                programs
+                    .set_hold(AgentProgram::ClaudeCode, HoldReason::Refused, None, None)
+                    .await
+                    .map_err(|e| format!("the hold could not be set: {e}"))?;
+            }
+            Ok(AgentEnv::default())
+        }
+    }
+
+    /// A `Complete` intent to send, over a program status whose environment
+    /// is `HoldsWhileResolving`; with `hold_first` Claude Code is held before
+    /// the start, otherwise the environment holds it while it resolves.
+    async fn start_of_a_held_program(
+        hold_first: bool,
+    ) -> (Fx, Arc<HoldsWhileResolving>, Intent, PathBuf) {
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        let x = naming(&f, &repo, None).await;
+        let source = Arc::new(HoldsWhileResolving::default());
+        connect_programs_with(&mut f, Some(source.clone())).await;
+        let programs = f
+            .agents
+            .programs()
+            .unwrap_or_else(|| panic!("a program status is connected"));
+        if hold_first {
+            programs
+                .set_hold(AgentProgram::ClaudeCode, HoldReason::Refused, None, None)
+                .await
+                .unwrap_or_else(|e| panic!("the hold could not be set: {e}"));
+        } else {
+            *source.programs.lock().unwrap_or_else(|e| e.into_inner()) = Some(programs);
+        }
+        let dir = f.tmp.path().join("r1");
+        (f, source, x, dir)
+    }
+
+    #[tokio::test]
+    async fn a_hold_set_while_a_starts_environment_resolves_stops_the_start_and_makes_nothing() {
+        let (f, source, x, dir) = start_of_a_held_program(false).await;
+
+        let sent = f.svc.send(x.id).await.unwrap();
+
+        assert_eq!(
+            source.asked.load(Ordering::SeqCst),
+            1,
+            "the environment resolved"
+        );
+        assert_eq!(sent.state, IntentState::Queued);
+        let stored = f.svc.get(x.id).await.unwrap();
+        assert_eq!(stored.state, IntentState::Queued);
+        assert_eq!(stored.last_start_error, None);
+        f.assert_nothing_started(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_hold_set_before_a_start_stops_it_before_its_environment_resolves() {
+        let (f, source, x, dir) = start_of_a_held_program(true).await;
+
+        let sent = f.svc.send(x.id).await.unwrap();
+
+        assert_eq!(
+            source.asked.load(Ordering::SeqCst),
+            0,
+            "the environment was not asked for"
+        );
+        assert_eq!(sent.state, IntentState::Queued);
+        let stored = f.svc.get(x.id).await.unwrap();
+        assert_eq!(stored.state, IntentState::Queued);
+        assert_eq!(stored.last_start_error, None);
+        f.assert_nothing_started(&dir).await;
     }
 
     /// The real secrets service over a `secrets.toml` of `text`, as a source
