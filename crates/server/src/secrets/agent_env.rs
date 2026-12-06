@@ -15,6 +15,8 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::SecretOrigin;
 use smithagents_plugin_host::Secret;
 
+use crate::sign_ins::turn::TurnSignal;
+
 /// The route's sentence for a variable's name that is one of the daemon's
 /// ([`CommandDecl::is_reserved_env_name`](smithagents_plugin_protocol::CommandDecl::is_reserved_env_name)).
 pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME \
@@ -261,6 +263,18 @@ pub trait AgentEnvSource: Send + Sync {
         self.agent_env_for(program, skip)
             .await
             .map_err(EnvRefusal::Unresolved)
+    }
+
+    /// How a turn or a polish pass of `program` went, for a source that
+    /// wants to know. The default ignores it.
+    ///
+    /// Never fails a turn: it stores, sets holds and returns, and never
+    /// publishes (the sign-in service's loop does, after the agent is
+    /// released). It is called once per turn that ran, before the agent's
+    /// reservation is released and after the program's own hold has read the
+    /// turn's end, so the more specific reason is the last word.
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let _ = (program, signal);
     }
 }
 

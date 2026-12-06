@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 
-use super::{HarnessEvent, Refusal};
+use super::{HarnessEvent, KeySource, Refusal, SignInReading};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -54,6 +54,10 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
             str_at(&v, "session_id")
                 .map(|session_id| HarnessEvent::SessionStarted { session_id })
                 .into_iter()
+                .chain(
+                    key_source_of(&v)
+                        .map(|key| HarnessEvent::SignIn(SignInReading::KeySource(key))),
+                )
                 .collect()
         }
         // A sub-agent (Task tool) streams its own messages, marked with the id
@@ -113,6 +117,7 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
             .map(HarnessEvent::Usage)
             .into_iter()
             .chain(refusal_of(&v).map(HarnessEvent::Refusal))
+            .chain(result_readings(&v).map(HarnessEvent::SignIn))
             .chain(
                 str_at(&v, "session_id").map(|session_id| HarnessEvent::TurnCompleted {
                     session_id,
@@ -168,6 +173,34 @@ fn refusal_of(line: &Value) -> Option<Refusal> {
         .then_some(Refusal::Unauthorized),
         _ => None,
     }
+}
+
+/// Where the init line says the run's key came from: its `apiKeySource`, one
+/// of four spellings. Any other value, or none, is no reading.
+fn key_source_of(init: &Value) -> Option<KeySource> {
+    match init.get("apiKeySource").and_then(Value::as_str)? {
+        "ANTHROPIC_API_KEY" => Some(KeySource::AnthropicApiKey),
+        "apiKeyHelper" => Some(KeySource::ApiKeyHelper),
+        "/login managed key" => Some(KeySource::LoginManagedKey),
+        "none" => Some(KeySource::None),
+        _ => None,
+    }
+}
+
+/// What a `result` line says of the sign-in beside a refusal: that it has an
+/// `api_error_status` member at all (a null one too, as the recorded stream
+/// of an answered turn has), and when the login ends
+/// (`credential_expires_at`, a time as RFC 3339; anything else is no reading).
+fn result_readings(result: &Value) -> impl Iterator<Item = SignInReading> {
+    let status = result
+        .get("api_error_status")
+        .map(|_| SignInReading::ResultCarriesStatus);
+    let ends = result
+        .get("credential_expires_at")
+        .and_then(Value::as_str)
+        .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+        .map(SignInReading::CredentialExpiresAt);
+    status.into_iter().chain(ends)
 }
 
 /// A result object's usage: `usage.input_tokens`, `usage.output_tokens`,
@@ -750,6 +783,8 @@ mod tests {
                 HarnessEvent::SessionStarted {
                     session_id: "5d1c1e5a-0f3b-4c7e-9a52-7b0f3e9d2c41".into()
                 },
+                // The init line's `apiKeySource` of `none`.
+                HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None)),
                 HarnessEvent::TextBlockStarted,
                 text("I'll check "),
                 text("the file."),
@@ -795,8 +830,10 @@ mod tests {
                 ..
             })
         ));
+        // The usage, then the result's `api_error_status` (null), then the
+        // completion.
         assert_eq!(
-            events[events.len() - 2],
+            events[events.len() - 3],
             HarnessEvent::Usage(TurnUsage {
                 input_tokens: 2,
                 output_tokens: 13,
@@ -804,6 +841,14 @@ mod tests {
                 cache_read_tokens: 12_067,
                 cost_usd: Some(0.0920527),
             })
+        );
+        assert_eq!(
+            events[events.len() - 2],
+            HarnessEvent::SignIn(SignInReading::ResultCarriesStatus)
+        );
+        assert_eq!(
+            events[1],
+            HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None))
         );
         // The captured rate-limit line has had its content removed.
         assert!(!events
@@ -897,6 +942,7 @@ mod tests {
             parse_events(&line).unwrap(),
             [
                 HarnessEvent::Refusal(Refusal::Unauthorized),
+                HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
                 HarnessEvent::TurnCompleted {
                     session_id: SID.into(),
                     is_error: true,
@@ -914,6 +960,7 @@ mod tests {
                 [
                     HarnessEvent::Usage(_),
                     HarnessEvent::Refusal(Refusal::Unauthorized),
+                    HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
                     HarnessEvent::TurnCompleted { is_error: true, .. },
                 ]
             ),
@@ -924,7 +971,13 @@ mod tests {
     #[test]
     fn a_401_on_a_result_that_is_not_an_error_is_no_refusal() {
         let line = result_with(r#","api_error_status":401"#);
-        assert_eq!(parse_events(&line).unwrap(), [completed()]);
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [
+                HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
+                completed()
+            ]
+        );
         let no_flag = format!(
             r#"{{"type":"result","api_error_status":401,"result":"ok","session_id":"{SID}"}}"#
         );
@@ -939,7 +992,14 @@ mod tests {
     fn an_api_error_status_that_is_not_401_is_no_refusal() {
         for status in ["429", "500", "null", r#""401""#, "401.5", "-401"] {
             let line = result_with(&format!(r#","api_error_status":{status}"#));
-            assert_eq!(parse_events(&line).unwrap(), [completed()], "{status}");
+            assert_eq!(
+                parse_events(&line).unwrap(),
+                [
+                    HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
+                    completed()
+                ],
+                "{status}"
+            );
         }
     }
 
@@ -956,6 +1016,7 @@ mod tests {
                     HarnessEvent::Refusal(Refusal::NotSignedIn),
                     HarnessEvent::Usage(_),
                     HarnessEvent::Refusal(Refusal::NotSignedIn),
+                    HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
                     HarnessEvent::TurnCompleted { is_error: true, .. },
                 ]
             ),
@@ -979,7 +1040,13 @@ mod tests {
     #[test]
     fn a_result_with_api_error_of_another_word_is_not_a_refusal() {
         let line = result_with(r#","api_error":"rate_limit","api_error_status":null"#);
-        assert_eq!(parse_events(&line).unwrap(), [completed()]);
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [
+                HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
+                completed()
+            ]
+        );
     }
 
     #[test]
@@ -995,10 +1062,88 @@ mod tests {
                     HarnessEvent::Refusal(Refusal::AuthenticationFailed),
                     HarnessEvent::Usage(_),
                     HarnessEvent::Refusal(Refusal::Unauthorized),
+                    HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
                     HarnessEvent::TurnCompleted { is_error: true, .. },
                 ]
             ),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn the_init_lines_api_key_source_is_read_and_another_spelling_is_ignored() {
+        for (spelling, want) in [
+            ("ANTHROPIC_API_KEY", KeySource::AnthropicApiKey),
+            ("apiKeyHelper", KeySource::ApiKeyHelper),
+            ("/login managed key", KeySource::LoginManagedKey),
+            ("none", KeySource::None),
+        ] {
+            let line = format!(
+                r#"{{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"{spelling}"}}"#
+            );
+            assert!(
+                parse_events(&line)
+                    .unwrap()
+                    .contains(&HarnessEvent::SignIn(SignInReading::KeySource(want))),
+                "{spelling}"
+            );
+        }
+        let other =
+            r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"vault"}"#;
+        assert!(!parse_events(other)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::SignIn(_))));
+        // The line without the member, and the member that is no word.
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","apiKeySource":5}"#,
+        ] {
+            assert!(!parse_events(line)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::SignIn(_))));
+        }
+    }
+
+    #[test]
+    fn a_result_carrying_api_error_status_is_a_reading_even_when_it_is_null() {
+        let null = r#"{"type":"result","is_error":true,"session_id":"s1","api_error_status":null,"result":"boom"}"#;
+        assert!(parse_events(null)
+            .unwrap()
+            .contains(&HarnessEvent::SignIn(SignInReading::ResultCarriesStatus)));
+        let absent = r#"{"type":"result","is_error":true,"session_id":"s1","result":"boom"}"#;
+        assert!(!parse_events(absent)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::SignIn(SignInReading::ResultCarriesStatus))));
+        let ends = r#"{"type":"result","is_error":false,"session_id":"s1","credential_expires_at":"2026-12-20T17:04:11Z"}"#;
+        assert!(parse_events(ends).unwrap().contains(&HarnessEvent::SignIn(
+            SignInReading::CredentialExpiresAt(t("2026-12-20T17:04:11Z"))
+        )));
+        // A time that cannot be read is no reading.
+        for bad in [r#""soon""#, "1795887600", "null"] {
+            let line = format!(
+                r#"{{"type":"result","is_error":false,"session_id":"s1","credential_expires_at":{bad}}}"#
+            );
+            assert!(
+                !parse_events(&line).unwrap().iter().any(|e| matches!(
+                    e,
+                    HarnessEvent::SignIn(SignInReading::CredentialExpiresAt(_))
+                )),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sign_in_reading_has_no_text_to_log() {
+        assert_eq!(
+            format!(
+                "{:?}",
+                HarnessEvent::SignIn(SignInReading::KeySource(KeySource::ApiKeyHelper))
+            ),
+            "SignIn(KeySource(ApiKeyHelper))"
         );
     }
 

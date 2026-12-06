@@ -254,27 +254,32 @@ impl AgentService {
                 .await;
         // What the run's end says is read before anything below can wake the
         // scheduler, and a store error or a panic counts nothing.
-        let (end, run_end) = match outcome {
+        let (end, run_end, signal) = match outcome {
             Ok(Ok(end)) => {
                 let run_end = self.run_end_of(&end, &watch);
-                (end, run_end)
+                let signal = self.signal_of(&end, &watch);
+                (end, run_end, signal)
             }
             Ok(Err(e)) => {
                 let end = self
                     .abort_turn(id, &e.to_string(), &e.logged(), &masker)
                     .await;
-                (end, RunEnd::NotCounted)
+                (end, RunEnd::NotCounted, None)
             }
             Err(panic) => {
                 let cause = crate::lifecycle::panic_message(&*panic);
                 let end = self.abort_turn(id, &cause, &cause, &masker).await;
-                (end, RunEnd::NotCounted)
+                (end, RunEnd::NotCounted, None)
             }
         };
         // Before the agent is released: the release wakes the scheduler,
         // which must not start another intent into a program that this end
-        // just held.
+        // just held. The program's own hold reads the end first, then the
+        // agents' source, so the more specific reason is the last word.
         self.record_run_end(program, run_end, id).await;
+        if let Some(signal) = signal {
+            self.note_turn(program, signal).await;
+        }
         let state = match end {
             TurnEnd::Done => AgentState::Done,
             TurnEnd::Dead => AgentState::Dead,
@@ -299,6 +304,16 @@ impl AgentService {
             TurnEnd::Done => watch.completed(),
             TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => RunEnd::NotCounted,
             TurnEnd::Dead => watch.failed(),
+        }
+    }
+
+    /// What a turn's end tells the agents' source: what its stream read, unless
+    /// the daemon was stopping (a stop is not the program's fault) or the
+    /// stream never started.
+    fn signal_of(&self, end: &TurnEnd, watch: &RunWatch) -> Option<TurnSignal> {
+        match end {
+            TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => None,
+            TurnEnd::Done | TurnEnd::Dead => watch.signal(),
         }
     }
 
@@ -464,7 +479,7 @@ impl AgentService {
                 HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
                 HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
                 // The watch read it above.
-                HarnessEvent::Refusal(_) => {}
+                HarnessEvent::Refusal(_) | HarnessEvent::SignIn(_) => {}
             }
         }
     }

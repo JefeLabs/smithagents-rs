@@ -279,15 +279,34 @@ impl IntentService {
         program: AgentProgram,
         result: &Result<StructuredResult, HarnessError>,
     ) {
-        let Some(programs) = self.inner.agents.programs() else {
-            return;
-        };
         let end = match result {
             Ok(_) => RunEnd::Answered,
             Err(HarnessError::Refused(_)) => RunEnd::Refused,
             Err(_) => RunEnd::NotCounted,
         };
-        programs.record_run(program, end, None).await;
+        if let Some(programs) = self.inner.agents.programs() {
+            programs.record_run(program, end, None).await;
+        }
+        // Then the agents' source, as for a turn: a pass has no stream, so
+        // it says only that it was refused or that it completed, and no key
+        // source; any other failure says nothing.
+        let signal = match result {
+            Ok(_) => Some((None, TurnEnded::Completed)),
+            Err(HarnessError::Refused(_)) => Some((
+                Some(TurnRefusal::Refused),
+                TurnEnded::Failed { status_key: false },
+            )),
+            Err(_) => None,
+        };
+        if let Some((refusal, ended)) = signal {
+            let signal = TurnSignal {
+                key_source: None,
+                refusal,
+                ended,
+                credential_expires_at: None,
+            };
+            self.inner.agents.note_turn(program, signal).await;
+        }
     }
 
     /// The intent, if it still exists and is in `Polishing{pass}`.

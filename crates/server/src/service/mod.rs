@@ -48,6 +48,7 @@ use crate::repo_coord::RepoCoordinator;
 use crate::secrets::{
     masked_events, AgentEnv, AgentEnvSource, EnvRefusal, Masker, AGENT_ENV_CLASS,
 };
+use crate::sign_ins::turn::TurnSignal;
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 
@@ -328,6 +329,16 @@ impl AgentService {
     pub(super) async fn record_run_end(&self, program: AgentProgram, end: RunEnd, id: AgentId) {
         if let Some(programs) = self.programs() {
             programs.record_run(program, end, Some(id)).await;
+        }
+    }
+
+    /// Tells the agents' environment source how a turn or a polish pass of
+    /// `program` went, when one is connected (a no-op without one). The
+    /// source never fails it: [`AgentEnvSource::note_turn`] stores, sets
+    /// holds and returns.
+    pub(crate) async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        if let Some(source) = self.inner.agent_env.as_ref() {
+            source.note_turn(program, signal).await;
         }
     }
 

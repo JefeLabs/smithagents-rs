@@ -69,6 +69,37 @@ pub enum HarnessEvent {
     /// The program refused the run's sign-in: the category only, never the
     /// program's own sentence, so the event has no text to log or mask.
     Refusal(Refusal),
+    /// What the run's own lines say of the sign-in it ran under: no text,
+    /// so nothing to log or mask.
+    SignIn(SignInReading),
+}
+
+/// One thing a run's lines say of the sign-in it ran under. Fixed words, a
+/// presence and a time: never text the program wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInReading {
+    /// Where the program says its key came from (the init line's
+    /// `apiKeySource`).
+    KeySource(KeySource),
+    /// The run's `result` line has an `api_error_status` member, null or not.
+    ResultCarriesStatus,
+    /// When the program says its login ends (a `result` line's
+    /// `credential_expires_at`).
+    CredentialExpiresAt(chrono::DateTime<chrono::Utc>),
+}
+
+/// Where Claude Code says the key of a run came from: its four spellings of
+/// `apiKeySource`; any other spelling is no reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    /// `ANTHROPIC_API_KEY`.
+    AnthropicApiKey,
+    /// `apiKeyHelper`.
+    ApiKeyHelper,
+    /// `/login managed key`.
+    LoginManagedKey,
+    /// `none`.
+    None,
 }
 
 /// What kind of sign-in refusal a program's output showed. A run's output can

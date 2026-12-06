@@ -12,7 +12,7 @@ mod common;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,7 +31,8 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::claude_parser::parse_events;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, Refusal, StructuredRequest, StructuredResult, TurnRequest,
+    Harness, HarnessError, HarnessEvent, KeySource, Refusal, StructuredRequest, StructuredResult,
+    TurnRequest,
 };
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
@@ -40,9 +41,11 @@ use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager
 use smithagents_server::program_hold::{hold_sentence, HoldRecord, RunEnd};
 use smithagents_server::programs::{Admit, NotAdmitted, ProgramService, ProgramServiceHandle, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource};
 use smithagents_server::service::{
     AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
 };
+use smithagents_server::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -1152,6 +1155,14 @@ async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
 }
 
 async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
+    runs_sourced(fake, with_limits, None).await
+}
+
+async fn runs_sourced(
+    fake: FakeHarness,
+    with_limits: bool,
+    agent_env: Option<Arc<dyn AgentEnvSource>>,
+) -> Runs {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("makes a folder: {e}"));
     let clock = fixed_clock(base());
     let store = Store::open_in_memory()
@@ -1197,7 +1208,7 @@ async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
         repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
         limits,
         programs: Some(fx.service.clone()),
-        agent_env: None,
+        agent_env,
     });
     let intents = IntentService::new(IntentServiceConfig {
         store,
@@ -2109,6 +2120,204 @@ async fn a_refusal_for_a_hold_is_logged_by_class_only() {
             assert!(!line.contains(fragment), "{fragment} is logged: {line}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// What a turn tells its environment source
+
+/// What the source was told by one `note_turn`, and what it found when it
+/// was: the program's hold, and what a second message to the turn's agent
+/// said.
+struct Noted {
+    program: AgentProgram,
+    signal: TurnSignal,
+    hold: Option<HoldReason>,
+    /// The second message was refused `turn_in_progress`.
+    second_refused: Option<bool>,
+}
+
+/// A source that gives no variables and writes down each `note_turn`. It is
+/// given the program service and the agent service once they are made.
+#[derive(Default)]
+struct Recording {
+    programs: OnceLock<ProgramService>,
+    agents: OnceLock<AgentService>,
+    agent: Mutex<Option<AgentId>>,
+    seen: Mutex<Vec<Noted>>,
+}
+
+impl Recording {
+    fn seen<T>(&self, read: impl FnOnce(&[Noted]) -> T) -> T {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        read(&seen)
+    }
+
+    fn watch(&self, agent: AgentId) {
+        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent);
+    }
+}
+
+#[async_trait]
+impl AgentEnvSource for Recording {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let hold = match self.programs.get() {
+            Some(programs) => status_of(&programs.status().await, program)
+                .hold
+                .map(|hold| hold.reason),
+            None => None,
+        };
+        let agent = *self.agent.lock().unwrap_or_else(|e| e.into_inner());
+        let second_refused = match (self.agents.get(), agent) {
+            (Some(agents), Some(id)) => {
+                let sent = agents.send_message(id, "again".into()).await;
+                Some(matches!(sent, Err(ServiceError::TurnInProgress)))
+            }
+            _ => None,
+        };
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Noted {
+                program,
+                signal,
+                hold,
+                second_refused,
+            });
+    }
+}
+
+/// Runs over a [`Recording`] source.
+async fn runs_noted(fake: FakeHarness) -> (Runs, Arc<Recording>) {
+    let source = Arc::new(Recording::default());
+    let r = runs_sourced(fake, false, Some(source.clone())).await;
+    // The first call of each is the only one: a second would be a mistake.
+    assert!(source.programs.set(r.fx.service.clone()).is_ok());
+    assert!(source.agents.set(r.agents.clone()).is_ok());
+    (r, source)
+}
+
+#[tokio::test]
+async fn a_turn_tells_its_source_once_after_the_hold_has_read_it() {
+    let events = fixture_events(include_str!("fixtures/claude_stream_auth_failed.jsonl"));
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![events])).await;
+    let agent = r.agent().await;
+    source.watch(agent.id);
+    r.turn(&agent).await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1, "exactly one call per turn");
+        assert_eq!(seen[0].program, CLAUDE);
+        assert_eq!(
+            seen[0].hold,
+            Some(HoldReason::Refused),
+            "E1's record_run ran first"
+        );
+        assert_eq!(seen[0].signal.refusal, Some(TurnRefusal::Refused));
+        assert_eq!(seen[0].signal.ended, TurnEnded::Failed { status_key: true });
+        assert_eq!(
+            seen[0].second_refused,
+            Some(true),
+            "the reservation is still held while the source is told"
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_completed_turn_tells_its_key_source_and_that_it_answered() {
+    let events = fixture_events(include_str!("fixtures/claude_stream_api_key_helper.jsonl"));
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![events])).await;
+    r.next_turn().await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].signal.key_source, Some(KeySource::ApiKeyHelper));
+        assert_eq!(seen[0].signal.refusal, None);
+        assert_eq!(seen[0].signal.ended, TurnEnded::Completed);
+        assert_eq!(seen[0].hold, None);
+    });
+}
+
+#[tokio::test]
+async fn a_polish_pass_that_was_refused_tells_it_refused_and_one_that_completed_says_no_key_source()
+{
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish(Err(HarnessError::Refused("made-up".into()))).await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].program, CLAUDE);
+        assert_eq!(seen[0].signal.refusal, Some(TurnRefusal::Refused));
+        assert_eq!(
+            seen[0].signal.ended,
+            TurnEnded::Failed { status_key: false }
+        );
+        assert_eq!(seen[0].signal.key_source, None);
+        assert_eq!(seen[0].signal.credential_expires_at, None);
+    });
+
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish_completes().await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].signal.refusal, None);
+        assert_eq!(seen[0].signal.key_source, None);
+        assert_eq!(seen[0].signal.ended, TurnEnded::Completed);
+    });
+
+    // Any other failure of a pass says nothing.
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish(Err(HarnessError::Failed("made-up".into()))).await;
+    assert_eq!(source.seen(<[Noted]>::len), 0);
+}
+
+#[tokio::test]
+async fn a_panicking_turn_tells_it_nothing() {
+    let turns = vec![vec![failed("it broke")], vec![failed("it broke")]];
+    let (r, source) = runs_noted(FakeHarness::scripted(turns)).await;
+    r.next_turn().await;
+    assert_eq!(source.seen(<[Noted]>::len), 1, "a turn that ran says so");
+    let agent = r.agent().await;
+    r.harness.panic_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a panic in the turn tells the source nothing"
+    );
+    r.harness.close_store_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a store error tells it nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_running_when_the_daemon_stops_tells_its_source_nothing() {
+    let fake = FakeHarness::scripted(vec![vec![failed("it broke")], vec![failed("it broke")]])
+        .with_delay(Duration::from_millis(300));
+    let (r, source) = runs_noted(fake).await;
+    r.next_turn().await;
+    assert_eq!(source.seen(<[Noted]>::len), 1);
+    let agent = r.agent().await;
+    let sent = r.agents.send_message(agent.id, "go".into()).await;
+    sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while r.fake.requests().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the second turn starts within 60 s: {e}"));
+    r.tasks.cancel();
+    r.wait_idle(agent.id).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a stop is not the program's"
+    );
 }
 
 #[test]

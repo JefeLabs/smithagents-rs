@@ -9,8 +9,9 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::limits::PlanStatus;
 use smithagents_core::program::HoldReason;
 
-use crate::harness::HarnessEvent;
+use crate::harness::{HarnessEvent, KeySource, SignInReading};
 use crate::limits::rules::believed_reset_at;
+use crate::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 
 /// The first back-off, in minutes.
 pub const BACKOFF_FIRST_MINS: u32 = 15;
@@ -45,13 +46,21 @@ pub enum RunEnd {
 }
 
 /// What one run's events say, kept as they pass: whether its stream started,
-/// a refusal reading, a `rejected` plan reading, whether the run began
-/// (non-blank assistant text, a tool use, or a result without an error).
-/// Nothing of the events' text is kept.
+/// the strongest refusal reading, a `rejected` plan reading, whether the run
+/// began (non-blank assistant text, a tool use, or a result without an
+/// error), and the sign-in readings the run carried. Nothing of the events'
+/// text is kept. One watch gives the hold its [`RunEnd`] and the agents'
+/// source its [`TurnSignal`].
 #[derive(Debug, Default)]
 pub struct RunWatch {
     streaming: bool,
-    refused: bool,
+    /// The strongest category of refusal seen: one that says more (an
+    /// account on hold) is not replaced by one that says less.
+    refusal: Option<TurnRefusal>,
+    key_source: Option<KeySource>,
+    /// A `result` line had an `api_error_status` member.
+    status_key: bool,
+    credential_expires_at: Option<DateTime<Utc>>,
     /// The newest `rejected` reading's `resets_at`, once one was seen.
     rejected: Option<Option<DateTime<Utc>>>,
     began: bool,
@@ -82,9 +91,44 @@ impl RunWatch {
                 let earlier = self.rejected.flatten();
                 self.rejected = Some(reading.resets_at.or(earlier));
             }
-            HarnessEvent::Refusal(_) => self.refused = true,
+            HarnessEvent::Refusal(refusal) => {
+                let seen = TurnRefusal::from(*refusal);
+                if self.refusal.is_none_or(|kept| seen.beats(kept)) {
+                    self.refusal = Some(seen);
+                }
+            }
+            HarnessEvent::SignIn(reading) => self.see_sign_in(*reading),
             _ => {}
         }
+    }
+
+    fn see_sign_in(&mut self, reading: SignInReading) {
+        match reading {
+            SignInReading::KeySource(source) => self.key_source = Some(source),
+            SignInReading::ResultCarriesStatus => self.status_key = true,
+            SignInReading::CredentialExpiresAt(at) => self.credential_expires_at = Some(at),
+        }
+    }
+
+    /// What the run read of its sign-in, for the agents' source; `None` when
+    /// the run's stream never started (nothing to say). A run that answered
+    /// completed, whatever it read after, as for [`Self::failed`].
+    pub fn signal(&self) -> Option<TurnSignal> {
+        if !self.streaming {
+            return None;
+        }
+        Some(TurnSignal {
+            key_source: self.key_source,
+            refusal: self.refusal,
+            ended: if self.answered {
+                TurnEnded::Completed
+            } else {
+                TurnEnded::Failed {
+                    status_key: self.status_key,
+                }
+            },
+            credential_expires_at: self.credential_expires_at,
+        })
     }
 
     /// The run completed without an error result: it answered, whatever it
@@ -105,7 +149,7 @@ impl RunWatch {
         if self.answered {
             return self.completed();
         }
-        if self.refused {
+        if self.refusal.is_some() {
             return RunEnd::Refused;
         }
         match self.rejected {
@@ -1042,6 +1086,79 @@ mod tests {
         );
         let only = watching(vec![reading(PlanStatus::Rejected, None)]);
         assert_eq!(only.failed(), RunEnd::Limit { resets_at: None });
+    }
+
+    #[test]
+    fn one_watch_gives_e1_its_run_end_and_the_service_its_signal() {
+        let mut watch = RunWatch::default();
+        watch.streaming();
+        watch.see(&HarnessEvent::SignIn(SignInReading::KeySource(
+            KeySource::ApiKeyHelper,
+        )));
+        watch.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        // The more specific category wins, once.
+        watch.see(&HarnessEvent::Refusal(Refusal::AccountOnHold));
+        watch.see(&HarnessEvent::SignIn(SignInReading::ResultCarriesStatus));
+        assert_eq!(watch.failed(), RunEnd::Refused);
+        let signal = watch.signal().unwrap();
+        assert_eq!(
+            (signal.refusal, signal.key_source, signal.ended),
+            (
+                Some(TurnRefusal::AccountOnHold),
+                Some(KeySource::ApiKeyHelper),
+                TurnEnded::Failed { status_key: true }
+            )
+        );
+        assert!(RunWatch::default().signal().is_none());
+    }
+
+    #[test]
+    fn the_strongest_refusal_is_kept_whatever_the_order() {
+        let signal = |refusals: &[Refusal]| {
+            let events = refusals.iter().map(|r| HarnessEvent::Refusal(*r)).collect();
+            watching(events).signal().unwrap().refusal
+        };
+        use Refusal::*;
+        assert_eq!(signal(&[]), None);
+        assert_eq!(signal(&[Unauthorized]), Some(TurnRefusal::Refused));
+        assert_eq!(
+            signal(&[AccountOnHold, AuthenticationFailed, NotSignedIn]),
+            Some(TurnRefusal::AccountOnHold)
+        );
+        assert_eq!(
+            signal(&[Unauthorized, OrganizationNotAllowed, Unauthorized]),
+            Some(TurnRefusal::Organization)
+        );
+    }
+
+    #[test]
+    fn a_signal_says_whether_the_turn_answered_and_what_it_read() {
+        let ends = now() + TimeDelta::days(3);
+        let answered = watching(vec![
+            HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None)),
+            HarnessEvent::SignIn(SignInReading::CredentialExpiresAt(ends)),
+            result(false),
+        ]);
+        let signal = answered.signal().unwrap();
+        assert_eq!(signal.ended, TurnEnded::Completed);
+        assert_eq!(
+            (signal.key_source, signal.credential_expires_at),
+            (Some(KeySource::None), Some(ends))
+        );
+        // A run that answered and then exited badly is a completed one, as
+        // for the hold.
+        let late = watching(vec![
+            result(false),
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+        ]);
+        assert_eq!(late.signal().unwrap().ended, TurnEnded::Completed);
+        // No reading, no key source: a run with an error result and no
+        // `api_error_status` member says so.
+        let errored = watching(vec![result(true)]).signal().unwrap();
+        assert_eq!(
+            (errored.ended, errored.key_source, errored.refusal),
+            (TurnEnded::Failed { status_key: false }, None, None)
+        );
     }
 
     #[test]
