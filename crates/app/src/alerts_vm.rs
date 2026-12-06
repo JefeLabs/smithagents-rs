@@ -115,6 +115,8 @@ pub struct MonitorRowVm {
 fn chip_label(cell: &Cell) -> &str {
     match cell {
         Cell::Chip { label, .. } => label,
+        // Kept because `level` and `state` are `Cell`s, which have other variants;
+        // every row builds chips only, so the public API cannot reach this arm.
         _ => "",
     }
 }
@@ -254,8 +256,11 @@ fn monitor_row(
         notes: monitor
             .notes
             .iter()
-            .take(MAX_NOTES)
             .map(|note| shown_text(note, MAX_SHOWN_MESSAGE_CHARS))
+            // A note of only hidden characters is empty once shown: it neither
+            // draws a blank line nor takes one of the places.
+            .filter(|note| !note.is_empty())
+            .take(MAX_NOTES)
             .collect(),
     }
 }

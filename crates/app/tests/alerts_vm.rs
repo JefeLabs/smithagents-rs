@@ -295,6 +295,20 @@ fn notes_are_kept_in_order_and_at_most_eight() {
 }
 
 #[test]
+fn a_note_of_only_hidden_characters_draws_no_line_and_takes_no_place() {
+    let mut m = monitor("m1");
+    // Nine notes: a hidden one first, then eight that are read.
+    m.notes = std::iter::once("\u{200b}\u{202e}".to_owned())
+        .chain((1..=8).map(|n| format!("note {n}")))
+        .collect();
+    let rows = monitor_rows(&model_of(vec![m], vec![]), &plugins(), now(), utc());
+    assert_eq!(rows[0].notes.len(), 8);
+    assert!(rows[0].notes.iter().all(|note| !note.is_empty()));
+    assert_eq!(rows[0].notes[0], "note 1");
+    assert_eq!(rows[0].notes[7], "note 8");
+}
+
+#[test]
 fn a_target_names_its_plugin_and_resource_or_its_shape() {
     let mut loaded = monitor("m1");
     loaded.target = MonitorTarget::Resource {
@@ -354,15 +368,20 @@ fn a_row_reads_aloud_as_one_sentence() {
         rows[0].accessible_label(),
         "Warn: Fix the build has waited, Reviews waiting, Open for 3h, Muted until Dec 6, 2026, 9:15 AM"
     );
+    let mut plain_alert = opened_ago(2, 20);
+    plain_alert.level = AlertLevel::Warn;
+    plain_alert.message = "Build is red".into();
+    let mut plain_monitor = monitor("m1");
+    plain_monitor.label = "Builds".into();
     let plain = alert_rows(
-        &model_of(vec![monitor("m1")], vec![opened_ago(2, 20)]),
+        &model_of(vec![plain_monitor], vec![plain_alert]),
         &plugins(),
         now(),
         utc(),
     );
     assert_eq!(
         plain[0].accessible_label(),
-        "Warn: alert 2, Monitor m1, Just opened"
+        "Warn: Build is red, Builds, Just opened"
     );
 }
 
