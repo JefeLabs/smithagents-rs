@@ -13,6 +13,7 @@ pub mod rows;
 pub mod sources;
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -435,6 +436,19 @@ impl Drop for Clearing {
     }
 }
 
+/// One check; a panic in it is an ordinary end with nothing to store (said
+/// by the row's id and one fixed word), so the row is published like any
+/// other end.
+async fn checked_or_crashed(inner: &Inner, plan: &RowPlan) -> Option<Option<Checked>> {
+    let ended = AssertUnwindSafe(inner.checked_once(plan))
+        .catch_unwind()
+        .await;
+    ended.unwrap_or_else(|_| {
+        tracing::warn!(row = %plan.row.id, end = "crashed", "a sign-in was checked");
+        Some(None)
+    })
+}
+
 /// Runs the check of one row, stores its result and clears `checking` in one
 /// step, then publishes. A cancelled check records nothing.
 async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
@@ -446,7 +460,7 @@ async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
     let ended = tokio::select! {
         biased;
         () = inner.cancel.cancelled() => None,
-        ended = inner.checked_once(&plan) => ended,
+        ended = checked_or_crashed(&inner, &plan) => ended,
     };
     let published = ended.is_some();
     clearing.finish(ended.flatten());
@@ -799,9 +813,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_that_panics_does_not_wedge_its_row() {
-        let (fake, svc, _bus) = service(vec![claude_row()]);
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        let mut events = bus.subscribe(None).unwrap().live;
+        svc.overview().await; // the baseline
         fake.panic_on("agents:claude_code", true);
         svc.check_now(None).await.unwrap();
+        // One event for the row reading checking, one for its end: a client
+        // that saw `checking` is told it is over, with no overview asked.
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
+        assert_eq!(next_kind(&mut events).await, EventKind::SignInsUpdated {});
         let row = svc.overview().await.sign_ins[0].clone();
         assert_eq!((row.checking, row.state), (false, SignInState::Unchecked));
         fake.panic_on("agents:claude_code", false);
