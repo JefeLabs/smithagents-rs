@@ -630,56 +630,6 @@ impl Workspace {
         &self.runtimes
     }
 
-    /// [`WorkspaceList::undo_change`] for this Workspace: `was` is how the
-    /// change found it, `left` how it left it. The name, and each runtime by
-    /// its id, go back to `was` only where they are still as `left` has them.
-    fn undo_change(&mut self, was: &Self, left: &Self) {
-        if was.name != left.name && self.name == left.name {
-            self.name.clone_from(&was.name);
-        }
-        let ids_of = |workspace: &Self| -> Vec<RuntimeId> {
-            workspace
-                .runtimes
-                .iter()
-                .filter_map(|entry| entry.id().cloned())
-                .collect()
-        };
-        let (was_ids, left_ids) = (ids_of(was), ids_of(left));
-        let entry_of = |workspace: &Self, id: &RuntimeId| -> Option<RuntimeEntry> {
-            workspace
-                .runtimes
-                .iter()
-                .find(|entry| entry.id() == Some(id))
-                .cloned()
-        };
-        // Back first what the change changed or took out, then take out
-        // what it added, so the Workspace is never left without a runtime.
-        for id in &was_ids {
-            let (was_entry, left_entry) = (entry_of(was, id), entry_of(left, id));
-            if was_entry == left_entry || entry_of(self, id) != left_entry {
-                continue;
-            }
-            let Some(was_entry) = was_entry else { continue };
-            match self
-                .runtimes
-                .iter()
-                .position(|entry| entry.id() == Some(id))
-            {
-                Some(at) => self.runtimes[at] = was_entry,
-                None => {
-                    let at = was.runtimes.iter().position(|entry| entry.id() == Some(id));
-                    let at = at.map_or(self.runtimes.len(), |at| at.min(self.runtimes.len()));
-                    self.runtimes.insert(at, was_entry);
-                }
-            }
-        }
-        for id in left_ids.iter().filter(|id| !was_ids.contains(id)) {
-            if entry_of(self, id) == entry_of(left, id) {
-                self.runtimes.retain(|entry| entry.id() != Some(id));
-            }
-        }
-    }
-
     pub fn first(&self) -> &RuntimeEntry {
         &self.runtimes[0]
     }
@@ -920,48 +870,6 @@ impl WorkspaceList {
                 true
             }
             _ => false,
-        }
-    }
-
-    /// Puts back what one change did, when it did not save: `before` is the
-    /// list as the change found it, `after` as the change left it, and this
-    /// list is as it is now, with other changes made since. Each Workspace
-    /// the change touched (added, removed, or changed in its name or in one
-    /// of its runtimes) goes back to what `before` had of it, piece by
-    /// piece: a piece (a name, a runtime, `last_opened`) is put back only
-    /// when it is still as the change left it, so a later change, also one
-    /// to the same Workspace, is never undone with the one that failed.
-    pub fn undo_change(&mut self, before: &Self, after: &Self) {
-        let mut touched: Vec<&WorkspaceId> = Vec::new();
-        for workspace in before.workspaces.iter().chain(&after.workspaces) {
-            if !touched.contains(&&workspace.id) {
-                touched.push(&workspace.id);
-            }
-        }
-        for id in touched {
-            let (was, left) = (before.get(id), after.get(id));
-            if was == left {
-                continue;
-            }
-            match (was, left) {
-                (Some(was), Some(left)) => {
-                    if let Some(now) = self.workspaces.iter_mut().find(|w| &w.id == id) {
-                        now.undo_change(was, left);
-                    }
-                }
-                (Some(was), None) if self.get(id).is_none() => {
-                    let at = before.workspaces.iter().position(|w| &w.id == id);
-                    let at = at.map_or(self.workspaces.len(), |at| at.min(self.workspaces.len()));
-                    self.workspaces.insert(at, was.clone());
-                }
-                (None, Some(left)) if self.get(id) == Some(left) => {
-                    self.workspaces.retain(|workspace| &workspace.id != id);
-                }
-                _ => {}
-            }
-        }
-        if before.last_opened != after.last_opened && self.last_opened == after.last_opened {
-            self.last_opened.clone_from(&before.last_opened);
         }
     }
 
