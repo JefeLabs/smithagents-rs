@@ -13200,7 +13200,7 @@
       "description": "The body of `PUT /v1/sign-ins/settings`: `{\"interval_mins\": 15}`, or\n`{\"interval_mins\": null}` for \"Only when asked\".",
       "properties": {
         "interval_mins": {
-          "description": "One of [`INTERVAL_CHOICES`], or `None`.",
+          "description": "One of [`INTERVAL_CHOICES`], or `None`. The member is required: `{}`\nis refused, never read as \"only when asked\".",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -13209,6 +13209,9 @@
           ]
         }
       },
+      "required": [
+        "interval_mins"
+      ],
       "title": "SignInSettingsRequest",
       "type": "object"
     },

@@ -373,7 +373,13 @@ pub struct SignInCheckRequest {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SignInSettingsRequest {
-    /// One of [`INTERVAL_CHOICES`], or `None`.
+    /// One of [`INTERVAL_CHOICES`], or `None`. The member is required: `{}`
+    /// is refused, never read as "only when asked".
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(required, schema_with = "crate::schema_helpers::opt_u32")
+    )]
     pub interval_mins: Option<u32>,
 }
 
@@ -578,6 +584,27 @@ mod tests {
             json!({"interval_mins": 15, "y": 0})
         )
         .is_err());
+    }
+
+    #[test]
+    fn the_settings_body_needs_its_interval_member() {
+        assert!(serde_json::from_value::<SignInSettingsRequest>(json!({})).is_err());
+        assert_eq!(
+            serde_json::from_value::<SignInSettingsRequest>(json!({"interval_mins": null}))
+                .unwrap()
+                .interval_mins,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<SignInSettingsRequest>(json!({"interval_mins": 15}))
+                .unwrap()
+                .interval_mins,
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn the_interval_choices_are_the_plans() {
         assert_eq!(
             (INTERVAL_CHOICES, DEFAULT_INTERVAL_MINS),
             ([5, 15, 30, 60, 240, 1440], 15)

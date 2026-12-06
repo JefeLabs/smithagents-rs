@@ -455,11 +455,10 @@ impl ShellModel {
             // Chat content belongs to the web tab.
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
-            | EventKind::SecretsUpdated {}
-            | EventKind::SignInsUpdated {} => false,
+            | EventKind::SecretsUpdated {} => false,
             EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
-            // Nothing in the app shows the programs yet.
-            EventKind::ProgramsUpdated {} => false,
+            // Nothing in the app shows the programs or the sign-ins yet.
+            EventKind::ProgramsUpdated {} | EventKind::SignInsUpdated {} => false,
         }
     }
 
