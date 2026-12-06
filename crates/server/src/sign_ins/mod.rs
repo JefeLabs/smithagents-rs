@@ -13,6 +13,7 @@ pub mod rows;
 pub mod sources;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -153,6 +154,8 @@ struct Inner {
     /// never keeps the daemon from its idle exit.
     tracker: TaskTracker,
     permits: Semaphore,
+    /// How many checks wait for one of the places.
+    waiting: AtomicUsize,
     state: Mutex<State>,
     /// One settings change at a time.
     settings: tokio::sync::Mutex<()>,
@@ -180,6 +183,7 @@ impl SignInService {
                 cancel,
                 tracker: TaskTracker::new(),
                 permits: Semaphore::new(AT_ONCE),
+                waiting: AtomicUsize::new(0),
                 state: Mutex::new(State::default()),
                 settings: tokio::sync::Mutex::new(()),
             }),
@@ -210,6 +214,24 @@ impl SignInService {
     /// [`SignInError::NotFound`], before anything is marked.
     pub async fn request_check(&self, id: Option<&str>) -> Result<(), SignInError> {
         self.inner.begin(id).await.map(drop)
+    }
+
+    /// How many askers hold the check of `id` that is under way (the
+    /// service's own copy counts); 0 when none is.
+    #[cfg(test)]
+    fn askers(&self, id: &str) -> usize {
+        let state = self.inner.lock();
+        state
+            .flights
+            .get(id)
+            .and_then(Shared::strong_count)
+            .unwrap_or(0)
+    }
+
+    /// How many checks wait for one of the four places.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.inner.waiting.load(Ordering::SeqCst)
     }
 
     /// Sets how often the daemon checks, in minutes; `None` is only when
@@ -374,29 +396,61 @@ impl Inner {
     /// One check, within one of the four places. `None` when none could be
     /// had.
     async fn checked_once(&self, plan: &RowPlan) -> Option<Option<Checked>> {
-        let _place = self.permits.acquire().await.ok()?;
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let place = self.permits.acquire().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        let _place = place.ok()?;
         Some(self.sources.check(plan).await)
+    }
+}
+
+/// Clears a row's `checking` and its flight when its check's task ends in
+/// any way: normally through [`Clearing::finish`], else (a panic, a task
+/// dropped) when it is dropped, so a row is never left `checking` with a
+/// dead flight that every later check would join.
+struct Clearing {
+    inner: Arc<Inner>,
+    id: String,
+    done: bool,
+}
+
+impl Clearing {
+    /// Stores `checked` (if any), then clears the row, in one step.
+    fn finish(&mut self, checked: Option<Checked>) {
+        let mut state = self.inner.lock();
+        if let Some(checked) = checked {
+            state.lasts.insert(self.id.clone(), checked);
+        }
+        state.checking.remove(&self.id);
+        state.flights.remove(&self.id);
+        self.done = true;
+    }
+}
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(None);
+        }
     }
 }
 
 /// Runs the check of one row, stores its result and clears `checking` in one
 /// step, then publishes. A cancelled check records nothing.
 async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
-    let id = plan.row.id.clone();
+    let mut clearing = Clearing {
+        inner: inner.clone(),
+        id: plan.row.id.clone(),
+        done: false,
+    };
     let ended = tokio::select! {
         biased;
         () = inner.cancel.cancelled() => None,
         ended = inner.checked_once(&plan) => ended,
     };
-    {
-        let mut state = inner.lock();
-        if let Some(Some(checked)) = &ended {
-            state.lasts.insert(id.clone(), checked.clone());
-        }
-        state.checking.remove(&id);
-        state.flights.remove(&id);
-    }
-    if ended.is_some() {
+    let published = ended.is_some();
+    clearing.finish(ended.flatten());
+    if published {
         inner.current().await;
     }
 }
@@ -459,6 +513,8 @@ mod tests {
         gate: watch::Sender<bool>,
         record: Mutex<SignInsRecord>,
         saves_fail: AtomicBool,
+        /// The ids whose check panics when it gets past the gate.
+        panics: Mutex<HashSet<String>>,
     }
 
     impl Fake {
@@ -475,6 +531,7 @@ mod tests {
                 gate: watch::channel(open).0,
                 record: Mutex::new(SignInsRecord::default()),
                 saves_fail: AtomicBool::new(false),
+                panics: Mutex::default(),
             })
         }
 
@@ -504,6 +561,15 @@ mod tests {
             self.record.lock().unwrap().clone()
         }
 
+        fn panic_on(&self, id: &str, yes: bool) {
+            let mut panics = self.panics.lock().unwrap();
+            if yes {
+                panics.insert(id.to_owned());
+            } else {
+                panics.remove(id);
+            }
+        }
+
         fn fail_saves(&self) {
             self.saves_fail.store(true, Ordering::SeqCst);
         }
@@ -528,6 +594,8 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("the gate ended: {e}"));
             self.running.sub();
+            let panics = self.panics.lock().unwrap().contains(&id);
+            assert!(!panics, "a made-up panic of the check of {id}");
             let answer = self.answers.lock().unwrap().get(&id).cloned();
             answer
                 .or_else(|| self.fallback.lock().unwrap().clone())
@@ -672,10 +740,10 @@ mod tests {
             fake.running.until(1).await;
             svc.check_now(Some("agents:claude_code")).await
         };
-        // The second asks `rows` once and joins in the same poll, so once
-        // both have asked, both are waiting on the one check.
+        // The check is held by the service's copy, the first asker's and,
+        // once it has joined, the second's: three.
         let opener = async {
-            fake.rows_asked.until(2).await;
+            until(|| async { svc.askers("agents:claude_code") >= 3 }).await;
             fake.open_gate();
         };
         let (a, b, ()) = tokio::join!(first, second, opener);
@@ -683,28 +751,81 @@ mod tests {
         assert_eq!(fake.calls("agents:claude_code"), 1);
     }
 
+    fn seven_plugin_rows() -> Vec<RowPlan> {
+        (0..7)
+            .map(|i| plugin_row_with_check(&format!("p{i}")))
+            .collect()
+    }
+
+    /// Until four checks run, the other three wait for a place and no
+    /// place is free.
+    async fn four_run_and_three_wait(fake: &Fake, svc: &SignInService) {
+        until(|| async {
+            fake.running.get() == 4
+                && svc.waiting() == 3
+                && svc.inner.permits.available_permits() == 0
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn seven_rows_run_four_at_a_time() {
-        let rows = (0..7)
-            .map(|i| plugin_row_with_check(&format!("p{i}")))
-            .collect();
-        let (fake, svc, _bus) = gated(rows);
+        let (fake, svc, _bus) = gated(seven_plugin_rows());
         let all = svc.check_now(None);
         let opener = async {
-            fake.running.until(4).await;
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(
-                (fake.running.get(), fake.total.get()),
-                (4, 4),
-                "a fifth waits for a place"
-            );
+            four_run_and_three_wait(&fake, &svc).await;
+            assert_eq!(fake.total.get(), 4, "a fifth waits for a place");
             fake.open_gate();
         };
         let (done, ()) = tokio::join!(all, opener);
         done.unwrap();
         assert_eq!((fake.most.get(), fake.total.get()), (4, 7));
+    }
+
+    #[tokio::test]
+    async fn two_checks_of_every_row_at_once_never_run_more_than_four() {
+        let (fake, svc, _bus) = gated(seven_plugin_rows());
+        let (a, b) = (svc.check_now(None), svc.check_now(None));
+        let opener = async {
+            // Every row's check is held by the service, `a` and `b`.
+            until(|| async { (0..7).all(|i| svc.askers(&format!("plugin:p{i}")) >= 3) }).await;
+            four_run_and_three_wait(&fake, &svc).await;
+            fake.open_gate();
+        };
+        let (a, b, ()) = tokio::join!(a, b, opener);
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!((fake.most.get(), fake.total.get()), (4, 7));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_panics_does_not_wedge_its_row() {
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        fake.panic_on("agents:claude_code", true);
+        svc.check_now(None).await.unwrap();
+        let row = svc.overview().await.sign_ins[0].clone();
+        assert_eq!((row.checking, row.state), (false, SignInState::Unchecked));
+        fake.panic_on("agents:claude_code", false);
+        svc.check_now(None).await.unwrap();
+        assert_eq!(fake.calls("agents:claude_code"), 2, "a new check ran");
+        assert_eq!(
+            svc.overview().await.sign_ins[0].state,
+            SignInState::SignedIn
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_askers_are_all_gone_still_ends_and_is_recorded() {
+        let (fake, svc, _bus) = gated(vec![claude_row()]);
+        let asker = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.check_now(None).await }
+        });
+        fake.running.until(1).await;
+        asker.abort();
+        assert!(asker.await.is_err(), "the asker was aborted");
+        fake.open_gate();
+        until(|| async { svc.overview().await.sign_ins[0].state == SignInState::SignedIn }).await;
+        assert!(!svc.overview().await.sign_ins[0].checking);
     }
 
     #[tokio::test(start_paused = true)]

@@ -83,6 +83,8 @@ struct Opts {
     hold: bool,
     /// The vault's own secret is left unset.
     no_config: bool,
+    /// The vault's plugin id, when a test needs a row no other test has.
+    vault_id: Option<&'static str>,
     /// An open agent of Codex is in the store.
     codex_agent: bool,
 }
@@ -102,12 +104,14 @@ impl Fx {
         for folder in [&home, &records] {
             fs::create_dir(folder).map_err(|e| e.to_string())?;
         }
+        let vault_id = opts.vault_id.unwrap_or("fake-vault");
         let vault = FakeVault::new(dir.path());
         let _gh = FakeCommands::new(dir.path(), true, false);
         let claude = Fx::claude(dir.path(), &records, opts)?;
         if !opts.no_config {
             let file = home.join("secrets.toml");
-            fs::write(&file, CONFIG).map_err(|e| e.to_string())?;
+            let config = CONFIG.replacen("[fake-vault]", &format!("[{vault_id}]"), 1);
+            fs::write(&file, config).map_err(|e| e.to_string())?;
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
         }
@@ -128,7 +132,9 @@ impl Fx {
             .into_iter()
             .filter(|p| ["claude-code", "agy", "codex"].contains(&p.manifest.id().as_ref()))
             .collect();
-        plugins.push(vault_plugin_of(VAULT_MANIFEST, Origin::Builtin));
+        let vault_manifest =
+            VAULT_MANIFEST.replacen("id = \"fake-vault\"", &format!("id = \"{vault_id}\""), 1);
+        plugins.push(vault_plugin_of(&vault_manifest, Origin::Builtin));
         plugins.push(vault_plugin_of(GITHUB_LIKE, Origin::Builtin));
         let bus = EventBus::new(256);
         let cfg = ManagerConfig {
@@ -373,7 +379,12 @@ async fn a_row_whose_env_secret_does_not_resolve_answers_before_its_check_runs()
     );
     let row = fx.row("provider:fake-vault").await;
     assert_eq!(row.state, SignInState::Unknown);
-    assert!(row.message.is_some(), "the row says why");
+    // The check's own sentence: a provider with a declared check reads
+    // `unchecked` from its secrets, which says nothing, so the check wins.
+    assert_eq!(
+        row.message.as_deref(),
+        Some("Fake Vault is not set up: nothing is configured for it")
+    );
     assert!(
         fx.vault.calls().is_empty(),
         "the declared check never ran: {:?}",
@@ -383,14 +394,23 @@ async fn a_row_whose_env_secret_does_not_resolve_answers_before_its_check_runs()
 
 #[tokio::test]
 async fn a_check_is_logged_by_its_row_and_one_word_and_nothing_it_read() {
-    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    // A vault of its own id, so no other test's line can be mistaken for
+    // this one's: the lines are searched by that row's id.
+    let fx = must(
+        Fx::start(Opts {
+            vault_id: Some("logtest-vault"),
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
     for _ in 0..2 {
         must(
-            fx.svc.check_now(Some("agents:claude_code")).await,
+            fx.svc.check_now(Some("provider:logtest-vault")).await,
             "the check",
         );
     }
-    let said = logs().lines_with(&["agents:claude_code", "checked"]);
+    let said = logs().lines_with(&["provider:logtest-vault", "checked"]);
     assert!(
         said.iter().any(|line| line.contains("INFO")),
         "a new end is said at info: {said:?}"

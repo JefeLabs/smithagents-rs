@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::SecretsOverview;
+use smithagents_core::sign_ins::SignInState;
 use smithagents_plugin_host::CommandRunError;
 
 use super::claude::{
-    env_outcome, in_effect, outcome, parse_status, run_auth_status, unusable_outcome, AuthMethod,
-    StatusRun,
+    env_outcome, in_effect, outcome, run_auth_status, unusable_outcome, StatusRun,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
 use super::record::{self, SignInsRecord};
@@ -144,11 +144,10 @@ impl DaemonSources {
             }
         };
         let status = run_auth_status(&run.file, &env, &run.rules, &run.fixed_env, &self.home).await;
-        let word = status_word(&status);
-        (
-            outcome(&in_effect(&env, &run.rules), status, Utc::now()),
-            word,
-        )
+        let ended = Ended::of(&status);
+        let checked = outcome(&in_effect(&env, &run.rules), status, Utc::now());
+        let word = ended.word(checked.state);
+        (checked, word)
     }
 
     /// A1's check of the plugins' secrets, then the declared check, if any.
@@ -166,22 +165,39 @@ impl DaemonSources {
     }
 }
 
-/// The word an end of `claude auth status` is logged as.
-fn status_word(run: &StatusRun) -> String {
-    match run {
-        StatusRun::Exited { code, out } => {
-            let says_none =
-                parse_status(out).is_some_and(|r| r.auth_method == Some(AuthMethod::Nothing));
-            match code {
-                _ if says_none => CHECKED.to_owned(),
-                0 if parse_status(out).is_none() => UNREADABLE.to_owned(),
-                0 | 1 => CHECKED.to_owned(),
-                code => format!("exit status {code}"),
-            }
+/// How a run of `claude auth status` ended, with nothing of what it
+/// printed: what its log word is made of beside the outcome's state.
+enum Ended {
+    Exit(i32),
+    Unreadable,
+    NotFound,
+    TimedOut,
+}
+
+impl Ended {
+    fn of(run: &StatusRun) -> Ended {
+        match run {
+            StatusRun::Exited { code, .. } => Ended::Exit(*code),
+            StatusRun::NoStatus | StatusRun::TooMuch | StatusRun::NotStarted => Ended::Unreadable,
+            StatusRun::NotFound => Ended::NotFound,
+            StatusRun::TimedOut => Ended::TimedOut,
         }
-        StatusRun::NoStatus | StatusRun::TooMuch | StatusRun::NotStarted => UNREADABLE.to_owned(),
-        StatusRun::NotFound => NOT_FOUND.to_owned(),
-        StatusRun::TimedOut => DID_NOT_ANSWER.to_owned(),
+    }
+
+    /// The word the end is logged as, given the state the outcome read from
+    /// it (which has already read the answer: no answer is read again here).
+    /// An answer that says no sign-in is a normal end at any exit status; an
+    /// exit 0 that left `unknown` was unreadable.
+    fn word(&self, state: SignInState) -> String {
+        match self {
+            Ended::Exit(_) if state == SignInState::SignedOut => CHECKED.to_owned(),
+            Ended::Exit(0) if state == SignInState::Unknown => UNREADABLE.to_owned(),
+            Ended::Exit(0 | 1) => CHECKED.to_owned(),
+            Ended::Exit(code) => format!("exit status {code}"),
+            Ended::Unreadable => UNREADABLE.to_owned(),
+            Ended::NotFound => NOT_FOUND.to_owned(),
+            Ended::TimedOut => DID_NOT_ANSWER.to_owned(),
+        }
     }
 }
 
