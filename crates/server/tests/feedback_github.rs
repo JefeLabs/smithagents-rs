@@ -1581,6 +1581,10 @@ async fn a_long_push_holds_up_neither_other_submissions_nor_its_own_client() {
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!retry.is_finished());
+    assert!(
+        fx.state.feedback.running_submissions() >= 2,
+        "the retry is still counted as running a while later"
+    );
     std::fs::write(&gate, "").unwrap();
 
     let (status, again) = tokio::time::timeout(PATIENCE, retry)
