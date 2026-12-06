@@ -27,8 +27,14 @@ use smithagents_plugin_sdk::{
 
 use crate::{checked_url, http, opt_str, valid_repo};
 
+mod open_pull_request;
+
 /// A record without a repository or a number the plugin can address.
 const NO_REPOSITORY: &str = "this record names no repository or number";
+/// A record (or input) that names no repository.
+const NO_REPOSITORY_ID: &str = "this record names no repository";
+/// The detail of every plan that opens something on GitHub.
+const OPENED_AS: &str = "Opened as the account of the GitHub sign-in.";
 /// The one detail of a comment's plan.
 const POSTED_AS: &str = "Posted as the account of the GitHub sign-in.";
 /// What a record's `repository` value begins with: the repository's
@@ -65,9 +71,7 @@ impl Target {
             .map(|item| &item.fields)
             .ok_or_else(|| refused(NO_REPOSITORY))?;
         let (owner, name) = opt_str(fields, "repository")
-            .and_then(|repository| repository.strip_prefix(IDENTITY_PREFIX))
-            .and_then(|repo| repo.split_once('/'))
-            .filter(|(owner, name)| valid_repo(owner, name))
+            .and_then(repository_of)
             .ok_or_else(|| refused(NO_REPOSITORY))?;
         let number = fields
             .get("number")
@@ -97,6 +101,14 @@ impl Target {
             self.number
         )
     }
+}
+
+/// `(owner, name)` of `github.com/<owner>/<name>`, each part as
+/// [`crate::valid_repo`] checks it.
+fn repository_of(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix(IDENTITY_PREFIX)
+        .and_then(|repo| repo.split_once('/'))
+        .filter(|(owner, name)| valid_repo(owner, name))
 }
 
 fn refused(message: impl Into<String>) -> PluginError {
@@ -166,6 +178,7 @@ pub fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, Plugi
     match req.action.as_str() {
         "comment" => plan_comment(req),
         "set_state" => plan_set_state(host, req),
+        "open_pull_request" => open_pull_request::plan(host, req),
         other => Err(unknown_action(other)),
     }
 }
@@ -356,8 +369,13 @@ fn message(body: &[u8]) -> Option<String> {
 /// on `github.com` itself (its default port, no user name or password):
 /// the plugin knows its service, and a link anywhere else is none.
 fn link(body: &[u8]) -> Option<String> {
-    let object = object(body)?;
-    let raw = checked_url(object.get("html_url")?.as_str()?)?;
+    github_link(object(body)?.get("html_url")?.as_str()?)
+}
+
+/// `raw` when it is a plain `https` address on `github.com` itself: the
+/// rule [`link`] applies to an answer's `html_url`.
+fn github_link(raw: &str) -> Option<String> {
+    let raw = checked_url(raw)?;
     let after = raw.get(8..)?;
     let is_https = raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://");
     let authority = after.split(['/', '?', '#']).next()?;

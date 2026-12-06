@@ -182,6 +182,7 @@ pub fn body_of(req: &HttpRequest) -> Value {
     serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("the body is not JSON: {e}"))
 }
 
+/// The refusal of a run with `message`.
 pub fn refused(message: &str) -> PluginError {
     PluginError::Refused {
         message: message.into(),
