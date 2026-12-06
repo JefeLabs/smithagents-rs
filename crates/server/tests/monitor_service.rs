@@ -79,6 +79,7 @@ struct Env {
     events: broadcast::Receiver<smithagents_core::event::Event>,
     now: Arc<Mutex<DateTime<Utc>>>,
     service: MonitorService,
+    fake: Arc<FakeSources>,
     again: Box<dyn Fn(Store) -> MonitorService>,
 }
 
@@ -120,6 +121,7 @@ impl Env {
             events,
             now,
             service,
+            fake,
             again: Box::new(move |store| {
                 MonitorService::with_clock(store, bus.clone(), sources.clone(), clock.clone())
             }),
@@ -205,6 +207,7 @@ impl Env {
         let q = AlertsQuery {
             state,
             monitor,
+            monitors: None,
             before: None,
             limit: 100,
         };
@@ -887,6 +890,7 @@ async fn alerts_are_listed_by_state_monitor_and_before() {
     let q = AlertsQuery {
         state: None,
         monitor: None,
+        monitors: None,
         before: Some(all[1].id),
         limit: 100,
     };
@@ -1152,4 +1156,66 @@ async fn an_alert_the_service_did_not_make_is_listed_with_its_monitors_mute() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].muted);
     assert_eq!(env.get(&made.id).await.open_alerts, 1);
+}
+
+impl Env {
+    /// Stores an open alert of `monitor`, as a daemon that ran earlier left it.
+    async fn leave_open(&self, monitor: &str, key: &str) {
+        let stored = StoredAlert {
+            alert: Alert {
+                id: AlertId::new(),
+                monitor_id: monitor.to_owned(),
+                level: AlertLevel::Warn,
+                state: AlertState::Open,
+                record: None,
+                message: "left over".into(),
+                opened_at: self.now(),
+                recovered_at: None,
+                muted: false,
+                muted_until: None,
+                notified_at: None,
+            },
+            key: key.to_owned(),
+            phase: Phase::Open,
+            since: self.now(),
+        };
+        self.store
+            .save_alert(&stored)
+            .await
+            .unwrap_or_else(|e| panic!("the alert was not saved: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_monitors_alerts_are_not_listed_unless_asked_for_by_name() {
+    // The tracker's monitor is not declared (its plugin did not load), so
+    // `list` does not show it; its stored alert stays in the store.
+    let env = Env::with(false).await;
+    let shown = env.create(each_spec()).await;
+    env.leave_open(&shown.id, "tracker\0issue\0a1").await;
+    env.leave_open(PLUGIN_MONITOR, "tracker\0issue\0z9").await;
+
+    let listed = env.alerts(Some(AlertState::Open), None).await;
+    assert_eq!(listed.len(), 1, "only the shown monitor's alert is listed");
+    assert_eq!(listed[0].monitor_id, shown.id);
+    let asked = env
+        .alerts(Some(AlertState::Open), Some(PLUGIN_MONITOR))
+        .await;
+    assert_eq!(asked.len(), 1, "asked for by name, it is listed");
+
+    // Its plugin loads again: the alert is listed again.
+    env.fake.declare_all(PLUGIN, &tracker());
+    assert_eq!(env.alerts(Some(AlertState::Open), None).await.len(), 2);
+}
+
+#[tokio::test]
+async fn no_shown_monitor_lists_no_alert() {
+    // An empty set of shown monitors is not "no filter": it lists nothing,
+    // where the hidden monitor's alert would otherwise come back.
+    let env = Env::with(false).await;
+    env.leave_open(PLUGIN_MONITOR, "tracker\0issue\0z9").await;
+
+    assert!(env.list(None).await.is_empty());
+    assert!(env.alerts(None, None).await.is_empty());
+    assert_eq!(env.alerts(None, Some(PLUGIN_MONITOR)).await.len(), 1);
 }

@@ -200,6 +200,9 @@ pub struct AlertsQuery<'a> {
     /// `None` is both states.
     pub state: Option<AlertState>,
     pub monitor: Option<&'a str>,
+    /// Only the alerts of these monitors. An empty list lists nothing; `None`
+    /// is no filter.
+    pub monitors: Option<&'a [String]>,
     /// The alerts listed are older than this one.
     pub before: Option<AlertId>,
     /// 1 to 500.
@@ -724,6 +727,19 @@ fn alerts_page(
     };
     if let Some(monitor) = q.monitor {
         sql.push(" AND monitor_id = ").push_bind(monitor);
+    }
+    if let Some(ids) = q.monitors {
+        if ids.is_empty() {
+            // No monitor is shown: nothing is listed, never "no filter".
+            sql.push(" AND 0");
+        } else {
+            sql.push(" AND monitor_id IN (");
+            let mut separated = sql.separated(", ");
+            for id in ids {
+                separated.push_bind(id.clone());
+            }
+            sql.push(")");
+        }
     }
     if let Some((opened_at, id)) = after {
         sql.push(" AND (opened_at, id) < (")

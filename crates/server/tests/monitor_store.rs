@@ -210,6 +210,7 @@ async fn recovering_live_alerts_keeps_the_open_ones_as_history_and_drops_the_pen
         .list_alerts(&AlertsQuery {
             state: Some(AlertState::Recovered),
             monitor: Some("m1"),
+            monitors: None,
             before: None,
             limit: 50,
         })
@@ -319,6 +320,7 @@ async fn deleting_a_monitor_takes_its_state_and_alerts_and_nothing_else() {
         .list_alerts(&AlertsQuery {
             state: None,
             monitor: Some("a"),
+            monitors: None,
             before: None,
             limit: 50,
         })
@@ -335,6 +337,7 @@ async fn deleting_a_monitor_takes_its_state_and_alerts_and_nothing_else() {
             .list_alerts(&AlertsQuery {
                 state: None,
                 monitor: Some("b"),
+                monitors: None,
                 before: None,
                 limit: 50,
             })
@@ -361,6 +364,7 @@ async fn listing_is_newest_first_filtered_by_state_and_monitor_and_pages_by_befo
     let query = |state, monitor, before, limit| AlertsQuery {
         state,
         monitor,
+        monitors: None,
         before,
         limit,
     };
@@ -534,6 +538,7 @@ async fn a_row_that_cannot_be_read_is_left_out_and_never_quoted() {
         .list_alerts(&AlertsQuery {
             state: None,
             monitor: None,
+            monitors: None,
             before: None,
             limit: 50,
         })
@@ -735,6 +740,7 @@ async fn a_page_is_filled_past_the_rows_that_cannot_be_read() {
         .list_alerts(&AlertsQuery {
             state: None,
             monitor: None,
+            monitors: None,
             before: None,
             limit: 2,
         })
@@ -746,6 +752,7 @@ async fn a_page_is_filled_past_the_rows_that_cannot_be_read() {
         .list_alerts(&AlertsQuery {
             state: None,
             monitor: None,
+            monitors: None,
             before: Some(made[1]),
             limit: 2,
         })

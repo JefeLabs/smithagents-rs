@@ -354,18 +354,27 @@ impl MonitorService {
     /// The alerts `q` asks for, newest first, each with the mute that
     /// applies to it (its own or its monitor's).
     ///
+    /// A query that names no monitor lists only the alerts of the monitors
+    /// `list` shows: a hidden monitor's alerts stay in the store but are not
+    /// listed until its plugin loads again. A query that names one reaches it
+    /// even when it is hidden.
+    ///
     /// # Errors
     ///
     /// [`MonitorError::Store`] when the store fails.
     pub async fn alerts(&self, q: &AlertsQuery<'_>) -> Result<Vec<Alert>, MonitorError> {
         let now = self.now();
-        let alerts = self.store.list_alerts(q).await?;
-        let mutes: HashMap<String, Mute> = self
-            .store
-            .monitor_rows()
-            .await?
+        let loaded = self.read().await?;
+        let shown = loaded.ids();
+        let query = AlertsQuery {
+            monitors: q.monitor.is_none().then_some(shown.as_slice()),
+            ..*q
+        };
+        let alerts = self.store.list_alerts(&query).await?;
+        let mutes: HashMap<String, Mute> = loaded
+            .rows
             .iter()
-            .map(|row| (row.id.clone(), Mute::of_row(Some(row), now)))
+            .map(|(id, row)| (id.clone(), Mute::of_row(Some(row), now)))
             .collect();
         Ok(alerts
             .into_iter()
@@ -927,6 +936,17 @@ impl Loaded {
         let mut users: Vec<Monitor> = self.users.iter().map(base_of_user).collect();
         users.sort_by(|a, b| a.id.cmp(&b.id));
         plugins.into_values().chain(users).collect()
+    }
+
+    /// The ids of the monitors `list` shows, got from what it draws from
+    /// (no counting of alerts).
+    fn ids(&self) -> Vec<String> {
+        let declared = self.declared.iter().map(|d| base_of_declared(d).id);
+        let users = self.users.iter().map(|u| base_of_user(u).id);
+        let mut ids: Vec<String> = declared.chain(users).collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     fn base(&self, id: &str) -> Option<Monitor> {

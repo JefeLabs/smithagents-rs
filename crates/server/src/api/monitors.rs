@@ -315,6 +315,8 @@ pub(super) async fn list_alerts(
     let query = AlertsQuery {
         state: params.state,
         monitor: params.monitor.as_deref(),
+        // The service fills in the shown monitors when none is named.
+        monitors: None,
         before: params.before,
         limit: params.limit,
     };

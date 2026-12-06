@@ -341,6 +341,7 @@ impl Env {
         let q = AlertsQuery {
             state,
             monitor: None,
+            monitors: None,
             before: None,
             limit: 100,
         };
