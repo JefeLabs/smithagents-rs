@@ -1,5 +1,6 @@
 use smithagents_core::program::HoldReason;
 
+use super::containers::ContainerRefusal;
 use super::*;
 use crate::program_hold::hold_sentence;
 use crate::programs::NotAdmitted;
@@ -72,6 +73,11 @@ pub enum ServiceError {
     /// ([`ServiceError::logged`]), never by a sentence.
     #[error("{0}")]
     ProgramHeld(String),
+    /// A container agent is refused: the sentence of the design, logged by
+    /// its code only ([`ServiceError::logged`]) since it may name a
+    /// variable, an image or a file.
+    #[error("{}", .0.sentence)]
+    Container(ContainerRefusal),
 }
 
 /// What the log says of a refusal for a program that is not usable: never
@@ -105,6 +111,7 @@ impl ServiceError {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             Self::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
+            Self::Container(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how: these are fixed texts, and the
@@ -142,6 +149,7 @@ impl ServiceError {
             Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
             Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
             Self::ProgramHeld(_) => (S::CONFLICT, "program_held"),
+            Self::Container(r) => (r.code.status(), r.code.code()),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),

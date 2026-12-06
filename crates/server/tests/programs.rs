@@ -1406,3 +1406,43 @@ async fn a_service_with_no_holds_publishes_nothing_more_at_its_start() {
     let plain = updates_at_start(false).await;
     assert_eq!(updates_at_start(true).await, plain);
 }
+
+#[tokio::test]
+async fn a_binding_needs_no_file_on_this_computer() {
+    let empty = tempfile::tempdir().unwrap();
+    let service =
+        ProgramService::new(manager(CommandFinder::new(vec![empty.path().to_owned()])).await);
+    assert!(matches!(
+        service.runnable(AgentProgram::ClaudeCode).await,
+        Err(Unusable::Missing { .. })
+    ));
+    let binding = service.binding(AgentProgram::ClaudeCode).unwrap();
+    assert_eq!(
+        (binding.program, binding.fixed_env.is_empty()),
+        (AgentProgram::ClaudeCode, true)
+    );
+    assert!(binding
+        .rules
+        .rule(AgentProgram::ClaudeCode)
+        .is_some_and(|r| r.variables.iter().any(|v| v == "CLAUDE_CODE_OAUTH_TOKEN")));
+    // agy has a provider and no adapter: its binding is given; the container check refuses it.
+    assert!(service.binding(AgentProgram::Agy).is_ok());
+}
+
+#[tokio::test]
+async fn a_binding_is_refused_only_for_a_turned_off_or_unsupported_program() {
+    let empty = tempfile::tempdir().unwrap();
+    let m = manager(CommandFinder::new(vec![empty.path().to_owned()])).await;
+    let service = ProgramService::new(m.clone());
+    m.set_enabled("claude-code", false).await.unwrap();
+    assert!(matches!(
+        service.binding(AgentProgram::ClaudeCode),
+        Err(Unusable::TurnedOff { .. })
+    ));
+    let none = ProgramService::new(manager_of(Vec::new(), CommandFinder::new(Vec::new())).await);
+    assert!(matches!(
+        none.binding(AgentProgram::ClaudeCode),
+        Err(Unusable::Unsupported { .. })
+    ));
+    assert!(none.engine().is_none());
+}

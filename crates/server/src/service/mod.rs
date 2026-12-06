@@ -379,6 +379,7 @@ impl AgentService {
 }
 
 mod agents;
+mod containers;
 mod error;
 mod repos;
 mod turn;
@@ -386,6 +387,12 @@ mod turn;
 #[cfg(all(test, feature = "test-util"))]
 mod tests;
 
+pub use containers::{
+    clone_failed, delivery_failed, env_collision, program_unsupported, ContainerCode,
+    ContainerRefusal, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH, NEEDS_CONTAINER, NEEDS_REMOTE,
+    NOTHING_TO_DELIVER, NOT_IN_TIME, REMOTE_NOT_HTTPS, SIGN_IN_NEEDS_TOKEN, UNDELIVERED_WORK,
+    WORK_MISSING,
+};
 pub use error::ServiceError;
 pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 #[allow(unused_imports)]

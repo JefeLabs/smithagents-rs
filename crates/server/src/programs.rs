@@ -83,6 +83,16 @@ pub struct ProgramRun {
     pub rules: Arc<SignInRules>,
 }
 
+/// What a container needs of a program: no file of this computer. Holds no
+/// path and no value, so `Debug` derives.
+#[derive(Debug, Clone)]
+pub struct ProgramBinding {
+    pub program: AgentProgram,
+    pub fixed_env: Vec<(String, String)>,
+    pub default_model: Option<String>,
+    pub rules: Arc<SignInRules>,
+}
+
 /// Why a program does not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unusable {
@@ -729,6 +739,42 @@ impl ProgramService {
                 },
             }),
         }
+    }
+
+    /// What a container needs of `program`. Runs and checks nothing.
+    ///
+    /// # Errors
+    /// `Unsupported` when no provider of `program` is loaded; `TurnedOff`
+    /// when its plugin is disabled, else `Unsupported` when its commands may
+    /// not be used (as `runnable` refuses). Never `Missing` or `TooOld`, and
+    /// it does not ask whether an adapter exists: the container check does.
+    pub fn binding(&self, program: AgentProgram) -> Result<ProgramBinding, Unusable> {
+        let Some(provider) = self.provider(program) else {
+            return Err(Unusable::Unsupported { program });
+        };
+        let plugin_id = provider.plugin_id.as_str();
+        let view = self.plugins.view();
+        if !view.commands_usable(plugin_id) {
+            return Err(if view.disabled(plugin_id) {
+                Unusable::TurnedOff {
+                    program,
+                    plugin_id: plugin_id.to_owned(),
+                }
+            } else {
+                Unusable::Unsupported { program }
+            });
+        }
+        Ok(ProgramBinding {
+            program,
+            fixed_env: provider.fixed_env(),
+            default_model: provider.default_model().map(str::to_owned),
+            rules: self.rules.clone(),
+        })
+    }
+
+    /// The container engine [`ProgramService::with_engine`] attached, if any.
+    pub fn engine(&self) -> Option<&ContainerEngine> {
+        self.engine.as_ref()
     }
 
     /// The one function: what a run of `program` runs, or why it does not
