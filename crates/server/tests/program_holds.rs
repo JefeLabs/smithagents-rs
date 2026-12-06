@@ -358,6 +358,119 @@ async fn a_hold_whose_end_passed_while_the_daemon_was_down_loads_probing() {
     );
 }
 
+/// A second connection to the store's file, to write and read a row as a
+/// newer daemon would.
+async fn raw_pool(dir: &Path) -> Result<sqlx::SqlitePool, sqlx::Error> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("smithagents.db"));
+    sqlx::SqlitePool::connect_with(options).await
+}
+
+/// A timed hold of `program` whose reason is a word this build does not know
+/// (the column is text), ending five minutes after `base()`.
+async fn write_newer_hold(pool: &sqlx::SqlitePool, program: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO program_holds (program, reason, since, until, backoff_mins, probing, under) \
+         VALUES (?, 'signed_out', '2026-12-05T10:00:00.000000000Z', \
+         '2026-12-05T10:05:00.000000000Z', 15, 0, 'a-made-up-digest')",
+    )
+    .bind(program)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The stored row of `program`, every column as text (`None`: no row).
+async fn stored_row(
+    pool: &sqlx::SqlitePool,
+    program: &str,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let row: Option<(String, String, Option<String>, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT reason, since, until, backoff_mins, probing, under FROM program_holds \
+         WHERE program = ?",
+    )
+    .bind(program)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(reason, since, until, backoff, probing, under)| {
+        vec![
+            reason,
+            since,
+            until.unwrap_or_default(),
+            backoff.to_string(),
+            probing.to_string(),
+            under.unwrap_or_default(),
+        ]
+    }))
+}
+
+#[tokio::test]
+async fn a_hold_with_a_reason_this_build_does_not_know_is_never_rewritten() {
+    assert_eq!(base().to_rfc3339(), "2026-12-05T10:00:00+00:00");
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "codex").await.unwrap();
+    let written = stored_row(&pool, "codex").await.unwrap();
+    assert_eq!(written.as_ref().map(|r| r[0].as_str()), Some("signed_out"));
+
+    let clock = fixed_clock(base());
+    let fx = fixture(store, clock.clone(), true).await;
+    let held = fx.hold_of(CODEX).await.unwrap();
+    assert_eq!(held.reason, HoldReason::Unrecognised);
+    assert!(!held.probing);
+
+    // The hold's end: the program probes in memory, the row is as it was.
+    clock.advance(minutes(10));
+    fx.service.expire_due().await;
+    assert!(fx.hold_of(CODEX).await.unwrap().probing);
+    assert_eq!(stored_row(&pool, "codex").await.unwrap(), written);
+
+    // A run that ends without the program's fault decides nothing.
+    let ended = RunEnd::NotCounted;
+    fx.service.record_run(CODEX, ended, None).await;
+    assert_eq!(stored_row(&pool, "codex").await.unwrap(), written);
+
+    // A lift removes the row.
+    fx.service.lift_hold(CODEX).await.unwrap();
+    assert_eq!(stored_row(&pool, "codex").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_failed_probe_of_a_hold_with_a_newer_word_holds_again_with_a_known_one() {
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "codex").await.unwrap();
+    let clock = fixed_clock(base());
+    let fx = fixture(store, clock.clone(), true).await;
+    clock.advance(minutes(10));
+    fx.service.expire_due().await;
+
+    // The failure is this build's own reading: a known reason, which replaces
+    // the newer word's row (the next back-off from the stored 15 minutes).
+    let ended = RunEnd::BeforeBegan;
+    fx.service.record_run(CODEX, ended, None).await;
+    let again = fx.hold_of(CODEX).await.unwrap();
+    assert_eq!((again.reason, again.probing), (HoldReason::Failing, false));
+    let row = stored_row(&pool, "codex").await.unwrap().unwrap();
+    assert_eq!(row[0], "failing");
+    assert_eq!(row[3], "30");
+}
+
+#[tokio::test]
+async fn a_known_reason_replaces_a_row_that_holds_a_newer_word() {
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "codex").await.unwrap();
+    let fx = fixture(store, fixed_clock(base()), true).await;
+
+    let held = fx.service.set_hold(CODEX, HoldReason::Refused, None, None);
+    held.await.unwrap();
+    let row = stored_row(&pool, "codex").await.unwrap().unwrap();
+    assert_eq!(row[0], "refused");
+}
+
 // ---------------------------------------------------------------------------
 // Setting, lifting, Try again
 

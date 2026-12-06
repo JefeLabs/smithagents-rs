@@ -1060,12 +1060,16 @@ impl ProgramService {
         self.holds.wake.notify_one();
     }
 
-    /// Keeps `state`'s hold as `program`'s row; no hold removes the row.
+    /// Keeps `state`'s hold as `program`'s row; no hold removes the row. A
+    /// hold whose reason this build does not know is never written: the row
+    /// keeps the newer daemon's word and times (a lift still removes it, and
+    /// a known reason replaces it).
     async fn save(&self, program: AgentProgram, state: &HoldState) -> Result<(), StoreError> {
         let Some(store) = &self.store else {
             return Ok(());
         };
         match state.hold() {
+            Some(record) if record.reason == HoldReason::Unrecognised => Ok(()),
             Some(record) => store.save_program_hold(program, record).await,
             None => store.delete_program_hold(program).await,
         }
