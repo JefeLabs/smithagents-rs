@@ -139,7 +139,7 @@ enum QueuedHostOp {
     SetHidden(bool),
     SetBounds(PixelRect),
     PushTheme(ThemeState),
-    PushEvent { id: TabId, event: TabEvent },
+    PushEvent { id: TabId, event: Box<TabEvent> },
     OpenExternal(ExternalUrl),
     Shutdown,
 }
@@ -534,7 +534,7 @@ impl CenterTabHost for ShellTabs {
         if let Some(engine_id) = self.engine_id(id) {
             self.engine.with_host(QueuedHostOp::PushEvent {
                 id: engine_id,
-                event: event.clone(),
+                event: Box::new(event.clone()),
             });
         }
     }
