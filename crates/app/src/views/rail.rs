@@ -20,9 +20,11 @@ use gpui_kit::{
     div, px, AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
+use smithagents_core::monitor::AlertLevel;
 use smithagents_theme::native::NativeTheme;
 
 use crate::action_runs_vm::changes_button_label;
+use crate::alerts_vm::{alerts_button_label, level_token};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tool_icons::icon_element;
 use crate::tools_vm::{tool_button_id, RailToolVm};
@@ -137,26 +139,29 @@ fn tool_button(
         .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(on_click);
-    with_dot(button, mark)
+    with_dot(button, mark, None)
 }
 
 /// `button` over which a dot in `color` sits at the top right corner, while
-/// there is a colour: the one mark every button of the rail carries.
-fn with_dot(button: Button, color: Option<Hsla>) -> AnyElement {
+/// there is a colour: the one mark every button of the rail carries. The dot
+/// is named `dot_id` for assistive technology and tests, when one is given.
+fn with_dot(button: Button, color: Option<Hsla>, dot_id: Option<&'static str>) -> AnyElement {
     div()
         .relative()
         .flex_none()
         .child(button)
         .when_some(color, |this, color| {
-            this.child(
-                div()
-                    .absolute()
-                    .top(px(MARK_INSET))
-                    .right(px(MARK_INSET))
-                    .size(px(MARK_SIZE))
-                    .rounded_full()
-                    .bg(color),
-            )
+            let dot = div()
+                .absolute()
+                .top(px(MARK_INSET))
+                .right(px(MARK_INSET))
+                .size(px(MARK_SIZE))
+                .rounded_full()
+                .bg(color);
+            match dot_id {
+                Some(id) => this.child(dot.id(id).test_support()),
+                None => this.child(dot),
+            }
         })
         .into_any_element()
 }
@@ -192,13 +197,56 @@ fn changes_button(
         .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(move |_, window, cx| on_click(window, cx));
-    with_dot(button, (changes.awaiting > 0).then_some(dot))
+    with_dot(button, (changes.awaiting > 0).then_some(dot), None)
+}
+
+/// Element id of the Alerts button.
+pub const RAIL_ALERTS_ID: &str = "rail-alerts";
+/// Element id of the dot on the Alerts button.
+pub const RAIL_ALERTS_DOT_ID: &str = "rail-alerts-dot";
+
+/// What the Alerts button draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertsButton {
+    /// The bottom pane shows Alerts.
+    pub selected: bool,
+    /// How many open alerts that are not muted the model holds.
+    pub open: usize,
+    /// The worst level among them, which gives the dot its token.
+    pub tone: Option<AlertLevel>,
+}
+
+/// The Alerts button: a bell in `foreground`, named by
+/// [`alerts_button_label`], with a dot over its top right corner in the
+/// token of the worst open alert that is not muted, while there is one.
+fn alerts_button(
+    alerts: AlertsButton,
+    foreground: Hsla,
+    native: Option<&NativeTheme>,
+    cx: &App,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = alerts_button_label(alerts.open);
+    let button = Button::new(RAIL_ALERTS_ID)
+        .icon(Icon::new(IconName::Bell).text_color(foreground))
+        .ghost()
+        .small()
+        .selected(alerts.selected)
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .on_click(move |_, window, cx| on_click(window, cx));
+    let dot = alerts
+        .tone
+        .filter(|_| alerts.open > 0)
+        .map(|tone| token_paint(native, level_token(tone), cx));
+    with_dot(button, dot, Some(RAIL_ALERTS_DOT_ID))
 }
 
 /// Draws the rail. `active` is the entry whose view is on screen (it draws
 /// selected); clicking an entry calls `on_select` with it. `feedback` is
 /// drawn in place of the plain button for [`RailEntry::Feedback`]. The
 /// Changes button follows the entries, and `on_changes` is called by its
+/// click; the Alerts button follows it, and `on_alerts` is called by its
 /// click. `tools` follow, after a divider, each drawn selected while its
 /// pane is on screen; clicking one calls `on_tool` with its full id.
 #[allow(clippy::too_many_arguments)]
@@ -208,6 +256,8 @@ pub fn rail(
     feedback: AnyElement,
     changes: ChangesButton,
     on_changes: impl Fn(&mut Window, &mut App) + 'static,
+    alerts: AlertsButton,
+    on_alerts: impl Fn(&mut Window, &mut App) + 'static,
     tools: Vec<RailToolVm>,
     on_tool: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
     native: Option<&NativeTheme>,
@@ -256,6 +306,7 @@ pub fn rail(
             token_paint(native, "status-warn", cx),
             on_changes,
         ))
+        .child(alerts_button(alerts, foreground, native, cx, on_alerts))
         .when(has_tools, |this| {
             this.child(
                 div()

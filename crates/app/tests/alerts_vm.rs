@@ -9,8 +9,8 @@ use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use common::monitors::{alert, monitor};
 use common::tools::github_status;
 use smithagents_app::alerts_vm::{
-    alert_rows, alerts_button_label, alerts_of_text, monitor_rows, CAP_TEXT, NO_ALERTS_TEXT,
-    UNREAD_TEXT,
+    alert_rows, alerts_button_label, alerts_of_text, level_token, monitor_rows, open_not_muted,
+    CAP_TEXT, NO_ALERTS_TEXT, UNREAD_TEXT,
 };
 use smithagents_app::model::{Action, ShellModel};
 use smithagents_app::monitors::MonitorsModel;
@@ -383,6 +383,46 @@ fn a_row_reads_aloud_as_one_sentence() {
         plain[0].accessible_label(),
         "Warn: Build is red, Builds, Just opened"
     );
+}
+
+#[test]
+fn a_monitor_row_reads_aloud_as_one_sentence() {
+    let mut busy = evaluated_ago("m1", 300);
+    busy.label = "Reviews waiting".into();
+    busy.state = MonitorState::Warn;
+    busy.open_alerts = 3;
+    busy.muted = true;
+    let mut off = monitor("m2");
+    off.label = "Builds".into();
+    off.enabled = false;
+    let rows = monitor_rows(&model_of(vec![busy, off], vec![]), &plugins(), now(), utc());
+    assert_eq!(
+        rows[0].accessible_label(),
+        "Reviews waiting, GitHub: pulls, Warn, 3 open, Checked 5m ago, Muted"
+    );
+    assert_eq!(rows[1].accessible_label(), "Builds, GitHub: pulls, Off");
+}
+
+#[test]
+fn the_rails_count_and_tone_leave_out_what_is_muted() {
+    let tally = |levels: &[(AlertLevel, bool)]| open_not_muted(&model_with(levels));
+    assert_eq!(tally(&[]), (0, None));
+    assert_eq!(
+        tally(&[(AlertLevel::Warn, false)]),
+        (1, Some(AlertLevel::Warn))
+    );
+    assert_eq!(
+        tally(&[
+            (AlertLevel::Warn, false),
+            (AlertLevel::Alert, false),
+            (AlertLevel::Alert, true)
+        ]),
+        (2, Some(AlertLevel::Alert))
+    );
+    // Only muted alerts: they are listed, but they count for nothing.
+    assert_eq!(tally(&[(AlertLevel::Alert, true)]), (0, None));
+    assert_eq!(level_token(AlertLevel::Warn), "status-warn");
+    assert_eq!(level_token(AlertLevel::Alert), "status-error");
 }
 
 #[test]

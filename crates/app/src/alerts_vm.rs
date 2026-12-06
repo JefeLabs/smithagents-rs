@@ -111,6 +111,45 @@ pub struct MonitorRowVm {
     pub notes: Vec<String>,
 }
 
+impl MonitorRowVm {
+    /// "`<label>`, `<target>`, `<state>`[, `<n>` open][, `<checked>`][, `<mute>`]".
+    pub fn accessible_label(&self) -> String {
+        let mut label = format!(
+            "{}, {}, {}",
+            self.label,
+            self.target,
+            chip_label(&self.state)
+        );
+        if self.open_alerts > 0 {
+            label.push_str(&format!(", {} open", self.open_alerts));
+        }
+        for part in [self.checked.as_str(), self.mute.as_deref().unwrap_or("")] {
+            if !part.is_empty() {
+                label.push_str(", ");
+                label.push_str(part);
+            }
+        }
+        label
+    }
+}
+
+/// The theme token a level is drawn in: `status-warn` or `status-error`.
+pub fn level_token(level: AlertLevel) -> &'static str {
+    match level {
+        AlertLevel::Warn => tone_token(Some("warn")),
+        AlertLevel::Alert => tone_token(Some("error")),
+    }
+}
+
+/// What the rail's button says: how many open alerts the model holds that
+/// are not muted, and the worst level among them (none when there are none).
+/// A muted alert is still listed, but it marks nothing.
+pub fn open_not_muted(model: &MonitorsModel) -> (usize, Option<AlertLevel>) {
+    let open = model.alerts().iter().filter(|alert| !alert.muted);
+    let count = open.clone().count();
+    (count, open.map(|alert| alert.level).max())
+}
+
 /// A chip's words; "" for any other cell.
 fn chip_label(cell: &Cell) -> &str {
     match cell {
@@ -130,8 +169,8 @@ fn chip(label: &str, token: &'static str) -> Cell {
 
 fn level_cell(level: AlertLevel) -> Cell {
     match level {
-        AlertLevel::Warn => chip("Warn", tone_token(Some("warn"))),
-        AlertLevel::Alert => chip("Alert", tone_token(Some("error"))),
+        AlertLevel::Warn => chip("Warn", level_token(level)),
+        AlertLevel::Alert => chip("Alert", level_token(level)),
     }
 }
 

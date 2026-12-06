@@ -85,6 +85,8 @@ pub(crate) struct SharedHooks {
     in_facade_depth: Cell<usize>,
     pub(crate) bottom: Cell<BottomPaneLayout>,
     pub(crate) changes_shown: Cell<bool>,
+    /// The Alerts entry is the bottom pane's view (exclusive with Changes).
+    pub(crate) alerts_shown: Cell<bool>,
 }
 
 impl SharedHooks {
@@ -95,6 +97,7 @@ impl SharedHooks {
             in_facade_depth: Cell::new(0),
             bottom: Cell::new(BottomPaneLayout::default()),
             changes_shown: Cell::new(false),
+            alerts_shown: Cell::new(false),
         }
     }
 
@@ -1981,12 +1984,33 @@ impl ChromeState {
         self.hooks.changes_shown.get()
     }
 
+    /// Shows Changes in the bottom pane (which drops Alerts) or stops showing it.
     pub fn set_changes_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.hooks.changes_shown.get() == shown {
+        let dropped_alerts = shown && self.hooks.alerts_shown.replace(false);
+        if self.hooks.changes_shown.get() == shown && !dropped_alerts {
             return;
         }
         self.hooks.changes_shown.set(shown);
         self.changes_shown = shown;
+        cx.emit(ChromeEvent::BottomPaneChanged);
+        cx.notify();
+    }
+
+    pub fn alerts_shown(&self) -> bool {
+        self.hooks.alerts_shown.get()
+    }
+
+    /// Shows Alerts in the bottom pane (which drops Changes) or stops showing
+    /// it. Not saved, as Changes is not.
+    pub fn set_alerts_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let dropped_changes = shown && self.hooks.changes_shown.replace(false);
+        if self.hooks.alerts_shown.get() == shown && !dropped_changes {
+            return;
+        }
+        if dropped_changes {
+            self.changes_shown = false;
+        }
+        self.hooks.alerts_shown.set(shown);
         cx.emit(ChromeEvent::BottomPaneChanged);
         cx.notify();
     }
