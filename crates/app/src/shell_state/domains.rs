@@ -44,6 +44,7 @@ use crate::link::{
     ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
+use crate::monitors::MonitorsModel;
 use crate::persistence::PersistenceWorker;
 use crate::plugins_model::PluginsModel;
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -1489,6 +1490,7 @@ pub struct PluginsState {
     tool_icons: IconCache,
     selected_record: Option<SelectedRecord>,
     action_runs: ActionRunsModel,
+    monitors: MonitorsModel,
     hooks: Rc<SharedHooks>,
     chrome: WeakEntity<ChromeState>,
     compat: Option<WeakEntity<ShellState>>,
@@ -1503,6 +1505,7 @@ impl PluginsState {
             tool_icons: IconCache::default(),
             selected_record: None,
             action_runs: ActionRunsModel::default(),
+            monitors: MonitorsModel::default(),
             hooks,
             chrome: WeakEntity::new_invalid(),
             compat: None,
@@ -1528,6 +1531,10 @@ impl PluginsState {
 
     pub fn action_runs(&self) -> &ActionRunsModel {
         &self.action_runs
+    }
+
+    pub fn monitors(&self) -> &MonitorsModel {
+        &self.monitors
     }
 
     pub fn record_tool_listed(&self, record: &SelectedRecord) -> bool {
@@ -1585,6 +1592,7 @@ impl PluginsState {
     pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
         self.plugins = model.plugins().clone();
         self.action_runs = model.action_runs().clone();
+        self.monitors = model.monitors().clone();
     }
 
     pub(crate) fn apply_action(&mut self, action: Action) -> bool {
@@ -1600,7 +1608,25 @@ impl PluginsState {
             }
             Action::ActionRunsUpserted(runs) => self.action_runs.upsert(runs),
             Action::ActionRunsUnknown => self.action_runs.forget(),
+            Action::MonitorsReadStarted => {
+                self.monitors.read_started();
+                false
+            }
+            // Returns what `mark_stale` did, so the watch is woken to read.
+            Action::MonitorsStale => self.monitors.mark_stale(),
+            Action::MonitorsLoaded {
+                monitors,
+                alerts,
+                capped,
+            } => self.monitors.load(monitors, alerts, capped),
+            Action::MonitorsUnknown => self.monitors.forget(),
+            Action::MonitorUpserted(monitor) => self.monitors.upsert_monitor(monitor),
+            Action::MonitorRemoved(id) => self.monitors.remove_monitor(&id),
+            Action::AlertUpserted(alert) => self.monitors.upsert_alert(alert),
             Action::Event(event) => match event.kind {
+                kind @ (EventKind::AlertRaised(_)
+                | EventKind::AlertRecovered(_)
+                | EventKind::MonitorUpdated(_)) => self.monitors.apply_event(&kind),
                 EventKind::PluginUpdated(status) => self.plugins.apply_update(status),
                 EventKind::ResourceSynced {
                     plugin_id,
@@ -2307,7 +2333,10 @@ impl ShellDispatcher {
                     }
                     EventKind::PluginUpdated(_)
                     | EventKind::ResourceSynced { .. }
-                    | EventKind::ActionRunUpdated(_) => {
+                    | EventKind::ActionRunUpdated(_)
+                    | EventKind::AlertRaised(_)
+                    | EventKind::AlertRecovered(_)
+                    | EventKind::MonitorUpdated(_) => {
                         if services.plugins.update(cx, |p, _| p.apply_action(action)) {
                             plugins_changed = true;
                         }
@@ -2315,10 +2344,7 @@ impl ShellDispatcher {
                     EventKind::TurnDelta { .. }
                     | EventKind::SecretsUpdated {}
                     | EventKind::SignInsUpdated {}
-                    | EventKind::ProgramsUpdated {}
-                    | EventKind::AlertRaised(_)
-                    | EventKind::AlertRecovered(_)
-                    | EventKind::MonitorUpdated(_) => {}
+                    | EventKind::ProgramsUpdated {} => {}
                 }
                 continue;
             }
@@ -2382,7 +2408,14 @@ impl ShellDispatcher {
                 | Action::ActionRunsLoaded { .. }
                 | Action::ActionRunsOlderLoaded { .. }
                 | Action::ActionRunsUpserted(_)
-                | Action::ActionRunsUnknown => {
+                | Action::ActionRunsUnknown
+                | Action::MonitorsReadStarted
+                | Action::MonitorsStale
+                | Action::MonitorsLoaded { .. }
+                | Action::MonitorsUnknown
+                | Action::MonitorUpserted(_)
+                | Action::MonitorRemoved(_)
+                | Action::AlertUpserted(_) => {
                     if services.plugins.update(cx, |p, _| p.apply_action(action)) {
                         plugins_changed = true;
                     }

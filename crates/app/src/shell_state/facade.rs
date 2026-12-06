@@ -629,9 +629,15 @@ impl ShellState {
     }
 
     pub fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.dispatch_all(vec![action], cx);
+    }
+
+    /// Several actions at once, as the link's pump sends them: the domains
+    /// are told once for the lot, and the facade's own copy is kept up to date.
+    pub fn dispatch_all(&mut self, actions: Vec<Action>, cx: &mut Context<Self>) {
         let _guard = FacadeGuard::enter(&self.services.hooks);
-        let copy = action.clone();
-        ShellDispatcher::dispatch_all(&self.services, vec![action], None, cx);
+        let copies = actions.clone();
+        ShellDispatcher::dispatch_all(&self.services, actions, None, cx);
         let tab_ids: HashMap<AgentId, TabId> = {
             let agents = self.services.agents.read(cx);
             agents
@@ -647,7 +653,9 @@ impl ShellState {
         let plugins = self.services.plugins.read(cx);
         let record_cleared = self.selected_record.is_some() && plugins.selected_record().is_none();
         let revision = self.model.revision();
-        self.model.apply(copy);
+        for copy in copies {
+            self.model.apply(copy);
+        }
         for extra in self
             .services
             .agents

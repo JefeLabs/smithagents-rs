@@ -29,6 +29,7 @@ pub mod layout_store;
 pub mod limits_vm;
 pub mod link;
 pub mod model;
+pub mod monitors;
 pub mod persistence;
 pub mod plugins_model;
 pub mod record_actions_vm;
