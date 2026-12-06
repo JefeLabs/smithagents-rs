@@ -1377,7 +1377,9 @@ own or its monitor's) and `notified_at`.
   without one), and **recovers** when it stops: when the record no longer
   matches or is gone, or the count is back under its thresholds.
   Nobody resolves an alert by hand, and nothing acknowledges one. A
-  recovered alert is kept for 30 days from its recovery, then removed.
+  recovered alert is kept for 30 days from its recovery (at most the newest
+  5,000 of a monitor, by when first seen: see [Limits](#limits)), then
+  removed.
 - A `count` alert whose level rises is announced again (`alert_raised`); one
   whose level falls is updated, and only `monitor_updated` says so.
 - An `each` alert is made again at each evaluation: its message and its
@@ -1408,8 +1410,9 @@ sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
 ### Turning off and deleting
 
 - **Turning a monitor off** (`POST /v1/monitors/{id}/disable`) recovers every
-  live alert it holds, keeps them 30 days as history, and forgets what is
-  waiting out a `for`. It announces them with `monitor_updated` only, no
+  live alert it holds, keeps them 30 days as history (at most the newest
+  5,000 of a monitor: see [Limits](#limits)), and forgets what is waiting out
+  a `for`. It announces them with `monitor_updated` only, no
   `alert_recovered`: nobody's condition changed. Turning it on evaluates it
   at once.
 - **Deleting a person's monitor** (`DELETE /v1/monitors/{id}`) removes the
@@ -1421,8 +1424,9 @@ sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
 16 monitors in a plugin, 200 in a daemon, a message of at most 256
 characters, 500 open alerts for one `each` monitor, and recovered alerts kept
 for 30 days and, beside that, at most 5,000 a monitor: each purge keeps the
-newest 5,000 by when they were first seen and removes the rest. A manifest's `[[monitors]]` is checked when the plugin loads; a
-person's monitor, when it is made or replaced.
+newest 5,000 by when they were first seen and removes the rest. A manifest's
+`[[monitors]]` is checked when the plugin loads; a person's monitor, when it
+is made or replaced.
 
 ### The data this daemon keeps
 
@@ -4119,7 +4123,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
 | `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
-| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
+| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones), and `monitors` (the list `GET /v1/monitors` gives; `[]` also when the daemon cannot read them now). |
 | `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
 | `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
@@ -4408,7 +4412,10 @@ with their routes.
   a monitor does not take, or lacks or mistypes one it needs`, or the
   sentence of the first rule the monitor breaks: the label's `the label must
   be 1 to 128 characters with no hidden characters`, a resource or shape
-  that is not there, a filter that does not fit, a rule of
+  that is not there, a filter that does not fit (`the filter's status names
+  a category this daemon does not know`, `the filter's health names a tone
+  this daemon does not know`, `the filter is not valid: it names a field
+  this resource does not have`), a rule of
   [the manifest](#the-manifest)'s `[[monitors]]`); `invalid_mute` (400, `the
   body must be {} or {"until": "<a time in RFC 3339>"}`, or `a mute ends at a
   time in the future`); `monitor_not_found` (404, `no such monitor`);
@@ -4417,10 +4424,7 @@ with their routes.
   mute it`); `monitor_limit` (409, `this daemon already has 200 monitors`);
   for records, `invalid_shape` (400, `no such shape`), `invalid_filter` (400,
   `the filter is not valid JSON`, `the filter is longer than 4096 bytes`,
-  `the filter's status names a category this daemon does not know`, `the
-  filter's health names a tone this daemon does not know`, `the filter is
-  not valid: it names a field this resource does not have`, or another
-  sentence that names a role or a field of the resource, never a value)
+  or `a filter on a shape names roles: one key is not a role`)
   and `invalid_sort` (400, `sort is title, title:desc, updated_at or
   updated_at:desc`); and `bad_request` (400): `the body is not JSON`, `shape
   is required`, `unknown alert state`, `invalid alert id`, `limit must be a
