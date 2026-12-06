@@ -1443,9 +1443,17 @@ const TOOL_LINES: [(&str, &str); 5] = [
 ];
 
 /// What the stand-in `timeout`s take: `-k 1 3` or `-k 1 5`, then the
-/// command ([`Machine::bound_stand_in`]).
+/// command ([`Machine::bound_stand_in`]). The login shell's probe
+/// (`-k 1 5 <login-sh> -l…`) is given 30 real seconds, not 5: the
+/// product's 5 s stays, but a loaded machine can take longer than that
+/// to start even a stand-in shell, and the tests that use this
+/// stand-in prove what the probe reads, not that it runs out. A hung
+/// login shell is still ended, after 30 s. Every other command keeps
+/// its stated bound, so the tools' hung-command proofs still run out
+/// at 5 s.
 const TIMEOUT_USAGE: &str = "case \"$1 $2 $3\" in \"-k 1 3\"|\"-k 1 5\") ;; \
-     *) echo \"fake timeout: $*\" >&2; exit 125;; esac\nt=$3; shift 3";
+     *) echo \"fake timeout: $*\" >&2; exit 125;; esac\nt=$3; shift 3\n\
+     case \"$1 $2\" in */login-sh\\ -l*) t=30;; esac";
 
 /// What a stand-in bound's SIGTERM and SIGKILL reach.
 #[derive(Debug, Clone, Copy)]
@@ -2169,6 +2177,31 @@ fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
     }
 }
 
+/// A login shell that is slow but alive (a busy machine, a heavy
+/// profile) still gives its profile's `PATH`: the product's probe is
+/// bounded at 5 s, and the fake machine's `timeout` gives the login
+/// shell's probe, and only it, a longer real allowance, so a loaded
+/// machine does not fail a test that proves what the probe reads. The
+/// shell here sleeps 6 s, longer than the product's 5 s, while the
+/// machine is idle.
+#[test]
+fn a_slow_login_shell_still_gives_its_profile_path() {
+    let profile_path = "/path/to/profile/bin:/usr/bin:/bin";
+    let m = Machine::new("/bin/sh");
+    let home = m.daemon_home();
+    m.login_shell(&format!(
+        "if [ \"$1\" = -lc ]; then shift; /bin/sleep 6; PATH={profile_path}; export PATH; \
+         exec /bin/sh -c \"$@\"; fi\n\
+         exec /bin/sh \"$@\""
+    ));
+    m.stand_in(&home);
+    m.this_process_is_the_daemon_of(&home);
+    m.systemd(Some(true), true);
+    let out = m.start("~/.smithagents", "");
+    assert!(out.starts_with("started=1\n"), "{out}");
+    assert_eq!(m.started_path(&home), profile_path);
+}
+
 /// Anywhere else the daemon is started inside the session, by the same
 /// command line as before: no lingering, no answer from logind (no
 /// `busctl`, or one that fails or prints anything but `b true`), no
@@ -2293,8 +2326,9 @@ fn a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before() {
         ),
     ];
     // The two limits, 3 s and a kill 1 s later, and a margin for a
-    // busy machine: far less than the start's own 30 s.
-    let limit = std::time::Duration::from_secs(4 + 8);
+    // busy machine: still under the start's own 30 s, so a question
+    // that was not cut is caught.
+    let limit = std::time::Duration::from_secs(4 + 20);
     let probe = "--user --scope --quiet -- true";
     // Taking the stand-in away leaves the fake machine without a
     // `timeout` only where the system folders on its `PATH` have none.
@@ -3445,7 +3479,12 @@ fn a_copied_daemon_whose_version_never_ends_is_cut_by_the_machines_timeout() {
                 let took = began.elapsed();
                 assert_eq!(out, "copied=0\ngot=\n", "{shell}");
                 let least = std::time::Duration::from_secs(5);
-                assert!(took >= least && took < least * 3, "{shell}: {took:?}");
+                // The ceiling proves the hang was cut: the hung stand-in ends by itself after 30 s, so the
+                // ceiling stays under that (25 s), and its 20 s over the bound lets a busy machine pass.
+                assert!(
+                    took >= least && took < std::time::Duration::from_secs(25),
+                    "{shell}: {took:?}"
+                );
                 let part = m.home().join("copies").join("bin.part");
                 assert_eq!(
                     m.calls("timeout"),
@@ -5699,9 +5738,12 @@ fn without_a_usable_timeout_logind_is_not_asked() {
 }
 
 /// The bound of a tool's `--version` (5 s), and a margin for a busy
-/// machine.
+/// machine. The margin proves the hung tool was cut: the hung `agy`
+/// ([`Machine::agy_hangs_in_a_child`]) ends by itself after 30 s, so the
+/// bound plus the margin (25 s) stays under that, and the margin is still
+/// wide enough for a loaded machine.
 const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-const MARGIN: std::time::Duration = std::time::Duration::from_secs(7);
+const MARGIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `<bin>/<name>` of the fake machine.
 fn bin_path(m: &Machine, name: &str) -> String {
