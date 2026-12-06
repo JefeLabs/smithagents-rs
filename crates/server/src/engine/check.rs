@@ -292,6 +292,7 @@ async fn run_engine(
 /// Reads the engine's standard output and waits for it to end.
 async fn finish(child: &mut Child, stdout: Option<ChildStdout>) -> Ran {
     let (stdout, status) = tokio::join!(read_capped(stdout), child.wait());
+    // A wait that fails reads as "did not exit 0" on purpose: `not_running`.
     Ran {
         success: status.is_ok_and(|status| status.success()),
         stdout,

@@ -82,6 +82,41 @@ fn the_file_is_the_flag_s_else_the_folders_and_under_the_guard_the_flag_s_only()
 }
 
 #[tokio::test]
+async fn under_the_guard_docker_named_by_the_flag_is_never_looked_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("ran");
+    let docker = smithagents_test_support::shell_script(
+        &bin.join("docker"),
+        &format!("echo ran > '{}'", marker.display()),
+    );
+    let named = || {
+        Some(CommandOverride {
+            flag: "--docker-bin".into(),
+            to: OverrideTo::Name("docker".into()),
+        })
+    };
+    let guarded = EngineLookup::new(vec![bin.clone()], named(), true);
+    assert!(guarded.file() == EngineFile::Guarded);
+    let answer = check_engine(&guarded, BUILT_IMAGE, Duration::from_secs(10), path_only()).await;
+    assert_eq!(
+        (answer.status.state, answer.file),
+        (EngineState::Guarded, None)
+    );
+    assert!(!marker.exists(), "the guarded lookup ran a docker");
+    // The guard off: the same name is looked up as `docker` itself is (it runs nothing here).
+    let open = EngineLookup::new(vec![bin], named(), false);
+    assert!(
+        open.file()
+            == EngineFile::Found {
+                path: docker,
+                flagged: true
+            }
+    );
+}
+
+#[tokio::test]
 async fn the_engine_s_answers_and_their_states() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = FakeDocker::new(tmp.path());
