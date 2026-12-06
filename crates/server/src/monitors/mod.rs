@@ -1,12 +1,15 @@
 //! Monitors: filters this daemon keeps watching over the records its plugins
 //! keep. This part says what a monitor watches and how one evaluation brings
-//! its alerts to what the data says; the service comes after it.
+//! its alerts to what the data says; the service holds them all in one list,
+//! changes them and publishes what an evaluation found.
 
 mod eval;
+mod service;
 mod sources;
 mod watch;
 
 pub use eval::{evaluate, is_stale, Change, Evaluation};
+pub use service::{MonitorError, MonitorService};
 pub use sources::{Declared, Sources, Watched};
 pub use watch::{
     check_target, depends_on_time, records_by_shape, resolve, Resolved, ShapeError, ShapeSort,
