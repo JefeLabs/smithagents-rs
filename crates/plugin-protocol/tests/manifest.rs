@@ -2148,3 +2148,152 @@ fn wildcard_host_matches_checks_at_least_one_label_and_suffix() {
     assert!(!host_matches("*.github.com", "a..github.com"));
     assert!(host_matches("api.github.com", "API.GITHUB.COM"));
 }
+
+/// A contract-1 manifest with the fake vault's command, its secret `config`
+/// (no hosts: a command's `env` names it) and a second secret `token` with
+/// hosts, then `table`.
+fn vault(table: &str) -> String {
+    "id = \"fake-vault\"\nname = \"Fake Vault\"\nversion = \"0.1.0\"\ncontract = 1\n\
+     host = \"in-process\"\nhosts = [\"vault.example\"]\n\n\
+     [[commands]]\nname = \"fake-vault\"\nlabel = \"Fake Vault CLI\"\n\
+     env = { FAKE_VAULT_CONFIG = \"config\" }\n\n\
+     [[secrets]]\nkey = \"config\"\nlabel = \"Device configuration\"\n\n\
+     [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\nhosts = [\"vault.example\"]\n\n"
+        .to_owned()
+        + table
+}
+
+const FAKE_VAULT_SIGN_IN: &str = "[sign_in]\nlabel = \"Fake Vault\"\nsecrets = []\n\
+    help = \"Sign in with the Fake Vault CLI where the daemon runs.\"\n\n\
+    [sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"login\"]\nsign_out = [\"logout\"]\n\
+    check = [\"status\"]\nsigned_out_exit = [4]\n";
+
+#[test]
+fn the_fake_vault_s_sign_in_reads_as_written() {
+    let m = Manifest::parse_strict(&vault(FAKE_VAULT_SIGN_IN)).unwrap();
+    let s = m.sign_in().unwrap();
+    assert_eq!(s.label.as_deref(), Some("Fake Vault"));
+    assert_eq!(s.secrets.as_deref(), Some(&[][..]));
+    assert_eq!(
+        s.help.as_deref(),
+        Some("Sign in with the Fake Vault CLI where the daemon runs.")
+    );
+    let c = s.command.as_ref().unwrap();
+    assert_eq!(
+        (c.command.as_str(), c.sign_in.as_slice()),
+        ("fake-vault", &["login".to_owned()][..])
+    );
+    assert_eq!(c.check.as_deref(), Some(&["status".to_owned()][..]));
+    assert_eq!(c.signed_out_exit, [4]);
+    assert!(s.secret_keys(m.secrets()).is_empty());
+}
+
+#[test]
+fn without_secrets_a_sign_in_is_every_secret_with_hosts() {
+    let m = Manifest::parse(&vault(
+        "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"login\"]\n",
+    ))
+    .unwrap();
+    assert_eq!(m.sign_in().unwrap().secret_keys(m.secrets()), ["token"]);
+    assert_eq!(Manifest::parse(&vault("")).unwrap().sign_in(), None);
+}
+
+#[test]
+fn each_sign_in_rule_refuses_with_its_own_error() {
+    let seventeen = format!(
+        "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [{}]\n",
+        ["\"a\""; 17].join(", ")
+    );
+    let cases: [(&str, ManifestError, &str); 9] = [
+        (
+            "[sign_in]\nsecrets = [\"nope\"]\n",
+            ManifestError::SignInUnknownSecret,
+            "a sign-in names a secret the plugin does not declare",
+        ),
+        (
+            "[sign_in]\nsecrets = [\"token\", \"token\"]\n",
+            ManifestError::SignInRepeatedSecret,
+            "a sign-in names a secret twice",
+        ),
+        (
+            "[sign_in]\nsecrets = []\n",
+            ManifestError::SignInNothingToCheck,
+            "a sign-in with no secrets needs a check command",
+        ),
+        (
+            "[sign_in.command]\ncommand = \"gh\"\nsign_in = [\"auth\"]\n",
+            ManifestError::SignInUnknownCommand,
+            "a sign-in's command is not one the plugin declares",
+        ),
+        (
+            "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"\"]\n",
+            ManifestError::SignInBadArgument,
+            "a sign-in's command has an argument that is empty, too long or holds a control character, or more than 16",
+        ),
+        (
+            "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"log\\nin\"]\n",
+            ManifestError::SignInBadArgument,
+            "",
+        ),
+        (&seventeen, ManifestError::SignInBadArgument, ""),
+        (
+            "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"login\"]\nsigned_out_exit = [4]\n",
+            ManifestError::SignInExitWithoutCheck,
+            "a sign-in's signed_out_exit needs a check command",
+        ),
+        (
+            "[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"login\"]\ncheck = [\"status\"]\nsigned_out_exit = [256]\n",
+            ManifestError::SignInBadExit,
+            "a sign-in's exit codes must be 1 to 255",
+        ),
+    ];
+    for (table, error, rule) in cases {
+        let refused = Manifest::parse(&vault(table)).unwrap_err();
+        assert_eq!(refused, error, "{table}");
+        if !rule.is_empty() {
+            assert_eq!((refused.rule(), refused.to_string().as_str()), (rule, rule));
+        }
+    }
+}
+
+#[test]
+fn the_label_and_the_help_are_bounded() {
+    let long = |field: &str, n: usize| {
+        vault(&format!(
+            "[sign_in]\n{field} = \"{}\"\n[sign_in.command]\ncommand = \"fake-vault\"\nsign_in = [\"login\"]\n",
+            "x".repeat(n)
+        ))
+    };
+    assert_eq!(
+        Manifest::parse(&long("label", 65)).unwrap_err(),
+        ManifestError::BadText {
+            field: "sign_in label".into(),
+            max: 64
+        }
+    );
+    assert_eq!(
+        Manifest::parse(&long("help", 301)).unwrap_err(),
+        ManifestError::BadText {
+            field: "sign_in help".into(),
+            max: 300
+        }
+    );
+    assert!(
+        Manifest::parse(&long("label", 64)).is_ok() && Manifest::parse(&long("help", 300)).is_ok()
+    );
+}
+
+#[test]
+fn a_binding_this_build_does_not_know_is_a_note_and_refused_strictly() {
+    let text = vault("[sign_in.code]\nfunction = \"check\"\n");
+    assert!(Manifest::parse(&text).unwrap().notes().iter().any(|n| *n
+        == ManifestNote::UnknownField {
+            path: "sign_in.code".into()
+        }));
+    assert_eq!(
+        Manifest::parse_strict(&text).unwrap_err(),
+        ManifestError::UnknownField {
+            path: "sign_in.code".into()
+        }
+    );
+}

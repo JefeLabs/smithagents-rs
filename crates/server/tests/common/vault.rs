@@ -15,7 +15,9 @@ use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::plugins::{LoadedPlugin, Origin, PluginBackend};
 
 /// The vault's manifest: its command, given the vault's own secret `config`
-/// as `FAKE_VAULT_CONFIG`, and the secrets role bound to that command.
+/// as `FAKE_VAULT_CONFIG`, the secrets role bound to that command, and its
+/// `[sign_in]` (Task 2 of the sign-in service: `login`, `logout` and a
+/// `status` check whose exit 4 means signed out).
 pub const VAULT_MANIFEST: &str = r#"id = "fake-vault"
 name = "Fake Vault"
 version = "0.1.0"
@@ -41,6 +43,18 @@ name = "fake-vault"
 args = ["get", "{reference}"]
 timeout_secs = 10
 not_found_exit = [3]
+signed_out_exit = [4]
+
+[sign_in]
+label = "Fake Vault"
+secrets = []
+help = "Sign in with the Fake Vault CLI where the daemon runs."
+
+[sign_in.command]
+command = "fake-vault"
+sign_in = ["login"]
+sign_out = ["logout"]
+check = ["status"]
 signed_out_exit = [4]
 "#;
 

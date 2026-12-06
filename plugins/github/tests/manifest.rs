@@ -264,3 +264,25 @@ fn records_at_and_past_each_limit_are_kept_cut_to_fit() {
     assert_eq!(present, ["description", "repository", "stars"]);
     assert_eq!(f["description"].as_str().unwrap().len(), 2048);
 }
+
+#[test]
+fn the_sign_in_shows_gh_s_login_and_logout_and_checks_through_the_token() {
+    let m = manifest();
+    let s = m.sign_in().expect("GitHub declares [sign_in.command]");
+    assert_eq!(
+        (s.label.as_deref(), s.secrets.as_deref(), s.help.as_deref()),
+        (None, None, None)
+    );
+    let c = s.command.as_ref().unwrap();
+    assert_eq!(c.command, "gh");
+    assert_eq!(c.sign_in, ["auth", "login"]);
+    assert_eq!(
+        c.sign_out.as_deref(),
+        Some(&["auth".to_owned(), "logout".to_owned()][..])
+    );
+    assert_eq!(
+        (c.check.as_deref(), c.signed_out_exit.as_slice()),
+        (None, &[][..])
+    );
+    assert_eq!(s.secret_keys(m.secrets()), ["token"]);
+}
