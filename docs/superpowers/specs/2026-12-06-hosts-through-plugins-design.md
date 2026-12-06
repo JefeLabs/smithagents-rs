@@ -1543,3 +1543,26 @@ The second pass of the pre-flight (W8, S23 to S27) is ruled and applied: one
 command builder for steps 2 to 5 and their check, `symbolic-ref HEAD` last,
 `init_repo`'s take-back, call 25's cost narrowed, R-H6 on a scratch `--home`,
 and the `ls-remote` name checked as `require_push_name` checks a branch.
+
+## Corrections from plan 1 (2026-12-06)
+
+Plan 1 (`docs/superpowers/plans/2026-12-06-github-pull-requests-and-issues.md`) found this design wrong against the
+code in these places; the plan's Decisions hold, and plans 2a to 4 read them before this text:
+
+1. **A branch in an address** (plan 1, Decision 2): keeping `.` and `/` unescaped lets a branch part of `..` climb
+   the address once the host parses it (a head of `../../../../user` would read `api.github.com/user` with the
+   token). A branch with an empty, `.` or `..` part is refused before any read (Decision 3: a refusal with a
+   sentence). Plan 3's compare address, which also puts branches in a path, takes the same rule and the plugin's
+   `http::find` (a 404 kept, not a settings error).
+2. **`create_issue`'s summary** (Decision 10): a title may hold 64 KiB and a plan's summary at most 4 KiB; the summary
+   cuts the title to 512 characters (the request sends it whole).
+3. **"Anything else a failure, as `comment` does"** (Decision 5): `comment` makes every 2xx done; the two new writes do
+   too.
+4. **The request's members** (Decision 4): the shipped component writes them sorted by name, so past D3's 8 KiB body
+   view a pull request's title and an issue's labels could be unseen; each plan says them in a detail of its own.
+5. **"It closes #n when it merges"** (Decision 14): GitHub reads a closing keyword only in a pull request into the
+   default branch; into another base the detail says so instead, and nothing is refused.
+
+Also changed by plan 1's rulings: an open pull request refuses only by its own entry's `head.ref` and `base.ref`
+(Decision 6).
+
