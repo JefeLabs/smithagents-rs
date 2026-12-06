@@ -126,12 +126,39 @@ fn image_inspect_finds_only_the_images_listed() {
 fn an_argument_with_a_control_character_fails_loudly_and_is_not_recorded() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let fake = FakeDocker::new(tmp.path());
-    for bad in ["a\nb", "a\tb", "a\u{1b}b"] {
+    for bad in ["a\tb", "a\u{1b}b"] {
         let out = docker(&fake, &["version", bad]);
         assert_eq!(out.status.code(), Some(97), "{bad:?}");
         assert!(text(&out.stderr).contains("control character"));
     }
     assert!(fake.calls().is_empty());
+}
+
+#[test]
+fn an_argument_may_hold_a_newline_and_the_call_stays_one_line() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let out = docker(
+        &fake,
+        &[
+            "run",
+            "--rm",
+            "-i",
+            "smithagents-agent:1",
+            "sh",
+            "-c",
+            "echo one\necho two",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "one\ntwo\n");
+    let sent = ["version", "a\nb \"q\" \\ c\n", "\n"];
+    assert!(docker(&fake, &sent).status.success());
+    let log = read(&fake.dir().join("calls.log"));
+    assert_eq!(log.lines().count(), 2, "one line a call: {log}");
+    let calls = fake.calls();
+    assert_eq!(calls[0].args[6],"echo one\necho two");
+    assert_eq!(calls[1].args, sent, "a final newline survives");
 }
 
 /// Waits until `path` is a file, or panics after ten seconds.

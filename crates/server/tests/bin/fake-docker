@@ -35,19 +35,26 @@
 #              there for each program of the machine that must never run in
 #              a `run` (docker, claude, ...: exit 127) unless a file of that
 #              name is already there; a test puts its own fakes there
-# An argument with a control character fails (97) before anything is
-# recorded. With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
+# An argument with a control character other than a newline fails (97) before
+# anything is recorded; a newline is recorded as \n (a call is one line). With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
 # (smithagents_test_support::warm, once per copy, untimed).
 dir=$(cd "$(dirname "$0")/../docker" 2>/dev/null && pwd -P) || {
   echo "fake-docker: no control folder beside it" >&2; exit 98
 }
 
 for a in "$@"; do
-  case $a in *[[:cntrl:]]*) echo "fake-docker: an argument holds a control character" >&2; exit 97 ;; esac
+  # A newline is allowed (a script is one argument after `sh -c`); any other
+  # control character is not.
+  rest=$(printf '%s' "$a" | tr -d '\n')
+  case $rest in *[[:cntrl:]]*) echo "fake-docker: an argument holds a control character" >&2; exit 97 ;; esac
 done
 
+# A JSON string of $1: `\`, `"` and a newline are escaped, so a call stays one
+# line. The trailing `.` keeps a final newline through the command
+# substitution.
 json_string() {
-  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  escaped=$(printf '%s.' "$1" | sed -e ':a' -e '$!{N;ba' -e '}' -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\n/\\n/g')
+  printf '"%s"' "${escaped%.}"
 }
 line='{"args":['; sep=
 for a in "$@"; do line="$line$sep$(json_string "$a")"; sep=,; done
