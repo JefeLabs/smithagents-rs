@@ -4658,8 +4658,11 @@ Details that matter when something looks off:
 - HTTP status mapping: 401 is `needs_auth`; 403 or 429 with `Retry-After` or
   `X-RateLimit-Remaining: 0` is a rate limit, waiting until the reset time
   (kept between one minute and one hour); 404 and a moved repository, in a
-  sync's reads, are settings errors naming the repository; an action's branch
-  read refuses a 404 instead ([GitHub's actions](#githubs-actions)).
+  sync's reads and in an action's reads (`set_state`'s issue, an open pull
+  request's list), are settings errors naming the repository; an action's
+  branch read refuses a 404 instead, and still reads a moved repository as
+  `<owner>/<name>: repository moved`
+  ([GitHub's actions](#githubs-actions)).
 - **Sign-in.** Run `gh auth login`, once. With no `secrets.toml` entry and no
   `SMITHAGENTS_SECRET_GITHUB__TOKEN`, the daemon runs `gh auth token` for the
   token. `gh` is used for sign-in only; the plugin makes no call through it. If
@@ -4688,7 +4691,7 @@ approval and the send can post as the other account.
 | `github:comment` (Comment) | One `issue` or `pull_request`. | `body`, a multiline text, required. | One `POST https://api.github.com/repos/<owner>/<name>/issues/<number>/comments` of `{"body": <the text>}`, written by a JSON encoder; summary `Comment on #<number> in <owner>/<name>`, detail `Posted as the account of the GitHub sign-in.` It reads nothing first. |
 | `github:set_state` (Close or reopen) | One `issue`. | `state`, required: `open` (Open), `completed` (Closed as completed) or `not_planned` (Closed as not planned). | Reads the issue (a `GET`, while planning), then plans one `PATCH` of it with `{"state": "open"}` or `{"state": "closed", "state_reason": "completed"}` (`"not_planned"`); summary `Reopen #<number> in <owner>/<name>` or `Close #<number> in <owner>/<name> as completed` (`as not planned`), and one detail that names the state read (below). |
 | `github:open_pull_request` (Open pull request) | One `repository`. | `head` (Branch) and `base` (Into branch), branch names, required; `title` (Title), required; `body` (Description), a multiline text; `draft` (Open as a draft), a bool; `closes` (Closes issue), the id of a stored `issue`. | Reads the two branches and the open pull requests from `head` into `base` (three `GET`s, while planning), then plans one `POST https://api.github.com/repos/<owner>/<name>/pulls` of `{"title", "head", "base", "body", "draft"}`; summary `Open a pull request in <owner>/<name>: <head> into <base>`, and the details below. |
-| `github:create_issue` (New issue) | The `issue` resource, no record (the Issues tool's toolbar). | `repository` (Repository), the id of a stored `repository`, required; `title` (Title), required; `body` (Description), a multiline text; `labels` (Labels), tags. | One `POST https://api.github.com/repos/<owner>/<name>/issues` of `{"title", "body", "labels"}` (`labels` left out when there are none); summary `Open an issue in <owner>/<name>: <title>` (the title cut to 512 characters there), details `Opened as the account of the GitHub sign-in.` and, when there are labels, `Labelled (<n>): "a", "b".` (below). It reads nothing first. |
+| `github:create_issue` (New issue) | The `issue` resource, no record (the Issues tool's toolbar). | `repository` (Repository), the id of a stored `repository`, required; `title` (Title), required; `body` (Description), a multiline text; `labels` (Labels), tags. | One `POST https://api.github.com/repos/<owner>/<name>/issues` of `{"title", "body", "labels"}` (`labels` left out when there are none); summary `Open an issue in <owner>/<name>: <title>` (the title cut to 512 characters there), details `Opened as the account of the GitHub sign-in.`, `Titled "<title>".` and, when there are labels, `Labelled (<n>): "a", "b".` (below). It reads nothing first. |
 
 - **What a plan is made of.** The record's `repository`
   (`github.com/<owner>/<name>`, each part checked as a configured
@@ -4739,12 +4742,17 @@ approval and the send can post as the other account.
   "<title>".`, `As a draft.` when `draft`, and, when `closes`, the detail of
   "Closing an issue".
 - **What the sheet might not show.** The approval sheet shows a request's
-  body up to its first 8 KiB, so past a long description a pull request's
-  title, or an issue's labels, could be out of sight: each is said as a
-  detail, `Titled "<title>".` and `Labelled (<n>): "a", "b".` (the count of
-  labels sent, then each label quoted as a string is written in Rust, in the
-  input's order, so a label holding a comma or a hidden character cannot
-  pass for another). Each whole detail is cut to 512 characters, of which
+  body up to its first 8 KiB, and the plugin's requests are written with
+  their members sorted by name, so past a long description a pull request's
+  or an issue's title, or an issue's labels, could be out of sight: each is
+  said as a detail, `Titled "<title>".` (for both actions) and `Labelled
+  (<n>): "a", "b".` (the count of labels sent, then each label, in the
+  input's order). Every typed title and label is shown quoted as a string is
+  written in Rust (a quote, a backslash and a control character escaped),
+  and any character the approval sheet would show as a space, a zero-width
+  or direction-changing one among them, is written as its escape, `\u{202e}`,
+  so a label holding a comma or a hidden character cannot pass for another.
+  Each whole detail is cut to 512 characters, of which
   the sheet shows the first 200, so a long title's detail shows its start;
   the request carries the whole.
 - **Closing an issue.** `closes` must name an issue of the same repository
