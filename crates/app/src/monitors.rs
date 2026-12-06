@@ -282,11 +282,14 @@ impl MonitorsModel {
     }
 
     fn monitor_updated(&mut self, monitor: &Monitor) -> bool {
-        self.reread = true;
+        // Reported as a change when the mark is newly set, as `mark_stale`
+        // does: the daemon sends an unchanged monitor when an alert's mute
+        // changes, and the read is the only way to learn it.
+        let newly = !std::mem::replace(&mut self.reread, true);
         if self.removed.contains(&monitor.id) {
             // Ignored (a delete is published as a turn off), but a monitor
             // made again under the id is told only by a read.
-            return false;
+            return newly;
         }
         self.touched_monitors.insert(monitor.id.clone());
         let dropped = if monitor.open_alerts == 0 {
@@ -294,7 +297,9 @@ impl MonitorsModel {
         } else {
             false
         };
-        self.put_monitor(monitor.clone()) || dropped
+        // `put_monitor` runs first: it must not be skipped by `newly`.
+        let put = self.put_monitor(monitor.clone());
+        newly || put || dropped
     }
 
     /// Replaces the monitor of that id, or adds it last.

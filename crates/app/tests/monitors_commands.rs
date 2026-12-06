@@ -35,7 +35,9 @@ fn connected_model() -> ShellModel {
 #[gpui_kit::test]
 fn a_shell_given_monitor_commands_uses_them(cx: &mut gpui_kit::TestAppContext) {
     let fake = Rc::new(FakeMonitors::default());
-    // The shell's watch reads once, being connected: the first answers.
+    // The shell is connected, so its own watch reads first (the monitors and
+    // the first page of open alerts) and takes the first answers; the
+    // call this test makes through the facade comes after and takes the last.
     fake.answer_monitors(Ok(vec![monitor("m1")]));
     fake.answer_open_alerts(Ok(Vec::new()));
     fake.answer_monitors(Ok(vec![monitor("m1")]));

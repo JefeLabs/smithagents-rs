@@ -30,12 +30,14 @@ use smithagents_app::shell::ShellOptions;
 use smithagents_core::monitor::{Alert, AlertRecord, Monitor};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
-const NEVER: [&str; 5] = [
+const NEVER: [&str; 7] = [
     "SECRET-LABEL",
     "SECRET-MESSAGE",
     "SECRET-NOTE",
     "SECRET-TITLE",
     "SECRET-REFUSAL",
+    "SECRET-FILTER",
+    "SECRET-TEMPLATE",
 ];
 
 /// A log writer that keeps everything written to it.
@@ -71,6 +73,8 @@ fn secret_monitor() -> Monitor {
     let mut m = monitor("m1");
     m.label = NEVER[0].into();
     m.notes = vec![NEVER[2].into()];
+    m.filter = serde_json::json!({"title": NEVER[5]});
+    m.message = Some(NEVER[6].into());
     m.open_alerts = 1;
     m
 }

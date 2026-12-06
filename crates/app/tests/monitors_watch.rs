@@ -437,3 +437,63 @@ fn a_dropped_connection_gives_the_reads_up_and_a_reconnect_reads_again(cx: &mut 
     assert!(held.monitor("m0").is_none());
     assert_eq!(held.alerts().len(), 1);
 }
+
+#[gpui_kit::test]
+fn an_unchanged_monitor_update_reads_again_once(cx: &mut TestAppContext) {
+    // The daemon sends the monitor as it was when another client mutes one
+    // of its alerts or a timed mute ends: only a read tells the alert's mute.
+    let fake = answering(vec![m1_with(1, true)], vec![alert(1, "m1")]);
+    for _ in 0..2 {
+        fake.answer_monitors(Ok(vec![m1_with(1, true)]));
+        fake.answer_open_alerts(Ok(vec![alert(1, "m1")]));
+    }
+    let opened = open_with(cx, fake, ShellOptions::default());
+    dispatch(
+        cx,
+        &opened,
+        event(1, EventKind::MonitorUpdated(m1_with(1, true))),
+    );
+    assert_eq!(counts(&opened), (1, 1));
+    advance(cx, &opened, REREAD_GAP);
+    assert_eq!(counts(&opened), (2, 2));
+    // A burst of identical ones is one read per gap.
+    opened.state.update(cx, |state, cx| {
+        for seq in 2..=50_u64 {
+            state.dispatch(event(seq, EventKind::MonitorUpdated(m1_with(1, true))), cx);
+        }
+    });
+    frame(cx, opened.window);
+    assert_eq!(counts(&opened), (2, 2));
+    advance(cx, &opened, REREAD_GAP);
+    assert_eq!(counts(&opened), (3, 3));
+    advance(cx, &opened, REREAD_GAP * 3);
+    assert_eq!(counts(&opened), (3, 3));
+}
+
+#[gpui_kit::test]
+fn a_pending_wait_is_given_up_when_the_connection_drops(cx: &mut TestAppContext) {
+    let fake = answering(vec![monitor("m1")], vec![alert(1, "m1")]);
+    fake.answer_monitors(Ok(vec![monitor("m1")]));
+    fake.answer_open_alerts(Ok(vec![alert(1, "m1")]));
+    let opened = open_with(cx, fake, ShellOptions::default());
+    // A stale mark waits out the gap; the connection drops before it ends.
+    dispatch(cx, &opened, Action::MonitorsStale);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    // Back before the gap ends: the connect's own read is the only one.
+    advance(cx, &opened, Duration::from_millis(500));
+    opened.fake.hold_answers();
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    assert_eq!(counts(&opened), (2, 2));
+    opened.fake.release();
+    frame(cx, opened.window);
+    advance(cx, &opened, REREAD_GAP * 2);
+    assert_eq!(counts(&opened), (2, 2));
+}
