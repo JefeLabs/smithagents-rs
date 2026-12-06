@@ -122,3 +122,9 @@ fn a_burst_is_one_line_and_three_notices_and_a_count() {
     assert_eq!(status_line(&[], 0), None);
     assert!(os_notices(&[], 0).is_empty());
 }
+
+#[test]
+fn one_alert_with_no_notice_has_no_line() {
+    // A lone count with nothing to say it by is no "1 new alerts".
+    assert_eq!(status_line(&[], 1), None);
+}

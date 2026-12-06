@@ -73,10 +73,11 @@ pub fn notice_of(alert: &Alert, monitor: Option<&Monitor>) -> AlertNotice {
 
 /// The one status-bar line for a burst of `total` alerts told, of which
 /// `notices` are the ones held (`total` can be larger than the list: the model
-/// keeps at most `MAX_NEWS`). `None` for `total == 0`.
+/// keeps at most `MAX_NEWS`). `None` for `total == 0`, and for one alert with
+/// no notice to say it by.
 pub fn status_line(notices: &[AlertNotice], total: u64) -> Option<String> {
     match (total, notices.first()) {
-        (0, _) => None,
+        (0, _) | (1, None) => None,
         (1, Some(only)) => Some(only.line.clone()),
         _ => Some(format!("{total} new alerts, in Alerts")),
     }

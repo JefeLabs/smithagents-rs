@@ -257,6 +257,12 @@ fn a_burst_of_raises_tells_three_and_counts_the_rest(cx: &mut TestAppContext) {
     // told, and the three posted are the oldest held.
     let posted = notifier.posted();
     assert_eq!(posted.len(), 4);
+    // The model keeps the newest 64 (237 to 300): the oldest held come first.
+    let tags: Vec<&str> = posted[..3].iter().map(|n| n.tag.as_str()).collect();
+    let expected: Vec<String> = (237..=239_u32)
+        .map(|n| format!("alert-{}", alert_id(n)))
+        .collect();
+    assert_eq!(tags, expected);
     assert_eq!(posted[3].title, "More alerts");
     assert_eq!(
         posted[3].body,

@@ -50,7 +50,7 @@ use smithagents_core::monitor::{Alert, Monitor};
 use crate::alert_notice_vm::{notice_of, os_notices, status_line, AlertNotice, MAX_OS_NOTICES};
 use crate::link::LinkError;
 use crate::model::{Action, Connection};
-use crate::notifier::Notifier;
+use crate::notifier::{NoNotifier, Notifier};
 use crate::shell_state::{ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, StatusKind, StatusMessage, DAEMON_SILENT_TEXT};
@@ -104,10 +104,11 @@ pub struct AlertsWatch {
 impl AlertsWatch {
     /// Watches `services.connection` and `services.plugins`, and reads at
     /// once when it is connected. A raised alert is told to the status bar
-    /// and, through `notifier`, to the operating system.
+    /// and, through `notifier` (none means [`NoNotifier`]), to the operating
+    /// system.
     pub(crate) fn new(
         services: ShellServices,
-        notifier: Rc<dyn Notifier>,
+        notifier: Option<Rc<dyn Notifier>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let connected = services.connection.read(cx).connection() == Connection::Connected;
@@ -131,7 +132,7 @@ impl AlertsWatch {
             task: None,
             gap: None,
             last_start: None,
-            notifier,
+            notifier: notifier.unwrap_or_else(|| Rc::new(NoNotifier)),
             told,
             tell_timer: None,
             _subscriptions: subscriptions,
@@ -226,17 +227,15 @@ impl AlertsWatch {
                 .iter()
                 .filter(|news| news.serial > self.told)
                 .collect();
-            let muted = held.iter().filter(|news| news.alert.muted).count() as u64;
+            // A muted raise gets no serial, so every held news is told.
             let notices: Vec<AlertNotice> = held
                 .iter()
-                .filter(|news| !news.alert.muted)
                 .map(|news| notice_of(&news.alert, monitors.monitor(&news.alert.monitor_id)))
                 .collect();
-            let total = (last - self.told.min(last)).saturating_sub(muted);
+            let total = last - self.told.min(last);
             // The ids and levels of the ones posted: all the log may say.
             let told_alerts: Vec<_> = held
                 .iter()
-                .filter(|news| !news.alert.muted)
                 .take(MAX_OS_NOTICES)
                 .map(|news| (news.alert.id, news.alert.level))
                 .collect();
@@ -246,7 +245,7 @@ impl AlertsWatch {
         let Some(line) = status_line(&notices, total) else {
             return;
         };
-        tracing::debug!(total, posted = notices.len(), "raised alerts told");
+        tracing::debug!(total, held = notices.len(), "raised alerts told");
         for (id, level) in told_alerts {
             tracing::debug!(alert = %id, level = ?level, "alert told");
         }

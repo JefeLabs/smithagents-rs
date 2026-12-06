@@ -89,7 +89,7 @@ use crate::link::{
     SecretCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
-use crate::notifier::{NoNotifier, Notifier};
+use crate::notifier::Notifier;
 use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
@@ -659,7 +659,6 @@ impl Shell {
         let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
         let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
-        let notifier: Rc<dyn Notifier> = notifier.unwrap_or_else(|| Rc::new(NoNotifier));
         let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), notifier, cx));
         let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
         let right_panels = vec![
