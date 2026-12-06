@@ -1491,7 +1491,7 @@ impl WorkspacesPage {
 
     /// The form's Cancel and Escape: closes the form unless its change
     /// waits for the root's answer.
-    pub(super) fn cancel_form(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_form(&mut self, cx: &mut Context<Self>) {
         if self.form.as_ref().is_some_and(WorkspaceForm::is_saving) {
             tracing::debug!("not closing the form: its change is being saved");
             return;
@@ -1505,7 +1505,11 @@ impl WorkspacesPage {
     /// left from a Create), and nothing is asked. Else the page says
     /// [`PageEvent::Check`], and the list shows what the root says of it.
     pub(super) fn check_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.form.as_mut().filter(|form| form.has_runtime_group()) else {
+        let Some(form) = self
+            .form
+            .as_mut()
+            .filter(|form| form.has_runtime_group() && !form.saving)
+        else {
             return;
         };
         match form.check_target(cx) {

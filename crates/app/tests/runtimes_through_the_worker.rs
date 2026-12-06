@@ -31,8 +31,8 @@ use smithagents_app::persistence::{PersistenceWorker, QueuedFile};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     runtime_row_id, workspace_menu_id, PageEvent, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
-    DAEMON_QUESTION_TITLE_ID, DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, NAME_INPUT_ID,
-    REMOVE_CONFIRM_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID,
+    DAEMON_QUESTION_TITLE_ID, DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
+    NAME_INPUT_ID, REMOVE_CONFIRM_ID, REMOVE_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID,
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, RuntimeId, SshRuntime, WorkspaceId, WorkspacesStore,
@@ -787,5 +787,125 @@ fn the_workspace_open_at_the_end_is_the_one_written_as_last_opened(cx: &mut Test
     );
     let file = list_file(&home);
     assert_eq!(file["last_opened"], open.to_string(), "{file}");
+    the_file_is_the_list(cx, &root, &home);
+}
+
+/// Opens Studio's Rename form, fills it with `name` and presses Save.
+fn send_rename_from_the_form(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    name: &str,
+) {
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    cx.update_window(window.into(), |_, window, cx| {
+        page.update(cx, |page, cx| {
+            page.open_rename(&studio(), "Studio", "Studio", window, cx)
+        })
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    fill(cx, window, NAME_INPUT_ID, name);
+    click(cx, window, SAVE_ID);
+}
+
+/// Hides or shows the start page, as its shortcut does.
+fn set_page_shown(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    shown: bool,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| {
+            if shown {
+                root.show_page(window, cx)
+            } else {
+                root.hide_page(window, cx)
+            }
+        })
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_saving_form_survives_the_page_being_hidden_and_is_answered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let mut list = studio_list(laptop(), Value::Null);
+    if let Some(workspaces) = list["workspaces"].as_array_mut() {
+        workspaces.push(json!({"id": OTHER, "name": "Other", "runtime": {"kind": "local"}}));
+    }
+    let (window, root, worker) = open_studio(cx, &home, list);
+    let other = WorkspaceId::parse(OTHER).unwrap_or_else(|| panic!("OTHER is a Workspace id"));
+
+    // A Rename from the real form waits behind a removal's save (which has
+    // no form of its own to answer).
+    emit(cx, &root, PageEvent::Remove(other));
+    send_rename_from_the_form(cx, window, &root, "Renamed");
+    assert_eq!(label(cx, window, SAVE_ID), "Saving…");
+    set_page_shown(cx, window, &root, false);
+    set_page_shown(cx, window, &root, true);
+    assert_eq!(label(cx, window, SAVE_ID), "Saving…", "still saving");
+
+    // Another form is refused while it saves.
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    cx.update_window(window.into(), |_, window, cx| {
+        page.update(cx, |page, cx| page.open_form(window, cx))
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    cx.run_until_parked();
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+
+    settle(cx, window, &worker);
+    assert!(drawn(cx, window, FORM_ID), "the Rename is still held");
+    settle(cx, window, &worker);
+    assert!(!drawn(cx, window, FORM_ID), "its own answer closes it");
+    assert_eq!(studio_name(cx, &root), "Renamed");
+    the_file_is_the_list(cx, &root, &home);
+}
+
+#[gpui_kit::test]
+fn a_failed_write_lets_the_form_save_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    send_rename_from_the_form(cx, window, &root, "Renamed");
+    assert_eq!(label(cx, window, SAVE_ID), "Saving…");
+    let _restore = HomeGuard(home.clone());
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert!(drawn(cx, window, FORM_ERROR_ID), "the form says why");
+    assert_eq!(label(cx, window, SAVE_ID), "Save", "Save is usable again");
+    assert_eq!(studio_name(cx, &root), "Studio");
+
+    writes_land(&home, true);
+    click(cx, window, SAVE_ID);
+    settle(cx, window, &worker);
+    assert!(!drawn(cx, window, FORM_ID), "the second try closes it");
+    assert_eq!(list_file(&home)["workspaces"][1]["name"], "Renamed");
+    the_file_is_the_list(cx, &root, &home);
+}
+
+#[gpui_kit::test]
+fn a_second_remove_while_the_first_waits_is_dropped_without_an_error(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let mut list = studio_list(laptop(), Value::Null);
+    if let Some(workspaces) = list["workspaces"].as_array_mut() {
+        workspaces.push(json!({"id": OTHER, "name": "Other", "runtime": {"kind": "local"}}));
+    }
+    let (window, root, worker) = open_studio(cx, &home, list);
+    let other = WorkspaceId::parse(OTHER).unwrap_or_else(|| panic!("OTHER is a Workspace id"));
+
+    emit(cx, &root, PageEvent::Remove(other.clone()));
+    emit(cx, &root, PageEvent::Remove(other.clone()));
+    emit(cx, &root, PageEvent::Remove(other.clone()));
+    settle(cx, window, &worker);
+    settle(cx, window, &worker);
+    assert!(root.read_with(cx, |root, _| root.list().get(&other).is_none()));
+    assert!(!drawn(cx, window, REMOVE_ERROR_ID), "no error is shown");
     the_file_is_the_list(cx, &root, &home);
 }
