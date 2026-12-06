@@ -382,6 +382,8 @@ impl AgentService {
                 }
                 HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
                 HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
+                // Nothing reads a refusal yet.
+                HarnessEvent::Refusal(_) => {}
             }
         }
     }

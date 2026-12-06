@@ -20,6 +20,17 @@ fn a_pass_failure_is_logged_as_its_own_error() {
 }
 
 #[test]
+fn a_refused_pass_is_logged_by_class() {
+    let refused = PassFailure::Harness(HarnessError::Refused("made-up-marker".into()));
+    assert_eq!(refused.logged(), "the program refused its sign-in");
+    assert!(!refused.logged().contains("made-up-marker"));
+    // The person's message is fixed, with none of the program's words.
+    let message = refused.user_message(1, AgentProgram::ClaudeCode);
+    assert_eq!(message, "polish pass 1 failed in Claude Code; retry");
+    assert!(!message.contains("made-up-marker"));
+}
+
+#[test]
 fn a_program_that_cannot_run_is_logged_by_class_and_never_with_its_sentence() {
     // The sentence of a flag's file that is gone names that file.
     let sentence = "Claude Code is not installed on this runtime: nothing can run at /path/to/claude-dev, \

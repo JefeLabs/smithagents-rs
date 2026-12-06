@@ -442,6 +442,10 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::ProgramUnavailable { program, .. }) => {
                 Cow::Owned(format!("{} cannot run here", program.name()))
             }
+            // By class: the refusal's text is the program's own.
+            PassFailure::Harness(HarnessError::Refused(_)) => {
+                Cow::Borrowed("the program refused its sign-in")
+            }
             // By name, so that a new variant is logged only once someone
             // decides how; the caller masks these with the pass's masker.
             PassFailure::Harness(_)
@@ -466,7 +470,7 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::MissingCwd(_)) => format!(
                 "polish pass {pass} could not find the repository's folder; check that it is still there, then retry"
             ),
-            PassFailure::Harness(HarnessError::Failed(_)) => {
+            PassFailure::Harness(HarnessError::Failed(_) | HarnessError::Refused(_)) => {
                 format!("polish pass {pass} failed in {}; retry", program.name())
             }
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
