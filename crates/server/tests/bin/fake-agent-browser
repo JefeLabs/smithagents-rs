@@ -1,3 +1,6 @@
 #!/bin/sh
 # Test double for `agent-browser`: found on the command path, does nothing.
+# The line below is the guard `smithagents_test_support::warm` looks for before
+# it runs a copy of this file once, untimed.
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
 exit 0
