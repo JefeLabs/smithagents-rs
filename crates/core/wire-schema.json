@@ -1,5 +1,5 @@
 {
-  "protocol": 9,
+  "protocol": 10,
   "routes": [
     {
       "method": "POST",
@@ -3430,6 +3430,23 @@
                 },
                 "type": {
                   "const": "programs_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The sign-ins overview changed: a state, a check starting or ending, a\nsentence, a time or the settings. It carries nothing; a client reads\n`GET /v1/sign-ins`.",
+              "properties": {
+                "data": {
+                  "type": "object"
+                },
+                "type": {
+                  "const": "sign_ins_updated",
                   "type": "string"
                 }
               },
@@ -7961,6 +7978,23 @@
             },
             "type": {
               "const": "programs_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The sign-ins overview changed: a state, a check starting or ending, a\nsentence, a time or the settings. It carries nothing; a client reads\n`GET /v1/sign-ins`.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "sign_ins_updated",
               "type": "string"
             }
           },
@@ -13142,6 +13176,639 @@
         "source_control"
       ],
       "title": "SetSourceControlRequest",
+      "type": "object"
+    },
+    "SignInCheckRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `POST /v1/sign-ins/check`: `{}` checks every row, `{\"id\":\n\"<sign-in id>\"}` one.",
+      "properties": {
+        "id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "SignInCheckRequest",
+      "type": "object"
+    },
+    "SignInSettingsRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `PUT /v1/sign-ins/settings`: `{\"interval_mins\": 15}`, or\n`{\"interval_mins\": null}` for \"Only when asked\".",
+      "properties": {
+        "interval_mins": {
+          "description": "One of [`INTERVAL_CHOICES`], or `None`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "title": "SignInSettingsRequest",
+      "type": "object"
+    },
+    "SignInsOverview": {
+      "$defs": {
+        "Account": {
+          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`. Its\n`Debug` writes `..`, so a type holding it prints `account: Some(..)`.",
+          "properties": {
+            "email": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "organization": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subscription": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "AgentProgram": {
+          "description": "An agent program: what an agent runs as.",
+          "enum": [
+            "claude_code",
+            "agy",
+            "codex"
+          ],
+          "type": "string"
+        },
+        "AgentsSignIn": {
+          "description": "What an agents row says of its agents' sign-in: the assignment, what the\nlast check read and what the last turn showed.",
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Account"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The account the last check read (Claude Code only)."
+            },
+            "assigned_on": {
+              "description": "The day the assignment was made (for a token, the day it was made),\n`YYYY-MM-DD`.",
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "auth_method": {
+              "description": "Claude Code's last `authMethod`, as it spells it; `None` when unknown,\nand always for agy and Codex.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "choice": {
+              "$ref": "#/$defs/SignInChoice",
+              "description": "Which account the program's agents use."
+            },
+            "ends_at": {
+              "description": "When the sign-in ends (Claude Code only).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ends_by": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EndsBy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What `ends_at` comes from (Claude Code only)."
+            },
+            "folder": {
+              "description": "The own folder's absolute path on the daemon's machine; with\n`own_folder` only.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hold": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SignInHold"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The program's hold, when its sign-in is known to fail."
+            },
+            "label": {
+              "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LastTurn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the last turn showed of the sign-in."
+            },
+            "variables": {
+              "description": "The sign-in variables `[agent_env]` names, sorted.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "choice",
+            "variables",
+            "assigned_on",
+            "ends_at"
+          ],
+          "type": "object"
+        },
+        "EndsBy": {
+          "description": "What a sign-in's end comes from (Claude Code only).",
+          "oneOf": [
+            {
+              "const": "token_year",
+              "description": "A token: the day it was assigned plus 365 days, shown as \"about\".",
+              "type": "string"
+            },
+            {
+              "const": "login",
+              "description": "A login: Claude Code's `loginExpiresAt`.",
+              "type": "string"
+            }
+          ]
+        },
+        "HowToSignIn": {
+          "description": "How a person signs in; `how` on the wire says which.",
+          "oneOf": [
+            {
+              "description": "A command the owner runs where the daemon runs.",
+              "properties": {
+                "env": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "The variables it runs with, such as a program's own folder.",
+                  "type": "object"
+                },
+                "help": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "how": {
+                  "const": "run",
+                  "type": "string"
+                },
+                "label": {
+                  "description": "The command's `[[commands]]` label.",
+                  "type": "string"
+                },
+                "run": {
+                  "description": "The command's name, then its arguments.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "how",
+                "label",
+                "run",
+                "env"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A program's token or key, set in `[agent_env]`:\n`CLAUDE_CODE_OAUTH_TOKEN`, Codex's `CODEX_API_KEY`, agy's\n`GEMINI_API_KEY`.",
+              "properties": {
+                "how": {
+                  "const": "token",
+                  "type": "string"
+                },
+                "variable": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "how",
+                "variable"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Point its secrets in Settings, Secrets; `help` is the secret's own.",
+              "properties": {
+                "help": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "how": {
+                  "const": "secrets",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "how"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HowToSignOut": {
+          "description": "How a person signs out. The daemon holds no credential, so signing out\nmeans signing out the program that holds it.",
+          "properties": {
+            "by_daemon": {
+              "description": "The daemon runs it, after the app asks: only for a program's own\nfolder, which belongs to this daemon alone. Anywhere else a sign-out\nsigns every program of that user out on that machine, so it is shown\nand never run.",
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The variables it runs with, such as a program's own folder.",
+              "type": "object"
+            },
+            "help": {
+              "description": "What to do when there is no command line (\"Run agy, then type\n/logout.\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "description": "The command's `[[commands]]` label.",
+              "type": "string"
+            },
+            "run": {
+              "description": "The command's name, then its arguments; `None` when the program has\nno command line that signs out (agy: see `help`).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "label",
+            "env",
+            "by_daemon"
+          ],
+          "type": "object"
+        },
+        "LastTurn": {
+          "description": "What the program's last turn showed of its sign-in.",
+          "properties": {
+            "at": {
+              "description": "When the turn ended.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "found": {
+              "$ref": "#/$defs/TurnFound"
+            }
+          },
+          "required": [
+            "at",
+            "found"
+          ],
+          "type": "object"
+        },
+        "SignIn": {
+          "description": "One sign-in: one thing this daemon can be signed in to. Every member is\nalways sent, `null` when empty.",
+          "properties": {
+            "agents": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentsSignIn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What an agents row says of its agents' sign-in; `None` for the\nothers."
+            },
+            "checked_at": {
+              "description": "When the state was found: the newest check of the secrets the row is\nmade of, the end of its own check, or the end of a turn.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checking": {
+              "description": "A check of the row is running. It is a flag beside the state, not a\nstate: a row being checked keeps its last state, so a count of\nsigned-out rows does not flicker while a check runs.",
+              "type": "boolean"
+            },
+            "id": {
+              "description": "`agents:<program>` (`agents:claude_code`, `agents:agy`,\n`agents:codex`), `provider:<plugin id>` or `plugin:<plugin id>`.",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/SignInKind"
+            },
+            "message": {
+              "description": "The state's sentence, when it has one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "What a person reads: \"Claude Code\", \"Fake Vault\", \"GitHub\".",
+              "type": "string"
+            },
+            "plugin_id": {
+              "description": "The plugin of a provider or plugin row; `None` for the others.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agents row's program; `None` for the others."
+            },
+            "sign_in": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HowToSignIn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How a person signs in; `None` when nothing can be said."
+            },
+            "sign_out": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HowToSignOut"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How a person signs out; `None` when there is nothing to sign out (a\ntoken or key, a plugin without a declared sign-out)."
+            },
+            "state": {
+              "$ref": "#/$defs/SignInState"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "name",
+            "state",
+            "checking",
+            "checked_at"
+          ],
+          "type": "object"
+        },
+        "SignInChoice": {
+          "description": "Which account one agent program uses for this daemon's agents: one\nchoice per program per daemon.",
+          "oneOf": [
+            {
+              "const": "machine",
+              "description": "The program's own sign-in on the machine the daemon runs on.",
+              "type": "string"
+            },
+            {
+              "const": "own_folder",
+              "description": "The program's own sign-in folder of this daemon: Claude Code's\n`CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`.",
+              "type": "string"
+            },
+            {
+              "const": "secrets",
+              "description": "The program's sign-in variables in `[agent_env]`.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInHold": {
+          "description": "A program's hold: its sign-in is known to fail, so no turn, intent start\nor polish pass of that program runs until it is fixed.",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/SignInHoldReason"
+            },
+            "since": {
+              "description": "When the hold began.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason",
+            "since"
+          ],
+          "type": "object"
+        },
+        "SignInHoldReason": {
+          "description": "Why a program is held. The program hold's own reasons are `limit` and\n`failing`; the others are the sign-in's.",
+          "oneOf": [
+            {
+              "const": "refused",
+              "description": "A turn's sign-in was refused.",
+              "type": "string"
+            },
+            {
+              "const": "account_on_hold",
+              "description": "A turn found the account on hold.",
+              "type": "string"
+            },
+            {
+              "const": "organization",
+              "description": "A turn found that the organization does not allow the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "A check found the program signed out.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "A check or a turn found another credential than the assigned one.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The assigned sign-in's pointer was removed.",
+              "type": "string"
+            },
+            {
+              "const": "limit",
+              "description": "The program reached its usage limit.",
+              "type": "string"
+            },
+            {
+              "const": "failing",
+              "description": "The program's runs keep failing.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInKind": {
+          "description": "What a sign-in is of.",
+          "oneOf": [
+            {
+              "const": "agents",
+              "description": "One agent program in use: the daemon's default program, and every\nprogram an open agent or an unresolved intent uses.",
+              "type": "string"
+            },
+            {
+              "const": "provider",
+              "description": "An enabled plugin that fills the secrets role.",
+              "type": "string"
+            },
+            {
+              "const": "plugin",
+              "description": "An enabled plugin that is not a provider and declares `[sign_in]`, or\ndeclares a secret with hosts (a credential sent to its service).",
+              "type": "string"
+            },
+            {
+              "const": "app",
+              "description": "A sign-in the app holds (`app:<name>`); a daemon never sends one.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInState": {
+          "description": "Where a sign-in stands, as the last check or use found it. Kept in the\ndaemon's memory only.",
+          "oneOf": [
+            {
+              "const": "signed_in",
+              "description": "The last check or use found it working.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "The last check found it not signed in.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "It was there, and the service refused it.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "The agents run with another credential than the one assigned to them.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A check could not tell (\"Cannot tell\").",
+              "type": "string"
+            },
+            {
+              "const": "unchecked",
+              "description": "Nothing has looked since the daemon started.",
+              "type": "string"
+            }
+          ]
+        },
+        "TurnFound": {
+          "description": "What a turn showed of the sign-in. A reading that is absent is \"cannot\ntell\": a turn claims a sign-in was used only on a reading that is there.",
+          "oneOf": [
+            {
+              "const": "assigned",
+              "description": "Claude Code completed, not an error, and named the expected\ncredential source.",
+              "type": "string"
+            },
+            {
+              "const": "ran",
+              "description": "agy or Codex completed, not an error: it was signed in with\nsomething, and does not say with which credential.",
+              "type": "string"
+            },
+            {
+              "const": "other",
+              "description": "Claude Code named another credential source than the expected one.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The turn read a refusal of the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "not_sign_in",
+              "description": "Claude Code failed for another reason than the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "nothing",
+              "description": "The turn said nothing of the sign-in.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The body of `GET /v1/sign-ins`: every sign-in of this daemon, and its\nsettings. Reading it runs nothing.",
+      "properties": {
+        "interval_mins": {
+          "description": "How often the daemon checks its sign-ins, in minutes (one of\n[`INTERVAL_CHOICES`]); `None` for \"Only when asked\".",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sign_ins": {
+          "description": "The agents rows in program order (Claude Code, agy, Codex), then the\nproviders by name, then the plugins by name.",
+          "items": {
+            "$ref": "#/$defs/SignIn"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sign_ins"
+      ],
+      "title": "SignInsOverview",
       "type": "object"
     },
     "StartRunsRequest": {

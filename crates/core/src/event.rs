@@ -73,13 +73,17 @@ pub enum EventKind {
     ActionRunUpdated(ActionRun),
     /// Some program's status or git's changed: a client reads `GET /v1/programs`.
     ProgramsUpdated {},
+    /// The sign-ins overview changed: a state, a check starting or ending, a
+    /// sentence, a time or the settings. It carries nothing; a client reads
+    /// `GET /v1/sign-ins`.
+    SignInsUpdated {},
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 13] = [
+    pub const TYPES: [&'static str; 14] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -93,6 +97,7 @@ impl EventKind {
         "secrets_updated",
         "action_run_updated",
         "programs_updated",
+        "sign_ins_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -111,6 +116,7 @@ impl EventKind {
             EventKind::SecretsUpdated {} => "secrets_updated",
             EventKind::ActionRunUpdated(_) => "action_run_updated",
             EventKind::ProgramsUpdated {} => "programs_updated",
+            EventKind::SignInsUpdated {} => "sign_ins_updated",
         }
     }
 }
@@ -445,6 +451,10 @@ mod tests {
             (
                 EventKind::ProgramsUpdated {},
                 r#"{"type":"programs_updated","data":{}}"#.into(),
+            ),
+            (
+                EventKind::SignInsUpdated {},
+                r#"{"type":"sign_ins_updated","data":{}}"#.to_owned(),
             ),
         ]
     }
