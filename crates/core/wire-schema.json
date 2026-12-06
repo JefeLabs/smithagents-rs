@@ -214,6 +214,10 @@
       "path": "/v1/programs/check"
     },
     {
+      "method": "POST",
+      "path": "/v1/programs/{program}/try-again"
+    },
+    {
       "method": "GET",
       "path": "/v1/repos"
     },

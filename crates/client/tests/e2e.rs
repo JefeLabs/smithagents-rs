@@ -391,6 +391,43 @@ async fn the_programs_status_is_read_and_checked() {
     .await;
 }
 
+/// Try again on a daemon that holds nothing answers the status with no
+/// hold, for each of the three programs; the daemon's state is made by the
+/// client alone.
+#[tokio::test]
+async fn try_again_through_the_client() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let git_stand_in = shell_script(
+            &home.scratch().join("stand-in-git"),
+            "echo 'git version 2.47.1'",
+        );
+        let fake = FakeClaude::new(home.scratch());
+        let mut options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
+        options.args.extend(no_agy_or_codex(home.path()));
+        let client = ensure(&home, bin, &options).await;
+
+        let read = client.programs().await.unwrap();
+        for program in [
+            AgentProgram::ClaudeCode,
+            AgentProgram::Agy,
+            AgentProgram::Codex,
+        ] {
+            let answer = client.try_again(program).await.unwrap();
+            assert_eq!(answer, read, "{program:?}");
+        }
+        let claude = &client
+            .try_again(AgentProgram::ClaudeCode)
+            .await
+            .unwrap()
+            .programs[0];
+        assert_eq!(claude.program, AgentProgram::ClaudeCode);
+        assert!(claude.hold.is_none());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tool_using_turn_is_saved_in_the_order_it_happened() {
     let bin = daemon_bin();
