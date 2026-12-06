@@ -23,21 +23,23 @@ use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{offline_shells_at, scripted_remote};
 use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::persistence::{PersistenceWorker, QueuedFile};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
-    runtime_row_id, workspace_menu_id, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
+    runtime_row_id, workspace_menu_id, PageEvent, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
     DAEMON_QUESTION_TITLE_ID, DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, REMOVE_CONFIRM_ID,
     RUNTIME_NAME_INPUT_ID,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, RuntimeId, WorkspaceId, LIST_READ_ONLY_TEXT, MORE_RUNTIMES_UNREADABLE_TEXT,
-    WORKSPACES_FILE,
+    workspace_folder, Place, RuntimeId, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
+    MORE_RUNTIMES_UNREADABLE_TEXT, WORKSPACES_FILE,
 };
 use smithagents_app::AppPersistence;
+use smithagents_client::remote::Destination;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 /// Build box's runtime, the second of Studio.
@@ -250,6 +252,120 @@ fn an_add_whose_write_fails_is_taken_back_with_the_folder_it_made(cx: &mut TestA
         !studio_folder.exists(),
         "the folder this Add made is removed again"
     );
+}
+
+/// Says an Add of a runtime on `destination` to Studio, as the page does.
+fn emit_add(cx: &mut TestAppContext, root: &Entity<AppRoot>, destination: &str, name: &str) {
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    let place = Place::Ssh(SshRuntime::new(
+        Destination::parse(destination).unwrap_or_else(|e| panic!("a destination: {e:?}")),
+    ));
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::AddRuntime {
+            workspace: studio(),
+            name: Some(name.to_owned()),
+            place,
+        })
+    });
+}
+
+/// The names of Studio's runtimes in `root`'s list, in order.
+fn studio_runtime_names(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .get(&studio())
+            .map(|studio| {
+                studio
+                    .runtimes()
+                    .iter()
+                    .filter_map(|entry| entry.known())
+                    .map(|runtime| runtime.name.clone().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+#[gpui_kit::test]
+fn two_adds_in_a_row_both_complete_and_the_first_asks_to_install(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, root, worker) =
+        open_page(cx, &home, studio_list(laptop(), Value::Null), &scripted);
+
+    // The second Add comes before the first one's save is written.
+    emit_add(cx, &root, "dev@first.example", "first box");
+    emit_add(cx, &root, "dev@second.example", "second box");
+    assert!(!dialog_open(cx, window), "no question before a save");
+    settle(cx, window, &worker);
+
+    assert_eq!(
+        studio_runtime_names(cx, &root),
+        ["Laptop", "first box", "second box"]
+    );
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(2));
+    // Each save's completion ran, so each Add asked its question.
+    let mut asked = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        asked = window
+            .find_all(DAEMON_QUESTION_TITLE_ID)
+            .iter()
+            .map(|title| {
+                title
+                    .value()
+                    .or(title.label())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "Install the daemon on first box?",
+            "Install the daemon on second box?"
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_save_leaves_a_change_made_after_it_began(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (_window, root, worker) =
+        open_page(cx, &home, studio_list(laptop(), Value::Null), &scripted);
+
+    // The list's file cannot be written: a folder with a file in it stands
+    // in its place.
+    let blocked = home.join(WORKSPACES_FILE);
+    fs::remove_file(&blocked).unwrap_or_else(|e| panic!("cannot remove the list: {e}"));
+    fs::create_dir(&blocked).unwrap_or_else(|e| panic!("cannot make the folder: {e}"));
+    fs::write(blocked.join("kept"), "").unwrap_or_else(|e| panic!("cannot write: {e}"));
+
+    emit_add(cx, &root, "dev@spare.example", "spare");
+    // The write fails on the worker, and before the failure is taken up
+    // another change is made: Studio is renamed.
+    worker.drain();
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| {
+        cx.emit(PageEvent::Rename {
+            id: studio(),
+            name: "Renamed".to_owned(),
+        })
+    });
+    cx.run_until_parked();
+
+    let name = root.read_with(cx, |root, _| {
+        root.list().get(&studio()).map(|w| w.name.clone())
+    });
+    let runtimes = studio_runtime_names(cx, &root);
+    assert_eq!(name.as_deref(), Some("Renamed"), "the later change stays");
+    assert_eq!(runtimes, ["Laptop"], "the failed Add is taken back");
 }
 
 #[gpui_kit::test]

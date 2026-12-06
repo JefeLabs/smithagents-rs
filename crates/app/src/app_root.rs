@@ -272,8 +272,6 @@ pub struct AppRoot {
     /// The page's operation under way, and what the root keeps of the
     /// operations that ended.
     runs: runs::Runs,
-    /// Pending async confirmed save of `app-workspaces.json`, when `persistence` is active.
-    list_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -450,7 +448,6 @@ impl AppRoot {
                 .ok(),
             runner_shutdown: None,
             runs: runs::Runs::default(),
-            list_save_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1537,38 +1534,38 @@ impl AppRoot {
             }
         };
         let dir = self.store.home().to_path_buf();
+        let after = self.list.clone();
         let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
-        let task = cx.spawn_in(window, async move |root, cx| {
+        // Detached, not kept: each save's completion runs, also when another
+        // save began after it (dropping a task would cancel it).
+        cx.spawn_in(window, async move |root, cx| {
             let res = fut.await;
-            let _ = root.update(cx, |root, cx| {
-                root.list_save_task = None;
-                match res {
-                    Ok(()) => {
-                        if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
-                            root.open_workspace_changed(cx);
-                        }
-                        root.list_on_page(cx);
-                        if close_form_on_ok {
-                            root.page.update(cx, |page, cx| page.close_form(cx));
-                        }
+            let _ = root.update(cx, |root, cx| match res {
+                Ok(()) => {
+                    if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
+                        root.open_workspace_changed(cx);
                     }
-                    Err(e) => {
-                        tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
-                        root.list = before;
-                        root.list_on_page(cx);
-                        let text = save_failed_text(&e);
-                        root.page.update(cx, |page, cx| {
-                            if close_form_on_ok {
-                                page.form_failed(text, cx);
-                            } else {
-                                page.remove_failed(text, cx);
-                            }
-                        });
+                    root.list_on_page(cx);
+                    if close_form_on_ok {
+                        root.page.update(cx, |page, cx| page.close_form(cx));
                     }
                 }
+                Err(e) => {
+                    tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
+                    root.list.undo_change(&before, &after);
+                    root.list_on_page(cx);
+                    let text = save_failed_text(&e);
+                    root.page.update(cx, |page, cx| {
+                        if close_form_on_ok {
+                            page.form_failed(text, cx);
+                        } else {
+                            page.remove_failed(text, cx);
+                        }
+                    });
+                }
             });
-        });
-        self.list_save_task = Some(task);
+        })
+        .detach();
     }
 
     fn create_workspace_async(
@@ -1601,34 +1598,31 @@ impl AppRoot {
         };
         let dir = self.store.home().to_path_buf();
         let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
-        let task = cx.spawn_in(window, async move |root, cx| {
+        cx.spawn_in(window, async move |root, cx| {
             let res = fut.await;
-            let _ = root.update_in(cx, |root, window, cx| {
-                root.list_save_task = None;
-                match res {
-                    Ok(()) => {
-                        root.open_workspace(&id, window, cx);
-                        root.focus_before_page = None;
-                        root.hide_page(window, cx);
-                        if ask_ssh {
-                            root.ask_install(&id, window, cx);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %id,
-                            kind = ?e.kind(),
-                            "cannot save the list of Workspaces"
-                        );
-                        root.list.remove(&id);
-                        root.remove_folder_made(&id, made);
-                        root.page
-                            .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+            let _ = root.update_in(cx, |root, window, cx| match res {
+                Ok(()) => {
+                    root.open_workspace(&id, window, cx);
+                    root.focus_before_page = None;
+                    root.hide_page(window, cx);
+                    if ask_ssh {
+                        root.ask_install(&id, window, cx);
                     }
                 }
+                Err(e) => {
+                    tracing::warn!(
+                        workspace = %id,
+                        kind = ?e.kind(),
+                        "cannot save the list of Workspaces"
+                    );
+                    root.list.remove(&id);
+                    root.remove_folder_made(&id, made);
+                    root.page
+                        .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
+                }
             });
-        });
-        self.list_save_task = Some(task);
+        })
+        .detach();
     }
 
     fn rename_workspace_async(
@@ -1731,31 +1725,29 @@ impl AppRoot {
             }
         };
         let dir = self.store.home().to_path_buf();
+        let after = self.list.clone();
         let fut = worker.write_confirmed(dir, WORKSPACES_FILE.to_string(), bytes);
-        let task = cx.spawn_in(window, async move |root, cx| {
+        cx.spawn_in(window, async move |root, cx| {
             let res = fut.await;
-            let _ = root.update_in(cx, |root, window, cx| {
-                root.list_save_task = None;
-                match res {
-                    Ok(()) => {
-                        if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
-                            root.open_workspace_changed(cx);
-                        }
-                        root.list_on_page(cx);
-                        root.runtime_added(&workspace, &id, ssh, window, cx);
+            let _ = root.update_in(cx, |root, window, cx| match res {
+                Ok(()) => {
+                    if root.list.workspace(&root.open_id) != before.workspace(&root.open_id) {
+                        root.open_workspace_changed(cx);
                     }
-                    Err(e) => {
-                        tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
-                        root.list = before;
-                        root.list_on_page(cx);
-                        root.remove_folder_made(&workspace, made);
-                        root.page
-                            .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
-                    }
+                    root.list_on_page(cx);
+                    root.runtime_added(&workspace, &id, ssh, window, cx);
+                }
+                Err(e) => {
+                    tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
+                    root.list.undo_change(&before, &after);
+                    root.list_on_page(cx);
+                    root.remove_folder_made(&workspace, made);
+                    root.page
+                        .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
                 }
             });
-        });
-        self.list_save_task = Some(task);
+        })
+        .detach();
     }
 
     fn on_show_workspaces(
