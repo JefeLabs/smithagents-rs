@@ -469,6 +469,9 @@ fn git_unchecked() -> GitStatus {
 }
 
 /// `git is not installed on this runtime: ...`: git's missing sentence.
+/// The longest the hold timer sleeps before it looks at the calendar again.
+const MAX_TIMER_SLEEP: Duration = Duration::from_secs(60);
+
 const GIT_MISSING: &str = "git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.";
 
 impl ProgramService {
@@ -1286,9 +1289,11 @@ impl ProgramService {
             .min()
     }
 
-    /// The timer: sleeps to the earliest end of a hold, then calls
-    /// [`Self::expire_due`]; a change of a hold wakes it to look again. Ends
-    /// with `cancel`.
+    /// The timer: sleeps toward the earliest end of a hold, then calls
+    /// [`Self::expire_due`]; a change of a hold wakes it to look again. It
+    /// never sleeps more than [`MAX_TIMER_SLEEP`] at a time: the sleep runs on
+    /// a monotonic clock that stops while the computer sleeps, so a longer
+    /// one would keep a hold past its time. Ends with `cancel`.
     async fn run_timer(self, cancel: CancellationToken) {
         loop {
             let changed = self.holds.wake.notified();
@@ -1299,6 +1304,7 @@ impl ProgramService {
                 },
                 Some(at) => {
                     let wait = (at - self.clock.now()).to_std().unwrap_or(Duration::ZERO);
+                    let wait = wait.min(MAX_TIMER_SLEEP);
                     tokio::select! {
                         () = cancel.cancelled() => return,
                         () = changed => {}

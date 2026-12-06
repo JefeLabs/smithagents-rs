@@ -664,6 +664,32 @@ async fn expire_due_publishes_once_and_the_timer_does_it_by_itself() {
     );
 }
 
+/// A computer that sleeps stops tokio's clock but not the calendar: the hold
+/// ends within a minute of its time, not after the whole wait it began with.
+#[tokio::test]
+async fn a_timed_holds_timer_wakes_within_a_minute_of_a_computer_waking() {
+    let clock = fixed_clock(base());
+    let mut fx = memory_fixture(clock.clone()).await;
+    tokio::time::pause();
+    let _frozen = freeze();
+
+    let until = Some(base() + TimeDelta::hours(3));
+    let held = fx.service.set_hold(CODEX, HoldReason::Failing, until, None);
+    held.await.unwrap();
+    assert_eq!(fx.updates(), 1);
+
+    // Let the timer read the hold and park, then move the calendar past
+    // `until`; tokio's own clock does not move.
+    assert_eq!(settle(&mut fx, 20).await, 0, "the timer parks");
+    clock.advance(TimeDelta::hours(4));
+    assert_eq!(settle(&mut fx, 20).await, 0, "nothing woke the timer yet");
+    assert!(!fx.hold_of(CODEX).await.unwrap().probing);
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(settle(&mut fx, 2000).await, 1, "the timer made it probing");
+    assert!(fx.hold_of(CODEX).await.unwrap().probing);
+}
+
 // ---------------------------------------------------------------------------
 // The log
 
