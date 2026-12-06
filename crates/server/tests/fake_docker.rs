@@ -729,6 +729,85 @@ fn rm_f_stops_a_running_container_and_its_run_ends_137() {
     assert!(text(&again.stderr).contains("Error: No such container: sa-1"));
 }
 
+/// Both forms of `volume rm w` are refused (exit 1, "volume is in use") and
+/// leave the volume.
+fn assert_volume_w_is_refused(fake: &FakeDocker) {
+    let forms: [&[&str]; 2] = [&["volume", "rm", "w"], &["volume", "rm", "-f", "w"]];
+    for args in forms {
+        let out = docker(fake, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&out.stderr).contains("volume is in use"),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(fake.dir().join("volumes/w").is_dir(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_volume_a_running_container_mounts_is_not_removed() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let mut reaper = Reaper::default();
+    start_named(&mut reaper, &fake, "sa-1", &["sleep", "30"]);
+    assert_volume_w_is_refused(&fake);
+    assert!(docker(&fake, &["volume", "rm", "-f", "other"])
+        .status
+        .success());
+    assert!(docker(&fake, &["rm", "-f", "sa-1"]).status.success());
+    reaper.disarm();
+}
+
+#[test]
+fn a_volume_a_stopped_container_mounts_is_not_removed() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let out = docker(
+        &fake,
+        &[
+            "run",
+            "-i",
+            "--name",
+            "sa-1",
+            "-v",
+            "w:/work",
+            "smithagents-agent:1",
+            "true",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fake.dir().join("containers/sa-1").is_dir(), "stopped, kept");
+    assert!(!fake.dir().join("containers/sa-1/pid").exists());
+    assert_volume_w_is_refused(&fake);
+}
+
+#[test]
+fn a_volume_is_removed_once_its_container_is() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    let out = docker(
+        &fake,
+        &[
+            "run",
+            "-i",
+            "--name",
+            "sa-1",
+            "-v",
+            "w:/work",
+            "smithagents-agent:1",
+            "true",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_volume_w_is_refused(&fake);
+    assert!(docker(&fake, &["rm", "-f", "sa-1"]).status.success());
+    let removed = docker(&fake, &["volume", "rm", "w"]);
+    assert_eq!(text(&removed.stdout), "w\n");
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert!(!fake.dir().join("volumes/w").exists());
+}
+
 #[test]
 fn rm_ends_a_named_container_s_children() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));

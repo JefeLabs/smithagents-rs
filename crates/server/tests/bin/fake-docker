@@ -27,9 +27,12 @@
 #   remotes    `URL LOCAL` a line: a clone and a push of URL inside a `run`
 #              reach the bare repository LOCAL through the file system
 #   volumes/   NAME/ a volume's folder, NAME.labels its labels, one K=V a line
-#   containers/ NAME/ a named container: labels (written first), pid (the
-#              leader of its process group, written whole, last) and nothing
-#              more; `rm -f NAME` kills that whole group and removes the folder
+#   containers/ NAME/ a named container: labels (written first), volumes (the
+#              volumes it mounts, one name a line), pid (the leader of its
+#              process group, written whole, last) and nothing more; `rm -f
+#              NAME` kills that whole group and removes the folder. While a
+#              folder is there, running or stopped, `volume rm` (also with -f)
+#              refuses a volume it mounts: exit 1, "volume is in use"
 #   root/      the working folder of a `run` with no -w
 #   bin/       first on the PATH of what a `run` runs. The fake puts a stub
 #              there for each program of the machine that must never run in
@@ -139,6 +142,20 @@ list_containers() {
   done | sort
 }
 
+# Succeeds, with `user` set to the container's name, when a container the fake
+# still lists (its folder is there, running or stopped) mounts volume $1: the
+# real engine refuses to remove such a volume, with or without -f.
+mounted_by() {
+  for d in "$dir"/containers/*/; do
+    [ -d "$d" ] || continue
+    if grep -Fxq -- "$1" "${d}volumes" 2>/dev/null; then
+      user=${d%/}; user=${user##*/}
+      return 0
+    fi
+  done
+  return 1
+}
+
 volume_command() {
   [ $# -ge 2 ] || fail 125 "unknown volume command"
   sub=$2; shift 2
@@ -174,6 +191,11 @@ volume_command() {
       status=0
       for n in "$@"; do
         if valid_name "$n" && [ -d "$dir/volumes/$n" ]; then
+          if mounted_by "$n"; then
+            echo "Error response from daemon: remove $n: volume is in use - [$user]" >&2
+            status=1
+            continue
+          fi
           rm -rf "$dir/volumes/$n" "$dir/volumes/$n.labels"
           echo "$n"
         elif [ $force = 0 ]; then
@@ -380,6 +402,12 @@ EOF
   mkdir -p "$dir/containers" && mkdir "$cdir" || fail 125 "no folder for the container"
   # The labels first, then the pid: a test lists by label as soon as pid is there.
   : > "$cdir/labels"
+  # The volumes it mounts, one name a line: `volume rm` refuses these.
+  while IFS= read -r m; do
+    case $m in +*) m=${m#+}; printf '%s\n' "${m%%:*}" >> "$cdir/volumes" ;; esac
+  done <<EOF
+$maps
+EOF
   while IFS= read -r l; do
     case $l in +*) printf '%s\n' "${l#+}" >> "$cdir/labels" ;; esac
   done <<EOF
