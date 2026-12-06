@@ -664,6 +664,41 @@ fn run_clones_and_pushes_the_mapped_remote_through_the_file_system() {
     git(&bare, &["rev-parse", "--verify", "agent/x"]);
 }
 
+#[test]
+fn a_fetch_of_a_url_not_in_remotes_fails_at_once_before_any_lookup() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let fake = with_image(tmp.path());
+    fake.set(
+        "remotes",
+        "https://example.test/octo/alpha.git /nonexistent/alpha.git\n",
+    );
+    // An `example.invalid` name never resolves; git refuses the protocol
+    // before it makes a DNS query, so the refusal names the protocol.
+    for url in [
+        "https://example.invalid/octo/beta.git",
+        "ssh://git@example.invalid/octo/beta.git",
+    ] {
+        let out = docker(
+            &fake,
+            &[
+                "run",
+                "--rm",
+                "-i",
+                "--pull",
+                "never",
+                "smithagents-agent:1",
+                "git",
+                "ls-remote",
+                url,
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "{url}");
+        let err = text(&out.stderr);
+        assert!(err.contains("not allowed"), "{url}: {err}");
+        assert!(!err.contains("resolve"), "{url}: {err}");
+    }
+}
+
 /// Starts `docker run --name NAME` of `command` in a work volume `w`, in a
 /// process group of its own (so a kill of that group is the end of the
 /// `docker` command alone), and waits until the container's `pid` is there.

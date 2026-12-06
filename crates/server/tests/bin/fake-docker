@@ -25,7 +25,9 @@
 #   build      a number other than 0: `build` fails with it and adds no image
 #   build.dockerfile  what the last `build` read on its standard input
 #   remotes    `URL LOCAL` a line: a clone and a push of URL inside a `run`
-#              reach the bare repository LOCAL through the file system
+#              reach the bare repository LOCAL through the file system. A
+#              `run` has GIT_ALLOW_PROTOCOL=file, so a URL not listed here
+#              fails at once and reaches no network
 #   volumes/   NAME/ a volume's folder, NAME.labels its labels, one K=V a line
 #   containers/ NAME/ a named container: labels (written first), volumes (the
 #              volumes it mounts, one name a line), pid (the leader of its
@@ -33,6 +35,8 @@
 #              NAME` kills that whole group and removes the folder. While a
 #              folder is there, running or stopped, `volume rm` (also with -f)
 #              refuses a volume it mounts: exit 1, "volume is in use"
+#   `ps -aq` prints container NAMES; the real engine prints container ids. Hand
+#   its lines only to `rm -f`, which takes either.
 #   root/      the working folder of a `run` with no -w
 #   bin/       first on the PATH of what a `run` runs. The fake puts a stub
 #              there for each program of the machine that must never run in
@@ -376,7 +380,9 @@ run_command() {
 
   write_stubs
   # The first prepended is the last of its name, so it wins in `env`.
-  set -- "PATH=$dir/bin:$PATH" "GIT_CONFIG_NOSYSTEM=1" "$@"
+  # GIT_ALLOW_PROTOCOL=file: a URL that `remotes` rewrites and a local path are
+  # `file`; any other URL fails at once, before git looks anything up.
+  set -- "PATH=$dir/bin:$PATH" "GIT_CONFIG_NOSYSTEM=1" "GIT_ALLOW_PROTOCOL=file" "$@"
   i=0
   if [ -f "$dir/remotes" ]; then
     while read -r url bare; do
