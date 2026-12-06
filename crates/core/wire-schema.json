@@ -16292,7 +16292,7 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "The body of `PUT /v1/sign-ins/agents/{program}`: which account the\nprogram's agents use. Every member is present; `label` and `assigned_on`\nare `null` for \"none\" and \"keep\". `assigned_on` is text, so that a bad date\nis `invalid_date`, not `bad_request`. Its `Debug` writes `..` for the\nlabel, which is never logged.",
+      "description": "The body of `PUT /v1/sign-ins/agents/{program}`: which account the\nprogram's agents use. Every member is present; `label` and `assigned_on`\nare `null` for \"none\" and \"keep\". `assigned_on` is text, so that a bad date\nis `invalid_date`, not `bad_request`.",
       "properties": {
         "assigned_on": {
           "type": [
@@ -16358,7 +16358,7 @@
     "SignInsOverview": {
       "$defs": {
         "Account": {
-          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`. Its\n`Debug` writes `..`, so a type holding it prints `account: Some(..)`.",
+          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`.",
           "properties": {
             "email": {
               "type": [
@@ -16391,7 +16391,7 @@
           "type": "string"
         },
         "AgentsSignIn": {
-          "description": "What an agents row says of its agents' sign-in: the assignment, what the\nlast check read and what the last turn showed. Its `Debug` writes `..` for\nthe label, the folder and the account, which are never logged.",
+          "description": "What an agents row says of its agents' sign-in: the assignment, what the\nlast check read and what the last turn showed.",
           "properties": {
             "account": {
               "anyOf": [

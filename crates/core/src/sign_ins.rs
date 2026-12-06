@@ -204,8 +204,10 @@ pub struct HowToSignOut {
 }
 
 /// What an agents row says of its agents' sign-in: the assignment, what the
-/// last check read and what the last turn showed. Its `Debug` writes `..` for
-/// the label, the folder and the account, which are never logged.
+/// last check read and what the last turn showed.
+//
+// `Debug` is written by hand: the label and the folder print as `Some(..)` or
+// `None`, and the account prints as `..`; none of them is ever logged.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentsSignIn {
@@ -288,8 +290,9 @@ pub enum SignInChoice {
 /// `subscriptionType`) at most 64, none with a control character.
 ///
 /// Held in the daemon's memory only: never stored, never logged, never in an
-/// event or an error; sent only in the answer of `GET /v1/sign-ins`. Its
-/// `Debug` writes `..`, so a type holding it prints `account: Some(..)`.
+/// event or an error; sent only in the answer of `GET /v1/sign-ins`.
+//
+// Its `Debug` writes `..`, so a type holding it prints `account: Some(..)`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Account {
@@ -429,8 +432,10 @@ impl From<HoldReason> for SignInHoldReason {
 /// The body of `PUT /v1/sign-ins/agents/{program}`: which account the
 /// program's agents use. Every member is present; `label` and `assigned_on`
 /// are `null` for "none" and "keep". `assigned_on` is text, so that a bad date
-/// is `invalid_date`, not `bad_request`. Its `Debug` writes `..` for the
-/// label, which is never logged.
+/// is `invalid_date`, not `bad_request`.
+//
+// `Debug` is written by hand: the label prints as `Some(..)` or `None`, never
+// its text, which is never logged.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

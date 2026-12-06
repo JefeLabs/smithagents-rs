@@ -311,6 +311,16 @@ mod tests {
                 serde_json::to_value(sign_in).unwrap(),
                 serde_json::json!(word)
             );
+            // And back: each word reads as its own variant, not as
+            // `Unrecognised` by way of `#[serde(other)]`.
+            assert_eq!(
+                serde_json::from_value::<HoldReason>(serde_json::json!(word)).unwrap(),
+                program
+            );
+            assert_eq!(
+                serde_json::from_value::<S>(serde_json::json!(word)).unwrap(),
+                sign_in
+            );
             assert_eq!(program.word(), word);
             assert_eq!(HoldReason::from(sign_in), program);
             assert_eq!(S::from(program), sign_in);
