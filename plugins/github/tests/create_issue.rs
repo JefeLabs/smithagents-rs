@@ -106,7 +106,10 @@ fn an_issue_is_one_post_of_its_inputs_and_reads_nothing() {
         plan.summary,
         "Open an issue in octo/alpha: Parser crashes on an empty file"
     );
-    assert_eq!(plan.details, [OPENED_AS, "Labelled bug, parser."]);
+    assert_eq!(
+        plan.details,
+        [OPENED_AS, "Labelled (2): \"bug\", \"parser\"."]
+    );
     assert_eq!(plan.source_version, None);
     assert_eq!(plan.requests.len(), 1);
     let r = &plan.requests[0];
@@ -130,10 +133,23 @@ fn an_issue_is_one_post_of_its_inputs_and_reads_nothing() {
 #[test]
 fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
     let plan = planned(with("labels", json!(["parser", "bug"])));
-    assert_eq!(plan.details, [OPENED_AS, "Labelled parser, bug."]);
+    assert_eq!(
+        plan.details,
+        [OPENED_AS, "Labelled (2): \"parser\", \"bug\"."]
+    );
     assert_eq!(
         body_of(&plan.requests[0])["labels"],
         json!(["parser", "bug"])
+    );
+    // A label holding ", " or a control character cannot pass for two, or hide.
+    let plan = planned(with("labels", json!(["a, b", "c\nd"])));
+    assert_eq!(
+        plan.details,
+        [OPENED_AS, "Labelled (2): \"a, b\", \"c\\nd\"."]
+    );
+    assert_eq!(
+        body_of(&plan.requests[0])["labels"],
+        json!(["a, b", "c\nd"])
     );
     // No labels: no member, and the one detail.
     for inputs in [with("labels", json!([])), without("labels")] {
@@ -151,7 +167,10 @@ fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
 #[test]
 fn a_label_that_is_not_a_string_is_skipped() {
     let plan = planned(with("labels", json!(["bug", 7, null, "parser"])));
-    assert_eq!(plan.details, [OPENED_AS, "Labelled bug, parser."]);
+    assert_eq!(
+        plan.details,
+        [OPENED_AS, "Labelled (2): \"bug\", \"parser\"."]
+    );
     assert_eq!(
         body_of(&plan.requests[0])["labels"],
         json!(["bug", "parser"])
@@ -235,16 +254,17 @@ fn fifty_long_labels_are_cut_in_their_detail_and_sent_whole() {
         .map(|i| format!("{i:02}-{}", "l".repeat(125)))
         .collect();
     let plan = planned(with("labels", json!(labels)));
-    // The whole detail is cut to 512 characters: "Labelled " is 9, each label 128 and
-    // each ", " 2, so three labels whole (9 + 3 × 130 = 399) and 113 of the fourth.
+    // The whole detail is cut to 512 characters: "Labelled (50): " is 15, each quoted
+    // label 130 and each ", " 2, so three labels whole (15 + 3 × 132 = 411) and, of the
+    // fourth, its opening quote and 100 characters.
     assert_eq!(
         plan.details[1],
         format!(
-            "Labelled {}, {}, {}, {}",
+            "Labelled (50): {:?}, {:?}, {:?}, \"{}",
             labels[0],
             labels[1],
             labels[2],
-            &labels[3][..113]
+            &labels[3][..100]
         )
     );
     assert_eq!(plan.details[1].chars().count(), 512);

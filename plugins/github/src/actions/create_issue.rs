@@ -41,7 +41,14 @@ pub(super) fn plan(req: &ActionRequest) -> Result<ActionPlan, PluginError> {
     let mut details = vec![OPENED_AS.to_owned()];
     if !labels.is_empty() {
         members.insert("labels".into(), labels.clone().into());
-        details.push(truncate_title(&format!("Labelled {}.", labels.join(", "))));
+        // The count first and each label quoted, so a cut or a label holding ", "
+        // or a control character cannot hide or add a label.
+        let quoted: Vec<String> = labels.iter().map(|l| format!("{l:?}")).collect();
+        details.push(truncate_title(&format!(
+            "Labelled ({}): {}.",
+            labels.len(),
+            quoted.join(", ")
+        )));
     }
     let url = format!("{}repos/{owner}/{name}/issues", http::API_PREFIX);
     Ok(ActionPlan::new(
