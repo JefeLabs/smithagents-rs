@@ -75,7 +75,9 @@ impl MonitorError {
             MonitorError::NotEditable => NOT_EDITABLE.to_owned(),
             MonitorError::TooMany => format!("this daemon already has {MAX_MONITORS} monitors"),
             MonitorError::InvalidMute => "a mute ends at a time in the future".to_owned(),
-            MonitorError::Store(e) => e.to_string(),
+            // The store's own text can hold a row's text: it stays on
+            // `source()`.
+            MonitorError::Store(_) => "internal error".to_owned(),
         }
     }
 }

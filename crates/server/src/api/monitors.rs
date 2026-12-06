@@ -11,8 +11,9 @@ use crate::store::AlertsQuery;
 // ------------------------------------------------- monitors, alerts, records
 //
 // Every call that changes a monitor or an alert runs detached: a client that
-// gives up must not end a create or a mute midway. These handlers log
-// nothing; the service's lines name a monitor's id and kind. No refusal
+// gives up must not end a create or a mute midway. These handlers log only
+// fixed lines (a store failure); the service's lines name a monitor's id and
+// kind. No refusal
 // quotes a value, an id or a body the client sent: a body that is not a
 // monitor is answered with one fixed sentence, never the parser's.
 
@@ -110,8 +111,12 @@ fn monitor_body(body: &Bytes) -> Result<NewMonitor, ApiError> {
     })
 }
 
-/// The end of a mute: none is for ever.
+/// The end of a mute: none is for ever. An empty body reads as `{}`; a body
+/// that is there and is not a mute is refused.
 fn mute_body(body: &Bytes) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
     let Mute { until } = read_body(body, || {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_mute", NOT_A_MUTE)
     })?;
@@ -447,5 +452,22 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_records_limit_is_held_to_1_to_200_and_is_50_by_default() {
+        let limit = |query: &str| {
+            let uri: Uri = format!("/v1/records?shape=ticket{query}")
+                .parse()
+                .unwrap_or_else(|e| panic!("a test uri did not parse: {e}"));
+            records_params(&uri)
+                .unwrap_or_else(|_| panic!("a test query was refused"))
+                .limit
+        };
+        assert_eq!(limit("&limit=9999"), 200);
+        assert_eq!(limit("&limit=99999999999999"), 200);
+        assert_eq!(limit("&limit=0"), 1);
+        assert_eq!(limit("&limit=7"), 7);
+        assert_eq!(limit(""), 50);
     }
 }

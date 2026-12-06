@@ -23,7 +23,7 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
-use smithagents_server::monitors::MonitorService;
+use smithagents_server::monitors::{MonitorError, MonitorService};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
@@ -31,14 +31,14 @@ use smithagents_server::plugins::{
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
-use smithagents_server::store::{Store, StoredMonitor};
+use smithagents_server::store::{Store, StoreError, StoredMonitor};
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-123";
-/// The most a plugin's first sync is given: an upper bound for a busy machine.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// The most turns of the runtime a plugin's first sync is given.
+const TURNS: u32 = 2_000_000;
 /// Put in the part of a request a refusal might quote; no answer holds it.
 const MARKER: &str = "zq7marker";
 
@@ -138,28 +138,38 @@ fn loaded(id: &str, rest: &str, tickets: Tickets) -> LoadedPlugin {
     }
 }
 
+/// Keeps the paused clock still while held: SQLite answers from its own
+/// thread, and a paused clock with nothing else to run would jump to the
+/// next timer.
+struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+fn freeze() -> Frozen {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = rx.recv();
+    });
+    Frozen { _release: tx }
+}
+
 struct Fx {
     _tmp: TempDir,
+    _frozen: Frozen,
+    /// The monitor service's wall clock, which a test sets.
+    clock: Arc<std::sync::Mutex<DateTime<Utc>>>,
     state: AppState,
 }
 
-/// A daemon's state whose manager runs three ticket plugins, all synced
-/// before this answers; `monitors` says whether the service is built.
-async fn fixture(monitors: bool) -> Fx {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
-    let store = Store::open_in_memory()
-        .await
-        .unwrap_or_else(|e| panic!("the store did not open: {e}"));
-    let bus = EventBus::new(256);
-    let deltas = DeltaHub::new();
-    let tasks = TaskScope::new();
-    let paths = Paths {
-        home: tmp.path().join("home"),
-    };
-    paths
-        .ensure_dirs()
-        .unwrap_or_else(|e| panic!("no home: {e}"));
-    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+/// The agent and intent services over a scripted harness.
+fn agent_services(
+    store: &Store,
+    bus: &EventBus,
+    deltas: &DeltaHub,
+    tasks: &TaskScope,
+    paths: &Paths,
+    repo_coord: &RepoCoordinator,
+) -> (AgentService, IntentService) {
     let harness = FakeHarness::scripted(vec![]);
     let service = AgentService::new(AgentServiceConfig {
         store: store.clone(),
@@ -183,6 +193,33 @@ async fn fixture(monitors: bool) -> Fx {
         kicker: None,
         tasks: tasks.clone(),
     });
+    (service, intents)
+}
+
+/// A daemon's state whose manager runs three ticket plugins, all synced
+/// before this answers; `monitors` says whether the service is built. The
+/// runtime's clock is paused for the whole test.
+async fn fixture(monitors: bool) -> Fx {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    // Opened before pausing: the pool's connect has a timer of its own.
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("the store did not open: {e}"));
+    tokio::time::pause();
+    let frozen = freeze();
+    let clock = Arc::new(std::sync::Mutex::new(time("2026-12-05T08:00:00Z")));
+    let clock_now = Arc::clone(&clock);
+    let bus = EventBus::new(256);
+    let deltas = DeltaHub::new();
+    let tasks = TaskScope::new();
+    let paths = Paths {
+        home: tmp.path().join("home"),
+    };
+    paths
+        .ensure_dirs()
+        .unwrap_or_else(|e| panic!("no home: {e}"));
+    let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    let (service, intents) = agent_services(&store, &bus, &deltas, &tasks, &paths, &repo_coord);
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
@@ -213,7 +250,11 @@ async fn fixture(monitors: bool) -> Fx {
             store.clone(),
             bus.clone(),
             Arc::new(plugins.clone()),
-            Arc::new(Utc::now),
+            Arc::new(move || {
+                *clock_now
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }),
         )
     });
     let state = AppState {
@@ -234,7 +275,13 @@ async fn fixture(monitors: bool) -> Fx {
         ws_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started_at: std::time::Instant::now(),
     };
-    synced(Fx { _tmp: tmp, state }).await
+    synced(Fx {
+        _tmp: tmp,
+        _frozen: frozen,
+        clock,
+        state,
+    })
+    .await
 }
 
 /// Three plugins: `tracker` (two tickets and the monitor it ships), `other`
@@ -277,9 +324,9 @@ async fn synced(fx: Fx) -> Fx {
         let (status, body) = fx.post(&format!("/v1/plugins/{id}/enable")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    // A sync that changes nothing publishes no event: read the statuses.
-    let deadline = std::time::Instant::now() + PATIENCE;
-    loop {
+    // A sync that changes nothing publishes no event: read the statuses,
+    // letting the runtime run between reads (the clock stays paused).
+    for _ in 0..TURNS {
         let (_, plugins) = fx.get("/v1/plugins").await;
         let all_synced = plugins.as_array().is_some_and(|all| {
             all.len() == 3
@@ -290,12 +337,9 @@ async fn synced(fx: Fx) -> Fx {
         if all_synced {
             return fx;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the plugins did not sync in time"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
+    panic!("the plugins did not sync");
 }
 
 impl Fx {
@@ -373,8 +417,13 @@ fn open_tickets() -> Value {
     })
 }
 
-fn in_an_hour() -> String {
-    (Utc::now() + chrono::TimeDelta::hours(1)).to_rfc3339()
+/// An hour after the service's clock.
+fn in_an_hour(fx: &Fx) -> String {
+    let now = *fx
+        .clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (now + chrono::TimeDelta::hours(1)).to_rfc3339()
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
@@ -439,7 +488,7 @@ async fn a_persons_monitor_is_made_read_changed_muted_and_deleted_through_the_ro
     assert_eq!(updated["id"], id.as_str());
 
     // A mute until a time, then off, then for ever.
-    let until = in_an_hour();
+    let until = in_an_hour(&fx);
     let (status, muted) = fx
         .send(
             Method::POST,
@@ -1037,7 +1086,9 @@ async fn the_catalog_carries_the_monitors_and_a_daemon_without_the_service_answe
         .unwrap_or_default();
     assert_eq!(ids, ["tracker:waiting", id_of(&made).as_str()]);
 
-    let bare = fixture(false).await;
+    // The same daemon without the service (the clock can be paused once).
+    let mut bare = fx;
+    bare.state.monitors = None;
     let (status, catalog) = bare.get("/v1/catalog").await;
     assert_eq!(status, StatusCode::OK, "{catalog}");
     assert_eq!(catalog["monitors"], json!([]));
@@ -1115,4 +1166,69 @@ async fn a_store_that_fails_answers_a_fixed_sentence_never_the_stores_own() {
         assert_eq!(body["error"], "internal", "{what}");
         assert_eq!(body["message"], "internal error", "{what}");
     }
+}
+
+#[tokio::test]
+async fn a_write_while_the_store_fails_answers_the_fixed_sentence_too() {
+    let fx = fixture(true).await;
+    fx.state.store.close().await;
+    let calls = [
+        (Method::POST, "/v1/monitors", Some(open_tickets())),
+        (Method::PUT, "/v1/monitors/anything", Some(open_tickets())),
+        (Method::DELETE, "/v1/monitors/anything", None),
+        (Method::POST, "/v1/monitors/tracker:waiting/enable", None),
+        (Method::POST, "/v1/monitors/tracker:waiting/disable", None),
+        (
+            Method::POST,
+            "/v1/monitors/tracker:waiting/mute",
+            Some(json!({})),
+        ),
+        (Method::POST, "/v1/monitors/tracker:waiting/unmute", None),
+    ];
+    for (method, path, body) in calls {
+        let what = format!("{method} {path}");
+        let (status, body) = fx.call(method, path, body.map(|b| b.to_string())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{what}: {body}");
+        assert_eq!(body["error"], "internal", "{what}");
+        assert_eq!(body["message"], "internal error", "{what}");
+    }
+}
+
+#[test]
+fn a_monitor_error_never_carries_the_stores_text_but_keeps_it_as_its_source() {
+    let e = MonitorError::Store(StoreError::Corrupt(MARKER.to_owned()));
+    assert_eq!(e.message(), "internal error");
+    assert_eq!(e.to_string(), "internal error");
+    assert!(!format!("{e:?}{e}").is_empty());
+    assert!(std::error::Error::source(&e).is_some());
+}
+
+#[tokio::test]
+async fn a_mute_with_no_body_is_for_ever_and_a_body_that_is_not_json_is_refused() {
+    let fx = fixture(true).await;
+    let made = fx.make(open_tickets()).await;
+    let id = id_of(&made);
+
+    // An empty body reads as `{}`.
+    let (status, muted) = fx.post(&format!("/v1/monitors/{id}/mute")).await;
+    assert_eq!(status, StatusCode::OK, "{muted}");
+    assert_eq!(muted["muted"], true);
+    assert!(muted["muted_until"].is_null(), "{muted}");
+    fx.post(&format!("/v1/monitors/{id}/unmute")).await;
+    let (_, alerts) = fx.get("/v1/alerts").await;
+    let alert = id_of(&alerts[0]);
+    let (status, muted) = fx.post(&format!("/v1/alerts/{alert}/mute")).await;
+    assert_eq!(status, StatusCode::OK, "{muted}");
+    assert_eq!(muted["muted"], true);
+
+    // A body that is there and is not JSON is still refused.
+    let (status, refused) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/monitors/{id}/mute"),
+            Some(MARKER.to_owned()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["message"], "the body is not JSON");
 }
