@@ -26,7 +26,9 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::daemon::{no_mise_installed, no_program_looked_up, stop_a_starting_daemon, stop_daemon};
-use crate::{claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, shell_script};
+use crate::{
+    claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, shell_script, stand_in_text, warm,
+};
 
 /// HTTPS on 127.0.0.1 at `port` (0: the system picks it).
 pub fn https_on(port: u16) -> Option<HttpsListen> {
@@ -310,9 +312,9 @@ impl FakeRemote {
     }
 
     /// `remote-bin/<name>`, a script of `body`, run once as it is written
-    /// (see [`stand_in_script`]): it replaces a stand-in of that name.
+    /// (see [`shell_script`]): it replaces a stand-in of that name.
     pub fn stand_in_tool(&self, name: &str, body: &str) {
-        stand_in_script(&self.remote_bin().join(name), body);
+        shell_script(&self.remote_bin().join(name), body);
     }
 
     /// From now on, the fake remote's login shell gives its commands `PATH`
@@ -558,38 +560,6 @@ fn shared_stand_ins() -> &'static Path {
         }
         folder
     })
-}
-
-/// A stand-in's whole text: `body` after a first line that ends it at once
-/// when `STAND_IN_WARM_UP` is set ([`warm`]).
-fn stand_in_text(body: &str) -> String {
-    format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
-}
-
-/// Writes an executable stand-in at `path` ([`stand_in_text`]) and runs it
-/// once ([`warm`]).
-fn stand_in_script(path: &Path, body: &str) {
-    std::fs::write(path, stand_in_text(body)).unwrap();
-    crate::chmod(path, 0o755);
-    warm(path);
-}
-
-/// Runs the stand-in at `path` once, with `STAND_IN_WARM_UP` set and the
-/// environment cleared otherwise, so it ends at its first line. macOS looks
-/// at a program the first time it runs, which took seconds while tests ran
-/// (as `scripts.rs`'s `warm` says), and a tool's stand-in has 5 s to
-/// answer: its second run takes milliseconds. Nothing the fake remote runs
-/// has that variable, since `fake-ssh` clears its environment.
-fn warm(path: &Path) {
-    let warmed = std::process::Command::new(path)
-        .env_clear()
-        .env("STAND_IN_WARM_UP", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(warmed.success(), "{}: {warmed:?}", path.display());
 }
 
 /// The wrapper of the built daemon: it exports fake-claude's fixture, the

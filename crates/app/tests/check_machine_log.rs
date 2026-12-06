@@ -13,9 +13,7 @@
 
 mod common;
 
-use common::page::{
-    choose_in_menu, click, drawn, fill, open_runtime_menu, open_with, press, until,
-};
+use common::page::{choose_in_menu, click, drawn, fill, open_menu_of, open_with, press, until};
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{offline_shells, scripted_remote};
 use common::ui::allow_link_threads;
@@ -67,7 +65,7 @@ fn checking_a_machine_logs_ids_and_fixed_words_only(cx: &mut TestAppContext) {
 
     // A row's check that fails, then one that passes.
     let lab = WorkspaceId::parse(LAB).unwrap();
-    open_runtime_menu(cx, window, &lab);
+    open_menu_of(cx, window, &lab, LAB_RUNTIME);
     choose_in_menu(cx, window, "Check the machine");
     let ended = |cx: &mut TestAppContext| {
         drawn(cx, window, check_line_id(0, 0)) && !drawn(cx, window, CHECK_RUNNING_ID)

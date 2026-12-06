@@ -1852,8 +1852,12 @@ async fn two_presses_at_once_open_one_pull_request() {
         "the daemon is busy"
     );
     let second = tokio::spawn(press());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(fx.state.feedback.running_submissions(), 2);
+    // Counted as soon as it runs, however long a busy machine takes to get
+    // it there.
+    until("the second press was never counted as running", || {
+        fx.state.feedback.running_submissions() == 2
+    })
+    .await;
     first.abort();
 
     fx.fake.set("go", "");

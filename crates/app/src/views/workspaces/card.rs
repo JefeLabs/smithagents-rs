@@ -50,6 +50,25 @@
 //! described, so a screen reader hears it when the focus comes to it. A
 //! press, Enter or Space on it opens nothing, and a press takes no focus.
 //!
+//! **The Runtime selector.** While the Workspace has two or more runtimes
+//! this version can use ([`selector_vm`]), the runtime's line is a menu
+//! button in the line's place, under the Workspace's: the shown runtime's
+//! dot, its line, a caret and the held queue's mark ([`runtime_selector`]).
+//! It is the same element ([`CARD_RUNTIME_ID`]), named and described as the
+//! line, with the popover, and a click, Enter or Space opens its menu: one
+//! item per runtime, the shown one checked, one this version cannot use
+//! disabled ([`runtime_choice_id`]), then [`ADD_RUNTIME_ITEM`]
+//! ([`ADD_RUNTIME_ITEM_ID`]) and [`RUNTIMES_ITEM`] ([`RUNTIMES_ITEM_ID`]).
+//! The menu is built as it opens, from the root's list. A runtime chosen is
+//! shown by [`AppRoot::show_runtime`] alone, on the root after the click, as
+//! the Workspace menu's choices are; "Add runtime…" shows the page with the
+//! Add form of this Workspace; "Runtimes…" shows the page. The compact card
+//! then has a second marker ([`CARD_RUNTIME_MARKER_ID`]) under the
+//! Workspace's: the shown runtime's initial, its dot and its queue's mark,
+//! which opens the same menu and carries the popover. The Workspace's marker
+//! is named for the Workspace alone and has neither. With one usable runtime
+//! the card is as the paragraphs above say.
+//!
 //! While the runtime's queue is held the card carries a dot in
 //! `status-warn` ([`CARD_RUNTIME_MARK_ID`]): at the end of the line, or at
 //! the compact card's top right; the runtime's names end with ", queue
@@ -101,10 +120,10 @@ use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
 use crate::workspace_vm::{
-    card_choices, card_dot, card_vm, CardChoiceVm, CardStatus, CardVm, NEW_WORKSPACE_ITEM,
-    WORKSPACES_ITEM,
+    card_choices, card_dot, card_vm, selector_vm, workspace_menu, CardChoiceVm, CardStatus, CardVm,
+    SelectorRowVm, ADD_RUNTIME_ITEM, NEW_WORKSPACE_ITEM, RUNTIMES_ITEM, WORKSPACES_ITEM,
 };
-use crate::workspaces::{Workspace, WorkspaceId};
+use crate::workspaces::{RuntimeId, Workspace, WorkspaceId};
 
 /// Element id of the card's Workspace button, which opens its menu, in both
 /// modes.
@@ -122,14 +141,27 @@ pub const CARD_MARKER_ID: &str = "workspace-marker";
 /// Element id of the mark of a held queue: at the end of the runtime's
 /// line, or on the compact card.
 pub const CARD_RUNTIME_MARK_ID: &str = "workspace-card-runtime-mark";
+/// Element id of the compact pane's runtime marker (two or more usable
+/// runtimes).
+pub const CARD_RUNTIME_MARKER_ID: &str = "workspace-runtime-marker";
 /// Element id of the runtime's popover.
 pub const RUNTIME_INFO_ID: &str = "runtime-info";
+/// Element id of the Runtime selector's [`ADD_RUNTIME_ITEM`].
+pub const ADD_RUNTIME_ITEM_ID: &str = "runtime-menu-add";
+/// Element id of the Runtime selector's [`RUNTIMES_ITEM`].
+pub const RUNTIMES_ITEM_ID: &str = "runtime-menu-page";
 /// Element id of the menu's [`NEW_WORKSPACE_ITEM`].
 pub const NEW_WORKSPACE_ITEM_ID: &str = "workspace-menu-new";
 /// Element id of the menu's [`WORKSPACES_ITEM`].
 pub const WORKSPACES_ITEM_ID: &str = "workspace-menu-page";
 /// Element id of the frame the runtime's popover hangs from: the whole card.
 const INFO_HOST_ID: &str = "workspace-card-info";
+/// Element ids of the kit's buttons around the selector and the runtime
+/// marker (they open the selector's menu and are left out of the tree), and
+/// of the dot that shows the one connection on either.
+const SELECTOR_BUTTON_ID: &str = "workspace-card-runtime-button";
+const RUNTIME_MARKER_BUTTON_ID: &str = "workspace-runtime-marker-button";
+const RUNTIME_DOT_ID: &str = "workspace-runtime-dot";
 
 /// How long the pointer rests on the runtime's line before its popover
 /// shows, and how long after the pointer has left the line and the popover
@@ -163,12 +195,21 @@ pub fn workspace_choice_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-choice-{id}").into())
 }
 
-/// What a choice in the card's menu asks of the root.
+/// Element id of runtime `key`'s item in the Runtime selector's menu (`key`
+/// is [`SelectorRowVm::key`]).
+pub fn runtime_choice_id(key: &str) -> ElementId {
+    ElementId::Name(format!("runtime-choice-{key}").into())
+}
+
+/// What a choice in the card's menu, or the Runtime selector's, asks of the
+/// root.
 #[derive(Debug, Clone)]
 enum Choice {
     Open(WorkspaceId),
     NewWorkspace,
     Page,
+    Runtime(RuntimeId),
+    AddRuntime,
 }
 
 /// The card of one shell's Workspace.
@@ -182,9 +223,15 @@ pub struct WorkspaceCard {
     intents: WeakEntity<IntentsState>,
     chrome: WeakEntity<ChromeState>,
     fallback_workspace: Workspace,
+    /// The runtime of the Workspace the shell shows: the shell is built
+    /// again to show another.
+    shown: RuntimeId,
     /// The keyboard's stop that shows the runtime's popover: the runtime's
     /// line in the expanded card, the card itself in the compact one.
     info_focus: FocusHandle,
+    /// The keyboard's stop of the compact card's Workspace marker while the
+    /// runtime has a marker of its own, which then holds `info_focus`.
+    workspace_focus: FocusHandle,
     info: InfoState,
     /// Where the last frame drew the card's bottom edge: the popover under
     /// it is given the room down to the window's edge, and scrolls beyond.
@@ -218,12 +265,14 @@ struct InfoState {
 }
 
 impl WorkspaceCard {
-    /// The card of `workspace`, observing [`ShellServices`] (`services.meta`
-    /// is the single source of truth); its menu's choices go to `root`.
+    /// The card of `workspace`, which shows its runtime `shown`, observing
+    /// [`ShellServices`] (`services.meta` is the single source of truth);
+    /// its menu's choices go to `root`.
     pub fn new(
         root: WeakEntity<AppRoot>,
         services: ShellServices,
         workspace: Workspace,
+        shown: RuntimeId,
         cx: &mut Context<Self>,
     ) -> Self {
         let card = cx.weak_entity();
@@ -257,11 +306,13 @@ impl WorkspaceCard {
             intents: services.intents.downgrade(),
             chrome: services.chrome.downgrade(),
             info_focus: cx.focus_handle().tab_stop(true),
+            workspace_focus: cx.focus_handle().tab_stop(true),
             info: InfoState::default(),
             card_bottom: Rc::default(),
             popover_occlusion: None,
             root,
             fallback_workspace: workspace,
+            shown,
             _subscriptions: subscriptions,
         }
     }
@@ -376,6 +427,7 @@ impl Render for WorkspaceCard {
             (
                 card_vm(
                     workspace,
+                    &self.shown,
                     meta.runtime_name(),
                     &conn.connection(),
                     banner.as_ref(),
@@ -460,15 +512,45 @@ impl Render for WorkspaceCard {
             card_menu(menu, choices, &root)
         };
         let menu_listener = self.menu_listener(cx);
+        // The Runtime selector's menu, read as it opens like the card's.
+        let selector_root = self.root.clone();
+        let selector_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+            let (rows, add_reason) = selector_root
+                .upgrade()
+                .and_then(|root| {
+                    let root = root.read(cx);
+                    let workspace = root.list().get(root.open_id())?;
+                    let rows = selector_vm(workspace, root.shown_runtime())
+                        .map_or_else(Vec::new, |selector| selector.rows);
+                    Some((rows, workspace_menu(workspace, root.open_id()).add_reason))
+                })
+                .unwrap_or_default();
+            build_selector_menu(menu, rows, add_reason, &selector_root)
+        };
         // A line under the card sets it off from the agents.
         let frame = div()
             .flex_none()
             .w_full()
             .border_b_1()
             .border_color(paint.border);
-        let card = match mode {
-            LeftPaneMode::Expanded => {
-                let line = runtime_line(&vm, description, &self.info_focus, &paint, window, cx);
+        let card = match (mode, vm.selector.is_some()) {
+            (LeftPaneMode::Expanded, several) => {
+                let selector_listener = self.menu_listener(cx);
+                let line = if several {
+                    runtime_selector(
+                        &vm,
+                        description,
+                        &self.info_focus,
+                        &paint,
+                        selector_menu,
+                        selector_listener,
+                        window,
+                        cx,
+                    )
+                } else {
+                    runtime_line(&vm, description, &self.info_focus, &paint, window, cx)
+                        .into_any_element()
+                };
                 let button = expanded(vm, &paint)
                     .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
                     .on_open_change(menu_listener);
@@ -478,16 +560,49 @@ impl Render for WorkspaceCard {
                     .child(line)
                     .into_any_element()
             }
-            LeftPaneMode::Compact => compact(
-                vm,
-                description,
-                &self.info_focus,
-                &paint,
-                menu,
-                menu_listener,
-                window,
-                cx,
-            ),
+            (LeftPaneMode::Compact, false) => {
+                let marker = Marker::workspace_and_runtime(&vm, description);
+                marker_button(
+                    marker,
+                    vm.status,
+                    &self.info_focus,
+                    &paint,
+                    menu,
+                    menu_listener,
+                    window,
+                    cx,
+                )
+            }
+            (LeftPaneMode::Compact, true) => {
+                // Two markers: the Workspace's, which names the Workspace
+                // alone, and the runtime's, which carries the popover.
+                let selector_listener = self.menu_listener(cx);
+                let (workspace, runtime) =
+                    (Marker::workspace(&vm), Marker::runtime(&vm, description));
+                v_flex()
+                    .gap_1()
+                    .child(marker_button(
+                        workspace,
+                        vm.status,
+                        &self.workspace_focus,
+                        &paint,
+                        menu,
+                        menu_listener,
+                        window,
+                        cx,
+                    ))
+                    .child(marker_button(
+                        runtime,
+                        vm.status,
+                        &self.info_focus,
+                        &paint,
+                        selector_menu,
+                        selector_listener,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
         };
         // Note where the card ends, for the next frame's popover.
         let card_bottom = self.card_bottom.clone();
@@ -631,20 +746,83 @@ fn tooltip_of(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'stat
     }
 }
 
-/// The compact card: the initial on a square, the dot at its corner and a
-/// held queue's mark at its top right.
+/// What one marker of the compact card says of itself.
+struct Marker {
+    /// The kit's button around it, and the square itself.
+    button_id: &'static str,
+    id: &'static str,
+    /// The id of its dot.
+    dot_id: &'static str,
+    /// The name a screen reader says.
+    label: String,
+    /// What it is described by (`None`: nothing), and whether it carries the
+    /// runtime's popover: both are the runtime's.
+    description: Option<String>,
+    popover: bool,
+    initial: String,
+    /// A held queue's mark at its top right.
+    held: bool,
+}
+
+impl Marker {
+    /// The one marker of a card with one usable runtime: the Workspace's
+    /// initial, named as the compact card, with the popover and the mark.
+    fn workspace_and_runtime(vm: &CardVm, description: String) -> Self {
+        Self {
+            button_id: CARD_ID,
+            id: CARD_MARKER_ID,
+            dot_id: CARD_DOT_ID,
+            label: vm.compact_a11y_label.clone(),
+            description: Some(description),
+            popover: true,
+            initial: vm.initial.clone(),
+            held: vm.held,
+        }
+    }
+
+    /// The Workspace's marker while the runtime has one of its own: named
+    /// for the Workspace alone, with neither the popover nor the mark.
+    fn workspace(vm: &CardVm) -> Self {
+        Self {
+            button_id: CARD_ID,
+            id: CARD_MARKER_ID,
+            dot_id: CARD_DOT_ID,
+            label: vm.a11y_label.clone(),
+            description: None,
+            popover: false,
+            initial: vm.initial.clone(),
+            held: false,
+        }
+    }
+
+    /// The runtime's marker: the shown runtime's initial, its dot and its
+    /// queue's mark, with the popover.
+    fn runtime(vm: &CardVm, description: String) -> Self {
+        Self {
+            button_id: RUNTIME_MARKER_BUTTON_ID,
+            id: CARD_RUNTIME_MARKER_ID,
+            dot_id: RUNTIME_DOT_ID,
+            label: vm.runtime_a11y_label.clone(),
+            description: Some(description),
+            popover: true,
+            initial: vm.runtime_initial.clone(),
+            held: vm.held,
+        }
+    }
+}
+
+/// One marker of the compact card: the initial on a square, the dot at its
+/// corner and, when `marker` says so, a held queue's mark at its top right.
 ///
-/// The square ([`CARD_MARKER_ID`]) is the card's keyboard stop and its node
-/// for assistive technology: a button named as the compact card and
-/// described by `description`, the runtime's popover's lines after the
-/// Workspace's name. The kit's button around it
-/// opens the menu and is left out of the tree, and out of the Tab order: it
-/// takes a description only with a tooltip of its own, which would show
-/// beside the popover.
+/// The square is a keyboard stop (`focus`) and its node for assistive
+/// technology: a button named `marker.label` and described by what the
+/// marker says. The kit's button around it opens the menu and is left out of
+/// the tree, and out of the Tab order: it takes a description only with a
+/// tooltip of its own, which would show beside the popover.
 #[allow(clippy::too_many_arguments)]
-fn compact(
-    vm: CardVm,
-    description: String,
+fn marker_button(
+    marker: Marker,
+    status: CardStatus,
     focus: &FocusHandle,
     paint: &Paint,
     menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
@@ -653,14 +831,27 @@ fn compact(
     cx: &mut Context<WorkspaceCard>,
 ) -> AnyElement {
     let focused = focus.is_focused(window);
+    let hover = cx.listener(|card, hovered: &bool, _, cx| card.trigger_hovered(*hovered, cx));
+    let Marker {
+        button_id,
+        id,
+        dot_id,
+        label,
+        description,
+        popover,
+        initial,
+        held,
+    } = marker;
     let marker = div()
-        .id(CARD_MARKER_ID)
+        .id(id)
         .role(Role::Button)
         .test_support()
         .track_focus(focus)
-        .aria_label(vm.compact_a11y_label.clone())
-        .aria_description(description)
-        .on_hover(cx.listener(|card, hovered: &bool, _, cx| card.trigger_hovered(*hovered, cx)))
+        .aria_label(label.clone())
+        .when_some(description, |marker, description| {
+            marker.aria_description(description)
+        })
+        .when(popover, |marker| marker.on_hover(hover))
         // A press opens the card's menu and does not take the focus.
         .on_any_mouse_down(|_, window, _| window.prevent_default())
         .relative()
@@ -674,13 +865,13 @@ fn compact(
                 .justify_center()
                 .bg(paint.marker)
                 .child(
-                    Label::new(vm.initial)
+                    Label::new(initial)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(paint.marker_foreground),
                 ),
         )
-        .when(vm.held, |marker| {
+        .when(held, |marker| {
             marker.child(
                 mark(paint.warn)
                     .absolute()
@@ -700,23 +891,89 @@ fn compact(
                 .bg(paint.surface)
                 .child(
                     status_dot(
-                        card_dot(vm.status),
+                        card_dot(status),
                         MARKER_DOT - 2. * MARKER_DOT_GAP,
                         paint.dot,
                     )
-                    .id(CARD_DOT_ID)
+                    .id(dot_id)
                     .test_support(),
                 ),
         )
         .when(focused, |marker| marker.focus_ring_style(window, cx));
-    Button::new(CARD_ID)
+    Button::new(button_id)
         .ghost()
         .size(px(MARKER_SIZE))
         .p(px(MARKER_INSET))
         .role(RoleOverride::Presentational)
         .tab_stop(false)
-        .accessibility_label(vm.compact_a11y_label)
+        .accessibility_label(label)
         .child(marker)
+        .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
+        .on_open_change(menu_listener)
+        .into_any_element()
+}
+
+/// The expanded card's runtime line when the Workspace has two or more
+/// runtimes this version can use: a menu button in the line's place. It
+/// holds the shown runtime's dot, its line, a caret and, while its queue is
+/// held, the mark. The line ([`CARD_RUNTIME_ID`]) is a keyboard stop, named
+/// [`CardVm::runtime_a11y_label`] and described by `description`, which
+/// shows the popover while the pointer rests on it or it has the focus; a
+/// click, Enter or Space opens the menu and a press takes no focus. The
+/// kit's button around it opens the menu and is left out of the tree and
+/// out of the Tab order, as the compact card's.
+#[allow(clippy::too_many_arguments)]
+fn runtime_selector(
+    vm: &CardVm,
+    description: String,
+    focus: &FocusHandle,
+    paint: &Paint,
+    menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    menu_listener: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &mut Context<WorkspaceCard>,
+) -> AnyElement {
+    let focused = focus.is_focused(window);
+    let line = h_flex()
+        .id(CARD_RUNTIME_ID)
+        .role(Role::Button)
+        .test_support()
+        .track_focus(focus)
+        .aria_label(vm.runtime_a11y_label.clone())
+        .aria_description(description)
+        .on_hover(cx.listener(|card, hovered: &bool, _, cx| card.trigger_hovered(*hovered, cx)))
+        // A press opens the menu and does not take the focus.
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .items_center()
+        .child(
+            status_dot(card_dot(vm.status), CARD_DOT, paint.dot)
+                .id(RUNTIME_DOT_ID)
+                .test_support(),
+        )
+        .child(
+            Label::new(vm.runtime_line.clone())
+                .text_xs()
+                .text_color(paint.muted_foreground)
+                .min_w_0()
+                .truncate(),
+        )
+        .when(vm.held, |line| line.child(mark(paint.warn)))
+        .when(focused, |line| line.focus_ring_style(window, cx));
+    Button::new(SELECTOR_BUTTON_ID)
+        .ghost()
+        .w_full()
+        .h_auto()
+        .px_2()
+        .pb_1p5()
+        .dropdown_caret(true)
+        .role(RoleOverride::Presentational)
+        .tab_stop(false)
+        .accessibility_label(vm.runtime_a11y_label.clone())
+        .child(line)
         .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
         .on_open_change(menu_listener)
         .into_any_element()
@@ -850,6 +1107,43 @@ fn card_menu(menu: PopupMenu, choices: Vec<CardChoiceVm>, root: &WeakEntity<AppR
         )
 }
 
+/// The Runtime selector's menu: one item per row (the runtime shown
+/// checked, one this version cannot use disabled), then
+/// [`ADD_RUNTIME_ITEM`] and [`RUNTIMES_ITEM`]. Each item's text is a `Label`
+/// with the item's id. With `add_reason`, [`ADD_RUNTIME_ITEM`] is disabled
+/// under that line, as the Workspace menu's is.
+fn build_selector_menu(
+    menu: PopupMenu,
+    rows: Vec<SelectorRowVm>,
+    add_reason: Option<&'static str>,
+    root: &WeakEntity<AppRoot>,
+) -> PopupMenu {
+    let menu = rows.into_iter().fold(menu, |menu, row| {
+        let entry = item(runtime_choice_id(&row.key), row.label)
+            .checked(row.checked)
+            .disabled(row.runtime.is_none());
+        menu.item(match row.runtime {
+            Some(runtime) => entry.on_click(choose(root, Choice::Runtime(runtime))),
+            None => entry,
+        })
+    });
+    let menu = menu.separator();
+    // Directly above the item it is about.
+    let menu = match add_reason {
+        Some(reason) => menu.label(reason),
+        None => menu,
+    };
+    menu.item(
+        item(ADD_RUNTIME_ITEM_ID.into(), ADD_RUNTIME_ITEM.to_owned())
+            .disabled(add_reason.is_some())
+            .on_click(choose(root, Choice::AddRuntime)),
+    )
+    .item(
+        item(RUNTIMES_ITEM_ID.into(), RUNTIMES_ITEM.to_owned())
+            .on_click(choose(root, Choice::Page)),
+    )
+}
+
 /// A menu item reading `text`, in a `Label` with id `id`.
 fn item(id: ElementId, text: String) -> PopupMenuItem {
     let text = SharedString::from(text);
@@ -865,12 +1159,17 @@ fn choose(
     let root = root.clone();
     move |_, window, cx| {
         let (root, choice) = (root.clone(), choice.clone());
-        tracing::debug!(?choice, "chosen in the Workspace card's menu");
+        tracing::debug!(
+            ?choice,
+            "chosen in the Workspace selector or the Runtime selector"
+        );
         window.defer(cx, move |window, cx| {
             let _ = root.update(cx, |root, cx| match &choice {
                 Choice::Open(id) => root.open_from_card(id, window, cx),
                 Choice::NewWorkspace => root.show_page_with_form(window, cx),
                 Choice::Page => root.show_page(window, cx),
+                Choice::Runtime(id) => root.show_runtime(id, window, cx),
+                Choice::AddRuntime => root.show_page_with_add_runtime(window, cx),
             });
         });
     }

@@ -73,6 +73,10 @@ pub const UNLOCKED_TEXT: &str = "This window could not lock SmithAgents' folder 
 pub const ALREADY_INSTALLED_TEXT: &str = "Already installed";
 /// The Connect row's text when the shell it followed went (S20).
 pub const NOT_FOLLOWED_TEXT: &str = "Not followed: another Workspace was opened.";
+/// The Connect row's text when the shell it followed went because another
+/// runtime of the same Workspace was shown.
+pub const NOT_FOLLOWED_RUNTIME_TEXT: &str =
+    "Not followed: another runtime of this Workspace was shown.";
 
 /// What follows "The daemon on <name> did not stop." (S11).
 const STOP_BY_HAND_TEXT: &str =
@@ -150,6 +154,9 @@ pub enum ConnectState {
     Connected(Option<PathInUse>),
     Stopped(String),
     Left,
+    /// The shell it followed went because another runtime of the same
+    /// Workspace was shown.
+    LeftForRuntime,
 }
 
 /// What a question says beyond its kind.
@@ -440,6 +447,9 @@ impl StepsVm {
             }
             ConnectState::Stopped(text) => StepState::Failed(text),
             ConnectState::Left => StepState::Done(Some(NOT_FOLLOWED_TEXT.to_owned())),
+            ConnectState::LeftForRuntime => {
+                StepState::Done(Some(NOT_FOLLOWED_RUNTIME_TEXT.to_owned()))
+            }
         };
     }
 

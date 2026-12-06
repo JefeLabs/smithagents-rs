@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,12 @@ const STOP_PATIENCE: Duration = Duration::from_secs(10);
 pub const READY_PATIENCE: Duration = Duration::from_secs(60);
 
 /// A unique temporary SmithAgents home. Dropping it, however the test ends,
-/// stops the daemon its lockfile names before the directory is deleted, and
-/// one that is still starting (it holds the home's instance lock and has not
-/// yet written its lockfile) once it has, so a failing test never leaves a
-/// daemon running; then it fails if that daemon looked an agent program up
+/// stops the daemon its lockfile names before the directory is deleted, one
+/// that is still starting (it holds the home's instance lock and has not
+/// yet written its lockfile) once it has, and then any other daemon of the
+/// home still running (`stop_every_daemon_of`), so a failing test never
+/// leaves a daemon running; then it fails if that daemon looked an agent
+/// program up
 /// ([`no_program_looked_up`]), or began to install mise
 /// ([`no_mise_installed`]).
 pub struct TestHome {
@@ -80,6 +82,7 @@ impl Drop for TestHome {
     fn drop(&mut self) {
         stop_daemon(&self.home);
         stop_a_starting_daemon(&self.home);
+        stop_every_daemon_of(&self.home);
         if !self.lookup_allowed.load(Ordering::SeqCst) {
             no_program_looked_up(&self.home.join("run").join("daemon.log"));
         }
@@ -149,6 +152,59 @@ pub fn stop_a_starting_daemon(home: &Path) {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Stops every `smithagentsd` still running for `home` once the daemon its
+/// lockfile names, and one still starting, are stopped: each process whose
+/// command line (`ps -A -ww -o pid=,args=`, which reads and signals nothing)
+/// names `smithagentsd` and `--home` with this whole path, asked again
+/// ([`runs_the_daemon_of`]) right before it is signalled; SIGTERM, then
+/// SIGKILL to one still running after [`STOP_PATIENCE`]. Several starts at
+/// once leave one behind: `ensure_daemon` answers as soon as a daemon is
+/// ready, while a start that lost may still be asking for the instance lock
+/// (a daemon asks again for about 0.2 s before it gives up), and the lock
+/// is free the moment the ready daemon is stopped.
+fn stop_every_daemon_of(home: &Path) {
+    use rustix::process::{kill_process, Pid, Signal};
+
+    let Some(text) = home.to_str() else {
+        return;
+    };
+    // Every start makes the home first: none began where there is none.
+    if !home.exists() {
+        return;
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,args="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let named = format!("--home {text}");
+    let own = std::process::id();
+    let signalled: Vec<(u32, Pid)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, args) = line.trim_start().split_once(' ')?;
+            let (_, after) = args.split_once(&named)?;
+            let whole = after.is_empty() || after.starts_with(' ');
+            let pid: u32 = pid.parse().ok()?;
+            (whole && args.contains("smithagentsd") && pid != own).then_some(pid)
+        })
+        .filter(|&pid| runs_the_daemon_of(pid, home))
+        .filter_map(|pid| {
+            let raw = Pid::from_raw(i32::try_from(pid).ok()?)?;
+            kill_process(raw, Signal::TERM).ok().map(|()| (pid, raw))
+        })
+        .collect();
+    for (pid, raw) in signalled {
+        if wait_until_ended(pid, STOP_PATIENCE).is_err() && runs_the_daemon_of(pid, home) {
+            let _ = kill_process(raw, Signal::KILL);
+        }
     }
 }
 

@@ -71,7 +71,7 @@ use smithagents_app::views::workspaces::{
     STEPS_LOG_ID, STEPS_TITLE_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::runtime_in_sentence;
-use smithagents_app::workspaces::{Place, SshRuntime, Workspace, WorkspaceId};
+use smithagents_app::workspaces::{Place, SshRuntime, WorkspaceId};
 use smithagents_client::remote::{
     BinFolder, BinOthers, BundleRoots, DaemonFound, DaemonLog, ForwardReason, MachineCheck,
     OwnDaemon, PathInUse, Remote, RemoteError, SshRemote, Tool, ToolFound, Tools,
@@ -323,8 +323,8 @@ fn factories(
     let remotes: RemoteFactory = Box::new(reach);
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (program, link_remote) = (ssh_program.to_owned(), link.clone());
-    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
-        let link = workspace.runtime().and_then(|runtime| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
+        let link = Some(runtime).and_then(|runtime| {
             let Place::Ssh(ssh) = &runtime.place else {
                 return None;
             };
@@ -344,7 +344,7 @@ fn factories(
             link.refused_backoff_max = Duration::from_millis(200);
             Some(link)
         });
-        let offline = offline(workspace, folder);
+        let offline = offline(workspace, runtime, folder);
         if link.is_none() {
             return offline;
         }
@@ -749,12 +749,15 @@ fn a_whole_run_logs_nothing_the_machine_or_the_owner_said(cx: &mut TestAppContex
         }),
     ]);
     let port = free_port();
+    // The second Workspace's runtime reaches the daemon the first part
+    // installs, by another SSH port (which `fake-ssh` ignores): the list
+    // holds one machine, SSH port and folder once.
     let list = json!({"version": 1, "last_opened": null,
         "workspaces": [
             {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
             {"id": SECOND, "name": "logged workspace name two", "runtime": {
                 "kind": "ssh", "name": "logged runtime name two",
-                "destination": "dev@logged-host.example", "port": null,
+                "destination": "dev@logged-host.example", "port": 2201,
                 "home": "~/logged-folder", "data_path": "auto", "https_port": port,
                 "https_listen": "127.0.0.1", "https_address": null}},
             {"id": THIRD, "name": "logged workspace name three", "runtime": {

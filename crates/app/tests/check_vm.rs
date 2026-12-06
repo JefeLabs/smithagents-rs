@@ -367,15 +367,19 @@ fn a_folder_that_is_not_smithagents_own_is_a_blocker_and_its_strays_are_named() 
             text: foreign.into()
         }
     );
-    // The open Workspace's runtime: the same text and the clause about Edit….
+    // The runtime the shell shows: the same text and the clause about Edit….
     let sections = sections_of(&check, true, &with);
     assert_eq!(
         find_line(&sections, MACHINE_SECTION, "bin folder").text,
-        format!("{foreign} To change its SSH fields, open another Workspace first.")
+        format!(
+            "{foreign} To change its SSH fields, show another runtime of this Workspace first, \
+             or open another Workspace."
+        )
     );
     assert_eq!(
         EDIT_ON_OPEN_TEXT,
-        " To change its SSH fields, open another Workspace first."
+        " To change its SSH fields, show another runtime of this Workspace first, or open \
+         another Workspace."
     );
 
     // Holding the daemon's program, with a stray beside it: StrayInBin's sentence,

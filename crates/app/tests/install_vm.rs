@@ -19,8 +19,8 @@ use smithagents_app::install_vm::{
     held_text, install_sign_in_note, step_failure_text, steps_title, steps_vm, try_again_label,
     ConnectState, QuestionContext, StepRowVm, StepState, StepsContext, StepsVm,
     ALREADY_INSTALLED_TEXT, CANCELLED_TEXT, CLOSE_LABEL, CONNECT_STEP, COPY_STEP,
-    NOT_FOLLOWED_TEXT, REINSTALL_LABEL, RESTART_LABEL, RUNS_ELSEWHERE_TEXT, START_STEP,
-    TRY_AGAIN_LABEL, UPGRADE_LABEL,
+    NOT_FOLLOWED_RUNTIME_TEXT, NOT_FOLLOWED_TEXT, REINSTALL_LABEL, RESTART_LABEL,
+    RUNS_ELSEWHERE_TEXT, START_STEP, TRY_AGAIN_LABEL, UPGRADE_LABEL,
 };
 use smithagents_app::install_vm::{
     daemon_log_caption, daemon_log_title, log_no_answer_text, log_reading_text, show_log_label,
@@ -287,11 +287,20 @@ fn the_steps_say_what_they_did() {
     vm.connect(ConnectState::Left, t);
     assert_eq!(
         vm.rows[4].state,
-        StepState::Done(Some("Not followed: another Workspace was opened.".into()))
+        StepState::Done(Some(NOT_FOLLOWED_TEXT.into()))
     );
     assert_eq!(
         NOT_FOLLOWED_TEXT,
         "Not followed: another Workspace was opened."
+    );
+    vm.connect(ConnectState::LeftForRuntime, t);
+    assert_eq!(
+        vm.rows[4].state,
+        StepState::Done(Some(NOT_FOLLOWED_RUNTIME_TEXT.into()))
+    );
+    assert_eq!(
+        NOT_FOLLOWED_RUNTIME_TEXT,
+        "Not followed: another runtime of this Workspace was shown."
     );
 
     // A run without "Connect" has no row for it, and keeps its rows.
@@ -880,7 +889,8 @@ fn a_failed_step_says_why_and_what_the_run_left() {
     assert_eq!(
         vm.rows[2].state,
         failed(&format!(
-            "{} To change its SSH fields, open another Workspace first.",
+            "{} To change its SSH fields, show another runtime of this Workspace first, or \
+             open another Workspace.",
             said(&RemoteError::ForeignBin)
         ))
     );
@@ -920,7 +930,8 @@ fn a_failed_step_says_why_and_what_the_run_left() {
     assert_eq!(
         step_failure_text(&open, &could_not_listen),
         "The daemon on build box could not listen on port 7443. Choose another HTTPS port for \
-         this runtime. To change its SSH fields, open another Workspace first.\nsmithagentsd: \
+         this runtime. To change its SSH fields, show another runtime of this Workspace first, \
+         or open another Workspace.\nsmithagentsd: \
          could not listen on 0.0.0.0:7443: Address already in use"
     );
     assert_eq!(

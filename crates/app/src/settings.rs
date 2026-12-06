@@ -37,7 +37,7 @@ impl AppSettingsStore {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
-                tracing::debug!("no app settings at {}: {e}", path.display());
+                tracing::debug!(kind = ?e.kind(), "no app settings could be read");
                 return AppearanceSettings::default();
             }
         };
@@ -45,9 +45,9 @@ impl AppSettingsStore {
             Ok(settings) => settings,
             Err(e) => {
                 if text.trim().is_empty() {
-                    tracing::debug!("empty app settings {}", path.display());
+                    tracing::debug!("empty app settings file");
                 } else {
-                    tracing::warn!("ignoring corrupt app settings {}: {e}", path.display());
+                    tracing::warn!(category = ?e.classify(), "ignoring corrupt app settings file");
                 }
                 AppearanceSettings::default()
             }
