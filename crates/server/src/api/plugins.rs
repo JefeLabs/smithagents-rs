@@ -41,7 +41,12 @@ pub(super) async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>>
 /// their answer is kept.
 pub(super) async fn catalog(State(s): State<AppState>) -> Result<Json<Catalog>, ApiError> {
     detached(&s.tasks, async move {
-        Ok::<_, ApiError>(s.plugins.catalog().await)
+        let mut catalog = s.plugins.catalog().await;
+        // The monitors of this daemon, when it runs any.
+        if let Some(monitors) = &s.monitors {
+            catalog.monitors = monitors.list(None).await?;
+        }
+        Ok::<_, ApiError>(catalog)
     })
     .await
     .map(Json)

@@ -400,9 +400,16 @@ fn check_names_and_time(keys: &[(Key, &Value)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The sentence for a filter that does not parse.
+/// The sentence for a filter that does not parse. It names a field of the
+/// resource, never a key the client made up: a refusal quotes nothing the
+/// client sent.
 fn invalid(e: FilterError) -> String {
-    format!("the filter is not valid: {e}")
+    match e {
+        FilterError::UnknownField(_) => {
+            "the filter is not valid: it names a field this resource does not have".to_owned()
+        }
+        e => format!("the filter is not valid: {e}"),
+    }
 }
 
 /// Whether anything the monitor watches depends on the clock: a condition

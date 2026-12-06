@@ -240,6 +240,29 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             "/v1/secrets/agent-env/{name}",
             put(put_agent_variable).delete(delete_agent_variable),
         )
+        // A monitor's body is at most 16 KiB: inside the router's 1 MiB
+        // limit, so it replaces it for these two routes.
+        .route(
+            "/v1/monitors",
+            post(create_monitor)
+                .get(list_monitors)
+                .layer(DefaultBodyLimit::max(MAX_MONITOR_BODY_BYTES)),
+        )
+        .route(
+            "/v1/monitors/{id}",
+            get(get_monitor)
+                .put(update_monitor)
+                .delete(delete_monitor)
+                .layer(DefaultBodyLimit::max(MAX_MONITOR_BODY_BYTES)),
+        )
+        .route("/v1/monitors/{id}/enable", post(enable_monitor))
+        .route("/v1/monitors/{id}/disable", post(disable_monitor))
+        .route("/v1/monitors/{id}/mute", post(mute_monitor))
+        .route("/v1/monitors/{id}/unmute", post(unmute_monitor))
+        .route("/v1/alerts", get(list_alerts))
+        .route("/v1/alerts/{id}/mute", post(mute_alert))
+        .route("/v1/alerts/{id}/unmute", post(unmute_alert))
+        .route("/v1/records", get(records_by_shape_route))
         .route("/v1/events", get(events))
         .fallback(not_found)
         .layer(middleware::from_fn(map_method_not_allowed))
@@ -492,6 +515,7 @@ mod error;
 mod events;
 mod feedback;
 mod intents;
+mod monitors;
 mod plugins;
 mod repos_agents;
 mod secrets;
@@ -509,6 +533,8 @@ use events::*;
 use feedback::*;
 #[allow(unused_imports)]
 use intents::*;
+#[allow(unused_imports)]
+use monitors::*;
 #[allow(unused_imports)]
 use plugins::*;
 #[allow(unused_imports)]
