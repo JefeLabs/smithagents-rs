@@ -385,10 +385,16 @@ impl Store {
     ///
     /// [`StoreError::Sqlx`] on a database failure (a second live alert for
     /// the monitor and key, for one), [`StoreError::MonitorOverBound`],
-    /// naming the member, for a value over its bound.
+    /// naming the member, for a value over its bound,
+    /// [`StoreError::AlertInconsistent`] when a `Recovered` alert is not in
+    /// state `Recovered` with a `recovered_at`, or a pending or open one is
+    /// not in state `Open` without one.
     pub async fn save_alert(&self, a: &StoredAlert) -> Result<(), StoreError> {
         if let Some(member) = alert_over_bound(&a.alert) {
             return Err(StoreError::MonitorOverBound(member));
+        }
+        if !consistent(a) {
+            return Err(StoreError::AlertInconsistent);
         }
         let alert_json = serde_json::to_string(&a.alert).map_err(|_| unreadable())?;
         // A pending alert has not been opened: it has no `opened_at` column.
@@ -468,36 +474,58 @@ impl Store {
     /// Newest first by (`opened_at`, id); pending alerts are never listed.
     /// `limit` is clamped to 1 to 500. `before` names an alert: an id that
     /// names none (or a pending one) lists nothing. An alert whose row cannot
-    /// be read is left out and warned about by its id, so a page can be short
-    /// while older alerts remain: a client pages on with `before` the last
-    /// one it got, until a page comes back empty.
+    /// be read is left out and warned about by its id, and the listing reads
+    /// on past it, in the same order, until the page holds `limit` alerts or
+    /// no rows are left, so a page is short only at the end. (A row whose
+    /// place, its `opened_at`, cannot be read ends the page, as the listing
+    /// cannot step past it.)
     ///
     /// # Errors
     ///
     /// [`StoreError::Sqlx`] on a database failure.
     pub async fn list_alerts(&self, q: &AlertsQuery<'_>) -> Result<Vec<Alert>, StoreError> {
-        let mut sql = QueryBuilder::<Sqlite>::new("SELECT id, alert_json FROM alerts WHERE ");
-        match q.state {
-            Some(AlertState::Open) => sql.push("phase = 'open'"),
-            Some(AlertState::Recovered) => sql.push("phase = 'recovered'"),
-            None => sql.push("phase IN ('open', 'recovered')"),
+        let limit = q.limit.clamp(1, MAX_LIMIT) as usize;
+        let mut after = match q.before {
+            None => None,
+            Some(id) => match self.alert_place(id).await? {
+                Some(place) => Some(place),
+                None => return Ok(Vec::new()),
+            },
         };
-        if let Some(monitor) = q.monitor {
-            sql.push(" AND monitor_id = ").push_bind(monitor);
+        let mut kept = Vec::new();
+        loop {
+            let wanted = limit - kept.len();
+            let rows = alerts_page(q, after.as_ref(), wanted)
+                .build()
+                .persistent(false)
+                .fetch_all(self.state.reader())
+                .await?;
+            for row in &rows {
+                let (Ok(opened_at), Ok(id)) = (
+                    row.try_get::<String, _>("opened_at"),
+                    row.try_get::<String, _>("id"),
+                ) else {
+                    self.warn_unreadable("alert", &id_of(row));
+                    return Ok(kept);
+                };
+                after = Some((opened_at, id));
+                kept.extend(self.readable(std::slice::from_ref(row), "alert", alert_of));
+            }
+            if rows.len() < wanted || kept.len() >= limit {
+                return Ok(kept);
+            }
         }
-        if let Some(before) = q.before {
-            sql.push(" AND (opened_at, id) < (SELECT opened_at, id FROM alerts WHERE id = ")
-                .push_bind(before.to_string())
-                .push(")");
-        }
-        sql.push(" ORDER BY opened_at DESC, id DESC LIMIT ")
-            .push_bind(i64::from(q.limit.clamp(1, MAX_LIMIT)));
-        let rows = sql
-            .build()
-            .persistent(false)
-            .fetch_all(self.state.reader())
-            .await?;
-        Ok(self.readable(&rows, "alert", alert_of))
+    }
+
+    /// Where the opened alert `id` stands in a listing: its `opened_at` and
+    /// id; `None` when there is no such alert or it was never opened.
+    async fn alert_place(&self, id: AlertId) -> Result<Option<(String, String)>, StoreError> {
+        let row =
+            sqlx::query("SELECT opened_at, id FROM alerts WHERE id = ? AND opened_at IS NOT NULL")
+                .bind(id.to_string())
+                .fetch_optional(self.state.reader())
+                .await?;
+        Ok(row.and_then(|r| Some((r.try_get("opened_at").ok()?, r.try_get("id").ok()?))))
     }
 
     /// Removes the alert stored as `id`, if any.
@@ -664,6 +692,49 @@ impl Store {
             tracing::warn!(monitor = %id, "a stored row cannot be read");
         }
     }
+}
+
+/// Whether the alert's phase, state and recovery time agree: a recovered
+/// alert is `Recovered` and has its `recovered_at`; a pending or open one is
+/// `Open` and has none.
+fn consistent(a: &StoredAlert) -> bool {
+    match a.phase {
+        Phase::Recovered => {
+            a.alert.state == AlertState::Recovered && a.alert.recovered_at.is_some()
+        }
+        Phase::Pending | Phase::Open => {
+            a.alert.state == AlertState::Open && a.alert.recovered_at.is_none()
+        }
+    }
+}
+
+/// At most `n` rows of the listing `q` asks for, newest first, after the
+/// row standing at `after`.
+fn alerts_page(
+    q: &AlertsQuery<'_>,
+    after: Option<&(String, String)>,
+    n: usize,
+) -> QueryBuilder<Sqlite> {
+    let mut sql =
+        QueryBuilder::<Sqlite>::new("SELECT id, opened_at, alert_json FROM alerts WHERE ");
+    match q.state {
+        Some(AlertState::Open) => sql.push("phase = 'open'"),
+        Some(AlertState::Recovered) => sql.push("phase = 'recovered'"),
+        None => sql.push("phase IN ('open', 'recovered')"),
+    };
+    if let Some(monitor) = q.monitor {
+        sql.push(" AND monitor_id = ").push_bind(monitor);
+    }
+    if let Some((opened_at, id)) = after {
+        sql.push(" AND (opened_at, id) < (")
+            .push_bind(opened_at.clone())
+            .push(", ")
+            .push_bind(id.clone())
+            .push(")");
+    }
+    sql.push(" ORDER BY opened_at DESC, id DESC LIMIT ")
+        .push_bind(i64::try_from(n).unwrap_or(i64::MAX));
+    sql
 }
 
 /// The row's own id (its `id` or `monitor_id` column), empty when that

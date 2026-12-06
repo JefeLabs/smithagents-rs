@@ -670,3 +670,86 @@ async fn a_member_over_its_bound_is_refused_by_name_and_nothing_is_written() {
         .to_string()
         .contains("spec"));
 }
+
+#[tokio::test]
+async fn an_alert_whose_phase_and_state_disagree_is_refused_and_nothing_is_written() {
+    let store = memory().await;
+    let mut bad = Vec::new();
+    for phase in [Phase::Pending, Phase::Open] {
+        let mut recovered_state = live("m1", "#1", phase);
+        recovered_state.alert.state = AlertState::Recovered;
+        bad.push(recovered_state);
+        let mut recovered_at = live("m1", "#1", phase);
+        recovered_at.alert.recovered_at = Some(time("2026-12-05T09:00:00Z"));
+        bad.push(recovered_at);
+    }
+    let mut open_state = live("m1", "#1", Phase::Recovered);
+    open_state.alert.state = AlertState::Open;
+    bad.push(open_state);
+    let mut no_time = live("m1", "#1", Phase::Recovered);
+    no_time.alert.recovered_at = None;
+    bad.push(no_time);
+    for a in &bad {
+        let refused = store.save_alert(a).await;
+        assert!(
+            matches!(refused, Err(StoreError::AlertInconsistent)),
+            "{a:?}: {refused:?}"
+        );
+        assert!(store.alert(a.alert.id).await.unwrap().is_none());
+    }
+    for (key, phase) in [
+        ("#1", Phase::Pending),
+        ("#2", Phase::Open),
+        ("#3", Phase::Recovered),
+    ] {
+        store.save_alert(&live("m1", key, phase)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_filled_past_the_rows_that_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pages.db");
+    let store = Store::open(&db).await.unwrap();
+    let mut made = Vec::new();
+    for hour in 8..13 {
+        let a = alert_at(
+            "m1",
+            &format!("#{hour}"),
+            Phase::Open,
+            &format!("2026-12-05T{hour:02}:00:00Z"),
+        );
+        store.save_alert(&a).await.unwrap();
+        made.push(a.alert.id);
+    }
+    let raw = raw_pool(&db).await;
+    // the newest and the third newest cannot be read
+    for id in [made[4], made[2]] {
+        sqlx::query("UPDATE alerts SET alert_json = 'SECRET' WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&raw)
+            .await
+            .unwrap();
+    }
+    let page = store
+        .list_alerts(&AlertsQuery {
+            state: None,
+            monitor: None,
+            before: None,
+            limit: 2,
+        })
+        .await
+        .unwrap();
+    let ids = page.iter().map(|a| a.id).collect::<Vec<_>>();
+    assert_eq!(ids, vec![made[3], made[1]]);
+    let rest = store
+        .list_alerts(&AlertsQuery {
+            state: None,
+            monitor: None,
+            before: Some(made[1]),
+            limit: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rest.iter().map(|a| a.id).collect::<Vec<_>>(), vec![made[0]]);
+}

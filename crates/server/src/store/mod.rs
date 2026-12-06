@@ -59,6 +59,9 @@ pub enum StoreError {
     /// A monitor's or an alert's member over the bound the store keeps, named; nothing of it was written.
     #[error("a monitor's or an alert's {0} is over its bound, so it is not stored")]
     MonitorOverBound(&'static str),
+    /// An alert whose phase, state and recovery time disagree; nothing of it was written.
+    #[error("an alert's phase and state disagree, so it is not stored")]
+    AlertInconsistent,
 }
 
 pub(super) fn corrupt(e: impl std::fmt::Display) -> StoreError {
