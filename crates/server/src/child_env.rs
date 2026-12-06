@@ -1,6 +1,6 @@
 //! What the processes the daemon starts (agents, git) inherit from it, and
-//! what an agent's process is given; and how one is stopped together with
-//! what it started.
+//! what an agent's process is given and what the container engine's is; and
+//! how one is stopped together with what it started.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -148,6 +148,60 @@ pub(crate) fn set_agent_env_from<'c>(
 ) -> &'c mut Command {
     cmd.env_clear();
     for (name, value) in agent_process_env(snapshot, given, program, rules, fixed) {
+        cmd.env(name, value);
+    }
+    cmd
+}
+
+/// The only variables the container engine's command is given, each when the
+/// daemon has it, with the plugin host's `PLATFORM_ENV_ALLOWLIST`. No value
+/// of a secret is among them: never a `DOCKER_PASSWORD`, a cloud key or a
+/// `SMITHAGENTS_*` variable.
+pub(crate) const ENGINE_ENV_ALLOWLIST: [&str; 13] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "LANG",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+];
+
+/// The variables of `snapshot` (the daemon's environment, read once) whose
+/// names are in [`ENGINE_ENV_ALLOWLIST`] or the plugin host's
+/// `PLATFORM_ENV_ALLOWLIST`. Names are compared byte for byte; each comes
+/// once, sorted.
+pub(crate) fn engine_process_env(
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
+    let allowed = |name: &OsString| {
+        ENGINE_ENV_ALLOWLIST
+            .iter()
+            .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+            .any(|known| known.as_bytes() == name.as_encoded_bytes())
+    };
+    snapshot
+        .into_iter()
+        .filter(|(name, _)| allowed(name))
+        .collect()
+}
+
+/// Gives `cmd` the container engine's environment: `env_clear`, then each
+/// variable of [`engine_process_env`]`(snapshot)`. Nothing reaches the
+/// process that is not in that result, not what was set on `cmd` before.
+/// Never put `cmd` in a log line or a message: its `Debug` shows the values.
+pub(crate) fn set_engine_env_from(
+    cmd: &mut Command,
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+) -> &mut Command {
+    cmd.env_clear();
+    for (name, value) in engine_process_env(snapshot) {
         cmd.env(name, value);
     }
     cmd
@@ -723,6 +777,69 @@ mod tests {
         .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
         .collect();
         assert_eq!(explicit(&cmd), want);
+    }
+
+    #[test]
+    fn the_engine_gets_the_allowed_names_only() {
+        let built = engine_process_env(snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("HOME", "/path/to/home"),
+            ("LANG", "C.UTF-8"),
+            ("DOCKER_HOST", "unix:///path/to/docker.sock"),
+            ("DOCKER_CONTEXT", "example"),
+            ("DOCKER_PASSWORD", "LEAK-1"),
+            ("AWS_SECRET_ACCESS_KEY", "LEAK-2"),
+            ("SMITHAGENTS_SECRET_VAULT__TOKEN", "LEAK-3"),
+            ("SMITHAGENTS_NO_ENGINE_LOOKUP", "1"),
+            ("SMITHAGENTS_HOME", "/path/to/home/.smithagents"),
+            ("CONTAINER_HOST", "x"),
+            ("XDG_DATA_HOME", "/x"),
+            ("LC_ALL", "C"),
+            ("GH_TOKEN", "LEAK-4"),
+        ]));
+        let names: Vec<&str> = built.keys().map(|k| k.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["DOCKER_CONTEXT", "DOCKER_HOST", "HOME", "LANG", "PATH"]
+        );
+        assert_eq!(
+            built[OsStr::new("DOCKER_HOST")],
+            OsStr::new("unix:///path/to/docker.sock")
+        );
+        let platform = engine_process_env(
+            smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST
+                .iter()
+                .map(|n| (OsString::from(n), OsString::from("v"))),
+        );
+        assert_eq!(
+            platform.len(),
+            smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST.len()
+        );
+        assert!(ENGINE_ENV_ALLOWLIST
+            .iter()
+            .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+            .all(|n| !n.starts_with("SMITHAGENTS_")));
+        assert!(engine_process_env(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_engine_s_command_is_given_exactly_what_is_built() {
+        let mut cmd = Command::new("docker");
+        cmd.env("SMITHAGENTS_SECRET_X__Y", "LEAK-5");
+        set_engine_env_from(
+            &mut cmd,
+            snapshot(&[("PATH", "/usr/bin"), ("DOCKER_PASSWORD", "LEAK-6")]),
+        );
+        let given = explicit(&cmd);
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert_eq!(
+            given.get(OsStr::new("PATH")),
+            Some(&Some(OsStr::new("/usr/bin")))
+        );
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .all(|(_, v)| v.is_none_or(|v| !v.to_string_lossy().contains("LEAK"))));
     }
 
     #[test]

@@ -2892,7 +2892,7 @@ fn every_cleared_environment_keeps_both_switches() {
         ),
         (
             "crates/server/src/child_env.rs",
-            "an agent's process, no daemon",
+            "an agent's process or the container engine's, no daemon",
         ),
         (
             "crates/plugin-host/src/secrets.rs",
